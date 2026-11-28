@@ -18,6 +18,8 @@ import type { PrChecks } from "../review/checks.ts";
 import type { KeySource } from "../data/keys.ts";
 import type { Db } from "../db/index.ts";
 import { slugOf } from "../owners.ts";
+import { listWorkflows } from "../data/workflow/index.ts";
+import { RULE_STARTER } from "../workflow/types.ts";
 
 /**
  * A red default-branch head a PR's failures are compared with: its sha, the checks that failed there, when it stops counting as red
@@ -245,28 +247,35 @@ export async function judgeHead(db: Db, gh: Gh, o: { repo: string; number: numbe
   }
 }
 
-/** Open PR heads one checks job compares at most; the rest wait for the next. */
+/** PR heads nobody started one checks job compares at most; the rest wait for the next. */
 const COMPARE_PER_JOB = 10;
 
 /**
  * The checks job's part (src/review/index.ts runChecks): each open PR of the repo just read whose CI is red on checks that all fail on
  * the red main by name, and whose comparison is due, is read and compared now; batch PRs are left to the merge job, which compares them
- * with main at their base. A main log that cannot be read ends the job's comparisons. Returns how many were read.
+ * with main at their base. PRs whose live workflow a person started or approved are all compared; the others, up to COMPARE_PER_JOB,
+ * heads never compared first and then the re-reads that waited longest, so every due head gets its turn. A main log that cannot be
+ * read ends the job's comparisons. Returns how many were read.
  */
 export async function compareRepo(db: Db, gh: Gh, repo: string, prs: readonly PrChecks[], log: (line: string) => void, now: () => Date = () => new Date()): Promise<number> {
   const red = (await redMainHeads(db, now().getTime())).get(repo);
   if (!red) return 0;
-  const [optional, batches] = await db.together(() => Promise.all([optionalChecks(db, repo), loadOwnIntegration(db, [repo])]));
+  const [optional, batches, live] = await db.together(() => Promise.all([optionalChecks(db, repo), loadOwnIntegration(db, [repo]), listWorkflows(db, { live: true, repos: [repo] })]));
+  // A PR's own workflow, or the issue workflow whose implementation it is.
+  const people = new Set(live.filter((w) => w.approvedBy !== null || w.startedBy !== RULE_STARTER).flatMap((w) => [w.number, ...(w.prNumber ? [w.prNumber] : [])]));
   const open = prs.filter((p) => p.state === "OPEN" && !batches.has(`${repo}#${p.number}`));
   const rows = await loadVsMain(db, open.map((p) => ({ repo, number: p.number })));
-  let read = 0;
-  for (const p of open) {
-    if (read >= COMPARE_PER_JOB) break;
+  const due = open.flatMap((p) => {
     const failing = p.checks.filter((c) => c.state === "failure" && !optional.includes(c.name)).map((c) => c.name);
     const prev = rows.get(`${repo}#${p.number}@${p.head_oid}`) ?? null;
     const st = vsMainStatus({ failing, red, row: prev, now: now().getTime() });
-    if (st.skip || !st.due) continue;
+    return st.skip || !st.due ? [] : [{ p, failing, prev, row: st.row, person: people.has(p.number) }];
+  }).sort((a, b) => Number(b.person) - Number(a.person) || Number(a.row !== null) - Number(b.row !== null) || (a.row?.readAt ?? "").localeCompare(b.row?.readAt ?? "") || a.p.number - b.p.number);
+  let read = 0, others = 0;
+  for (const { p, failing, prev, person } of due) {
+    if (!person && others >= COMPARE_PER_JOB) break;
     read++;
+    if (!person) others++;
     const { row, mainUnread } = await judgeHead(db, gh, { repo, number: p.number, head: p.head_oid, failing, red, prev, now: now() });
     log(`  ${repo}#${p.number}: CI compared with main's at ${red.sha.slice(0, 8)}: ${row.state}${row.reason ? ` (${row.reason})` : ""}`);
     if (mainUnread) break;

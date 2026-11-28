@@ -20,7 +20,7 @@ import { plannedItems, type PlannedItem } from "../core/select-items.ts";
 import { loadPlanSet, type PlanSet } from "../core/plan-set.ts";
 import { mayRun, mergePermission } from "../core/authority.ts";
 import type { RefusalCode } from "../core/codes.ts";
-import type { Action, ActionKind, PrFacts } from "../core/plan.ts";
+import type { Action, ActionKind, Plan, PrFacts } from "../core/plan.ts";
 import { planCacheDiff, writePlanDiff } from "../core/plan-cache.ts";
 import { refreshLiveness } from "../liveness.ts";
 import { embedderId, modelName } from "../embed/model.ts";
@@ -55,15 +55,15 @@ import { PIPELINE_DRAIN } from "../core/rules.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
-import { APPROVED_LANE, approvedLane, hasApprovedLane, isHeadSha, ITEM_LANE, loadSteps, perItemLane, type Params, type StepDef } from "./steps.ts";
-import { repoInScope, type RepoScope, type ScopeFor } from "../core/scope.ts";
+import { APPROVED_LANE, approvedLane, hasApprovedLane, isHeadSha, ITEM_LANE, knownStep, laneOf, loadSteps, perItemLane, type Params, type StepDef } from "./steps.ts";
+import { repoInScope, repoOffText, type RepoScope, type ScopeFor } from "../core/scope.ts";
 import { loadActionRetries, loadRepoScopes } from "../data/workflow/index.ts";
 import { CLOSE_KINDS } from "../act/gone.ts";
 import { refreshOutsideHolds } from "../outside.ts";
 import { ackDeadlines, addAudit, freshConfig, loadAuditMax, loadLiveConfig, loadStageLimits, loadTrips, readSettingsSnapshot, rereadSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { prLease } from "../prepush/settle.ts";
-import { enqueueJobs, itemFpStep, loadLastJobPerStep, loadDeadlineStops, loadHeldLeaseKeys, loadLaneInputs, loadLaneState, markCancelQueued, pruneItemFps, removeLaneState, saveLaneState, saveLanes, loadLanes, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut, type StreakRow } from "../data/jobs/index.ts";
+import { enqueueJobs, itemFpStep, loadLastJobPerStep, loadDeadlineStops, loadHeldLeaseKeys, loadLaneInputs, loadLaneState, markCancelQueued, pruneItemFps, removeLaneState, saveLaneState, saveLanes, loadLanes, markEndedUnstarted, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut, type StreakRow } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadDueOwnRetries } from "../data/implement/index.ts";
@@ -75,6 +75,7 @@ import { filterSeq, mapSeq, someSeq } from "../async-seq.ts";
 import { leaseTurnover } from "../remote/calls.ts";
 import { fixWorkspaceReading } from "../fixsession/workspace.ts";
 import type { Db } from "../db/index.ts";
+import type { LiveJob } from "../data/jobs/types.ts";
 import { createHash } from "node:crypto";
 import { idleOf, loadStallReads, planSummary, type Idle, type StallInput } from "../workflow/stall-guard.ts";
 import { workflowFailuresOf, WORKFLOW_FAILURES_MARK } from "../data/jobs/index.ts";
@@ -145,6 +146,11 @@ export type Lane = {
   /** Least time between two of the lane's jobs: for cheap recomputes whose input moves in bursts (a sync writes in several transactions) and that no stage waits on. */
   minGapMs?: number;
   detect: (db: Db, ctx: PlanCtx) => Promise<Candidate[]>;
+  /**
+   * `detect` names every due PR of its per-item steps (a job per PR, lane and head), so a queued planner job of those steps that it
+   * no longer names has no work left and is ended (obsoleteJobs). Left out for a lane that names only some of its due items.
+   */
+  everyDue?: true;
   /** Work score of the lane's best item, null when it has none. Lanes that define it share capacity: see orderLanes(). */
   topScore?: (db: Db, ctx: PlanCtx) => Promise<number | null>;
   /** Runs when the candidate was queued; may write. */
@@ -172,6 +178,8 @@ export type PlanCtx = {
   seqs?: Record<string, number>;
   /** The planner pass's candidates of each lane, by lane name: the Next lists reuse what the pass detected. */
   detected?: Map<string, Promise<Candidate[]>>;
+  /** Lanes that could not detect some repo this pass, as "lane\0repo": their queued jobs there are left as they are (obsoleteJobs). */
+  partial?: Set<string>;
   /** The incremental pass that built `plans`, when the planner keeps facts between passes. */
   pass?: PlanPass;
 };
@@ -475,6 +483,81 @@ export function laneCandidates(step: string, repos: string[], due: readonly Lane
   return [...approved.map((d) => job(d, APPROVED_LANE)), ...turns.map((d) => job(d, ITEM_LANE))];
 }
 
+/** A queued planner job that has no work left, and why: the planner ends it before it starts (applyProposals). */
+export type ObsoleteJob = { id: number; step: string; reason: string };
+
+/**
+ * The planner's queued per-item jobs of the `lanes` that name every due PR (Lane.everyDue) and no longer name the job's: its PR merged or
+ * closed, changed lanes or moved to another head, its repo's automatic work is off and nobody started it, or its Plan no longer holds the step's work. A
+ * queued job holds the PR's work of its step (concurrency.ts sameWork), so one left queued would keep the PR's next job of the step
+ * out and, once a Task Runner takes the repo again, start only to find nothing to do. A job that resumed holds work in flight, a
+ * person's job is theirs, and a repo the lane could not detect (PlanCtx.partial) is left.
+ */
+async function obsoleteJobs(db: Db, lanes: readonly Lane[], ctx: PlanCtx, live: readonly LiveJob[]): Promise<ObsoleteJob[]> {
+  const queued = live.filter((j) => j.state === "queued" && j.requested_by === AUTOPILOT_USER && Number(j.resumes) === 0 && j.repo !== null && perItemLane(j.params));
+  if (!queued.length) return [];
+  const plans = await plansOf(db, ctx);
+  const planOf = new Map<string, Plan>(plans.prs.map((p) => [`${p.facts.repo}#${p.facts.number}`, p.plan]));
+  const scope = new Set(ctx.tracked);
+  const out: ObsoleteJob[] = [];
+  for (const lane of lanes) {
+    if (!lane.everyDue) continue;
+    const mine = queued.filter((j) => lane.steps?.includes(j.step) && !ctx.partial?.has(`${lane.name}\0${j.repo}`));
+    if (!mine.length) continue;
+    let candidates: Candidate[];
+    try { candidates = await detectOf(db, ctx, lane); } catch { continue; }
+    // Per step and PR, the lane and head of each job the lane would queue now (a review behind its checks is the checks' gate).
+    const named = new Map<string, { lane: string | null; head: string | null }[]>();
+    for (const c of candidates) {
+      for (const x of [c, c.gate]) {
+        const n = x ? lanePrOf(x.params) : null;
+        if (!x || n === null) continue;
+        const key = `${x.step}\0${String(x.params.repo)}#${n}`;
+        (named.get(key) ?? named.set(key, []).get(key)!).push({ lane: laneOf(x.params), head: isHeadSha(x.params.head) ? x.params.head : null });
+      }
+    }
+    for (const j of mine) {
+      let params: Params;
+      try { params = JSON.parse(j.params) as Params; } catch { continue; }
+      const number = lanePrOf(params);
+      if (number === null) continue;
+      const ref = `${j.repo}#${number}`, now = named.get(`${j.step}\0${ref}`) ?? [];
+      const why = ((): string | null => {
+        const same = now.filter((x) => x.lane === laneOf(params));
+        if (same.length) {
+          const head = isHeadSha(params.head) ? params.head : null;
+          const moved = head !== null && same.every((x) => x.head !== null && x.head !== head) ? same[0]!.head : null;
+          return moved === null ? null : `superseded: the pull request's head moved to ${moved.slice(0, 8)}`;
+        }
+        if (now.length) return approvedLane(params) ? "no longer started or approved by a person: the repo's item job works it" : "started or approved by a person since it was queued: its own job works it";
+        // Only a planner job of an item nobody started gets here: a live workflow a person started keeps its repo in `scope`.
+        if (!scope.has(j.repo!)) return ctx.scopes && !ctx.scopes.has(j.repo!) ? `${j.repo} is no longer tracked` : `${repoOffText(j.repo!)} and nobody started this pull request`;
+        const plan = planOf.get(ref);
+        if (!plan) return "the pull request is no longer open";
+        return `no longer due: ${plan.wait ?? plan.reasons[0] ?? `the pull request is now ${plan.state}`}`;
+      })();
+      if (why !== null) out.push({ id: j.id, step: j.step, reason: why });
+    }
+  }
+  return out;
+}
+
+/**
+ * Ends the obsolete jobs that are still queued and unstarted, each with its reason, and records each end in the audit log. Returns
+ * the ids ended.
+ */
+async function endObsolete(db: Db, jobs: readonly ObsoleteJob[], log: (line: string) => void): Promise<number[]> {
+  if (!jobs.length) return [];
+  const why = new Map(jobs.map((j) => [j.id, j.reason]));
+  const ended = await db.write(async () => {
+    const rows = await markEndedUnstarted(db, jobs.map((j) => ({ id: j.id, reason: `Ended before it started: ${j.reason}` })), AUTOPILOT_USER);
+    await addAudit(db, rows.map((r) => ({ login: AUTOPILOT_USER, action: "job-cancel", target: `job:${r.id}`, details: { step: r.step, state: "queued", reason: why.get(r.id) ?? "" } })));
+    return rows;
+  });
+  if (ended.length) log(`autopilot: ended ${ended.length} queued job${ended.length === 1 ? "" : "s"} with no work left (${[...new Set(ended.map((r) => r.step))].sort().join(", ")})`);
+  return ended.map((r) => r.id);
+}
+
 /** The code of each lane, keyed by name. Names, steps and order come from the stage registry. */
 const LANE_CODE: Omit<Lane, "steps">[] = [
   {
@@ -523,6 +606,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     // One repo per job, round robin; the repo's checks come before its review.
     name: "review",
     perRepo: true,
+    everyDue: true,
     detect: async (db, ctx) => {
       const due = await planned(db, "review", { plans: await plansOf(db, ctx) });
       // A PR waiting out the minimum time between reviews, the conflict merge cap or the backoff of an unsent comment is planned again when it ends.
@@ -550,7 +634,9 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       const young = new Set(waiting.filter((p) => { const u = updated.get(`${p.facts.repo}#${p.facts.number}`); return !!u && Date.now() - Date.parse(u) <= 3600_000; })
         .map((p) => p.facts.repo));
       for (const repo of [...ciWait].sort()) {
-        if (out.some((c) => c.params.repo === repo)) continue;
+        // A review of the repo without checks first reads fresh ones. A checks job ahead of a review starts only with its review, which may
+        // wait for a Task Runner: this one is proposed after it, and the pass refuses it as the same work when that one is proposed.
+        if (out.some((c) => c.params.repo === repo && !c.gate)) continue;
         const last = await lastJobEnd(db, "checks", repo);
         const gap = young.has(repo) ? WAITING_CI_RECHECK_MS : 5 * 60_000;
         if (last && Date.now() - Date.parse(last.endedAt) < gap) {
@@ -700,6 +786,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   {
     name: "fixup",
     perRepo: true,
+    everyDue: true,
     // A stored patch is collected when its lint task ends.
     topics: TASK_TOPICS,
     // A fix-up that waited for its fix session's workspace runs again when that workspace or the environments move.
@@ -720,6 +807,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
           if (failed.length === ctx.tracked.length) throw e;
           console.error(`autopilot: fixup: ${repo}: ${(e as Error).message}`);
           (ctx.notes ??= {}).fixup ??= `the fix-ups of ${repo} could not be selected: ${(e as Error).message}`;
+          (ctx.partial ??= new Set()).add(`fixup\0${repo}`);
         }
       }
       return laneCandidates("fixup", flightFirst(plans, [...ctx.tracked].sort()), due);
@@ -825,6 +913,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     // The final Opus reviews, posted as one PR review each: in repos that are on, and on items a person started in any repo.
     name: "review-post",
     perRepo: true,
+    everyDue: true,
     // One job per PR, so a review GitHub keeps refusing backs off alone and holds no other PR's post.
     detect: async (db, ctx) => laneCandidates("review-post", [...ctx.tracked].sort(), (await planned(db, "post-review", { plans: await plansOf(db, ctx) })).map(laneDue)),
   },
@@ -858,6 +947,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     // Failing gate checks of wanted PRs: the log is read, a formatter run is queued or collected, or a patch is written and pushed.
     name: "cifix",
     perRepo: true,
+    everyDue: true,
     topics: TASK_TOPICS,
     // A CI fix that waited for its fix session's workspace runs again when that workspace or the environments move.
     extra: fixWorkspaceReading,
@@ -916,6 +1006,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     // The adversarial review of each PR head the merge rule would merge; the queue holds the PR until it is stored.
     name: "premerge",
     perRepo: true,
+    everyDue: true,
     detect: async (db, ctx) => {
       const due = await premergeCandidates(db, { plans: await plansOf(db, ctx), by: "pipeline", ...(ctx.wake ? { wake: ctx.wake } : {}) });
       return laneCandidates("premerge", [...ctx.tracked].sort(), due.map(laneDue));
@@ -1247,6 +1338,8 @@ export type Proposal = { lane: string; step: string; params: Params; fp?: string
 /** `wakeAt`: when a wait the pass found ends (ms), null when none. `status`: why each stage without a proposal is not starting. */
 export type Detected = {
   proposals: Proposal[]; logs: string[]; wakeAt?: number | null; status?: Record<string, string>;
+  /** Queued jobs with no work left (obsoleteJobs), which applyProposals ends before it queues the proposals. */
+  obsolete?: ObsoleteJob[];
   /** Milliseconds the pass spent: loading and deciding the Plans, the lanes, writing the Plan cache; and the cache rows written and deleted. */
   timing?: { loadMs: number; lanesMs: number; cacheMs: number; written: number; deleted: number; pass?: string };
   /** The live workflows and merge batches nothing moved in the pass (src/workflow/stall-guard.ts), and the pass's time (ms). */
@@ -1397,6 +1490,13 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
       await Promise.all([ahead(detectOf(db, ctx, l)), closed.has(l.name) ? undefined : ahead(extraOf(db, l.extra))]);
     }),
   ] as const));
+  // Queued jobs with no work left are ended before anything is queued, so they hold no PR's work in this pass's checks.
+  let obsolete: ObsoleteJob[] = [];
+  try {
+    obsolete = await obsoleteJobs(db, lanes.filter((l) => !closed.has(l.name) || (!opts.lanes && LANE_KINDS[l.name])), ctx, live);
+    const gone = new Set(obsolete.map((j) => j.id));
+    for (let i = active.length - 1; i >= 0; i--) if (gone.has(active[i]!.id)) active.splice(i, 1);
+  } catch (e) { log(`autopilot: queued jobs with no work left: ${(e as Error).message}`); }
 
   const tops = new Map<string, number | null>();
   for (const lane of lanes) {
@@ -1489,7 +1589,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
       stalls = { at: ms, idle: idleOf({ at: ms, ...stallReads, plans: planSummary(ctx.plans, stallReads), jobs, stepKinds: STEP_KINDS, holds, failing: new Set(workflowFailuresOf(ctx.marks?.get(WORKFLOW_FAILURES_MARK)).map((f) => f.id)) }) };
     } catch (e) { log(`autopilot: stall guard: ${(e as Error).message}`); }
   }
-  return { proposals, logs, wakeAt: wakes.length ? Math.min(...wakes) : null, status, timing: { loadMs, lanesMs, cacheMs, ...cache, ...(passKind ? { pass: passKind } : {}) }, ...(stalls ? { stalls } : {}) };
+  return { proposals, obsolete, logs, wakeAt: wakes.length ? Math.min(...wakes) : null, status, timing: { loadMs, lanesMs, cacheMs, ...cache, ...(passKind ? { pass: passKind } : {}) }, ...(stalls ? { stalls } : {}) };
 }
 
 /** The items a queued or running job names: its own PR, and the `number` and `refs` of its params. */
@@ -1584,8 +1684,10 @@ const warned = new Set<string>();
  * Queues the proposals: per lane and repo the first one that is accepted. Returns the queued job ids. One reading decides them all,
  * and one transaction queues the jobs and writes the planner's marks.
  */
-export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOptions & { wakeAt?: number | null; status?: Record<string, string> } = {}): Promise<number[]> {
+export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOptions & { wakeAt?: number | null; status?: Record<string, string>; obsolete?: readonly ObsoleteJob[] } = {}): Promise<number[]> {
   const lanes = opts.lanes ?? LANES, log = opts.log ?? (() => {});
+  // First, so the proposals that replace them are not refused as the same work.
+  if (opts.obsolete?.length) await endObsolete(db, opts.obsolete, log);
   const accepted = proposals.length ? await acceptProposals(db, proposals, log) : [];
   // Marks the next planner pass wants: when a wait ends, and why stages are not starting.
   const marks: LaneStatePut[] = [
@@ -1665,7 +1767,7 @@ async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string
 /** Detection and queueing in one go, on one connection. */
 export async function planAutopilot(db: Db, opts: PlanOptions = {}): Promise<number[]> {
   const found = await detectAutopilot(db, opts);
-  return applyProposals(db, found.proposals, { ...opts, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}) });
+  return applyProposals(db, found.proposals, { ...opts, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}), ...(found.obsolete ? { obsolete: found.obsolete } : {}) });
 }
 
 /**
