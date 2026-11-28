@@ -1,18 +1,19 @@
-// The planner pass's part of the item state machine: the executors and questions it reads beside the plan, the derived rows, and
+// The planner pass's part of the item state machine: the workflows and work leases it reads beside the plan, the derived rows, and
 // what they change in `item_status`. The pass writes the diff in the transaction of the plan cache.
-import { askedLogins } from "../../workflow/asked.ts";
+import { authorAsk, type ItemWorkflow } from "../../workflow/types.ts";
 import { listWorkflows } from "../../data/workflow/index.ts";
+import { loadItemLeases } from "../../data/jobs/index.ts";
 import { diffItemStatus, loadItemStatus, type ItemStatusRow, type StatusDiff } from "../../data/planner/status.ts";
 import type { Db } from "../../db/index.ts";
 import { stepMaxMin } from "../../stages/registry.ts";
-import { deriveAll, type Executors, type JobRef, type LaneMark, type StateInput } from "./derive.ts";
+import { deriveAll, type Executors, type GateNote, type JobRef, type LaneMark, type StaleJob, type StateInput, type WorkflowView } from "./derive.ts";
 
 export type StatusPassInput = {
   inputs: readonly StateInput[];
   jobs: readonly JobRef[];
   kindsOfStep: Executors["kindsOfStep"]; stepsOfKind: Executors["stepsOfKind"];
   lanes?: ReadonlyMap<string, readonly LaneMark[]>;
-  notes?: Readonly<Record<string, string>>;
+  gates?: Readonly<Record<string, GateNote>>;
   /** The stored rows, when the pass read them in its wave. */
   stored?: Map<string, ItemStatusRow>;
   nowMs: number;
@@ -20,30 +21,49 @@ export type StatusPassInput = {
 
 const ref = (repo: string, number: number): string => `${repo}#${number}`;
 
-/** Who each open question is asked of, and who held each held item, from the workflow rows; an implement workflow's also under its PR. 2 statements in one wave. */
-export async function loadAskedHeld(db: Db, held: readonly { repo: string; number: number }[]): Promise<{ questions: Map<string, string[]>; holds: Map<string, { by: string | null; at: string | null }> }> {
-  const [asking, stopped] = await db.together(() => Promise.all([
-    listWorkflows(db, { states: ["recommending", "blocked"] }),
-    held.length ? listWorkflows(db, { refs: [...held], states: ["stopped"] }) : Promise.resolve([]),
-  ]));
-  const questions = new Map<string, string[]>();
-  for (const w of asking) {
-    const to = askedLogins(w);
-    questions.set(ref(w.repo, w.number), to);
-    if (w.kind === "issue" && w.prNumber !== null) questions.set(ref(w.repo, w.prNumber), to);
+const viewOf = (w: ItemWorkflow): WorkflowView => {
+  const a = authorAsk(w);
+  return {
+    state: w.state, startedBy: w.startedBy, approvedBy: w.approvedBy, takenBy: w.takenBy ?? null, recAt: w.recAt ?? null,
+    ask: a ? { at: a.at, posted: !!a.posted, unsent: a.unsent ?? null } : null, stoppedBy: w.stoppedBy ?? null, stoppedAt: w.stoppedAt ?? null,
+  };
+};
+
+/** Each workflow under its item, and an issue's also under its implementation PR unless the PR has its own; newer rows win. */
+export function byItem(rows: readonly ItemWorkflow[]): Map<string, WorkflowView> {
+  const own = new Map<string, WorkflowView>(), viaIssue = new Map<string, WorkflowView>();
+  for (const w of rows) {
+    own.set(ref(w.repo, w.number), viewOf(w));
+    if (w.kind === "issue" && w.prNumber !== null) viaIssue.set(ref(w.repo, w.prNumber), viewOf(w));
   }
-  const holds = new Map<string, { by: string | null; at: string | null }>();
-  for (const w of stopped) holds.set(ref(w.repo, w.number), { by: w.stoppedBy, at: w.stoppedAt });
-  return { questions, holds };
+  for (const [k, v] of viaIssue) if (!own.has(k)) own.set(k, v);
+  return own;
 }
 
-/** The pass's rows and what they change in the stored ones. */
-export async function statusDiffOf(db: Db, p: StatusPassInput): Promise<{ rows: ItemStatusRow[]; diff: StatusDiff }> {
-  const held = p.inputs.filter((i) => i.ended === "stopped").map((i) => ({ repo: i.repo, number: i.number }));
-  const [stored, { questions, holds }] = await db.together(() => Promise.all([p.stored ? Promise.resolve(p.stored) : loadItemStatus(db), loadAskedHeld(db, held)]));
-  const rows = deriveAll(p.inputs, {
+/**
+ * The live workflows, the latest ended one of each held or backlogged item (an issue's under its PR too) and the items' work
+ * leases. 4 statements in one wave.
+ */
+export async function loadStatusFacts(db: Db, parked: readonly { repo: string; number: number }[]): Promise<{ workflows: Map<string, WorkflowView>; ended: Map<string, WorkflowView>; leases: Map<string, number> }> {
+  const states = ["stopped", "backlog"] as const;
+  const [live, own, ofPr, leases] = await db.together(() => Promise.all([
+    listWorkflows(db, { live: true }),
+    parked.length ? listWorkflows(db, { refs: [...parked], states: [...states] }) : Promise.resolve([]),
+    parked.length ? listWorkflows(db, { prs: [...parked], states: [...states] }) : Promise.resolve([]),
+    loadItemLeases(db),
+  ]));
+  return { workflows: byItem(live), ended: byItem([...own, ...ofPr].sort((a, b) => a.id - b.id)), leases };
+}
+
+const BACKLOG_STATES = new Set(["backlog", "held-backlog"]);
+
+/** The pass's rows, what they change in the stored ones, and the queued jobs for work no item has due. */
+export async function statusDiffOf(db: Db, p: StatusPassInput): Promise<{ rows: ItemStatusRow[]; diff: StatusDiff; staleJobs: StaleJob[] }> {
+  const parked = p.inputs.filter((i) => i.ended === "stopped" || i.ended === "backlog" || BACKLOG_STATES.has(i.planState) || i.itemState === "held-backlog").map((i) => ({ repo: i.repo, number: i.number }));
+  const [stored, facts] = await db.together(() => Promise.all([p.stored ? Promise.resolve(p.stored) : loadItemStatus(db), loadStatusFacts(db, parked)]));
+  const { rows, staleJobs } = deriveAll(p.inputs, {
     jobs: p.jobs, kindsOfStep: p.kindsOfStep, stepsOfKind: p.stepsOfKind, stepMaxMs: (s) => stepMaxMin(s) * 60_000,
-    ...(p.lanes ? { lanes: p.lanes } : {}), ...(p.notes ? { notes: p.notes } : {}), questions, holds,
+    ...(p.lanes ? { lanes: p.lanes } : {}), ...(p.gates ? { gates: p.gates } : {}), ...facts,
   }, stored, p.nowMs);
-  return { rows, diff: diffItemStatus(rows, stored) };
+  return { rows, diff: diffItemStatus(rows, stored, new Date(p.nowMs).toISOString()), staleJobs };
 }

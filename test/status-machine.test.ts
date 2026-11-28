@@ -1,27 +1,31 @@
-// The item state machine (src/core/status), on the random pull requests and items of the invariants test: every plan row derives to
-// a declared state, a due action nothing carries becomes a fault once its limit has passed, and a re-check that a suppression holds
-// back runs again after its limit. Set INVARIANT_SEED to replay a failing run.
+// The item state machine (src/core/status), on the random pull requests and items of the invariants test and on the cases a review
+// reproduced: every open item has exactly one label over a declared state, started work never reads as not started, a violation is a
+// flag beside the state, deadlines only move an item to a state whose owner can end its condition, and a re-check that a
+// suppression holds back runs again after its limit. Set INVARIANT_SEED to replay a failing run.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decideItem } from "../src/core/decide-item.ts";
 import { decidePr } from "../src/core/decide.ts";
 import { planRows } from "../src/core/plan-cache.ts";
 import type { PlanSet } from "../src/core/plan-set.ts";
-import { deriveAll, isBackground, NO_EXECUTOR_MS, STEP_OF, type Executors, type JobRef, type StateInput } from "../src/core/status/derive.ts";
-import { isTerminal, STATE_KINDS, STATES } from "../src/core/status/states.ts";
+import { deriveAll, isBackground, STEP_OF, type Executors, type JobRef, type PrevRow, type StateInput, type StatusRow, type WorkflowView } from "../src/core/status/derive.ts";
+import { byItem } from "../src/core/status/pass.ts";
+import { allowedMove, deadlineTarget, isParked, isTerminal, LABELS, labelOf, NO_HOLDER_MS, ONS, STATE_KINDS, STATES, EXTERNAL_KINDS, type DeadlineCtx } from "../src/core/status/states.ts";
+import { diffItemStatus } from "../src/data/planner/status.ts";
 import { STEP_KINDS } from "../src/runner/autopilot.ts";
 import { closedUntil, CLOSED_WAIT_MS } from "../src/workflow/advance.ts";
 import { closedChain, questionAt } from "../src/workflow/quiet.ts";
-import type { ItemWorkflow } from "../src/workflow/types.ts";
+import { RULE_STARTER, type ItemWorkflow } from "../src/workflow/types.ts";
 import { pingDue } from "../src/prstatus/ping.ts";
 import { factsOf, prng, randomPrRows, rnd } from "./random-pr.ts";
 import { randomItem } from "./random-item.ts";
 import { prFacts } from "./world.ts";
 
 const CASES = Number(process.env.INVARIANT_CASES ?? 2000);
-const ex = (jobs: JobRef[] = []): Executors => ({ jobs, ...STEP_KINDS, stepMaxMs: () => 60 * 60_000 });
+const ex = (jobs: JobRef[] = [], more: Partial<Executors> = {}): Executors => ({ jobs, ...STEP_KINDS, stepMaxMs: () => 60 * 60_000, ...more });
+const prevOf = (r: StatusRow): Map<string, PrevRow> => new Map([[`${r.repo}#${r.number}`, r]]);
 
-test("every random plan row derives to a declared state, and a due action nothing carries past its limit derives to a fault", () => {
+test("every random open item has one label over a declared state, started work never reads as not started, and a due action nothing holds is flagged past its limit", () => {
   const seed = process.env.INVARIANT_SEED ? Number(process.env.INVARIANT_SEED) : (Date.now() & 0x7fffffff);
   const x = rnd(prng(seed));
   let stalls = 0, carried = 0;
@@ -31,32 +35,131 @@ test("every random plan row derives to a declared state, and a due action nothin
     const set = { prs: [{ facts: pr, plan: decidePr(pr) }], items: [{ facts: item, plan: decideItem(item) }] } as unknown as PlanSet;
     const inputs: StateInput[] = [];
     planRows(set, new Date(pr.now).toISOString(), inputs);
-    const rows = deriveAll(inputs, ex(), new Map(), pr.now);
+    const { rows } = deriveAll(inputs, ex(), new Map(), pr.now);
     const where = `INVARIANT_SEED=${seed} case ${i}`;
-    for (const r of rows) {
-      assert.ok(STATE_KINDS.includes(r.state), `${where}: ${r.state} is not a declared state`);
-      assert.notEqual(r.invariant, "I1", `${where}: ${r.repo}#${r.number} derives to no state: ${r.detail}`);
-      const def = STATES[r.state];
-      assert.equal(r.deadlineAt === null, isTerminal(r.state) || "parked" in def, `${where}: ${r.state} has ${r.deadlineAt ? "a" : "no"} deadline`);
-    }
-    // The same rows an hour into the condition: a due action nothing names a holder for is a stall; a running job of its step carries it.
+    assert.equal(rows.length, inputs.length, `${where}: a row for every item`);
     for (const [n, r] of rows.entries()) {
-      if (r.state !== "queued" || r.resource !== "planner") continue;
-      const later = pr.now + 2 * NO_EXECUTOR_MS;
-      const [stall] = deriveAll([inputs[n]!], ex(), new Map([[`${r.repo}#${r.number}`, { key: r.key, since: r.since }]]), later);
-      assert.deepEqual([stall!.state, stall!.invariant], ["fault", "I3"], `${where}: ${r.repo}#${r.number} ${r.detail}`);
+      assert.ok(STATE_KINDS.includes(r.state), `${where}: ${r.state} is not a declared state`);
+      assert.ok(LABELS.includes(r.label) && r.label === labelOf(r.state, r.on), `${where}: ${r.state} reads ${r.label}`);
+      const started = inputs[n]!.workflow !== null;
+      assert.ok(!(started && r.state === "unpicked"), `${where}: ${r.repo}#${r.number} is started work that reads Not started (${r.detail})`);
+      assert.equal(r.deadlineAt === null, isTerminal(r.state) || isParked(r.state), `${where}: ${r.state} has ${r.deadlineAt ? "a" : "no"} deadline`);
+      if (r.state === "fault") assert.ok(started, `${where}: ${r.repo}#${r.number} nobody started is Stalled: ${r.flagDetail}`);
+    }
+    // The same rows an hour into the condition: queued work nothing holds is flagged beside its state; a running job of the item carries it.
+    for (const [n, r] of rows.entries()) {
+      if (r.state !== "queued" || r.on !== "none" || r.holder !== null) continue;
+      const later = pr.now + 2 * NO_HOLDER_MS;
+      const { rows: [stall] } = deriveAll([inputs[n]!], ex(), prevOf(r), later);
+      assert.equal(stall!.state, "queued", `${where}: the flag leaves the state`);
+      assert.ok(stall!.flags?.split(",").includes("I3"), `${where}: ${r.repo}#${r.number} ${r.detail}`);
       stalls++;
-      // The action the row is about: the first main one that may run, else the triage step that may.
       const free = inputs[n]!.actions.filter((a) => !a.refused && STEP_OF[a.kind] === r.step);
       const due = free.find((a) => !isBackground(a.kind)) ?? free[0];
       if (!due) continue;
       const job: JobRef = { id: 9, step: STEP_KINDS.stepsOfKind(due.kind)[0]!, state: "running", repo: r.repo, number: r.number, startedAt: new Date(later - 60_000).toISOString(), requestedAt: null };
-      const [run] = deriveAll([inputs[n]!], ex([job]), new Map(), later);
+      const { rows: [run] } = deriveAll([inputs[n]!], ex([job]), new Map(), later);
       assert.deepEqual([run!.state, run!.executorId], ["running", 9], `${where}: ${r.repo}#${r.number} with job ${job.step}`);
       carried++;
     }
   }
   assert.ok(stalls > 0 && carried > 0, `the cases reached stalls (${stalls}) and carried actions (${carried})`);
+});
+
+test("a deadline moves an item only to a state whose owner can end the condition, and to a move the table allows", () => {
+  const ctxs: DeadlineCtx[] = [];
+  for (const started of [true, false]) for (const on of [...ONS, null]) for (const external of [...EXTERNAL_KINDS, null]) for (const untilMs of [null, 0]) ctxs.push({ started, on, external, untilMs, stepMaxMs: null });
+  for (const state of STATE_KINDS) for (const c of ctxs) {
+    const to = deadlineTarget(state, c);
+    if (to === null) continue;
+    assert.ok(allowedMove(state, to), `${state} -> ${to} is not in the table`);
+    // Capacity, timers, breakers and GitHub's data are AutoCraft's to end; a question needs a started item whose maintainers judge.
+    if (to === "asking" && state !== "asking") assert.ok(c.started && state === "external" && c.external === "ci", `${state} (${JSON.stringify(c)}) becomes a question`);
+  }
+  assert.equal(STATES.author.deadline, null, "waiting for the author has no timer");
+});
+
+const NOW = Date.parse("2026-11-28T12:00:00Z");
+const at = (ms: number) => new Date(ms).toISOString();
+const base: StateInput = {
+  repo: "r", number: 1, kind: "pr", gh: "OPEN", planState: "waiting-ci", itemState: "classified", hasPr: true, head: "h1", actions: [],
+  wait: null, waitKind: null, waitCode: null, waitUntil: null, workflow: null, ended: null, train: false, openPr: null,
+};
+const wf = (o: Partial<NonNullable<StateInput["workflow"]>> = {}) => ({ state: "running", startedBy: "mira", approvedBy: null, approved: false, waitsForAuthor: false, ...o });
+const view = (o: Partial<WorkflowView> = {}): WorkflowView => ({ state: "running", startedBy: "mira", approvedBy: null, takenBy: null, recAt: null, ask: null, stoppedBy: null, stoppedAt: null, ...o });
+const one = (i: StateInput, e: Executors = ex(), prev = new Map<string, PrevRow>(), ms = NOW): StatusRow => deriveAll([i], e, prev, ms).rows[0]!;
+const job = (o: Partial<JobRef>): JobRef => ({ id: 5, step: "opus-review", state: "queued", repo: "r", number: 1, startedAt: null, requestedAt: at(NOW - 60_000), ...o });
+
+test("the cases the review reproduced derive to the state that says what moves the item", () => {
+  // A: a PR that waits for CI keeps that wait while triage runs beside it; L: an unstarted issue with triage due is not started.
+  const a = one({ ...base, actions: [{ kind: "dupes" }], wait: "CI", waitKind: "system", waitCode: "ci" });
+  assert.deepEqual([a.state, a.external, a.background], ["external", "ci", "triage"]);
+  const l = one({ ...base, kind: "issue", hasPr: false, head: null, planState: "new", itemState: "new", actions: [{ kind: "classify" }] });
+  assert.deepEqual([l.label, l.background], ["Not started", "triage"]);
+
+  // B: a row the automatic merge rule stopped for a person needs an answer any maintainer gives; nobody is named, it is found with the filter.
+  const b = one({ ...base, planState: "needs-decision", workflow: wf({ state: "recommending", startedBy: RULE_STARTER }) }, ex([], { workflows: new Map([["r#1", view({ state: "recommending", startedBy: RULE_STARTER, recAt: at(NOW - 3600_000) })]]) }));
+  assert.deepEqual([b.label, b.owner, b.who, b.delivered, b.flags], ["Needs answer", "maintainers", null, "filter", null]);
+  assert.equal(b.since, at(NOW - 3600_000), "since the question was asked");
+
+  // C: started work the review stopped is a question to come (flagged once the workflow pass has not opened it); started work with
+  // nothing due and nothing awaited is Stalled; neither reads Not started.
+  const c = one({ ...base, planState: "opus-hold", workflow: wf() }, ex(), new Map(), NOW);
+  assert.deepEqual([c.label, c.delivered], ["Needs answer", "line"]);
+  assert.ok(one({ ...base, planState: "opus-hold", workflow: wf() }, ex(), prevOf(c), NOW + 3600_000).flags?.includes("I4"));
+  assert.equal(one({ ...base, planState: "not-started", workflow: wf() }).label, "Stalled");
+
+  // D: work that alternates between a queued job and a backoff keeps its step's clock, so its progress deadline passes.
+  const review = { ...base, planState: "not-reviewed", actions: [{ kind: "review" as const }] };
+  const d0 = one(review, ex([job({ requestedAt: at(NOW - 3600_000) })]));
+  assert.deepEqual([d0.on, d0.holder, d0.since], ["capacity", "job:5", at(NOW - 3600_000)]);
+  const d1 = one(review, ex([], { gates: { "opus-review": { why: "failed 2 times in a row", kind: "timer", until: NOW + 3 * 3600_000 } } }), prevOf(d0), NOW + 2 * 3600_000);
+  assert.deepEqual([d1.on, d1.holder], ["timer", `until:${at(NOW + 3 * 3600_000)}`]);
+  const d2 = one(review, ex([job({ id: 6, requestedAt: at(NOW + 4 * 3600_000) })]), prevOf(d1), NOW + 50 * 3600_000);
+  assert.equal(d2.stepSince, d0.since, "the step's clock runs across the alternation");
+  assert.ok(Date.parse(d2.progressAt!) < NOW + 50 * 3600_000, "past its progress deadline");
+
+  // E: a question with a stale queued job stays a question, with the job flagged beside it; E2: a repo switched off holds, it does not fault.
+  const e = one({ ...base, planState: "needs-decision", workflow: wf({ state: "recommending" }) }, ex([job({ requestedAt: at(NOW - 2 * 3600_000) })], { workflows: new Map([["r#1", view({ state: "recommending" })]]) }));
+  assert.deepEqual([e.state, e.delivered, e.flags], ["asking", "inbox", "I6"]);
+  const e2 = one({ ...review, actions: [{ kind: "review", refused: "pipeline-off" }] }, ex([job({ requestedAt: at(NOW - 2 * 3600_000) })]));
+  assert.deepEqual([e2.state, e2.scope, e2.flags], ["held", "repo", null]);
+
+  // F: a repo's running job that does not name the item holds the step; one that holds the item's work lease carries it.
+  const repoJob = job({ id: 9, state: "running", number: null, startedAt: at(NOW - 9 * 3600_000), requestedAt: null });
+  const f = one(review, ex([repoJob]));
+  assert.deepEqual([f.state, f.on, f.holder], ["queued", "capacity", "job:9"]);
+  assert.deepEqual([one(review, ex([repoJob], { leases: new Map([["r#1", 9]]) })).state], ["running"]);
+
+  // H: an unstarted draft, and an unstarted PR whose CI its author must fix, are not started: nobody asked the author.
+  assert.equal(one({ ...base, planState: "draft" }).label, "Not started");
+  assert.equal(one({ ...base, planState: "ci-failed", wait: "x", waitKind: "contributor", waitCode: "ci-contributor" }).label, "Not started");
+
+  // J: a timed retry names its end and is no stall; M: the gap between reviews is a timer, not another item.
+  const jRow = one({ ...base, planState: "ready", wait: "x", waitKind: "system", waitCode: "followups", waitUntil: NOW + 3600_000, workflow: wf({ approved: true }) }, ex(), new Map([["r#1", { key: "queued|followups|timer||||", since: at(NOW - 40 * 60_000), label: "Working", step: "followups", head: "h1", stepSince: null }]]));
+  assert.deepEqual([jRow.on, jRow.holder, jRow.flags], ["timer", `until:${at(NOW + 3600_000)}`, null]);
+  const m = one({ ...base, planState: "review-stale", wait: "next review after 14:00", waitKind: "system", waitCode: "review-hold", waitUntil: NOW + 7200_000 });
+  assert.deepEqual([m.state, m.on], ["queued", "timer"]);
+
+  // K: a held PR still in a building batch is carried by the batch.
+  assert.deepEqual([one({ ...base, ended: "stopped", train: true }).executor], ["car"]);
+
+  // Waiting for the author: only with the ask posted, with no deadline; an unposted ask is ours to post.
+  const asked = { ...base, workflow: wf({ waitsForAuthor: true }), wait: "the author's push", waitKind: "contributor" as const, waitCode: "author-ask" as const };
+  const w = one(asked, ex([], { workflows: new Map([["r#1", view({ state: "waiting", ask: { at: at(NOW - 86_400_000), posted: true, unsent: null } })]]) }));
+  assert.deepEqual([w.label, w.deadlineAt, w.since], ["Waiting for author", null, at(NOW - 86_400_000)]);
+  assert.equal(one(asked, ex([], { workflows: new Map([["r#1", view({ state: "waiting", ask: { at: at(NOW), posted: false, unsent: "the pipeline is off" } })]]) })).label, "Working");
+});
+
+test("an issue's hold names the PR that implements it, and the state changes the table does not allow are counted", () => {
+  const issue = { id: 3, repo: "r", number: 7, kind: "issue", prNumber: 1, state: "stopped", startedBy: "mira", approvedBy: null, takenBy: null, recAt: null, stoppedBy: "mira", stoppedAt: at(NOW), blockerParams: null } as unknown as ItemWorkflow;
+  const ended = byItem([issue]);
+  const held = one({ ...base, ended: "stopped" }, ex([], { ended }));
+  assert.deepEqual([held.state, held.who, held.flags], ["held", "mira", null]);
+
+  const stored = new Map([["r#1", { ...held, state: "merged", label: "Merged" }], ["r#2", { ...held, number: 2, state: "queued", label: "Working" }]]);
+  const d = diffItemStatus([held, { ...held, number: 2 }], stored, at(NOW));
+  assert.deepEqual(d.moves.map((x) => [x.from, x.to, x.allowed]).sort(), [["merged", "held", false], ["queued", "held", true]]);
 });
 
 test("a refused merge and a question that closed by itself are re-checked once their limit has passed, and the question that comes back pings nobody again", () => {

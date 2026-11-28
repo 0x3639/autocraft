@@ -2380,26 +2380,44 @@ CREATE TABLE IF NOT EXISTS liveness_items (
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 -- The item state machine (src/core/status): one row per item of the plan cache, derived by the planner beside item_plans in shadow;
--- nothing decides on it yet. `key` names the condition `since` counts from (a fault keeps the `since` of the state it was found in);
--- `deadline_at` is when the state must have moved, null for parked and terminal states.
+-- nothing decides on it yet. `label` is what a person reads, `state` the machine state under it. `key` names the condition `since`
+-- counts from; `deadline_at` is when the state must have moved, `progress_at` when the Working step (due since `step_since` at
+-- `head`) must have finished; both null for parked and terminal states.
 CREATE TABLE IF NOT EXISTS item_status (
   repo TEXT NOT NULL, number INTEGER NOT NULL,
   kind TEXT NOT NULL,                 -- pr | issue
+  head TEXT,
   state TEXT NOT NULL,                -- src/core/status/states.ts STATE_KINDS
-  step TEXT, resource TEXT, external TEXT,
-  executor_kind TEXT, executor_id INTEGER, -- the job that carries a running or queued step
+  label TEXT NOT NULL,                -- src/core/status/states.ts LABELS
+  step TEXT,
+  on_class TEXT, holder TEXT,         -- queued: capacity | timer | breaker | none, and a reference to what holds it (job:<id>, until:<time>, wait:<code>, ...)
+  executor TEXT, executor_id INTEGER, -- running: job | call | car | leg, and its id when it has one
+  external TEXT, external_ref TEXT,   -- external: ci | github-data | item, and the item waited for
+  scope TEXT,                         -- held: item | repo | step | instance
   owner TEXT,                         -- who acts next: autocraft | external | author | maintainers | holder
-  who TEXT,                           -- asking: the logins asked, comma-separated; held: who held it
+  who TEXT,                           -- held, backlog: who set it; asking: the logins the question names, when any
+  delivered TEXT,                     -- asking: inbox | filter | line
   wait_code TEXT,
-  invariant TEXT,                     -- a fault: the invariant that failed (src/core/status/derive.ts INVARIANTS)
-  detail TEXT,                        -- the wait or refusal in words, or a fault's evidence
+  flags TEXT, flag_detail TEXT,       -- invariants that failed beside the state (src/core/status/derive.ts INVARIANTS), and their evidence
+  detail TEXT,                        -- the wait or refusal in words
   background TEXT,                    -- triage or bookkeeping that runs beside the main state
   key TEXT NOT NULL,
   since TEXT NOT NULL,
+  step_since TEXT,
   deadline_at TEXT,
+  progress_at TEXT,
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS item_status_state ON item_status(state, since);
+-- The state changes the planner saw per day (src/data/planner/status.ts diffItemStatus): `allowed` 0 for a move the state table does not
+-- allow (src/core/status/states.ts allowedMove), with the last item seen making it.
+CREATE TABLE IF NOT EXISTS item_status_moves (
+  day TEXT NOT NULL, from_state TEXT NOT NULL, to_state TEXT NOT NULL,
+  allowed INTEGER NOT NULL,
+  n INTEGER NOT NULL,
+  last_ref TEXT NOT NULL, last_at TEXT NOT NULL,
+  PRIMARY KEY (day, from_state, to_state)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS job_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   job_id INTEGER NOT NULL,

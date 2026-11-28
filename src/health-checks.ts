@@ -306,15 +306,21 @@ async function stepStalledChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
 }
 
 /**
- * The item states the planner derives in shadow: items whose state broke an invariant (faults) and items past their state's deadline.
- * A warning while nothing decides on the states; `autocraft-server status faults` lists them.
+ * The item states the planner derives in shadow: items that derive to no state (Stalled), items with an invariant flag beside their
+ * state, Working items past their state's or their step's deadline (Delayed), open tracked items with no row, and state changes the
+ * table does not allow. A warning while nothing decides on the states; `autocraft-server status faults` lists them.
  */
 async function itemStatusCheck({ f }: CheckCtx): Promise<Check[]> {
   const s = f.itemStatus;
-  if (s.faults === 0 && s.overdue === 0) return [ok("item-status", "/items", { of: s.rows })];
-  const parts = [s.faults ? `${s.faults} item${s.faults === 1 ? " is" : "s are"} in a fault state` : null, s.overdue ? `${s.overdue} ${s.overdue === 1 ? "is" : "are"} past their state's deadline` : null].filter(Boolean);
-  const since = [s.oldestFault, s.oldestOverdue].filter((x): x is string => x !== null).sort()[0] ?? null;
-  return [{ id: "item-status", state: "warn", text: `Item states (shadow): ${parts.join("; ")}`, brief: "Some items have no known way forward", since, count: s.faults + s.overdue, of: s.rows, to: "/items" }];
+  const n = s.stalled + s.flagged + s.delayed + s.missing + s.disallowed;
+  if (n === 0) return [ok("item-status", "/items", { of: s.rows })];
+  const count = (k: number, one: string, many: string) => (k ? `${k} ${k === 1 ? one : many}` : null);
+  const parts = [
+    count(s.stalled, "item is stalled", "items are stalled"), count(s.flagged, "item breaks an invariant", "items break an invariant"),
+    count(s.delayed, "item is delayed", "items are delayed"), count(s.missing, "open item has no state", "open items have no state"),
+    count(s.disallowed, "state change is not in the table", "state changes are not in the table"),
+  ].filter(Boolean);
+  return [{ id: "item-status", state: "warn", text: `Item states (shadow): ${parts.join("; ")}`, brief: "Some items have no known way forward", since: s.oldest, count: n, of: s.rows, to: "/items" }];
 }
 
 /** Open items that nothing will move and nobody is asked about (fail), or that have not changed for days (warn). Read from the result the runner stores after planner passes. */

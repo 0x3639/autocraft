@@ -138,7 +138,9 @@ export function planRows(plans: PlanSet, plannedAt: string = new Date().toISOStr
     const work = actions.some((a) => isWork(a) && !a.refused);
     const hold = f.outsideHold ?? pr?.facts.outsideHold;
     const wait: RowWait = hold ? { wait: holdWait(hold), waitKind: "system", waitCode: "outside-hold" } : work ? NO_WAIT : waitOfPlan(pr?.plan.wait != null ? pr.plan : item);
-    status?.push(statusInputOf({ item: f, itemState: item.state, pr: pr?.facts ?? null, planState: pr ? pr.plan.state : item.state }, actions, wait));
+    // The status reads the plan's own wait: work that may run, triage included, does not make the item stop waiting for it.
+    const planWait = waitOfPlan(pr?.plan.wait != null ? pr.plan : item);
+    status?.push(statusInputOf({ item: f, itemState: item.state, pr: pr?.facts ?? null, planState: pr ? pr.plan.state : item.state }, actions, hold ? wait : planWait));
     rows.push({
       repo: f.repo, number: f.number, kind: f.kind, head: pr?.facts.head ?? null, state: pr ? pr.plan.state : item.state, item_state: item.state,
       actions: JSON.stringify(actions), wait: wait.wait, reasons: JSON.stringify(pr?.plan.reasons ?? []), note: pr?.plan.note ?? null,

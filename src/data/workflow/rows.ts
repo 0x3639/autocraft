@@ -199,13 +199,14 @@ export async function loadWorkflowFacts(db: Db, keys: KeySource, o: { nowMs?: nu
 
 /** Filter loader ordered by id. An empty list in any filter matches nothing. */
 export async function listWorkflows(db: Db, f: WorkflowFilter = {}): Promise<ItemWorkflow[]> {
-  if (f.ids?.length === 0 || f.refs?.length === 0 || f.repos?.length === 0 || f.states?.length === 0 || f.logins?.length === 0 || f.storedBlockers?.length === 0) return [];
+  if (f.ids?.length === 0 || f.refs?.length === 0 || f.prs?.length === 0 || f.repos?.length === 0 || f.states?.length === 0 || f.logins?.length === 0 || f.storedBlockers?.length === 0) return [];
   const q = queryDb(db);
   const rows = await q.all((q.k as any).selectFrom("main.item_workflows as w").selectAll("w")
     .$if(!!f.ids, (b: any) => b.where(kx.inList(db, "w.id", f.ids!, "bigint")))
     .$if(f.live !== undefined, (b: any) => b.where("w.state", f.live ? "in" : "not in", LIVE_STATES))
     .$if(!!f.repos, (b: any) => b.where(kx.inList(db, "w.repo", f.repos!)))
     .$if(!!f.refs, (b: any) => b.where(kx.refIn(db, "w", pairs(f.refs!))))
+    .$if(!!f.prs, (b: any) => b.where(kx.tupleIn(db, ["w.repo", "w.pr_number"], f.prs!.map((r) => [r.repo, r.number] as const), ["text", "bigint"])))
     .$if(!!f.states, (b: any) => b.where(kx.inList(db, "w.state", f.states!)))
     .$if(!!f.logins, (b: any) => b.where((eb: any) => eb.or([loginIn(db, eb, "w.started_by", f.logins!, "ls"), loginIn(db, eb, "w.approved_by", f.logins!, "la")])))
     .$if(f.approved !== undefined, (b: any) => b.where("w.approved_by", f.approved ? "is not" : "is", null))

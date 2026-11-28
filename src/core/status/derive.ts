@@ -1,34 +1,51 @@
-// Each item's state (states.ts) derived from the planner's pass: the stored plan row's due actions and wait, and the executors that
-// carry them (queued and running jobs, the pass's proposals, the lanes' blocks and the steps' gate notes). Pure. The invariants of
-// the state machine are checked here as well: a violation makes the item `fault` with the invariant and its evidence.
+// Each item's state (states.ts) derived from the planner's pass: the plan's due actions and own wait, and the executors that carry
+// them (queued and running jobs with the items they name, the pass's proposals, the work leases, the lanes' blocks and the steps'
+// gate holds, all as structured values). Pure. The invariants are checked here as well: a violation is a flag beside the item's
+// state, with its evidence; only an item that derives to no state is `fault`.
 import { needsQuestion, refusalWho, type RefusalCode, type WaitCode, type Who } from "../codes.ts";
 import type { ActionKind, EndedWorkflow, WaitKind } from "../plan.ts";
 import { askedLogins } from "../../workflow/asked.ts";
 import { RULE_STARTER } from "../../workflow/types.ts";
-import { deadlineOf, STATES, type ExternalKind, type Owner, type Resource, type StateKind, type Step } from "./states.ts";
+import {
+  deadlineOf, labelOf, NO_HOLDER_MS, PROGRESS_AUTO_MS, PROGRESS_STARTED_MS, STATES,
+  type Executor, type ExternalKind, type HoldScope, type Label, type On, type Owner, type StateKind, type Step,
+} from "./states.ts";
 
 /** An action as the plan row stores it: its kind and the code of the refusal that holds it. */
 export type DueAction = { kind: ActionKind; refused?: RefusalCode };
 
-/** What the derivation reads of one item: its plan row and a few facts the row leaves out. */
+/** What the derivation reads of one item: its plans and a few facts the plan row leaves out. */
 export type StateInput = {
   repo: string; number: number; kind: "pr" | "issue";
   gh: "OPEN" | "MERGED" | "CLOSED";
   /** The PR's plan state, else the item's. `hasPr`: the row has a PR plan (an issue, or a PR outside the PR facts, has none). */
   planState: string; itemState: string | null; hasPr: boolean;
+  head: string | null;
   actions: readonly DueAction[];
-  wait: string | null; waitKind: WaitKind | null; waitCode: WaitCode | null;
+  /** The plan's own wait, kept also when some action may run; `waitUntil`: when a timed wait ends (ms), when the facts hold it. */
+  wait: string | null; waitKind: WaitKind | null; waitCode: WaitCode | null; waitUntil: number | null;
   /** The live maintainer workflow; null when none is live. */
   workflow: { state: string; startedBy: string; approvedBy: string | null; approved: boolean; waitsForAuthor: boolean } | null;
   ended: EndedWorkflow | null;
   /** In a merge batch that is building or checking, or our own integration PR. */
   train: boolean;
+  /** An issue's open PR. */
+  openPr: number | null;
 };
 
-/** A queued or running job, or a job the pass proposes (`proposed`, id 0). */
-export type JobRef = { id: number; step: string; state: "queued" | "running" | "proposed"; repo: string | null; number: number | null; startedAt: string | null; requestedAt: string | null };
-/** An item in a lane's list of the pass: why the lane's next job will not take it, if it will not. */
-export type LaneMark = { kind: string; blocked: string | null; refusal: string | null };
+/** A queued or running job, or a job the pass proposes (`proposed`, id 0). `refs`: the item numbers a job of the repo names. */
+export type JobRef = { id: number; step: string; state: "queued" | "running" | "proposed"; repo: string | null; number: number | null; refs?: readonly number[]; startedAt: string | null; requestedAt: string | null };
+/** An item in a lane's list of the pass that the lane's next job will not take, and why: outside the scope, a refusal, no Task Runner. */
+export type LaneMark = { kind: string; why: "outside" | "refused" | "capacity"; refusal: string | null; blocked: string };
+/** Why the gate queued no job of a step this pass, as a class: `switch` is a person's (a daily limit of 0), `ci` an external wait. */
+export type GateKind = "capacity" | "timer" | "breaker" | "switch" | "ci" | "none";
+export type GateNote = { why: string; kind: GateKind; until?: number | null };
+/** A workflow as the status reads it: a live one, or the latest ended one that holds or backlogs the item. */
+export type WorkflowView = {
+  state: string; startedBy: string; approvedBy: string | null; takenBy: string | null; recAt: string | null;
+  ask: { at: string; posted: boolean; unsent: string | null } | null;
+  stoppedBy: string | null; stoppedAt: string | null;
+};
 
 export type Executors = {
   jobs: readonly JobRef[];
@@ -38,52 +55,64 @@ export type Executors = {
   stepsOfKind: (kind: string) => readonly string[];
   /** The step's job time limit, ms. */
   stepMaxMs: (step: string) => number;
-  /** The lanes' lists of the pass, by `repo#number`. */
+  /** The job that holds each item's work lease, by `repo#number`. */
+  leases?: ReadonlyMap<string, number>;
+  /** The lanes' marks of the pass, by `repo#number`. */
   lanes?: ReadonlyMap<string, readonly LaneMark[]>;
-  /** The gate's first reason per step for not queueing it this pass. */
-  notes?: Readonly<Record<string, string>>;
-  /** Who each open question goes to, by `repo#number`; without it the workflow's starter and approver are taken. */
-  questions?: ReadonlyMap<string, readonly string[]>;
-  /** Who held each item and when, by `repo#number`. */
-  holds?: ReadonlyMap<string, { by: string | null; at: string | null }>;
+  /** The gate's first hold per step for not queueing it this pass. */
+  gates?: Readonly<Record<string, GateNote>>;
+  /** Live workflows, and an issue's under its PR too, by `repo#number`. */
+  workflows?: ReadonlyMap<string, WorkflowView>;
+  /** The latest ended workflow that holds or backlogs the item, an issue's under its PR too, by `repo#number`. */
+  ended?: ReadonlyMap<string, WorkflowView>;
 };
 
-export type Invariant = "I1" | "I2" | "I3" | "I4" | "I6" | "I7";
+export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I8";
 export const INVARIANTS: Record<Invariant, string> = {
   I1: "every open item derives to a declared state",
-  I2: "running has an executor that is within its time limit",
+  I2: "running work has an executor",
   I3: "queued work names what holds it",
-  I4: "asking has someone it is asked of",
-  I6: "every queued job of an item is for work the item has due",
-  I7: "every hold names who held it and when",
+  I4: "a question is open on the item: in the inbox of its starter and participants, or found with the Items filter",
+  I5: "waiting for the author has the ask posted",
+  I6: "every queued job is for work its item has due",
+  I7: "a hold or backlog names who set it and when",
+  I8: "waiting for another item waits for an open item that moves",
 };
 
-/** One item's state as stored (item_status). `key` names the condition `since` counts from; a fault keeps the `since` of the state it was found in. */
+/** One item's state as stored (item_status). `key` names the condition `since` counts from; `stepSince`: when the Working step first became due at the head. */
 export type StatusRow = {
-  repo: string; number: number; kind: "pr" | "issue";
-  state: StateKind; step: Step | null; resource: Resource | null; external: ExternalKind | null;
-  executorKind: "job" | null; executorId: number | null;
+  repo: string; number: number; kind: "pr" | "issue"; head: string | null;
+  state: StateKind; label: Label; step: Step | null;
+  on: On | null; holder: string | null;
+  executor: Executor | null; executorId: number | null;
+  external: ExternalKind | null; externalRef: string | null;
+  scope: HoldScope | null;
   owner: Owner | null;
-  /** Asking: the logins asked, comma-separated; held: who held it. */
+  /** Held and backlog: who set it; asking: the people the question names, when any (any maintainer with write access may answer). */
   who: string | null;
+  /**
+   * Asking: where the question shows. `inbox`: an open question on the item, in the inbox of the people it names and of whoever wrote
+   * in its conversation; `filter`: an open question nobody started, which the repo's maintainers find with the Items filter; `line`:
+   * only the item's state line, before the workflow pass opens the question.
+   */
+  delivered: "inbox" | "filter" | "line" | null;
   waitCode: string | null;
-  invariant: Invariant | null;
-  /** The wait or refusal in words, or a fault's evidence. */
+  /** The invariants that failed beside the state, comma-separated, and their evidence. */
+  flags: string | null; flagDetail: string | null;
+  /** The wait or refusal in words. */
   detail: string | null;
   /** Triage or bookkeeping that runs beside the main state. */
   background: string | null;
-  key: string; since: string; deadlineAt: string | null;
+  key: string; since: string; stepSince: string | null; deadlineAt: string | null; progressAt: string | null;
 };
+/** What a pass reads of the stored row. */
+export type PrevRow = { key: string; since: string; label: string; step: string | null; head: string | null; stepSince: string | null };
 
 const MIN = 60_000;
-/** A due action nothing carries or holds is a stall once this has passed: planner passes come every few minutes. */
-export const NO_EXECUTOR_MS = 30 * MIN;
-/** A person's wait on a started item with nobody asked: the workflow pass asks within a pass or two. */
-export const NO_QUESTION_MS = 15 * MIN;
+/** A question of a started item that is only on its state line: the workflow pass puts it in the inbox within a pass or two. */
+export const NOT_LISTED_MS = 15 * MIN;
 /** A queued job of an item for work it no longer has due: the job's own start would find nothing. */
 export const STALE_JOB_MS = 15 * MIN;
-/** A per-item job running this many times its step's limit has lost its runner: the runner stops a job past the limit. */
-const LOST_FACTOR = 4;
 
 export const STEP_OF: Record<ActionKind, Step | null> = {
   review: "review", carry: "review", "post-review": "review", "issue-review": "review", "issue-review-post": "review",
@@ -97,31 +126,41 @@ const BACKGROUND: ReadonlySet<ActionKind> = new Set(["classify", "referee", "pri
 export const isBackground = (k: ActionKind): boolean => BACKGROUND.has(k);
 
 type WaitClass =
-  | { to: "asking" } | { to: "author" } | { to: "unpicked" } | { to: "backlog" } | { to: "in-train" }
+  | { to: "asking" } | { to: "author" } | { to: "unpicked" } | { to: "ended" }
+  | { to: "held"; scope: HoldScope } | { to: "car" }
   | { to: "external"; kind: ExternalKind }
-  | { to: "queued"; resource: Resource; step?: Step };
+  | { to: "queued"; on: On; step?: Step }
+  | { to: "running"; executor: Executor; step: Step };
 const ask = { to: "asking" } as const, author = { to: "author" } as const, unpicked = { to: "unpicked" } as const;
 const ext = (kind: ExternalKind): WaitClass => ({ to: "external", kind });
-const q = (resource: Resource, step?: Step): WaitClass => ({ to: "queued", resource, ...(step ? { step } : {}) });
+const q = (on: On, step?: Step): WaitClass => ({ to: "queued", on, ...(step ? { step } : {}) });
+const held = (scope: HoldScope): WaitClass => ({ to: "held", scope });
 
 /** The state each wait or refusal code leads to. A new code fails tsc here. */
 const WAIT: Record<WaitCode, WaitClass> = {
-  "pipeline-off": q("switch"), scope: unpicked, ended: { to: "backlog" }, duplicate: ask, blocked: ask, "not-approved": ask, "unaccepted-head": ask,
-  "not-handed-over": q("planner", "merge"), "actor-gone": ask, "actor-unknown": ext("github"), "box-identity": ext("github"), "request-unnamed": ask,
-  "repo-approval": q("switch"), breaker: q("breaker"), "author-ask": author, untracked: unpicked, unplanned: unpicked, other: ask,
-  answer: ask, "not-started": unpicked, ci: ext("ci"), "mergeable-unknown": ext("mergeable"), "mergeable-stuck": ask, premerge: q("planner", "premerge"),
-  verification: q("pod", "verify"), "verification-failed": ask, "verification-error": ask, "ci-approval": ext("ci"), "ci-approval-failed": ask,
-  batch: { to: "in-train" }, "batch-failed": ask, "changes-requested": ext("github"), "merge-refused": ask, "refusal-retry": ext("mergeable"),
-  "sign-in": ext("github"), "hand-over": q("planner", "merge"), followups: q("planner", "followups"), leg: q("lease", "merge"), "base-off-default": ask,
-  "no-ci": ask, "review-hold": ext("item"), "review-failed": q("backoff", "review"), "review-cap": q("limit", "review"), "fix-contributor": author,
-  "fix-running": q("planner", "fix"), "fix-failed": ask, "conflict-contributor": author, "conflict-person": ext("github"), "conflict-cap": q("limit", "fix"),
-  "ci-contributor": author, "ci-running": ext("ci"), "ci-fix-failed": ask, "ci-own-breakage": ask, "ci-nothing-to-fix": ask, "ask-unsent": q("backoff", "fix"),
-  "ask-failed": ask, lint: q("pod", "fix"), screenshots: ask, revision: q("runner", "implement"), "revision-failed": ask, "implement-question": ask,
-  "implement-stuck": ask, "implement-off": q("switch", "implement"), "implement-ended": ask, "implement-room": q("slot", "implement"),
-  "implement-start-retry": q("backoff", "implement"), "implement-retry": q("backoff", "implement"), "issue-review-retry": q("backoff", "review"),
-  "issue-reporter": author, "open-pr": ext("item"), draft: author, mirror: ext("mirror"), triage: q("runner", "triage"), "open-request": unpicked,
-  "outside-hold": q("limit"),
+  "pipeline-off": held("repo"), scope: unpicked, ended: { to: "ended" }, duplicate: ask, blocked: ask, "not-approved": ask, "unaccepted-head": ask,
+  "not-handed-over": q("none", "merge"), "actor-gone": ask, "actor-unknown": ext("github-data"), "box-identity": held("instance"), "request-unnamed": ask,
+  "repo-approval": held("repo"), breaker: q("breaker"), "author-ask": author, untracked: unpicked, unplanned: unpicked, other: ask,
+  answer: ask, "not-started": unpicked, ci: ext("ci"), "mergeable-unknown": ext("github-data"), "mergeable-stuck": ask, premerge: q("timer", "premerge"),
+  verification: q("capacity", "verify"), "verification-failed": ask, "verification-error": ask, "ci-approval": ext("ci"), "ci-approval-failed": ask,
+  batch: { to: "car" }, "batch-failed": ask, "changes-requested": ask, "merge-refused": ask, "refusal-retry": ext("github-data"),
+  "sign-in": ask, "hand-over": q("none", "merge"), followups: q("timer", "followups"), leg: { to: "running", executor: "leg", step: "merge" }, "base-off-default": ask,
+  "no-ci": ask, "review-hold": q("timer", "review"), "review-failed": q("timer", "review"), "review-cap": q("timer", "review"), "fix-contributor": author,
+  "fix-running": q("none", "review"), "fix-failed": ask, "conflict-contributor": author, "conflict-person": author, "conflict-cap": q("timer", "fix"),
+  "ci-contributor": author, "ci-running": ext("ci"), "ci-fix-failed": ask, "ci-own-breakage": ask, "ci-nothing-to-fix": ask, "ask-unsent": q("timer", "fix"),
+  "ask-failed": ask, lint: q("capacity", "fix"), screenshots: ask, revision: q("capacity", "implement"), "revision-failed": ask, "implement-question": ask,
+  "implement-stuck": ask, "implement-off": held("step"), "implement-ended": ask, "implement-room": q("capacity", "implement"),
+  "implement-start-retry": q("timer", "implement"), "implement-retry": q("timer", "implement"), "issue-review-retry": q("timer", "review"),
+  "issue-reporter": author, "open-pr": ext("item"), draft: author, mirror: ext("github-data"), triage: q("capacity", "triage"), "open-request": unpicked,
+  "outside-hold": q("timer"),
 };
+/**
+ * Waits on the author that need no ask of AutoCraft's on record: the step that sets them posts its comment (fix-up, conflict, CI fix,
+ * the issue's reporter ask), or the author already knows (their own draft, a conflict only they resolve).
+ */
+const AUTHOR_TOLD: ReadonlySet<WaitCode> = new Set(["fix-contributor", "conflict-contributor", "ci-contributor", "issue-reporter", "draft", "conflict-person"]);
+/** Plan states where the review stopped the automatic path for a person: on started work, a question the workflow pass opens. */
+const REVIEW_STOPS: ReadonlySet<string> = new Set(["opus-hold", "opus-close"]);
 
 /** The class of a wait, with who it is on: a contributor's wait is the author's; a person's wait that needs a question is a question. */
 function classOf(code: WaitCode | null, who: Who | null, approved: boolean): WaitClass | null {
@@ -131,170 +170,235 @@ function classOf(code: WaitCode | null, who: Who | null, approved: boolean): Wai
   return WAIT[code];
 }
 
-/** Plan states nobody picked: the repo's pipeline is off, nobody started it, or the review stopped the automatic path. */
-const UNPICKED_STATES: ReadonlySet<string> = new Set(["out-of-scope", "not-started", "opus-close", "opus-hold"]);
 const BACKLOG_STATES: ReadonlySet<string> = new Set(["backlog", "held-backlog"]);
-
-/** The gate's note for a step, as the resource that holds it. */
-function noteResource(why: string): Resource {
-  if (/^paused|pipeline is (off|draining)|switched off/i.test(why)) return "switch";
-  if (/limit|cap\b/i.test(why)) return "limit";
-  if (/^failed \d+ time/.test(why)) return "backoff";
-  if (/Task Runner/i.test(why)) return "runner";
-  if (/breaker/i.test(why)) return "breaker";
-  return "planner";
-}
+const ASKING: ReadonlySet<string> = new Set(["recommending", "blocked"]);
+const GATE_ON: Record<Exclude<GateKind, "switch" | "ci">, On> = { capacity: "capacity", timer: "timer", breaker: "breaker", none: "none" };
 
 /** The jobs of the pass, indexed once. */
-export type ExecIndex = Executors & { byRef: Map<string, JobRef[]>; byRepo: Map<string, JobRef[]>; global: JobRef[] };
+export type ExecIndex = Executors & { byRef: Map<string, JobRef[]>; byRepo: Map<string, JobRef[]>; global: JobRef[]; byId: Map<number, JobRef> };
 export function indexExecutors(ex: Executors): ExecIndex {
-  const byRef = new Map<string, JobRef[]>(), byRepo = new Map<string, JobRef[]>(), global: JobRef[] = [];
+  const byRef = new Map<string, JobRef[]>(), byRepo = new Map<string, JobRef[]>(), global: JobRef[] = [], byId = new Map<number, JobRef>();
   const push = (m: Map<string, JobRef[]>, k: string, j: JobRef) => { const l = m.get(k); if (l) l.push(j); else m.set(k, [j]); };
   for (const j of ex.jobs) {
+    if (j.id) byId.set(j.id, j);
     if (j.repo === null) global.push(j);
     else if (j.number === null) push(byRepo, j.repo, j);
     else push(byRef, `${j.repo}#${j.number}`, j);
   }
-  return { ...ex, byRef, byRepo, global };
+  return { ...ex, byRef, byRepo, global, byId };
 }
 
 const RANK = { running: 0, queued: 1, proposed: 2 } as const;
-/** The job that carries the item's action: its own job first, then its repo's, then one across repos; running before queued before proposed. */
-function carrier(ex: ExecIndex, ref: string, repo: string, kind: string): JobRef | null {
-  const fits = (j: JobRef) => ex.kindsOfStep(j.step).includes(kind);
-  const all = [...(ex.byRef.get(ref) ?? []), ...(ex.byRepo.get(repo) ?? []), ...ex.global].filter(fits);
-  return all.sort((a, b) => RANK[a.state] - RANK[b.state])[0] ?? null;
-}
+const first = (l: JobRef[]): JobRef | null => l.sort((a, b) => RANK[a.state] - RANK[b.state])[0] ?? null;
 
-type Core = Omit<StatusRow, "repo" | "number" | "kind" | "key" | "since" | "deadlineAt" | "owner"> & { started: boolean };
-const core = (state: StateKind, o: Partial<Core> & { started: boolean }): Core =>
-  ({ state, step: null, resource: null, external: null, executorKind: null, executorId: null, who: null, waitCode: null, invariant: null, detail: null, background: null, ...o });
+/**
+ * The job that carries the item's action: a job of the item, or a job of its repo or of no repo that names it (its refs, or the
+ * work lease it holds on the item). `other`: a job of the step that does not name the item; it holds the step meanwhile.
+ */
+function carrier(ex: ExecIndex, i: StateInput, fits: (j: JobRef) => boolean): { job: JobRef | null; other: JobRef | null } {
+  const ref = `${i.repo}#${i.number}`, lease = ex.leases?.get(ref);
+  const wide = [...(ex.byRepo.get(i.repo) ?? []), ...ex.global].filter(fits);
+  const names = (j: JobRef) => (j.id !== 0 && j.id === lease) || !!j.refs?.includes(i.number);
+  return { job: first([...(ex.byRef.get(ref) ?? []).filter(fits), ...wide.filter(names)]), other: first(wide.filter((j) => !names(j))) };
+}
+const fitsKind = (ex: ExecIndex, kind: string) => (j: JobRef) => ex.kindsOfStep(j.step).includes(kind);
+const fitsStep = (ex: ExecIndex, step: Step) => (j: JobRef) => ex.kindsOfStep(j.step).some((k) => STEP_OF[k as ActionKind] === step);
+
+type Core = Omit<StatusRow, "repo" | "number" | "kind" | "head" | "label" | "key" | "since" | "stepSince" | "deadlineAt" | "progressAt" | "owner" | "flags" | "flagDetail">
+  & { started: boolean; live: boolean; untilMs: number | null; evidenceAt: string | null; flag: { invariant: Invariant; detail: string } | null };
+type Base = { started: boolean; live: boolean; background: string | null };
+const core = (state: StateKind, o: Partial<Core> & Base): Core => ({
+  state, step: null, on: null, holder: null, executor: null, executorId: null, external: null, externalRef: null, scope: null, who: null, delivered: null,
+  waitCode: null, detail: null, untilMs: null, evidenceAt: null, flag: null, ...o,
+});
+const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** The state before the invariants that need time are applied: what the plan and the executors say now. */
 function classify(i: StateInput, ex: ExecIndex): Core {
   const ref = `${i.repo}#${i.number}`;
-  const wf = i.workflow, started = wf !== null, approved = !!wf?.approved;
+  const wf = i.workflow, view = ex.workflows?.get(ref);
+  const live = wf !== null;
+  // A person started or approved it: not a row the automatic merge rule started that nobody took over.
+  const started = live && (wf.startedBy !== RULE_STARTER || wf.approvedBy !== null || !!view?.takenBy);
   const background = i.actions.filter((a) => BACKGROUND.has(a.kind) && !a.refused).map((a) => STEP_OF[a.kind] ?? a.kind)[0] ?? null;
-  const base = { started, background };
+  const base: Base = { started, live, background };
   if (i.gh === "MERGED") return core("merged", base);
   if (i.gh === "CLOSED") return core("closed", base);
-  if (i.ended === "backlog" || BACKLOG_STATES.has(i.planState) || i.itemState === "held-backlog") return core("backlog", base);
+  if (i.ended === "backlog" || BACKLOG_STATES.has(i.planState) || i.itemState === "held-backlog") {
+    const e = ex.ended?.get(ref);
+    return core("backlog", { ...base, who: e?.stoppedBy ?? null, evidenceAt: e?.stoppedAt ?? null, ...(ex.ended && (!e?.stoppedBy || !e.stoppedAt) ? { flag: { invariant: "I7", detail: "in backlog, and nothing names who put it there or when" } } : {}) });
+  }
+  // A car that is building or checking may still merge the PR, also once it is held.
+  if (i.train) return core("running", { ...base, step: "merge", executor: "car", detail: i.ended === "stopped" ? "in a merge batch; held, and the batch may still merge it" : "in a merge batch" });
   if (i.ended === "stopped") {
-    const h = ex.holds?.get(ref);
-    if (ex.holds && (!h?.by || !h.at)) return core("fault", { ...base, invariant: "I7", detail: "held, and the hold names nobody or no time" });
-    return core("held", { ...base, who: h?.by ?? null, detail: h?.at ? `held since ${h.at}` : null });
+    const e = ex.ended?.get(ref);
+    return core("held", { ...base, scope: "item", who: e?.stoppedBy ?? null, evidenceAt: e?.stoppedAt ?? null, ...(ex.ended && (!e?.stoppedBy || !e.stoppedAt) ? { flag: { invariant: "I7", detail: "held, and the hold names nobody or no time" } } : {}) });
   }
-  if (wf && (wf.state === "recommending" || wf.state === "blocked")) {
-    // The loaded questions name everyone asked; without them, the workflow's starter and approver.
-    const to = ex.questions ? ex.questions.get(ref) ?? [] : askedLogins({ startedBy: wf.startedBy, approvedBy: wf.approvedBy });
-    // A row the automatic merge rule started and nobody took over asks nobody by design: it is back with the items nobody picked.
-    if (to.length === 0 && wf.startedBy === RULE_STARTER) return core("unpicked", { ...base, detail: "the automatic merge rule stopped for a person; nobody took it over" });
-    return core("asking", { ...base, who: to.join(","), waitCode: i.waitCode, detail: i.wait });
+  if (wf && ASKING.has(wf.state)) return asking(i, ex, base, null, i.waitCode, true);
+  if (wf?.waitsForAuthor) {
+    const a = view?.ask;
+    if (a && !a.posted) return core("queued", { ...base, step: "fix", on: "timer", holder: "author-ask", detail: `the ask to the author is not posted yet: ${a.unsent ?? "-"}` });
+    return core("author", { ...base, detail: i.wait, evidenceAt: a?.at ?? null, ...(ex.workflows && !a ? { flag: { invariant: "I5", detail: "waits for the author, and no ask to them is on record" } } : {}) });
   }
-  if (wf?.waitsForAuthor) return core("author", { ...base, detail: i.wait });
-  if (i.train) return core("in-train", { ...base, step: "merge" });
 
   const main = i.actions.filter((a) => !BACKGROUND.has(a.kind));
   const free = main.find((a) => !a.refused);
   if (free) return dueState(i, ex, free.kind, base);
   if (main.length) {
     const r = main[0]!.refused!;
-    return fromClass(i, ex, classOf(r, refusalWho(r), approved), base, STEP_OF[main[0]!.kind], r);
+    return fromClass(i, ex, classOf(r, refusalWho(r), !!wf?.approved), base, STEP_OF[main[0]!.kind], r);
   }
-  if (i.wait !== null) return fromClass(i, ex, classOf(i.waitCode, i.waitKind, approved), base, null, i.waitCode);
-  const tri = i.actions.find((a) => BACKGROUND.has(a.kind) && STEP_OF[a.kind] === "triage" && !a.refused);
-  if (UNPICKED_STATES.has(i.planState) && !started) return core("unpicked", base);
-  if (i.planState === "draft") return core("author", base);
-  if (tri) return dueState(i, ex, tri.kind, { ...base, background: null });
-  if (UNPICKED_STATES.has(i.planState)) return core("unpicked", base);
-  // An item with no PR plan that nobody started and that has nothing due: triaged, and in the pool of items a person picks from.
-  if (!i.hasPr && !started) return core("unpicked", base);
-  return core("fault", { ...base, invariant: "I1", detail: `plan state ${i.planState}${i.itemState ? `/${i.itemState}` : ""}: nothing is due and nothing is awaited` });
+  if (i.wait !== null) return fromClass(i, ex, classOf(i.waitCode, i.waitKind, !!wf?.approved), base, null, i.waitCode);
+  if (live && REVIEW_STOPS.has(i.planState) && !runningJobOf(ex, i)) return asking(i, ex, base, "review", null, false);
+  if (live && i.planState === "draft" && !runningJobOf(ex, i)) return core("author", { ...base, detail: "a draft" });
+  return idle(i, ex, base, `plan state ${i.planState}${i.itemState ? `/${i.itemState}` : ""}: nothing is due and nothing is awaited`);
+}
+
+/** Nothing main is due and nothing awaited: a job of the item still running carries it; else an item nobody started, or a stall. */
+function idle(i: StateInput, ex: ExecIndex, base: Base, why: string, detail: string | null = null): Core {
+  const job = runningJobOf(ex, i);
+  if (job) return core("running", { ...base, step: stepOfJob(ex, job), executor: "job", executorId: job.id, detail: job.step, evidenceAt: job.startedAt });
+  if (!base.live) return core("unpicked", { ...base, detail: detail ?? (i.planState === "draft" ? "a draft" : null) });
+  return core("fault", { ...base, flag: { invariant: "I1", detail: why }, detail });
+}
+
+const runningJobOf = (ex: ExecIndex, i: StateInput): JobRef | null => {
+  const { job } = carrier(ex, i, (j) => j.state === "running" && ex.kindsOfStep(j.step).some((k) => !BACKGROUND.has(k as ActionKind)));
+  return job?.state === "running" ? job : null;
+};
+const stepOfJob = (ex: ExecIndex, j: JobRef): Step | null => ex.kindsOfStep(j.step).map((k) => STEP_OF[k as ActionKind]).find((s) => s !== null && s !== "triage") ?? null;
+
+/** `open`: the live workflow is in a state that asks (an open question on the item). */
+function asking(i: StateInput, ex: ExecIndex, base: Base, step: Step | null, code: WaitCode | null, open: boolean): Core {
+  const view = ex.workflows?.get(`${i.repo}#${i.number}`);
+  // The question is the repo's: any maintainer with write access may answer it. `who` keeps the people it names, when any.
+  const named = view ? askedLogins(view) : i.workflow ? askedLogins(i.workflow) : [];
+  const listed = open || (!!view && ASKING.has(view.state));
+  const delivered = !listed ? "line" : named.length ? "inbox" : "filter";
+  return core("asking", { ...base, step, waitCode: code, detail: i.wait, who: named.length ? named.join(",") : null, delivered, evidenceAt: listed ? view?.recAt ?? null : null });
 }
 
 /** A due action that may run: the job that carries it, or what holds it back. */
-function dueState(i: StateInput, ex: ExecIndex, kind: ActionKind, base: { started: boolean; background: string | null }): Core {
+function dueState(i: StateInput, ex: ExecIndex, kind: ActionKind, base: Base): Core {
   const ref = `${i.repo}#${i.number}`, step = STEP_OF[kind];
-  const job = carrier(ex, ref, i.repo, kind);
-  if (job?.state === "running") return core("running", { ...base, step, executorKind: "job", executorId: job.id, detail: job.step });
-  if (job) return core("queued", { ...base, step, resource: "runner", executorKind: job.state === "queued" ? "job" : null, executorId: job.state === "queued" ? job.id : null, detail: job.state === "proposed" ? `${job.step} proposed this pass` : job.step });
-  const mark = ex.lanes?.get(ref)?.find((m) => m.kind === kind && m.blocked !== null);
-  if (mark) {
-    if (/outside the pipeline scope/.test(mark.blocked!)) return core("unpicked", { ...base, detail: mark.blocked });
-    if (mark.refusal) return fromClass(i, ex, classOf(mark.refusal as WaitCode, refusalWho(mark.refusal as RefusalCode), !!i.workflow?.approved), base, step, mark.refusal as WaitCode);
-    return core("queued", { ...base, step, resource: "runner", detail: mark.blocked });
+  const { job, other } = carrier(ex, i, fitsKind(ex, kind));
+  if (job?.state === "running") return core("running", { ...base, step, executor: "job", executorId: job.id, detail: job.step, evidenceAt: job.startedAt });
+  if (job?.state === "queued") return core("queued", { ...base, step, on: "capacity", holder: `job:${job.id}`, detail: `${job.step} queued`, evidenceAt: job.requestedAt });
+  if (job) return core("queued", { ...base, step, on: "none", holder: `proposed:${job.step}`, detail: `${job.step} proposed this pass` });
+  const mark = ex.lanes?.get(ref)?.find((m) => m.kind === kind);
+  if (mark?.why === "outside") return base.live ? core("queued", { ...base, step, on: "none", detail: mark.blocked }) : core("unpicked", { ...base, detail: mark.blocked });
+  if (mark?.why === "refused" && mark.refusal) return fromClass(i, ex, classOf(mark.refusal as WaitCode, refusalWho(mark.refusal as RefusalCode), !!i.workflow?.approved), base, step, mark.refusal as WaitCode);
+  if (mark?.why === "capacity") return core("queued", { ...base, step, on: "capacity", holder: "takers", detail: mark.blocked });
+  if (other) return core("queued", { ...base, step, on: "capacity", holder: `job:${other.id}`, detail: `${other.step} job ${other.id || "proposed"} of the repo is ${other.state}; a later one takes it` });
+  const gate = ex.stepsOfKind(kind).map((s) => ex.gates?.[s]).find((n) => n !== undefined);
+  if (gate) {
+    if (gate.kind === "switch") return core("held", { ...base, step, scope: "step", detail: gate.why });
+    if (gate.kind === "ci") return core("external", { ...base, step, external: "ci", detail: gate.why });
+    const until = gate.until ?? null;
+    return core("queued", { ...base, step, on: GATE_ON[gate.kind], holder: gate.kind === "none" ? null : until !== null ? `until:${iso(until)}` : `step:${ex.stepsOfKind(kind)[0]}`, untilMs: until, detail: gate.why });
   }
-  const note = ex.stepsOfKind(kind).map((s) => ex.notes?.[s]).find((n) => n !== undefined);
-  if (note !== undefined) return core("queued", { ...base, step, resource: noteResource(note), detail: note });
-  return core("queued", { ...base, step, resource: "planner", detail: `${kind} due; no job proposed this pass` });
+  return core("queued", { ...base, step, on: "none", detail: `${kind} due; no job proposed this pass` });
 }
 
-function fromClass(i: StateInput, ex: ExecIndex, c: WaitClass | null, base: { started: boolean; background: string | null }, step: Step | null, code: WaitCode | null): Core {
+function fromClass(i: StateInput, ex: ExecIndex, c: WaitClass | null, base: Base, step: Step | null, code: WaitCode | null): Core {
   const o = { ...base, waitCode: code, detail: i.wait };
-  if (c === null) return core("fault", { ...o, invariant: "I1", detail: `wait ${code ?? "-"} of kind ${i.waitKind ?? "-"} maps to no state` });
+  if (c === null) return core("fault", { ...o, flag: { invariant: "I1", detail: `wait ${code ?? "-"} of kind ${i.waitKind ?? "-"} maps to no state` } });
   switch (c.to) {
-    case "asking": {
-      if (!i.workflow) return core("unpicked", o);
-      const to = ex.questions?.get(`${i.repo}#${i.number}`) ?? [];
-      return core("asking", { ...o, step, who: to.join(",") });
+    // A person's wait of an item with no live workflow asks nobody: nobody started it, and any maintainer may.
+    case "asking": return base.live ? asking(i, ex, o, step, code, false) : idle(i, ex, o, "", i.wait);
+    case "author": {
+      if (!base.live) return idle(i, ex, o, "", i.wait);
+      const posted = code !== null && AUTHOR_TOLD.has(code);
+      return core("author", { ...o, step, ...(posted ? {} : { flag: { invariant: "I5", detail: `waits for the author (${code ?? "-"}), and no ask to them is on record` } }) });
     }
-    case "author": return core("author", { ...o, step });
-    case "unpicked": return core("unpicked", o);
-    case "backlog": return core("backlog", o);
-    case "in-train": return core("in-train", { ...o, step: "merge" });
-    case "external": return core("external", { ...o, step, external: c.kind });
+    case "unpicked": return base.live ? core("fault", { ...o, flag: { invariant: "I1", detail: `started work the plan treats as not started (${code ?? "-"})` } }) : idle(i, ex, o, "", i.wait);
+    case "ended": return base.live ? asking(i, ex, o, step, code, false) : idle(i, ex, o, "", "its last workflow ended");
+    case "held": return core("held", { ...o, step, scope: c.scope });
+    case "car": return core("running", { ...o, step: "merge", executor: "car" });
+    case "running": return core("running", { ...o, step: c.step, executor: c.executor });
+    case "external": return core("external", { ...o, step, external: c.kind, externalRef: c.kind === "item" && i.openPr !== null ? `${i.repo}#${i.openPr}` : null });
     case "queued": {
       const s = c.step ?? step;
-      // Work of ours the wait says is going on: a job of the item carries it when one is live.
-      const job = s ? [...(ex.byRef.get(`${i.repo}#${i.number}`) ?? [])].find((j) => j.state === "running" && ex.kindsOfStep(j.step).some((k) => STEP_OF[k as ActionKind] === s)) : undefined;
-      if (job) return core("running", { ...o, step: s, executorKind: "job", executorId: job.id });
-      return core("queued", { ...o, step: s, resource: c.resource });
+      // Work of ours the wait says is going on: a job that names the item carries it when one runs.
+      const { job } = s ? carrier(ex, i, (j) => j.state === "running" && fitsStep(ex, s)(j)) : { job: null };
+      if (job) return core("running", { ...o, step: s, executor: "job", executorId: job.id, evidenceAt: job.startedAt });
+      const until = c.on === "timer" ? i.waitUntil : null;
+      const holder = c.on === "none" ? null : until !== null ? `until:${iso(until)}` : `wait:${code ?? "-"}`;
+      return core("queued", { ...o, step: s, on: c.on, holder, untilMs: until });
     }
   }
 }
 
-/** The stored row's fields `since` is carried across passes by: the same state, step, holder and (running) executor. */
-const keyOf = (c: Core): string => [c.state, c.step ?? "", c.resource ?? "", c.external ?? "", c.state === "running" ? `${c.executorKind}:${c.executorId}` : "", c.invariant ?? ""].join("|");
+/** The stored row's fields `since` is carried across passes by: the same state, step, holder class and (running) executor. */
+const keyOf = (c: Core): string => [c.state, c.step ?? "", c.on ?? "", c.external ?? "", c.scope ?? "", c.state === "running" ? `${c.executor}:${c.executorId ?? ""}` : ""].join("|");
 
-const iso = (ms: number): string => new Date(ms).toISOString();
-
-/** The item's row: its state, `since` carried from `prev` while the key holds, its deadline, and the invariants checked on it. */
-export function deriveStatus(i: StateInput, ex: ExecIndex, prev: Pick<StatusRow, "key" | "since"> | undefined, nowMs: number): StatusRow {
+/** The item's row: its state, `since` from the evidence or carried from `prev` while the key holds, its deadlines, and the invariants checked on it. */
+export function deriveStatus(i: StateInput, ex: ExecIndex, prev: PrevRow | undefined, nowMs: number): StatusRow {
   const c = classify(i, ex);
   const key = keyOf(c);
-  const ref = `${i.repo}#${i.number}`;
-  let since = prev?.key === key ? prev.since : iso(nowMs);
-  const job = c.executorId !== null ? ex.byRef.get(ref)?.find((j) => j.id === c.executorId) ?? [...(ex.byRepo.get(i.repo) ?? []), ...ex.global].find((j) => j.id === c.executorId) : undefined;
-  if (c.state === "running" && job?.startedAt) since = job.startedAt;
-  const age = nowMs - Date.parse(since);
+  const since = c.evidenceAt ?? (prev?.key === key ? prev.since : iso(nowMs));
+  const label = labelOf(c.state, c.on);
+  const job = c.executor === "job" && c.executorId !== null ? ex.byId.get(c.executorId) : undefined;
   const stepMaxMs = job ? ex.stepMaxMs(job.step) : null;
-  let fault: { invariant: Invariant; detail: string } | null = null;
-  if (c.state === "queued" && c.resource === "planner" && c.executorId === null && age > NO_EXECUTOR_MS) fault = { invariant: "I3", detail: `${c.step} due since ${since}; no job, call or block names it (${c.detail ?? "-"})` };
-  else if (c.state === "asking" && !c.who && age > NO_QUESTION_MS) fault = { invariant: "I4", detail: `a person must act since ${since} and nobody is asked: ${c.detail ?? c.waitCode ?? "-"}` };
-  else if (c.state === "running" && job && job.number !== null && stepMaxMs !== null && age > LOST_FACTOR * stepMaxMs) fault = { invariant: "I2", detail: `job ${job.id} (${job.step}) running since ${since}, past ${LOST_FACTOR} times its limit` };
-  if (!fault) {
-    // A queued job of this item for work it does not have due: its start finds nothing, and it holds the item's lane meanwhile.
-    const due = new Set(i.actions.filter((a) => !a.refused).map((a) => a.kind as string));
-    const stale = (ex.byRef.get(ref) ?? []).find((j) => j.state === "queued" && j.requestedAt !== null && nowMs - Date.parse(j.requestedAt) > STALE_JOB_MS
-      && ex.kindsOfStep(j.step).length > 0 && !ex.kindsOfStep(j.step).some((k) => due.has(k)));
-    if (stale) fault = { invariant: "I6", detail: `job ${stale.id} (${stale.step}) queued since ${stale.requestedAt} for work the item does not have due (it is ${c.state})` };
-  }
-  const state: StateKind = fault ? "fault" : c.state;
-  const def = STATES[state];
+  const age = nowMs - Date.parse(since);
+  const flags: { invariant: Invariant; detail: string }[] = c.flag ? [c.flag] : [];
+  if (c.state === "running" && c.executor === null) flags.push({ invariant: "I2", detail: `${c.step ?? "-"} runs with no executor` });
+  if (c.state === "queued" && c.on === "none" && c.holder === null && age > NO_HOLDER_MS) flags.push({ invariant: "I3", detail: `${c.step} due since ${since}; no job, call, block or timer names it (${c.detail ?? "-"})` });
+  if (c.state === "asking" && c.delivered === "line" && age > NOT_LISTED_MS) flags.push({ invariant: "I4", detail: `a maintainer must decide since ${since} and no question is open on the item: ${c.detail ?? c.waitCode ?? "-"}` });
+  const working = label === "Working";
+  // The progress clock counts from when the step first became due at this head, across the resources it alternated between.
+  const stepSince = working ? (prev?.label === "Working" && prev.step === c.step && prev.head === i.head && prev.stepSince ? (prev.stepSince < since ? prev.stepSince : since) : since) : null;
+  const def = STATES[c.state];
   const owner = "terminal" in def ? null : def.owner;
-  const deadline = deadlineOf(state, { started: c.started, resource: c.resource, external: c.external, stepMaxMs }, Date.parse(since));
+  const deadline = deadlineOf(c.state, { started: c.started, on: c.on, external: c.external, untilMs: c.untilMs, stepMaxMs }, Date.parse(since));
+  const progress = stepSince === null ? null : Date.parse(stepSince) + (c.started ? PROGRESS_STARTED_MS : PROGRESS_AUTO_MS);
   return {
-    repo: i.repo, number: i.number, kind: i.kind, state, step: c.step, resource: c.resource, external: c.external, executorKind: c.executorKind, executorId: c.executorId,
-    owner, who: c.who, waitCode: c.waitCode, invariant: fault?.invariant ?? c.invariant, detail: fault?.detail ?? c.detail, background: c.background,
-    key, since, deadlineAt: deadline === null ? null : iso(deadline),
+    repo: i.repo, number: i.number, kind: i.kind, head: i.head, state: c.state, label, step: c.step, on: c.on, holder: c.holder,
+    executor: c.executor, executorId: c.executorId, external: c.external, externalRef: c.externalRef, scope: c.scope, owner, who: c.who, delivered: c.delivered,
+    waitCode: c.waitCode, flags: flags.length ? flags.map((f) => f.invariant).join(",") : null, flagDetail: flags.length ? flags.map((f) => f.detail).join("; ") : null,
+    detail: c.detail, background: c.background, key, since, stepSince, deadlineAt: deadline === null ? null : iso(deadline), progressAt: progress === null ? null : iso(progress),
   };
 }
 
-/** Every item's row; `prev` holds the stored rows by `repo#number`. */
-export function deriveAll(inputs: readonly StateInput[], ex: Executors, prev: ReadonlyMap<string, Pick<StatusRow, "key" | "since">>, nowMs: number): StatusRow[] {
+const addFlag = (r: StatusRow, invariant: Invariant, detail: string): void => {
+  r.flags = r.flags ? `${r.flags},${invariant}` : invariant;
+  r.flagDetail = r.flagDetail ? `${r.flagDetail}; ${detail}` : detail;
+};
+
+/** A queued per-item job of the pass that no item has due work for, also an item that is not in the pass any more (by job, invariant I6). */
+export type StaleJob = { id: number; step: string; ref: string; requestedAt: string };
+
+/** Every item's row, and the queued jobs for work no item has due; `prev` holds the stored rows by `repo#number`. */
+export function deriveAll(inputs: readonly StateInput[], ex: Executors, prev: ReadonlyMap<string, PrevRow>, nowMs: number): { rows: StatusRow[]; staleJobs: StaleJob[] } {
   const idx = indexExecutors(ex);
-  return inputs.map((i) => deriveStatus(i, idx, prev.get(`${i.repo}#${i.number}`), nowMs));
+  const rows = inputs.map((i) => deriveStatus(i, idx, prev.get(`${i.repo}#${i.number}`), nowMs));
+  const byRef = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r]));
+  const inputOf = new Map(inputs.map((i) => [`${i.repo}#${i.number}`, i]));
+  for (const r of rows) {
+    if (r.state !== "external" || r.external !== "item") continue;
+    const other = r.externalRef ? byRef.get(r.externalRef) : undefined;
+    if (!r.externalRef) addFlag(r, "I8", "waits for another item and names none");
+    else if (other && (other.state === "merged" || other.state === "closed" || other.state === "unpicked" || other.state === "held" || other.state === "backlog" || other.state === "author"))
+      addFlag(r, "I8", `waits for ${r.externalRef}, which is ${other.label}`);
+  }
+  // From the job: a refused action is still due (a switched-off repo refuses it, it does not take it away).
+  const staleJobs: StaleJob[] = [];
+  for (const [ref, jobs] of idx.byRef) {
+    const i = inputOf.get(ref);
+    const due = new Set((i?.actions ?? []).map((a) => a.kind as string));
+    for (const j of jobs) {
+      if (j.state !== "queued" || j.requestedAt === null || nowMs - Date.parse(j.requestedAt) <= STALE_JOB_MS) continue;
+      const kinds = idx.kindsOfStep(j.step);
+      if (!kinds.length || (i && kinds.some((k) => due.has(k)))) continue;
+      if (i?.gh !== undefined && i.gh !== "OPEN") continue;
+      staleJobs.push({ id: j.id, step: j.step, ref, requestedAt: j.requestedAt });
+      const r = byRef.get(ref);
+      if (r) addFlag(r, "I6", `job ${j.id} (${j.step}) queued since ${j.requestedAt} for work the item does not have due`);
+    }
+  }
+  return { rows, staleJobs };
 }
 
-/** Past its deadline at `nowMs`; faults count apart. */
-export const overdue = (r: Pick<StatusRow, "state" | "deadlineAt">, nowMs: number): boolean => r.state !== "fault" && r.deadlineAt !== null && Date.parse(r.deadlineAt) < nowMs;
+/** A Working row past its state's deadline or its progress deadline at `nowMs`. */
+export const delayed = (r: { label: string; deadlineAt: string | null; progressAt: string | null }, nowMs: number): boolean =>
+  r.label === "Working" && ((r.deadlineAt !== null && Date.parse(r.deadlineAt) < nowMs) || (r.progressAt !== null && Date.parse(r.progressAt) < nowMs));
