@@ -598,8 +598,9 @@ After every planner pass the runner checks each live workflow (state `running`) 
 
 | Idle for | What happens |
 |---|---|
-| 2 passes in a row and 5 minutes | The runner logs it and re-plans from scratch: a full planner pass, with the job fingerprints of the item's repo dropped. |
+| 2 passes in a row and 5 minutes | The runner logs it and re-plans from scratch: a full planner pass, with the job fingerprints that could hold it back dropped (the item's own, and the repo jobs' of the lanes that work its due actions). |
 | A pass after the re-plan | The item or batch is stalled: one `stall` audit row with the plan facts and the last job that handled it; the item's status line reads "Stalled: no step can run and nothing it waits for is known (since hh:mm UTC)"; the `stalls` health check fails with the count and the oldest. |
+| 2 passes and 5 minutes again, within an hour of its re-plan | The re-plan's work handled nothing for it: it is stalled, as above, and not re-planned again. An item or batch is re-planned at most once an hour. |
 | Something moves it again | The stall clears by itself. |
 
 With the pipeline switch off nothing counts as stalled. `autocraft-server stalls` lists what is stalled, since when, the last thing that happened and the plan facts; `autocraft-server workflow status <repo>` shows each workflow's status line. A stall is a bug: the plan of a started item names a step or a wait by construction (`src/core/decide.ts` `NO_STEP`, checked by `test/invariants.test.ts`).

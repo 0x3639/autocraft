@@ -6,15 +6,17 @@
 // reason). A due action alone does not count: an action that never becomes a job is the stall this guards against.
 //
 // An item or batch that shows none for STALL_PASSES passes in a row and STALL_GRACE_MS is re-planned from scratch (a full pass, with
-// its repo's job fingerprints dropped, so stale incremental state or an "unchanged since a job that handled nothing" record cannot
-// hide it). Still idle in a pass after that, it is stalled: the status line says so, the health checks count it, and one audit row
-// records it with the plan facts. It clears as soon as something moves it again. A stall is a bug of AutoCraft's own.
+// the job fingerprints that could hold it back dropped, so stale incremental state or an "unchanged since a job that handled nothing"
+// record cannot hide it). Still idle in a pass after that, it is stalled: the status line says so, the health checks count it, and
+// one audit row records it with the plan facts. It is re-planned at most once per REPLAN_EVERY_MS: idle again for the threshold within
+// that time (the re-plan's job handled nothing for it), it is stalled, not re-planned again. It clears as soon as something moves it
+// again. A stall is a bug of AutoCraft's own.
 import type { WaitCode } from "../core/codes.ts";
 import { isWork } from "../core/assignment.ts";
 import type { Action, WaitKind } from "../core/plan.ts";
 import type { PlanSet } from "../core/plan-set.ts";
 import type { StallRecord } from "../data/jobs/types.ts";
-import { dropRepoFps, loadItemJobTrail, loadStalls, saveStalls } from "../data/jobs/index.ts";
+import { dropItemFps, loadItemJobTrail, loadStalls, saveStalls } from "../data/jobs/index.ts";
 import { addAudit } from "../data/control/index.ts";
 import { bulkWrites } from "../core/plan-changes.ts";
 import { loadActiveBatches } from "../data/merge/index.ts";
@@ -32,6 +34,8 @@ import { t } from "../i18n/index.ts";
  */
 export const STALL_PASSES = 2;
 export const STALL_GRACE_MS = 5 * 60_000;
+/** Decision: one re-plan per item or batch per hour. A re-plan runs a full pass and the jobs of the lanes that work it again. */
+export const REPLAN_EVERY_MS = 60 * 60_000;
 
 /** Steps whose repo jobs work the repo's merge batches (src/runner/autopilot.ts merge lane): they count for batches, not for an item outside one. */
 const BATCH_STEPS: ReadonlySet<string> = new Set(["merge", "checks"]);
@@ -75,8 +79,14 @@ export type StallInput = {
   failing: ReadonlySet<number>;
 };
 
-/** One workflow or batch that nothing moved in the pass. */
-export type Idle = { key: string; kind: "item" | "batch"; repo: string; number: number | null; workflowId: number | null; batchId: number | null; detail: string };
+/**
+ * One workflow or batch that nothing moved in the pass. `fps`: what a re-plan drops of its repo's job fingerprints, the per-item ones
+ * of its `numbers` and the repo jobs' of the `steps` whose lanes work its due actions.
+ */
+export type Idle = {
+  key: string; kind: "item" | "batch"; repo: string; number: number | null; workflowId: number | null; batchId: number | null; detail: string;
+  fps: { numbers: number[]; steps: string[] };
+};
 
 const refOf = (repo: string, n: number): string => `${repo}#${n}`;
 
@@ -147,6 +157,7 @@ export function idleOf(x: StallInput): Idle[] {
     idleBatches.add(b.id);
     out.push({
       key: `batch:${b.id}`, kind: "batch", repo: b.repo, number: b.prNumber, workflowId: null, batchId: b.id,
+      fps: { numbers: b.prNumber === null ? [] : [b.prNumber], steps: [...BATCH_STEPS] },
       detail: `batch #${b.id} ${b.state}, PR ${b.prNumber === null ? "-" : `#${b.prNumber}`}, members [${b.members.map((m) => `#${m}`).join(", ")}], CI ${pr?.ci ?? "-"}${b.summary ? `, ${b.summary}` : ""}`,
     });
   }
@@ -170,16 +181,22 @@ export function idleOf(x: StallInput): Idle[] {
     });
     if (moves) continue;
     const batch = refs.map((r) => batchOf.get(r)).find((b) => b !== undefined);
+    const due = refs.flatMap((r) => x.plans.get(r)?.actions ?? []);
+    const steps = [...x.stepKinds].filter(([, kinds]) => due.some((k) => kinds.has(k))).map(([step]) => step).sort();
     out.push({
       key: `item:${refs[0]}`, kind: "item", repo: w.repo, number: w.number, workflowId: w.id, batchId: batch?.id ?? null,
+      fps: { numbers: [...new Set([w.number, ...(w.prNumber !== null ? [w.prNumber] : [])])], steps },
       detail: [`workflow ${w.id} at step ${w.step ?? "-"}`, ...refs.map((r) => planText(r, x.plans.get(r))), ...(batch ? [`its merge batch #${batch.id} is stalled`] : [])].join("; "),
     });
   }
   return out;
 }
 
-/** What the runner keeps of each idle workflow or batch between passes. */
-export type Tracked = StallRecord & { passes: number };
+/**
+ * What the runner keeps of each idle workflow or batch between passes, and of each re-planned one for REPLAN_EVERY_MS after its
+ * re-plan also while it moves. `passes`: idle passes in a row, 0 while it moves; `moved`: it moved since its re-plan; `fps` as on Idle.
+ */
+export type Tracked = StallRecord & { passes: number; moved?: boolean; fps?: Idle["fps"] };
 
 export type Tracking = {
   next: Map<string, Tracked>;
@@ -200,27 +217,39 @@ export function trackStalls(prev: ReadonlyMap<string, Tracked>, idle: readonly I
   const iso = new Date(at).toISOString();
   for (const i of idle) {
     const was = prev.get(i.key);
-    const e: Tracked = was
-      ? { ...was, passes: was.passes + 1, detail: i.detail, workflowId: i.workflowId, batchId: i.batchId }
-      : { key: i.key, kind: i.kind, repo: i.repo, number: i.number, workflowId: i.workflowId, batchId: i.batchId, since: iso, replannedAt: null, stalledAt: null, last: null, detail: i.detail, passes: 1 };
-    if (e.replannedAt === null) {
-      if (e.passes >= STALL_PASSES && at - Date.parse(e.since) >= STALL_GRACE_MS) { e.replannedAt = iso; replan.push(e); }
-    } else if (e.stalledAt === null && at > Date.parse(e.replannedAt)) {
+    // Idle again after moving: the threshold counts from now.
+    const e: Tracked = was && was.passes > 0
+      ? { ...was, passes: was.passes + 1, detail: i.detail, workflowId: i.workflowId, batchId: i.batchId, fps: i.fps }
+      : was
+        ? { ...was, since: iso, passes: 1, detail: i.detail, workflowId: i.workflowId, batchId: i.batchId, fps: i.fps }
+        : { key: i.key, kind: i.kind, repo: i.repo, number: i.number, workflowId: i.workflowId, batchId: i.batchId, since: iso, replannedAt: null, stalledAt: null, last: null, detail: i.detail, passes: 1, fps: i.fps };
+    const past = e.passes >= STALL_PASSES && at - Date.parse(e.since) >= STALL_GRACE_MS;
+    // A re-plan's room: none yet, or the last one is an hour old and it moved after it.
+    const mayReplan = e.replannedAt === null || (e.moved === true && at - Date.parse(e.replannedAt) >= REPLAN_EVERY_MS);
+    if (mayReplan) {
+      if (past) { e.replannedAt = iso; e.moved = false; replan.push(e); }
+    } else if (e.stalledAt === null && at > Date.parse(e.replannedAt!) && (!e.moved || past)) {
+      // Still idle in the pass after its re-plan, or idle again for the threshold after the re-plan's work handled nothing for it.
       e.stalledAt = iso;
       e.last = last(i);
       stalled.push(e);
     }
     next.set(i.key, e);
   }
-  for (const [k, e] of prev) if (!next.has(k) && e.stalledAt !== null) cleared.push(e);
+  for (const [k, e] of prev) {
+    if (next.has(k)) continue;
+    if (e.stalledAt !== null) cleared.push(e);
+    // A re-planned entry is kept while it moves, for its next idle spell within the hour.
+    if (e.replannedAt !== null && at - Date.parse(e.replannedAt) < REPLAN_EVERY_MS) next.set(k, { ...e, passes: 0, moved: true, stalledAt: null, last: null });
+  }
   return { next, replan, stalled, cleared };
 }
 
 /** The entries to store: the stalled ones. */
 export const storedStalls = (m: ReadonlyMap<string, Tracked>): StallRecord[] =>
-  [...m.values()].filter((e) => e.stalledAt !== null).map(({ passes: _, ...e }) => e).sort((a, b) => a.since.localeCompare(b.since) || a.key.localeCompare(b.key));
+  [...m.values()].filter((e) => e.stalledAt !== null).map(({ passes: _, moved: _m, fps: _f, ...e }) => e).sort((a, b) => a.since.localeCompare(b.since) || a.key.localeCompare(b.key));
 
-/** Entries as a new runner takes them over from the stored mark: stalled already, so their stall is not recorded again. */
+/** Entries as a new runner takes them over from the stored mark: stalled already, so their stall is not recorded again. Stored entries have no `fps`: a re-plan of one drops none. */
 export const resumedStalls = (stored: readonly StallRecord[]): Map<string, Tracked> => new Map(stored.map((s) => [s.key, { ...s, passes: STALL_PASSES }]));
 
 /** The status line of a stalled workflow, in the reader's words. */
@@ -231,8 +260,8 @@ export const stallLine = (s: Pick<StallRecord, "since">): string =>
 export type GuardState = { tracked: Map<string, Tracked>; stored: string };
 
 /**
- * Runs the guard on one planner pass's idle list: re-plans what has been idle past the threshold (a full pass, the repos' job
- * fingerprints dropped), records each new stall once in the audit with its plan facts and the last thing that happened to it, and
+ * Runs the guard on one planner pass's idle list: re-plans what has been idle past the threshold (a full pass, the job fingerprints
+ * that could hold it back dropped), records each new stall once in the audit with its plan facts and the last thing that happened to it, and
  * stores the stalled entries for the status lines, the health checks and the `stalls` command. Returns the new state, and whether
  * the planner should pass again at once (a re-plan was written).
  */
@@ -250,8 +279,8 @@ export async function guardPass(db: Db, prev: GuardState | undefined, pass: { at
     }
   }
   if (tracking.replan.length) {
-    const repos = [...new Set(tracking.replan.map((e) => e.repo))].sort();
-    await bulkWrites(db, "stall guard", async () => { await dropRepoFps(db, repos); });
+    const items = tracking.replan.map((e) => ({ repo: e.repo, numbers: e.fps?.numbers ?? [], steps: e.fps?.steps ?? [] }));
+    await bulkWrites(db, "stall guard", async () => { await dropItemFps(db, items); });
     for (const e of tracking.replan) log(`stall guard: ${e.key} has had no job, call or named wait since ${e.since.slice(11, 16)} UTC; re-planning from scratch (${e.detail})`);
   }
   if (tracking.stalled.length) {

@@ -220,9 +220,16 @@ export async function loadStalls(db: Db): Promise<StallRecord[]> {
   return stallsOf(r?.value);
 }
 
-/** Deletes every job fingerprint of the repos: a job that handled nothing is no longer held back as unchanged (the stall guard's re-plan). */
-export async function dropRepoFps(db: Db, repos: readonly string[]): Promise<number> {
-  if (!repos.length) return 0;
+/**
+ * Deletes the job fingerprints that could hold an item back as unchanged since a job that handled nothing (the stall guard's re-plan):
+ * the per-item ones of its `numbers` (itemFpStep), and the repo jobs' of the `steps` whose lanes work its due actions.
+ */
+export async function dropItemFps(db: Db, items: readonly { repo: string; numbers: readonly number[]; steps: readonly string[] }[]): Promise<number> {
+  const wanted = items.filter((i) => i.numbers.length || i.steps.length);
+  if (!wanted.length) return 0;
   const q = queryDb(db);
-  return (await q.run(q.k.deleteFrom("lane_state").where("kind", "=", "fp").where(kx.inList(db, "repo", [...repos])))).changes;
+  return (await q.run(q.k.deleteFrom("lane_state").where("kind", "=", "fp").where((eb) => eb.or(wanted.map((i) => eb.and([
+    eb("repo", "=", i.repo),
+    eb.or([...i.numbers.map((n) => kx.like(db, eb.ref("step"), eb.val(`%:pr:${n}`))), ...(i.steps.length ? [kx.inList(db, "step", [...i.steps])] : [])]),
+  ])))))).changes;
 }
