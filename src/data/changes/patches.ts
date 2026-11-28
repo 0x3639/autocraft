@@ -227,3 +227,21 @@ export async function clearSessions(db: Db, rows: SessionClear[]): Promise<numbe
     return n;
   });
 }
+
+/**
+ * Supersedes the fix-up and conflict rows in hold state `state` whose reason starts with `reason` on the repos `which` keeps, so the step runs
+ * again once what held them may have changed (the GitHub App's permissions, the fix sessions switch). Returns the rows changed.
+ */
+export async function clearHolds(db: Db, state: "push-denied" | "too-large" | "skipped", reason: string, which: (repo: string) => boolean): Promise<number> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    let n = 0;
+    for (const table of ["fixups", "conflict_merges"] as const) {
+      const rows = (await q.all((q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "repo", "reason"]).where("state", "=", state)) as { id: number; repo: string; reason: string | null }[])
+        .filter((r) => (r.reason ?? "").startsWith(reason) && which(r.repo));
+      for (const part of kx.chunks(rows.map((r) => r.id)))
+        n += Number((await q.run((q.k as any).updateTable(table).set({ state: "superseded" }).where(kx.inList(db, kx.rowid(table), part, "bigint")))).changes);
+    }
+    return n;
+  });
+}

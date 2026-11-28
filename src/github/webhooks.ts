@@ -13,6 +13,8 @@ import type { Db } from "../db/index.ts";
 import { listItems, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { clearRunDenials } from "../data/merge/index.ts";
+import { clearHolds } from "../data/changes/index.ts";
+import { WORKFLOWS_REASON } from "../fixup/push-error.ts";
 
 export const WEBHOOK_PATH = "/webhooks/github";
 export const WEBHOOK_BODY_LIMIT = 1024 * 1024;
@@ -155,14 +157,17 @@ export async function handleDelivery(db: Db, secret: string | null, headers: { s
 
 /**
  * An `installation` delivery (created, new permissions accepted) or `installation_repositories` (added): the permissions the app has on
- * the account's repos may have changed, so the CI runs the ci-approve step was refused the approval of there are tried again (RUNS_DENIED). Returns how many PRs.
+ * the account's repos may have changed, so the CI runs the ci-approve step was refused the approval of there are tried again (RUNS_DENIED), and so are the fix-up and conflict pushes GitHub refused for changing workflow files. Returns how many PRs had CI runs refused.
  */
 export async function permissionsChanged(db: Db, event: string, payload: unknown): Promise<number> {
   const p = (payload ?? {}) as { action?: unknown; installation?: { account?: { login?: unknown } } };
   const acts = event === "installation" ? ["created", "new_permissions_accepted"] : event === "installation_repositories" ? ["added"] : [];
   const owner = p.installation?.account?.login;
   if (!acts.includes(String(p.action)) || typeof owner !== "string" || !owner) return 0;
-  return await clearRunDenials(db, (repo) => ownerOf(repo).toLowerCase() === owner.toLowerCase());
+  const mine = (repo: string) => ownerOf(repo).toLowerCase() === owner.toLowerCase();
+  // Pushes refused for changing workflow files are tried again too (src/fixup/push-error.ts).
+  await clearHolds(db, "push-denied", WORKFLOWS_REASON, mine);
+  return await clearRunDenials(db, mine);
 }
 
 /** Requests older than this are dropped: the poll has read the item since. */

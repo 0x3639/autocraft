@@ -50,6 +50,8 @@ export type SessionPatch =
   | { kind: "ok"; patch: string; files: string[]; changed: number; changes: string[]; turnId: number; diff: string }
   /** Recorded as today's shapes: refused (the gates refused the change after its undo turn), failed (no change to push). */
   | { kind: "failed" | "refused"; reason: string }
+  /** A failure of AutoCraft's own or the Task Runner's: recorded as `retry`, no try; the fix-up runs again after its backoff. */
+  | { kind: "retry"; reason: string }
   /**
    * Nothing recorded, and the item is no try: another job works the session (runStep left a skip on the session's lease), the
    * workspace is starting or cannot be had now (registry wait FIX_WORKSPACE_WAIT), or its tree is at another head (the lane's planner
@@ -101,7 +103,7 @@ export async function sessionPatch(r: SessionRun, c: FixCandidate, t: SessionFix
       return { kind: "wait", reason: out.reason };
     }
     case "failed":
-      return { kind: "failed", reason: `fix session: ${out.reason}` };
+      return { kind: out.startFailed || out.transient ? "retry" : "failed", reason: `fix session: ${out.reason}` };
     case "report":
       return { kind: "failed", reason: out.report.status === "blocked" ? `the fix session is blocked: ${out.report.blocked_reason ?? out.report.summary}` : `the fix session made no change: ${out.report.summary}` };
     case "empty":

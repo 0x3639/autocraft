@@ -140,7 +140,7 @@ function waitRec(code: WaitCode, f: PrFacts, wait: string | null, o: Asked): Rec
   const skip = code === "answer" || code === "ask-failed" ? withoutFixes(f, o) : null;
   if (skip) return skip;
   if (code === "review-failed") return reviewFailed(o);
-  if (code === "conflict-person") return conflictByHand(parts, merges);
+  if (code === "conflict-person") return conflictByHand(parts, merges, f.conflict?.stop);
   const why = (REVIEW_AGAIN[code] ?? (() => waitText(wait ?? "")))(f);
   // The session does not make the review's fixes: a fix-up of ours does.
   const fix = code === "revision-failed" && o.review?.verdict === "take-fix" ? planned(o.parts) : [];
@@ -164,9 +164,12 @@ function reviewFailed(o: Pick<Asked, "approved" | "parts" | "review">): Recommen
   };
 }
 
-/** A conflict with the base branch that AutoCraft's merge of it could not resolve, on a PR approved for merge: someone resolves it on its branch, and a yes looks again. */
-const conflictByHand = (parts: Recommendation["parts"], merges: boolean): Recommendation => ({
-  text: t("It conflicts with its base branch, and AutoCraft could not resolve the conflict. Resolve it on the pull request's branch, or ask the contributor to; the merge stays approved, and AutoCraft reviews the new commits before it merges. Reply once it is resolved."),
+/**
+ * A conflict with the base branch that AutoCraft's merge of it could not settle, on a PR approved for merge: someone resolves it on its branch,
+ * and a yes looks again. `stop`: what stopped our merge, as its rows say (conflictStopOf).
+ */
+const conflictByHand = (parts: Recommendation["parts"], merges: boolean, stop?: string): Recommendation => ({
+  text: `${stop ? t("It conflicts with its base branch, and AutoCraft's merge of the base did not go through: {why}.", { why: stop.replace(/[.\s]+$/, "") }) : t("It conflicts with its base branch, and AutoCraft's merge of the base did not go through.")} ${t("Resolve it on the pull request's branch, or ask the contributor to; the merge stays approved, and AutoCraft reviews the new commits before it merges. Reply once it is resolved.")}`,
   parts, merges, goes: "look", cause: { code: "conflict" },
 });
 

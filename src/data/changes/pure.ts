@@ -1,7 +1,7 @@
 // Pure functions over loaded patch facts; no handle. Rows arrive ordered by id; each helper applies the order its caller had before.
-import { PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, repeatAfter, unsentAsk } from "../../core/rules.ts";
+import { PATCH_RETRY_DELAYS_MS, RETRY_STATE, PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, repeatAfter, unsentAsk } from "../../core/rules.ts";
 import type {
-  CifixFacts, CifixRow, ConflictBucket, ConflictRow, FixupAtHead, FixupRow, LintFactOf, MadeBy, OutcomeRow, PatchFacts, PatchKind, PushEdge, TaskStates, UnsentAsk,
+  CifixFacts, CifixRow, ConflictBucket, PatchRetry, ConflictRow, FixupAtHead, FixupRow, LintFactOf, MadeBy, OutcomeRow, PatchFacts, PatchKind, PushEdge, TaskStates, UnsentAsk,
 } from "./types.ts";
 
 /** Fix-up states that count as a try; a row left in `pushing` by a crash counts too. */
@@ -87,9 +87,23 @@ export function conflictBucketOf(rows: readonly ConflictRow[], p: { head: string
   if (here.has("skipped") || here.has("push-denied")) return stuck();
   if (here.has("linting")) return "linting";
   if (!p.pushable || here.has("cannot-push")) return stuck();
+  if (retryOf(rows, p.head, now)) return "retry";
   if (triesIn(rows, p.head) >= MAX_CONFLICT_TRIES) return stuck();
   if (!p.uncapped && mergesToday(rows, now) >= CONFLICT_MAX_MERGES_PER_PR_PER_DAY) return "capped";
   return approvals.push ? "merge" : "unapproved";
+}
+
+/** What stopped or holds the conflict merge at `head`, as its rows say: a hold's reason, the failures of the tries used up, or the failure a retry waits out. */
+export function conflictStopOf(rows: readonly ConflictRow[], p: { head: string; pushable: boolean }, now: number): string | undefined {
+  if (!p.pushable) return "AutoCraft may not push to its branch (a fork that does not allow edits by maintainers, or a long-lived or protected branch)";
+  const here = byCreated(rows.filter((r) => r.fromHead === p.head));
+  const hold = here.filter((r) => r.state === "skipped" || r.state === "push-denied" || r.state === "cannot-push").at(-1);
+  if (hold?.reason) return hold.reason;
+  const retry = retryOf(rows, p.head, now);
+  if (retry) return retry.why;
+  const tried = [...new Set(here.filter((r) => CONFLICT_TRY_STATES.includes(r.state) && r.reason).map((r) => r.reason!))];
+  if (tried.length === 0) return undefined;
+  return tried.length === 1 && triesIn(rows, p.head) > 1 ? `both tries: ${tried[0]}` : tried.join("; ");
 }
 
 /** The CI fix state at one head from the PR's rows and the already-loaded task states. No query inside. */
@@ -117,11 +131,26 @@ export function cifixAt(rows: readonly CifixRow[], head: string, now: number, ta
   };
 }
 
-/** The recorded final states of the review's fix-ups at a head and the unsent-comment backoff. */
+/**
+ * The backoff of the `retry` rows at `head` since the head's last row of another state, while it runs: the next run is due after the
+ * PATCH_RETRY_DELAYS_MS delay of their number from the newest. Undefined once due, or without such rows.
+ */
+export function retryOf(rows: readonly { fromHead: string; state: string; reason: string | null; createdAt: string; id: number }[], head: string, now: number): PatchRetry | undefined {
+  const at = byCreated(rows.filter((r) => r.fromHead === head && r.state !== "superseded"));
+  const since = at.findLastIndex((r) => r.state !== RETRY_STATE);
+  const series = at.slice(since + 1);
+  const last = series.at(-1);
+  if (!last) return undefined;
+  const due = repeatAfter(Date.parse(last.createdAt), series.length, PATCH_RETRY_DELAYS_MS);
+  return due > now ? { at: due, why: last.reason ?? "" } : undefined;
+}
+
+/** The recorded final states of the review's fix-ups at a head, the unsent-comment backoff and the retry backoff. */
 export function fixupAtHead(rows: readonly FixupRow[], head: string, now: number): FixupAtHead {
   const at = byCreated(rows).filter((r) => r.source === null && r.fromHead === head && FIXUP_RECORDED_STATES.includes(r.state));
   const held = at.filter((r) => FIXUP_HOLD_STATES.includes(r.state)).at(-1)?.reason;
-  return { recorded: at.filter((r) => r.state !== "comment-unsent").map((r) => r.state), ...unsentOf(at.filter((r) => r.state === "comment-unsent").map((r) => r.createdAt), now), ...(held ? { held } : {}) };
+  const retry = retryOf(rows.filter((r) => r.source === null), head, now);
+  return { recorded: at.filter((r) => r.state !== "comment-unsent").map((r) => r.state), ...unsentOf(at.filter((r) => r.state === "comment-unsent").map((r) => r.createdAt), now), ...(held ? { held } : {}), ...(retry ? { retry } : {}) };
 }
 
 /**

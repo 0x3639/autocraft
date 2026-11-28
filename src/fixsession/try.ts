@@ -127,7 +127,8 @@ export async function runSessionTry(db: Db, repo: string, number: number, step: 
       // The sections' answers as the conflict merge reads them: the change applied to the merge in AutoCraft's clone.
       const answers = await answersInClone(git, root, conflict, out.gate.patch);
       if ("reason" in answers) { log(`the resolution read back in AutoCraft's clone is refused: ${answers.reason}`); return 2; }
-      for (const [path, a] of answers) log(`  ${path}: ${a.size} sections resolved`);
+      for (const [path, a] of answers.answers) log(`  ${path}: ${a.size} sections resolved`);
+      for (const path of answers.whole.keys()) log(`  ${path}: generated, rewritten by its generator`);
       return 0;
     }
     case "refused":

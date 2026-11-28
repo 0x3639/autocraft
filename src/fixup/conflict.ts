@@ -25,10 +25,12 @@ import { CLAUDE_PROMPTS, untrustedJson } from "../prompts/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { BASE_NAME, type ConflictCandidate } from "./conflict-state.ts";
+import { pushFailure } from "./push-error.ts";
+import { RETRY_STATE } from "../core/rules.ts";
 import type { Git } from "./git.ts";
 import { dropSessions, sessionAsk, storeSessions, type Kept, type SessionLedger } from "../prepush/resume.ts";
 import { noteLive, type FixupDeps, type FixupSummary, type PrNode } from "./index.ts";
-import { answerText, buildScriptsAt, conflictView, endNewline, hasMarkers, locateInHead, parseResolution, resolvablePath, spliceSections, type BuildScripts, type ConflictFile, type ConflictSection, type Resolution } from "./patch.ts";
+import { answerText, generatedBy, GENERATED_HOLD, buildScriptsAt, conflictView, endNewline, hasMarkers, locateInHead, parseResolution, resolvablePath, spliceSections, type BuildScripts, type ConflictFile, type ConflictSection, type Resolution } from "./patch.ts";
 import { conflictSeed, sessionResolution, type ConflictShown } from "./conflict-session.ts";
 import { defaultSessionDeps } from "./session.ts";
 import { fixSessionsOn } from "../fixsession/switch.ts";
@@ -213,6 +215,9 @@ export async function conflictShown(git: Git, tree: string, head: string, baseSh
     if ((headFile.ok && hasMarkers(headFile.content)) || (baseFile.ok && hasMarkers(baseFile.content))) return hold(`${path} has lines shaped like conflict markers of its own`);
     if (headFile.ok) locateInHead(view, headFile.content.replace(/\r\n/g, "\n"));
     nextId += view.sections.length;
+    // Generated output is rewritten by its generator in a fix session, never shown to a model to merge: no size limit of the views applies.
+    const generated = (headFile.ok ? generatedBy(headFile.content) : null) ?? (baseFile.ok ? generatedBy(baseFile.content) : null);
+    if (generated) { shown.push({ view, content, mode: f.mode, crlf, generated }); continue; }
     const size = view.sections.reduce((n, s) => n + s.before.length + s.ours.length + s.theirs.length + s.after.length, 0);
     if (size > SECTIONS_CAP || view.sections.some((s) => s.ours.length + s.theirs.length > SECTION_CAP)) return hold(`the conflict sections of ${path} are over the size limit`);
     allSections += size;
@@ -241,6 +246,13 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
   };
   /** A skip that holds at every run for this head: recorded once so the PR is not selected again. */
   const skip = async (why: string) => { x.log(`  ${ref}: skipped: ${why}`); await record(db, x.at(), c, "skipped", why, [], baseSha); };
+  /** A failure of AutoCraft's own or GitHub's: no try; the merge runs again after its backoff, from a fresh read of the PR (retryOf). */
+  const retry = async (raw: string) => {
+    const reason = x.scrub(raw);
+    await record(db, x.at(), c, RETRY_STATE, reason, files, baseSha);
+    x.summary.held.push({ ref, reason: `tried again later: ${reason}` });
+    x.log(`  ${ref}: conflict merge tried again later: ${reason}`);
+  };
   const held = async (state: "push-denied" | "skipped", reason: string) => {
     await record(db, x.at(), c, state, reason, files, baseSha);
     x.summary.held.push({ ref, reason });
@@ -266,7 +278,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
     const head = await git.fetchPr(ownerOf(x.repo), x.repo, c.number);
     if (head !== c.head) { x.log(`  ${ref}: skipped: fetched head ${short(head)} is not the reviewed ${short(c.head)}`); return; }
     baseSha = c.lint ? c.lint.baseSha : await git.fetchBase(ownerOf(x.repo), x.repo, c.base);
-    if (c.lint && (await git.git(["cat-file", "-e", `${baseSha}^{commit}`])).code !== 0) { await fail("failed", "the base commit of the stored resolution is no longer in the cache"); return; }
+    if (c.lint && (await git.git(["cat-file", "-e", `${baseSha}^{commit}`])).code !== 0) { await retry("the base commit of the stored resolution is no longer in the cache"); return; }
     if ((await git.git(["merge-base", "--is-ancestor", baseSha, head])).code === 0) { await skip(`${c.base} is already in the branch`); return; }
     const who = await x.who();
     const merge = await git.mergeTreeOf(head, baseSha);
@@ -289,12 +301,12 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       onSession = c.lint.sessionTurn !== null;
       // The stored resolution is rebuilt on the same two parents, then gated on its lint task.
       files = c.lint.files;
-      if (merge.clean || [...merge.conflicted].sort().join("\n") !== [...files].sort().join("\n")) { await fail("failed", "the merge no longer conflicts in the files that were resolved"); return; }
+      if (merge.clean || [...merge.conflicted].sort().join("\n") !== [...files].sort().join("\n")) { await retry("the merge no longer conflicts in the files that were resolved"); return; }
       const scratch = mkdtempSync(join(x.d.root, ".index-"));
       try {
         const stored = JSON.parse(c.lint.resolved) as { path: string; mode: string; content: string }[];
         const scripts = await scriptsOf();
-        if (!scripts) { await fail("failed", "the build scripts of the branch or the base could not be read"); return; }
+        if (!scripts) { await retry("the build scripts of the branch or the base could not be read"); return; }
         if (stored.some((f) => !resolvablePath(f.path, scripts) || (f.mode !== "100644" && f.mode !== "100755"))) { await fail("refused", "the stored resolution touches a path or mode a resolution may not"); return; }
         tree = await git.withFiles(merge.tree, stored, join(scratch, "index"));
       } finally {
@@ -303,7 +315,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       const resolutionDiff = await git.diffText(merge.tree, tree);
       const res = await readLint(db, c.lint.task ?? -1, { against: resolutionDiff });
       if (res.kind === "pending") { x.log(`  ${ref}: the lint task is still running`); return; }
-      if (res.kind === "infra-failed") { await fail("failed", `lint: ${res.reason}`); return; }
+      if (res.kind === "infra-failed") { await retry(`lint: ${res.reason}`); return; }
       const verdict = lintVerdict(res.findings, c.lint.round);
       if (verdict.action === "fail") { await fail("rejected", `${findingsWord(res.findings)} remain after ${c.lint.round} rounds: ${oneLine(verdict.first.message)}`); return; }
       if (verdict.action === "ask") again = { diff: resolutionDiff.slice(0, PREVIOUS_CAP), full: resolutionDiff, findings: verdict.texts };
@@ -333,12 +345,15 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       const count = countRefusal(files);
       if (count) { await refuse(count); return; }
       const scripts = await scriptsOf();
-      if (!scripts) { await fail("failed", "the build scripts of the branch or the base could not be read"); return; }
+      if (!scripts) { await retry("the build scripts of the branch or the base could not be read"); return; }
       const views = await conflictShown(git, merge.tree, head, baseSha, files, scripts);
       if (!views.ok) { if (views.hold) await refuse(views.reason); else await fail("refused", views.reason); return; }
       const shown = views.shown;
+      const generated = shown.filter((v) => v.generated).map((v) => v.view.path);
+      // A generated file is rewritten by running its generator, which only a fix session's workspace can do; a model never merges it by hand.
+      if (generated.length && !(again && c.lint ? c.lint.sessionTurn !== null : sessions)) { await refuse(`${GENERATED_HOLD}: ${generated.join(", ")}. AutoCraft rewrites generated files only by running their generator in a fix session, and fix sessions are off for conflicts in ${x.repo}`); return; }
       const prDiff = await cachedDiff(db, x.repo, c.number, head, x.d.fetchDiff);
-      if (!prDiff.ok) { await fail("failed", `no diff: ${oneLine(prDiff.error)}`); return; }
+      if (!prDiff.ok) { await retry(`no diff: ${oneLine(prDiff.error)}`); return; }
       const quiet = (await loadQuiet(db, [`${x.repo}#${c.number}`])).size > 0;
       // In a fix session the model resolves the sections in the PR's workspace, seeded from the merge with its markers. Lint
       // findings on a stored resolution go to whoever wrote it, whatever the switch says now.
@@ -347,6 +362,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       if (inSession && !sessionDeps) { waited = true; x.log(`  ${ref}: waiting: this runner is not in the cluster, so it cannot reach the fix session's workspace`); return; }
       await x.claim(c);
       let sessionAnswers: Map<string, Map<number, string>> | null = null;
+      let sessionWhole = new Map<string, string>();
       if (sessionDeps) {
         // The item works on the session from here: a throw ends the step's hold on the pod too (a wait does not).
         onSession = true;
@@ -361,10 +377,12 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
           x.log(`  ${ref}: waiting: ${x.scrub(oneLine(got.reason))}`);
           return;
         }
+        if (got.kind === "retry") { await retry(got.reason); return; }
         if (got.kind !== "ok") { await fail(got.kind, got.reason); return; }
         sessionAnswers = got.answers;
+        sessionWhole = got.whole;
         sessionTurn = got.turnId;
-      } else if (!x.d.resolve) { await fail("failed", "no resolver"); return; }
+      } else if (!x.d.resolve) { await retry("no resolver"); return; }
       checkout = (await x.d.checkout?.(x.repo, c.number, head)) ?? undefined;
       const body = sessionAnswers ? "" : ((await loadItems(db, [{ repo: x.repo, number: c.number }], "text")).get(refOf(c))?.body ?? "").slice(0, 4000);
       const repoDir = checkout ? { repo_dir: REPO_PATH } : {};
@@ -382,8 +400,15 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       // One check per file. Every file must pass before anything is pushed.
       for (const t of shown) {
         const f = t.view;
+        if (t.generated) {
+          // As its generator wrote it in the session: CI checks it, as it checks every generated file of the repo.
+          const text = sessionWhole.get(f.path);
+          if (text === undefined) { await fail("refused", `${f.path} is generated, and the fix session's change does not rewrite it`); return; }
+          resFiles.push({ path: f.path, mode: t.mode, content: text });
+          continue;
+        }
         const res = await resolveFile(f);
-        if (res === null) { await fail("failed", `the model gave no answer for ${f.path}`); return; }
+        if (res === null) { await retry(`the model gave no answer for ${f.path}`); return; }
         if (!res.ok) { await fail("refused", `${f.path}: ${res.reason}`); return; }
         const spliced = spliceSections(t.content, f.sections.map((s) => res.sections.get(s.id)!), f.path);
         if (spliced === null) { await fail("refused", `the resolution of ${f.path} adds lines that are neither side, or declares code, imports or dependencies`); return; }
@@ -401,9 +426,9 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
         const sections = checkSections([f], (s) => answerText(res.sections.get(s.id)!));
         if (checkSize(sections) > CHECK_PATCH_CAP) { await fail("refused", `the resolved sections of ${f.path} are over the ${CHECK_PATCH_CAP} character limit for the check`); return; }
         const checkReply = await x.d.check(db, [{ ref, title: c.title, review_reason: c.reason, fixes: [], diff: prDiff.text.slice(0, CHECK_DIFF_CAP), patch: "", conflict: { base: c.base, files: sections }, ...repoDir }], checkout);
-        if (checkReply === null) { await fail("failed", `the patch check of ${f.path} gave no answer`); return; }
+        if (checkReply === null) { await retry(`the patch check of ${f.path} gave no answer`); return; }
         const verdict = parseCheck(checkReply);
-        if (!verdict.ok) { await fail("failed", `the patch check of ${f.path} gave no valid answer: ${verdict.error}`); return; }
+        if (!verdict.ok) { await retry(`the patch check of ${f.path} gave no valid answer: ${verdict.error}`); return; }
         await recordCheck(db, { kind: "fixup", repo: x.repo, number: c.number, subject: head, patch: JSON.stringify(sections), round: c.attempt, model: CHECK.models[0]!, check: verdict.check, at: x.at() });
         await audit(db, "fixup", "fixup-check", ref, { run: x.runId, head, verdict: verdict.check.verdict, reasons: verdict.check.reasons, conflict: true, path: f.path });
         if (verdict.check.verdict === "reject") { await fail("rejected", `Opus rejected the resolution of ${f.path}: ${checkLine(verdict.check)}`); return; }
@@ -425,9 +450,10 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       const onHead = rs.length ? await git.diffText(head, tree) : "";
       const onBase = rs.length && baseSha ? await git.diffText(baseSha, tree) : null;
       const [lintOn, patch] = onBase !== null && Buffer.byteLength(onBase) < Buffer.byteLength(onHead) ? [baseSha!, onBase] : [head, onHead];
-      // One over the task limit on both parents is over it at every run for this head.
-      if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) { await refuse(`the merge is larger than 1 MiB as a patch on the pull request's head and on ${c.base}, over the lint task limit`); return; }
-      const task = rs.length ? await queueLintFor(db, { step: "conflict", repo: x.repo, number: c.number, head: lintOn, base: baseSha, patch, files: rs }) : null;
+      // A merge over the lint task's limit on both parents is pushed unlinted: CI builds and lints it, and the CI fix repairs what it finds.
+      const unlinted = Buffer.byteLength(patch) > MAX_PATCH_BYTES;
+      if (rs.length && unlinted) x.log(`  ${ref}: the merge is larger than 1 MiB as a patch on the pull request's head and on ${c.base}, over the lint task limit: pushed without the lint run`);
+      const task = rs.length && !unlinted ? await queueLintFor(db, { step: "conflict", repo: x.repo, number: c.number, head: lintOn, base: baseSha, patch, files: rs }) : null;
       if (task !== null) {
         const round = c.lint ? c.lint.round + 1 : 1;
         await storePatch(db, { kind: "conflict", storedId: c.lint?.rowid, repo: x.repo, number: c.number, head: c.head, patch: JSON.stringify(resFiles), files, lintTask: task, lintRound: round, lintState: "pending", session: storeSessions(keptNow, new Date(x.at())), sessionTurn, baseSha: baseSha ?? undefined, attempt: c.attempt, at: x.at() });
@@ -443,12 +469,12 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
     await recordPushing(db, x.at(), c, files, baseSha, commit);
     const push = await pushBranch(x.gw, git, "conflict-push", g, { remote: pr.headRepository.nameWithOwner, branch: pr.headRefName, sha: commit }, { run: x.runId, from: head, to: commit, base: c.base, files, ...(own.lines !== null ? { changed: own.lines } : {}) });
     if (push.code !== 0) {
-      const err = oneLine(push.stderr);
-      if (/denied|403|permission|not allowed|protected branch|declined|GH013/i.test(err)) { await held("push-denied", "the branch cannot be pushed to"); return; }
-      // Another push came first: the try says nothing about the merge, and the new head gets its own.
-      if (/stale info/i.test(err)) await fail("superseded", "the branch moved before the push");
-      else if (/rejected|fetch first/i.test(err)) await fail("refused", "the branch moved since the review");
-      else await fail("failed", `push failed: ${err}`);
+      // None of these says anything about the merge: another push came first (the new head gets its own), GitHub refuses the branch
+      // or its workflow files (held, with the cause), or the branch moved or GitHub failed (no try; again after a fresh read).
+      const p = pushFailure(x.scrub(push.stderr), "the branch cannot be pushed to");
+      if (p.kind === "superseded") await fail("superseded", p.reason);
+      else if (p.kind === "retry") await retry(p.reason);
+      else await held("push-denied", p.reason);
       return;
     }
     await record(db, x.at(), c, "merged", null, files, baseSha, commit);
@@ -467,7 +493,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
   } catch (e) {
     if (isHalt(e)) { halted = true; throw e; }
     if (merged) { x.log(`  ${ref}: after the push: ${x.scrub(oneLine(String((e as Error).message ?? e)))}`); return; }
-    await fail("failed", oneLine(String((e as Error).message ?? e)));
+    await retry(oneLine(String((e as Error).message ?? e)));
   } finally {
     try {
       if (onSession && !waited && !halted) {

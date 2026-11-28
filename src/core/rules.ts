@@ -129,6 +129,7 @@ export function conflictNote(bucket: string, base: string): string | null {
     case "ask-retry": return "conflict: the ask comment is tried again";
     case "held": return "conflict: held";
     case "capped": return "conflict: merge cap for today reached";
+    case "retry": return `conflict: merging ${base} again`;
     default: return null;
   }
 }
@@ -162,6 +163,15 @@ export const CIFIX_NO_LOG_REASON = "no failure log";
  * delay for as long as the head stays the same.
  */
 export const CIFIX_UNREAD_DELAYS_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000];
+
+/**
+ * A fix-up or conflict merge that failed for a reason of AutoCraft's own or GitHub's (a push GitHub rejected because the branch moved, a
+ * transient GitHub error, no model answer, a lost workspace) is recorded as `retry`, which is no try, and runs again after a fresh read
+ * of the PR after these delays, then once per the last delay for as long as the head stays the same.
+ */
+export const PATCH_RETRY_DELAYS_MS = [2 * 60_000, 10 * 60_000, 30 * 60_000, 60 * 60_000];
+/** The row state of such a failure. */
+export const RETRY_STATE = "retry";
 
 /** When the next try after the `n`th (1-based) of a series is due: `delays` in turn, then the last one again for every further try. */
 export const repeatAfter = (lastMs: number, n: number, delays: readonly number[]): number => lastMs + delays[Math.min(Math.max(n, 1), delays.length) - 1]!;

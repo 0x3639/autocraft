@@ -11,11 +11,15 @@ import type { ConflictTurn } from "../fixsession/messages.ts";
 import { lintParent, prStep, runStep, type StepEnv, type StepOutcome } from "../fixsession/turn.ts";
 import { endSessionWorkspaces, openSession, WorkspaceUnavailable } from "../fixsession/workspace.ts";
 import type { Git } from "./git.ts";
-import { answersFromFile, type BuildScripts, type ConflictFile, type Resolution } from "./patch.ts";
+import { answersFromFile, hasMarkers, type BuildScripts, type ConflictFile, type Resolution } from "./patch.ts";
 import type { FixSessionDeps } from "./session.ts";
 
 /** A conflicted file as the merge tree holds it: its sections, its text with LF line ends, its mode and whether it had CRLF ones. */
-export type ConflictShown = { view: ConflictFile; content: string; mode: string; crlf: boolean };
+export type ConflictShown = {
+  view: ConflictFile; content: string; mode: string; crlf: boolean;
+  /** Generated output (generatedBy on either side): resolved by running its generator in the session, never by hand; `command` from its header. */
+  generated?: { command: string | null };
+};
 
 /** The ref that keeps a PR's conflict commit in AutoCraft's clone. */
 export const conflictRef = (repo: string, n: number): string => `refs/autocraft/conflict/${repo}-${n}`;
@@ -62,7 +66,7 @@ export async function conflictTurnOf(git: Pick<Git, "must">, t: ConflictTask): P
   const baseDiff = await git.must(["diff-tree", "-p", "-r", "--no-renames", "--no-ext-diff", "--no-textconv", mb, t.baseSha, "--", ...files]);
   const turn: ConflictTurn = {
     ref: t.ref, title: t.title, head: t.seed, ...(t.quiet && { quiet: true }), step: "conflict", base: t.base, ...(t.reason && { reason: t.reason }),
-    files: t.shown.map((s) => ({ path: s.view.path, sections: s.view.sections.length })), diff: t.prDiff, baseDiff,
+    files: t.shown.map((s) => ({ path: s.view.path, sections: s.view.sections.length, ...(s.generated && { generated: s.generated.command ?? true }) })), diff: t.prDiff, baseDiff,
   };
   const byPath = new Map(t.shown.map((s) => [s.view.path, s]));
   const gate = (pod: { file(path: string, max: number): Promise<Buffer | null> }): ConflictGate => ({
@@ -71,6 +75,8 @@ export async function conflictTurnOf(git: Pick<Git, "must">, t: ConflictTask): P
     answers: async (path, content) => {
       const s = byPath.get(path);
       if (!s) return "not a conflicted file";
+      // Generated output is whatever its generator writes: only the markers are checked (above).
+      if (s.generated) return null;
       const r = answersOf(s, content);
       return r.ok ? null : r.reason;
     },
@@ -79,9 +85,14 @@ export async function conflictTurnOf(git: Pick<Git, "must">, t: ConflictTask): P
 }
 
 export type ConflictSessionResult =
-  /** Each conflicted file's answers by section id, recovered from the session's change applied to the seed commit in our clone. */
-  | { kind: "ok"; answers: Map<string, Map<number, string>>; turnId: number }
+  /**
+   * Each conflicted file's answers by section id, recovered from the session's change applied to the seed commit in our clone; a generated
+   * file's whole text, as its generator wrote it, in `whole`.
+   */
+  | { kind: "ok"; answers: Map<string, Map<number, string>>; whole: Map<string, string>; turnId: number }
   | { kind: "failed" | "refused"; reason: string }
+  /** A failure of AutoCraft's own or the Task Runner's: no try, the step runs again after its backoff. */
+  | { kind: "retry"; reason: string }
   /** Nothing recorded and no try (as SessionPatch's wait). */
   | { kind: "wait"; reason: string };
 
@@ -118,7 +129,7 @@ export async function sessionResolution(r: { db: Db; deps: FixSessionDeps; git: 
       return { kind: "wait", reason: out.reason };
     }
     case "failed":
-      return { kind: "failed", reason: `fix session: ${out.reason}` };
+      return { kind: out.startFailed || out.transient ? "retry" : "failed", reason: `fix session: ${out.reason}` };
     case "report":
       return { kind: "failed", reason: out.report.status === "blocked" ? `the fix session is blocked: ${out.report.blocked_reason ?? out.report.summary}` : `the fix session resolved nothing: ${out.report.summary}` };
     case "empty":
@@ -129,27 +140,32 @@ export async function sessionResolution(r: { db: Db; deps: FixSessionDeps; git: 
       // The change must be on the merge of the two commits the merge commit gets; another one means the branch or the base moved.
       if (out.baseSha !== t.seed) return { kind: "wait", reason: `the fix session's tree is at ${out.baseSha.slice(0, 7) || "no commit"}, not at the merge ${t.seed.slice(0, 7)}` };
       const answers = await answersInClone(git, r.root, t, out.gate.patch);
-      return "reason" in answers ? { kind: "refused", reason: answers.reason } : { kind: "ok", answers, turnId: out.turnId };
+      return "reason" in answers ? { kind: "refused", reason: answers.reason } : { kind: "ok", answers: answers.answers, whole: answers.whole, turnId: out.turnId };
     }
   }
 }
 
 /** The session's change applied to the seed commit in a private index of our clone, and each conflicted file's answers read from it. */
-export async function answersInClone(git: Git, root: string, t: ConflictTask, patch: string): Promise<Map<string, Map<number, string>> | { reason: string }> {
+export async function answersInClone(git: Git, root: string, t: ConflictTask, patch: string): Promise<{ answers: Map<string, Map<number, string>>; whole: Map<string, string> } | { reason: string }> {
   const dir = mkdtempSync(join(root, ".index-"));
   try {
     const applied = await git.applyToTree(t.seed, patch, join(dir, "index"), t.shown.map((s) => s.view.path));
     if (!applied.ok) return { reason: applied.reason };
-    const out = new Map<string, Map<number, string>>();
+    const out = new Map<string, Map<number, string>>(), whole = new Map<string, string>();
     for (const s of t.shown) {
       const f = await git.file(applied.tree, s.view.path);
       if (!f.ok) return { reason: f.reason };
       if (f.mode !== s.mode) return { reason: `${s.view.path}: the resolution changes the file's mode` };
+      if (s.generated) {
+        if (hasMarkers(f.content)) return { reason: `${s.view.path} still has conflict markers` };
+        whole.set(s.view.path, f.content);
+        continue;
+      }
       const a = answersOf(s, f.content);
       if (!a.ok) return { reason: `${s.view.path}: ${a.reason}` };
       out.set(s.view.path, a.sections);
     }
-    return out;
+    return { answers: out, whole };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

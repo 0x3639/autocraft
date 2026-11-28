@@ -3,6 +3,8 @@
 import type { Db } from "../db/index.ts";
 import { loadTrackedRepos, saveSettings, setting, SETTINGS, type FixSessionsSetting } from "../data/control/index.ts";
 import { FIX_SESSION_SWITCHES, type FixSessionSwitch } from "../data/fixsession/index.ts";
+import { clearHolds } from "../data/changes/index.ts";
+import { GENERATED_HOLD, PATCH_DIFF_HOLD } from "../fixup/patch.ts";
 
 export const FIX_SESSIONS_KEY = "fix_sessions";
 
@@ -28,6 +30,11 @@ export async function setFixSessions(db: Db, next: { steps: string[]; repos: str
   const value: FixSessionsSetting = { steps: FIX_SESSION_SWITCHES.filter((s) => next.steps.includes(s)), repos: next.repos === null ? null : [...new Set(next.repos)].sort() };
   const was = await fixSessionsSetting(db);
   if (JSON.stringify(value) !== JSON.stringify(was)) await saveSettings(db, [{ key: FIX_SESSIONS_KEY, value: JSON.stringify(value) }], by, { action: "fix-sessions", target: "pipeline", details: { ...value, was } });
+  // Review fix-ups held only for being too large to send as a patch go on in a fix session.
+  const on = (repo: string) => value.repos === null || value.repos.includes(repo);
+  if (value.steps.includes("fixup")) await clearHolds(db, "too-large", PATCH_DIFF_HOLD, on);
+  // So do conflicts in generated files, which only a fix session can regenerate.
+  if (value.steps.includes("conflict")) await clearHolds(db, "skipped", GENERATED_HOLD, on);
   return value;
 }
 
