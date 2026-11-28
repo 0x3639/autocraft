@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { batchSizeOf, mergeJobLimits } from "../src/merge/batch-store.ts";
-import { runBatches, type BatchDeps } from "../src/merge/batch.ts";
+import { BEHIND_REBUILDS, runBatches, type BatchDeps } from "../src/merge/batch.ts";
 import { loadTrains, saveTrainDepth } from "../src/data/merge/index.ts";
 import { endStoppedBatch } from "../src/merge/controls.ts";
 import type { Querier } from "../src/mirror.ts";
@@ -237,4 +237,24 @@ test("a car whose tip the cache lost is fetched again when the default branch mo
   assert.equal(stateOf(one!.id), "open", "fetched again from its branch, it still merges cleanly");
   assert.equal(stateOf(two!.id), "open", "not fetchable now: it waits");
   assert.ok(!t.fake.lost.has(one!.commit_sha));
+});
+
+test("a batch on the default branch that reads behind is rebuilt on it, and after a few rebuilds in a row waits with its note", async () => {
+  const t = await setup(1);
+  await t.ready(1);
+  await t.run();
+  for (let i = 0; i <= BEHIND_REBUILDS; i++) {
+    const [b] = await t.active();
+    t.fake.behind.add(b!.pr_number!);
+    t.w.gh.live(b!.pr_number!, { ci: "success" });
+    await t.run();
+    const [next] = await t.active();
+    assert.deepEqual(next?.members, [1]);
+    if (i < BEHIND_REBUILDS) assert.notEqual(next!.id, b!.id, "rebuilt");
+    else {
+      assert.equal(next!.id, b!.id, "past the rebuilds in a row it waits");
+      assert.match(next!.summary ?? "", /rebuilt again after/);
+    }
+  }
+  assert.deepEqual(t.w.gh.writesOf("merge"), [], "GitHub refuses the merge of a behind batch PR, so none is tried");
 });

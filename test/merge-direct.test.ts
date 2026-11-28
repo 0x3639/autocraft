@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { decidePr } from "../src/core/decide.ts";
+import { decidePr, decidePrs } from "../src/core/decide.ts";
 import { BASE_UPDATES_BEFORE_BATCH, BEHIND_REFUSAL } from "../src/core/rules.ts";
 import { openBatch } from "../src/data/merge/index.ts";
 import { runFixup } from "../src/fixup/index.ts";
@@ -117,7 +117,7 @@ test("the merge step refuses a PR it finds behind where branches must be up to d
   assert.deepEqual(direct?.merged, ["app#3"]);
 });
 
-test("a PR the default branch keeps outrunning goes to a batch; one that may only merge alone waits", () => {
+test("a PR the default branch keeps outrunning goes to a batch; one that may only merge alone keeps being updated, or waits for a person", () => {
   const refused = { outcome: "refused", reason: BEHIND_REFUSAL, ci: "success", mergeable: "MERGEABLE" };
   const conflict = { bucket: "merge", base: "main", baseOk: true };
   const kinds = (f: Parameters<typeof decidePr>[0]) => decidePr(f).actions.map((a) => `${a.kind}${a.params?.update ? ":update" : ""}${a.params?.path ? `:${a.params.path}` : ""}`);
@@ -128,6 +128,26 @@ test("a PR the default branch keeps outrunning goes to a batch; one that may onl
   assert.ok(!kinds(behind(BASE_UPDATES_BEFORE_BATCH)).includes("conflict:update"));
   // A branch AutoCraft cannot push to goes to a batch at once.
   assert.ok(kinds(behind(0, { conflict: { ...conflict, bucket: "cannot-push" } })).includes("merge:batch"));
-  assert.ok(!kinds(behind(BASE_UPDATES_BEFORE_BATCH, { mainFix: true })).some((k) => k.startsWith("merge")));
   assert.ok(kinds(prFacts({ handOver: true })).includes("merge:direct"));
+  // One that may merge only on its own has no batch to go to: its branch keeps being updated, and one AutoCraft cannot push to waits for a
+  // person instead of being refused as behind again and again.
+  const alone = behind(BASE_UPDATES_BEFORE_BATCH, { mainFix: true });
+  assert.ok(kinds(alone).includes("conflict:update"));
+  const fork = decidePr(behind(0, { mainFix: true, pushable: false, conflict: { ...conflict, bucket: "held" } }));
+  assert.ok(!fork.actions.some((a) => a.kind === "merge" || a.kind === "conflict"));
+  assert.equal(fork.waitKind, "person");
+  assert.match(fork.wait ?? "", /may not push to its branch/);
+});
+
+test("of the PRs behind the default branch only the first in merge order is updated; the next waits for it, and all wait for a batch in flight", () => {
+  const conflict = { bucket: "merge", base: "main", baseOk: true };
+  const behind = (number: number, score: number, more = {}) => prFacts({ number, score, handOver: true, behind: true, baseUpdates: 0, conflict, ...more });
+  const updates = (p: ReturnType<typeof decidePr>) => p.actions.some((a) => a.kind === "conflict" && a.params?.update);
+  const [low, high] = decidePrs([behind(1, 10), behind(2, 90)]);
+  assert.ok(updates(high!) && !updates(low!), "the higher work score goes first");
+  assert.match(low!.wait ?? "", /next after app#2/);
+  // A fallback batch in flight (a member GitHub reported behind) holds the repo's updates and direct merges.
+  const plans = decidePrs([behind(1, 10), prFacts({ number: 3, handOver: true }), behind(4, 10, { inActiveBatch: true })]);
+  assert.ok(!updates(plans[0]!) && !plans[1]!.actions.some((a) => a.kind === "merge"));
+  assert.match(plans[1]!.wait ?? "", /batch in flight/);
 });

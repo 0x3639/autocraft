@@ -26,6 +26,7 @@ export async function runSingles(
 ): Promise<MergeSummary | null> {
   const picks = await directPicks(db, params.repo, params.by);
   if (!picks.size) return null;
+  const besideBatch = (await loadBatchRun(db, params.repo)).active.some((b) => !b.side);
   log(`merge ${params.repo}: ${picks.size} PRs ready; merging them directly, one at a time`);
-  return runMerge(db, { repo: params.repo, limit: params.limit, dryRun: false, only: (e) => picks.has(e.number), onMerged: params.onMerged, by: params.by }, log, deps);
+  return runMerge(db, { repo: params.repo, limit: params.limit, dryRun: false, only: (e) => picks.has(e.number), besideBatch, onMerged: params.onMerged, by: params.by }, log, deps);
 }

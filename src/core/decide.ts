@@ -12,6 +12,8 @@ import type { Refusal, WaitCode, Why } from "./codes.ts";
 import { mergeAllowed, personWork, pushAllowed } from "./gates.ts";
 import { liveAttempt, ownImplementation } from "./implementation.ts";
 import type { Action, MergePath, PassFacts, Plan, PlanState, PrFacts, QueueState, UnsentAsk, WorkflowFact } from "./plan.ts";
+import { isQueueState } from "./plan.ts";
+import { byScore } from "./work-score.ts";
 
 /** The start of a statement for a reason line: one line, at most 80 characters. */
 const excerpt = (t: string): string => { const s = t.replace(/\s+/g, " ").trim(); return s.length > 80 ? `${s.slice(0, 79).trimEnd()}…` : s; };
@@ -427,17 +429,39 @@ export function fixupOf(f: PrFacts): { bucket: FixupBucket; done: boolean } | nu
 /** The last refusal came from GitHub or the network and was tried once only: the merge is tried again. */
 const transientRetry = (f: PrFacts): boolean => f.lastMerge?.outcome === "refused" && !!f.lastMerge.reason && TRANSIENT_REFUSAL.test(f.lastMerge.reason) && (f.lastMerge.refusals ?? 1) < 2;
 
+/** Why the PR merges only on its own, never in an integration batch, or null. */
+const aloneWhy = (f: PrFacts): string | null =>
+  f.verification?.state === VERIFY_UNAVAILABLE ? "Verify cannot build it" : f.verifyOverride ? "its merge was approved past its verification" : f.mainFix ? "it fixes the red default branch" : null;
+
 /**
  * GitHub reports the PR behind a default branch that requires up-to-date branches (or the merge step was refused for it), its CI is green,
  * and the conflict step merges the base into it: the branch may be pushed to (in a repo that is Off, only for work a person started), and the default branch did not outrun BASE_UPDATES_BEFORE_BATCH
- * updates of it in a row. Verify and the merge wait for the updated head.
+ * updates of it in a row. A PR that merges only on its own has no batch to go to, so its branch is updated however often the default branch outruns it.
+ * Verify and the merge wait for the updated head.
  */
 export const baseUpdateDue = (f: PrFacts): boolean =>
-  f.behind && f.mergeable === "MERGEABLE" && ciAllows(f.ci) && f.baseUpdates < BASE_UPDATES_BEFORE_BATCH && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
+  f.behind && f.mergeable === "MERGEABLE" && ciAllows(f.ci) && (f.baseUpdates < BASE_UPDATES_BEFORE_BATCH || aloneWhy(f) !== null) && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
   && !f.draft && fixAllowed(f) && conflictWanted(f) && pushAllowed(f, "conflict");
 
 /** A PR found behind that no update of ours brings up to date in time (or at all): it merges through an integration batch, built on the default branch. */
 const batchFallback = (f: PrFacts): boolean => f.behind && !baseUpdateDue(f);
+
+/**
+ * What a PR that merges only on its own waits on when it is behind a default branch that requires up-to-date branches and no update of
+ * ours is due: an update in progress or capped for the day, a push that may not be made, or else a person, since no step of AutoCraft
+ * brings the branch up to date. Null when it is not such a PR, or when CI or the mergeable state is what it waits on.
+ */
+function behindAloneWait(f: PrFacts): Wait | null {
+  const alone = aloneWhy(f);
+  if (alone === null || !f.behind || baseUpdateDue(f) || f.inActiveBatch || f.draft || f.mergeable !== "MERGEABLE" || !ciAllows(f.ci)) return null;
+  const c = f.conflict;
+  if (f.changesRequested) return WAITS["changes-requested"]!;
+  if (c?.baseOk && (c.bucket === "linting" || c.bucket === "done")) return system("base-update", "the update of its branch from the default branch, which requires up-to-date branches");
+  if (c?.baseOk && c.bucket === "capped" && c.until !== undefined) return system("conflict-cap", `the update of its branch from the default branch, capped for today; next after ${new Date(c.until).toISOString().slice(11, 16)} UTC`);
+  if (f.pushable && c?.baseOk && (c.bucket === "unapproved" || !fixAllowed(f) || !pushAllowed(f, "conflict"))) return pushOff(f);
+  const why = !c?.baseOk ? "its base is not a branch AutoCraft merges" : f.pushable ? "the update of its branch did not go through" : "AutoCraft may not push to its branch (a fork that does not allow edits by maintainers, or a long-lived branch)";
+  return person("merge-refused", `a person to update its branch on GitHub: it is behind the default branch, which requires up-to-date branches, and ${why}; it merges only on its own, as ${alone}`);
+}
 
 /** The last merge try was refused for a reason that is not about CI, mergeable or the head, and nothing changed since: only a person can clear it. */
 export function refusalStuck(f: PrFacts): boolean {
@@ -733,7 +757,58 @@ export function waitOrNoStep(wait: Wait | null, actions: readonly Action[], open
   return NO_STEP;
 }
 
-export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
+/**
+ * What the merge order of its repo holds back of a PR's plan (decidePrs). `update`: the update of its branch from the default branch waits
+ * for `after`, the PR ahead of it in that order. `batch`: its direct merge and the update of its branch wait for the repo's batch in flight.
+ */
+export type LineHold = { kind: "update"; after: string } | { kind: "batch"; batch: string | null };
+
+/**
+ * PRs whose branch updates run at once in a repo that requires up-to-date branches. Each merge leaves every other PR behind again, so
+ * only one PR can merge between two moves of the default branch: a second update would be overtaken by the first merge, and its CI wasted.
+ */
+export const LINE_UPDATES = 1;
+
+/**
+ * The holds of a set of PRs' plans: per repo, the merge order of the PRs whose merge moves the default branch next. A repo with a batch in
+ * flight that holds a PR GitHub reported behind is one that requires up-to-date branches: its direct merges and branch updates wait for
+ * the batch. Otherwise the PRs already updated and waiting for CI or their merge, then the PRs with a direct merge due, then those due
+ * for an update (by work score, then number) form the line, and only the first LINE_UPDATES of it are updated; each other waits for the
+ * one ahead of it. A PR that waits for a person or its contributor is out of the line.
+ */
+export function lineHolds(prs: readonly { facts: PrFacts; plan: Plan }[]): Map<PrFacts, LineHold> {
+  const out = new Map<PrFacts, LineHold>();
+  const byRepo = new Map<string, { facts: PrFacts; plan: Plan }[]>();
+  for (const p of prs) if (p.facts.ghState === "OPEN") byRepo.set(p.facts.repo, [...(byRepo.get(p.facts.repo) ?? []), p]);
+  const ref = (f: PrFacts) => `${f.repo}#${f.number}`;
+  const updating = (p: Plan) => p.actions.some((a) => a.kind === "conflict" && a.params?.update === true);
+  const direct = (p: Plan) => p.actions.some((a) => a.kind === "merge" && a.params?.path === "direct");
+  for (const list of byRepo.values()) {
+    if (list.some((p) => p.facts.inActiveBatch && p.facts.behind)) {
+      const batch = list.find((p) => p.facts.integration)?.facts;
+      for (const p of list) if (updating(p.plan) || direct(p.plan)) out.set(p.facts, { kind: "batch", batch: batch ? ref(batch) : null });
+      continue;
+    }
+    const due = list.filter((p) => updating(p.plan));
+    if (!due.length) continue;
+    const moving = (p: { plan: Plan }) => p.plan.waitKind !== "person" && p.plan.waitKind !== "contributor";
+    const inFlight = list.filter((p) => !updating(p.plan) && !direct(p.plan) && isQueueState(p.plan.state) && p.facts.baseUpdates > 0 && !p.facts.behind && !p.facts.inActiveBatch
+      && p.facts.mergeable === "MERGEABLE" && p.facts.ci !== "failure" && moving(p));
+    const order = (a: { facts: PrFacts }, b: { facts: PrFacts }) => byScore(a.facts.score, b.facts.score) || a.facts.number - b.facts.number;
+    const line = [...inFlight.sort(order), ...list.filter((p) => direct(p.plan)).sort(order), ...due.sort(order)];
+    line.forEach((p, i) => { if (i >= LINE_UPDATES && updating(p.plan)) out.set(p.facts, { kind: "update", after: ref(line[i - 1]!.facts) }); });
+  }
+  return out;
+}
+
+/** The plans of a set of PRs decided together: each as decidePr decides it, with what its repo's merge order holds back (lineHolds). */
+export function decidePrs(facts: readonly PrFacts[], pass: PassFacts = NO_PASS): Plan[] {
+  const first = facts.map((f) => ({ facts: f, plan: decidePr(f, pass) }));
+  const holds = lineHolds(first);
+  return first.map(({ facts: f, plan }) => { const h = holds.get(f); return h ? decidePr(f, pass, h) : plan; });
+}
+
+export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold): Plan {
   const plan = (state: PlanState, p: Partial<Omit<Plan, "wait" | "waitKind" | "waitCode">> & { wait?: Wait | null } = {}): Plan => {
     const actions = permitted(f, p.actions ?? []);
     const wait = waitOrNoStep(p.wait ?? refusedWait(actions), actions, f.ghState === "OPEN" && f.inScope && !f.integration && !SETTLED_STATES.has(state));
@@ -867,8 +942,9 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
     // theirs too (core/may.ts mayPush).
     const byFix = !fixAllowed(f) && !!f.operator?.fix;
     if ((f.conflict.bucket === "merge" && !f.changesRequested) || f.conflict.bucket === "ask") actions.push(act("conflict", f.head, { bucket: f.conflict.bucket, ...(byFix ? { source: "operator" } : {}) }));
-  } else if (baseUpdateDue(f) && !held) {
+  } else if (baseUpdateDue(f) && !held && !hold) {
     // The same merge of the base brings a PR that is behind up to date; it never asks the contributor (a branch we cannot push goes to a batch).
+    // Only the PR next in its repo's merge order is updated (LineHold).
     actions.push(act("conflict", f.head, { bucket: "merge", update: true }));
   }
 
@@ -904,16 +980,20 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
   }
 
   let filingHeld: boolean | "retry" = false;
+  let batchHeld = false;
   if (e) {
     if (e.state === "waiting-premerge" && mergeAllowed(f) && premergeRetryDue(f)) actions.push(act("premerge", qHead));
     // The follow-ups of an approved PR are filed before it merges; a filing the pipeline's own job may not run (refused, or the pipeline off) holds nothing back.
     const retrying = followUpsRetrying(f);
     const filingFirst = (followUpsDue(f) || reviewFollowUpsDue(f) || retrying) && mayRun({ facts: f, action: act("followups", f.head) }, "pipeline").ok;
-    const singleOnly = f.verification?.state === VERIFY_UNAVAILABLE || f.verifyOverride || f.mainFix;
-    // A PR merges directly; one found behind that no update of ours brings up to date goes to a batch, unless it may only merge alone.
+    const singleOnly = aloneWhy(f) !== null;
+    // A PR merges directly; one found behind that no update of ours brings up to date goes to a batch, unless it may only merge alone: that
+    // one waits (behindAloneWait), as GitHub refuses its merge. A direct merge waits while its repo's batch is in flight (LineHold).
     const toBatch = batchFallback(f) && !singleOnly;
-    const mergeDue = eligible(f, e) && (!refusedAsBefore(f, e) || toBatch) && !f.mergeWaiting && !baseUpdateDue(f);
-    if (mergeDue && filingFirst) filingHeld = retrying && !followUpsDue(f) && !reviewFollowUpsDue(f) ? "retry" : true;
+    const mergeDue = eligible(f, e) && (!refusedAsBefore(f, e) || toBatch) && !f.mergeWaiting && !baseUpdateDue(f) && behindAloneWait(f) === null;
+    batchHeld = mergeDue && hold?.kind === "batch" && !toBatch;
+    if (batchHeld) { /* waits for the batch in flight (queueWait) */ }
+    else if (mergeDue && filingFirst) filingHeld = retrying && !followUpsDue(f) && !reviewFollowUpsDue(f) ? "retry" : true;
     else if (mergeDue) actions.push(act("merge", qHead, { singleOnly, batchable: !singleOnly, path: toBatch ? "batch" : "direct" }));
   }
 
@@ -941,7 +1021,11 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
     if (st === "ci-approval") return runsWait(f);
     // A batch holds its members' merges while merges are paused on the repo: the pause is what it waits on.
     if ((st === "in-batch" || st === "batch-checking") && f.tripped?.merge) return breakerWait("merge", f.tripped.merge);
+    if (hold?.kind === "batch" && (batchHeld || baseUpdateDue(f))) return system("batch", `the batch in flight in ${f.repo}${hold.batch ? ` (${hold.batch})` : ""}: the default branch requires up-to-date branches, so a merge beside it would leave it behind`);
+    if (hold?.kind === "update" && baseUpdateDue(f)) return system("base-update", `the update of its branch from the default branch, which requires up-to-date branches: next after ${hold.after} merges`);
     if (baseUpdateDue(f)) return system("base-update", "the update of its branch from the default branch, which requires up-to-date branches");
+    const alone = behindAloneWait(f);
+    if (alone) return alone;
     if (st === "waiting-ci" && f.baseUpdates > 0 && f.mergeable === "MERGEABLE") return system("ci", "CI on its branch, updated from the default branch");
     if ((st === "in-batch" || st === "batch-checking") && f.behind) {
       return system("batch", f.baseUpdates >= BASE_UPDATES_BEFORE_BATCH ? `its batch: the default branch moved before CI finished on the last ${f.baseUpdates} updates of its branch` : "its batch: its branch is behind the default branch and AutoCraft cannot update it");

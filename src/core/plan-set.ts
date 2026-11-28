@@ -1,7 +1,7 @@
 // The Plans of every PR and item at one moment: facts loaded once, decided once. The planner builds one per pass; lanes and
 // executors read it through planned() / plannedItems() instead of loading facts again.
 import { decideItem } from "./decide-item.ts";
-import { decidePr } from "./decide.ts";
+import { decidePrs } from "./decide.ts";
 import { loadPass, prFacts, type FactsOf } from "./facts.ts";
 import { itemFacts } from "./issue-facts.ts";
 import { inStep, loadPassBase, sharedDupes, type PassBase } from "./pass-load.ts";
@@ -37,7 +37,8 @@ export async function loadPlanSet(db: Db, opts: PlanSetOptions = {}): Promise<Pl
 /** The Plans of loaded facts. */
 export function decided({ run, prs, items }: LoadedFacts, now: number): PlanSet {
   const pass = loadPass(now);
-  return { run, now, pass, prs: prs.map((facts): PrPlan => ({ facts, plan: decidePr(facts, pass) })), items: items.map((facts): ItemPlanned => ({ facts, plan: decideItem(facts) })) };
+  const plans = decidePrs(prs, pass);
+  return { run, now, pass, prs: prs.map((facts, i): PrPlan => ({ facts, plan: plans[i]! })), items: items.map((facts): ItemPlanned => ({ facts, plan: decideItem(facts) })) };
 }
 
 export type FactsLoad = { now: number; run?: string | null | undefined; model?: string; refs?: string[]; base?: PassBase };

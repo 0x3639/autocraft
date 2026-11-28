@@ -88,6 +88,12 @@ export const CAR_BELOW_NOTE = "waits for the car below to land";
 export const RULES_NOTE = "the default branch's rules require branches to be up to date before merging";
 export const PROTECTION_NOTE = "the default branch's protection requires branches to be up to date before merging";
 export const BEHIND_NOTE = "a car's PR was behind the default branch once the car below landed: branches must be up to date before merging";
+/** Why a batch whose PR is behind a default branch that requires up-to-date branches is closed and rebuilt on it (the start of its summary). */
+export const BEHIND_REBUILT = "the batch PR is behind";
+/** Rebuilds of a batch lineage in a row for being behind after which the next waits BEHIND_REBUILD_WAIT_MS from the last build: the default branch outruns its CI. */
+export const BEHIND_REBUILDS = 3;
+/** Registered in the waits (Batch behind the default branch). */
+export const BEHIND_REBUILD_WAIT_MS = 30 * 60_000;
 
 export type BatchDeps = {
   /** Every git and gh command. */
@@ -465,6 +471,17 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
       id = x.below_id ?? null;
     }
     return null;
+  }
+
+  /** The batches before `b` in its lineage, in a row, closed because their PR was behind the default branch. */
+  async function behindRebuilds(b: BatchRow): Promise<number> {
+    let n = 0;
+    for (let id = b.parent_id; id !== null && n < 64; n++) {
+      const x = await getBatch(db, id);
+      if (!x || x.state !== "superseded" || !x.summary?.startsWith(BEHIND_REBUILT)) break;
+      id = x.parent_id;
+    }
+    return n;
   }
 
   /** The merge commit of the nearest car below `b` that landed, or null: none did, or its merge commit is not known. */
@@ -861,7 +878,20 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     // train runs one car at a time and the car is rebuilt on the default branch.
     if (info.mergeState === "BEHIND" && b.below_id !== null && b.below_id !== undefined) {
       await saveTrainNote(db, repo, BEHIND_NOTE, ACTOR);
-      return supersede(b, members, `the batch PR is behind ${branch} after the car below landed, and ${branch} requires branches to be up to date; rebuilt on it`);
+      return supersede(b, members, `${BEHIND_REBUILT} ${branch} after the car below landed, and ${branch} requires branches to be up to date; rebuilt on it`);
+    }
+    // A batch on the default branch that moved since (a merge made outside AutoCraft): GitHub refuses its merge, so it is rebuilt on the
+    // branch's head. After BEHIND_REBUILDS such rebuilds in a row the next waits a while, as the branch keeps moving before CI ends.
+    if (info.mergeState === "BEHIND") {
+      const n = await behindRebuilds(b);
+      const after = Date.parse(b.created_at) + BEHIND_REBUILD_WAIT_MS;
+      if (n >= BEHIND_REBUILDS && d.now().getTime() < after) {
+        const note = `${BEHIND_REBUILT} ${branch}, rebuilt ${n} times in a row as ${branch} moved before its CI ended; rebuilt again after ${new Date(after).toISOString().slice(11, 16)} UTC`;
+        if (b.summary !== note) await updateBatch(db, b.id, at(), { summary: note });
+        s.waiting.push(b.branch);
+        return;
+      }
+      return supersede(b, members, `${BEHIND_REBUILT} ${branch}, which requires branches to be up to date; rebuilt on it`);
     }
     // The batch PR is ours but a maintainer may review it too.
     const own = await liveGateChecked(db, d.querier, repo, b.pr_number!, "", log);

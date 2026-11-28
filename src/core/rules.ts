@@ -36,7 +36,7 @@ export const verifyAllows = (path: "rule" | "operator" | "maintainer" | null, st
 export const UNKNOWN_REREADS = 1;
 
 /** A refusal caused by GitHub or the network, not by the PR: tried once more before a person is asked. */
-export const TRANSIENT_REFUSAL = /\b5\d\d\b|timed? ?out|ETIMEDOUT|ECONN|EAI_AGAIN|rate limit|temporar|unavailable|bad gateway/i;
+export const TRANSIENT_REFUSAL = /\b5\d\d\b|timed? ?out|ETIMEDOUT|ECONN|EAI_AGAIN|rate limit|temporar|unavailable|bad gateway|base branch was modified/i;
 
 /** A merge refusal that only reports the state of CI, mergeable or the head: it clears when that state changes. Any other refusal is asked about. */
 export const STATE_REFUSAL = /^(not ready at merge time|head moved|no longer open|GitHub returned no such PR|the operator's merge answer is gone|verification at|behind the default branch)/;
@@ -45,6 +45,8 @@ export const STATE_REFUSAL = /^(not ready at merge time|head moved|no longer ope
  * step then merges the base into the branch (an update of ours, which keeps the approval), and the PR merges once CI is green on the new head.
  */
 export const BEHIND_REFUSAL = "behind the default branch, which requires branches to be up to date before merging";
+/** GitHub's refusal of a merge because the head is not up to date with its base (gh's and the API's wording). */
+export const UP_TO_DATE_REFUSAL = /not up to date with the base branch|head branch is out of date|branch is not up to date|base branch was modified/i;
 /**
  * Updates of a PR's branch from its base in a row after which a PR found behind again goes to the integration batches instead: the default
  * branch moved before CI finished on each of them, so another update would most likely be overtaken too.

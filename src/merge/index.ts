@@ -6,7 +6,7 @@
 // Without --apply it is a dry run: it reads the local tables only, calls nothing and writes nothing.
 import { baseRefusal, recordLiveBase } from "./base.ts";
 import { requiresUpToDate } from "./up-to-date.ts";
-import { BEHIND_REFUSAL } from "../core/rules.ts";
+import { BEHIND_REFUSAL, UP_TO_DATE_REFUSAL } from "../core/rules.ts";
 import { inRepoScope } from "../runner/scope.ts";
 import { mergeVerdicts } from "./approval.ts";
 import { DRAFT_REFUSAL } from "./safe-merge.ts";
@@ -96,6 +96,8 @@ export type MergeParams = {
   dryRun?: boolean;
   /** Only PRs this accepts are merged. */
   only?: (e: QueueEntry) => boolean;
+  /** The repo has a batch in flight: where the default branch requires up-to-date branches, a merge beside it would leave it behind, so none is made. */
+  besideBatch?: boolean;
   /** Called with the running count of PRs merged, after each merge. */
   onMerged?: (merged: number) => void;
   /** Who asked; default: an operator at the command line. */
@@ -283,7 +285,9 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
     // A retargeted PR is not a refusal either: the mirror takes the live base. A review that read another one is stale then and made again;
     // off the default branch the PR waits for a person.
     if (baseWhy) { await recordLiveBase(db, repo, e.number, e.head, info.baseRef); log(`  ${refOf(e)}: ${baseWhy}; not merged`); continue; }
-    const upToDate = info.mergeState === "BEHIND" || summary.merged.length ? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef) : null;
+    const upToDate = info.mergeState === "BEHIND" || summary.merged.length || params.besideBatch ? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef) : null;
+    // The plan holds these back already (src/core/decide.ts lineHolds); a PR decided apart from its repo's batch is held here.
+    if (params.besideBatch && upToDate === true) { log(`  ${refOf(e)}: the default branch requires up-to-date branches and a batch is in flight; left for after it`); summary.attempted.pop(); continue; }
     // Where the branch must be up to date, a merge of this run left the others behind, though GitHub may not report it yet: the next round reads them again.
     if (summary.merged.length && upToDate === true) { log(`  ${refOf(e)}: the default branch requires up-to-date branches and just moved; left for the next round`); summary.attempted.pop(); continue; }
     // GitHub reports BEHIND where the branch must be up to date: the refusal plans the update of the branch (src/core/decide.ts baseUpdateDue).
@@ -322,6 +326,13 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
         continue;
       }
       if (why.includes(DRAFT_REFUSAL)) { log(`  ${refOf(e)}: turned into a draft; not merged`); continue; }
+      // The merge state read before the merge may have been stale (the default branch had just moved): read again, a refusal that only
+      // reports that state is recorded as such and asks nobody.
+      const now = await prInfo(d.querier, repo, e.number).catch(() => null);
+      if (now && now.head !== e.head) { await refuse(e, method, `head moved from ${short(e.head)} to ${short(now.head)} since the review`); continue; }
+      if (now?.mergeState === "BEHIND" || UP_TO_DATE_REFUSAL.test(why)) {
+        if ((upToDate ?? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef)) !== false) { await refuse(e, method, BEHIND_REFUSAL); continue; }
+      }
       await refuse(e, method, `${d.mergeCommand}: ${why}${await commandNote(db, repo, d.mergeCommand, { number: e.number, head: e.head })}`);
       continue;
     }

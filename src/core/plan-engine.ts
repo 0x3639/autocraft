@@ -13,7 +13,7 @@ import { ownersStamp } from "../owners.ts";
 import { config } from "../data/control/index.ts";
 import { allowIdleSnapshot, loadChangeCursor, pruneChanges, readChanges, recordPass, type ChangeCursor, type PassCount, type ShadowDiff } from "../data/planner/index.ts";
 import { decideItem } from "./decide-item.ts";
-import { decidePr } from "./decide.ts";
+import { decidePrs } from "./decide.ts";
 import { loadPass } from "./facts.ts";
 import { loadPassBase } from "./pass-load.ts";
 import type { ItemFacts, PrFacts } from "./plan.ts";
@@ -197,7 +197,10 @@ export async function planPass(db: Db, o: PlanPassOptions): Promise<PlanPass> {
   }
   const kept = states.get(db)!;
   const pass = loadPass(now);
-  const prs = [...kept.prs.values()].sort(byRef).map((facts): PrPlan => { facts.now = now; return { facts, plan: decidePr(facts, pass) }; });
+  const keptPrs = [...kept.prs.values()].sort(byRef);
+  for (const facts of keptPrs) facts.now = now;
+  const prPlans = decidePrs(keptPrs, pass);
+  const prs = keptPrs.map((facts, i): PrPlan => ({ facts, plan: prPlans[i]! }));
   const items = [...kept.items.values()].sort(byRef).map((facts): ItemPlanned => { facts.now = now; return { facts, plan: decideItem(facts) }; });
   let plans: PlanSet = { run, now, pass, prs, items };
   const shadowRan = read.full !== null;
