@@ -13,7 +13,7 @@
 //                          RESUME_TRIES times; then it stays parked with the reason in its error.
 // A parked volume whose last checkpoint failed holds work no checkpoint has: it is kept past PARKED_VOLUME_MS.
 // A PR fix session's parked workspace ends FIX_SESSION_PARKED_END_MS after it parked, volume and all (its steps store their work).
-// A review's own workspace ends once parked, or once its job is gone and not resuming (reviewWorkspaceDone).
+// A review's own workspace ends once its job is gone and not resuming, or, made outside a job, once parked (reviewWorkspaceDone).
 //   any live   → failed    the pod could not start or seed, or passed its time limit; pod and volume deleted
 //   ended                  set by whoever is done with it; the pass deletes pod and volume
 // While ready, a checkpoint (`git diff --binary` against the base commit) is stored every CHECKPOINT_EVERY_MS. Seeding,
@@ -436,24 +436,25 @@ function podFailure(pod: KPod): string {
 }
 
 /**
- * A review's own workspace (src/fixsession/review.ts) that no review will use again: parked with no call it resumes for (it went
- * idle, or its resumes ran out), or its job ended without ending it (stopped, failed) and is not waiting to resume. A running or
- * resuming job's workspace stays for that job; one parked under its call (node lost, evicted) resumes for it as any other.
+ * Why a review's own workspace (src/fixsession/review.ts) is one no review will use again, or null: its job ended without ending
+ * it (stopped, failed) and is not waiting to resume, or, made outside a job, it is parked with no call it resumes for (it went
+ * idle, or its resumes ran out). A running or resuming job's workspace stays for that job, also parked: a pod lost before the
+ * review bound its call (preempted while the tree was made ready) is resumed by the review, one lost under its call by that call.
  */
-async function reviewWorkspaceDone(c: Ctx, w: WorkspaceRow): Promise<boolean> {
+async function reviewWorkspaceDone(c: Ctx, w: WorkspaceRow): Promise<string | null> {
   const job = reviewWorkspaceJob(w);
-  if (job === undefined) return false;
-  if (w.state === "parked" && !resumesFor(c, w)) return true;
-  if (job === null) return false;
+  if (job === undefined) return null;
+  if (job === null) return w.state === "parked" && !resumesFor(c, w) ? "idle" : null;
   const j = (await loadJobs(c.d.db, [job])).get(job);
-  return !j || !(j.state === "running" || (j.state === "queued" && j.resumes > 0));
+  return !j || !(j.state === "running" || (j.state === "queued" && j.resumes > 0)) ? "its job is gone" : null;
 }
 
 async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   const now = c.now();
   const age = now - Date.parse(w.state_at);
-  if (await reviewWorkspaceDone(c, w)) {
-    if (await moveWorkspace(c.d.db, w.id, LIVE_STATES, "ended", {}, now)) c.d.log(`workspace launcher: review workspace ${w.id} ended (${w.state === "parked" && !resumesFor(c, w) ? "idle" : "its job is gone"})`);
+  const done = await reviewWorkspaceDone(c, w);
+  if (done) {
+    if (await moveWorkspace(c.d.db, w.id, LIVE_STATES, "ended", {}, now)) c.d.log(`workspace launcher: review workspace ${w.id} ended (${done})`);
     return;
   }
   if (w.state === "parked") {
