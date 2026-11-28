@@ -38,7 +38,7 @@ const HOLD_TITLE = "Open question from the review";
 const OUTSIDE_TITLE = "Changes outside the pull request's purpose";
 const SHORT_TITLE = 80;
 
-export type FollowupsParams = { repo: string; limit?: number; onHandled?: (n: number) => void; by?: By };
+export type FollowupsParams = { repo: string; limit?: number; /** Only this PR (a per-item job); a head is claimed before it is filed, so two jobs never file one. */ number?: number; onHandled?: (n: number) => void; by?: By };
 export type FollowupsDeps = { exec: Exec; now: () => Date; /** The app lane's token source; default: the secrets file's app. */ lane?: Pick<Writer, "mint" | "appClient"> };
 export type FollowupsSummary = { repo: string; filed: string[]; commented: string[]; /** Heads whose follow-ups were all filed before: recorded, nothing posted. */ repeated: string[]; failed: { ref: string; reason: string }[]; skipped: { ref: string; reason: string }[] };
 
@@ -102,7 +102,7 @@ const entryKey = (f: FollowupEntry): string => (f.title === HOLD_TITLE && !f.whe
 export async function runPremergeFollowups(db: Db, params: FollowupsParams, log: (line: string) => void = console.log, deps: FollowupsDeps = defaultFollowupsDeps()): Promise<FollowupsSummary> {
   const { repo } = params, by = params.by ?? CLI_BY;
   const s: FollowupsSummary = { repo, filed: [], commented: [], repeated: [], failed: [], skipped: [] };
-  const due = await planned(db, "followups", { repo, by });
+  const due = (await planned(db, "followups", { repo, by })).filter((p) => params.number === undefined || p.facts.number === params.number);
   const login = await pipelineLogin(db);
   const w: Writer = { db, login: ACTOR, ...deps.lane };
   let handled = 0;

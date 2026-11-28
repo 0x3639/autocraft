@@ -58,6 +58,14 @@ export async function loadActionsDue(db: Db, f?: { repos?: string[]; kinds?: Act
   return rows as unknown as DueAction[];
 }
 
+/** `pending` rows of `kinds` with failed tries, for when each is tried again (core/backoff.ts rowRetryAt). */
+export async function loadActionRetries(db: Db, kinds: readonly ActionKind[]): Promise<{ id: number; repo: string; attempts: number; updatedAt: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom(T).select(["id", "repo", "attempts", "updated_at"])
+    .where("state", "=", "pending").where("attempts", ">", 0).where(kx.inList(db, "kind", [...kinds])).orderBy("id"));
+  return rows.map((r) => ({ id: Number(r.id), repo: r.repo, attempts: Number(r.attempts), updatedAt: r.updated_at }));
+}
+
 /**
  * Batched update that writes only when the state or, when given, the reason, the comment or the tries differ from the stored row, so a
  * repeated waiting state wakes nothing. `done` also sets `done_at`. `from`: only rows still in one of these states. `was`: only a row still

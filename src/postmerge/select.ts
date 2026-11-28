@@ -5,7 +5,7 @@ import { listItems } from "../data/mirror/index.ts";
 import { loadMergedInfo } from "../data/merge/index.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
 import { listPostmergeReviewed, loadFilings, loadFollowupFixPrs, loadFollowups, loadPendingDefects, loadPostmerge, loadRecentFiled } from "../data/review/index.ts";
-import { planned } from "../core/select.ts";
+import { planned, type Planned } from "../core/select.ts";
 import type { PlanSet } from "../core/plan-set.ts";
 import { filingOutcome, HELD_STUCK_MS } from "../conversations/held.ts";
 import type { Finding } from "./parse.ts";
@@ -29,11 +29,11 @@ export async function selectPostmerge(db: Db, repo: string, now = Date.now(), ru
     .sort((a, b) => (a.merged_at < b.merged_at ? -1 : a.merged_at > b.merged_at ? 1 : 0) || a.number - b.number);
 }
 
-/** The repos with a merged PR to review, from a pass's Plans. */
-export async function postmergeRepos(db: Db, plans: PlanSet, now: number, run: string | null): Promise<string[]> {
+/** The merged PRs to review, from a pass's Plans. */
+export async function postmergeDue(db: Db, plans: PlanSet, now: number, run: string | null): Promise<Planned[]> {
   const due = await planned(db, "postmerge", { now, run, plans });
   const merged = due.length ? await loadMergedInfo(db, due.map((p) => ({ repo: p.facts.repo, number: p.facts.number }))) : new Map<string, unknown>();
-  return [...new Set(due.filter((p) => merged.has(`${p.facts.repo}#${p.facts.number}`)).map((p) => p.facts.repo))];
+  return due.filter((p) => merged.has(`${p.facts.repo}#${p.facts.number}`));
 }
 
 /** The PRs among `numbers` that the pipeline merged, by number. */

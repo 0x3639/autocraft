@@ -18,6 +18,7 @@ import { CLI_BY, type By } from "../core/gates.ts";
 import { planned } from "../core/select.ts";
 import { mergedPr, selectPostmerge, type MergedPr } from "./select.ts";
 import { jobItem } from "../runner/job-items.ts";
+import { leaseItem } from "../runner/leases.ts";
 import { flatMapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { addAudit, tripMergeBreakers, writeSetting } from "../data/control/index.ts";
@@ -34,6 +35,8 @@ export type PostmergeParams = {
   repo: string; limit?: number;
   /** Review these PRs of the repo whether or not they have a review (the `--again` command). */
   only?: number[];
+  /** Only this PR, if it is due (a per-item job). */
+  number?: number;
   onHandled?: (n: number) => void;
   /** Who asked; a command-line run is an operator's. */
   by?: By;
@@ -114,13 +117,23 @@ export async function saveReview(db: Db, c: { repo: string; number: number }, r:
 
 export async function runPostmerge(db: Db, params: PostmergeParams, log: (line: string) => void = console.log, deps: PostmergeDeps = defaultPostmergeDeps(db)): Promise<PostmergeSummary> {
   const { repo } = params;
-  const runId = `postmerge-${repo}-${now().replace(/[-:]/g, "").slice(0, 15)}`;
-  let cands: MergedPr[] = params.only ? await flatMapSeq(params.only, async (n) => { const m = await mergedPr(db, repo, n); return m ? [m] : []; }) : await selectPostmerge(db, repo, undefined, undefined, undefined, params.by);
+  const runId = `postmerge-${repo}${params.number === undefined ? "" : `-${params.number}`}-${now().replace(/[-:]/g, "").slice(0, 15)}`;
+  let cands: MergedPr[] = params.only ? await flatMapSeq(params.only, async (n) => { const m = await mergedPr(db, repo, n); return m ? [m] : []; })
+    : (await selectPostmerge(db, repo, undefined, undefined, undefined, params.by)).filter((c) => params.number === undefined || c.number === params.number);
   const s: PostmergeSummary = { runId, repo, candidates: cands.length, reviewed: 0, findings: 0, defects: 0, failed: [] };
   cands = await takersCut(db, cands, params.limit, repo, (c) => c.number);
   if (!cands.length) { log(`postmerge ${repo}: nothing to review`); return s; }
   let handled = 0;
+  // Each PR's lease keeps a job without a lane (every due PR) off the PR a PR's own job reviews.
   await pool(cands.map((c) => async () => {
+    const release = await leaseItem(db, `postmerge:${refOf(c)}`, log);
+    if (!release) return;
+    try { await reviewOne(c); } finally { await release(); }
+  }), poolRoom(db, () => [repo], (i) => [{ repo, number: cands[i]!.number }]));
+  log(`postmerge ${repo}: ${s.reviewed} reviewed, ${s.findings} findings (${s.defects} defects), ${s.failed.length} without an answer`);
+  return s;
+
+  async function reviewOne(c: MergedPr): Promise<void> {
     const p = await prepare(db, c, deps);
     if (p.kind === "error") {
       await jobItem(db, repo, c.number, p.error, log);
@@ -149,9 +162,7 @@ export async function runPostmerge(db: Db, params: PostmergeParams, log: (line: 
       s.failed.push(refOf(c));
     }
     params.onHandled?.(++handled);
-  }), poolRoom(db, () => [repo], (i) => [{ repo, number: cands[i]!.number }]));
-  log(`postmerge ${repo}: ${s.reviewed} reviewed, ${s.findings} findings (${s.defects} defects), ${s.failed.length} without an answer`);
-  return s;
+  }
 }
 
 /** A backfill reaching further back than this needs the operator's confirmation. */

@@ -5,10 +5,11 @@
 // The ci-approve step approves them (approveRuns) for repos an operator approved. Set only from the dashboard
 // (src/dash/api/admin.ts).
 import { jobItem } from "../runner/job-items.ts";
+import { leaseItem } from "../runner/leases.ts";
 import { MAX_FAILURES } from "../core/rules.ts";
 import { ciAt } from "../core/evidence.ts";
 import { optionalChecks } from "../optional-checks.ts";
-import { planned, runnable } from "../core/select.ts";
+import { planned, runnable, type Planned } from "../core/select.ts";
 import type { PlanSet } from "../core/plan-set.ts";
 import type { Exec } from "../fixup/git.ts";
 import { guard } from "../core/guard.ts";
@@ -101,11 +102,11 @@ export async function needsWork(db: Db, repo: string, by: By = CLI_BY, log: (lin
   return out.sort((a, b) => a.number - b.number);
 }
 
-/** The repos the step has work in, from a pass's Plans. */
-export async function ciApproveRepos(db: Db, plans: PlanSet, run: string | null): Promise<Set<string>> {
+/** The PRs the step has work on, from a pass's Plans. */
+export async function ciApproveDue(db: Db, plans: PlanSet, run: string | null): Promise<Planned[]> {
   const due = await planned(db, "approve-ci", { run, plans });
   const rows = await loadRunApprovals(db, due.map((p) => ({ repo: p.facts.repo, number: p.facts.number })));
-  return new Set(due.filter((p) => rows.has(headOf(p.facts.repo, p.facts.number, p.action.head!))).map((p) => p.facts.repo));
+  return due.filter((p) => rows.has(headOf(p.facts.repo, p.facts.number, p.action.head!)));
 }
 
 /** Runs of a candidate the step may still try: pull_request runs with fewer than MAX_FAILURES failed attempts. */
@@ -127,6 +128,8 @@ export type ApproveDeps = {
   exec: Exec;
   /** Most PRs to approve runs for. */
   limit: number;
+  /** Only this PR (a per-item job). */
+  number?: number;
   log?: (line: string) => void;
   /** Who asked; a command-line run is an operator's. */
   by?: By;
@@ -140,43 +143,47 @@ export async function approveRuns(db: Db, repo: string, d: ApproveDeps): Promise
   const out: ApproveResult = { approved: [], skipped: [], failed: [] };
   const save = async (c: Candidate, runs: WaitingRun[], approved: number[], failed: Record<string, number>): Promise<void> =>
     await saveRunResults(db, [{ key: headOf(repo, c.number, c.head), runs, approved, failed, approvedNow: approved.length > 0 }]);
-  for (const c of await needsWork(db, repo, d.by, log)) {
+  for (const c of (await needsWork(db, repo, d.by, log)).filter((x) => d.number === undefined || x.number === d.number)) {
     if (out.approved.length + out.failed.length >= d.limit) break;
     const ref = `${repo}#${c.number}`;
-    let runs = c.runs;
-    let pr: { state?: string; draft?: boolean; head?: { sha?: string; repo?: { full_name?: string } | null }; base?: { repo?: { full_name?: string } | null } };
+    const release = await leaseItem(db, `approve-ci:${ref}`, log);
+    if (!release) continue;
     try {
-      if (c.reread) runs = await readRuns(d.gh, repo, c.head);
-      pr = JSON.parse(await d.gh(["api", `repos/${slugOf(repo)}/pulls/${c.number}`]));
-    } catch (e) {
-      await jobItem(db, repo, c.number, `CI runs not read: ${(e as Error).message}`, log);
-      out.failed.push(ref);
-      continue;
-    }
-    const sameRepo = !pr.head?.repo || pr.head.repo.full_name === pr.base?.repo?.full_name;
-    if (pr.state !== "open" || pr.draft !== false || pr.head?.sha !== c.head || sameRepo) {
-      await jobItem(db, repo, c.number, "CI runs skipped: closed, a draft, at another head or not from a fork", log);
-      if (c.reread) await save(c, c.runs, [], c.failed);
-      out.skipped.push(ref);
-      continue;
-    }
-    const todo = runs.filter((r) => r.event === "pull_request" && (c.failed[r.id] ?? 0) < MAX_FAILURES);
-    const failed = { ...c.failed };
-    const done: number[] = [];
-    let stopped: string | null = null;
-    for (const run of todo) {
-      const g = await guard(db, { repo, number: c.number }, { kind: "approve-ci", head: c.head }, d.by ?? CLI_BY);
-      if ("refused" in g) { stopped = g.refused; break; }
-      const r = await ghApproveRun(w, d.exec, g, run.id, { head: c.head, workflow: run.name });
-      if (r.code === 0) done.push(run.id);
-      else if (REPEATABLE.test(`${r.stderr} ${r.stdout}`)) failed[run.id] = (failed[run.id] ?? 0) + 1;
-      else log(`${ref}: run ${run.id}: ${(r.stderr || r.stdout).trim().slice(0, 120)}; will retry`);
-    }
-    await save(c, runs.filter((r) => !done.includes(r.id)), done, failed);
-    if (stopped !== null) { await jobItem(db, repo, c.number, `CI runs not approved: ${stopped}`, log); out.skipped.push(ref); continue; }
-    const bad = todo.length - done.length;
-    (bad ? out.failed : out.approved).push(ref);
-    await jobItem(db, repo, c.number, bad ? `${bad} of ${todo.length} CI runs not approved` : `approved ${todo.length} CI run${todo.length === 1 ? "" : "s"}`, log);
+      let runs = c.runs;
+      let pr: { state?: string; draft?: boolean; head?: { sha?: string; repo?: { full_name?: string } | null }; base?: { repo?: { full_name?: string } | null } };
+      try {
+        if (c.reread) runs = await readRuns(d.gh, repo, c.head);
+        pr = JSON.parse(await d.gh(["api", `repos/${slugOf(repo)}/pulls/${c.number}`]));
+      } catch (e) {
+        await jobItem(db, repo, c.number, `CI runs not read: ${(e as Error).message}`, log);
+        out.failed.push(ref);
+        continue;
+      }
+      const sameRepo = !pr.head?.repo || pr.head.repo.full_name === pr.base?.repo?.full_name;
+      if (pr.state !== "open" || pr.draft !== false || pr.head?.sha !== c.head || sameRepo) {
+        await jobItem(db, repo, c.number, "CI runs skipped: closed, a draft, at another head or not from a fork", log);
+        if (c.reread) await save(c, c.runs, [], c.failed);
+        out.skipped.push(ref);
+        continue;
+      }
+      const todo = runs.filter((r) => r.event === "pull_request" && (c.failed[r.id] ?? 0) < MAX_FAILURES);
+      const failed = { ...c.failed };
+      const done: number[] = [];
+      let stopped: string | null = null;
+      for (const run of todo) {
+        const g = await guard(db, { repo, number: c.number }, { kind: "approve-ci", head: c.head }, d.by ?? CLI_BY);
+        if ("refused" in g) { stopped = g.refused; break; }
+        const r = await ghApproveRun(w, d.exec, g, run.id, { head: c.head, workflow: run.name });
+        if (r.code === 0) done.push(run.id);
+        else if (REPEATABLE.test(`${r.stderr} ${r.stdout}`)) failed[run.id] = (failed[run.id] ?? 0) + 1;
+        else log(`${ref}: run ${run.id}: ${(r.stderr || r.stdout).trim().slice(0, 120)}; will retry`);
+      }
+      await save(c, runs.filter((r) => !done.includes(r.id)), done, failed);
+      if (stopped !== null) { await jobItem(db, repo, c.number, `CI runs not approved: ${stopped}`, log); out.skipped.push(ref); continue; }
+      const bad = todo.length - done.length;
+      (bad ? out.failed : out.approved).push(ref);
+      await jobItem(db, repo, c.number, bad ? `${bad} of ${todo.length} CI runs not approved` : `approved ${todo.length} CI run${todo.length === 1 ? "" : "s"}`, log);
+    } finally { await release(); }
   }
   return out;
 }

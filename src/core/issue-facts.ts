@@ -11,7 +11,7 @@ import { plainLogin } from "../github/identity.ts";
 import { PIPELINE_LOGIN_KEY, pipelineWrites, unsentAsk } from "./rules.ts";
 import { assignmentIn, ownPrSet, queuerIn, refreshTimes, standingIn, workflowFactOf, type FactsOf } from "./facts.ts";
 import { tripsOfRepo } from "./push-outcome.ts";
-import { issueReviewDueAt } from "./backoff.ts";
+import { issueReviewDueAt, rowRetryAt } from "./backoff.ts";
 import { needsDecisionOf, refereeClosed, securityOf, settle, topOf, SURE, type Referee } from "../classify/settled.ts";
 import { JEV_FLAG_NO, JEV_NEEDS_DECISION_YES, JEV_SECURITY_YES } from "../classify/parse.ts";
 import { embedderId, modelName } from "../embed/model.ts";
@@ -69,7 +69,9 @@ const askedSince = (a: IssueAttempt): string => a.question?.at ?? a.attempt.upda
 function closeOf(d: ItemPassData, ref: string): ItemFacts["close"] {
   const a = d.closes.get(ref);
   const auto = a?.kind === "ask-author" && d.workflow.live.get(ref)?.authorAsk === "auto";
-  return a ? { id: a.id, by: a.by, weight: a.weight, at: a.created_at, ...(auto ? { auto: true as const } : {}) } : null;
+  const failures = Number(a?.attempts ?? 0);
+  const retry = a && failures > 0 ? { at: rowRetryAt(failures, a.updated_at), failures, ask: a.kind === "ask-author" } : null;
+  return a ? { id: a.id, by: a.by, weight: a.weight, at: a.created_at, ...(auto ? { auto: true as const } : {}), ...(retry ? { retry } : {}) } : null;
 }
 
 /** The open tracked items of the load, in repo and number order. */
@@ -176,6 +178,8 @@ function factsOf(db: Db, d: ItemPassData, rows: ReturnType<typeof rowsOf>): Item
     if ((ir?.state === "queued" || (ir?.state === "reporter" && ir.reporterAnswered)) && ir.tries > 0 && ir.triedAt) refresh.soon(ref, issueReviewDueAt(ir));
     const unsent = ir && (ir.state === "posting" || ir.state === "ask") ? unsentAsk(ir.postTries, now) : null;
     if (unsent !== null && unsent !== "final") refresh.soon(ref, unsent.until);
+    const close = closeOf(d, ref);
+    refresh.soon(ref, close?.retry?.at);
     const refreshAt = refresh.at(ref);
     return {
       repo: r.repo, number: r.number, kind: r.kind as ItemFacts["kind"], open: true, assignment: assignmentIn(pipelineLogin, d.assignments.get(ref), r.assignees), now, ...(refreshAt !== undefined ? { refreshAt } : {}),
@@ -195,7 +199,7 @@ function factsOf(db: Db, d: ItemPassData, rows: ReturnType<typeof rowsOf>): Item
       embedHash, embeddedHash: t.embeddedHash, priorityHash: t.priority?.hash ?? null, scannedHash: t.scannedHash,
       pairsToCheck: t.pairsToCheck, inCompareSet: t.compare ?? false,
       labels: { quietFix: d.quiet.has(ref), existing: json<unknown[]>(r.labels, []).map(String), labeledNote: d.stages.get(ref)?.labeledNote ?? null },
-      close: closeOf(d, ref),
+      close,
       issueReview: ir ?? null,
       openPr: r.kind === "issue" ? openPrOf(r.repo, r.number) : null,
       implement: {

@@ -29,7 +29,7 @@ import { PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/write.ts";
 import { embedDue } from "../embed/store.ts";
 import { selectFixups } from "../fixup/select.ts";
 import { approvedRepos } from "../core/repo-approvals.ts";
-import { ciApproveRepos } from "../merge/ci-approval.ts";
+import { ciApproveDue } from "../merge/ci-approval.ts";
 import { batchesDue, mergeJobLimits, publishBackoffs } from "../merge/batch-store.ts";
 import { trackedNames } from "../repos.ts";
 import { inFlightNow, ownLane, planned, type Planned } from "../core/select.ts";
@@ -39,13 +39,13 @@ import { collectDue } from "../verify/results.ts";
 import { featureRepos } from "../build/features.ts";
 import { nightlyRepos } from "../nightly/index.ts";
 import { EVAL_EVERY_MS, evalRepo } from "../eval/schedule.ts";
-import { prBuildsDue } from "../prbuild/index.ts";
+import { prBuildItemsDue } from "../prbuild/index.ts";
 import { actLimit, actUsedToday } from "../conversations/usage.ts";
 import { queueHead } from "../conversations/queue.ts";
 import { filingWakes, heldDue } from "../conversations/held.ts";
 import { defaultPerDay, lanesInOrder, limitSteps, zeroOnlySteps } from "../stages/registry.ts";
 import { premergeCandidates } from "../premerge/review.ts";
-import { pendingDefects, postmergeRepos, stuckFilings } from "../postmerge/select.ts";
+import { pendingDefects, postmergeDue, stuckFilings } from "../postmerge/select.ts";
 import { mainFixClock, mainFixDueRepos } from "../mainfix/index.ts";
 import { statusDueIn, statusRetriesAt, statusRetriesDue } from "../prstatus/index.ts";
 import { waitsForHaiku } from "../priority/index.ts";
@@ -55,9 +55,10 @@ import { PIPELINE_DRAIN } from "../core/rules.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
-import { APPROVED_LANE, approvedLane, hasApprovedLane, isHeadSha, ITEM_LANE, knownStep, loadSteps, perItemLane, type Params, type StepDef } from "./steps.ts";
+import { APPROVED_LANE, approvedLane, hasApprovedLane, isHeadSha, ITEM_LANE, loadSteps, perItemLane, type Params, type StepDef } from "./steps.ts";
 import { repoInScope, type RepoScope, type ScopeFor } from "../core/scope.ts";
-import { loadRepoScopes } from "../data/workflow/index.ts";
+import { loadActionRetries, loadRepoScopes } from "../data/workflow/index.ts";
+import { CLOSE_KINDS } from "../act/gone.ts";
 import { refreshOutsideHolds } from "../outside.ts";
 import { ackDeadlines, addAudit, freshConfig, loadAuditMax, loadLiveConfig, loadStageLimits, loadTrips, readSettingsSnapshot, rereadSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
 import { dropJobCalls } from "./lifecycle.ts";
@@ -67,7 +68,7 @@ import { loadTakerSignature } from "../data/runners/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadDueOwnRetries } from "../data/implement/index.ts";
 import { loadRefereeFailureTimes } from "../data/triage/index.ts";
-import { failureDelayMs } from "../core/backoff.ts";
+import { failureDelayMs, rowRetryAt } from "../core/backoff.ts";
 import { STEP_STAGE, tripOf } from "../core/push-outcome.ts";
 import { planPass, type PlanPass } from "../core/plan-engine.ts";
 import { filterSeq, mapSeq, someSeq } from "../async-seq.ts";
@@ -93,12 +94,6 @@ export const KEY_BY = "pipeline_changed_by", KEY_AT = "pipeline_changed_at";
 const MARK_PLANNED_AT = "planned_at", MARK_SEQS_SEEN = "seqs_seen", MARK_WAKE_AT = "wake_at", MARK_STATUS = "status";
 
 // ---- lanes ---------------------------------------------------------------------
-
-/** The most items one job of `step` works: the largest limit it takes. */
-const limitMax = (step: string): number => {
-  const p = knownStep(step)?.params.find((x) => x.name === "limit");
-  return p?.kind === "int" ? p.max : Infinity;
-};
 
 /** The first (best-scored) planned PR of each repo. */
 const firstByRepo = (items: Planned[]): Map<string, Planned> => {
@@ -143,6 +138,8 @@ export type Lane = {
   topics?: string[];
   /** Input that no topic reports, e.g. the room under a daily limit. */
   extra?: (db: Db) => Promise<string>;
+  /** Input of one repo that no topic reports: part of that repo's jobs' fingerprints only, so it does not run other repos' idle jobs again. */
+  repoExtra?: (db: Db, repo: string) => Promise<string>;
   /** Least time between two of the lane's jobs: for cheap recomputes whose input moves in bursts (a sync writes in several transactions) and that no stage waits on. */
   minGapMs?: number;
   detect: (db: Db, ctx: PlanCtx) => Promise<Candidate[]>;
@@ -254,6 +251,10 @@ async function servable(db: Db, ctx: PlanCtx, kind: ActionKind, step: string, fr
   return out;
 }
 
+/** The Act step's closes and author asks whose last tries failed, with when each is tried again. */
+const actRetries = async (db: Db): Promise<{ id: number; repo: string; failures: number; at: number }[]> =>
+  (await loadActionRetries(db, [...CLOSE_KINDS, "ask-author"])).map((r) => ({ id: r.id, repo: r.repo, failures: r.attempts, at: rowRetryAt(r.attempts, r.updatedAt) }));
+
 /** The round-robin cursor of a lane: the repo its last job took. */
 const cursorOf = async (db: Db, ctx: PlanCtx, name: "review" | "verify"): Promise<string | null> =>
   (ctx.marks ??= new Map([...(await loadLaneState(db, ["cursor"])).values()].map((r) => [r.step, r.value]))).get(name) ?? null;
@@ -347,13 +348,14 @@ type FpRecord = { job: number | null; fp: string };
  * PR (`prSig`: prSigOf its facts) in place of the counters, so an idle item job runs again when its PR changed, not when any item did.
  * A repo job proposed for its due items (Candidate.refs) reads those PRs the same way (`refsSig`: refsSigOf them).
  */
-export async function fingerprintOf(db: Db, lane: Pick<Lane, "topics" | "extra">, step: string, params: Params, seqs?: Record<string, number>, prSig?: string, refsSig?: string): Promise<string> {
+export async function fingerprintOf(db: Db, lane: Pick<Lane, "topics" | "extra" | "repoExtra">, step: string, params: Params, seqs?: Record<string, number>, prSig?: string, refsSig?: string): Promise<string> {
   const repo = typeof params.repo === "string" ? params.repo : "";
-  if (prSig !== undefined && lanePrOf(params) !== null) return [step, repo, `#${lanePrOf(params)}`, prSig, await extraOf(db, lane.extra), await takersOf(db)].join("|");
-  if (refsSig !== undefined && lanePrOf(params) === null) return [step, repo, `refs:${refsSig}`, await extraOf(db, lane.extra), await takersOf(db)].join("|");
+  const extra = async (): Promise<string> => [await extraOf(db, lane.extra), repo && lane.repoExtra ? await lane.repoExtra(db, repo) : ""].filter(Boolean).join("|");
+  if (prSig !== undefined && lanePrOf(params) !== null) return [step, repo, `#${lanePrOf(params)}`, prSig, await extra(), await takersOf(db)].join("|");
+  if (refsSig !== undefined && lanePrOf(params) === null) return [step, repo, `refs:${refsSig}`, await extra(), await takersOf(db)].join("|");
   if (seqs === undefined) seqs = await db.seqs();
   const topics = lane.topics ?? INPUT_TOPICS;
-  return [step, repo, ...topics.map((t) => seqs[t] ?? 0), await extraOf(db, lane.extra), await takersOf(db)].join("|");
+  return [step, repo, ...topics.map((t) => seqs[t] ?? 0), await extra(), await takersOf(db)].join("|");
 }
 
 /** A digest of the due items of a repo job and of each one's facts (`sigOf`: prSigOf, undefined for an item without facts). */
@@ -448,14 +450,14 @@ async function cifixRepos(db: Db, ctx: PlanCtx, buckets: string[]): Promise<stri
   return flightFirst(await plansOf(db, ctx), [...new Set(due.map((p) => p.facts.repo))].filter((r) => repos.has(r)).sort());
 }
 
-/** A PR due the work of a per-item step (src/runner/concurrency.ts); `approved`: a person started or approved it (ownLane). */
+/** An item due the work of a per-item step (src/runner/concurrency.ts); `approved`: a person started or approved it (ownLane). */
 /** `head`: the PR's head now, which the job's params name (steps.ts HEAD_PARAM). */
 type LaneDue = { repo: string; number: number; approved: boolean; head?: string | null };
 const laneDue = (p: { facts: PrFacts }): LaneDue => ({ repo: p.facts.repo, number: p.facts.number, approved: ownLane(p.facts), head: p.facts.head });
 
 /**
- * The jobs of a per-item step, one per due PR of `repos`: first those a person started or approved, in `due` order
- * (`{ repo, number, lane: "approved" }`), then the others (`{ repo, number, lane: "item" }`), taking one PR of each repo in turn in
+ * The jobs of a per-item step, one per due item of `repos`: first those a person started or approved, in `due` order
+ * (`{ repo, number, lane: "approved" }`), then the others (`{ repo, number, lane: "item" }`), taking one item of each repo in turn in
  * the order of `repos`, so a pass's proposals spread over the repos. `make` builds a candidate from the job's params and the item
  * its calls name.
  */
@@ -649,6 +651,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   },
   {
     // The closes people asked for, queued card presses and held follow-up issues.
+    // A row whose last try failed waits out its own retry (rowRetryAt) while the repo's other rows go on; the lane runs again when it is due.
     name: "act",
     perRepo: true,
     scope: "cards",
@@ -656,6 +659,11 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     extra: async (db) => {
       const [h, { sig: held }, limit] = await db.together(() => Promise.all([queueHead(db), heldDue(db), actLimit(db)]));
       return [h ? `queue:${h.fits ? 1 : 0}:${limit ?? "n"}` : "", held ? `${held}:${limit ?? "n"}` : ""].filter(Boolean).join("|");
+    },
+    // A repo's due retries run that repo's idle Act job again, not the other repos'.
+    repoExtra: async (db, repo) => {
+      const now = Date.now(), due = (await actRetries(db)).filter((r) => r.repo === repo && r.at <= now).map((r) => `${r.id}:${r.failures}`).join(",");
+      return due ? `retry:${due}` : "";
     },
     detect: async (db, ctx) => {
       // Repos in the order of their best close: workflow weight, then repos that Act served least recently (so one busy repo does not keep the shared daily limit), then the oldest command.
@@ -665,13 +673,15 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         if (c && (!b || c.weight > b.weight || (c.weight === b.weight && c.at < b.at))) best.set(p.facts.repo, { weight: c.weight, at: c.at });
       }
       const first = { weight: Infinity, at: "" }, repos = reposFor(ctx, "cards");
-      const [approved, head, wakes, held] = await db.together(() => Promise.all([approvedRepos(db, repos, "comment"), queueHead(db), filingWakes(db), heldDue(db)]));
+      const [approved, head, wakes, held, retries] = await db.together(() => Promise.all([approvedRepos(db, repos, "comment"), queueHead(db), filingWakes(db), heldDue(db), actRetries(db)]));
       // The press at the head of the queue is carried out by the job of its repo once it fits; until then the planner wakes at the next UTC midnight, when room returns.
       if (head && !head.fits) ctx.wake?.push(nextUtcMidnight(Date.now()));
       else if (head && approved.has(head.repo)) best.set(head.repo, first);
       // Follow-up issues held until a PR merged: filed by the job of the PR's repo once it merged, dropped once it closed or its merge path ended.
-      // A row a stopped create left in `filing` is settled from its audit row once it is old enough: wake then.
+      // A row a stopped create left in `filing` is settled from its audit row once it is old enough, and a refused one is filed again after its backoff: wake then.
       ctx.wake?.push(...wakes);
+      // A close or author ask whose last try failed is planned again when its retry is due.
+      ctx.wake?.push(...retries.map((r) => r.at).filter((at) => at > Date.now()));
       for (const [repo, fits] of held.repos) {
         if (!fits) ctx.wake?.push(nextUtcMidnight(Date.now()));
         else if (approved.has(repo)) best.set(repo, first);
@@ -713,32 +723,27 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     },
   },
   {
-    // One repo per job, round robin; the repo's checks come before its planning. The job's refs are the repo's PRs it would plan, in
-    // its own selection order (src/verify/select.ts), at most as many as one job's limit allows, those a Task Runner takes first, as the job plans them.
-    // PRs Verify cannot build are recorded without a call, so a repo with only those carries no refs.
+    // One job per PR, repos taken in turn from the round-robin cursor; a repo's checks come before its planning. A PR Verify cannot
+    // build is recorded without a call, so its job carries no refs.
     name: "verify",
     perRepo: true,
     topics: TASK_TOPICS,
     detect: async (db, ctx) => {
-      const out: Candidate[] = [];
       const plans = await plansOf(db, ctx);
-      const toPlan = new Map<string, ItemRef[]>(), unavailable = new Set<string>();
-      for (const p of await planned(db, "verify", { plans, bucket: "plan" })) (toPlan.get(p.facts.repo) ?? toPlan.set(p.facts.repo, []).get(p.facts.repo)!).push({ repo: p.facts.repo, number: p.facts.number });
-      for (const p of await planned(db, "verify", { plans, bucket: "unavailable" })) unavailable.add(p.facts.repo);
-      const most = limitMax("verify"), untaken = (ctx.untaken ??= await untakenTest(db));
-      const takenFirst = async (refs: ItemRef[]): Promise<ItemRef[]> => {
-        const taken = new Set(await filterSeq(refs, async (r) => await untaken({ step: "verify", repo: r.repo, refs: [r] }) === null));
-        return [...refs.filter((r) => taken.has(r)), ...refs.filter((r) => !taken.has(r))];
-      };
-      for (const repo of flightFirst(plans, roundRobin(ctx.tracked, await cursorOf(db, ctx, "verify")))) {
-        if (!toPlan.has(repo) && !unavailable.has(repo)) continue;
-        const checks = await lastJobEnd(db, "checks", repo);
-        const fresh = checks?.state === "done" && Date.now() - Date.parse(checks.endedAt) < CHECKS_FRESH_MS;
-        const due = toPlan.get(repo);
-        // PRs a Task Runner takes first, as the job plans them, so a taken one is always among the refs the gate tests.
-        const refs = due && (due.length > most ? (await takenFirst(due)).slice(0, most) : due);
-        const verify = { step: "verify", params: { repo }, ...(refs ? { refs } : {}) };
-        out.push(fresh ? verify : { step: "checks", params: { repo }, poll: true, gate: verify });
+      const build = await planned(db, "verify", { plans, bucket: "plan" });
+      const calls = new Set(build.map((p) => `${p.facts.repo}#${p.facts.number}`));
+      const order = flightFirst(plans, roundRobin(ctx.tracked, await cursorOf(db, ctx, "verify")));
+      const jobs = laneCandidates("verify", order, [...build, ...await planned(db, "verify", { plans, bucket: "unavailable" })].map(laneDue),
+        (params, refs) => ({ step: "verify", params, ...(calls.has(`${params.repo}#${params.number}`) ? { refs } : {}) }));
+      const fresh = new Map<string, boolean>();
+      const out: Candidate[] = [];
+      for (const c of jobs) {
+        const repo = String(c.params.repo);
+        if (!fresh.has(repo)) {
+          const checks = await lastJobEnd(db, "checks", repo);
+          fresh.set(repo, checks?.state === "done" && Date.now() - Date.parse(checks.endedAt) < CHECKS_FRESH_MS);
+        }
+        out.push(fresh.get(repo) ? c : { step: "checks", params: { repo }, poll: true, gate: c });
       }
       return out;
     },
@@ -756,8 +761,11 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     name: "pr-build",
     perRepo: true,
     topics: TASK_TOPICS,
+    // One job per PR. It makes no call: its jobs carry no refs.
     detect: async (db, ctx) => {
-      return (await prBuildsDue(db, ctx.tracked)).sort().map((repo) => ({ step: "pr-build", params: { repo } }));
+      const plans = await plansOf(db, ctx), own = new Map(plans.prs.map((p) => [`${p.facts.repo}#${p.facts.number}`, ownLane(p.facts)] as const));
+      const due = (await prBuildItemsDue(db, ctx.tracked)).map((r) => ({ ...r, approved: own.get(`${r.repo}#${r.number}`) ?? false }));
+      return laneCandidates("pr-build", [...new Set([...ctx.tracked, ...due.map((d) => d.repo)])].sort(), due, (params) => ({ step: "pr-build", params }));
     },
   },
   {
@@ -775,13 +783,13 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     extra: async (db) => [...(await loadDueOwnRetries(db, Date.now()))].sort(([a], [b]) => a.localeCompare(b)).map(([repo, at]) => `${repo}=${at}`).join(","),
   },
   {
-    // The issue reviews a maintainer asked for: one job per repo works every due issue of it.
+    // The issue reviews a maintainer asked for: one job per issue, in the approved lane, since a person started each.
     name: "issue-review",
     perRepo: true,
     detect: async (db, ctx) => {
       const plans = await plansOf(db, ctx);
-      const repos = new Set((await plannedItems(db, "issue-review", { plans })).map((p) => p.facts.repo));
-      return flightFirst(plans, [...repos].sort()).map((repo) => ({ step: "issue-review", params: { repo } }));
+      const due = (await plannedItems(db, "issue-review", { plans })).map((p) => ({ repo: p.facts.repo, number: p.facts.number, approved: true }));
+      return laneCandidates("issue-review", flightFirst(plans, [...new Set(due.map((d) => d.repo))].sort()), due);
     },
   },
   {
@@ -807,10 +815,8 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     // A review carried to our checked fix-up needs no model, so this runs while Claude is paused.
     name: "review-carry",
     perRepo: true,
-    detect: async (db, ctx) => {
-      const due = new Set((await planned(db, "carry", { plans: await plansOf(db, ctx) })).map((p) => p.facts.repo));
-      return ctx.tracked.filter((repo) => due.has(repo)).sort().map((repo) => ({ step: "review-carry", params: { repo } }));
-    },
+    // One job per PR; it makes no call.
+    detect: async (db, ctx) => laneCandidates("review-carry", [...ctx.tracked].sort(), (await planned(db, "carry", { plans: await plansOf(db, ctx) })).map(laneDue), (params) => ({ step: "review-carry", params })),
   },
   {
     // The final Opus reviews, posted as one PR review each in repos approved for comments.
@@ -839,13 +845,11 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db) => ((await pendingConversations(db, undefined, "maintainer")).length ? [{ step: "conversation-maintainer", params: {} }] : []),
   },
   {
-    // Runs GitHub holds for approval on reviewed outside PRs; the checks job records them, the step approves.
+    // Runs GitHub holds for approval on reviewed outside PRs; the checks job records them, the step approves. One job per PR, so a
+    // PR whose runs GitHub refuses to approve backs off alone.
     name: "ci-approve",
     perRepo: true,
-    detect: async (db, ctx) => {
-      const due = await ciApproveRepos(db, await plansOf(db, ctx), ctx.run);
-      return ctx.tracked.filter((repo) => due.has(repo)).sort().map((repo) => ({ step: "ci-approve", params: { repo } }));
-    },
+    detect: async (db, ctx) => laneCandidates("ci-approve", [...ctx.tracked].sort(), (await ciApproveDue(db, await plansOf(db, ctx), ctx.run)).map(laneDue), (params) => ({ step: "ci-approve", params })),
   },
   {
     // Failing gate checks of wanted PRs: the log is read, a formatter run is queued or collected, or a patch is written and pushed.
@@ -867,10 +871,12 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     name: "unassign",
     perRepo: true,
     scope: "cleanup",
+    // One job per item, so an item GitHub keeps refusing backs off alone.
     detect: async (db, ctx) => {
-      const plans = await plansOf(db, ctx), repos = new Set(reposFor(ctx, "cleanup"));
-      const due = [...await planned(db, "unassign", { plans }), ...await plannedItems(db, "unassign", { plans })];
-      return [...new Set(due.map((p) => p.facts.repo))].filter((r) => repos.has(r)).sort().map((repo) => ({ step: "unassign", params: { repo } }));
+      const plans = await plansOf(db, ctx);
+      const prs = (await planned(db, "unassign", { plans })).map(laneDue);
+      const issues = (await plannedItems(db, "unassign", { plans })).filter((p) => p.facts.kind === "issue").map((p) => ({ repo: p.facts.repo, number: p.facts.number, approved: ownLane(p.facts) }));
+      return laneCandidates("unassign", reposFor(ctx, "cleanup"), [...prs, ...issues], (params) => ({ step: "unassign", params }));
     },
   },
   {
@@ -916,20 +922,16 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     // What the reviews of a PR approved for merge found that does not stop it becomes its follow-up issue, before it merges.
     name: "premerge-followups",
     perRepo: true,
-    detect: async (db, ctx) => {
-      const due = new Set((await planned(db, "followups", { plans: await plansOf(db, ctx) })).map((p) => p.facts.repo));
-      return ctx.tracked.filter((repo) => due.has(repo)).sort().map((repo) => ({ step: "premerge-followups", params: { repo } }));
-    },
+    // One job per PR, so a PR whose issue GitHub refuses backs off alone.
+    detect: async (db, ctx) => laneCandidates("premerge-followups", [...ctx.tracked].sort(), (await planned(db, "followups", { plans: await plansOf(db, ctx) })).map(laneDue), (params) => ({ step: "premerge-followups", params })),
   },
   {
     // Opus reviews what the pipeline's merges landed, also where the Pipeline switch is off; reads only, so it needs no repo approval.
     name: "postmerge",
     perRepo: true,
     scope: "cleanup",
-    detect: async (db, ctx) => {
-      const due = new Set(await postmergeRepos(db, await plansOf(db, ctx), Date.now(), ctx.run));
-      return reposFor(ctx, "cleanup").filter((repo) => due.has(repo)).sort().map((repo) => ({ step: "postmerge", params: { repo } }));
-    },
+    // One job per merged PR.
+    detect: async (db, ctx) => laneCandidates("postmerge", reposFor(ctx, "cleanup"), (await postmergeDue(db, await plansOf(db, ctx), Date.now(), ctx.run)).map(laneDue)),
   },
   {
     // The defects of those reviews become issues in repos approved for comments. A row a stopped create left in `filing` is settled from its audit row once it is old enough: wake then.
