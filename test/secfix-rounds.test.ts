@@ -24,6 +24,7 @@ const SHA = "b".repeat(40);
 const SRC = "crates/psd/src/layer.rs";
 let seq = 0;
 
+await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
 await db.run(db.k.insertInto("security_scans").values({ id: 1, repo: "photocraft", state: "done", started_by: "boss", started_at: "2026-11-05T00:00:00Z", commit_sha: SHA }));
 
 async function finding(): Promise<number> {
