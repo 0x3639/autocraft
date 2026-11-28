@@ -11,6 +11,9 @@ import { deriveAll, isBackground, NO_EXECUTOR_MS, STEP_OF, type Executors, type 
 import { isTerminal, STATE_KINDS, STATES } from "../src/core/status/states.ts";
 import { STEP_KINDS } from "../src/runner/autopilot.ts";
 import { closedUntil, CLOSED_WAIT_MS } from "../src/workflow/advance.ts";
+import { closedChain, questionAt } from "../src/workflow/quiet.ts";
+import type { ItemWorkflow } from "../src/workflow/types.ts";
+import { pingDue } from "../src/prstatus/ping.ts";
 import { factsOf, prng, randomPrRows, rnd } from "./random-pr.ts";
 import { randomItem } from "./random-item.ts";
 import { prFacts } from "./world.ts";
@@ -56,7 +59,7 @@ test("every random plan row derives to a declared state, and a due action nothin
   assert.ok(stalls > 0 && carried > 0, `the cases reached stalls (${stalls}) and carried actions (${carried})`);
 });
 
-test("a refused merge and a question that closed by itself are re-checked once their limit has passed", () => {
+test("a refused merge and a question that closed by itself are re-checked once their limit has passed, and the question that comes back pings nobody again", () => {
   const refused = (minAgo: number) => {
     const f = prFacts({ workflow: null, lastMerge: { outcome: "refused", reason: "not ready at merge time: CI pending", ci: "success", mergeable: "MERGEABLE" } });
     return decidePr({ ...f, lastMerge: { ...f.lastMerge!, at: new Date(f.now - minAgo * 60_000).toISOString() } }).actions.map((a) => a.kind);
@@ -68,4 +71,15 @@ test("a refused merge and a question that closed by itself are re-checked once t
   const cause = { code: "wait", wait: "mergeable-stuck" } as const;
   assert.ok(closedUntil(closed, cause, "h1", "2026-11-28T10:10:00.000Z") !== null, "the cause that came back does not close the question again at once");
   assert.equal(closedUntil(closed, cause, "h1", new Date(Date.parse(closed.at) + CLOSED_WAIT_MS + 1).toISOString()), null, "past the limit it closes by itself again");
+
+  // The question that comes back for that cause is the earlier one to the people asked: no new ping unless its content changed, at most once a day.
+  const rec = { text: "GitHub does not say whether it can be merged.", parts: { fix: [], drop: [] }, merges: false, cause };
+  const first = { rec, recAt: "2026-11-28T09:00:00.000Z", recHead: "h1", plan: [], closedWaits: null };
+  const back = (recAt: string, text = rec.text) => ({ ...first, rec: { ...rec, text }, recAt, closedWaits: { ...closed, last: closedChain(first)! } });
+  assert.equal(questionAt(back("2026-11-28T11:05:00.000Z")), first.recAt, "unchanged: the earlier question");
+  assert.equal(questionAt(back("2026-11-28T11:05:00.000Z", "Something else.")), first.recAt, "changed within a day: still no new notice");
+  assert.equal(questionAt(back("2026-11-29T09:05:00.000Z", "Something else.")), "2026-11-29T09:05:00.000Z", "changed a day later: a new notice");
+  const wf = { id: 4, kind: "pr", entry: "review", state: "recommending", startedBy: "mira", approvedBy: null, takenBy: null } as const;
+  assert.equal(pingDue({ ...wf, ...back("2026-11-28T11:05:00.000Z") } as unknown as ItemWorkflow, []), null, "no ping for the question that came back");
+  assert.notEqual(pingDue({ ...wf, ...first } as unknown as ItemWorkflow, []), null, "the first question is pinged");
 });

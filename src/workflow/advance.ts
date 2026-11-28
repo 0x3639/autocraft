@@ -57,6 +57,7 @@ import { afterPush, atBlocker, conflictOf, droppedOf, onConflict, planOf, textFo
 import { askedBy, isOpenQuestion, openQuestionOf, viewOf } from "./question.ts";
 import { issueRecommendation, recommendsImplement } from "./issue-review.ts";
 import { listText, ROUND_STEP, stepsFor, type StepName } from "./status.ts";
+import { closeHead, closedChain, closeKey } from "./quiet.ts";
 import { authorAsk, RULE_STARTER, type AuthorAsk, type Blocker, type ClosedWaits, type ItemWorkflow, type PlanPart, type Recommendation } from "./types.ts";
 import { candidatePr, workOf } from "./work.ts";
 
@@ -202,8 +203,6 @@ function recounted(pass: Pass, w: ItemWorkflow, ref: string, head: string, f: Pr
   return count >= FAILED_TWICE ? null : t("The {step} has not failed twice since, so the work goes on.", { step: p.step });
 }
 
-/** The name under which a question's cause closes by itself at most once per head and CLOSED_WAIT_MS (ItemWorkflow.closedWaits): a plan wait, or a lane step's failures; null for the causes that settle for good. */
-const closeKey = (c: Recommendation["cause"]): string | null => (c?.code === "wait" ? c.wait : c?.code === "lane-failed" ? `lane:${c.lane}` : null);
 
 /**
  * How long a cause that closed its question by itself at a head keeps the question that comes back for it there from closing by itself
@@ -212,7 +211,7 @@ const closeKey = (c: Recommendation["cause"]): string | null => (c?.code === "wa
 export const CLOSED_WAIT_MS = 60 * 60_000;
 /** When the question with `cause` at `head` may close by itself again (ms), or null when it may now. A record without its time (stored before it had one) has run out. */
 export function closedUntil(closed: ClosedWaits | null, cause: Recommendation["cause"], head: string | null, at: string): number | null {
-  const k = closeKey(cause), keyHead = cause?.code === "lane-failed" ? cause.head : head;
+  const k = closeKey(cause), keyHead = closeHead(cause, head);
   if (k === null || keyHead === null || closed?.head !== keyHead || !closed.waits.includes(k) || closed.at === undefined) return null;
   const until = Date.parse(closed.at) + CLOSED_WAIT_MS;
   return until > Date.parse(at) ? until : null;
@@ -624,8 +623,10 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
     retried = waiting.length > 0;
     writes.closed.push({ w, line: t("The question closed without an answer: {why} {rec}", { why, rec: w.rec!.text }), at, retry: waiting.map((a) => a.id) });
     // A lane step's question is about the head its jobs failed at, which a new head is what closes it: it is recorded there.
-    const c = w.rec?.cause, k = closeKey(c), keyHead = c?.code === "lane-failed" ? c.head : head;
-    const closedWaits = k !== null && keyHead !== null ? { head: keyHead, waits: [...new Set([...(w.closedWaits?.head === keyHead ? w.closedWaits.waits : []), k])], at: pass.at } : w.closedWaits;
+    const c = w.rec?.cause, k = closeKey(c), keyHead = closeHead(c, head);
+    // The closed question's content and the time of its chain's last notice: the same question coming back pings nobody (quiet.ts).
+    const last = closedChain(w);
+    const closedWaits = k !== null && keyHead !== null ? { head: keyHead, waits: [...new Set([...(w.closedWaits?.head === keyHead ? w.closedWaits.waits : []), k])], at: pass.at, ...(last ? { last } : {}) } : w.closedWaits;
     const on = { state: "running", rec: null, recAt: null, recHead: null, blocker: null, blockerParams: null, closedWaits } as const satisfies WorkflowPatch;
     Object.assign(base, on);
     w = { ...w, ...on };

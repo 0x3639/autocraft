@@ -175,8 +175,11 @@ export const authorAsk = (wf: Pick<ItemWorkflow, "kind" | "state" | "blockerPara
 /** What the held workflow goes back to. */
 export const heldWork = (wf: Pick<ItemWorkflow, "blockerParams">): HeldWork => (wf.blockerParams?.held ?? {}) as HeldWork;
 
-/** `at`: when the last of `waits` closed its question by itself. */
-export type ClosedWaits = { head: string; waits: string[]; at?: string };
+/**
+ * `at`: when the last of `waits` closed its question by itself; `last`: that question's content digest and the time its chain of questions was
+ * last notified (src/workflow/quiet.ts questionAt), so the question that comes back for the same cause pings nobody again.
+ */
+export type ClosedWaits = { head: string; waits: string[]; at?: string; last?: { digest: string; at: string } };
 
 export type ItemWorkflow = {
   id: number;
