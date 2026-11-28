@@ -3,11 +3,11 @@
 // maintainers also see override notes. The access list and every write here
 // are for operators. The server has already checked the Origin, the CSRF
 // header and the body size on POSTs.
-import { filtered, isHiddenRepo, listAuditPage, loadRepoSwitches, loadTrackedRepos, setRepoSwitches, type HiddenRepos } from "../../data/control/index.ts";
+import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, setMainFixApproval, setRepoSwitches, type HiddenRepos } from "../../data/control/index.ts";
 import { endSessionById, listSessions, loadOverrides } from "../../data/access/index.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import type {
-  AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoSwitch, Tier, TrackedRepo, WhitelistRule,
+  AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, RepoSwitch, Tier, TrackedRepo, WhitelistRule,
 } from "../../../web/src/api/types.ts";
 import { AccessError, addLogin, getAccess, isRole, LOGIN, listAccess, removeLogin, ROLES, setRole } from "../../access.ts";
 import { optionalChecksOf, seenChecksOf, setOptionalCheck } from "../../optional-checks.ts";
@@ -271,16 +271,19 @@ export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
 /** Every known repo, or the named one, with its settings: one wave whatever the number of repos (and one before it for the tracked names outside a read request, which shares them). */
 async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]> {
   const tracked = [...(await loadTrackedRepos(db, only === undefined ? undefined : [only])).keys()];
-  const [rows, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
-    listAll(db), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
+  const [rows, mainFix, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
+    listAll(db), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
   ]));
   return await Promise.all(rows.filter((r) => only === undefined || r.name === only).map(async (r): Promise<TrackedRepo> => {
     const t = !!r.tracked;
     const c = countPlan(plans.get(r.name) ?? []);
+    const fix = mainFix.get(r.name);
+    const mainFixing: RepoApproval | null = t ? { approved: !!fix, approvedBy: fix?.by ?? null, approvedAt: fix?.at ?? null } : null;
     const canSwitch = t && await maySwitch(req, r.name);
     return {
       name: r.name, owner: r.owner, tracked: t, openPrs: r.open_prs, openIssues: r.open_issues, mirrored: r.rows, syncedAt: r.synced_at,
       labels: t ? { toAdd: c.toAdd, skipped: c.already + c.unsettled, conflicts: c.conflicts } : null,
+      mainFixing,
       optionalChecks: t ? optional(r.name) : [], seenChecks: t ? seen.get(r.name) ?? [] : [],
       on: t && !!r.on,
       canSwitch,
@@ -498,3 +501,18 @@ export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<Trac
   return await oneRepo(db, req, name);
 }
 
+// An operator, or a maintainer with write access to the repo, lets the pipeline act on a red default branch in a repo (rerun failed jobs,
+// push a fix PR, open an issue for an infrastructure failure), which it does only while the repo is on.
+export async function mainFixApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
+  const name = required(body(req).name, "name");
+  await requireRunRepo(req, name);
+  const changed = await refused(async () => {
+    try {
+      return await setMainFixApproval(db, req.user.login, name, approved);
+    } catch (e) {
+      throw new RepoError((e as Error).message);
+    }
+  });
+  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for fixing a red main`);
+  return await oneRepo(db, req, name);
+}

@@ -137,10 +137,11 @@ export type StepDef = {
  * Why a job of `step` may not run for the repo it names: a repo that is off gets no step that writes on GitHub or calls a model, whoever
  * asks. Read at request time and again before the run, so the refusal is the job's error, on the Pipeline page and in its log.
  */
-export async function repoRefusal(db: Db, step: Pick<StepDef, "readsOnly">, p: Params): Promise<string | null> {
+export async function repoRefusal(db: Db, step: Pick<StepDef, "readsOnly">, p: Params, on?: ReadonlySet<string>): Promise<string | null> {
   if (step.readsOnly || typeof p.repo !== "string" || p.repo === "") return null;
-  const { repoOn } = await import("../data/control/index.ts");
   const { repoOffText } = await import("../core/scope.ts");
+  if (on) return on.has(p.repo) ? null : repoOffText(p.repo);
+  const { repoOn } = await import("../data/control/index.ts");
   return await repoOn(db, p.repo) ? null : repoOffText(p.repo);
 }
 
@@ -157,6 +158,11 @@ async function checkNightlyOn(db: Db, p: Params): Promise<string | null> {
   return await featureOn(db, "nightly", String(p.repo)) ? null : `the Nightly checks feature is off for ${p.repo}`;
 }
 
+/** Acting on a red default branch needs the repo's own Fix red main approval, beside its switch (repoRefusal). */
+async function checkMainFixApproved(db: Db, p: Params): Promise<string | null> {
+  const { loadMainFixApprovals } = await import("../data/control/index.ts");
+  return (await loadMainFixApprovals(db, [String(p.repo)])).has(String(p.repo)) ? null : `fixing a red main in ${p.repo} is not approved`;
+}
 
 /** The `implement` buckets this build carries out. */
 const IMPLEMENT_BUILT: ReadonlySet<string> = new Set(["plan", "build", "revise"]);
@@ -1043,13 +1049,16 @@ export const STEPS: StepDef[] = [
     name: "main-fix",
     priority: 1,
     title: "Handle a red default branch",
-    description: "For a repo that is on whose default branch is red, reads the failed gate checks' logs and has Haiku sort each: a flaky failure gets its failed jobs rerun once, an infrastructure failure opens an issue in the repo, and a code failure is recorded as needing a fix and gets a fix PR (the CI fix patch path against the default branch head: Sonnet patch, Opus check, pushed to the pipeline account's fork) unless main is green again or an open PR already covers it.",
+    description: "For a repo that is on and approved for it whose default branch is red, reads the failed gate checks' logs and has Haiku sort each: a flaky failure gets its failed jobs rerun once, an infrastructure failure opens an issue in the repo, and a code failure is recorded as needing a fix and gets a fix PR (the CI fix patch path against the default branch head: Sonnet patch, Opus check, pushed to the pipeline account's fork) unless main is green again or an open PR already covers it.",
     stage: runStage("main-fix"),
     requires: "operator",
     models: ["haiku", "sonnet", "opus"],
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
+    check: checkMainFixApproved,
     run: async (ctx) => {
       const { runMainFix } = await import("../mainfix/index.ts");
+      const refused = await checkMainFixApproved(ctx.db, ctx.params);
+      if (refused) throw new Error(refused);
       const r = await runMainFix(ctx.db, { repo: String(ctx.params.repo), onHandled: ctx.handled, stopping: ctx.stopping, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.acted(r.reran + r.needsFix + r.issues + r.prs);
       return `${r.repo}: classified ${r.classified} heads, reran ${r.reran}, ${r.needsFix} need a fix, ${r.issues} issues opened, ${r.prs} fix PRs opened${r.note ? `; ${r.note}` : ""}`;

@@ -462,6 +462,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "PUT", pattern: "/api/settings/inference", operator: true, handler: ok(inference.put) },
     { method: "GET", pattern: "/api/settings/jev", operator: true, handler: ok(inference.getJev) },
     { method: "PUT", pattern: "/api/settings/jev", operator: true, handler: ok(inference.putJev) },
+    post("/api/repos/mainfix-approve", async (db, req) => await adm.mainFixApproval(db, req, true)),
+    post("/api/repos/mainfix-revoke", async (db, req) => await adm.mainFixApproval(db, req, false)),
     post("/api/repos/optional-check-add", async (db, req) => await adm.optionalCheck(db, req, true)),
     post("/api/repos/optional-check-remove", async (db, req) => await adm.optionalCheck(db, req, false)),
     get("/api/repos/:repo/switch", async (db, req) => await adm.repoSwitch(db, req, req.params.repo!)),

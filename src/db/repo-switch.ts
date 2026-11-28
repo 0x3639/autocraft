@@ -1,6 +1,5 @@
 // Once: every repo whose switch is on gets who switched it on and when (tracked_repos.switched_by, switched_at), from its newest
-// `repo-pipeline` audit row, or who added the repo where there is none. Fix red main's calls are that person's work
-// (src/data/runners/cross.ts). Runs on SQLite with backfill() (src/db.ts) and on Postgres inside migratePg's transaction
+// `repo-pipeline` audit row, or who added the repo where there is none. Runs on SQLite with backfill() (src/db.ts) and on Postgres inside migratePg's transaction
 // (src/db/pg-triggers.ts); the REPO_SWITCH_DONE marker makes a second run change nothing.
 import type { DatabaseSync } from "node:sqlite";
 import type { PgClient } from "./pg-triggers.ts";

@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { loadPermissionDenials } from "../access/index.ts";
-import { loadTrackedRepos, switchedOn } from "../control/index.ts";
+import { loadMainFixApprovals, loadTrackedRepos } from "../control/index.ts";
 import { loadStartedWork } from "../workflow/index.ts";
 import { loadQueue } from "./calls-read.ts";
 import { INTERACTIVE_PROMPTS } from "./calls-shared.ts";
@@ -23,14 +23,16 @@ export type SnapshotDeps = {
   started: (db: Db, now: number) => Promise<{ live: { repo: string; number: number; entry: string; startedBy: string; approvedBy: string | null; state: string; takenBy?: string[] }[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null; takenBy?: string[] }[]; merged?: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }>;
   /** Non-write permission checks of every login with a live runner credential, by "login\nrepo", with when each was checked. */
   denials: (db: Db, logins: { runners: true }, now: number) => Promise<Map<string, { checkedAt: string }>>;
-  /** The repos that are on with who switched each on (Fix red main's calls are their work); left out, the control module's rows. */
+  /** The repos that are on and approved for Fix red main, with who approved each (its calls are their work); left out, the control module's rows. */
   mainFix?: (db: Db) => Promise<{ repo: string; by: string }[]>;
 };
-const mainFixApprovers = async (db: Db): Promise<{ repo: string; by: string }[]> =>
-  [...await loadTrackedRepos(db)].flatMap(([repo, t]) => { const on = switchedOn(t); return on?.by ? [{ repo, by: on.by }] : []; });
+const mainFixApprovers = async (db: Db): Promise<{ repo: string; by: string }[]> => {
+  const [tracked, approvals] = await db.together(() => Promise.all([loadTrackedRepos(db), loadMainFixApprovals(db, "all")]));
+  return [...approvals].flatMap(([repo, a]) => (tracked.get(repo)?.on ? [{ repo, by: a.by }] : []));
+};
 const REAL: SnapshotDeps = { started: loadStartedWork, denials: loadPermissionDenials, mainFix: mainFixApprovers };
 
-/** The workflow module's started-work rows and who switched each repo on (Fix red main) in the shape the pure builder reads. */
+/** The workflow module's started-work rows and the Fix red main approvals in the shape the pure builder reads. */
 const startedOf = (w: Awaited<ReturnType<SnapshotDeps["started"]>>, mainfix: { repo: string; by: string }[] = []): StartedWork => ({
   live: w.live.map((r) => ({ repo: r.repo, number: r.number, entry: r.entry, state: r.state, started_by: r.startedBy, approved_by: r.approvedBy, ...(r.takenBy && { taken_by: r.takenBy }) })),
   prs: w.prs.map((r) => ({ repo: r.repo, prNumber: r.pr, started_by: r.startedBy, approved_by: r.approvedBy, ...(r.takenBy && { taken_by: r.takenBy }) })),

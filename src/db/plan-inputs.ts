@@ -272,6 +272,7 @@ export function planInputsWith(o: { permReadTtlMs: number }): PlanInput[] {
       table: "classify_state", class: "global", why: "The current classification run: it picks the run every item's labels come from.",
       when: "r.kind = 'current_run'",
     },
+    { table: "repo_step_approvals", class: "global", why: "Fix red main approvals (step mainfix): whether the main-fix step runs for the repo." },
     { table: "tracked_repos", class: "global", why: "Tracked repos and their switches (the scope and the writes of every item)." },
     { table: "repos", class: "global", why: "Visibility and default branch of a repo (every PR there).", columns: ["name", "visibility", "default_branch", "owner"] },
     { table: "github_app", class: "global", why: "The app's slug: which authors and commenters are us.", columns: ["slug"] },

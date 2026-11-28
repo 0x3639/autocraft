@@ -1,5 +1,5 @@
 // What AutoCraft is doing about a red default branch, in words for the Main CI page. Read-only.
-import { onRepos } from "../data/control/index.ts";
+import { mainFixRepos } from "./approval.ts";
 import type { Db } from "../db/index.ts";
 import { loadMainFixStates } from "../data/changes/index.ts";
 
@@ -32,7 +32,7 @@ export async function autocraftTexts(db: Db, heads: { repo: string; headSha: str
   if (!heads.length) return out;
   const fixes = await loadMainFixStates(db, heads.map((h) => ({ repo: h.repo, headSha: h.headSha })));
   const first = (h: { repo: string; headSha: string }) => { const states = new Set(fixes.get(`${h.repo}@${h.headSha}`)?.states ?? []); return ORDER.find((s) => states.has(s)); };
-  const on = await onRepos(db, [...new Set(heads.filter((h) => h.state === "red" && !first(h)).map((h) => h.repo))]);
+  const on = await mainFixRepos(db, [...new Set(heads.filter((h) => h.state === "red" && !first(h)).map((h) => h.repo))]);
   for (const h of heads) {
     const k = `${h.repo}\0${h.headSha}`;
     const f = first(h);

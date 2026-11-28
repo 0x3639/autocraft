@@ -555,6 +555,13 @@ export interface OverrideInput {
   note?: string;
 }
 
+/** A per-repo approval: Fix red main (TrackedRepo.mainFixing). */
+export interface RepoApproval {
+  approved: boolean;
+  approvedBy: string | null;
+  approvedAt: string | null;
+}
+
 /** What the Label stage's plan holds for one repo. */
 export interface RepoLabels {
   /** open items that would get labels */
@@ -591,6 +598,8 @@ export interface TrackedRepo {
   syncedAt: string | null;
   /** null for repos that are not tracked */
   labels: RepoLabels | null;
+  /** Fix red main: reruns flaky failed jobs on a red default branch, pushes a fix PR and opens an issue for an infrastructure failure, while the repo is on; null for repos that are not tracked. */
+  mainFixing: RepoApproval | null;
   /** Checks whose failure does not stop a merge or turn main red; set by operators. Empty for repos that are not tracked. */
   optionalChecks: string[];
   /** Check names seen on the repo's recent PRs and default-branch heads. */

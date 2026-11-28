@@ -1,4 +1,4 @@
-// Red default branch: for a repo that is on whose current head is red, each failed gate check is
+// Red default branch: for a repo that is on, with the "Fix red main" approval, whose current head is red, each failed gate check is
 // read (the CI fix reader) and sorted by Haiku, without tools:
 //   flaky  a timeout, a network error, a cancelled job or a lost runner: the failed jobs are rerun once per head. Red again
 //          at the same head counts as code.
@@ -19,9 +19,10 @@
 // The log is untrusted text: it only reaches a model that has no tools, and what is stored or posted is scrubbed.
 //
 //   autocraft-server main-fix --repo R [--apply]
+//   autocraft-server main-fix-approval [--repo R]
 import { leaseItem } from "../runner/leases.ts";
 import { dropMainFix, loadMainFixHeads, loadMainFixes, loadMainFixDue, MAIN_FIX_HEAD_CHECK, saveMainFixes, type MainFixRow, type MainFixTry } from "../data/changes/index.ts";
-import { listAudit, loadTrackedRepos } from "../data/control/index.ts";
+import { listAudit, loadMainFixApprovals, loadTrackedRepos } from "../data/control/index.ts";
 import { loadMainCiAt } from "../data/mirror/index.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
 import { guardRepo } from "../core/guard.ts";
@@ -38,7 +39,8 @@ import { ghExec, type Gh } from "../merge/safe-merge.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { cleanLine } from "../review/post-template.ts";
 import { scrub } from "../runner/scrub.ts";
-import { onRepos, repoOn } from "../data/control/index.ts";
+import { repoOn } from "../data/control/index.ts";
+import { mainFixRepos } from "./approval.ts";
 import { repoOffText } from "../core/scope.ts";
 import { repeatAfter } from "../core/rules.ts";
 import { lintReadyIn, openFixPrs, type FixPrDeps } from "./pr.ts";
@@ -49,6 +51,7 @@ import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { filterSeq } from "../async-seq.ts";
 
+export { setMainFixApproval } from "./approval.ts";
 export { autocraftText } from "./status.ts";
 
 export const ACTOR = "main-fix";
@@ -189,7 +192,7 @@ const currentOf = async (db: Db, repo: string): Promise<Current | null> => (awai
 /** Those of `repos` where a run of the step has something to do. */
 export async function mainFixDueRepos(db: Db, repos: readonly string[], o: { now?: number; wake?: number[] } = {}): Promise<string[]> {
   const now = o.now ?? Date.now();
-  const approved = await onRepos(db, repos);
+  const approved = await mainFixRepos(db, repos);
   const heads = await currentHeads(db, repos.filter((r) => approved.has(r)));
   const facts = await loadMainFixDue(db, [...heads].map(([repo, cur]) => ({ repo, headSha: cur.headSha, running: cur.state === "running" })));
   return await filterSeq([...heads.keys()], async (repo) => {
@@ -513,12 +516,17 @@ async function settleReruns(db: Db, repo: string, cur: Current, deps: MainFixDep
   }
 }
 
-/** One repo: nothing while it is off; then answers, rerun results and, for a red head with no rows, the reading and sorting. */
+/** One repo: nothing while it is off or without the approval; then answers, rerun results and, for a red head with no rows, the reading and sorting. */
 export async function runMainFix(db: Db, params: { repo: string; onHandled?: (n: number) => void; stopping?: () => Promise<boolean>; by?: By }, log: (line: string) => void = console.log, deps: MainFixDeps = defaultDeps()): Promise<MainFixSummary> {
   const { repo } = params;
   const s: MainFixSummary = { repo, classified: 0, reran: 0, needsFix: 0, issues: 0, prs: 0, note: null };
   if (!await repoOn(db, repo)) {
     s.note = repoOffText(repo);
+    log(`main-fix ${repo}: ${s.note}; nothing done`);
+    return s;
+  }
+  if (!(await loadMainFixApprovals(db, [repo])).has(repo)) {
+    s.note = `fixing a red main in ${repo} is not approved`;
     log(`main-fix ${repo}: ${s.note}; nothing done`);
     return s;
   }
@@ -578,7 +586,7 @@ async function markUnread(db: Db, repo: string, head: string, why: string | null
 
 export const commands = {
   "main-fix": {
-    summary: "main-fix --repo R [--apply]: sort the failed checks of a red default branch and rerun, ask or record; without --apply, lists the stored rows. Refused while the repo is off",
+    summary: "main-fix --repo R [--apply]: sort the failed checks of a red default branch and rerun, ask or record; without --apply, lists the stored rows. Needs the repo's Fix red main approval and is refused while the repo is off",
     async run(args: string[]): Promise<void> {
       const i = args.indexOf("--repo");
       if (i < 0 || !args[i + 1]) throw new Error("usage: main-fix --repo R [--apply]");
@@ -588,6 +596,19 @@ export const commands = {
       const states = ["needs-fix", "linting", "pr-opened", "fix-failed", "unreadable", "rerun-requested", "rerun-passed", "issue-opening", "issue-opened", "issue-failed", "declined", "nothing-to-do", "unread", "unclassified"];
       for (const r of (await loadMainFixes(db, { repo, states })).sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0)).slice(0, 50))
         console.log(`${r.headSha.slice(0, 8)}\t${r.check}\t${r.verdict}\t${r.state}\t${r.reason ?? ""}`);
+    },
+  },
+  "main-fix-approval": {
+    summary: "main-fix-approval [--repo R]: which repos are approved for acting on a red default branch, and by whom",
+    async run(args: string[]): Promise<void> {
+      const i = args.indexOf("--repo");
+      const db = await openDb();
+      const repos = i >= 0 ? [args[i + 1]!] : [...(await loadTrackedRepos(db)).keys()].sort();
+      const approvals = await loadMainFixApprovals(db, repos);
+      for (const r of repos) {
+        const a = approvals.get(r);
+        console.log(`${r}\t${a ? `approved by ${a.by} at ${a.at}` : "not approved"}`);
+      }
     },
   },
 };
