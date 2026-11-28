@@ -102,3 +102,13 @@ export function followupFixLinks(db: Db, keys: KeySource) {
     .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "im.repo").onRef("kk.number", "=", "im.pr_number"))
     .select(["im.repo as repo", "im.pr_number as number"]).distinct();
 }
+
+/** Filed follow-ups whose issue is open in the mirror and has never had a workflow: work nobody started on them yet. */
+export function unstartedFollowups(db: Db) {
+  const q = queryDb(db);
+  return q.k.selectFrom("main.postmerge_followups as pf")
+    .innerJoin("main.items as fi", (j) => j.onRef("fi.repo", "=", "pf.repo").onRef("fi.number", "=", "pf.issue_number"))
+    .where("pf.state", "=", "filed").where("fi.kind", "=", "issue").where("fi.state", "=", "OPEN")
+    .where((eb) => eb.not(eb.exists(eb.selectFrom("main.item_workflows as fw").select(eb.lit(1).as("one")).whereRef("fw.repo", "=", "pf.repo").whereRef("fw.number", "=", "pf.issue_number"))))
+    .select(kx.cols("postmerge_followups", "pf"));
+}

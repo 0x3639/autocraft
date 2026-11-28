@@ -151,6 +151,24 @@ export async function resumeTripsIf(db: Db, keys: string[], by: string, may: (t:
 }
 
 /**
+ * Writes a new reason on active trips, each only while its reason and evidence are still the ones read (`was`), so a cause added in
+ * between keeps its own reason. No audit row: the causes stay the same, only what the reason says about them changes. Returns the keys written.
+ */
+export async function setTripReasons(db: Db, rowsIn: { key: string; reason: string; was: Pick<TripRow, "reason" | "evidence"> }[]): Promise<string[]> {
+  if (!rowsIn.length) return [];
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const out: string[] = [];
+    for (const r of rowsIn) {
+      const done = await q.all(q.k.updateTable("main.stage_trips").set({ reason: r.reason }).where("stage", "=", r.key).where("active", "=", 1)
+        .where("reason", "=", r.was.reason).where("evidence", "=", JSON.stringify(r.was.evidence)).returning("stage"));
+      out.push(...done.map((d) => d.stage));
+    }
+    return out;
+  });
+}
+
+/**
  * Clears trips that lift by themselves (`by` is the bookkeeping login that lifted them): each only while it is still the trip
  * that was read (active, same `tripped_at`), so a person's resume and a newer trip stay as they are. Returns the keys cleared.
  */
