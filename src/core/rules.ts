@@ -40,12 +40,17 @@ export const UNKNOWN_REREADS = 1;
 export const TRANSIENT_REFUSAL = /\b5\d\d\b|timed? ?out|ETIMEDOUT|ECONN|EAI_AGAIN|rate limit|temporar|unavailable|bad gateway|base branch was modified/i;
 
 /** A merge refusal that only reports the state of CI, mergeable or the head: it clears when that state changes. Any other refusal is asked about. */
-export const STATE_REFUSAL = /^(not ready at merge time|head moved|no longer open|GitHub returned no such PR|the operator's merge answer is gone|verification at|behind the default branch)/;
+export const STATE_REFUSAL = /^(not ready at merge time|head moved|no longer open|GitHub returned no such PR|the operator's merge answer is gone|verification at|behind the default branch|CI ran on an older default branch)/;
 /**
  * The merge step's refusal of a PR that GitHub reports behind its base on a default branch that requires up-to-date branches. The conflict
  * step then merges the base into the branch (an update of ours, which keeps the approval), and the PR merges once CI is green on the new head.
  */
 export const BEHIND_REFUSAL = "behind the default branch, which requires branches to be up to date before merging";
+/**
+ * The merge step's refusal of a PR whose green CI ran on a default branch that has changed since in what the PR touches (src/merge/fresh.ts).
+ * The conflict step then merges the base into the branch, as for BEHIND_REFUSAL, and the PR merges once CI is green on the new head.
+ */
+export const STALE_CI_REFUSAL = "CI ran on an older default branch";
 /** GitHub's refusal of a merge because the head is not up to date with its base (gh's and the API's wording). */
 export const UP_TO_DATE_REFUSAL = /not up to date with the base branch|head branch is out of date|branch is not up to date|base branch was modified/i;
 /**

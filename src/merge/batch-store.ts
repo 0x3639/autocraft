@@ -76,10 +76,10 @@ export async function cancelBuild(db: Db, b: BatchRow, by: string): Promise<void
   await cancelTasks(db, { ids: [b.task_id] }, by);
 }
 
-/** Whether the next candidate may join the PRs taken so far: up to `max` PRs and MAX_BATCH_LINES changed lines; an L-size PR goes alone. */
-export function admits(taken: { size: string; lines: number }[], c: { size: string; lines: number }, max: number): boolean {
+/** Whether the next candidate may join the PRs taken so far: up to `max` PRs and MAX_BATCH_LINES changed lines. */
+export function admits(taken: { lines: number }[], c: { lines: number }, max: number): boolean {
   if (taken.length === 0) return true;
-  if (taken[0]!.size === "L" || taken.length >= max || c.size === "L") return false;
+  if (taken.length >= max) return false;
   return taken.reduce((a, t) => a + t.lines, 0) + c.lines <= MAX_BATCH_LINES;
 }
 

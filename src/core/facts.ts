@@ -26,7 +26,7 @@ import { staleFrom } from "../review/discussion.ts";
 import { holdsFrom, MIN_INTERVAL_KEY, minIntervalOf, nextUtcMidnight, type HoldCheck } from "../review/gate.ts";
 import { personReviewSince, roundWaits } from "./author-round.ts";
 import { NOT_RUST_REASON, PRIVATE_REASON, cachedRust } from "../verify/candidates.ts";
-import { BASE_NAME, BEHIND_REFUSAL, FILING_LEASE_MS, FIXUP_MAX_ATTEMPTS, MAX_FAILURES, OFF_DEFAULT_REASON, PIPELINE_LOGIN_KEY, RULE_SIZES, pipelineWrites, sizeOf, unsentAsk, verifyRetryAt } from "./rules.ts";
+import { BASE_NAME, BEHIND_REFUSAL, STALE_CI_REFUSAL, FILING_LEASE_MS, FIXUP_MAX_ATTEMPTS, MAX_FAILURES, OFF_DEFAULT_REASON, PIPELINE_LOGIN_KEY, RULE_SIZES, pipelineWrites, sizeOf, unsentAsk, verifyRetryAt } from "./rules.ts";
 import { workScore } from "./work-score.ts";
 import { tripsOfRepo } from "./push-outcome.ts";
 import { pushAllowed } from "./gates.ts";
@@ -331,7 +331,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     score: workScore(wfFact) ?? d.ranks.get(ref)?.score ?? null, repoFacts: rf,
     review: null, post: { postable: false, posted: null },
     checksHere: false, checksOpen: false, ci: "unknown", vsMain: null, mergeable: i.mergeable ?? "UNKNOWN", unknown: null, runs: null,
-    lastMerge: null, runsApprovedAfterMerge: false, behind: false, baseUpdates: 0, verifyOverride: false, verification: null, verifyUnavailable: null,
+    lastMerge: null, runsApprovedAfterMerge: false, behind: false, staleCi: false, baseUpdates: 0, verifyOverride: false, verification: null, verifyUnavailable: null,
     handOver: false, mergeWaiting: false,
     premerge: null, premergeFixUsed: false, sensitive: null, statementConflicts: [], pushable: false, pushChain: [], conflict: null, inActiveBatch: d.merge.activeBatched.has(ref),
     ...(d.merge.outrunBatched.has(ref) ? { batchOutrun: true } : {}),
@@ -483,11 +483,11 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   /**
    * The conflict with the base branch at the queue head. A held PR has it only while someone works it (a live workflow, or a person's
    * fix-up queued at its head), since an approval or that fix-up merges the base into it (decide.ts conflictWanted); a hold nobody
-   * started keeps the facts it always had. A PR the merge step found behind a base that requires up-to-date branches has them too:
-   * the conflict step updates its branch with the same merge of the base.
+   * started keeps the facts it always had. A PR the merge step found behind a base that requires up-to-date branches, or with CI that ran
+   * on an older default branch, has them too: the conflict step updates its branch with the same merge of the base.
    */
   const conflictFacts = (): void => {
-    if ((base.mergeable !== "CONFLICTING" && !base.behind) || !i.base_ref) return;
+    if ((base.mergeable !== "CONFLICTING" && !base.behind && !base.staleCi) || !i.base_ref) return;
     // The comment asks the author to resolve it: never a bot, AutoCraft itself, or a quiet PR's author. Our own merge of the base still goes.
     const askless = authorUnaskable({ login: i.author, type: i.author_type, quiet: !!base.quiet, own: d.ownLogins }) !== null;
     const bucket = conflictBucketOf(patch.conflicts, { head: qh, pushable: base.pushable, gone: qh === head && !pushedOff, uncapped: owned !== null }, { push: pushAllowed(base, "conflict") || (!!base.operator?.fix && pushAllowed(base, "conflict", true)), comment: writesOn(base) && !askless }, now);
@@ -526,6 +526,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   }
   // GitHub reports the head behind its base, which it does where branches must be up to date (the checks read), or the merge step was refused for it.
   base.behind = (ch?.head_oid === qh && ch.merge_state === "BEHIND") || (base.lastMerge?.outcome === "refused" && !!base.lastMerge.reason?.startsWith(BEHIND_REFUSAL));
+  base.staleCi = base.lastMerge?.outcome === "refused" && !!base.lastMerge.reason?.startsWith(STALE_CI_REFUSAL);
   base.baseUpdates = baseMergesTo(patch.pushes, qh);
   const v = d.merge.verifications.get(`${ref}@${qh}`);
   // The leg went to the queue over this result: the person had seen it when they answered (src/preapproval handOver).

@@ -383,7 +383,7 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
   }
 
   const asCands = (ms: BatchMember[]): Cand[] => ms.map((m) => ({ number: m.number, head: m.head_oid, size: "S", lines: 0 }));
-  /** Members as candidates with the size the mirror gives them, so the PRs that join them count them against the line cap and an L-size PR stays alone. */
+  /** Members as candidates with the size the mirror gives them, so the PRs that join them count them against the line cap. */
   async function sizedCands(ms: BatchMember[]): Promise<Cand[]> {
     const items = await loadItems(db, ms.map((m) => ({ repo, number: m.number })), "pr");
     return ms.map((m) => {

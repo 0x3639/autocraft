@@ -281,6 +281,8 @@ export type PrFacts = {
   runsApprovedAfterMerge: boolean;
   /** That attempt was refused because the PR is behind a default branch that requires up-to-date branches (BEHIND_REFUSAL). */
   behind: boolean;
+  /** That attempt was refused because the PR's green CI ran on a default branch that changed since in what the PR touches (STALE_CI_REFUSAL). */
+  staleCi: boolean;
   /** Our merges of the base branch in a row that made the reviewed head (src/data/changes baseMergesTo). */
   baseUpdates: number;
   /** The merge was approved after the failed or errored verification of the head: that approval stands over it. */

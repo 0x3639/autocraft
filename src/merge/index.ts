@@ -6,7 +6,8 @@
 // Without --apply it is a dry run: it reads the local tables only, calls nothing and writes nothing.
 import { baseRefusal, recordLiveBase } from "./base.ts";
 import { requiresUpToDate } from "./up-to-date.ts";
-import { BEHIND_REFUSAL, UP_TO_DATE_REFUSAL } from "../core/rules.ts";
+import { gitFreshness, type FreshnessRead } from "./fresh.ts";
+import { BEHIND_REFUSAL, STALE_CI_REFUSAL, UP_TO_DATE_REFUSAL } from "../core/rules.ts";
 import { inRepoScope } from "../runner/scope.ts";
 import { mergeVerdicts } from "./approval.ts";
 import { DRAFT_REFUSAL } from "./safe-merge.ts";
@@ -86,6 +87,8 @@ export type MergeDeps = {
   mergeCommand: string;
   /** Whether the repo's default branch requires up-to-date branches (true, false, null: not read); default: its rules and protection, read through gh. */
   upToDate?: (repo: string, branch: string) => Promise<boolean | null>;
+  /** Whether the PR's green CI still holds on the default branch as it is now (src/merge/fresh.ts); absent: its CI is taken as it is. */
+  freshness?: FreshnessRead;
 };
 
 export type MergeParams = {
@@ -129,7 +132,7 @@ export function mergeRun(cmd: string, args: string[], env?: Record<string, strin
 }
 
 export function defaultDeps(): MergeDeps {
-  return { querier: new Client(1000), run: mergeRun, now: () => new Date(), mergeCommand: envVar("MERGE_CMD") || DEFAULT_MERGE_COMMAND };
+  return { querier: new Client(1000), run: mergeRun, now: () => new Date(), mergeCommand: envVar("MERGE_CMD") || DEFAULT_MERGE_COMMAND, freshness: gitFreshness() };
 }
 
 const refOf = (e: { repo: string; number: number }) => `${e.repo}#${e.number}`;
@@ -205,7 +208,7 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
   const by = params.by ?? CLI_BY;
   const mays = (await planned(db, "merge", { repo, refused: true })).map((p) => ({ p, may: mayRun(p, by) }));
   const due = mays.flatMap(({ p, may }) => (may.ok ? [p] : []));
-  const mergeDue = new Map(due.map((p) => [p.facts.number, { verifyOverride: p.facts.verifyOverride }]));
+  const mergeDue = new Map(due.map((p) => [p.facts.number, { verifyOverride: p.facts.verifyOverride, staleOk: p.action.params?.staleOk === true }]));
   const scores = await loadWorkScores(db, open.map((e) => ({ repo, number: e.number })));
   const score = (e: QueueEntry) => scores.get(refOf(e)) ?? NO_WORKFLOW_SCORE;
   // In work order (src/core/work-score.ts), unstarted PRs by number.
@@ -288,6 +291,13 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
     if (summary.merged.length && upToDate === true) { log(`  ${refOf(e)}: the default branch requires up-to-date branches and just moved; left for the next round`); summary.attempted.pop(); continue; }
     // GitHub reports BEHIND where the branch must be up to date: the refusal plans the update of the branch (src/core/decide.ts baseUpdateDue).
     if (info.mergeState === "BEHIND" && upToDate !== false) { await refuse(e, null, BEHIND_REFUSAL); continue; }
+    // CI that ran on an older default branch, which changed since in what the PR touches, is not trusted: the refusal plans the update of
+    // the branch as for BEHIND. A PR the plan lets merge on it anyway (it may merge only on its own and cannot be updated) is not read.
+    if (d.freshness && !mergeDue.get(e.number)!.staleOk) {
+      const fr = await d.freshness(repo, e.number, e.head, info.baseRef, summary.merged.length);
+      if ("unknown" in fr) log(`  ${refOf(e)}: whether its CI still holds on ${info.baseRef} could not be read (${fr.unknown}); merged on its CI as it is`);
+      else if (!fr.fresh) { await refuse(e, null, `${STALE_CI_REFUSAL}: ${fr.why}`); continue; }
+    }
     // Not a refusal: no merges row, so the queue keeps the PR and takes it up again once it is reviewed again.
     // The same read checks for a maintainer's changes-requested review, whatever merge command runs next.
     const gate = await liveGateChecked(db, d.querier, repo, e.number, e.head, log);

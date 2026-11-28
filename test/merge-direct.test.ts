@@ -6,7 +6,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { decidePr, decidePrs } from "../src/core/decide.ts";
-import { BASE_UPDATES_BEFORE_BATCH, BEHIND_REBUILDS, BEHIND_REBUILT, BEHIND_REFUSAL } from "../src/core/rules.ts";
+import { BASE_UPDATES_BEFORE_BATCH, BEHIND_REBUILDS, BEHIND_REBUILT, BEHIND_REFUSAL, STALE_CI_REFUSAL } from "../src/core/rules.ts";
 import { openBatch, updateBatches } from "../src/data/merge/index.ts";
 import { runFixup } from "../src/fixup/index.ts";
 import { runCarry } from "../src/review/carry-step.ts";
@@ -129,6 +129,20 @@ test("the merge step refuses a PR it finds behind where branches must be up to d
   const loose = await ready({ n: 3 });
   const direct = await runSingles(loose.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(loose, new Set([3]), false));
   assert.deepEqual(direct?.merged, ["app#3"]);
+});
+
+test("a PR whose CI ran on a default branch that changed what it touches is updated first; the others merge on their CI, and stale updates do not line up", async () => {
+  const w = await ready({ n: 1 }, { n: 2 }, { n: 3 });
+  const stale = new Set([1, 3]);
+  const deps: MergeDeps = { ...mergeDeps(w, new Set(), false), freshness: async (_r, n) => (stale.has(n) ? { fresh: false, why: "the default branch changed crates/pdf" } : { fresh: true }) };
+  const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, deps);
+  assert.deepEqual(s?.merged, ["app#2"]);
+  assert.deepEqual(s?.refused.map((r) => r.ref), ["app#1", "app#3"]);
+  assert.ok(s?.refused.every((r) => r.reason.startsWith(STALE_CI_REFUSAL)));
+  for (const n of [1, 3]) {
+    assert.deepEqual(await actionsOf(w, n), ["conflict:merge:update"]);
+    assert.match((await w.prPlan(n)).wait ?? "", /changed what it touches since its CI ran/);
+  }
 });
 
 test("a PR the default branch keeps outrunning goes to a batch; one that may only merge alone keeps being updated, or waits for a person", () => {
