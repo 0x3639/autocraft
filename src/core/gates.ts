@@ -19,8 +19,8 @@ export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string
 /** The kinds of GitHub write; a grant names its kind, and src/github/write.ts lets each grant make only its own kind's writes. */
 export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status";
 
-/** A repo's switch and the global switch, as the repo-level guard loads them. */
-export type RepoGate = { on: boolean; pipelineOn: boolean };
+/** A repo's switch, the global switch and the repo's Fix red main approval, as the repo-level guard loads them. */
+export type RepoGate = { on: boolean; pipelineOn: boolean; mainFix: boolean };
 
 /** What a repo-level write is: a kind of write, `security` for a security fix's writes (approved per finding), or null for none of them. */
 export type RepoNeed = RepoWrite | "security" | null;
@@ -28,11 +28,12 @@ export type RepoNeed = RepoWrite | "security" | null;
 /**
  * Why a repo-level write of kind `need` is refused, or null: the pipeline's own writes need the global switch, and those of a kind
  * (automatic work) the repo's switch. A write a person asked for (a job they requested, a command, a card they pressed), one with no
- * kind (`need` null) and a security fix's (approved per finding) need no repo switch.
+ * kind (`need` null), a security fix's (approved per finding) and Fix red main's in a repo that has its approval need no repo switch.
  */
 export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): string | null {
   if (by === "pipeline" && !a.pipelineOn) return "The pipeline is off";
-  return by !== "pipeline" || need === null || need === "security" || a.on ? null : repoOffText(repo);
+  if (by !== "pipeline" || need === null || need === "security" || (need === "main-fix" && a.mainFix) || a.on) return null;
+  return need === "main-fix" ? `Fix red main is not approved for ${repo}` : repoOffText(repo);
 }
 
 /**

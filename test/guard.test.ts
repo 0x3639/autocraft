@@ -11,7 +11,7 @@ import { insertWorkflow } from "../src/workflow/store.ts";
 import { world } from "./world-db.ts";
 import { prFacts } from "./world.ts";
 import type { Db } from "./helpers/raw-db.ts";
-import { setRepoSwitches } from "../src/data/control/index.ts";
+import { setMainFixApproval, setRepoSwitches } from "../src/data/control/index.ts";
 
 const ref = { repo: "app", number: 1 };
 const open: LiveRead = { state: "OPEN", head: "sha1", draft: false, mergeable: "MERGEABLE" };
@@ -114,6 +114,16 @@ test("the pipeline's repo writes need the repo's switch and the global switch; a
   assert.match(why(await guardRepo(db, "app", "comment", "pipeline")), /Automatic work is off for app/);
   assert.ok(ok(await guardRepo(db, "app", "comment", OP)), "a person asked for it");
   assert.ok(ok(await guardRepo(db, "app", "status", "pipeline", undefined, { members: [{ ok: true }] })), "the comments of items people started");
+});
+
+test("Fix red main writes in a repo that is off pass with the repo's Fix red main approval and are refused without it", async () => {
+  const db = await fresh([{ n: 1 }]);
+  await db.run(db.k.updateTable("main.settings").set({ value: "1" }).where("key", "=", "pipeline_enabled"));
+  await setRepoSwitches(db, [{ repo: "app", on: false }], "op");
+  assert.match(why(await guardRepo(db, "app", "main-fix", "pipeline")), /Fix red main is not approved for app/);
+  await setMainFixApproval(db, "op", "app", true);
+  assert.ok(ok(await guardRepo(db, "app", "main-fix", "pipeline")));
+  assert.match(why(await guardRepo(db, "app", "comment", "pipeline")), /Automatic work is off for app/, "the approval covers only Fix red main's writes");
 });
 
 test("a write function refuses a guard that was made for another repo", async () => {

@@ -155,9 +155,9 @@ export async function guardItem(db: Db, ref: Ref, action: ItemWant, by: By, logi
   return { scope: "item", action, repo: ref.repo, number: ref.number, as: login ? `user:${login}` : "app" } as unknown as GuardedItem;
 }
 
-/** The repo's switch and the global switch, read now (never from a settings snapshot). */
+/** The repo's switch, the global switch and the repo's Fix red main approval, read now (never from a settings snapshot). */
 export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
-  return (await loadRepoGuards(db, [repo])).get(repo) ?? { on: false, pipelineOn: false };
+  return (await loadRepoGuards(db, [repo])).get(repo) ?? { on: false, pipelineOn: false, mainFix: false };
 }
 
 /**

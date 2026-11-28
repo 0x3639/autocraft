@@ -11,7 +11,7 @@ export type SwitchedOn = { by: string; at: string };
 /** A tracked repo's switch (src/data/control/switch.ts); `by` and `at`: its last flip, null when nobody flipped it. */
 export type RepoSwitchRow = { repo: string; on: boolean; by: string | null; at: string | null };
 /** What a GitHub write in a repo is gated on: the repo's switch and the global switch. */
-export type RepoGuard = { on: boolean; pipelineOn: boolean };
+export type RepoGuard = { on: boolean; pipelineOn: boolean; /** The repo has the Fix red main approval (src/data/control/mainfix-approval.ts). */ mainFix: boolean };
 /** `on`: the repo's switch, with who flipped it last and when. */
 export type TrackedRepo = { name: string; on: boolean; switchedBy: string | null; switchedAt: string | null; addedBy: string | null; addedAt: string | null };
 

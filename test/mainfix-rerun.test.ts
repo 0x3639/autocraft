@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { mainFixDueRepos, runMainFix, setMainFixApproval, type MainFixDeps } from "../src/mainfix/index.ts";
+import { LANES, planCtx } from "../src/runner/autopilot.ts";
 import { acting } from "./acting.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -49,4 +50,36 @@ test("a refused rerun is asked again after 5 and 15 minutes, and one GitHub take
   const r = await row();
   assert.deepEqual([r.state, r.tries, w.asked], ["rerun-requested", 0, 3]);
   assert.match(r.reason ?? "", /rerun after 2 refused requests/);
+});
+
+test("a repo that is off with Fix red main approved gets its main-fix job, and the pipeline's rerun there goes through", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mainfix-off-")), "t.db"));
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at(0), pipeline: 0 }));
+  await db.run(db.k.insertInto("settings").values({ key: "pipeline_enabled", value: "1" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "1" })));
+  await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: "c1", branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: at(0), first_seen_at: at(0), state_changed_at: at(0), updated_at: at(0) }));
+  const lane = LANES.find((l) => l.name === "main-fix")!;
+  const detected = async () => (await lane.detect(db, await planCtx(db))).map((c) => c.params.repo);
+  assert.deepEqual(await detected(), [], "not approved: no job");
+  await setMainFixApproval(db, "op", "app", true);
+  assert.deepEqual(await detected(), ["app"]);
+  let asked = 0;
+  const deps: MainFixDeps = {
+    now: () => new Date(at(1)),
+    classify: async (_db, input) => input.checks.map((c) => ({ check: c.check, verdict: "flaky" as const, reason: "a timeout" })),
+    gh: async (args) => {
+      if (args[1]?.includes("check-runs")) return JSON.stringify({ check_runs: [{ name: "gate / test", status: "completed", conclusion: "failure", details_url: "https://github.com/storytold/app/actions/runs/11/job/1" }] });
+      if (args[0] === "run") return "test\tcargo test\ttimed out\n";
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    },
+    lane: { mint: async () => "installation-token", appClient: () => { throw new Error("no app client in this test"); } },
+    exec: async (_cmd, args) => {
+      if (args[0] === "api") return { code: 0, stdout: JSON.stringify({ head_sha: "c1", run_attempt: 1, status: "completed" }), stderr: "" };
+      asked++;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  };
+  await acting(db, ["op"]);
+  await runMainFix(db, { repo: "app", by: "pipeline" }, () => {}, deps);
+  assert.equal(asked, 1, "the rerun was sent");
+  assert.equal((await db.all(db.k.selectFrom("main_fixes").select("state")))[0]?.state, "rerun-requested");
 });

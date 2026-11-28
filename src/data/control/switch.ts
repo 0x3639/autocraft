@@ -8,6 +8,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { repoInScope } from "../../core/scope.ts";
 import { repoScopeCols, repoScopeOf } from "../workflow/scope.ts";
+import { MAINFIX_APPROVAL_STEP } from "./mainfix-approval.ts";
 import { SETTINGS } from "./settings.ts";
 import type { RepoGuard, RepoSwitchRow, SwitchedOn, TrackedRepo } from "./types.ts";
 
@@ -41,19 +42,22 @@ export async function onRepos(db: Db, repos: readonly string[] | "all"): Promise
 export const repoOn = async (db: Db, repo: string): Promise<boolean> => (await onRepos(db, [repo])).has(repo);
 
 /**
- * The repo switches and the global switch a GitHub write is gated on, read now and never from the snapshot. Every repo asked for has
- * an entry; an untracked one is off. The global switch counts as on while the pipeline is on or draining, as the guard has always read it.
+ * The repo switches, the global switch and the Fix red main approvals a GitHub write is gated on, read now and never from the snapshot.
+ * Every repo asked for has an entry; an untracked one is off. The global switch counts as on while the pipeline is on or draining, as the
+ * guard has always read it.
  */
 export async function loadRepoGuards(db: Db, repos: RepoKeys): Promise<Map<string, RepoGuard>> {
   const out = new Map<string, RepoGuard>();
   if (isEmpty(repos)) return out;
   const q = queryDb(db);
   const [rows, sw] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom(repoSet(db, repos).as("rk")).leftJoin("main.tracked_repos as t", "t.name", "rk.repo").select(["rk.repo as repo", "t.pipeline as pipeline"])),
+    q.all(q.k.selectFrom(repoSet(db, repos).as("rk")).leftJoin("main.tracked_repos as t", "t.name", "rk.repo")
+      .leftJoin("main.repo_step_approvals as fa", (j) => j.onRef("fa.repo", "=", "rk.repo").on("fa.step", "=", MAINFIX_APPROVAL_STEP))
+      .select(["rk.repo as repo", "t.pipeline as pipeline", "t.name as tracked", "fa.repo as mainFix"])),
     q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", "pipeline_enabled")),
   ]));
   const pipelineOn = SETTINGS.pipelineWrites.read(sw?.value ?? undefined) as boolean;
-  for (const r of rows) out.set(r.repo, { on: Number(r.pipeline) === 1, pipelineOn });
+  for (const r of rows) out.set(r.repo, { on: Number(r.pipeline) === 1, pipelineOn, mainFix: r.tracked !== null && r.mainFix !== null });
   return out;
 }
 

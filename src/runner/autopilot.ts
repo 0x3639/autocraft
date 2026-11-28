@@ -1043,14 +1043,16 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     },
   },
   {
-    // A red default branch in a repo approved for Fix red main: flaky failures are rerun once, code failures are recorded.
+    // A red default branch in a repo approved for Fix red main: flaky failures are rerun once, code failures are recorded. The approval
+    // is a person's, so every tracked repo that has it is detected, whatever its switch.
     name: "main-fix",
     perRepo: true,
+    scope: "cleanup",
     // A rerun waits for the next reading of the head or a time limit, and a failure log not readable yet is read again after the
     // next main CI poll; the clock moves with no change in the data. A fix that waited for its fix session's workspace runs again
     // when that workspace or the environments move.
     extra: async (db) => `${await mainFixClock(db, Date.now())}|${await fixWorkspaceReading(db, "mainfix")}`,
-    detect: async (db, { tracked, wake }) => (await mainFixDueRepos(db, tracked, wake ? { wake } : {})).sort().map((repo) => ({ step: "main-fix", params: { repo } })),
+    detect: async (db, ctx) => (await mainFixDueRepos(db, reposFor(ctx, "cleanup"), ctx.wake ? { wake: ctx.wake } : {})).sort().map((repo) => ({ step: "main-fix", params: { repo } })),
   },
   {
     // The nightly checks of repos with the build feature on: queued once a day per repo (in data, from the last run's time), collected when their tasks end.
