@@ -704,8 +704,8 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
 
   const pm = f.postmerge;
   const postmerge = pm && landedOpen(pm) && !(pm.review && pm.review.at > new Date(f.now - RETRY_AFTER_MS).toISOString()) ? [act("postmerge", pm.head)] : [];
-  // What a merge landed is reviewed whatever the repo's Pipeline switch says.
-  if (!f.inScope) return open ? plan("out-of-scope", { actions: unassignActions(f.assignment, open, true) }) : plan("closed", { actions: postmerge });
+  // What a merge landed is reviewed outside the scope too, in a repo that is on (gates.ts). An open item of a repo that is off waits for its switch.
+  if (!f.inScope) return open ? plan("out-of-scope", { actions: unassignActions(f.assignment, open, true), ...(f.repoOn ? {} : { wait: REPO_OFF }) }) : plan("closed", { actions: postmerge });
   // Our own integration PRs only carry reviewed PRs: their runs wait for approval like a member's.
   if (f.integration) {
     const approve = f.runs && (f.runs.reread || (f.runs.crossRepo && f.runs.approvable > 0));

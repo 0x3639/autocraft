@@ -14,13 +14,9 @@ import { loadPlanSet, type PlanSet } from "../src/core/plan-set.ts";
 import { diffCacheDir, recordDiffFacts } from "../src/review/diff.ts";
 import { savePermissions } from "../src/data/access/index.ts";
 import type { ActDeps } from "../src/act/index.ts";
-import { setCommentApproval } from "../src/act/approval.ts";
-import { setFixIssueApproval } from "../src/implement/approval.ts";
-import { setPushApproval } from "../src/fixup/approval.ts";
-import { setMergeApproval } from "../src/merge/approval.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 import { listWorkflows, startWorkflows } from "../src/data/workflow/index.ts";
 import { checkFixup } from "../src/preapproval/index.ts";
-import { setCiApproval } from "../src/merge/ci-approval.ts";
 import type { BatchDeps } from "../src/merge/batch.ts";
 import type { CommandResult, MergeDeps } from "../src/merge/index.ts";
 import type { Querier } from "../src/mirror.ts";
@@ -196,19 +192,13 @@ export async function world() {
     },
 
     // ---- tracked repo, operators, switch ----
-    /** The tracked repo "app" with the pipeline on for it, an operator, and the repo approvals (all on unless named in `off`). */
-    async repo(off: ("merge" | "push" | "comment" | "ci" | "fixissue")[] = []) {
-      await db.prepare("INSERT OR IGNORE INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('app', ?, ?, 1)").run(OPERATOR, T0);
-      await db.prepare("UPDATE tracked_repos SET pipeline = 1 WHERE name = 'app'").run();
+    /** The tracked repo "app" with its switch `on` (on unless false), an operator, and the global pipeline switch on. */
+    async repo(on = true) {
+      await db.prepare("INSERT OR IGNORE INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('app', ?, ?, 0)").run(OPERATOR, T0);
       await db.prepare("INSERT OR IGNORE INTO repos (name, visibility, default_branch) VALUES ('app', 'public', 'main')").run();
       await db.prepare("INSERT OR IGNORE INTO access (login, role) VALUES (?, 'operator')").run(OPERATOR);
       await db.prepare("INSERT OR IGNORE INTO whitelist_overrides (login, status, by, at, github_id) VALUES ('regular', 'allow', ?, ?, ?)").run(OPERATOR, T0, REGULAR_ID);
-      const on = (k: string) => !off.includes(k as never);
-      await setMergeApproval(db, OPERATOR, "app", on("merge"));
-      await setPushApproval(db, OPERATOR, "app", on("push"));
-      await setCommentApproval(db, OPERATOR, "app", on("comment"));
-      await setCiApproval(db, OPERATOR, "app", on("ci"));
-      await setFixIssueApproval(db, OPERATOR, "app", on("fixissue"));
+      await setRepoSwitches(db, [{ repo: "app", on }], OPERATOR);
       return await w.pipeline(true);
     },
     /** The app identity, and the people who may act on the repo: write permission on it, read just now. */
