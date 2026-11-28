@@ -14,6 +14,7 @@ import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForCommit, checkoutForPr } from "../sandbox/index.ts";
 import { MAX_MERGED_DIFF_CHARS, type FiledBefore, type Finding, type PostmergeCommit, type PostmergePr } from "./parse.ts";
 import { relatedOpen, reviewHistory } from "./related.ts";
+import { blockingDefects, postmergeEvidence, tripReason } from "./breaker.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
 import { planned } from "../core/select.ts";
 import { mergedPr, selectPostmerge, type MergedPr } from "./select.ts";
@@ -104,10 +105,11 @@ export async function saveReview(db: Db, c: { repo: string; number: number }, r:
   const ref = refOf(c);
   const merged = (await loadMergedInfo(db, [c])).get(ref);
   await db.write(async () => {
-    const { defects } = await savePostmerge(db, [{ repo: c.repo, number: c.number, merge_sha: r.sha, at: r.at ?? now(), model: r.model, run_id: r.runId, findings: r.findings as never, error: r.error }]);
-    const n = defects.get(ref) ?? 0;
-    if (n > 0 && merged) {
-      await tripMergeBreakers(db, [{ repo: c.repo, number: c.number, mergedAt: merged.lastAt, reason: `the post-merge review of ${ref} found ${n} defect${n === 1 ? "" : "s"}`, evidence: [ref] }]);
+    await savePostmerge(db, [{ repo: c.repo, number: c.number, merge_sha: r.sha, at: r.at ?? now(), model: r.model, run_id: r.runId, findings: r.findings as never, error: r.error }]);
+    // Every defect is filed as a follow-up; only a blocking one pauses the repo's merges, until its fix merges (src/postmerge/breaker.ts).
+    const blocking = blockingDefects(r.findings);
+    if (blocking.length && merged) {
+      await tripMergeBreakers(db, [{ repo: c.repo, number: c.number, mergedAt: merged.lastAt, reason: tripReason(ref, blocking), evidence: [postmergeEvidence(c.repo, c.number)] }]);
     }
   });
 }
