@@ -164,9 +164,10 @@ export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
  * Lets a repo-level write through (no item behind it): for automatic work (a `need` of a kind) the repo's switch and, for the pipeline's
  * own writes, the global switch. `members`: the verdicts of the items the write serves: the merge's (src/merge/approval.ts) of the PRs a
  * batch carries, or the implementation's, or whether a person started or approved each item whose status comment it writes, or whose
- * merge a person approved for the follow-up issues of its post-merge review. A "merge", "fix-issue", "status" or "comment" write passes
- * without the repo's switch when every one of them passes, so a batch of PRs people approved one by one, an issue a person queued, the
- * status comments of items people started, or the follow-ups of merges people approved, run in a repo that is off.
+ * merge a person approved for the follow-up issues of its post-merge review, or the items whose labels need the definitions created. A
+ * "merge", "fix-issue", "status", "comment" or "labels" write passes without the repo's switch when every one of them passes, so a batch
+ * of PRs people approved one by one, an issue a person queued, the status comments of items people started, the follow-ups of merges
+ * people approved, or the labels of items people started, run in a repo that is off.
  */
 export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[] } = {}): Promise<GuardedRepo | Refused> {
   const why = repoPermission(await repoGate(db, repo), need, by, repo, o.members);

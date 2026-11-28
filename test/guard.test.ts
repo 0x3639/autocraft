@@ -114,6 +114,8 @@ test("the pipeline's repo writes need the repo's switch and the global switch; a
   assert.match(why(await guardRepo(db, "app", "comment", "pipeline")), /Automatic work is off for app/);
   assert.ok(ok(await guardRepo(db, "app", "comment", OP)), "a person asked for it");
   assert.ok(ok(await guardRepo(db, "app", "status", "pipeline", undefined, { members: [{ ok: true }] })), "the comments of items people started");
+  assert.match(why(await guardRepo(db, "app", "labels", "pipeline")), /Automatic work is off for app/);
+  assert.ok(ok(await guardRepo(db, "app", "labels", "pipeline", undefined, { members: [{ ok: true }] })), "the label definitions of items people started");
 });
 
 test("Fix red main writes in a repo that is off pass with the repo's Fix red main approval and are refused without it", async () => {

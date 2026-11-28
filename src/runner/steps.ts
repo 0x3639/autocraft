@@ -272,10 +272,9 @@ export const STEPS: StepDef[] = [
       const { classifyRun } = await import("../data/triage/index.ts");
       const runId = await classifyRun(ctx.db);
       if (!runId) throw new Error("there is no classification run yet");
-      const { applyLabels, ensureLabels } = await import("../labels/github.ts");
+      const { applyLabels } = await import("../labels/github.ts");
       const { Client } = await import("../mirror.ts");
-      // Approval for labelling covers creating the set's labels the repo lacks.
-      for (const l of await ensureLabels(new Client(500), repo, true, { db: ctx.db, login: ctx.job.requestedBy }, undefined, byOfJob(ctx.job.requestedBy))) ctx.log(`${repo}: created "${l.name}"`);
+      // applyLabels creates the labels of the set its items need that the repo lacks.
       // Stop starting batches 5 minutes before the job's deadline so it ends as done; the items left go in the next job.
       const limit = Number(ctx.params.limit);
       const stopAt = Date.parse(ctx.job.startedAt) + (stepDeadlineMin("labels-apply", limit) - 5) * 60_000;

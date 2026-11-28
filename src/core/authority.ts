@@ -38,11 +38,11 @@ export const pushPermission = (f: PrFacts, kind: PushKind, operatorFix = false):
 
 /**
  * Why a repo-level write of kind `need` is refused, or null: the global switch for the pipeline's own writes, and the repo's switch for
- * automatic work. `members`: the verdicts of the items the write serves; a "merge", "fix-issue", "status" or "comment" write passes without the
- * repo's switch when every one of them passes, so what people started or approved one by one runs in a repo that is off.
+ * automatic work. `members`: the verdicts of the items the write serves; a "merge", "fix-issue", "status", "comment" or "labels" write passes
+ * without the repo's switch when every one of them passes, so what people started or approved one by one runs in a repo that is off.
  */
 export function repoPermission(a: RepoGate, need: RepoNeed, by: By, repo: string, members: readonly { ok: boolean }[] = []): Refusal | null {
-  const started = (need === "merge" || need === "fix-issue" || need === "status" || need === "comment") && members.length > 0 && members.every((m) => m.ok);
+  const started = (need === "merge" || need === "fix-issue" || need === "status" || need === "comment" || need === "labels") && members.length > 0 && members.every((m) => m.ok);
   const why = gateRepo(a, started ? null : need, by, repo);
   return why === null ? null : by === "pipeline" && !a.pipelineOn ? refusal("pipeline-off", why) : refusal("repo-off", why, { ...(need ? { need } : {}), repo });
 }
