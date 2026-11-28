@@ -328,13 +328,13 @@ export type PrFacts = {
   /** Heads the PR was pushed from by AutoCraft, newest first, starting with the reviewed head. */
   pushChain: string[];
   /** For a conflicting open PR: what fix-up does and the base branch. */
-  conflict: { bucket: string; base: string; /** The base branch name is one fix-up may merge. */ baseOk: boolean; /** When a capped bucket ends, or an ask-retry bucket's comment is due again (ms). */ until?: number; } | null;
+  conflict: { bucket: string; base: string; /** The base branch name is one fix-up may merge. */ baseOk: boolean; /** When a capped bucket ends, an ask-retry bucket's comment or a retry bucket's merge is due again (ms). */ until?: number; /** What stopped or holds our merge of the base at the head (src/data/changes conflictStopOf). */ stop?: string; } | null;
   /** Member of a merge batch that is checking or open, at any head. */
   inActiveBatch: boolean;
   /** Its active batch is one the default branch outran (batchOutrun, src/core/rules.ts): the repo's merges no longer wait for it. */
   batchOutrun?: boolean;
   /** Fix-up of a take-fix review at the current head: its usable fixes, the tries used (since the merge approval on a PR approved for merge) and the final rows recorded at the head (fixups.state, no source). */
-  fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string } | null;
+  fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string; /** A failure of AutoCraft's own or GitHub's at the head: the fix-up runs again at `at`. */ retry?: { at: number; why: string } } | null;
   /**
    * An operator's fix-up (src/preapproval): `fix` is the queued one for the current head with the tries the PR's operator fix-ups used;
    * `hold` is true while a pre-approved merge waits for its fix-up, review or CI (or an operator fix-up request is still worked), so nothing merges meanwhile.

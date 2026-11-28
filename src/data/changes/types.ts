@@ -82,8 +82,11 @@ export type CifixFacts = {
   /** Reads of the head's failure log that found none to read yet (`unread` rows), the first one's time, and when the next read is due (ms) while it waits. */
   unreads: number; unreadSince: string | null; readAgainAt?: number;
 };
-export type FixupAtHead = { recorded: string[]; unsent?: UnsentAsk; /** The reason of the head's latest hold row (too-large, cannot-push, push-denied), which says why the fix-up made nothing there. */ held?: string };
-export type ConflictBucket = "merge" | "ask" | "ask-retry" | "asked" | "held" | "unapproved" | "linting" | "capped" | "done";
+export type FixupAtHead = { recorded: string[]; unsent?: UnsentAsk; /** The reason of the head's latest hold row (too-large, cannot-push, push-denied), which says why the fix-up made nothing there. */ held?: string; retry?: PatchRetry };
+/** A `retry` row's backoff at a head (src/core/rules.ts PATCH_RETRY_DELAYS_MS): the step runs again at `at` (ms); `why` is the failure. */
+export type PatchRetry = { at: number; why: string };
+/** retry: the last merge failed for a reason of AutoCraft's own or GitHub's and runs again after its backoff. */
+export type ConflictBucket = "merge" | "ask" | "ask-retry" | "asked" | "held" | "unapproved" | "linting" | "capped" | "retry" | "done";
 export type LintFactOf = { step: PatchKind; source: FixupSource | "carry"; ended: boolean };
 export type MadeBy = { kind: PatchKind; from: string; id: number; source: FixupSource | null; reason: string | null; ciKind: string | null };
 export type OutcomeRow = { kind: PatchKind; state: string; reason: string | null; createdAt: string; unsent: number };

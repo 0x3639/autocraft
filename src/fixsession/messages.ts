@@ -37,7 +37,8 @@ export type MainFixTurn = TurnBase & { step: "main-fix"; failure: CifixTurn["fai
  * PR does; `diff`: the PR's diff against its base; `baseDiff`: what the default branch changed in the conflicted files since the
  * merge base.
  */
-export type ConflictTurn = TurnBase & { step: "conflict"; base: string; reason?: string; files: { path: string; sections: number }[]; diff: string; baseDiff: string };
+/** `files[].generated`: the file is generated output, with the command its header names (true: none named). */
+export type ConflictTurn = TurnBase & { step: "conflict"; base: string; reason?: string; files: { path: string; sections: number; generated?: string | true }[]; diff: string; baseDiff: string };
 export type StepTurn = FixupTurn | MaintainerTurn | CifixTurn | ConflictTurn | MainFixTurn;
 
 /** One earlier turn of a session that is gone, for a fresh session's history note. */
@@ -50,6 +51,13 @@ export type FixSessionTask = { ref: string; repo_guidance?: string; turn: StepTu
 
 const json = (v: unknown): string => JSON.stringify(v, null, 1).replace(/</g, "\\u003c");
 const block = (tag: string, v: unknown): string => `<${tag}>\n${json(v)}\n</${tag}>`;
+
+/** The conflict rule for generated files (pr.files entries with `generated`): run the generator, never merge its output by hand. */
+function generatedRule(t: ConflictTurn): string {
+  if (!t.files.some((f) => f.generated)) return "";
+  return `
+- A file whose pr.files entry has generated is the output of a generator. Never merge or edit it by hand, and do not judge its sections line by line; the rules above about sections and lines do not apply to it. Resolve the other conflicted files first. Then run its generator in /work/src: the command in generated, adapted to the tools of the workspace (a wrapper such as cl in front of cargo may not exist there), or, where generated is true, the command its header, the repository's instructions (AGENTS.md, CONTRIBUTING.md, README.md) or its scripts name. The generator rewrites the whole file from the merged sources, markers included. If it changes any other file, restore that file (git checkout -- <path>). If no generator can be found or it fails, reply with status blocked and say so in blocked_reason.`;
+}
 
 /** A diff held to DIFF_CAP, with the sentence that says so when it was cut; `what` names it there. */
 function capped(diff: string, what = "The diff"): { diff: string; note: string } {
@@ -136,7 +144,7 @@ Rules:
 - Add no import, declaration, attribute, unsafe code, item macro or dependency that neither side has.
 - In a lockfile (Cargo.lock, package-lock.json, pnpm-lock.yaml, yarn.lock) a resolution is exactly one side, line for line.
 - In a manifest (Cargo.toml, package.json) a resolution holds only lines of its two sides, each under the same table and keys as in its side.
-- If a section cannot be resolved so that both sides' changes are kept within these rules, or the merged code needs a change outside the sections to build, leave that section as it is and reply with status blocked, naming the file and the section in blocked_reason.${quietRule(t.quiet)}
+- If a section cannot be resolved so that both sides' changes are kept within these rules, or the merged code needs a change outside the sections to build, leave that section as it is and reply with status blocked, naming the file and the section in blocked_reason.${generatedRule(t)}${quietRule(t.quiet)}
 
 ${CHECKS[t.step]}
 

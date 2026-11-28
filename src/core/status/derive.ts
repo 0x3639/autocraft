@@ -155,7 +155,7 @@ const WAIT: Record<WaitCode, WaitClass | null> = {
   "batch-wait": q("capacity", "merge"), "update-line": q("capacity", "fix"), "changes-requested": ask, "merge-refused": ask, "refusal-retry": ext("github-data"), "base-update": q("none", "fix"),
   "sign-in": ask, "hand-over": q("none", "merge"), followups: q("timer", "followups"), leg: { to: "running", executor: "leg", step: "merge" }, "base-off-default": ask,
   "no-ci": ask, "review-hold": q("timer", "review"), "review-failed": q("timer", "review"), "review-cap": q("timer", "review"), "fix-contributor": author,
-  "fix-running": q("none", "review"), "fix-failed": ask, "conflict-contributor": author, "conflict-person": author, "update-contributor": author, "conflict-cap": q("timer", "fix"),
+  "fix-running": q("none", "review"), "fix-failed": ask, "conflict-contributor": author, "conflict-person": author, "update-contributor": author, "conflict-cap": q("timer", "fix"), "conflict-retry": q("timer", "fix"), "fix-retry": q("timer", "fix"),
   "ci-contributor": author, "ci-running": ext("ci"), "ci-fix-failed": ask, "ci-own-breakage": ask, "ci-nothing-to-fix": ask, "ask-unsent": q("timer", "fix"),
   "ask-failed": ask, lint: q("capacity", "fix"), screenshots: ask, revision: q("capacity", "implement"), "revision-failed": ask, "implement-question": ask,
   "implement-stuck": ask, "implement-off": held("step"), "implement-ended": ask, "implement-room": q("capacity", "implement"),

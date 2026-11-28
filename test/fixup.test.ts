@@ -111,7 +111,8 @@ describe("fixup step", () => {
     const db0 = await fresh(held.head);
     await runFixup(db0, { repo: "app", dryRun: false }, () => {}, held.deps);
     assert.equal(held.asked.length, 0);
-    assert.deepEqual(await fixupRows(db0), [{ state: "too-large", reason: "the PR diff is over the 60000 character limit" }]);
+    assert.deepEqual((await fixupRows(db0)).map((r) => r.state), ["too-large"]);
+    assert.match((await fixupRows(db0))[0]!.reason ?? "", /over the 60000 character limit of a fix-up sent as a patch/);
 
     // A checkout that could not be made this run holds nothing: the PR is tried again.
     const missed = world({ diff });

@@ -206,8 +206,11 @@ export type StepResult =
   | { kind: "wait"; reason: string; /** WorkspaceWait.stuck: no workspace starts at the commit until a kubernetes environment changes. */ stuck?: true }
   /** The session ended meanwhile (its PR closed, a person stopped the item) or a new one was refused. */
   | { kind: "ended"; reason: string }
-  /** `startFailed`: the session's workspace failed to start FIX_START_FAILURES times at the step's commit (WorkspaceFailed). */
-  | { kind: "failed"; reason: string; startFailed?: true }
+  /**
+   * `startFailed`: the session's workspace failed to start FIX_START_FAILURES times at the step's commit (WorkspaceFailed). `transient`: a
+   * failure of AutoCraft's own or the Task Runner's (calls that ended without a reply, a change that could not be read or put back), not of the model's work.
+   */
+  | { kind: "failed"; reason: string; startFailed?: true; transient?: true }
   /** The report says none or blocked: nothing to push. */
   | { kind: "report"; report: SecurityReport; callId: number }
   /** The report says done and the tree holds no change. */
@@ -382,7 +385,7 @@ async function leasedStep(env: StepEnv, session: FixSession, spec: StepSpec): Pr
     // A lint follow-up's tree is the head plus the stored change, also when another step's turn changed the tree since.
     if (spec.lint) {
       const back = await restorePatch(env, ws.workspaceId, { diff: spec.lint.patch, head: spec.head });
-      if (!back.ok) return done({ kind: "failed", reason: `the stored change could not be put back in the workspace: ${back.reason}` }, ws.workspaceId);
+      if (!back.ok) return done({ kind: "failed", reason: `the stored change could not be put back in the workspace: ${back.reason}`, transient: true }, ws.workspaceId);
       if (s.lastCallId !== null && s.lastCallId !== spec.lint.parentId) {
         if (!await updateSession(db, s.id, { lastCallId: null }) || !await reload()) return done({ kind: "ended", reason: `fix session ${s.id} ended` }, ws.workspaceId);
       }
@@ -472,7 +475,7 @@ async function leasedStep(env: StepEnv, session: FixSession, spec: StepSpec): Pr
 
     if (res.outcome !== "done") {
       // The harness session is gone with the call: the same turn goes to a new one, on the tree as it is.
-      if (++misses >= MISSES_MAX) return done({ kind: "failed", reason: `${misses} calls in a row ended ${res.outcome}${res.error ? `: ${res.error}` : ""}` }, ws.workspaceId);
+      if (++misses >= MISSES_MAX) return done({ kind: "failed", reason: `${misses} calls in a row ended ${res.outcome}${res.error ? `: ${res.error}` : ""}`, transient: true }, ws.workspaceId);
       if (res.outcome === "failed" && res.parentId === undefined) retryOf = callId;
       next = next ?? { purpose: res.purpose as FixTurnPurpose, message: null };
       continue;
@@ -499,7 +502,7 @@ async function leasedStep(env: StepEnv, session: FixSession, spec: StepSpec): Pr
     }
 
     const d = await collectDiff(env, ws.workspaceId);
-    if (!d.ok && !CHANGE_REFUSAL.test(d.reason)) return done({ kind: "failed", reason: `the change could not be read from the workspace: ${d.reason}` }, ws.workspaceId);
+    if (!d.ok && !CHANGE_REFUSAL.test(d.reason)) return done({ kind: "failed", reason: `the change could not be read from the workspace: ${d.reason}`, transient: true }, ws.workspaceId);
     const diff = d.ok ? d.diff : null;
     const diffHash = diff === null ? "" : createHash("sha256").update(diff).digest("hex");
     if (diff !== null) {
