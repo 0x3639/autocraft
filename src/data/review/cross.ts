@@ -6,7 +6,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
-import { inMergeEntry } from "../workflow/fragments.ts";
+import { everHadWorkflow, inMergeEntry } from "../workflow/fragments.ts";
 import { reviewWindow } from "./rows.ts";
 
 const MAINTAINER_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
@@ -109,6 +109,6 @@ export function unstartedFollowups(db: Db) {
   return q.k.selectFrom("main.postmerge_followups as pf")
     .innerJoin("main.items as fi", (j) => j.onRef("fi.repo", "=", "pf.repo").onRef("fi.number", "=", "pf.issue_number"))
     .where("pf.state", "=", "filed").where("fi.kind", "=", "issue").where("fi.state", "=", "OPEN")
-    .where((eb) => eb.not(eb.exists(eb.selectFrom("main.item_workflows as fw").select(eb.lit(1).as("one")).whereRef("fw.repo", "=", "pf.repo").whereRef("fw.number", "=", "pf.issue_number"))))
+    .where((eb) => eb.not(everHadWorkflow(eb, "pf.repo", "pf.issue_number")))
     .select(kx.cols("postmerge_followups", "pf"));
 }

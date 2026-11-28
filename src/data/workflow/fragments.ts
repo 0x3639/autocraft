@@ -140,6 +140,10 @@ export const withLiveLinks = (db: Db, k: any): any => k.with((cte: any) => cte(L
 const implementsLiveIn = (eb: kx.AnyEb, repo: kx.Ex, pr: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom(`${LIVE_LINKS} as ll` as never).select(one(eb)).where("ll.repo" as never, "=", kx.exprOf(eb, repo)).where("ll.pr" as never, "=", kx.exprOf(eb, pr)));
 
+/** The item has had a workflow, in any state. */
+export const everHadWorkflow = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> =>
+  eb.exists(kx.schemaEb(eb).selectFrom("main.item_workflows as hw").select(one(eb)).where("hw.repo", "=", kx.exprOf(eb, repo)).where("hw.number", "=", kx.exprOf(eb, number)));
+
 /** `liveWorkflowExpr` for a statement made with `withLiveLinks`. */
 export const liveWorkflowIn = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> => {
   const r = kx.exprOf(eb, repo), n = kx.exprOf(eb, number);
