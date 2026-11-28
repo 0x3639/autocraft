@@ -190,7 +190,7 @@ export async function runPremerge(db: Db, params: PremergeParams, log: (line: st
         await jobItem(db, repo, e.number, "the head moved during the review; not stored", log);
         s.moved.push(ref);
       } else if (got) {
-        await saveReviews(db, [{ repo, number: e.number, head, at: now(), runId, model: (r.ok && r.model) || deps.model, findings: got.findings, searched: got.searched, conflicts: got.conflicts, unsure: got.unsure, claims: got.claims, baseRef: p.baseRef }]);
+        await saveReviews(db, [{ repo, number: e.number, head, at: now(), runId, model: (r.ok && r.model) || deps.model, findings: got.findings, searched: got.searched, conflicts: got.conflicts, unsure: got.unsure, decision: got.decision, doubts: got.doubts, claims: got.claims, baseRef: p.baseRef }]);
         await jobItem(db, repo, e.number, `pre-merge review: ${got.findings.length} findings`, log);
         s.reviewed++; s.findings += got.findings.length; s.defects += got.findings.filter((f) => f.severity === "defect" && !notBlocking(f)).length; s.notBlocking += got.findings.filter((f) => f.severity === "defect" && notBlocking(f)).length;
       } else if (!r.ok && r.lost) await fail("retry: the call ended without a reply", false, true);

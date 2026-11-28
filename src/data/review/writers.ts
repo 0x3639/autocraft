@@ -52,7 +52,7 @@ export async function saveReviews(db: Db, inputs: SaveReviewInput[]): Promise<Sa
   await db.write(async () => {
     const had = plans.filter((p) => p.had).map((p) => ({ repo: p.i.repo, number: p.i.number, head: p.i.head }));
     if (had.length) {
-      const copied = ["repo", "number", "head_oid", "at", "model", "mode", "verdict", "sure", "reason", "risks", "fixes", "summary", "why", "public_review", "claims", "blocked_by"] as const;
+      const copied = ["repo", "number", "head_oid", "at", "model", "mode", "verdict", "sure", "reason", "risks", "fixes", "summary", "why", "public_review", "claims", "blocked_by", "decision", "doubts"] as const;
       await q.run(q.k.insertInto("main.opus_review_history").columns([...copied])
         .expression((eb) => eb.selectFrom("main.opus_reviews as o").select(copied.map((c) => `o.${c}` as const))
           .where(kx.tupleIn(db, ["o.repo", "o.number", "o.head_oid"], headTuples(had), TUPLE))
@@ -63,17 +63,18 @@ export async function saveReviews(db: Db, inputs: SaveReviewInput[]): Promise<Sa
       const r = i.review;
       const fixes = json(r.fixes), risks = JSON.stringify(r.risks), pub = r.public ? JSON.stringify(r.public) : null, claims = json(r.claims);
       const blockedBy = r.verdict === "hold" && i.blockedBy.length ? JSON.stringify(i.blockedBy) : null;
+      const decision = r.decision ? JSON.stringify(r.decision) : null, doubts = json(r.doubts ?? []);
       return {
-        history: { repo: i.repo, number: i.number, head_oid: i.head, at, model: i.model, mode: i.mode, verdict: r.verdict, sure: r.sure ? 1 : 0, reason: r.reason, risks, fixes, summary: r.summary, why: r.why, public_review: pub, claims, blocked_by: blockedBy, trigger, job_id: i.jobId },
+        history: { repo: i.repo, number: i.number, head_oid: i.head, at, model: i.model, mode: i.mode, verdict: r.verdict, sure: r.sure ? 1 : 0, reason: r.reason, risks, fixes, summary: r.summary, why: r.why, public_review: pub, claims, blocked_by: blockedBy, decision, doubts, trigger, job_id: i.jobId },
         review: { repo: i.repo, number: i.number, head_oid: i.head, run_id: i.runId, at, model: i.model, mode: i.mode, base_head: i.base, verdict: r.verdict, sure: r.sure ? 1 : 0, reason: r.reason, fixes, risks, public_review: pub,
-          seen_at: i.snap?.seen ?? at, disc_hash: i.snap?.hash ?? null, summary: r.summary, why: r.why, conflicts: json(r.conflicts), claims, blocked_by: blockedBy, base_ref: i.baseRef, workflow: r.workflow ? JSON.stringify(r.workflow) : null, size_cap: i.sizeCap ?? null },
+          seen_at: i.snap?.seen ?? at, disc_hash: i.snap?.hash ?? null, summary: r.summary, why: r.why, conflicts: json(r.conflicts), claims, blocked_by: blockedBy, base_ref: i.baseRef, workflow: r.workflow ? JSON.stringify(r.workflow) : null, size_cap: i.sizeCap ?? null, decision, doubts },
       };
     });
     for (const part of kx.batches(rows)) await q.run(q.k.insertInto("main.opus_review_history").values(part.map((x) => x.history)));
     for (const part of kx.batches(rows)) {
       await q.run(q.k.insertInto("main.opus_reviews").values(part.map((x) => x.review))
         .onConflict((oc) => oc.columns(["repo", "number", "head_oid"]).doUpdateSet(kx.excluded(["run_id", "at", "model", "mode", "base_head", "verdict", "sure", "reason", "fixes", "risks", "public_review",
-          "seen_at", "disc_hash", "summary", "why", "conflicts", "claims", "blocked_by", "base_ref", "workflow", "size_cap"]))));
+          "seen_at", "disc_hash", "summary", "why", "conflicts", "claims", "blocked_by", "base_ref", "workflow", "size_cap", "decision", "doubts"]))));
     }
     const reruns = new Map<RefKey, { repo: string; number: number; rerun_day: string; rerun_count: number }>();
     for (const p of plans) {
@@ -193,7 +194,7 @@ export async function savePremerge(db: Db, saves: PremergeSave[]): Promise<void>
   for (const s of saves) {
     const key = `${s.repo}#${s.number}@${s.head}`, id = { repo: s.repo, number: s.number, head_oid: s.head };
     if (s.findings) {
-      stored.set(key, { ...id, at: s.at, run_id: s.runId ?? null, model: s.model ?? null, findings: JSON.stringify(s.findings), searched: s.searched ?? null, conflicts: json(s.conflicts), unsure: s.unsure ? 1 : 0, claims: json(s.claims), base_ref: s.baseRef ?? null, error: null, tries: 0, lost: 0 });
+      stored.set(key, { ...id, at: s.at, run_id: s.runId ?? null, model: s.model ?? null, findings: JSON.stringify(s.findings), searched: s.searched ?? null, conflicts: json(s.conflicts), unsure: s.unsure ? 1 : 0, claims: json(s.claims), base_ref: s.baseRef ?? null, decision: s.decision ? JSON.stringify(s.decision) : null, doubts: json(s.doubts ?? []), error: null, tries: 0, lost: 0 });
     } else if (s.final) {
       final.set(key, { ...id, at: s.at, run_id: s.runId ?? null, model: s.model ?? null, error: s.error ?? "failed", tries: PREMERGE_MAX_TRIES, lost: 0 });
     } else if (s.lost) {
@@ -206,7 +207,7 @@ export async function savePremerge(db: Db, saves: PremergeSave[]): Promise<void>
   await db.write(async () => {
     for (const part of kx.batches([...stored.values()])) {
       await q.run(q.k.insertInto("main.premerge_reviews").values(part).onConflict((oc) => oc.columns(["repo", "number", "head_oid"])
-        .doUpdateSet((eb) => ({ ...kx.excluded(["at", "run_id", "model", "findings", "searched", "conflicts", "unsure", "claims", "base_ref"])(eb), error: null, lost: 0 }))));
+        .doUpdateSet((eb) => ({ ...kx.excluded(["at", "run_id", "model", "findings", "searched", "conflicts", "unsure", "claims", "base_ref", "decision", "doubts"])(eb), error: null, lost: 0 }))));
     }
     for (const part of kx.batches([...failed.values()])) {
       await q.run(q.k.insertInto("main.premerge_reviews").values(part).onConflict((oc) => oc.columns(["repo", "number", "head_oid"])

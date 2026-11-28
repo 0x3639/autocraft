@@ -20,7 +20,7 @@ import { MAX_DIFF_CHARS, cachedDiff, cachedDiffBase, codeDiff, ghDelta, ghDiff, 
 import { roundOwnDiffs, type OwnDiffReader } from "./round-diff.ts";
 import { CARRIED } from "./carry.ts";
 import { selectOpusCandidates, type OpusCandidate } from "./opus-candidates.ts";
-import { carriedOutcome, rawReason, type EarlierOpus, type OpusPr, type OpusReview, type UnappliedFix } from "./opus-parse.ts";
+import { carriedOutcome, doubtRisk, rawReason, type Doubt, type EarlierOpus, type OpusPr, type OpusReview, type ReviewDecision, type UnappliedFix } from "./opus-parse.ts";
 import { ourCommitsSince } from "./ours.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
@@ -57,6 +57,11 @@ async function failingRequired(db: Db, repo: string, number: number, head: strin
 
 export { MAX_DIFF_CHARS };
 export const TOO_LARGE = "too large to review automatically";
+/** The decision of a take whose review was not shown a maintainer's comment (too long for the prompt). */
+export const MAINT_DROPPED_DECISION: ReviewDecision = {
+  kind: "policy", question: "A maintainer's comment on this pull request was too long to include in the review. Does it change whether it merges?",
+  options: ["Merge it as reviewed", "Hold it for the maintainer's comment"],
+};
 
 export type OpusParams = {
   repo: string; limit?: number; dryRun?: boolean;
@@ -117,7 +122,7 @@ export async function saveOpus(db: Db, runId: string | null, c: { repo: string; 
   ]);
   await saveReviews(db, [{
     runId, repo: c.repo, number: c.number, head: c.head_oid, mode: s.mode, base: s.base, baseRef: baseRef ?? null, defaultBranch: repos.get(c.repo)?.default_branch ?? null,
-    model: s.model, review: { verdict: r.verdict, sure: r.sure, reason: r.reason, fixes: r.fixes as never, risks: r.risks, workflow: (r.workflow ?? null) as never, summary: r.summary, why: r.why, public: r.public, conflicts: r.conflicts, claims: r.claims },
+    model: s.model, review: { verdict: r.verdict, sure: r.sure, reason: r.reason, fixes: r.fixes as never, risks: r.risks, workflow: (r.workflow ?? null) as never, decision: r.decision ?? null, doubts: r.doubts ?? [], summary: r.summary, why: r.why, public: r.public, conflicts: r.conflicts, claims: r.claims },
     ...(s.snap ? { snap: { seen: s.snap.seen, hash: s.snap.hash } } : {}), blockedBy: blockers, jobId: currentJobId(), ...(s.sizeCap !== undefined ? { sizeCap: s.sizeCap } : {}),
   }]);
 }
@@ -438,13 +443,15 @@ export async function runOpusReview(db: Db, params: OpusParams, log: (line: stri
     if (got) {
       // The outcome is read from the uncut reason, as the lint does.
       const outcomes = (input.unapplied_fixes ?? []).map((u) => ({ ...u, outcome: carriedOutcome({ ...got!, reason: rawReason(gotText) ?? got!.reason }, u) }));
-      // A take that neither made nor explained an earlier fix goes to a person before it can merge.
+      // A take that neither made nor explained an earlier fix after the fix turn asked it to is an incomplete answer: a doubt, filed as a follow-up when the PR merges.
       if (got.verdict === "take") {
-        const risks = outcomes.filter((u) => u.outcome === "unaddressed").map((u) => `an earlier fix was neither made nor explained: ${u.file}: ${u.change.length > 100 ? `${u.change.slice(0, 100)}...` : u.change}`);
-        if (risks.length) got = { ...got, sure: false, risks: [...got.risks, ...risks] };
+        const left = outcomes.filter((u) => u.outcome === "unaddressed").map((u): Doubt => ({ doubt: `an earlier fix was neither made nor explained: ${u.file}: ${u.change.length > 100 ? `${u.change.slice(0, 100)}...` : u.change}`, tried: "" }));
+        if (left.length) got = { ...got, doubts: [...got.doubts ?? [], ...left], risks: [...got.risks, ...left.map(doubtRisk)] };
       }
-      // A maintainer's word the model was not shown leaves the take to a person.
-      if (p.maintDropped && got.sure && (got.verdict === "take" || got.verdict === "take-fix")) got = { ...got, sure: false, risks: [...got.risks, "a maintainer's comment was left out of the review for length"] };
+      // A maintainer's word the model was not shown is no question of the code: only a person can say whether it changes the take.
+      if (p.maintDropped && got.sure && (got.verdict === "take" || got.verdict === "take-fix")) {
+        got = { ...got, sure: false, decision: MAINT_DROPPED_DECISION, risks: [...got.risks, "a maintainer's comment was left out of the review for length"] };
+      }
       await saveOpus(db, runId, c, { mode, base, baseRef, model: (r.ok && r.model) || deps.model, review: got, snap });
       await tally(c, got);
     } else {

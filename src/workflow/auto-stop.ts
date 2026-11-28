@@ -19,7 +19,8 @@ import type { WaitCode } from "../core/codes.ts";
 import { decidePr, onAutoPath } from "../core/decide.ts";
 import { loadPrFacts } from "../core/facts.ts";
 import type { Plan, PlanState, PrFacts } from "../core/plan.ts";
-import { PREMERGE_DEFECT_REASON } from "../core/rules.ts";
+import { PREMERGE_DEFECT_REASON, PREMERGE_UNSURE_REASON } from "../core/rules.ts";
+import { storedDecision } from "../review/opus-parse.ts";
 import { EXTRAS_PENDING_REASON, UNCHECKED_REASON } from "../core/sensitive.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { listPlans } from "../data/planner/index.ts";
@@ -52,7 +53,9 @@ export function autoStop(f: PrFacts, p: Plan, reviews: readonly ReviewRow[], pre
   if (code === null || p.waitKind !== "person" || !JUDGEMENT_WAITS.includes(code) || p.reasons.some((r) => PASSING.has(r))) return null;
   const review = reviews.find((r) => r.head === f.head) ?? null;
   const fixes = review ? planOf(review.fixes, []) : [];
-  const view = review ? { verdict: review.verdict, sure: review.sure, rec: review.workflow?.recommendation ?? null, finding: review.public_summary, blockedBy: review.blocked_by, hold: review.workflow?.hold } : null;
+  // The question is the review's, or the pre-merge review's where that one stopped the rule.
+  const decision = review?.decision ?? (p.reasons.includes(PREMERGE_UNSURE_REASON) && premerge ? storedDecision(premerge.decision) : null);
+  const view = review ? { verdict: review.verdict, sure: review.sure, rec: review.workflow?.recommendation ?? null, finding: review.public_summary, blockedBy: review.blocked_by, hold: review.workflow?.hold, decision } : null;
   const conflict = conflictOf(f);
   const q = questionFor(f, p, { approved: false, review: view, parts: fixes, conflict });
   if (!q) return null;

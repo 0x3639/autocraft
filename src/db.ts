@@ -527,6 +527,14 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["main_fixes", "session_turn", "INTEGER"],
   // Whether a fix session turn's task was a quiet one: a turn whose quiet differs from the last one starts a fresh harness session.
   ["fix_session_turns", "quiet", "INTEGER NOT NULL DEFAULT 0"],
+  // JSON {kind, question, options}: the one question a review leaves to a person (null: none, and `sure` / `unsure` says so).
+  ["opus_reviews", "decision", "TEXT"],
+  ["opus_review_history", "decision", "TEXT"],
+  ["premerge_reviews", "decision", "TEXT"],
+  // JSON [{doubt, tried}]: correctness questions a review could not settle, filed as follow-ups when a PR approved for merge merges.
+  ["opus_reviews", "doubts", "TEXT"],
+  ["opus_review_history", "doubts", "TEXT"],
+  ["premerge_reviews", "doubts", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -560,8 +568,8 @@ export const ADDED_INDEXES: string[] = [...BASE_INDEXES, ...STATE_INDEXES];
 export const DROPPED_COLUMNS: [table: string, column: string][] = [["classifications", "topics"], ["classifications", "area"], ["mcp_tokens", "cooloff_until"]];
 
 /** Appends the stored review rows that the history does not hold yet. */
-export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, trigger, job_id)
-  SELECT repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, NULL, NULL FROM main.opus_reviews o
+export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, decision, doubts, trigger, job_id)
+  SELECT repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, decision, doubts, NULL, NULL FROM main.opus_reviews o
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.

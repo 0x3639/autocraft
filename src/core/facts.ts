@@ -17,7 +17,7 @@ import { parseFixes } from "../fixup/candidates.ts";
 import { tierKey, tiersOf, type AuthorRef } from "../whitelist.ts";
 import { findingsOf } from "../premerge/store.ts";
 import { defectFix, followUpDefects, NO_FILE, stoppingDefects } from "../premerge/types.ts";
-import { parsePublic } from "../review/opus-parse.ts";
+import { parsePublic, storedDoubts } from "../review/opus-parse.ts";
 import { rereadPaceAt } from "../review/diff.ts";
 import { EXTRAS_PENDING_REASON } from "./sensitive.ts";
 import { CARRIED } from "../review/carry.ts";
@@ -444,7 +444,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     const claimsOwed = source ? followUpClaims({ ...source, verdict: source.sourceVerdict }, take).length : 0;
     base.review = {
       head: qh, at: qAt, verdict: verdict!, unsure, reason: latest!.reason ?? "", fixes: fixes.length,
-      followUps: !approved ? 0 : filingHead !== qh ? 1 : (({ fixes: x, hold, outside }) => x.length + (hold ? 1 : 0) + (outside ? 1 : 0))(reviewFollowUps({ ...latest!, hold: latest!.workflow?.hold, blockedBy: latest!.blocked_by, outside: latest!.workflow?.outside_purpose }, wfFact?.dropped)) + claimsOwed,
+      followUps: !approved ? 0 : filingHead !== qh ? 1 : (({ fixes: x, hold, outside, doubts }) => x.length + (hold ? 1 : 0) + (outside ? 1 : 0) + doubts.length)(reviewFollowUps({ ...latest!, hold: latest!.workflow?.hold, blockedBy: latest!.blocked_by, outside: latest!.workflow?.outside_purpose }, wfFact?.dropped)) + claimsOwed,
       filingHead,
       leadsToHead: !!head && (qh === head || pushChainOf(patch.pushes, head).includes(qh)),
       stale: c.stale.has(`${ref}@${qh}`), staleActionable: c.staleActionable.has(`${ref}@${qh}`),
@@ -562,8 +562,10 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   }
   if (pmRow) {
     const all = findingsOf(pmRow), approved = !!wfFact?.approved, dropped = base.workflow?.overruled ?? [];
-    const defects = stoppingDefects(all, approved, dropped), followUps = approved ? followUpDefects(all).length : 0;
-    base.premerge = { head: qh, at: pmRow.at, tries: pmRow.tries, lost: Number(pmRow.lost ?? 0), hasFindings: pmRow.findings !== null, unsure: pmRow.unsure !== 0, defects: defects.length, followUps, fixesSafe: defects.every((d) => defectFix(d).file !== NO_FILE) && parseFixes(JSON.stringify(defects.map(defectFix))).length === defects.length, minor: all.length - defects.length - followUps, error: pmRow.error ?? null };
+    const defects = stoppingDefects(all, approved, dropped), filedDefects = approved ? followUpDefects(all).length : 0;
+    // Its unsettled doubts are filed with the defects that do not stop the merge.
+    const followUps = filedDefects + (approved ? storedDoubts(pmRow.doubts).length : 0);
+    base.premerge = { head: qh, at: pmRow.at, tries: pmRow.tries, lost: Number(pmRow.lost ?? 0), hasFindings: pmRow.findings !== null, unsure: pmRow.unsure !== 0, defects: defects.length, followUps, fixesSafe: defects.every((d) => defectFix(d).file !== NO_FILE) && parseFixes(JSON.stringify(defects.map(defectFix))).length === defects.length, minor: all.length - defects.length - filedDefects, error: pmRow.error ?? null };
     if (defects.length) {
       const defectsAt = (h: string) => { const r = d.review.premerge.get(`${ref}@${h}`); return r?.findings ? stoppingDefects(findingsOf(r), approved, dropped) : null; };
       base.premergeFixUsed = premergeFixUsedIn(patch.fixups, premergeStalledIn(patch.fixups, qh, defectsAt));

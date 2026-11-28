@@ -3,6 +3,7 @@ import type { Selectable } from "kysely";
 import type { DB } from "../../db/types.ts";
 import type { RefKey } from "../mirror/types.ts";
 import type { Blocking } from "../../premerge/types.ts";
+import type { Doubt, ReviewDecision } from "../../review/opus-parse.ts";
 
 export type { RefKey };
 
@@ -38,6 +39,10 @@ export type ReviewRow = {
   blocked_by: RefKey[]; seen_at: string | null; disc_hash: string | null;
   public_summary: string | null;
   workflow: ReviewWorkflow | null;
+  /** The one question the review leaves to a person; null: none (and `sure`). */
+  decision: ReviewDecision | null;
+  /** What it could not settle about the code: risks, filed as follow-ups on a PR approved for merge. */
+  doubts: Doubt[];
 };
 /** The heavy columns, loaded on demand. */
 export type ReviewTexts = { summary: string | null; why: string | null; public_review: string | null; claims: string | null; conflicts: string | null };
@@ -93,6 +98,7 @@ export type ReviewEventRow =
 /** The parsed model reply of one review, as `opus-parse.ts` gives it (the ref and `blocked_by` are left out: `blockedBy` of the input is the reduced list). */
 export type ReviewInput = {
   verdict: Verdict; sure: boolean; reason: string; fixes: ReviewFinding[]; risks: string[]; workflow?: ReviewWorkflow | null;
+  decision?: ReviewDecision | null; doubts?: Doubt[];
   summary: string | null; why: string | null; public: unknown | null; conflicts: unknown[]; claims: unknown[];
 };
 /** What the caller loaded for one review save (the module reads no GitHub or model data). `at` defaults to the clock at the call. */
@@ -109,6 +115,7 @@ export type PremergeSave = {
   lost?: boolean;
   repo: string; number: number; head: string; at: string; runId?: string | null; model?: string | null;
   findings?: unknown[]; searched?: string | null; conflicts?: unknown[]; unsure?: boolean; claims?: unknown[]; baseRef?: string | null;
+  decision?: ReviewDecision | null; doubts?: Doubt[];
   error?: string | null; final?: boolean;
 };
 /** `findings` null with an `error`: a failed try. The skipped-minor and skipped-duplicate follow-up rows are derived from the findings. */

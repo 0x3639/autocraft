@@ -3,7 +3,7 @@
 // diff unchanged, the new head gets the verdict without an Opus call. On a PR a person approved for merge the pre-merge review carries the
 // same way (carriedPremerges): it is read again only where a later head got a review that counts (src/core/evidence.ts premergeSource).
 import { ourPathIn, type OurCommit } from "./ours.ts";
-import type { OpusReview, ReviewFix } from "./opus-parse.ts";
+import { storedDecision, storedDoubts, type OpusReview, type ReviewFix } from "./opus-parse.ts";
 import { reviewAfterBaseMerge } from "./own-diff.ts";
 import { mergeApprovalsIn, mergeApprovedIn } from "../core/author-round.ts";
 import { askedParts, beyondPlanned, partsBeside, premergeSource, type ChainReview } from "../core/evidence.ts";
@@ -129,7 +129,7 @@ export async function carriedReviews(db: Db, cs: Cand[], stale: Set<string> = ne
     out.set(key, {
       review: {
         ref: key, summary: t?.summary ?? null, risks: e.risks, conflicts: e.conflicts as unknown as OpusReview["conflicts"], claims: [], blocked_by: [], public: null,
-        verdict, sure: e.sure, fixes,
+        verdict, sure: e.sure, decision: e.decision, doubts: e.doubts, fixes,
         // A take-fix review's reason names the fixes our fix-up has since made; the carried verdict's reason is the carry itself.
         why: made ? null : t?.why ?? null,
         reason: `carried from ${e.head.slice(0, 7)}: ${kinds.length === 1 ? `the only change is ${kinds[0]}` : `the only changes are ${kinds.join(", then ")}`}`,
@@ -193,7 +193,7 @@ export async function carriedPremerges(db: Db, cs: { repo: string; number: numbe
     const steps = ourPathIn(pe, src.from, c.head).commits.map((x) => (x.kind === "pre-merge fix" || x.kind === "operator fix-up" ? carriable(key, x, pe, facts) : null));
     const fixedAll = steps.some((s) => s?.kind === "pre-merge fix"), asked = new Set(steps.flatMap((s) => s?.asked ?? []));
     const kept = all.filter((x) => !stops.has(x) || !(fixedAll || asked.has(x.title.toLowerCase())));
-    out.set(`${key}@${c.head}`, { ...base, findings: kept, unsure: row.unsure === 1, baseRef: row.base_ref ?? null });
+    out.set(`${key}@${c.head}`, { ...base, findings: kept, unsure: row.unsure === 1, decision: storedDecision(row.decision), doubts: storedDoubts(row.doubts), baseRef: row.base_ref ?? null });
   }
   return out;
 }

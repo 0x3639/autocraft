@@ -189,7 +189,7 @@ export type OpusValue = { review: OpusReview; text: string };
 export const REVIEW_OPUS: ClaudeStep<OpusPr, OpusValue, ReferenceCtx> = {
   provider: "claude", id: "review.opus",
   toPrompt: (x) => [x], size: () => 1,
-  lint: { fields: ["summary", "why", "public texts", "claims", "fixes"], make: (x, c) => async (text, stage) => {
+  lint: { fields: ["summary", "why", "public texts", "claims", "fixes", "doubts", "decision"], make: (x, c) => async (text, stage) => {
     const own = lintOpusReply(text, x.ref, x.unapplied_fixes, x.body, x.workflow === true);
     if (own === null) return null;
     // The review's public text and fixes reach GitHub without a person reading them: they may not carry the owner statements it was shown.
@@ -206,7 +206,7 @@ export { rawReason };
 export const PREMERGE_OPUS: ClaudeStep<OpusPr & { ref: string }, PremergeReview, ReferenceCtx> = {
   provider: "claude", id: "premerge.opus",
   toPrompt: (x) => [x], size: () => 1,
-  lint: { fields: ["findings", "claims"], make: (x, c) => async (text, stage) => {
+  lint: { fields: ["findings", "claims", "doubts", "decision"], make: (x, c) => async (text, stage) => {
     const own = lintPremerge(text, x.ref, x.body);
     if (own === null) return null;
     // Findings and their fixes become fix-up fixes and claims, which reach GitHub: no owner statement it was shown may be in them.

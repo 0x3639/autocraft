@@ -784,7 +784,7 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
   const says = review ?? (needed && read?.head === head && read.reviewHold?.kind === "failed" && read.reviewHold.until === undefined ? stored : null);
   const plan: PlanPart[] = says ? planOf(says.fixes, w.plan) : w.plan;
   if (!sameJson(plan, w.plan)) patch.plan = plan;
-  const view: ReviewView | null = says ? { verdict: says.verdict, sure: says.sure, rec: says.workflow?.recommendation ?? null, finding: says.public_summary, blockedBy: says.blocked_by, hold: says.workflow?.hold } : null;
+  const view: ReviewView | null = says ? { verdict: says.verdict, sure: says.sure, rec: says.workflow?.recommendation ?? null, finding: says.public_summary, blockedBy: says.blocked_by, hold: says.workflow?.hold, decision: says.decision } : null;
 
   // The step: the merge leg's state for the merge part, else where the review and its fixes are.
   const leg = legRow?.state ?? null;
