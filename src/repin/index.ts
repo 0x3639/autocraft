@@ -96,7 +96,7 @@ const itemsOf = async (db: Db, refs: { repo: string; number: number }[]): Promis
 // ---- the command ---------------------------------------------------------------
 
 /** Why no build worker would take the pull request's lockfile task (taskInScope), or null. */
-async function outOfBuildScope(db: Db, repo: string, number: number): Promise<string | null> {
+async function outOfBuildScope(db: Db, repo: string): Promise<string | null> {
   const tracked = await loadTrackedRepos(db, [repo]);
   return taskInScope(tracked.get(repo)) ? null : `${repoOffText(slugOf(repo))}, so no build worker would write its lockfile`;
 }
@@ -155,7 +155,7 @@ export async function requestRepin(db: Db, o: { login: string; githubId: number;
   if (other.state === "CLOSED") throw refused(`${depRef} was closed without merging`);
   const g = await guardRepo(db, o.repo, "push", { operator: o.login }, o.login);
   if ("refused" in g) throw refused(g.refused);
-  const scope = await outOfBuildScope(db, o.repo, o.number);
+  const scope = await outOfBuildScope(db, o.repo);
   if (scope) throw refused(scope);
   if (o.branch && o.querier) {
     const here = await o.querier.query(BRANCH_QUERY, { owner: ownerOf(dep), name: dep, ref: `refs/heads/${o.branch}` }).then((x) => (x as { repository?: { ref?: unknown } | null }).repository, () => undefined);
@@ -394,7 +394,7 @@ async function step(db: Db, r: RepinRow, d: RepinDeps): Promise<void> {
         throw failed(`${LOCK} could not be read`);
       }
       if (r.state !== "locking") {
-        const scope = await outOfBuildScope(db, r.repo, r.number);
+        const scope = await outOfBuildScope(db, r.repo);
         if (scope) throw failed(scope);
         const patch = await git.diffText(head, tree);
         // From here to the row's update nothing awaits, so the task is queued only for a request that still stands.

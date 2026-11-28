@@ -35,6 +35,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   // The item page: the workflow row and its events, signals, findings, holds and breakers.
   ["maintain-item:", ["workflows", "trace", "items", "workflow-events", "dupes", "security", "outside", "plans", "limits", "preapprovals", "access", "settings", "repos"]],
   ["maintain-repos", ["workflows", "items", "repos", "limits", "settings", "access"]],
+  // A repo's one switch: its row in the repos table.
+  ["repo-switch:", ["repos", "access"]],
   ["maintain-stats:", withSlot("items", "stages", "reviews", "usage", "repos")],
   // The list of the pull requests AutoCraft merged: each merge moves the queue topic.
   ["maintain-items:merged:", ["queue", "access", "repos"]],

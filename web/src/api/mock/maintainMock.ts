@@ -5,6 +5,7 @@ import type { Api } from "../client";
 import type { ItemPhase, MaintainCommandResult, MaintainHome, MaintainItemGroup, MaintainItemRow, MaintainItems, MaintainItemsQuery, MaintainRepo, MaintainRow, MaintainStats, User } from "../types";
 import { requestProject } from "../scope";
 import { NOW } from "./fixtures";
+import { mayFlipMock, repoOnMock } from "./repoSwitchMock";
 import { itemsListPath, itemsPath } from "../../lib/links";
 
 const ago = (min: number) => new Date(NOW - min * 60_000).toISOString();
@@ -125,11 +126,11 @@ function commandFor(me: User, text: string, ticked: string[] = []): MaintainComm
   return { items, lines: items.map((i) => `${i.repo}#${i.number}: ${i.line}`) };
 }
 
-const REPOS: MaintainRepo[] = [
-  { name: "photocraft", automatic: true, canRun: false, open: 186, started: 9, waiting: 3, mergedWeek: 31, trips: [{ key: "cifix:photocraft", text: "CI fixes paused on photocraft: failed 5 times in an hour", since: ago(95), canResume: false }] },
-  { name: "designcraft", automatic: true, canRun: false, open: 94, started: 3, waiting: 1, mergedWeek: 12, trips: [] },
-  { name: "wordcraft", automatic: false, canRun: false, open: 41, started: 0, waiting: 0, mergedWeek: 6, trips: [] },
-  { name: "deckcraft", automatic: false, canRun: false, open: 32, started: 1, waiting: 0, mergedWeek: 3, trips: [] },
+const REPOS: Omit<MaintainRepo, "on">[] = [
+  { name: "photocraft", canRun: false, open: 186, started: 9, waiting: 3, mergedWeek: 31, trips: [{ key: "cifix:photocraft", text: "CI fixes paused on photocraft: failed 5 times in an hour", since: ago(95), canResume: false }] },
+  { name: "designcraft", canRun: false, open: 94, started: 3, waiting: 1, mergedWeek: 12, trips: [] },
+  { name: "wordcraft", canRun: false, open: 41, started: 0, waiting: 0, mergedWeek: 6, trips: [] },
+  { name: "deckcraft", canRun: false, open: 32, started: 1, waiting: 0, mergedWeek: 3, trips: [] },
 ];
 
 export function createMaintainMock(me: User): Pick<Api, "maintain"> {
@@ -151,18 +152,13 @@ export function createMaintainMock(me: User): Pick<Api, "maintain"> {
       browse: (query) => new Promise((r) => setTimeout(() => r(structuredClone(browseFor(me, query))), 60)),
       command: (text, opts) => new Promise((r) => setTimeout(() => r(commandFor(me, text, opts?.items)), 120)),
       async repos(): Promise<MaintainRepo[]> {
-        const mine = repos.map((r) => ({ ...r, canRun: me.runRepos.includes(r.name), trips: r.trips.map((t) => ({ ...t, canResume: me.runRepos.includes(r.name) })) }));
+        const mine = repos.map((r) => ({ ...r, on: repoOnMock(r.name), canRun: mayFlipMock(me, r.name), trips: r.trips.map((t) => ({ ...t, canResume: me.runRepos.includes(r.name) })) }));
         return new Promise((res) => setTimeout(() => res(structuredClone(mine)), 60));
       },
       async asked() {
         return { count: ownRows(me.login, null).filter((r) => r.last?.question).length };
       },
       async control(input) {
-        if (input.control === "set-automatic") {
-          const r = repos.find((x) => x.name === input.repo);
-          if (r) r.automatic = input.on;
-          return { ok: true, line: `Automatic work is ${input.on ? "on" : "off"} for ${input.repo}.` };
-        }
         for (const r of repos) r.trips = r.trips.filter((t) => t.key !== input.key);
         return { ok: true, line: `Resumed ${input.key}.` };
       },

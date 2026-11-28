@@ -15,7 +15,7 @@
 import { CLI_BY, type By } from "../core/gates.ts";
 import { guardItem } from "../core/guard.ts";
 import { actRoom } from "../conversations/queue.ts";
-import { addAudit, loadTrackedRepos } from "../data/control/index.ts";
+import { addAudit } from "../data/control/index.ts";
 import { applyLocal } from "../data/mirror/index.ts";
 import { addStageEvents } from "../data/planner/index.ts";
 import { listWorkflows, loadActions, loadActionsDue, saveActions, type ActionState, type DueAction } from "../data/workflow/index.ts";

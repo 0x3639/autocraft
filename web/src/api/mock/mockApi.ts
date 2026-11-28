@@ -8,6 +8,7 @@ import { createTraceMock } from "./traceMock";
 import { createChatMock } from "./chatMock";
 import { createHealthMock } from "./healthMock";
 import { createMaintainMock } from "./maintainMock";
+import { createRepoSwitchMock } from "./repoSwitchMock";
 import { createMaintainItemMock } from "./maintainItemMock";
 import { createActivityMock } from "./activityMock";
 import { createAreasMock } from "./areasMock";
@@ -256,6 +257,7 @@ export function createMockApi(): Api {
     ...createSecurityMock(me, changed),
     ...createQueueMock(me, changed),
     ...createMaintainMock(me),
+    ...createRepoSwitchMock(me, changed),
     ...createMaintainItemMock(me, changed),
     ...createChatMock(me, changed),
     ...createPromptsMock(me, changed, wait),

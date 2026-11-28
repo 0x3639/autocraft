@@ -323,7 +323,7 @@ export async function repos(db: Db, req: Req): Promise<MaintainRepo[]> {
     }
     const live = f.live.get(r.name);
     out.push({
-      name: r.name, automatic: r.on, canRun: await mayRunRepo(req.user, r.name),
+      name: r.name, on: r.on, canRun: await mayRunRepo(req.user, r.name),
       open: f.open.get(r.name) ?? 0, started: live?.started ?? 0, waiting: live?.waiting ?? 0, mergedWeek: f.mergedWeek.get(r.name) ?? 0, trips: stops,
     });
   }

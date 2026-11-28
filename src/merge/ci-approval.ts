@@ -14,14 +14,12 @@ import type { Exec } from "../fixup/git.ts";
 import { guard } from "../core/guard.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
 import { ghApproveRun, type Writer } from "../github/write.ts";
-import { trackedNames } from "../repos.ts";
 import type { Gh } from "./safe-merge.ts";
 import { slugOf } from "../owners.ts";
 import { loadChecks } from "../data/mirror/index.ts";
 import { loadRunApprovals, markRereads, recordRuns as saveRuns, saveRunResults } from "../data/merge/index.ts";
 import type { RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
-import { openDb } from "../db/open.ts";
 
 export type { Suite, WaitingRun };
 

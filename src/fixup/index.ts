@@ -24,7 +24,7 @@ import { withNote } from "../github/note.ts";
 import { CLI_BY, type By, type Want } from "../core/gates.ts";
 import { guard, guardClaim, guardRepo, liveOf } from "../core/guard.ts";
 import { ghAskComment, ghComment, ghEditComment, pushBranch, type Note, type Writer } from "../github/write.ts";
-import { loadAuditActions, loadTrackedRepos } from "../data/control/index.ts";
+import { loadAuditActions } from "../data/control/index.ts";
 import { finishPatch, loadPatchFacts, recordPushing, storePatch } from "../data/changes/index.ts";
 import { applyLocal, loadItems, loadPrMirror } from "../data/mirror/index.ts";
 import { loadReviewsAt } from "../data/review/index.ts";

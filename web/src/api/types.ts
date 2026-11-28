@@ -2907,7 +2907,8 @@ export interface MaintainRunnerLine {
 /** One tracked repo on the Repos page: its counts, whether automatic work is on, and the breakers that paused a step. */
 export interface MaintainRepo {
   name: RepoName;
-  automatic: boolean;
+  /** The repo's switch (RepoSwitch). */
+  on: boolean;
   /** The reader runs the repo: an operator, or a maintainer with write access. */
   canRun: boolean;
   open: number;
