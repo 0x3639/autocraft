@@ -3,7 +3,7 @@
 import { listQuietPrs } from "../data/security/index.ts";
 import { HOLD_MAX, loadOwnLogins, permKey, standing, type ActFacts, type ActIdentity, type PermKey, type Standing } from "../data/access/index.ts";
 import { loadMainFixPrs, attemptsIn, conflictAskRetryAtOf, conflictBucketOf, cifixAt, fixupAtHead, lintOf, operatorTriesIn, premergeFixRunningIn, premergeFixUsedIn, premergeStalledIn, pushChainOf, type PushEdge } from "../data/changes/index.ts";
-import { withConfig, config } from "../data/control/index.ts";
+import { withConfig, config, switchedOn } from "../data/control/index.ts";
 import { loadUnsureHeads, unsentTries } from "../data/review/index.ts";
 import { prPass } from "../data/planner/index.ts";
 import type { KeySource, Ref } from "../data/keys.ts";
@@ -260,10 +260,9 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   const landed = landedOf(d, ref, itemScope);
   if (state !== "OPEN" && !itemScope && !(landed && landedOpen(landed))) return null;
   const cfg = config(db);
-  const approvals = d.control.approvals.get(repo) ?? {};
+  const on = switchedOn(d.control.tracked.get(repo));
   const repoRow = d.repos.get(repo);
   const rf: PrFacts["repoFacts"] = {
-    commentApproved: !!approvals.comment, ciApproved: !!approvals.ci,
     noCi: !!d.ciSignals.get(repo)?.noCi,
     implementOn: cfg.repo(repo).buildFeature("implement"),
   };
@@ -297,7 +296,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   const ciOf = (at: string): CiState => ciVs(at).ci;
   const isOwn = (author: string | null): boolean => !!author && d.ownLogins.has(author.toLowerCase());
   const batchRow = integration ? d.merge.integration.get(ref) : undefined;
-  const pipelineRepo = !!d.control.tracked.get(repo)?.pipeline;
+  const pipelineRepo = !!d.control.tracked.get(repo)?.on;
   const inScope = integration ? pipelineRepo || (!!batchRow && batchRow.members.length > 0 && batchRow.members.every((x) => d.inScope.has(`${repo}#${x.number}`))) : itemScope;
   const head = headOf(d, ref, m);
   const patch = d.patches.get(ref) ?? { fixups: [], cifixes: [], conflicts: [], pushes: [] };
@@ -324,7 +323,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   const latest = stored && needed?.from != null && stored.at <= needed.from ? undefined : stored;
   const base: PrFacts = {
     repo, number, ...(pushedOff ? { pushedOff } : {}), ...(owed ? { reviewOwed: true } : {}), assignment, now, pipelineOn: pipelineWrites(d.control.settings.get("pipeline_enabled") ?? undefined),
-    tripped: tripsOfRepo(trips, repo), ghState: state, head, ...draftOf(i, ch),
+    repoOn: on !== null, tripped: tripsOfRepo(trips, repo), ghState: state, head, ...draftOf(i, ch),
     author: i.author, authorIsPipeline: isOwn(i.author), tier: "not", lines, size: sizeOf(lines), label: null, needsDecisionFlag: false,
     inScope, ...(outsideHold ? { outsideHold } : {}), integration, batchPr: d.merge.batchPrs.has(ref),
     heldBacklog: !wfFact && d.workflow.ended.get(ref) === "backlog", quiet: d.quiet.has(ref),
@@ -335,7 +334,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     handOver: false, mergeWaiting: false,
     premerge: null, premergeFixUsed: false, sensitive: null, statementConflicts: [], pushable: false, pushChain: [], conflict: null, inActiveBatch: d.merge.activeBatched.has(ref),
     fixup: null, lint: [], cifix: null, postmerge: null, batch: null, mainFix: false, baseOffDefault: false, changesRequested: null, gateFailureNote: null,
-    may: { repoMerge: approvals.merge ?? null, repoPush: approvals.push ?? null, workflow: workflowGate(wfRow, { legs: operator?.legs ?? [] }), ended: d.workflow.ended.get(ref) ?? null, pushes: moves, ownHead: !!head && ownHead(head),
+    may: { repoOn: on, workflow: workflowGate(wfRow, { legs: operator?.legs ?? [] }), ended: d.workflow.ended.get(ref) ?? null, pushes: moves, ownHead: !!head && ownHead(head),
       fixupBy: (head ? operator?.requests.findLast((r) => r.from_head === head)?.by : undefined) ?? null },
   };
   base.inFlight = state === "OPEN" && !integration && isOwn(i.author) && c.ownPrs.has(ref);
@@ -354,7 +353,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   if (integration) {
     // The batch tip's run approvals count only while the batch is open and every member keeps its take review, or its approval for merge with a clean pre-merge review, at its batched head.
     const tipRuns = batchRow?.state === "open" && batchRow.membersReviewed ? d.merge.runs.get(`${ref}@${batchRow.commitSha}`) : undefined;
-    base.runs = runsOf(tipRuns, rf.ciApproved);
+    base.runs = runsOf(tipRuns, base.repoOn);
     return base;
   }
   base.postmerge = landed;
@@ -486,7 +485,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     if (base.mergeable !== "CONFLICTING" || !i.base_ref) return;
     // The comment asks the author to resolve it: never a bot, AutoCraft itself, or a quiet PR's author. Our own merge of the base still goes.
     const askless = authorUnaskable({ login: i.author, type: i.author_type, quiet: !!base.quiet, own: d.ownLogins }) !== null;
-    const bucket = conflictBucketOf(patch.conflicts, { head: qh, pushable: base.pushable, gone: qh === head && !pushedOff, uncapped: owned !== null }, { push: pushAllowed(base, "conflict") || (!!base.operator?.fix && pushAllowed(base, "conflict", true)), comment: rf.commentApproved && !askless }, now);
+    const bucket = conflictBucketOf(patch.conflicts, { head: qh, pushable: base.pushable, gone: qh === head && !pushedOff, uncapped: owned !== null }, { push: pushAllowed(base, "conflict") || (!!base.operator?.fix && pushAllowed(base, "conflict", true)), comment: base.repoOn && !askless }, now);
     const until = bucket === "capped" ? nextUtcMidnight(now) : bucket === "ask-retry" ? conflictAskRetryAtOf(patch.conflicts, qh, now) : undefined;
     base.conflict = { bucket, base: i.base_ref, baseOk: BASE_NAME.test(i.base_ref), ...(until !== undefined ? { until } : {}) };
   };
@@ -502,7 +501,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   const vs = ciVs(qh);
   base.ci = vs.ci;
   base.vsMain = vs.vs;
-  base.runs = runsOf(wait, rf.ciApproved);
+  base.runs = runsOf(wait, base.repoOn);
   // Our push to this head turned its required checks red: the CI fix works on it now, without waiting for a review of the new head.
   // A head that our own push or the review's CI gate (red CI at a new head, reviewed earlier) left red is repaired against that head.
   base.brokeByUs = push?.brokeHead === head && redNow;

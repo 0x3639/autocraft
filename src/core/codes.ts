@@ -6,7 +6,7 @@ export type Who = "person" | "contributor" | "system";
 /** Why an action that is due may not run. */
 export type RefusalCode =
   | "pipeline-off" | "scope" | "ended" | "duplicate" | "blocked" | "not-approved" | "unaccepted-head" | "not-handed-over"
-  | "actor-gone" | "actor-unknown" | "box-identity" | "request-unnamed" | "repo-approval" | "breaker" | "author-ask" | "untracked" | "unplanned" | "other";
+  | "actor-gone" | "actor-unknown" | "box-identity" | "request-unnamed" | "repo-off" | "breaker" | "author-ask" | "untracked" | "unplanned" | "other";
 
 /** What an item waits on when nothing of it is due. */
 export type WaitCode = RefusalCode
@@ -38,7 +38,7 @@ export const refusalWho = (code: RefusalCode): Who =>
  * blocks a review) their question is another item's.
  */
 const NO_QUESTION: ReadonlySet<WaitCode> = new Set([
-  "repo-approval", "changes-requested", "sign-in", "open-pr", "conflict-person", "review-hold", "box-identity", "pipeline-off", "breaker",
+  "repo-off", "changes-requested", "sign-in", "open-pr", "conflict-person", "review-hold", "box-identity", "pipeline-off", "breaker",
 ]);
 
 /** Whether a started item with this wait has to have a question open. A conflict our step cannot resolve on a PR approved for merge (`approved`) is its approver's question. */

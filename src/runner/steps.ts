@@ -134,16 +134,22 @@ export type StepDef = {
   available?: () => string | null;
   /** Checks a request beyond the schema (null = fine), at request time and again before the run. */
   check?: (db: Db, params: Params) => Promise<Promise<string | null> | string | null>;
+  /** The step only reads, so it also runs for a repo that is off; every other step with a repo is refused there (repoRefusal). */
+  readsOnly?: true;
   /** Runs the step in the job's child process and returns a one-line summary. */
   run: (ctx: StepContext) => Promise<string>;
 };
 
-/** Creating a repo's labels, a repo-level write, is for repos in the pipeline scope that an operator approved for labelling on the Repos page. */
-async function checkApproved(db: Db, p: Params): Promise<string | null> {
-  const { repoApproved } = await import("../core/repo-approvals.ts");
-  const { inRepoScope } = await import("./scope.ts");
-  if (!await inRepoScope(db, String(p.repo), "work")) return `${p.repo} is not in the pipeline scope`;
-  return await repoApproved(db, String(p.repo), "labels") ? null : `labelling ${p.repo} is not approved`;
+/**
+ * Why a job of `step` may not run for the repo it names: a repo that is off gets no step that writes on GitHub or calls a model, whoever
+ * asks. Read at request time and again before the run, so the refusal is the job's error, on the Pipeline page and in its log.
+ */
+export async function repoRefusal(db: Db, step: Pick<StepDef, "readsOnly">, p: Params, on?: ReadonlySet<string>): Promise<string | null> {
+  if (step.readsOnly || typeof p.repo !== "string" || p.repo === "") return null;
+  const { repoOffText } = await import("../core/scope.ts");
+  if (on) return on.has(p.repo) ? null : repoOffText(p.repo);
+  const { repoOn } = await import("../data/control/index.ts");
+  return await repoOn(db, p.repo) ? null : repoOffText(p.repo);
 }
 
 export function modelsOf(step: StepDef | undefined, params: Params): string[] {
@@ -159,16 +165,10 @@ async function checkNightlyOn(db: Db, p: Params): Promise<string | null> {
   return await featureOn(db, "nightly", String(p.repo)) ? null : `the Nightly checks feature is off for ${p.repo}`;
 }
 
-/** Acting on a red default branch is opt-in per repo. */
+/** Acting on a red default branch needs the repo's own Fix red main approval, beside its switch (repoRefusal). */
 async function checkMainFixApproved(db: Db, p: Params): Promise<string | null> {
-  const { repoApproved } = await import("../core/repo-approvals.ts");
-  return await repoApproved(db, String(p.repo), "mainfix") ? null : `fixing a red main in ${p.repo} is not approved`;
-}
-
-/** Comments and closes are opt-in per repo: tracked repos include ones we do not maintain. */
-async function checkCommentApproved(db: Db, p: Params): Promise<string | null> {
-  const { repoApproved } = await import("../core/repo-approvals.ts");
-  return await repoApproved(db, String(p.repo), "comment") ? null : `commenting in ${p.repo} is not approved`;
+  const { loadMainFixApprovals } = await import("../data/control/index.ts");
+  return (await loadMainFixApprovals(db, [String(p.repo)])).has(String(p.repo)) ? null : `fixing a red main in ${p.repo} is not approved`;
 }
 
 /** The `implement` buckets this build carries out. */
@@ -257,15 +257,12 @@ export const STEPS: StepDef[] = [
   {
     name: "labels-ensure",
     title: "Create the pipeline labels on GitHub",
-    description: "Creates the labels of the set that the repo is missing. Refused unless the operator has approved labelling for that repo.",
+    description: "Creates the labels of the set that the repo is missing. Refused while the repo is off.",
     stage: runStage("labels-ensure"),
     requires: "operator",
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
-    check: checkApproved,
     run: async (ctx) => {
       const repo = String(ctx.params.repo);
-      const refused = await checkApproved(ctx.db, ctx.params);
-      if (refused) throw new Error(refused);
       const { ensureLabels } = await import("../labels/github.ts");
       const { Client } = await import("../mirror.ts");
       const missing = await ensureLabels(new Client(500), repo, true, { db: ctx.db, login: ctx.job.requestedBy }, undefined, byOfJob(ctx.job.requestedBy));
@@ -306,6 +303,7 @@ export const STEPS: StepDef[] = [
     description: "Reads the head commit and the checks of the default branch of every synced repo from GitHub in one query, and stores the state of each: green, red, optional failing, running or no CI. Writes nothing to GitHub.",
     stage: runStage("main-ci"),
     requires: "operator",
+    readsOnly: true,
     params: [{ name: "repo", label: "Repo", kind: "repo", help: "every synced repo when empty" }],
     run: async (ctx) => {
       const { pollMainCi } = await import("../mainci/index.ts");
@@ -321,6 +319,7 @@ export const STEPS: StepDef[] = [
     description: "Reads the CI and merge state of every open pull request of one repo from GitHub. Writes nothing to GitHub.",
     stage: runStage("checks"),
     requires: "operator",
+    readsOnly: true,
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
     run: async (ctx) => {
       const { runChecks } = await import("../review/index.ts");
@@ -855,11 +854,8 @@ export const STEPS: StepDef[] = [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 20, help: "issues to open in this job" },
     ],
-    check: checkCommentApproved,
     run: async (ctx) => {
       const { runPostmergeFile } = await import("../postmerge/file.ts");
-      const refused = await checkCommentApproved(ctx.db, ctx.params);
-      if (refused) throw new Error(refused);
       const r = await runPostmergeFile(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.acted(r.filed.length + r.failed.length + r.unknown.length + r.settled);
       const line = `${r.repo}: ${r.filed.length} issues filed, ${r.limited} over the limit, ${r.failed.length} failed${r.unknown.length ? `, ${r.unknown.length} with an unknown outcome (check GitHub)` : ""}${r.settled ? `, ${r.settled} stopped filings settled` : ""}`;
@@ -1083,7 +1079,7 @@ export const STEPS: StepDef[] = [
     name: "main-fix",
     priority: 1,
     title: "Handle a red default branch",
-    description: "For a repo approved for it whose default branch is red, reads the failed gate checks' logs and has Haiku sort each: a flaky failure gets its failed jobs rerun once, an infrastructure failure opens an issue in the repo, and a code failure is recorded as needing a fix and gets a fix PR (the CI fix patch path against the default branch head: Sonnet patch, Opus check, pushed to the pipeline account's fork) unless main is green again or an open PR already covers it.",
+    description: "For a repo that is on and approved for it whose default branch is red, reads the failed gate checks' logs and has Haiku sort each: a flaky failure gets its failed jobs rerun once, an infrastructure failure opens an issue in the repo, and a code failure is recorded as needing a fix and gets a fix PR (the CI fix patch path against the default branch head: Sonnet patch, Opus check, pushed to the pipeline account's fork) unless main is green again or an open PR already covers it.",
     stage: runStage("main-fix"),
     requires: "operator",
     models: ["haiku", "sonnet", "opus"],

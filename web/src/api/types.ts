@@ -556,23 +556,35 @@ export interface OverrideInput {
   note?: string;
 }
 
-/** The Label stage for one repo: approval and what the plan holds. */
+/** A per-repo approval: Fix red main (TrackedRepo.mainFixing). */
 export interface RepoApproval {
   approved: boolean;
   approvedBy: string | null;
   approvedAt: string | null;
 }
 
+/** What the Label stage's plan holds for one repo. */
 export interface RepoLabels {
-  approved: boolean;
-  approvedBy: string | null;
-  approvedAt: string | null;
   /** open items that would get labels */
   toAdd: number;
   /** open items with nothing to add: already labelled or not settled */
   skipped: number;
   /** open items with a different type label set by a person */
   conflicts: number;
+}
+
+/**
+ * A repo's switch (GET /api/repos/:repo/switch; POST with `{ on }` answers the same). On: AutoCraft does everything the workflow does
+ * there; off: it syncs and reads only, with no GitHub writes and no model calls.
+ */
+export interface RepoSwitch {
+  repo: RepoName;
+  on: boolean;
+  /** who last flipped it; null when nobody has */
+  by: string | null;
+  at: string | null;
+  /** the viewer may flip it: an operator, or a maintainer with write access to the repo */
+  mayFlip: boolean;
 }
 
 export interface TrackedRepo {
@@ -587,29 +599,17 @@ export interface TrackedRepo {
   syncedAt: string | null;
   /** null for repos that are not tracked */
   labels: RepoLabels | null;
-  /** Whether the pipeline may merge pull requests here; null for repos that are not tracked */
-  merging: RepoApproval | null;
-  /** Whether the Fix-up step may push to contributor branches here; null for repos that are not tracked */
-  pushing: RepoApproval | null;
-  /** Whether the Act step may comment on and close items here; null for repos that are not tracked */
-  commenting: RepoApproval | null;
-  /** Fix issues: pushes to the pipeline's fork and opens PRs and comments for issue fixes. */
-  fixing: RepoApproval | null;
-  /** Fix red main: reruns flaky failed jobs on a red default branch and opens an issue on an operator's answer. */
+  /** Fix red main: reruns flaky failed jobs on a red default branch, pushes a fix PR and opens an issue for an infrastructure failure, while the repo is on; null for repos that are not tracked. */
   mainFixing: RepoApproval | null;
-  /** CI runs: approves the runs GitHub holds for reviewed outside pull requests. */
-  ciApproving: RepoApproval | null;
-  /** PR status comments: one status comment per pull request, edited in place. */
-  statusComments: RepoApproval | null;
   /** Checks whose failure does not stop a merge or turn main red; set by operators. Empty for repos that are not tracked. */
   optionalChecks: string[];
   /** Check names seen on the repo's recent PRs and default-branch heads. */
   seenChecks: string[];
-  /** Whether the pipeline stages run on this repo; off means sync only. False for repos that are not tracked. */
-  pipeline: boolean;
-  /** Whether the viewer may switch this repo's pipeline: an operator, or a maintainer with write access to the repo. */
+  /** The repo's switch (RepoSwitch): on, AutoCraft does everything the workflow does here; off, sync and reads only. False for repos that are not tracked. */
+  on: boolean;
+  /** Whether the viewer may flip this repo's switch: an operator, or a maintainer with write access to the repo. */
   canSwitch: boolean;
-  /** The caller may change the repo's GitHub-write approvals, optional checks and build features (the same rule as canSwitch). */
+  /** The caller may change the repo's optional checks and build features (the same rule as canSwitch). */
   canManage: boolean;
   /** The build features shown for the repo, each with its switch; empty for repos that are not tracked. */
   buildFeatures: RepoBuildFeature[];

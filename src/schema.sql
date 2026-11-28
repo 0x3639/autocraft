@@ -3113,7 +3113,8 @@ CREATE TABLE IF NOT EXISTS webhook_redeliveries (
   updated_at TEXT NOT NULL
 ) WITHOUT ROWID;
 
--- Per-repo step approvals (control): the repo lets AutoCraft run the step where no person asked for it.
+-- Fix red main approvals (src/data/control/mainfix-approval.ts): step `mainfix`, who gave it and when. Rows of the other steps are
+-- from a release before the repo switch (tracked_repos.pipeline) and are read only by that release.
 CREATE TABLE IF NOT EXISTS repo_step_approvals (
   repo TEXT NOT NULL,
   step TEXT NOT NULL,                 -- merge | push | comment | fixissue | labels | mainfix | prstatus | ci

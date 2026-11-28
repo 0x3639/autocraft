@@ -109,7 +109,7 @@ function itemOf(c: Ctx, f: ItemPageFacts, extra: { tier: Tier; discord: DiscordI
   return {
     kind: pr ? "pr" : "issue", state: itemState(it.state), title: it.title ?? "", body: it.body ?? "", author: it.author ?? "", additions: it.additions ?? 0, deletions: it.deletions ?? 0,
     labels: labelsOf(it.labels), createdAt: it.created_at ?? "", updatedAt: it.updated_at ?? "", closedAt: it.closed_at, mergedAt: it.merged_at, mergedBy: it.merged_by,
-    pipelineOn: f.tracked?.pipeline === true, ciChecks: pr ? ciChecksOf(f) : [], files: pr ? f.trace.detail.files.map((x) => ({ path: x.path, additions: x.additions, deletions: x.deletions })) : [],
+    pipelineOn: f.tracked?.on === true, ciChecks: pr ? ciChecksOf(f) : [], files: pr ? f.trace.detail.files.map((x) => ({ path: x.path, additions: x.additions, deletions: x.deletions })) : [],
     tier: extra.tier, discord: extra.discord, releases: extra.releases, queue: extra.slot,
     // The operator's instructions are shown to those who see the internals only.
     preapproval: pre && !staff ? { ...pre, instructions: "" } : pre,

@@ -2,7 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { loadStepApprovals } from "../control/index.ts";
+import { onRepos } from "../control/index.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { headOf, refOf } from "./read.ts";
 import { splitHead } from "./settle.ts";
@@ -30,14 +30,14 @@ export async function loadRunApprovals(db: Db, keys: KeySource): Promise<Map<Hea
 
 /**
  * Records the workflow runs waiting for approval at each open PR's head, from the check suites the sync read. The previous rows are read
- * and rewritten in one `db.write` because `approved` and `reread` carry over from them; the repos' CI-approval switches are read before it.
+ * and rewritten in one `db.write` because `approved` and `reread` carry over from them; the repos' switches are read before it.
  */
 export async function recordRuns(db: Db, rows: RunsInput[], at: string): Promise<void> {
   const open = new Map<string, RunsInput>();
   for (const c of rows) if (c.state === "OPEN") open.set(refOf(c.repo, c.number), c);
   if (open.size === 0) return;
   const list = [...open.values()];
-  const switches = await loadStepApprovals(db, [...new Set(list.map((c) => c.repo))], ["ci"]);
+  const on = await onRepos(db, [...new Set(list.map((c) => c.repo))]);
   const q = queryDb(db);
   await db.write(async () => {
     const prevs = new Map<string, { repo: string; number: number; head_oid: string; approved: string; reread: number; failed: string; approved_at: string | null }>();
@@ -57,8 +57,8 @@ export async function recordRuns(db: Db, rows: RunsInput[], at: string): Promise
       const left = approved.filter((id) => fresh && !(byId.get(id)?.status === "COMPLETED" && byId.get(id)?.conclusion !== "ACTION_REQUIRED"));
       const waiting: WaitingRun[] = suites.filter((x) => x.conclusion === "ACTION_REQUIRED" && !approved.includes(x.id)).map((x) => ({ id: x.id, name: x.name, event: x.event }));
       if (!prev && !waiting.length) continue;
-      // With the approval off nothing clears a mark the suites do not confirm, so the sync does.
-      const reread = same?.reread && (suites.some((x) => x.conclusion === "ACTION_REQUIRED") || !!switches.get(c.repo)?.ci) ? 1 : 0;
+      // With the repo off nothing clears a mark the suites do not confirm, so the sync does.
+      const reread = same?.reread && (suites.some((x) => x.conclusion === "ACTION_REQUIRED") || on.has(c.repo)) ? 1 : 0;
       puts.push({ repo: c.repo, number: c.number, head_oid: c.head_oid, cross_repo: c.cross_repo ? 1 : 0, runs: JSON.stringify(waiting), approved: JSON.stringify(left), reread, failed: same?.failed ?? "{}", checked_at: at, approved_at: same?.approved_at ?? null });
     }
     for (const values of kx.batches(puts))

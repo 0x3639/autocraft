@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { absolute } from "../build/artifacts.ts";
 import { cancelTask, createTask, getTask, TERMINAL } from "../build/tasks.ts";
 import { guardRepo } from "../core/guard.ts";
-import { taskInScope } from "../core/scope.ts";
+import { repoOffText, taskInScope } from "../core/scope.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { HttpError } from "../dash/server/util.ts";
 import { ensureAuthorWrites, type PermissionReader } from "../fixup/author-permission.ts";
@@ -44,7 +44,7 @@ import { lockRefusal, repinManifest, safePath, type PrRef } from "./manifest.ts"
 import { addAudit, loadTrackedRepos } from "../data/control/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadArtifactFiles } from "../data/build/index.ts";
-import { loadRepinOffs, loadRepins, loadStartedRefs, requestRepin as writeRepin, saveRepins, type RepinKey, type RepinPatch } from "../data/workflow/index.ts";
+import { loadRepinOffs, loadRepins, requestRepin as writeRepin, saveRepins, type RepinKey, type RepinPatch } from "../data/workflow/index.ts";
 import type { Db } from "../db/index.ts";
 
 /** Attempts that may end unfinished (GitHub unreadable, the head moved, the lockfile task failed) before the repin is given up. */
@@ -97,8 +97,8 @@ const itemsOf = async (db: Db, refs: { repo: string; number: number }[]): Promis
 
 /** Why no build worker would take the pull request's lockfile task (taskInScope), or null. */
 async function outOfBuildScope(db: Db, repo: string, number: number): Promise<string | null> {
-  const [tracked, started] = await db.together(() => Promise.all([loadTrackedRepos(db, [repo]), loadStartedRefs(db, { refs: [{ repo, number }] })]));
-  return taskInScope(tracked.get(repo), [`${repo}#${number}`], started) ? null : `AutoCraft's pipeline is off for ${slugOf(repo)}, so no build worker would write its lockfile`;
+  const tracked = await loadTrackedRepos(db, [repo]);
+  return taskInScope(tracked.get(repo)) ? null : `${repoOffText(slugOf(repo))}, so no build worker would write its lockfile`;
 }
 
 /** Cancels a lockfile task that is no longer wanted; one that already ended is left as it is. */

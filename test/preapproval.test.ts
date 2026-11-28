@@ -6,7 +6,6 @@ import { advancePreapprovals, cancelPreapproval, preapprovalOf, preapproveMerge 
 import { mergeAllowed } from "../src/core/gates.ts";
 import { operatorEditable, splitChanges } from "../src/fixup/patch.ts";
 import { operatorCommentText } from "../src/fixup/template.ts";
-import { setCommentApproval } from "../src/act/approval.ts";
 import { stopCodeOf, type StopCode } from "../src/core/codes.ts";
 import { setOptionalCheck } from "../src/optional-checks.ts";
 import { scopeToTracked } from "../src/repos.ts";
@@ -25,6 +24,7 @@ import type { CachedEntry } from "../src/core/plan-read.ts";
 import { refreshPlanCache } from "../src/core/plan-cache.ts";
 import { runChecks } from "../src/review/index.ts";
 import { LANES, planCtx } from "../src/runner/autopilot.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 
 let current: World | null = null;
 /** The repo with an operator who may act on it. */
@@ -115,15 +115,16 @@ describe("pre-approved merge", () => {
   });
 
   test("fixes on a branch that takes no push go back to whoever approved the merge, never to the contributor alone", async () => {
-    for (const comment of [true, false]) {
+    // In a repo that is on and in one switched off since the approval.
+    for (const on of [true, false]) {
       const w = await (await (await (await fresh()).pr(5, { canModify: false })).workflow(5)).review(5, { verdict: "take-fix" });
       await preapproveMerge(w.db, { repo: "app", number: 5, by: OPERATOR });
-      await setCommentApproval(w.db, OPERATOR, "app", comment);
+      await setRepoSwitches(w.db, [{ repo: "app", on }], OPERATOR);
       await settle(w);
       assert.equal((await preapprovalOf(w.db, "app", 5))?.state, "failed");
       assert.deepEqual(await codes(w, 5), ["fix-cannot-run"]);
       assert.ok(!(await w.prPlan(5)).actions.some((a) => a.kind === "fixup" && a.params?.bucket === "ask"), "no ask to the contributor");
-      if (comment) w.close();
+      if (on) w.close();
     }
   });
 

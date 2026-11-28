@@ -28,8 +28,8 @@ let current: World | null = null;
 afterEach(() => { current?.close(); current = null; });
 
 /** The tracked repo under the app's identity with a maintainer. `signedIn`: the maintainer has a stored token. */
-async function fresh(o: { signedIn?: boolean; off?: Parameters<World["repo"]>[0] } = {}): Promise<World> {
-  const w = current = await (await world()).repo(o.off ?? []);
+async function fresh(o: { signedIn?: boolean } = {}): Promise<World> {
+  const w = current = await (await world()).repo();
   await w.db.prepare("INSERT INTO access (login, role) VALUES (?, 'maintainer')").run(MIRA);
   await setGithubIdentity(w.db, OPERATOR, "app");
   if (o.signedIn ?? true) await w.db.prepare("INSERT INTO user_tokens (login, github_id, token_enc, updated_at) VALUES (?, 5, 'x', ?)").run(MIRA, T0);
@@ -125,8 +125,8 @@ describe("a close command", () => {
     assert.equal((await loadActions(w.db, {})).size, 0);
   });
 
-  test("a person's close runs in a repo with no approvals, and only theirs: the guard needs the close to be due", async () => {
-    const w = await fresh({ off: ["merge", "push", "comment", "ci", "fixissue"] });
+  test("a person's close runs, and only theirs: the guard needs the close to be due", async () => {
+    const w = await fresh();
     await (await w.issue(5)).issue(6);
     const grant = (n: number, id: number) => guardItem(w.db, { repo: "app", number: n }, { kind: "act", bucket: "close", id }, "pipeline", MIRA);
     const jobs = async () => await LANES.find((l) => l.name === "act")!.detect(w.db, await planCtx(w.db));
@@ -135,7 +135,7 @@ describe("a close command", () => {
     const a = await actionOf(w, 5);
     assert.ok(!("refused" in await grant(5, a.id)));
     // Nobody told AutoCraft to close #6.
-    assert.match((await grant(6, a.id) as { refused: string }).refused, /Comments in app are not approved/);
+    assert.ok("refused" in await grant(6, a.id));
     const found = await jobs();
     assert.deepEqual(found.map((c) => [c.step, c.params.repo]), [["act", "app"]]);
     await checkRequest(w.db, found[0]!.step, found[0]!.params);
@@ -297,16 +297,16 @@ test("a close is planned for an item outside the pipeline's scope, and by the bo
   const w = await fresh();
   await w.issue(5);
   await setGithubIdentity(w.db, OPERATOR, "box");
-  await w.db.prepare("UPDATE tracked_repos SET pipeline = 0 WHERE name = 'app'").run();
   const start = async (by: string) => {
     const id = (await startWorkflows(w.db, [{ repo: "app", number: 5, kind: "issue", entry: "implement", weight: 5, startedBy: by, startedVia: "cli", baseHead: null, at: T0 }])).get("app#5")!;
     await w.db.prepare("UPDATE item_workflows SET state = 'closed' WHERE id = ?").run(id);
     await queueActions(w.db, [{ workflowId: id, repo: "app", number: 5, kind: "close", by, head: null, at: T0 }]);
   };
   await start(MIRA);
-  // The close is the act step's alone: no other step works the repo.
-  assert.deepEqual([[...await scopeRepos(w.db)], [...await scopeRepos(w.db, { for: "cards" })], (await loadActBlocked(w.db, ["app"])).get("app")], [[], ["app"], null]);
-  assert.deepEqual((await detectAutopilot(w.db)).proposals.filter((p) => p.params.repo === "app").map((p) => p.step), ["act"]);
+  // The workflow the close ended takes the issue out of the scope; the close is still the act step's to make in the repo, which is on.
+  assert.equal((await loadItemFact(w.db, "app", 5))?.inScope, false);
+  assert.deepEqual([[...await scopeRepos(w.db, { for: "cards" })], (await loadActBlocked(w.db, ["app"])).get("app")], [["app"], null]);
+  assert.ok((await detectAutopilot(w.db)).proposals.some((p) => p.params.repo === "app" && p.step === "act"));
   const box = w.gh.actDeps();
   const g = { deps: { ...box, querier: { ...box.querier, query: async (q: string, v?: object) => (q.includes("issueOrPullRequest") ? await readItem(w, q, v as Record<string, unknown>) : await box.querier.query(q, v ?? {})) } } as never };
   await run(w, g);

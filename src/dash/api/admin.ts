@@ -3,22 +3,14 @@
 // maintainers also see override notes. The access list and every write here
 // are for operators. The server has already checked the Origin, the CSRF
 // header and the body size on POSTs.
-import { filtered, isHiddenRepo, listAuditPage, loadStepApprovals, loadTrackedRepos, setPipelineFlags, type HiddenRepos } from "../../data/control/index.ts";
+import { filtered, isHiddenRepo, listAuditPage, loadMainFixApprovals, loadRepoSwitches, loadTrackedRepos, setMainFixApproval, setRepoSwitches, type HiddenRepos } from "../../data/control/index.ts";
 import { endSessionById, listSessions, loadOverrides } from "../../data/access/index.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import type {
-  AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, Tier, TrackedRepo, WhitelistRule,
+  AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, RepoSwitch, Tier, TrackedRepo, WhitelistRule,
 } from "../../../web/src/api/types.ts";
 import { AccessError, addLogin, getAccess, isRole, LOGIN, listAccess, removeLogin, ROLES, setRole } from "../../access.ts";
-import { setApproval } from "../../labels/approval.ts";
-import { setCommentApproval } from "../../act/approval.ts";
-import { setPushApproval } from "../../fixup/approval.ts";
-import { setFixIssueApproval } from "../../implement/approval.ts";
-import { setMergeApproval } from "../../merge/approval.ts";
-import { setCiApproval } from "../../merge/ci-approval.ts";
 import { optionalChecksOf, seenChecksOf, setOptionalCheck } from "../../optional-checks.ts";
-import { setMainFixApproval } from "../../mainfix/approval.ts";
-import { setStatusApproval } from "../../prstatus/approval.ts";
 import { setWorkspaceExcluded, workspaceExcluded } from "../../sandbox/workspace.ts";
 import { setSingleMergeMax, singleMergeMax } from "../../merge/single.ts";
 import { isFeature, repoSwitches, shownFeatures } from "../../build/features.ts";
@@ -31,7 +23,6 @@ import { dropSessionTokens } from "../server/user-tokens.ts";
 import { endTokens, listAllTokens, revokeAnyToken } from "../mcp/tokens.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
-import type { Step } from "../../data/control/types.ts";
 import { hiddenRepos, visibleRepos } from "./visible.ts";
 import { canSeeInternals } from "./staff.ts";
 import type { Db } from "../../db/index.ts";
@@ -280,22 +271,21 @@ export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
 /** Every known repo, or the named one, with its settings: one wave whatever the number of repos (and one before it for the tracked names outside a read request, which shares them). */
 async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]> {
   const tracked = [...(await loadTrackedRepos(db, only === undefined ? undefined : [only])).keys()];
-  const [rows, approvals, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
-    listAll(db), loadStepApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
+  const [rows, mainFix, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
+    listAll(db), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
   ]));
   return await Promise.all(rows.filter((r) => only === undefined || r.name === only).map(async (r): Promise<TrackedRepo> => {
     const t = !!r.tracked;
-    const of = approvals.get(r.name) ?? {};
-    const approval = (step: Step): RepoApproval | null => t ? { approved: !!of[step], approvedBy: of[step]?.by ?? null, approvedAt: of[step]?.at ?? null } : null;
     const c = countPlan(plans.get(r.name) ?? []);
-    const labels = approval("labels");
+    const fix = mainFix.get(r.name);
+    const mainFixing: RepoApproval | null = t ? { approved: !!fix, approvedBy: fix?.by ?? null, approvedAt: fix?.at ?? null } : null;
     const canSwitch = t && await maySwitch(req, r.name);
     return {
       name: r.name, owner: r.owner, tracked: t, openPrs: r.open_prs, openIssues: r.open_issues, mirrored: r.rows, syncedAt: r.synced_at,
-      labels: labels && { ...labels, toAdd: c.toAdd, skipped: c.already + c.unsettled, conflicts: c.conflicts },
-      merging: approval("merge"), pushing: approval("push"), commenting: approval("comment"), fixing: approval("fixissue"), mainFixing: approval("mainfix"), ciApproving: approval("ci"), statusComments: approval("prstatus"),
+      labels: t ? { toAdd: c.toAdd, skipped: c.already + c.unsettled, conflicts: c.conflicts } : null,
+      mainFixing,
       optionalChecks: t ? optional(r.name) : [], seenChecks: t ? seen.get(r.name) ?? [] : [],
-      pipeline: t && !!r.pipeline,
+      on: t && !!r.on,
       canSwitch,
       canManage: canSwitch,
       buildFeatures: t ? shown.map((feature) => ({ feature, on: switches(feature, r.name) })) : [],
@@ -308,51 +298,6 @@ async function oneRepo(db: Db, req: Req, name: string): Promise<TrackedRepo> {
   const [r] = await repoRows(db, req, name);
   if (!r) throw new HttpError(404, `${name} is not a known repo`);
   return r;
-}
-
-// An operator, or a maintainer with write access to the repo, lets the Label stage write to a repo on GitHub.
-export async function labelsApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for labelling`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline merge pull requests in a repo.
-export async function mergeApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setMergeApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for merging`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline approve the CI runs GitHub holds for outside contributors' PRs in a repo.
-export async function ciApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setCiApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for approving CI runs`);
-  return await oneRepo(db, req, name);
 }
 
 export async function workspaceInfo(db: Db, req: Req): Promise<{ excluded: string[] }> {
@@ -382,52 +327,7 @@ export async function setSingleMerge(db: Db, req: Req): Promise<{ max: number }>
   }
 }
 
-// An operator, or a maintainer with write access to the repo, lets the pipeline comment on and close items in a repo.
-export async function commentApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setCommentApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for commenting`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline push fix-up commits to contributors' branches in a repo.
-export async function pushApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setPushApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for pushing`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline open fix PRs for issues in a repo.
-export async function fixIssueApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setFixIssueApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `${name} is ${approved ? "already" : "not"} approved for fixing issues`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write permission on the repo (read live from GitHub), switches the pipeline stages on or off for it (off: sync only).
+// An operator, or a maintainer with write permission on the repo (read live from GitHub), switches AutoCraft on or off for it (off: sync and reads only).
 const maySwitch = async (req: Req, repo: string): Promise<boolean> => await mayRunRepo(req.user, repo);
 
 /** One repo's build feature switch (src/dash/api/build.ts switchFeature holds the rule). */
@@ -440,18 +340,32 @@ export async function buildFeatureSwitch(db: Db, req: Req): Promise<TrackedRepo>
   return await oneRepo(db, req, name);
 }
 
-export async function pipelineSwitch(db: Db, req: Req, on: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  if (!await maySwitch(req, name)) throw new HttpError(403, "only an operator, or a maintainer with write access to the repo, switches its pipeline");
+async function switchOf(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
+  const s = (await loadRepoSwitches(db, [repo])).get(repo);
+  if (!s) throw new HttpError(404, `${repo} is not tracked`);
+  return { repo, on: s.on, by: s.by, at: s.at, mayFlip: await maySwitch(req, repo) };
+}
+
+/** GET /api/repos/:repo/switch: one tracked repo's switch, for anyone who may see the repo. */
+export async function repoSwitch(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
+  if (isHiddenRepo(await hiddenRepos(db, req), repo)) throw new HttpError(404, `${repo} is not tracked`);
+  return await switchOf(db, req, repo);
+}
+
+/** POST /api/repos/:repo/switch `{ on }`: on, AutoCraft does everything the workflow does in the repo; off, it syncs and reads only. */
+export async function flipRepoSwitch(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
+  const on = body(req).on;
+  if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
+  if (!await maySwitch(req, repo)) throw new HttpError(403, "only an operator, or a maintainer with write access to the repo, switches AutoCraft on or off for it");
   const changed = await refused(async () => {
     try {
-      return (await setPipelineFlags(db, [{ repo: name, on }], req.user.login)).changed.length > 0;
+      return (await setRepoSwitches(db, [{ repo, on }], req.user.login)).changed.length > 0;
     } catch (e) {
       throw new RepoError((e as Error).message);
     }
   });
-  if (!changed) throw new HttpError(409, `the pipeline is already ${on ? "on" : "off"} for ${name}`);
-  return await oneRepo(db, req, name);
+  if (!changed) throw new HttpError(409, `AutoCraft is already ${on ? "on" : "off"} for ${repo}`);
+  return await switchOf(db, req, repo);
 }
 
 export async function track(db: Db, req: Req, on: boolean): Promise<TrackedRepo[]> {
@@ -587,22 +501,8 @@ export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<Trac
   return await oneRepo(db, req, name);
 }
 
-// An operator, or a maintainer with write access to the repo, switches the PR status comment on or off for a repo.
-export async function statusApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
-  const name = required(body(req).name, "name");
-  await requireRunRepo(req, name);
-  const changed = await refused(async () => {
-    try {
-      return await setStatusApproval(db, req.user.login, name, approved);
-    } catch (e) {
-      throw new RepoError((e as Error).message);
-    }
-  });
-  if (!changed) throw new HttpError(409, `PR status comments are already ${approved ? "on" : "off"} for ${name}`);
-  return await oneRepo(db, req, name);
-}
-
-// An operator, or a maintainer with write access to the repo, lets the pipeline act on a red default branch in a repo: rerun failed jobs, and open an issue on an operator's answer.
+// An operator, or a maintainer with write access to the repo, lets the pipeline act on a red default branch in a repo (rerun failed jobs,
+// push a fix PR, open an issue for an infrastructure failure), which it does only while the repo is on.
 export async function mainFixApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
   const name = required(body(req).name, "name");
   await requireRunRepo(req, name);

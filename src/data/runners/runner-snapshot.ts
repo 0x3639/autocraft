@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { loadPermissionDenials } from "../access/index.ts";
-import { loadStepApprovals, loadTrackedRepos } from "../control/index.ts";
+import { loadMainFixApprovals, loadTrackedRepos } from "../control/index.ts";
 import { loadStartedWork } from "../workflow/index.ts";
 import { loadQueue } from "./calls-read.ts";
 import { INTERACTIVE_PROMPTS } from "./calls-shared.ts";
@@ -23,11 +23,13 @@ export type SnapshotDeps = {
   started: (db: Db, now: number) => Promise<{ live: { repo: string; number: number; entry: string; startedBy: string; approvedBy: string | null; state: string; takenBy?: string[] }[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null; takenBy?: string[] }[]; merged?: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }>;
   /** Non-write permission checks of every login with a live runner credential, by "login\nrepo", with when each was checked. */
   denials: (db: Db, logins: { runners: true }, now: number) => Promise<Map<string, { checkedAt: string }>>;
-  /** The repos approved for Fix red main with who approved each; left out, the control module's rows. */
+  /** The repos that are on and approved for Fix red main, with who approved each (its calls are their work); left out, the control module's rows. */
   mainFix?: (db: Db) => Promise<{ repo: string; by: string }[]>;
 };
-const mainFixApprovers = async (db: Db): Promise<{ repo: string; by: string }[]> =>
-  [...await loadStepApprovals(db, "all", ["mainfix"])].flatMap(([repo, a]) => (a.mainfix ? [{ repo, by: a.mainfix.by }] : []));
+const mainFixApprovers = async (db: Db): Promise<{ repo: string; by: string }[]> => {
+  const [tracked, approvals] = await db.together(() => Promise.all([loadTrackedRepos(db), loadMainFixApprovals(db, "all")]));
+  return [...approvals].flatMap(([repo, a]) => (tracked.get(repo)?.on ? [{ repo, by: a.by }] : []));
+};
 const REAL: SnapshotDeps = { started: loadStartedWork, denials: loadPermissionDenials, mainFix: mainFixApprovers };
 
 /** The workflow module's started-work rows and the Fix red main approvals in the shape the pure builder reads. */
@@ -175,7 +177,7 @@ export async function loadSweepState(db: Db, now: number): Promise<SweepState> {
     q.all(q.k.selectFrom("main.remote_calls").select(["id", "no_taker_since"]).where("state", "=", "queued").where("no_taker_since", "is not", null)),
   ]));
   return {
-    snapshot, queue, pipelineRepos: [...tracked.values()].filter((r) => r.pipeline).map((r) => r.name).sort(),
+    snapshot, queue, pipelineRepos: [...tracked.values()].filter((r) => r.on).map((r) => r.name).sort(),
     noTakerRepos: new Map(noTaker.map((r) => [r.repo, Number(r.since)] as const)),
     marked: new Map(marked.map((r) => [Number(r.id), Number(r.no_taker_since)] as const)),
   };

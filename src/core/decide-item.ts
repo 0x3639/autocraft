@@ -6,7 +6,7 @@ import { isWork, unassignActions } from "./assignment.ts";
 import { IMPLEMENT_START_RETRIES, issueReviewDueAt } from "./backoff.ts";
 import { permitted } from "./authority.ts";
 import type { WaitCode } from "./codes.ts";
-import { BOX_IDENTITY_WAIT, decidePr, implementOffWait, notStarted, ownRetryWait, refusedWait, standingWait, TELLS, waitFields, type Wait } from "./decide.ts";
+import { BOX_IDENTITY_WAIT, decidePr, implementOffWait, REPO_OFF, notStarted, ownRetryWait, refusedWait, standingWait, TELLS, waitFields, type Wait } from "./decide.ts";
 import { REFEREE_RETRY_MS, alreadyLabeled, isScope, labelsToAdd } from "./item-rules.ts";
 import { unsentAsk } from "./rules.ts";
 import type { Action, ItemFacts, ItemPlan, ItemState, ItemView, PassFacts, PrFacts } from "./plan.ts";
@@ -180,7 +180,7 @@ export function decideItem(f: ItemFacts): ItemPlan {
   if (!f.open) actions.splice(0, actions.length, ...actions.filter((a) => a.kind === "act"));
   const due = permitted(f, actions);
   const idle = !due.some((a) => isWork(a) && (a.permission?.ok || !TELLS.has(a.kind)));
-  let wait: Wait | null = !idle ? null : !f.inScope ? system("scope", "not in scope") : state === "classified" && pluginPr(f) ? system("open-request", PLUGIN_WAIT) : WAITS[state] ?? null;
+  let wait: Wait | null = !idle ? null : !f.inScope ? (f.repoOn ? system("scope", "not in scope") : REPO_OFF) : state === "classified" && pluginPr(f) ? system("open-request", PLUGIN_WAIT) : WAITS[state] ?? null;
   // A queued issue waits on what holds its implementation.
   if (step && "wait" in step && f.open && idle) wait = step.wait;
   if (review && "wait" in review && f.open && idle) wait = review.wait;

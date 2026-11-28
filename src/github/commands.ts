@@ -21,7 +21,8 @@ import { loadQuiet } from "../data/security/index.ts";
 import {
   loadCommandWork, loadNudges, markQuestionShown, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState,
 } from "../data/workflow/index.ts";
-import { guardRepo } from "../core/guard.ts";
+import { guardOffReply, guardRepo } from "../core/guard.ts";
+import { repoOn } from "../data/control/index.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "../fixup/git.ts";
 import type { Querier } from "../mirror.ts";
@@ -35,7 +36,7 @@ import { installationToken } from "./install-token.ts";
 import { ghComment, WritePacedError, type Writer } from "./write.ts";
 import { envVar } from "../env.ts";
 import { t } from "../i18n/index.ts";
-import { runCommand, type Actor, type CommandResult } from "../workflow/apply.ts";
+import { repoOffCommandLine, runCommand, type Actor, type CommandResult } from "../workflow/apply.ts";
 import { namesOption, READ_BACKGROUND_WAIT_MS, runText, type ReadDeps } from "../workflow/read.ts";
 import { commentLines } from "./comment-lines.ts";
 import { commentCondition, commentQuestion, parseComment, withoutMention } from "../workflow/parse.ts";
@@ -313,6 +314,11 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
     await settle(db, d, r, "ignored", c.kind === "gone" ? "the comment was deleted" : "the comment no longer holds the command", clock());
     return "settled";
   }
+  // A repo that is off runs no command and no model reads the comment: the commenter gets the refusal as the one reply (answer).
+  if (!await repoOn(db, r.repo)) {
+    await settle(db, d, r, "refused", repoOffCommandLine(r.repo), now, { reply: !await quietFor(db, d, r) });
+    return "settled";
+  }
   let head: string | null | undefined;
   if (pinsHead(r)) {
     let p: PrNow | null;
@@ -487,10 +493,17 @@ async function answer(db: Db, d: Drain, r: Row, deps: CommandDeps): Promise<"pos
     await saveCommandProgress(db, [{ commentId: Number(r.comment_id), reply: "none" }]);
     return "none";
   }
+  // In a repo that is off only a refusal is answered, as the app (guardOffReply); a command carried out before the repo was switched off
+  // gets no answer there.
+  const off = !await repoOn(db, r.repo);
+  if (off && r.state === "done") {
+    await saveCommandProgress(db, [{ commentId: Number(r.comment_id), reply: "none" }]);
+    return "none";
+  }
   // An ignored command with an answer is the "link your account" answer to someone AutoCraft does not know: written as the app, not as them.
   const stranger = r.state === "ignored";
-  const g = stranger
-    ? await guardRepo(db, r.repo, "comment", { operator: AUDIT_LOGIN })
+  const g = off ? await guardOffReply(db, r.repo)
+    : stranger ? await guardRepo(db, r.repo, "comment", { operator: AUDIT_LOGIN })
     : await guardRepo(db, r.repo, r.allowed ? null : "comment", { operator: r.login }, r.login);
   let reply: "posted" | "failed";
   if ("refused" in g) {
@@ -498,7 +511,7 @@ async function answer(db: Db, d: Drain, r: Row, deps: CommandDeps): Promise<"pos
     reply = "failed";
   } else {
     try {
-      const out = await ghComment({ db, login: stranger ? AUDIT_LOGIN : r.login, mint: deps.mint }, g, deps.exec ?? defaultExec, "github-command-reply", { repo: r.repo, number: r.number, pr: r.pr === 1 }, r.model ? { by: "model", kind: "answer", model: r.model } : { by: "fixed-operator" }, answerText(r), { comment: Number(r.comment_id), command: r.command });
+      const out = await ghComment({ db, login: off || stranger ? AUDIT_LOGIN : r.login, mint: deps.mint }, g, deps.exec ?? defaultExec, "github-command-reply", { repo: r.repo, number: r.number, pr: r.pr === 1 }, r.model ? { by: "model", kind: "answer", model: r.model } : { by: "fixed-operator" }, answerText(r), { comment: Number(r.comment_id), command: r.command });
       reply = out.code === 0 ? "posted" : "failed";
       if (out.code !== 0) deps.log?.(`github command ${refOf(r)}: the answer failed: ${oneLine(out.stderr || out.stdout)}`);
     } catch (e) {

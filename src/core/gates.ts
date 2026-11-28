@@ -1,11 +1,12 @@
-// The gates on writes: the order in which an action that is due is refused or let through (src/core/authority.ts permit), the repo
-// approvals each action needs, and the global pipeline switch. Pure. What is due does not depend on it (decide.ts).
+// The gates on writes: the order in which an action that is due is refused or let through (src/core/authority.ts permit), the kind of
+// GitHub write each action makes, the repo's switch and the global pipeline switch. Pure. What is due does not depend on it (decide.ts).
 import { refusalWho, type Params, type RefusalCode } from "./codes.ts";
 import { isAccepted } from "./evidence.ts";
 import { ownImplementation } from "./implementation.ts";
 import type { ActionKind, ItemFacts, Permission, PrFacts } from "./plan.ts";
 import { handsOff, mayMerge, mayPush, mergeApproved, type MayResult, type MergeInputs } from "./may.ts";
 import { tripStageOf } from "./push-outcome.ts";
+import { repoOffText } from "./scope.ts";
 
 /** Who asks for a write: the pipeline itself (the autopilot), or an operator (a job they requested, or a command they ran). */
 export type By = "pipeline" | { operator: string };
@@ -13,25 +14,23 @@ export type By = "pipeline" | { operator: string };
 /** An action as the gates and the guard see it: its kind, and the bucket where the kind has several (fix-up: fix | ask, ...). */
 export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; /** Fix-up: the plan action's source (`operator`: a person's fix-up request). */ source?: string };
 
-/** The repo approvals a write can need. */
-export type Approval = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status";
+/** The kinds of GitHub write; a grant names its kind, and src/github/write.ts lets each grant make only its own kind's writes. */
+export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status";
 
-const WHAT: Record<Approval, string> = { merge: "Merges", push: "Pushes", comment: "Comments", ci: "CI run approvals", labels: "Labels", "fix-issue": "Issue implementations", "main-fix": "Main CI fixes", status: "PR status comments" };
+/** A repo's switch and the global switch, as the repo-level guard loads them. */
+export type RepoGate = { on: boolean; pipelineOn: boolean };
 
-/** A repo's approvals and the global switch, as the repo-level guard loads them. */
-export type RepoApprovals = Record<Approval, boolean> & { pipelineOn: boolean };
+/** What a repo-level write is: a kind of write, `security` for a security fix's writes (approved per finding), or null for none of them. */
+export type RepoNeed = RepoWrite | "security" | null;
 
-/** Why a write needing `need` is refused, or null. A write with no approval need (`need` null) is gated by the switch only. */
-/** What a repo-level write needs: a repo approval, `security` for a security fix's writes (approved per finding, no repo approval), or null for none. */
-export type RepoNeed = Approval | "security" | null;
-
-export function gateRepo(a: RepoApprovals, need: RepoNeed, by: By, repo: string): string | null {
+/** Why a repo-level write is refused, or null: the pipeline's own writes need the global switch, and every write needs the repo's switch. */
+export function gateRepo(a: RepoGate, by: By, repo: string): string | null {
   if (by === "pipeline" && !a.pipelineOn) return "The pipeline is off";
-  return need === null || need === "security" || a[need] ? null : `${WHAT[need]} in ${repo} are not approved`;
+  return a.on ? null : repoOffText(repo);
 }
 
-/** The approval an action's GitHub write needs, or null for an action that writes nothing there. */
-export function approvalOf(f: { pushable?: boolean }, a: Want): Approval | null {
+/** The kind of GitHub write an action makes, or null for an action that writes nothing there. */
+export function writeOf(f: { pushable?: boolean }, a: Want): RepoWrite | null {
   switch (a.kind) {
     // Closing and commenting need the comment approval, when nobody commanded the close (commandedBy): a close comments first.
     case "label": return "labels";
@@ -115,10 +114,11 @@ export function gatePermission(f: PrFacts | ItemFacts, a: Want, by: By): Permiss
   if (by === "pipeline" && !f.pipelineOn) return refuse("pipeline-off", "The pipeline is off");
   // An implement action of a live attempt whose PR merged or closed only ends the attempt and its workspace: no write, no breaker.
   if (a.kind === "implement" && endsAttempt(f)) return { ok: true, as: "app", by: null };
-  const need = approvalOf(f as { pushable?: boolean }, a);
-  const prefix = need ? `${WHAT[need]} in ${f.repo} are not approved` : "";
+  // A repo that is off gets no write and no model call, whoever asks.
+  if (!f.repoOn) return refuse("repo-off", repoOffText(f.repo), { repo: f.repo });
+  const need = writeOf(f as { pushable?: boolean }, a);
   const unapproved = (code: RefusalCode, why: string, params: Params = {}): Permission =>
-    (need === "merge" || need === "push" ? refuse(code, code === "repo-approval" ? `${prefix}: ${why}` : why, { need, repo: f.repo, ...params }) : refuse(code, why, params));
+    (need === "merge" || need === "push" ? refuse(code, why, { need, repo: f.repo, ...params }) : refuse(code, why, params));
   if (!f.inScope && !ANY_SCOPE.has(a.kind)) {
     // A person's end of its workflow takes an item out of the scope, and says more than that it is out.
     const left = pr && !pr.may.workflow?.live ? handsOff({ ended: pr.may.ended }) : null;
@@ -151,12 +151,8 @@ export function gatePermission(f: PrFacts | ItemFacts, a: Want, by: By): Permiss
     if (!may.ok) return unapproved(may.code, may.why);
     return { ok: true, as: need === "merge" && may.as === "person" ? `user:${may.by}` : "app", by: { kind: may.as, login: may.by } };
   }
-  const r = f.repoFacts as Partial<Record<"commentApproved" | "ciApproved" | "labelsApproved", boolean>>;
-  // An item (no PR facts) has no merge and no push of its own.
-  const ok = { merge: undefined, push: undefined, comment: r.commentApproved, ci: r.ciApproved, labels: r.labelsApproved, "fix-issue": undefined, "main-fix": undefined, status: undefined }[need];
-  if (ok) return { ok: true, as: "app", by: null };
-  // A started item whose person does not count now: why their start is no approval says more than the repo's switch.
-  return ((a.kind === "post-review" || a.kind === "followups") && f.workflow ? standingRefusal(f, a, true) : null) ?? refuse("repo-approval", prefix, { need, repo: f.repo });
+  // The repo is on: its comments, labels and CI run approvals need nothing more. An item (no PR facts) has no merge and no push of its own.
+  return { ok: true, as: "app", by: null };
 }
 
 /** Why the write is refused, or null. */
@@ -167,7 +163,7 @@ export function gates(f: PrFacts | ItemFacts, a: Want, by: By): string | null {
 
 const duplicatesOf = (f: PrFacts): string[] | undefined => f.duplicates?.of.map((n) => `${f.repo}#${n}`);
 const mergeInputs = (f: PrFacts): MergeInputs =>
-  ({ repoApproval: f.may.repoMerge, workflow: f.may.workflow, ended: f.may.ended, duplicates: duplicatesOf(f), head: f.head ?? "", pushes: f.may.pushes });
+  ({ repoOn: f.may.repoOn, workflow: f.may.workflow, ended: f.may.ended, duplicates: duplicatesOf(f), head: f.head ?? "", pushes: f.may.pushes });
 
 /** Whether the PR may be merged at its head (src/core/may.ts). */
 export const mergeMay = (f: PrFacts): MayResult => mayMerge(mergeInputs(f));
@@ -189,7 +185,7 @@ function pushKind(a: Want): PushKind {
 
 /** Whether a push of `kind` is approved (src/core/may.ts). `operatorFix`: a person's fix-up request. */
 export const pushMayOf = (f: PrFacts, kind: PushKind, operatorFix: boolean): MayResult =>
-  mayPush({ kind, repoApproval: f.may.repoPush, workflow: f.may.workflow, operatorFix, ...(operatorFix && f.may.fixupBy ? { by: f.may.fixupBy } : {}) });
+  mayPush({ kind, repoOn: f.may.repoOn, workflow: f.may.workflow, operatorFix, ...(operatorFix && f.may.fixupBy ? { by: f.may.fixupBy } : {}) });
 const pushMay = (f: PrFacts, a: Want): MayResult => pushMayOf(f, pushKind(a), a.source === "operator");
 
 /** Why a push of `kind` is not approved; null when it is. */

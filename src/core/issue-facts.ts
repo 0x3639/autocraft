@@ -161,7 +161,6 @@ function factsOf(db: Db, d: ItemPassData, rows: ReturnType<typeof rowsOf>): Item
     } : null;
     const haiku = h ? { at: h.at, aloneCurrent: h.input_hash !== null && h.input_hash === classHash && (!j || h.at > j.at) } : null;
     const embedHash = r.embed_hash ?? hashOfText(text!.title, text!.body);
-    const approvals = d.control.approvals.get(r.repo) ?? {};
     const wf = d.workflow.live.get(ref) ?? null;
     const work = workflowFactOf(d, ref);
     const outsideHold = d.outsideHolds.get(ref);
@@ -183,12 +182,11 @@ function factsOf(db: Db, d: ItemPassData, rows: ReturnType<typeof rowsOf>): Item
     const refreshAt = refresh.at(ref);
     return {
       repo: r.repo, number: r.number, kind: r.kind as ItemFacts["kind"], open: true, assignment: assignmentIn(pipelineLogin, d.assignments.get(ref), r.assignees), now, ...(refreshAt !== undefined ? { refreshAt } : {}),
-      pipelineOn, tripped: tripsOfRepo(tripped, r.repo),
+      pipelineOn, repoOn: d.control.tracked.get(r.repo)?.on === true, tripped: tripsOfRepo(tripped, r.repo),
       inFlight: (r.kind === "issue" && LIVE_STATES.has(a?.attempt.state ?? "failed")) || (r.kind === "pr" && ownPrs.has(ref) && isOwn(r.author)), draft: !!r.is_draft,
       inScope: d.inScope.has(ref), ...(outsideHold ? { outsideHold } : {}), integration: d.batchPrs.has(ref) && isOwn(r.author),
       held: !work && d.workflow.ended.get(ref) === "backlog" ? "backlog" : null,
       score: workScore(work) ?? t.score,
-      repoFacts: { labelsApproved: !!approvals.labels, commentApproved: !!approvals.comment },
       workflow: wf, standing, endedWorkflow: wf ? null : d.workflow.ended.get(ref) ?? null,
       run,
       classification: {

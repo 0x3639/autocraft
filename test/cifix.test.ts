@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, mock, test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { setCommentApproval } from "../src/act/approval.ts";
 import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { FORMAT_ARTIFACT, gitFormatDiff, runCifix, type CifixDeps } from "../src/cifix/index.ts";
 import { formattingOnly, guardPatch } from "../src/cifix/guard.ts";
@@ -13,9 +12,7 @@ import { parseFailedLog, parseJobLog, readFailure } from "../src/cifix/logs.ts";
 import { triage, unrelatedTests } from "../src/cifix/triage.ts";
 import type { CifixPr, CiFailure } from "../src/cifix/types.ts";
 import { REPO_PATH } from "../src/sandbox/command.ts";
-import { setPushApproval } from "../src/fixup/approval.ts";
 import { exec, type Exec, type ExecResult } from "../src/fixup/git.ts";
-import { setCiApproval } from "../src/merge/ci-approval.ts";
 import { CLIPPY_ARTIFACT } from "../src/prepush/index.ts";
 import type { Querier } from "../src/mirror.ts";
 import { saveOpus } from "../src/review/opus.ts";
@@ -41,7 +38,7 @@ function git(cwd: string, ...args: string[]): string {
   return r.stdout.trim();
 }
 
-type Opts = { canModify?: boolean; push?: boolean; comment?: boolean; ci?: boolean; verdict?: string; overall?: string; head?: string };
+type Opts = { canModify?: boolean; verdict?: string; overall?: string; head?: string };
 
 /** One PR (#7) at `head`, started with fix-up, whose gate check failed. */
 async function fresh(head: string, o: Opts = {}): Promise<Db> {
@@ -50,9 +47,6 @@ async function fresh(head: string, o: Opts = {}): Promise<Db> {
   await db.run(db.k.insertInto("opus_reviews").values({ repo: "app", number: 7, head_oid: head, run_id: "rv", at: T0, model: "m", verdict: o.verdict ?? "take", reason: "looks right", fixes: "[]", sure: 1, mode: "full" }));
   await db.run(db.k.insertInto("pr_checks").values({ repo: "app", number: 7, head_oid: head, state: "OPEN", is_draft: 0, overall: o.overall ?? "failure", checks: '[{"name":"gate / test","state":"failure"}]', mergeable: "MERGEABLE", maintainer_can_modify: o.canModify === false ? 0 : 1, fetched_at: T1 }));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }).onConflict((oc) => oc.doNothing()));
-  if (o.push !== false) await setPushApproval(db, "op", "app", true);
-  if (o.comment) await setCommentApproval(db, "op", "app", true);
-  if (o.ci) await setCiApproval(db, "op", "app", true);
   await insertWorkflow(db, { repo: "app", number: 7, kind: "pr", entry: "fixup", state: "running", startedBy: "op", startedAt: T0, startedVia: "dashboard" });
   await acting(db, ["op"]);
   await reportingTaskRunner(db);
@@ -415,7 +409,7 @@ test("a stored patch whose comment did not reach GitHub is posted again after th
     const opts = { canModify: false, commentUnsent: true };
     const w = world(opts);
     w.deps.now = () => new Date();
-    const db = await fresh(w.head, { canModify: false, comment: true });
+    const db = await fresh(w.head, { canModify: false });
     const out: string[] = [];
     const run = () => runCifix(db, { repo: "app", dryRun: false }, (l) => out.push(l), w.deps);
     const states = async () => (await db.all(db.k.selectFrom("ci_fixes").select("state").orderBy(rowid("ci_fixes")))).map((r) => r.state);
@@ -454,7 +448,7 @@ test("a stored patch whose comment did not reach GitHub is posted again after th
 test("nothing is posted on a quiet pull request: no ask, and no patch as a comment", async () => {
   for (const tries of [0, 2]) {
     const w = world({ canModify: false });
-    const db = await fresh(w.head, { canModify: false, comment: true });
+    const db = await fresh(w.head, { canModify: false });
     await db.run(db.k.insertInto("security_scans").values({ id: 1, repo: "app", state: "done", started_by: "op", started_at: T0 }));
     await db.run(db.k.insertInto("security_findings").values({ repo: "app", number: 50, scan_id: 1, area: "a", title: "t", severity: "high", urgent: 0, state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "fp", created_at: T0, updated_at: T0, fix_pr: 7 }));
     for (let i = 1; i <= tries; i++) await db.run(db.k.insertInto("ci_fixes").values({ repo: "app", number: 7, head: w.head, attempt: i, kind: "code", state: "failed", created_at: T0 }));
@@ -472,7 +466,7 @@ test("a CI fix over the comment limit is posted as its files and line counts, ne
   const long = `+const S: &str = "${"x".repeat(ASK_PATCH_MAX)}";\n`;
   const big = GOOD.replace("@@ -1,2 +1,2 @@", "@@ -1,2 +1,3 @@") + long;
   const w = world({ canModify: false, reply: big });
-  const db = await fresh(w.head, { canModify: false, comment: true });
+  const db = await fresh(w.head, { canModify: false });
   const out: string[] = [];
   const run = () => runCifix(db, { repo: "app", dryRun: false }, (l) => out.push(l), w.deps);
   await run();

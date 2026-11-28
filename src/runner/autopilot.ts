@@ -28,7 +28,7 @@ import { jevUsable } from "../agents/jev.ts";
 import { PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/write.ts";
 import { embedDue } from "../embed/store.ts";
 import { selectFixups } from "../fixup/select.ts";
-import { approvedRepos } from "../core/repo-approvals.ts";
+import { onRepos } from "../data/control/index.ts";
 import { ciApproveDue } from "../merge/ci-approval.ts";
 import { batchesDue, mergeJobLimits, publishBackoffs } from "../merge/batch-store.ts";
 import { trackedNames } from "../repos.ts";
@@ -673,7 +673,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         if (c && (!b || c.weight > b.weight || (c.weight === b.weight && c.at < b.at))) best.set(p.facts.repo, { weight: c.weight, at: c.at });
       }
       const first = { weight: Infinity, at: "" }, repos = reposFor(ctx, "cards");
-      const [approved, head, wakes, held, retries] = await db.together(() => Promise.all([approvedRepos(db, repos, "comment"), queueHead(db), filingWakes(db), heldDue(db), actRetries(db)]));
+      const [approved, head, wakes, held, retries] = await db.together(() => Promise.all([onRepos(db, repos), queueHead(db), filingWakes(db), heldDue(db), actRetries(db)]));
       // The press at the head of the queue is carried out by the job of its repo once it fits; until then the planner wakes at the next UTC midnight, when room returns.
       if (head && !head.fits) ctx.wake?.push(nextUtcMidnight(Date.now()));
       else if (head && approved.has(head.repo)) best.set(head.repo, first);
@@ -890,7 +890,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     extra: async (db) => await statusRetriesDue(db),
     detect: async (db, ctx) => {
       const now = Date.now();
-      const [repos, approved] = await db.together(() => Promise.all([ctx.scopes ? reposFor(ctx, "cleanup") : trackedNames(db), approvedRepos(db, "all", "prstatus")]));
+      const [repos, approved] = await db.together(() => Promise.all([ctx.scopes ? reposFor(ctx, "cleanup") : trackedNames(db), onRepos(db, "all")]));
       const [retries, dueIn, waits] = await db.together(() => Promise.all([statusRetriesAt(db, repos, now), statusDueIn(db, repos, now, approved), pipelineWriteWaits(db, "pr-status-comment", repos, now)]));
       for (const at of retries.values()) ctx.wake?.push(at);
       return repos.filter((repo) => {
@@ -940,7 +940,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     scope: "cleanup",
     detect: async (db, ctx) => {
       const tracked = reposFor(ctx, "cleanup"), { wake } = ctx;
-      const [defects, stuck, approved] = await db.together(() => Promise.all([pendingDefects(db), stuckFilings(db, { now: Date.now() }), approvedRepos(db, tracked, "comment")]));
+      const [defects, stuck, approved] = await db.together(() => Promise.all([pendingDefects(db), stuckFilings(db, { now: Date.now() }), onRepos(db, tracked)]));
       wake?.push(...stuck.wakes);
       const pending = new Set([...defects.map((d) => d.repo), ...stuck.due.map((x) => x.row.repo)]);
       return tracked.filter((repo) => approved.has(repo) && pending.has(repo)).sort().map((repo) => ({ step: "postmerge-file", params: { repo } }));
@@ -1560,7 +1560,7 @@ export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOp
 async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string) => void): Promise<{ p: Proposal; params: Params }[]> {
   const steps = await loadSteps(), ms = Date.now();
   const untaken = await untakenTest(db, steps);
-  const [loaded, cap, names] = await db.together(() => Promise.all([loadReads(db, ms), stepParallel(db), trackedNames(db), untaken.load?.()]));
+  const [loaded, cap, names, on] = await db.together(() => Promise.all([loadReads(db, ms), stepParallel(db), trackedNames(db), onRepos(db, "all"), untaken.load?.()]));
   const active: Active[] = loaded.inputs.live.map((j) => ({ id: j.id, step: j.step, state: j.state, repo: j.repo, number: j.number, params: j.params }));
   // The jobs accepted here count against the limits of the next ones.
   const reads: Reads = { ...loaded, inputs: { ...loaded.inputs, live: [...loaded.inputs.live] } };
@@ -1573,7 +1573,7 @@ async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string
   // The checks of the requests go out together; a refusal is told when its proposal's turn comes.
   const checks = new Map<Proposal, Promise<Awaited<ReturnType<typeof checkRequest>>>>();
   await db.together(async () => {
-    for (const p of proposals) checks.set(p, checkRequest(db, p.step, p.params, names));
+    for (const p of proposals) checks.set(p, checkRequest(db, p.step, p.params, names, on));
     await Promise.allSettled(checks.values());
   });
   await withPassReads(db, { reads }, async () => {
@@ -1584,7 +1584,7 @@ async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string
       try {
         if (await blocked(p.step, p.params) || (p.gate && await blocked(p.gate.step, p.gate.params))) continue;
         // A failed read of one check fails its whole wave: the check then runs by itself.
-        const { step, params: checked } = await checks.get(p)!.catch((e: unknown) => { if (e instanceof JobError) throw e; return checkRequest(db, p.step, p.params, names); });
+        const { step, params: checked } = await checks.get(p)!.catch((e: unknown) => { if (e instanceof JobError) throw e; return checkRequest(db, p.step, p.params, names, on); });
         let params: Params = checked;
         // The limit is what is left now, so two proposals of one step cannot both carry the whole remainder.
         if (typeof params.limit === "number") {

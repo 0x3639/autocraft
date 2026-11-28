@@ -28,7 +28,7 @@ import { jobItem } from "../runner/job-items.ts";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { freshConfig } from "../data/control/index.ts";
-import { countStatusRetriesDue, loadLatestSaid, loadStatusRetriesAt, saveStatusComments, workflowActors, type StatusRow } from "../data/workflow/index.ts";
+import { countStatusRetriesDue, loadLatestSaid, loadStatusRetriesAt, saveStatusComments, type StatusRow } from "../data/workflow/index.ts";
 import { loadStatusExtras, loadStatusInputs } from "../data/views/prStatus.ts";
 import { attributionLines, currentStep, listText, queueLine, recommendationLine, stateLine, stepLines, workflowSteps, type Progress } from "../workflow/status.ts";
 import { openQuestion } from "../workflow/asked.ts";
@@ -154,11 +154,10 @@ export function commentBody(repo: string, number: number, line: string, history:
 
 type Stored = StatusRow;
 /**
- * `released`: the comment of a held item that nobody had started, and that nobody holds any more. `commandedBy`: the person who started or
- * approved the item's workflow, whose start is the comment's approval (under the app identity). `edit`: the comment's text is due (false: only
+ * `released`: the comment of a held item that nobody had started, and that nobody holds any more. `edit`: the comment's text is due (false: only
  * `ping` is). `ping`: the open question whose asked people get a reply that pings them (ping.ts).
  */
-export type Due = { number: number; facts: StatusFacts; line: string; prev: Stored | null; edit: boolean; released?: true; commandedBy?: string; ping?: Ping };
+export type Due = { number: number; facts: StatusFacts; line: string; prev: Stored | null; edit: boolean; released?: true; ping?: Ping };
 
 /** A started or held item's line: its whole comment text, in paragraphs. */
 const isWorkflowText = (line: string | null | undefined): boolean => !!line?.includes("\n\n");
@@ -198,19 +197,16 @@ const retryAt = (failures: number, now: number): string =>
 
 /**
  * The PRs of each of `repos` whose comment is due: an open PR in the pipeline's scope past triage with no comment yet, or a PR
- * whose posted line differs from its line now. Out of scope (the repo's Pipeline off, a person ended the item) a posted
+ * whose posted line differs from its line now. Out of scope (a person ended the item) a posted
  * comment still gets its Merged or Closed edit, and that of an item whose hold left nothing to go on with says it is not held any more. Batch PRs get none; a PR waiting out a failure backoff is left out; a member
- * of a batch whose PR has not opened yet keeps its line. `approved`: the repos with the PR status switch on (all of `repos` when absent);
- * in the others only the items a person started or approved get their comment, under the app identity.
+ * of a batch whose PR has not opened yet keeps its line. `on`: the repos that are on (all of `repos` when absent); the others get none.
  */
-export async function statusDueIn(db: Db, repos: readonly string[], now: number = Date.now(), approved?: ReadonlySet<string>): Promise<Map<string, Due[]>> {
-  const switched = approved ? repos.filter((r) => approved.has(r)) : repos;
-  const [inputs, app] = await db.together(() => Promise.all([loadStatusInputs(db, repos, switched), switched.length < repos.length ? githubIdentity(db).then((i) => i === "app") : false]));
+export async function statusDueIn(db: Db, repos: readonly string[], now: number = Date.now(), on?: ReadonlySet<string>): Promise<Map<string, Due[]>> {
+  const switched = on ? repos.filter((r) => on.has(r)) : repos;
+  const inputs = await loadStatusInputs(db, switched);
   const refs: { repo: string; number: number }[] = [];
   const prevOf = new Map<string, Stored>();
-  const commander = (w: { wf: ItemWorkflow } | undefined): string | null => (w && app ? workflowActors(w.wf, null)[0] ?? null : null);
   for (const [repo, { stored, inScope, started }] of inputs) {
-    const on = !approved || approved.has(repo);
     for (const r of stored) prevOf.set(`${repo}#${r.number}`, r);
     // An implementation's PR without work of its own shows its issue's workflow: its questions are asked there.
     for (const w of [...started.values()]) {
@@ -218,7 +214,6 @@ export async function statusDueIn(db: Db, repos: readonly string[], now: number 
       if (pr !== null && !started.has(pr)) started.set(pr, w);
     }
     for (const n of new Set([...inScope, ...[...started].filter(([, w]) => w.open).map(([n]) => n), ...stored.map((r) => r.number)])) {
-      if (!on && commander(started.get(n)) === null) continue;
       const at = prevOf.get(`${repo}#${n}`)?.retry_at;
       if (!at || Date.parse(at) <= now) refs.push({ repo, number: n });
     }
@@ -255,7 +250,6 @@ export async function statusDueIn(db: Db, repos: readonly string[], now: number 
     // A started item's line is its whole comment text, so any change edits it; once it ended, the final line is the same as any PR's.
     const line = facts.workflow && !ended ? workflowLines({ ...facts, workflow: facts.workflow }).join("\n\n") : statusLine(facts);
     const first = facts.workflow ? !ended : !NO_FIRST_POST.has(status.step);
-    const by = commander(w);
     const flip = prev?.line != null && prev.line !== line && onlyWaitFlip(prev.line, line) && Date.parse(prev.updated_at) > now - WAIT_FLIP_MS;
     const edit = !flip && (prev?.line != null ? prev.line !== line : first);
     // A question shown in the comment pings its asked people once; on an implementation's PR, not again after its issue (ping.ts).
@@ -263,12 +257,12 @@ export async function statusDueIn(db: Db, repos: readonly string[], now: number 
     const ping = wf ? pingDue(wf, [prev?.pinged, wf.number !== n ? prevOf.get(`${repo}#${wf.number}`)?.pinged : null]) : null;
     // The ping links the status comment: one posted now, or there already.
     const pings = ping && (edit || prev?.comment_id) ? ping : null;
-    if (edit || pings) (out.get(repo) ?? out.set(repo, []).get(repo)!).push({ number: n, facts, line, prev, edit, ...(by ? { commandedBy: by } : {}), ...(pings ? { ping: pings } : {}) });
+    if (edit || pings) (out.get(repo) ?? out.set(repo, []).get(repo)!).push({ number: n, facts, line, prev, edit, ...(pings ? { ping: pings } : {}) });
   }
   return out;
 }
 
-export const statusDue = async (db: Db, repo: string, now: number = Date.now(), approved?: ReadonlySet<string>): Promise<Due[]> => (await statusDueIn(db, [repo], now, approved)).get(repo) ?? [];
+export const statusDue = async (db: Db, repo: string, now: number = Date.now()): Promise<Due[]> => (await statusDueIn(db, [repo], now)).get(repo) ?? [];
 
 /** The earliest end of a failure backoff of each repo's comments after `now`. */
 export async function statusRetriesAt(db: Db, repos: readonly string[], now: number = Date.now()): Promise<Map<string, number>> {
@@ -330,22 +324,18 @@ export async function runPrStatus(db: Db, p: PrStatusParams): Promise<PrStatusRe
   const log = p.log ?? (() => {});
   const out: PrStatusResult = { posted: [], edited: [], pinged: [], pingFailed: [], gone: [], failed: [], due: 0, paced: false };
   const now = p.now ?? (() => new Date());
-  // Without the repo's switch only the comments of items a person started or approved are due: their starts are the approval (members).
+  // A repo that is off gets no status comment.
   const repoGrant = await guardRepo(db, p.repo, "status", p.by);
-  const only = "refused" in repoGrant ? new Set<string>() : undefined;
-  const dueNow = async (): Promise<Due[]> => await statusDue(db, p.repo, now().getTime(), only);
+  if ("refused" in repoGrant) { log(repoGrant.refused); return out; }
+  const dueNow = async (): Promise<Due[]> => await statusDue(db, p.repo, now().getTime());
   const first = await dueNow();
-  if (!first.length) { if ("refused" in repoGrant) log(repoGrant.refused); return out; }
-  const grant = async (due: readonly Due[]) => ("refused" in repoGrant ? await guardRepo(db, p.repo, "status", p.by, undefined, { members: due.map((d) => ({ ok: d.commandedBy !== undefined })) }) : repoGrant);
-  const g0 = await grant(first);
-  if ("refused" in g0) { log(g0.refused); return out; }
+  if (!first.length) return out;
   const release = await leaseItem(db, `pr-status:${p.repo}`, log);
   if (!release) return out;
   try {
     const due = await dueNow();
     out.due = due.length;
-    const g = due.length ? await grant(due) : g0;
-    if ("refused" in g) { log(g.refused); return out; }
+    const g = repoGrant;
     const w: Writer = { db, login: ACTOR, ...(p.mint ? { mint: p.mint } : {}) };
     const q = p.querier ?? new Client(500), run = p.exec ?? realExec;
     const base = (p.base === undefined ? envVar("BASE_URL") ?? null : p.base)?.replace(/\/+$/, "") || null;

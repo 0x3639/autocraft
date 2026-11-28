@@ -8,7 +8,7 @@ import { readAppSecrets } from "./github/install-token.ts";
 import { AppReadError, readEnv } from "./github/read.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
-import { addTrackedRepo, loadTrackedRepos, PipelineFlagError, removeTrackedRepo, setPipelineFlags, setTestRepo } from "./data/control/index.ts";
+import { addTrackedRepo, loadRepoSwitches, loadTrackedRepos, RepoSwitchError, removeTrackedRepo, setRepoSwitches, setTestRepo } from "./data/control/index.ts";
 import { loadFilingReposNamed } from "./data/discord/index.ts";
 import { countItemsByRepo, ensureRepo, loadRepos, purgeRepoMirror, resetRepoSync } from "./data/mirror/index.ts";
 export { SHADOWED_TABLES } from "./db/scoped.ts";
@@ -93,7 +93,7 @@ export async function purgeRepo(db: Db, input: string): Promise<{ items: number;
 }
 
 export type RepoRow = {
-  name: string; owner: string; tracked: number; pipeline: number; open_prs: number | null; open_issues: number | null; rows: number; synced_at: string | null;
+  name: string; owner: string; tracked: number; on: number; open_prs: number | null; open_issues: number | null; rows: number; synced_at: string | null;
 };
 
 // Every known repo, tracked first.
@@ -102,10 +102,10 @@ export async function listAll(db: Db): Promise<RepoRow[]> {
   const rows = new Map<string, RepoRow>();
   for (const r of repos.values()) {
     const t = tracked.get(r.name);
-    rows.set(r.name, { name: r.name, owner: r.owner, tracked: t ? 1 : 0, pipeline: t?.pipeline ? 1 : 0, open_prs: r.open_prs, open_issues: r.open_issues, rows: counts.get(r.name) ?? 0, synced_at: r.synced_at });
+    rows.set(r.name, { name: r.name, owner: r.owner, tracked: t ? 1 : 0, on: t?.on ? 1 : 0, open_prs: r.open_prs, open_issues: r.open_issues, rows: counts.get(r.name) ?? 0, synced_at: r.synced_at });
   }
   // A tracked repo without a `repos` row belongs to the default owner.
-  for (const t of tracked.values()) if (!rows.has(t.name)) rows.set(t.name, { name: t.name, owner: DEFAULT_OWNER, tracked: 1, pipeline: t.pipeline ? 1 : 0, open_prs: null, open_issues: null, rows: counts.get(t.name) ?? 0, synced_at: null });
+  for (const t of tracked.values()) if (!rows.has(t.name)) rows.set(t.name, { name: t.name, owner: DEFAULT_OWNER, tracked: 1, on: t.on ? 1 : 0, open_prs: null, open_issues: null, rows: counts.get(t.name) ?? 0, synced_at: null });
   return [...rows.values()].sort((a, b) => b.tracked - a.tracked || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
@@ -116,9 +116,9 @@ export async function scopeToTracked(db: Db): Promise<void> {
 
 async function list(): Promise<void> {
   const db = await openDb();
-  console.log(`${"repo".padEnd(28)} ${"tracked".padEnd(7)} ${"pipeline".padEnd(8)} ${"open PRs".padStart(8)} ${"open iss".padStart(8)} ${"mirrored".padStart(8)}  synced_at`);
+  console.log(`${"repo".padEnd(28)} ${"tracked".padEnd(7)} ${"switch".padEnd(8)} ${"open PRs".padStart(8)} ${"open iss".padStart(8)} ${"mirrored".padStart(8)}  synced_at`);
   for (const r of await listAll(db)) {
-    console.log(`${r.name.padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${(r.tracked ? (r.pipeline ? "on" : "off") : "-").padEnd(8)} ${String(r.open_prs ?? "-").padStart(8)} ${String(r.open_issues ?? "-").padStart(8)} ${String(r.rows).padStart(8)}  ${r.synced_at ?? "-"}`);
+    console.log(`${r.name.padEnd(28)} ${(r.tracked ? "yes" : "-").padEnd(7)} ${(r.tracked ? (r.on ? "on" : "off") : "-").padEnd(8)} ${String(r.open_prs ?? "-").padStart(8)} ${String(r.open_issues ?? "-").padStart(8)} ${String(r.rows).padStart(8)}  ${r.synced_at ?? "-"}`);
   }
 }
 
@@ -146,15 +146,22 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     const name = need(a, "untrack <name>");
     console.log(await untrackRepo(await openDb(), "cli", name) ? `untracked ${name}; its rows stay in the mirror (repos purge ${name} deletes them)` : `${name} was not tracked`);
   },
-  pipeline: async (a) => {
-    const usage = "pipeline <name> on|off";
+  // On: AutoCraft does everything the workflow does in the repo; off: it syncs and reads only.
+  switch: async (a) => {
+    const usage = "switch <name> [on|off]";
     const name = need(a, usage);
+    if (a[1] === undefined) {
+      const s = (await loadRepoSwitches(await openDb(), [name])).get(name);
+      if (!s) { console.error(`${name} is not tracked`); process.exit(1); }
+      console.log(`${name}: ${s.on ? "on" : "off"}${s.by ? ` (${s.by}, ${s.at})` : ""}`);
+      return;
+    }
     if (a[1] !== "on" && a[1] !== "off") { need([], usage); return; }
     try {
       const on = a[1] === "on";
-      console.log((await setPipelineFlags(await openDb(), [{ repo: name, on }], "cli")).changed.length ? `${name}: pipeline ${a[1]}` : `${name}: pipeline was already ${a[1]}`);
+      console.log((await setRepoSwitches(await openDb(), [{ repo: name, on }], "cli")).changed.length ? `${name}: ${a[1]}` : `${name}: already ${a[1]}`);
     } catch (e) {
-      if (!(e instanceof PipelineFlagError)) throw e;
+      if (!(e instanceof RepoSwitchError)) throw e;
       console.error(e.message);
       process.exit(1);
     }
@@ -202,7 +209,7 @@ export const commands = {
     },
   },
   repos: {
-    summary: "tracked repos: list | track <name> | untrack <name> | pipeline <name> on|off | test-repo <name> on|off | purge <name>",
+    summary: "tracked repos: list | track <name> | untrack <name> | switch <name> [on|off] | test-repo <name> on|off | purge <name>",
     run: async (args: string[]) => {
       const f = args[0] ? sub[args[0]] : undefined;
       if (!f) {

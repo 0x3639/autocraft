@@ -7,7 +7,6 @@ import { onSettingsWrite } from "../../db/handle.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
-import { loadStepApprovals } from "./approvals.ts";
 import { loadStageLimits } from "./limits.ts";
 import { loadTrackedRepos } from "./repos.ts";
 import { loadTrips } from "./trips.ts";
@@ -361,11 +360,10 @@ export async function readConfig(db: Db, keys: readonly string[]): Promise<Confi
   return map ? makeConfig((k) => map.get(k) ?? undefined) : await freshConfig(db, keys);
 }
 
-/** All settings rows, tracked repos, step approvals, active trips and limits. */
+/** All settings rows, tracked repos with their switches, active trips and limits. */
 export async function loadControl(db: Db): Promise<ControlSnapshot> {
-  // Approvals of untracked repos come along too (their rows survive untracking); callers look them up by tracked name.
-  const [settings, tracked, trips, limits, approvals] = await db.together(() => Promise.all([readSettingsSnapshot(db), loadTrackedRepos(db), loadTrips(db, { active: true }), loadStageLimits(db), loadStepApprovals(db, "all")]));
-  return { settings, tracked, approvals, trips, limits };
+  const [settings, tracked, trips, limits] = await db.together(() => Promise.all([readSettingsSnapshot(db), loadTrackedRepos(db), loadTrips(db, { active: true }), loadStageLimits(db)]));
+  return { settings, tracked, trips, limits };
 }
 
 /** Bypasses the snapshot, for the checks that guard a GitHub write; `keys` are stored keys (repo keys as `<name>:<repo>`). */

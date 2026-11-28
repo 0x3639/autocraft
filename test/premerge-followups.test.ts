@@ -14,7 +14,7 @@ const kinds = async (w: World) => (await w.prPlan(1)).actions.map((a) => (a.kind
 const fixRound = async (w: World) => (await kinds(w)).includes("fixup:premerge");
 
 async function approvedWith(blocking?: { class: "regression" | null; why: string }): Promise<World> {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await w.db.run(w.db.k.deleteFrom("main.premerge_reviews"));
   await run(w, "merge");
   await w.premerge(1, "defect", true, "off by one", blocking);
@@ -127,7 +127,7 @@ const BLOCKING_FIX: Fix = { file: "src/io.rs", change: "check the bound", title:
 async function approvedReview(o: { head?: string; verdict: "take-fix" | "hold"; fixes?: Fix[]; hold?: string; blockedBy?: string[]; w?: World }): Promise<World> {
   let w = o.w;
   if (!w) {
-    w = await unstarted(false);
+    w = await unstarted();
     await run(w, "review and merge");
     await settle(w);
   }
@@ -260,7 +260,7 @@ test("the posted review of an approved PR tells the fixes made before the merge 
 });
 
 test("an approved PR with a carried pre-merge review files the review's code-incomplete claim that no fix covers, and not the one our fix-up made", async () => {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await run(w, "fix-up");
   await settle(w);
   // The review at sha1: one claim names no fix; the other's fix is the review's own fix, which our fix-up makes before the approval.

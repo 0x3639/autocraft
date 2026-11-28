@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { mock, test } from "node:test";
-import { setCommentApproval } from "../src/act/approval.ts";
 import { CLI_BY } from "../src/core/gates.ts";
 import { loadPrFacts } from "../src/core/facts.ts";
 import { decidePr } from "../src/core/decide.ts";
@@ -19,6 +18,7 @@ import { commentOn, createIssue, ghComment, postReview, type Writer } from "../s
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import * as kx from "../src/db/kx.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "unsent-comment-"));
@@ -32,7 +32,7 @@ test("a conflict ask whose token mint failed is asked again after the backoff, n
     const db = await connectDb(join(dir, "t.db"));
     const iso = (ms: number) => new Date(ms).toISOString();
     await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: iso(T0 - 60 * MIN), pipeline: 1 }));
-    await setCommentApproval(db, "op", "app", true);
+    await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
     await setGithubIdentity(db, "op", "app");
     // A contributor's PR from a fork we can't push to, taken by the review, that conflicts with main.
     await db.run(db.k.insertInto("items").values({ repo: "app", number: 1, kind: "pr", state: "OPEN", title: "Fix a thing", author: "someone", additions: 5, deletions: 0, head_oid: HEAD, head_ref: "fix", head_repo: "contrib/app", base_ref: "main", maintainer_can_modify: 0, mergeable: "CONFLICTING", created_at: iso(T0 - 60 * MIN), updated_at: iso(T0 - 60 * MIN) }));

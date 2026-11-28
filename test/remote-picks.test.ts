@@ -553,8 +553,9 @@ describe("picks and Manual only", async () => {
     await clear();
   });
 
-  test("a repo's Fix red main approval makes its main-fix calls the approver's: their runner takes them outside its repos, others pass them over", async () => {
+  test("a repo's Fix red main approval, while the repo is on, makes its main-fix calls the approver's: their runner takes them outside its repos, others pass them over", async () => {
     await setUserRepos(db, "alice", ["deckcraft"]);
+    await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 1 }).where("name", "=", "photocraft"));
     const call = await q({ items: [], promptId: "mainfix.classify" });
     await db.run(db.k.updateTable("remote_calls").set({ repo: "photocraft" }).where("id", "=", call));
     dropQueueCache(db);
@@ -565,6 +566,7 @@ describe("picks and Manual only", async () => {
     assert.equal(await leased("alice"), call, "her runner takes it outside her repos");
     await setMainFixApproval(db, "alice", "photocraft", false);
     await setUserRepos(db, "alice", []);
+    await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 0 }).where("name", "=", "photocraft"));
     await clear();
   });
 

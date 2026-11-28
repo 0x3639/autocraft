@@ -2,7 +2,7 @@
 
 import type { Refusal, WaitCode } from "./codes.ts";
 
-/** A repo step approval (control StepApproval). */
+/** Who switched a repo on, and when (control SwitchedOn). */
 export type MayApproval = { by: string; at: string };
 /** A live workflow as src/core/may.ts reads it (its WorkflowGate). */
 export type MayWorkflow = {
@@ -172,6 +172,8 @@ export type PrFacts = {
   refreshAt?: number;
   /** The global pipeline switch. decide() ignores it; gates() applies it to the pipeline's own writes. */
   pipelineOn: boolean;
+  /** The repo's switch: while it is off gates() refuses every action, whoever asks, and the item waits for it (decide.ts REPO_OFF). */
+  repoOn: boolean;
   /** The push stages that stopped themselves on this item's repo (circuit breaker), by stage name (fixup, cifix, implement, merge): the reason. gates() refuses their writes. */
   tripped?: Partial<Record<"fixup" | "cifix" | "implement" | "merge", string>>;
   /** A push of ours made the required checks at this head go red: CI fix works on it ahead of other work, even before a review of this head. */
@@ -236,7 +238,6 @@ export type PrFacts = {
   /** The score of its live workflow (weight, then age), else the rank score; null when unranked. Lanes order by it, highest first, then by number. */
   score: number | null;
   repoFacts: {
-    commentApproved: boolean; ciApproved: boolean;
     /** The repo has no CI at all. */
     noCi: boolean;
     /** While the repo's next batch waits out the publish backoff (src/merge/batch-store.ts publishBackoffMs): when it ends (ms). */
@@ -383,11 +384,11 @@ export type PrFacts = {
   /** The note when live review reads failed several times in a row. */
   gateFailureNote: string | null;
   /**
-   * What the merge and push approval checks (src/core/may.ts) read: the repo's merge and push approvals, the live workflow's
+   * What the merge and push approval checks (src/core/may.ts) read: who switched the repo on (null while it is off), the live workflow's
    * approval inputs, how the latest workflow ended when none is live, and every push we made to the PR. The only place the facts
-   * hold the repo's merge and push approvals, so no rule can read them past a person's approval.
+   * hold the switch as an approval of merges and pushes, so no rule can read it past a person's approval.
    */
-  may: { repoMerge: MayApproval | null; repoPush: MayApproval | null; workflow: MayWorkflow | null; ended: EndedWorkflow | null; pushes: { from: string; to: string }[]; /** The head is a commit we pushed to a branch of our own, or our later pushes on top of one. */ ownHead: boolean; /** Who asked for the queued fix-up of the current head. */ fixupBy: string | null };
+  may: { repoOn: MayApproval | null; workflow: MayWorkflow | null; ended: EndedWorkflow | null; pushes: { from: string; to: string }[]; /** The head is a commit we pushed to a branch of our own, or our later pushes on top of one. */ ownHead: boolean; /** Who asked for the queued fix-up of the current head. */ fixupBy: string | null };
   /** For a PR outside the pipeline's scope (no other review facts are loaded): what its stored rows say, enough for the Work page to name the step it waits on. */
   outside?: { review: string | null; verify: string | null; ci: string | null };
 };
@@ -433,12 +434,12 @@ export type ItemFacts = {
   /** The global pipeline switch. decideItem ignores it; gates() applies it to the pipeline's own writes. */
   pipelineOn: boolean;
   /** As on PrFacts. */
+  repoOn: boolean;
+  /** As on PrFacts. */
   tripped?: Partial<Record<"fixup" | "cifix" | "implement" | "merge", string>>;
   /** A live implementation of the issue (src/implement/types.ts LIVE_STATES), or the item is our own fix PR. */
   inFlight?: boolean;
   assignment: AssignFacts;
-  /** The repo's approvals for the writes below (decideItem does not apply them: gates() does). */
-  repoFacts: { labelsApproved: boolean; commentApproved: boolean };
   /** As on PrFacts. */
   workflow?: WorkflowFact | null;
   /** As on PrFacts. */

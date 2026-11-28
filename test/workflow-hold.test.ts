@@ -33,7 +33,7 @@ const settle = async (w: World) => {
 };
 const tick = () => new Promise((r) => setTimeout(r, 5));
 async function fresh(): Promise<World> {
-  const w = current = await (await (await (await world()).repo(["merge", "push"])).acting(MAINT)).acting(OTHER);
+  const w = current = await (await (await (await world()).repo()).acting(MAINT)).acting(OTHER);
   return await (await (await w.pr(1, { label: "feature" })).verified(1)).premerge(1, "clean");
 }
 const legs = async (w: World, number = 1) => await w.rows(`SELECT state, "by", head, reason FROM preapprovals WHERE number = ${number} ORDER BY id`);

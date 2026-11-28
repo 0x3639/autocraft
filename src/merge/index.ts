@@ -294,7 +294,7 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
       log(`  ${refOf(e)}: new comments or reviews since the final review; not merged, it is reviewed again first`);
       continue;
     }
-    const ag = await guardRepo(db, repo, "merge", by, undefined, { members: [may] });
+    const ag = await guardRepo(db, repo, "merge", by);
     if ("refused" in ag) log(`  ${refOf(e)}: not assigned: ${ag.refused}`);
     else await claimForWork(w, ag, d.querier, repo, e.number, "pr", () => pipelineMe(log), { run: runId }, log);
     const method = methodOf(info);

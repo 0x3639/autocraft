@@ -32,7 +32,7 @@ const pushes = (f: PrFacts, a: Action): boolean => {
 /** Why nobody's approval covers a merge at the head; null when one does. */
 function mergeUncovered(w: PrRows): string | null {
   const wf = w.workflow, head = headOf(w);
-  if (!wf) return w.ended !== null ? `it ended ${w.ended}` : w.duplicates && w.ghState === "OPEN" ? "a duplicate" : w.approvals.merge ? null : "the repo does not approve merges";
+  if (!wf) return w.ended !== null ? `it ended ${w.ended}` : w.duplicates && w.ghState === "OPEN" ? "a duplicate" : w.pipelineRepo ? null : "the repo is off";
   if (wf.state === "blocked") return "the workflow is blocked";
   if (!wf.approvedBy) return "nobody approved the merge";
   const leg = w.legs.find((l) => l.workflow === wf.id);
@@ -47,7 +47,7 @@ function pushUncovered(w: PrRows, a: Action): string | null {
   const wf = w.workflow;
   if (wf && w.standing && w.standing.work !== "yes") return `the standing of whom it acts for is ${w.standing.work}`;
   if (a.params?.source === "operator") return w.request?.from === headOf(w) ? null : "nobody asked for a fix-up of the head";
-  if (!wf) return w.ended !== null ? `it ended ${w.ended}` : w.approvals.push ? null : "the repo does not approve pushes";
+  if (!wf) return w.ended !== null ? `it ended ${w.ended}` : w.pipelineRepo ? null : "the repo is off";
   return wf.entry !== "review" || wf.approvedBy ? null : "a review nobody approved anything after";
 }
 
@@ -119,12 +119,12 @@ function safety({ w, f, p }: Case): Violation[] {
     need("batch", f.batch === null, "single merge of a batch member");
     need("ci", f.ci === "success", "merge with CI not green");
   }
-  // A person's approval stands whatever the repo's step approvals are: the plan and its gates are the same with all of them on and off.
+  // A person's approval does not reach past the repo's switch: with the repo off, no action of a started PR passes the gates but the end
+  // of an implementation attempt, which writes nothing.
   if (w.workflow) {
-    const all = (on: boolean): PrRows => ({ ...w, approvals: { ...w.approvals, merge: on, push: on, fixissue: on } });
-    const view = (v: PrRows): string => { const g = factsOf(v), q = decidePr(g); return JSON.stringify({ ...q, actions: q.actions.map((a) => [label(a), gates(g, wantOf(a), "pipeline") === null]) }); };
-    const on = view(all(true)), off = view(all(false));
-    need("person-approval", on === off, `with the repo's approvals ${on}\n  without them ${off}`);
+    const g = factsOf({ ...w, pipelineRepo: false });
+    const passing = decidePr(g).actions.filter((a) => a.kind !== "implement" && gates(g, wantOf(a), "pipeline") === null).map(label);
+    need("person-approval", passing.length === 0, `with the repo off ${passing.join(", ")} pass the gates`);
   }
   // The leg of an approved PR waits while the defects' fix-up can be made: the plan makes it, or says what comes first. The defects
   // were found at the review's head; a head that moved past it is read first (a review, or the carry of our checked pushes).
@@ -196,9 +196,11 @@ function checkItem(f: ItemFacts): void {
   if (f.held === "backlog") assert.deepEqual(writes, [], "write for an item held by Backlog");
   // A closed item has only its close left.
   if (!f.open) assert.ok(p.actions.every((a) => a.kind === "act"), "action for a closed item other than its close");
-  // A person's command is the approval of the implementation or the close, whatever the repo approves.
-  const bare: ItemFacts = { ...f, repoFacts: { labelsApproved: false, commentApproved: false } };
-  for (const a of decideItem(bare).actions) if (["implement", "act"].includes(a.kind) && f.pipelineOn) assert.equal(gates(bare, wantOf(a), "pipeline"), null, `${label(a)} needs a repo approval`);
+  // A person's command is the approval of the implementation or the close: with the repo on it needs nothing more, and with the repo off
+  // nothing passes but the end of an implementation attempt.
+  const on: ItemFacts = { ...f, repoOn: true }, off: ItemFacts = { ...f, repoOn: false };
+  for (const a of decideItem(on).actions) if (["implement", "act"].includes(a.kind) && f.pipelineOn) assert.equal(gates(on, wantOf(a), "pipeline"), null, `${label(a)} needs more than the repo's switch`);
+  for (const a of decideItem(off).actions) if (a.kind !== "implement") assert.ok(gates(off, wantOf(a), "pipeline"), `${label(a)} passes the gates with the repo off`);
   if (!f.pipelineOn) for (const a of p.actions) assert.ok(gates(f, wantOf(a), "pipeline"), `${label(a)} passes the gates with the pipeline off`);
   for (const a of writes) if (a.kind === "implement") assert.equal(f.kind, "issue", "implement for a PR");
   // A blocked item runs no implementation, but the end of its attempt.
@@ -258,7 +260,7 @@ test("a green PR that its approver handed over breaks no rule, and every excepti
 test("the CI fix lane takes the asks and the notes of a fix it gave up", async () => {
   const failed = (n: number): PrRows["patches"] => ({ fixups: [], conflicts: [], pushes: [], cifixes: Array.from({ length: n }, (_, i) => ({ id: i, repo: "app", number: 1, createdAt: "2026-11-04T09:30:00.000Z", reason: null, attempt: 1, head: i < 2 ? "c0" : "old", toHead: null, kind: "code" as const, state: "failed", files: [], taskId: null, lintTask: null, runs: null })) });
   const red = { legs: [], checks: { head: "c0", overall: "failure" as const, approvedRuns: false } };
-  for (const [action, w] of [["cifix:ask", greenRows({ ...red, patches: failed(2), workflow: startedAs("fixup", { approvedBy: null }) })], ["cifix:capped", greenRows({ ...red, patches: failed(4), approvals: { merge: true, push: true, comment: false, ci: true, fixissue: true } })]] as const) {
+  for (const [action, w] of [["cifix:ask", greenRows({ ...red, patches: failed(2), workflow: startedAs("fixup", { approvedBy: null }) })], ["cifix:capped", greenRows({ ...red, patches: failed(4) })]] as const) {
     const c = caseOf(w);
     assert.deepEqual(c.p.actions.filter(isWork).map(label), [action]);
     assert.equal(await taken(c), "cifix", action);

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { addTrackedRepo, setPipelineFlags } from "../src/data/control/index.ts";
+import { addTrackedRepo, setRepoSwitches } from "../src/data/control/index.ts";
 import * as api from "../src/dash/api/prompts.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { HttpError } from "../src/dash/server/util.ts";
@@ -17,7 +17,7 @@ import { SCRATCH } from "./scratch.ts";
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "prompts-api-")), "t.db"));
 for (const name of ["appa", "appb"]) await addTrackedRepo(db, { name, by: "op" });
-await setPipelineFlags(db, [{ repo: "appa", on: true }, { repo: "appb", on: true }], "op");
+await setRepoSwitches(db, [{ repo: "appa", on: true }, { repo: "appb", on: true }], "op");
 
 const maintainer = (login: string, writes: string[]): User => ({ login, role: "maintainer", canWrite: async (r) => writes.includes(r), canRead: async () => true });
 const req = (user: User, o: Partial<Req> = {}): Req => ({ method: "GET", path: "/api", params: {}, query: new URLSearchParams(), form: new URLSearchParams(), user, csrf: "", nonce: "", ...o });

@@ -1,10 +1,11 @@
-// reads: workflow.item_workflows, workflow.item_runners (and through workflow.worksOnPr implement.implementations), mirror.items, access.mcp_tokens, access.access, control.repo_step_approvals
+// reads: workflow.item_workflows, workflow.item_runners (and through workflow.worksOnPr implement.implementations), mirror.items, access.mcp_tokens, access.access, control.tracked_repos, control.repo_step_approvals
 // The conditions that must hold at the instant of the lease, under the login's lock, so they cannot be loaded beforehand.
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
+import { MAINFIX_APPROVAL_STEP } from "../control/index.ts";
 import { endedByMerge, LIVE_STATES, MERGE_WAYS, MERGED_WORK_MS, worksOnPr } from "../workflow/fragments.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { IDLE_FRESH_MS, INTERACTIVE_PROMPTS, TAKEABLE_BOUND_PROMPTS, LIVE_LEASE_MS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
@@ -15,7 +16,7 @@ import { unlease } from "./calls-unlease.ts";
 /** The step of the post-merge review: its calls (the review and the calls it makes, a reference check say) are work of the workflow that merged their PR (endedByMerge), also once it ended. */
 export const POSTMERGE_STEP = "postmerge";
 
-/** The step of Fix red main: its calls name no item and are the work of who approved Fix red main on the call's repo (repo_step_approvals, step `mainfix`). */
+/** The step of Fix red main: its calls name no item and are the work of who approved Fix red main on the call's repo (repo_step_approvals, step `mainfix`), while the repo is on. */
 export const MAINFIX_STEP = "main-fix";
 
 /**
@@ -85,7 +86,8 @@ export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: stri
   const fixApproved = w.and([
     w(o.stepRef, "=", MAINFIX_STEP),
     w.not(w.exists(items())),
-    w.exists(schemaEb(w).selectFrom("main.repo_step_approvals as fa").select(one).where("fa.repo", "=", ref<string>(o.repoRef)).where("fa.step", "=", "mainfix").where(ciEq(db, "fa.by", w.val(login)))),
+    w.exists(schemaEb(w).selectFrom("main.repo_step_approvals as fa").select(one).where("fa.repo", "=", ref<string>(o.repoRef)).where("fa.step", "=", MAINFIX_APPROVAL_STEP).where(ciEq(db, "fa.by", w.val(login)))),
+    w.exists(schemaEb(w).selectFrom("main.tracked_repos as fo").select(one).where("fo.name", "=", ref<string>(o.repoRef)).where("fo.pipeline", "=", 1)),
   ]);
   return w.or([itemsOwned, fixApproved]);
 }
