@@ -24,6 +24,23 @@ export async function markCancelQueued(db: Db, where: { ids?: number[]; pipeline
     .returning(["id", "resumes", "step"]));
 }
 
+/**
+ * Ends queued jobs that never started (`resumes` 0), each with its reason as the summary; a job that started or resumed meanwhile is
+ * untouched. One statement per 500 rows.
+ */
+export async function markEndedUnstarted(db: Db, rows: { id: number; reason: string }[], by: string): Promise<{ id: number; step: string }[]> {
+  if (!rows.length) return [];
+  const q = queryDb(db);
+  const t = nowIso();
+  const out: { id: number; step: string }[] = [];
+  for (const part of kx.batches(rows)) {
+    out.push(...await q.all(q.k.updateTable("jobs").set({ state: "cancelled", ended_at: t, cancel_requested_at: t, cancel_requested_by: by, summary: kx.caseOf("id", part.map((r) => [r.id, r.reason] as const)) })
+      .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued").where("resumes", "=", 0)
+      .returning(["id", "step"])));
+  }
+  return out;
+}
+
 /** The running branch; `coalesce` keeps the first requester. */
 export async function markCancelRequested(db: Db, ids: number[], by: string): Promise<number> {
   if (!ids.length) return 0;
