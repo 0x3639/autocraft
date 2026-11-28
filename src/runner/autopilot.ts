@@ -138,6 +138,8 @@ export type Lane = {
   topics?: string[];
   /** Input that no topic reports, e.g. the room under a daily limit. */
   extra?: (db: Db) => Promise<string>;
+  /** Input of one repo that no topic reports: part of that repo's jobs' fingerprints only, so it does not run other repos' idle jobs again. */
+  repoExtra?: (db: Db, repo: string) => Promise<string>;
   /** Least time between two of the lane's jobs: for cheap recomputes whose input moves in bursts (a sync writes in several transactions) and that no stage waits on. */
   minGapMs?: number;
   detect: (db: Db, ctx: PlanCtx) => Promise<Candidate[]>;
@@ -250,8 +252,8 @@ async function servable(db: Db, ctx: PlanCtx, kind: ActionKind, step: string, fr
 }
 
 /** The Act step's closes and author asks whose last tries failed, with when each is tried again. */
-const actRetries = async (db: Db): Promise<{ id: number; failures: number; at: number }[]> =>
-  (await loadActionRetries(db, [...CLOSE_KINDS, "ask-author"])).map((r) => ({ id: r.id, failures: r.attempts, at: rowRetryAt(r.attempts, r.updatedAt) }));
+const actRetries = async (db: Db): Promise<{ id: number; repo: string; failures: number; at: number }[]> =>
+  (await loadActionRetries(db, [...CLOSE_KINDS, "ask-author"])).map((r) => ({ id: r.id, repo: r.repo, failures: r.attempts, at: rowRetryAt(r.attempts, r.updatedAt) }));
 
 /** The round-robin cursor of a lane: the repo its last job took. */
 const cursorOf = async (db: Db, ctx: PlanCtx, name: "review" | "verify"): Promise<string | null> =>
@@ -346,13 +348,14 @@ type FpRecord = { job: number | null; fp: string };
  * PR (`prSig`: prSigOf its facts) in place of the counters, so an idle item job runs again when its PR changed, not when any item did.
  * A repo job proposed for its due items (Candidate.refs) reads those PRs the same way (`refsSig`: refsSigOf them).
  */
-export async function fingerprintOf(db: Db, lane: Pick<Lane, "topics" | "extra">, step: string, params: Params, seqs?: Record<string, number>, prSig?: string, refsSig?: string): Promise<string> {
+export async function fingerprintOf(db: Db, lane: Pick<Lane, "topics" | "extra" | "repoExtra">, step: string, params: Params, seqs?: Record<string, number>, prSig?: string, refsSig?: string): Promise<string> {
   const repo = typeof params.repo === "string" ? params.repo : "";
-  if (prSig !== undefined && lanePrOf(params) !== null) return [step, repo, `#${lanePrOf(params)}`, prSig, await extraOf(db, lane.extra), await takersOf(db)].join("|");
-  if (refsSig !== undefined && lanePrOf(params) === null) return [step, repo, `refs:${refsSig}`, await extraOf(db, lane.extra), await takersOf(db)].join("|");
+  const extra = async (): Promise<string> => [await extraOf(db, lane.extra), repo && lane.repoExtra ? await lane.repoExtra(db, repo) : ""].filter(Boolean).join("|");
+  if (prSig !== undefined && lanePrOf(params) !== null) return [step, repo, `#${lanePrOf(params)}`, prSig, await extra(), await takersOf(db)].join("|");
+  if (refsSig !== undefined && lanePrOf(params) === null) return [step, repo, `refs:${refsSig}`, await extra(), await takersOf(db)].join("|");
   if (seqs === undefined) seqs = await db.seqs();
   const topics = lane.topics ?? INPUT_TOPICS;
-  return [step, repo, ...topics.map((t) => seqs[t] ?? 0), await extraOf(db, lane.extra), await takersOf(db)].join("|");
+  return [step, repo, ...topics.map((t) => seqs[t] ?? 0), await extra(), await takersOf(db)].join("|");
 }
 
 /** A digest of the due items of a repo job and of each one's facts (`sigOf`: prSigOf, undefined for an item without facts). */
@@ -654,9 +657,13 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     scope: "cards",
     // Queued card presses: the drain runs when the first press fits under the daily limit, so the room (and the limit) is part of the input.
     extra: async (db) => {
-      const [h, { sig: held }, limit, retries] = await db.together(() => Promise.all([queueHead(db), heldDue(db), actLimit(db), actRetries(db)]));
-      const now = Date.now(), due = retries.filter((r) => r.at <= now).map((r) => `${r.id}:${r.failures}`).join(",");
-      return [h ? `queue:${h.fits ? 1 : 0}:${limit ?? "n"}` : "", held ? `${held}:${limit ?? "n"}` : "", due ? `retry:${due}` : ""].filter(Boolean).join("|");
+      const [h, { sig: held }, limit] = await db.together(() => Promise.all([queueHead(db), heldDue(db), actLimit(db)]));
+      return [h ? `queue:${h.fits ? 1 : 0}:${limit ?? "n"}` : "", held ? `${held}:${limit ?? "n"}` : ""].filter(Boolean).join("|");
+    },
+    // A repo's due retries run that repo's idle Act job again, not the other repos'.
+    repoExtra: async (db, repo) => {
+      const now = Date.now(), due = (await actRetries(db)).filter((r) => r.repo === repo && r.at <= now).map((r) => `${r.id}:${r.failures}`).join(",");
+      return due ? `retry:${due}` : "";
     },
     detect: async (db, ctx) => {
       // Repos in the order of their best close: workflow weight, then repos that Act served least recently (so one busy repo does not keep the shared daily limit), then the oldest command.
