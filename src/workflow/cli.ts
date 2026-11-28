@@ -4,7 +4,7 @@ import { loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts
 import { listWorkflows } from "../data/workflow/index.ts";
 import { openDb } from "../db/open.ts";
 import { findAutoStops } from "./auto-stop.ts";
-import { notPostedLines } from "./waits.ts";
+import { legWaits, notPostedLines } from "./waits.ts";
 import { queuedOfItems } from "../runner/why-queued.ts";
 
 const USAGE = "usage: workflow status [repo] | workflow auto-stops [repo]";
@@ -19,11 +19,13 @@ async function status(repo: string | undefined): Promise<void> {
     if (!repo && !mine.length) continue;
     console.log(`${r}: ${mine.length} live workflow${mine.length === 1 ? "" : "s"}`);
     if (!repo) continue;
-    const [unposted, queued] = await Promise.all([notPostedLines(db, mine), queuedOfItems(db, mine, { shown: true })]);
+    const [unposted, queued, waits] = await Promise.all([notPostedLines(db, mine), queuedOfItems(db, mine, { shown: true }), legWaits(db, mine)]);
     for (const w of mine) {
       const approved = w.approvedBy ? `approved by ${w.approvedBy}` : "not approved";
       const blocker = w.blocker ? `, blocker ${w.blocker}` : "";
       console.log(`  #${w.number} ${w.kind} entry ${w.entry} ${w.state} weight ${w.weight}, started by ${w.startedBy}, ${approved}${blocker}`);
+      const wait = waits.get(w.id);
+      if (wait) console.log(`    ${wait}`);
       const notPosted = unposted.get(w.id);
       if (notPosted) console.log(`    ${notPosted}`);
       for (const q of queued.get(`${w.repo}#${w.number}`) ?? []) console.log(`    queued ${q.kind} ${q.id} (${q.title})${q.why ? `: ${q.why}` : ""}`);

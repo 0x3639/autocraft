@@ -140,17 +140,17 @@ describe("the stored row of a plan whose work is refused", () => {
   test("it keeps each refusal's code and waits on what ends the first", () => {
     assert.deepEqual(rowOf({}), { actions: [["merge", null]], wait: [null, null, null] });
     assert.deepEqual(rowOf({ repoOn: false }), { actions: [["merge", "repo-off"]], wait: ["a maintainer to start it, or automatic work to be switched on for the repo", "person", "repo-off"] });
-    assert.deepEqual(rowOf({ tripped: { merge: "main is red" } }), { actions: [["merge", "breaker"]], wait: ["the circuit breaker of merge to be resumed", "person", "breaker"] });
+    assert.deepEqual(rowOf({ tripped: { merge: "main is red" } }), { actions: [["merge", "breaker"]], wait: ["the circuit breaker of merge to be resumed (main is red)", "person", "breaker"] });
   });
 
-  test("a label or a review comment that is refused leaves the wait as it is, and other work that may run ends it", () => {
+  test("a label or a review comment that is refused leaves the wait as it is, and triage beside the path to merge leaves it too", () => {
     const post = { post: { postable: true, posted: null }, repoOn: false };
     const ci = rowOf({ ...post, ci: "pending" });
     assert.deepEqual(ci.actions, [["post-review", "repo-off"]]);
     assert.equal(ci.wait[2], "ci");
     const label = { repoOn: false, labels: { existing: [] } };
     assert.deepEqual(rowOf({ ci: "pending" }, label).wait[2], "ci");
-    assert.deepEqual(rowOf({ tripped: { merge: "x" } }, { labels: { existing: [] }, embeddedHash: null }).wait, [null, null, null], "the item is labelled and embedded first");
+    assert.deepEqual(rowOf({ tripped: { merge: "x" } }, { labels: { existing: [] }, embeddedHash: null }).wait, ["the circuit breaker of merge to be resumed (x)", "person", "breaker"], "labelling and embedding move no step of the merge");
     const issue = decideItem(itemFacts({ ...label, openPr: { number: 4, closes: true } as never }));
     assert.deepEqual([issue.actions.map((a) => [a.kind, a.permission?.ok]), issue.waitCode], [[["label", false]], "open-pr"]);
   });

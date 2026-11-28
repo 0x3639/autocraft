@@ -346,3 +346,20 @@ export async function saveReviewPosts(db: Db, rows: PostSave[]): Promise<void> {
     if (edited.size) await kx.updateFrom(db, "main.review_posts", ["repo", "number"], [...edited.values()], ["head_oid", "edited_at", "opus_at", "posted_as"]);
   });
 }
+
+/**
+ * Stores the classes read for defects of stored post-merge reviews: each review's findings are written again only while it is the review
+ * that was read (same `at`), so a newer review keeps its own. Returns how many reviews were written.
+ */
+export async function saveFindingClasses(db: Db, rows: { repo: string; number: number; at: string; findings: Finding[] }[]): Promise<number> {
+  if (!rows.length) return 0;
+  const q = queryDb(db);
+  return await db.write(async () => {
+    let n = 0;
+    for (const r of rows) {
+      const done = await q.run(q.k.updateTable("main.postmerge_reviews").set({ findings: JSON.stringify(r.findings) }).where("repo", "=", r.repo).where("number", "=", r.number).where("at", "=", r.at));
+      n += Number(done.changes);
+    }
+    return n;
+  });
+}

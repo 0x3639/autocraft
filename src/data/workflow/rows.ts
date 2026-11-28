@@ -631,3 +631,29 @@ export async function loadPathEnds(db: Db, rows: { workflowId: number; approvedA
   }
   return out;
 }
+
+/**
+ * The person whose approval each merged PR merged on: of its newest done workflow (its own, or the implement workflow of the issue it was
+ * opened for), the approver, else the person who took it over, else its starter; a PR the automatic merge rule merged with nobody's
+ * answer is left out. Two statements.
+ */
+export async function loadMergeApprovers(db: Db, refs: { repo: string; number: number }[]): Promise<Map<RefKey, string>> {
+  const out = new Map<RefKey, string>();
+  if (!refs.length) return out;
+  const q = queryDb(db);
+  const k = q.k as any;
+  const own = k.selectFrom("main.item_workflows as o").innerJoin(resolveKeys(db, refs, "kk"), (j: any) => j.onRef("kk.repo", "=", "o.repo").onRef("kk.number", "=", "o.number"))
+    .select(["o.repo as repo", "o.number as number", "o.id as wid"]).where("o.state", "=", "done").where("o.kind", "=", "pr");
+  const viaIssue = k.selectFrom(linkRows(db, ["done"], { prs: refs }).as("l")).select(["l.repo as repo", "l.pr as number", "l.wid as wid"]);
+  const rows = await q.all(k.selectFrom(own.unionAll(viaIssue).as("h")).innerJoin("main.item_workflows as w", "w.id", "h.wid")
+    .selectAll("w").select(["h.number as pr"]).orderBy("w.id")) as (WorkflowRow & { pr: number | string })[];
+  // The newest comes last and is the one kept.
+  for (const { pr, ...row } of rows) {
+    const w = workflowOf(row as WorkflowRow);
+    const login = w.approvedBy ?? w.takenBy ?? (w.startedBy === RULE_STARTER ? null : w.startedBy);
+    const key = refKey(w.repo, Number(pr));
+    if (login) out.set(key, login);
+    else out.delete(key);
+  }
+  return out;
+}

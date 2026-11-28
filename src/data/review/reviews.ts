@@ -7,7 +7,7 @@ import { loadOwnLogins } from "../access/index.ts";
 import { listAudit } from "../control/index.ts";
 import { unclearWrite } from "../../github/unsent.ts";
 import { itemHead, openItem } from "../mirror/fragments.ts";
-import { discussionEntries, followupFixLinks, mergeEntryReviews, premergeBase } from "./cross.ts";
+import { discussionEntries, followupFixLinks, mergeEntryReviews, premergeBase, unstartedFollowups } from "./cross.ts";
 import { headRef, headTuples, latestRows, listOf, noKeys, parseHistory, parseReview, pushTo, refKey, reviewSelect, reviewWindow } from "./rows.ts";
 import type { Filing, Finding, Followup, HeadKey, HeadRef, HistoryRow, MirrorEntry, PendingDefect, PostmergeRow, PremergeRow, RefKey, ReviewPost, ReviewRow, ReviewTexts, StoredHistory } from "./types.ts";
 
@@ -168,6 +168,11 @@ export async function loadFollowups(db: Db, keys: KeySource): Promise<Map<RefKey
     .select(kx.cols("postmerge_followups", "f")).orderBy("f.repo").orderBy("f.number").orderBy("f.review_at").orderBy("f.finding"));
   for (const r of rows) pushTo(out, refKey(r.repo, r.number), r as Followup);
   return out;
+}
+
+/** Filed follow-ups whose issue is open and has never had a workflow, oldest review first. 1 statement. */
+export async function loadUnstartedFollowups(db: Db): Promise<Followup[]> {
+  return (await queryDb(db).all(unstartedFollowups(db).orderBy("pf.review_at").orderBy("pf.repo").orderBy("pf.number").orderBy("pf.finding"))) as Followup[];
 }
 
 /** The PRs among `keys` that are the fix PR of a follow-up issue this stage filed (`implementations.pr_number`). 1 statement. */
