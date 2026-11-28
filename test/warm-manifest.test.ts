@@ -301,6 +301,37 @@ test("warm restore onto a non-empty target: one built with this image and Cargo.
   assert.ok(!existsSync(mark));
 });
 
+test("warm restore: a producer's checkout gets old mtimes for unchanged files, and the gate's checkouts only under the version's CI env", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "warm-mtimes-"));
+  const dav = await fakeDav();
+  t.after(() => {
+    dav.server.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  writeFileSync(join(tmp, "verify.pem"), publicKey.export({ type: "spki", format: "pem" }));
+  const commit = "c".repeat(40);
+  await new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } })
+    .publish({ key: "photocraft", repo: "storytold/photocraft", commit, image: "rust:1", rustc: null, envHash: "env-a", checkout: null, trimmed: true, source: makeTree(join(tmp, "src")), signKey: privateKey });
+  const work = join(tmp, "work");
+  for (const f of ["src/crates/a/lib.rs", "src/crates/b/lib.rs", "ext/craft-fonts/fonts.toml"]) {
+    mkdirSync(join(work, f, ".."), { recursive: true });
+    writeFileSync(join(work, f), "x");
+  }
+  writeFileSync(join(work, "warm-changed.json"), JSON.stringify({ commit, files: ["crates/b/lib.rs"], dirs: ["", "crates", "crates/b"] }));
+  const old = (f: string) => statSync(join(work, f)).mtimeMs < Date.parse("2002-01-01");
+  const restore = (target: string, envHash: string) => podPhase("warm-restore", {
+    AUTOCRAFT_POD_WORK: work, AUTOCRAFT_POD_MESSAGE: join(tmp, "message"), AUTOCRAFT_WARM_KEY: "photocraft", AUTOCRAFT_WARM_STORE_URL: dav.url,
+    AUTOCRAFT_WARM_VERIFY_KEYS: join(tmp, "verify.pem"), AUTOCRAFT_WARM_TARGET: join(tmp, target), AUTOCRAFT_WARM_ENV_HASH: envHash,
+  });
+  assert.equal(await restore("t1", "env-b"), 0);
+  assert.ok(old("src/crates/a/lib.rs") && old("src/crates/a"), "an unchanged file and dir are older than any build");
+  assert.ok(!old("src/crates/b/lib.rs"), "a changed file is not");
+  assert.ok(!old("ext/craft-fonts/fonts.toml"), "under another CI env the gate's checkouts count as changed");
+  assert.equal(await restore("t2", "env-a"), 0);
+  assert.ok(old("ext/craft-fonts/fonts.toml"), "under the version's CI env they do not");
+});
+
 test("warm restore: applied files are readable to other uids, and a hard-linked inode with missing bits is fixed", async (t) => {
   const tmp = mkdtempSync(join(tmpdir(), "warm-modes-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -383,4 +414,12 @@ test("warm link reuse: a group-writable or foreign-group file is fetched again, 
   assert.equal(s2.linked, 2, "g+w is refused, the other files are linked");
   assert.equal(statSync(join(next2, "d/f0")).ino, statSync(join(prevRoot, "d/f0")).ino);
   assert.notEqual(statSync(join(next2, "d/f1")).ino, statSync(join(prevRoot, "d/f1")).ino);
+  // A copy source (a node's warm store under a producer's writable target) never shares an inode.
+  const next3 = join(tmp, "next3");
+  const s3 = await applyManifest(manifest, { target: next3 }, fetch, { previous: { ...prev, copy: true } });
+  assert.equal(s3.cloned, 2, "the clean files come from the previous tree");
+  assert.equal(s3.fetched, 1, "the group-writable one is fetched");
+  assert.notEqual(statSync(join(next3, "d/f0")).ino, statSync(join(prevRoot, "d/f0")).ino);
+  assert.equal(readFileSync(join(next3, "d/f0"), "utf8"), "content of clean");
+  assert.equal(statSync(join(next3, "d/f0"), { bigint: true }).mtimeNs, mtimeNs);
 });
