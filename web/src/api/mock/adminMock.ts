@@ -112,7 +112,7 @@ function buildRepos(role: string): TrackedRepo[] {
     const toAdd = Math.round(prs * (0.4 + r() * 0.3));
     const labels = { toAdd, skipped: Math.round(prs * 0.2), conflicts: r() < 0.3 ? Math.floor(r() * 4) : 0 };
     return { name, owner: MOCK_REPO_OWNERS[name] ?? "storytold", tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
-      mainFixing: name === "craft-libs" ? { approved: true, approvedBy: "ochre-fox", approvedAt: iso(3 * D) } : { approved: false, approvedBy: null, approvedAt: null },
+      mainFixing: name === "designcraft" ? { approved: true, approvedBy: "ochre-fox", approvedAt: iso(3 * D) } : { approved: false, approvedBy: null, approvedAt: null },
       buildFeatures: [{ feature: "screenshots" as const, on: name === "photocraft" }, { feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
         { feature: "nightly" as const, on: false }, { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
   });
