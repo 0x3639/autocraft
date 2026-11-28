@@ -155,6 +155,10 @@ async function loadWork(db: Db, refs: { repo: string; number: number }[]): Promi
   return { live, works: new Map(works), held, closing, ownPr };
 }
 
+/** The refusal of a command in a repo that is off, on every surface; on GitHub it is the one reply AutoCraft posts there (src/github/commands.ts). */
+export const repoOffCommandLine = (repo: string): string =>
+  t("AutoCraft is off for {repo}: it syncs and reads there only, and runs no command. A maintainer with write access switches it on.", { repo: slugOf(repo) });
+
 async function loadBatch(db: Db, written: readonly ItemRef[]): Promise<Batch> {
   const repos = await loadTrackedRepos(db);
   const tracked = new Set(repos.keys());
@@ -259,7 +263,7 @@ async function tryOne(db: Db, actor: Actor, via: Surface, input: CommandInput, t
   const no = via === "cli" ? null : await actRefusal(db, actor, repo);
   if (no) return out("refused", await refusalOf(no, actor, repo));
   // A repo that is off takes no command: nothing would run there, so the command is refused where the person gave it.
-  if (!batch.on.has(repo)) return out("refused", t("AutoCraft is off for {repo}: it syncs and reads there only, and runs no command. A maintainer with write access switches it on.", { repo: slugOf(repo) }));
+  if (!batch.on.has(repo)) return out("refused", repoOffCommandLine(repo));
   const login = actor.login!;
   const ref = refText(repo, target.number);
   const key = `${repo}#${target.number}`;

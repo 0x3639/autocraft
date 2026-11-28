@@ -1555,7 +1555,7 @@ export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOp
 async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string) => void): Promise<{ p: Proposal; params: Params }[]> {
   const steps = await loadSteps(), ms = Date.now();
   const untaken = await untakenTest(db, steps);
-  const [loaded, cap, names] = await db.together(() => Promise.all([loadReads(db, ms), stepParallel(db), trackedNames(db), untaken.load?.()]));
+  const [loaded, cap, names, on] = await db.together(() => Promise.all([loadReads(db, ms), stepParallel(db), trackedNames(db), onRepos(db, "all"), untaken.load?.()]));
   const active: Active[] = loaded.inputs.live.map((j) => ({ id: j.id, step: j.step, state: j.state, repo: j.repo, number: j.number, params: j.params }));
   // The jobs accepted here count against the limits of the next ones.
   const reads: Reads = { ...loaded, inputs: { ...loaded.inputs, live: [...loaded.inputs.live] } };
@@ -1568,7 +1568,7 @@ async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string
   // The checks of the requests go out together; a refusal is told when its proposal's turn comes.
   const checks = new Map<Proposal, Promise<Awaited<ReturnType<typeof checkRequest>>>>();
   await db.together(async () => {
-    for (const p of proposals) checks.set(p, checkRequest(db, p.step, p.params, names));
+    for (const p of proposals) checks.set(p, checkRequest(db, p.step, p.params, names, on));
     await Promise.allSettled(checks.values());
   });
   await withPassReads(db, { reads }, async () => {
@@ -1579,7 +1579,7 @@ async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string
       try {
         if (await blocked(p.step, p.params) || (p.gate && await blocked(p.gate.step, p.gate.params))) continue;
         // A failed read of one check fails its whole wave: the check then runs by itself.
-        const { step, params: checked } = await checks.get(p)!.catch((e: unknown) => { if (e instanceof JobError) throw e; return checkRequest(db, p.step, p.params, names); });
+        const { step, params: checked } = await checks.get(p)!.catch((e: unknown) => { if (e instanceof JobError) throw e; return checkRequest(db, p.step, p.params, names, on); });
         let params: Params = checked;
         // The limit is what is left now, so two proposals of one step cannot both carry the whole remainder.
         if (typeof params.limit === "number") {

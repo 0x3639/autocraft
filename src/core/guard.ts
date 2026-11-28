@@ -6,7 +6,7 @@ import { refreshChecks } from "../review/checks.ts";
 import { decidePr } from "./decide.ts";
 import { verifyAllows } from "./rules.ts";
 import { loadPass, loadPrFact } from "./facts.ts";
-import { loadRepoGuards } from "../data/control/index.ts";
+import { loadRepoGuards, loadRepoSwitches } from "../data/control/index.ts";
 import { decideItem } from "./decide-item.ts";
 import { mayRun, repoPermission } from "./authority.ts";
 import { writeOf, type By, type RepoGate, type RepoNeed, type Want } from "./gates.ts";
@@ -176,6 +176,17 @@ export async function guardClaim(db: Db, ref: Ref, action: Want, by: By): Promis
   if (!f) return { refused: `${ref.repo}#${ref.number}: not an open PR the pipeline tracks`, code: "untracked" };
   const may = mayRun({ facts: f, action: asAction(action, f.head) }, by);
   return may.ok ? ({ scope: "repo", need: writeOf(f, action), repo: ref.repo, as: "app" } as unknown as GuardedRepo) : { refused: `${ref.repo}#${ref.number}: ${may.why.text}`, code: may.why.code };
+}
+
+/**
+ * Lets the reply to a GitHub command in a tracked repo that is off through, as the app: the one write AutoCraft makes in a repo that is
+ * off, so a command there is refused where it was given (src/github/commands.ts) and not dropped without a word.
+ */
+export async function guardOffReply(db: Db, repo: string): Promise<GuardedRepo | Refused> {
+  const s = (await loadRepoSwitches(db, [repo])).get(repo);
+  if (!s) return { refused: `${repo}: not a repo AutoCraft tracks`, code: "untracked" };
+  if (s.on) return { refused: `${repo}: AutoCraft is on for it, so its replies go through the repo's own gate`, code: "other" };
+  return { scope: "repo", need: "comment", repo, as: "app" } as unknown as GuardedRepo;
 }
 
 /**
