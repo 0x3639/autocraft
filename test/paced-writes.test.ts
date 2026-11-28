@@ -66,3 +66,16 @@ test("per-item write jobs are capped to the write budget, those of started items
   assert.ok(proposed.includes("unassign 20"), "the started item of a later lane goes before the items nobody started");
   assert.ok(d.wakeAt !== null && d.wakeAt !== undefined && d.wakeAt > Date.now(), "the planner wakes when the budget frees");
 });
+
+test("under the box identity a refused approval is tried again only once a sync reads other waiting runs, so the same runs are not asked about on every sync", async () => {
+  const { recordRuns, loadRunApprovals, runsSig, RUNS_DENIED } = await import("../src/data/merge/index.ts");
+  const suite = (id: number) => ({ id, name: "ci", event: "pull_request", status: "COMPLETED", conclusion: "ACTION_REQUIRED" });
+  const sync = (ids: number[]) => recordRuns(db, [{ repo: "a", number: 30, head_oid: "h30", state: "OPEN", cross_repo: true, suites: ids.map(suite) }], new Date().toISOString(), { recheckDenied: true });
+  await sync([7]);
+  await db.run(db.k.updateTable("ci_run_approvals").set({ failed: JSON.stringify({ [RUNS_DENIED]: runsSig([{ id: 7 }]) }) }).where("number", "=", 30));
+  const denied = async () => RUNS_DENIED in (await loadRunApprovals(db, [{ repo: "a", number: 30 }])).get("a#30@h30")!.failed;
+  await sync([7]);
+  assert.equal(await denied(), true, "the same runs keep the mark");
+  await sync([7, 8]);
+  assert.equal(await denied(), false, "other runs clear it");
+});
