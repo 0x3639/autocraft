@@ -7,6 +7,7 @@ import { finalTakeAtLatestHead, premergeClean } from "../review/fragments.ts";
 import { handedOverAt } from "../workflow/fragments.ts";
 import { batchViews, headOf, holdsMembers, mergedInfoOf, refOf, toBatchView } from "./read.ts";
 import { ACTIVE_BATCH } from "./types.ts";
+import { batchOutrun } from "../../core/rules.ts";
 import type { BatchMembership, BatchOfPr, MergeAttempt, MergeFacts, RefKey, RunApproval, UnknownState, VerificationFact, VerificationState, WaitingRun } from "./types.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -52,7 +53,7 @@ export async function loadMergeFacts(db: Db, keys: KeySource): Promise<MergeFact
 
   const facts: MergeFacts = {
     attempts: new Map(), merged, verifications: new Map(), runs: new Map(), unknown: new Map(), batchStates: new Map(), batchFailedAt: new Map(), regressions: new Map(),
-    activeBatched: new Set(), integration: new Map(), batchPrs: new Set(batchPrs.map((r) => refOf(r.repo, r.pr_number))),
+    activeBatched: new Set(), outrunBatched: new Set(), integration: new Map(), batchPrs: new Set(batchPrs.map((r) => refOf(r.repo, r.pr_number))),
   };
   for (const r of attempts) {
     facts.attempts.set(headOf(r.repo, r.number, r.head_oid), { outcome: r.outcome, reason: r.reason, ci: r.ci, mergeable: r.mergeable, at: r.at, refusals: Number(r.refusals), path: r.path, method: r.method } as MergeAttempt);
@@ -101,6 +102,7 @@ export async function loadMergeFacts(db: Db, keys: KeySource): Promise<MergeFact
       facts.batchStates.set(headOf(b.repo, m.number, m.head_oid), b.state === "checking" ? "batch-checking" : b.state === "open" ? "in-batch" : "batch-failed");
       if (b.state === "failed") facts.batchFailedAt.set(headOf(b.repo, m.number, m.head_oid), b.updated_at);
       if (active) facts.activeBatched.add(ref);
+      if (active && batchOutrun(b.summary)) facts.outrunBatched.add(ref);
     }
     if (active && b.pr_number !== null) {
       const ref = refOf(b.repo, b.pr_number);

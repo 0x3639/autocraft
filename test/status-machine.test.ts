@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decideItem } from "../src/core/decide-item.ts";
-import { decidePr } from "../src/core/decide.ts";
+import { decidePr, decidePrs } from "../src/core/decide.ts";
 import { planRows } from "../src/core/plan-cache.ts";
 import type { PlanSet } from "../src/core/plan-set.ts";
 import { deriveAll, gateKey, isBackground, STEP_OF, type Executors, type JobRef, type PrevRow, type StateInput, type StatusRow, type WorkflowView } from "../src/core/status/derive.ts";
@@ -17,6 +17,7 @@ import { closedUntil, CLOSED_WAIT_MS } from "../src/workflow/advance.ts";
 import { closedChain, questionAt } from "../src/workflow/quiet.ts";
 import { RULE_STARTER, type ItemWorkflow } from "../src/workflow/types.ts";
 import { pingDue } from "../src/prstatus/ping.ts";
+import { idleOf, planSummary, type StallInput } from "../src/workflow/stall-guard.ts";
 import { factsOf, prng, randomPrRows, rnd } from "./random-pr.ts";
 import { randomItem } from "./random-item.ts";
 import { prFacts } from "./world.ts";
@@ -64,6 +65,51 @@ test("every random open item has one label over a declared state, started work n
     }
   }
   assert.ok(stalls > 0 && carried > 0, `the cases reached stalls (${stalls}) and carried actions (${carried})`);
+});
+
+test("the merge line of random repos holds PRs only behind a named wait: decided together, no started PR reads stalled or carried by a batch it is not in", () => {
+  const seed = process.env.INVARIANT_SEED ? Number(process.env.INVARIANT_SEED) : (Date.now() & 0x7fffffff);
+  const x = rnd(prng(seed));
+  const held = { batch: 0, update: 0 };
+  for (let i = 0; i < CASES / 4; i++) {
+    // A repo of a few random PRs, some behind a default branch that requires up-to-date branches, some in its batch in flight.
+    const facts = [1, 2, 3, 4, 5, 6].map((number) => {
+      const f = { ...factsOf(randomPrRows(x)), number, score: x.int(10) };
+      if (f.ghState === "OPEN" && x.bool(0.4)) {
+        Object.assign(f, { behind: true, baseUpdates: x.int(3), conflict: f.conflict ?? { bucket: "merge", base: "main", baseOk: true } });
+        // Mostly green and mergeable, as a PR is that the default branch left behind.
+        if (x.bool(0.6)) Object.assign(f, { ci: "success", mergeable: "MERGEABLE" });
+      }
+      if (f.ghState === "OPEN" && x.bool(0.15)) f.inActiveBatch = true;
+      return f;
+    });
+    const now = facts[0]!.now;
+    const together = decidePrs(facts), alone = facts.map((f) => decidePr(f));
+    const where = `INVARIANT_SEED=${seed} case ${i}`;
+    for (const p of together) if (p.waitCode === "batch-wait") held.batch++; else if (p.waitCode === "update-line") held.update++;
+    const members = facts.filter((f) => f.inActiveBatch).map((f) => f.number);
+    const reads = {
+      workflows: facts.filter((f) => f.workflow !== null && f.ghState === "OPEN").map((f) => ({ id: f.number, repo: f.repo, number: f.number, kind: "pr" as const, prNumber: null, step: "merge" })),
+      // The batch moves: its build runs.
+      batches: members.length ? [{ id: 1, repo: "app", state: "open", prNumber: 99, taskId: 1, retries: 0, updatedAt: new Date(now).toISOString(), summary: null, members }] : [],
+    };
+    const idle = (plans: typeof together) => {
+      const set = { prs: facts.map((f, n) => ({ facts: f, plan: plans[n]! })), items: [] } as unknown as PlanSet;
+      const input: StallInput = { at: now, ...reads, plans: planSummary(set, reads), jobs: [], stepKinds: new Map(), calls: new Set(), tasks: [{ id: 1, repo: "app", number: null }], holds: new Map(), failing: new Set() };
+      return idleOf(input).filter((d) => d.kind === "item");
+    };
+    // A hold takes a due action away only for a wait that names what ends it: what it holds is no more idle than it was alone.
+    const before = new Set(idle(alone).map((d) => d.key));
+    for (const d of idle(together)) assert.ok(before.has(d.key), `${where}: ${d.key} is idle only for its repo's merge line: ${d.detail}`);
+    const inputs: StateInput[] = [];
+    planRows({ prs: facts.map((f, n) => ({ facts: f, plan: together[n]! })), items: [] } as unknown as PlanSet, new Date(now).toISOString(), inputs);
+    for (const r of deriveAll(inputs, ex(), new Map(), now).rows) {
+      const f = facts.find((g) => g.number === r.number)!;
+      assert.ok(!(r.executor === "car" && !f.inActiveBatch && !f.integration), `${where}: ${r.repo}#${r.number} reads carried by a batch it is not in (${r.detail})`);
+      assert.ok(!(f.workflow !== null && r.state === "fault"), `${where}: ${r.repo}#${r.number} started reads stalled: ${r.flagDetail}`);
+    }
+  }
+  assert.ok(held.batch > 0 && held.update > 0, `the cases reached both holds (${JSON.stringify(held)})`);
 });
 
 test("a deadline moves an item only to a state whose owner can end the condition, and to a move the table allows", () => {

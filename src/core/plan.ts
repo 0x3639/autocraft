@@ -324,6 +324,8 @@ export type PrFacts = {
   conflict: { bucket: string; base: string; /** The base branch name is one fix-up may merge. */ baseOk: boolean; /** When a capped bucket ends, or an ask-retry bucket's comment is due again (ms). */ until?: number; } | null;
   /** Member of a merge batch that is checking or open, at any head. */
   inActiveBatch: boolean;
+  /** Its active batch is one the default branch outran (batchOutrun, src/core/rules.ts): the repo's merges no longer wait for it. */
+  batchOutrun?: boolean;
   /** Fix-up of a take-fix review at the current head: its usable fixes, the tries used (since the merge approval on a PR approved for merge) and the final rows recorded at the head (fixups.state, no source). */
   fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string } | null;
   /**
@@ -401,6 +403,8 @@ export type PrFacts = {
 export type PassFacts = {
   /** The earliest time the instance's diff re-read pace and the rate-limit pause allow the next re-read (ms). */
   rereadPaceAt: number;
+  /** PRs (`repo#number`) whose own fix-up lane jobs wait out a failure backoff: their branch update takes no place in the merge line (decide.ts lineHolds). The planner's pass only. */
+  laneBackoff?: ReadonlySet<string>;
 };
 
 // ---- facts and plans of an item's triage steps (issues and PRs) -----------------------------------------------------

@@ -94,6 +94,8 @@ export type MergeFacts = {
   regressions: Map<HeadRef, { summary: string | null; at: string }>;
   /** Members of a checking or open batch. */
   activeBatched: Set<RefKey>;
+  /** Members of an active batch the default branch outran (batchOutrun, src/core/rules.ts). */
+  outrunBatched: Set<RefKey>;
   /** The active batch each of its integration PRs belongs to, members in order. */
   integration: Map<RefKey, BatchOfPr>;
   /** Refs that are, or were, the PR of some batch. */

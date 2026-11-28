@@ -6,8 +6,8 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { decidePr, decidePrs } from "../src/core/decide.ts";
-import { BASE_UPDATES_BEFORE_BATCH, BEHIND_REFUSAL } from "../src/core/rules.ts";
-import { openBatch } from "../src/data/merge/index.ts";
+import { BASE_UPDATES_BEFORE_BATCH, BEHIND_REBUILDS, BEHIND_REBUILT, BEHIND_REFUSAL } from "../src/core/rules.ts";
+import { openBatch, updateBatches } from "../src/data/merge/index.ts";
 import { runFixup } from "../src/fixup/index.ts";
 import { runCarry } from "../src/review/carry-step.ts";
 import { runSingles } from "../src/merge/single.ts";
@@ -63,6 +63,20 @@ test("ready PRs merge directly one after the other while a batch of the repo is 
   const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(w, new Set(), false));
   assert.deepEqual(s?.merged, ["app#1", "app#2"]);
   assert.deepEqual(w.gh.writesOf("merge").map((x) => x.number), [1, 2]);
+});
+
+test("while the repo's batch holds a PR GitHub reports behind, direct merges wait for it, until the default branch has outrun the batch", async () => {
+  const w = await ready({ n: 1 }, { n: 3 });
+  const head3 = (await w.prPlan(3)).head!;
+  const { id } = await openBatch(w.db, { repo: "app", baseSha: "a".repeat(40), commitSha: "b".repeat(40), parentId: null, taskId: null, members: [{ number: 3, head_oid: head3 }], at: T1, build: null, runId: "t", prs: [3] });
+  w.gh.live(3, { mergeState: "BEHIND" });
+  await refreshChecks(w.db, w.gh.querier, "app", [3]);
+  assert.match((await w.prPlan(1)).wait ?? "", /batch in flight/, "the planner holds it");
+  assert.equal(await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(w, new Set(), true)), null, "so does the merge step");
+  assert.deepEqual(w.gh.writesOf("merge"), []);
+  await updateBatches(w.db, [{ id, at: T1, set: { summary: `${BEHIND_REBUILT} main, rebuilt ${BEHIND_REBUILDS} times in a row as main moved before its CI ended; rebuilt again after 12:30 UTC` } }]);
+  const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(w, new Set(), true));
+  assert.deepEqual(s?.merged, ["app#1"]);
 });
 
 test("a PR behind a branch that must be up to date is updated from the base before Verify, carries its reviews, is verified once and merges", async () => {
@@ -129,14 +143,14 @@ test("a PR the default branch keeps outrunning goes to a batch; one that may onl
   // A branch AutoCraft cannot push to goes to a batch at once.
   assert.ok(kinds(behind(0, { conflict: { ...conflict, bucket: "cannot-push" } })).includes("merge:batch"));
   assert.ok(kinds(prFacts({ handOver: true })).includes("merge:direct"));
-  // One that may merge only on its own has no batch to go to: its branch keeps being updated, and one AutoCraft cannot push to waits for a
-  // person instead of being refused as behind again and again.
+  // One that may merge only on its own has no batch to go to: its branch keeps being updated, and one AutoCraft cannot push to waits for its
+  // author instead of being refused as behind again and again.
   const alone = behind(BASE_UPDATES_BEFORE_BATCH, { mainFix: true });
   assert.ok(kinds(alone).includes("conflict:update"));
   const fork = decidePr(behind(0, { mainFix: true, pushable: false, conflict: { ...conflict, bucket: "held" } }));
   assert.ok(!fork.actions.some((a) => a.kind === "merge" || a.kind === "conflict"));
-  assert.equal(fork.waitKind, "person");
-  assert.match(fork.wait ?? "", /may not push to its branch/);
+  assert.equal(fork.waitKind, "contributor", "maintainers cannot push to it either");
+  assert.match(fork.wait ?? "", /allow edits by maintainers/);
 });
 
 test("of the PRs behind the default branch only the first in merge order is updated; the next waits for it, and all wait for a batch in flight", () => {
@@ -146,6 +160,13 @@ test("of the PRs behind the default branch only the first in merge order is upda
   const [low, high] = decidePrs([behind(1, 10), behind(2, 90)]);
   assert.ok(updates(high!) && !updates(low!), "the higher work score goes first");
   assert.match(low!.wait ?? "", /next after app#2/);
+  // Only an updated PR whose CI on the new head is still to report holds the line: one waiting for anything else (here its verification)
+  // holds nobody, and a PR whose own update job backs off after failures takes no place in it.
+  const updated = (more = {}) => prFacts({ number: 5, score: 99, handOver: true, baseUpdates: 1, ...more });
+  assert.match(decidePrs([updated({ ci: "pending" }), behind(6, 10)])[1]!.wait ?? "", /next after app#5/);
+  assert.ok(updates(decidePrs([updated({ verification: { state: "running" } }), behind(6, 10)])[1]!));
+  const backoff = decidePrs([behind(1, 90), behind(2, 10)], { rereadPaceAt: 0, laneBackoff: new Set(["app#1"]) });
+  assert.ok(backoff.every(updates), "the next PR is updated beside the one that backs off");
   // A fallback batch in flight (a member GitHub reported behind) holds the repo's updates and direct merges.
   const plans = decidePrs([behind(1, 10), prFacts({ number: 3, handOver: true }), behind(4, 10, { inActiveBatch: true })]);
   assert.ok(!updates(plans[0]!) && !plans[1]!.actions.some((a) => a.kind === "merge"));

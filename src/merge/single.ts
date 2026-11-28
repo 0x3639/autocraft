@@ -5,6 +5,8 @@
 import { CLI_BY, type By } from "../core/gates.ts";
 import { runMerge, type MergeDeps, type MergeSummary } from "./index.ts";
 import { planned } from "../core/select.ts";
+import { batchHoldsLine } from "../core/decide.ts";
+import { loadPrFacts } from "../core/facts.ts";
 import { loadBatchRun } from "../data/merge/index.ts";
 import type { Db } from "../db/index.ts";
 
@@ -13,6 +15,12 @@ export async function directPicks(db: Db, repo: string, by: By = CLI_BY): Promis
   const ready = await planned(db, "merge", { repo, by });
   const batched = new Set((await loadBatchRun(db, repo)).active.flatMap((b) => b.members.map((m) => m.number)));
   return new Set(ready.filter((p) => p.action.params?.path !== "batch" && !batched.has(p.facts.number)).map((p) => p.facts.number));
+}
+
+/** Whether the repo's batch in flight holds its direct merges: the planner's rule (batchHoldsLine) over the facts of the batch members. */
+async function batchHolds(db: Db, repo: string): Promise<boolean> {
+  const members = [...new Set((await loadBatchRun(db, repo)).active.flatMap((b) => b.members.map((m) => `${repo}#${m.number}`)))];
+  return members.length > 0 && batchHoldsLine(await loadPrFacts(db, { refs: members }));
 }
 
 /**
@@ -26,7 +34,7 @@ export async function runSingles(
 ): Promise<MergeSummary | null> {
   const picks = await directPicks(db, params.repo, params.by);
   if (!picks.size) return null;
-  const besideBatch = (await loadBatchRun(db, params.repo)).active.some((b) => !b.side);
+  if (await batchHolds(db, params.repo)) { log(`merge ${params.repo}: ${picks.size} PRs ready; they wait for the batch in flight, as the default branch requires up-to-date branches`); return null; }
   log(`merge ${params.repo}: ${picks.size} PRs ready; merging them directly, one at a time`);
-  return runMerge(db, { repo: params.repo, limit: params.limit, dryRun: false, only: (e) => picks.has(e.number), besideBatch, onMerged: params.onMerged, by: params.by }, log, deps);
+  return runMerge(db, { repo: params.repo, limit: params.limit, dryRun: false, only: (e) => picks.has(e.number), onMerged: params.onMerged, by: params.by }, log, deps);
 }

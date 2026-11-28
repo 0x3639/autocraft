@@ -211,12 +211,12 @@ export const planCtx = async (db: Db, incremental = false, own?: ReadonlySet<str
     // The pass reads the settings, the change log and every load in one transaction, so a write in between is either all seen or left for the next pass.
     let scopes = new Map<string, RepoScope>(), seqs: Record<string, number> = {};
     const first = async (): Promise<void> => { [scopes, seqs] = await Promise.all([loadRepoScopes(db), db.seqs(), rereadSettingsSnapshot(db)]); };
-    const pass = await planPass(db, { now: Date.now(), first, fullEveryMs: PLAN_FULL_EVERY_MS });
+    const pass = await planPass(db, { now: Date.now(), first, fullEveryMs: PLAN_FULL_EVERY_MS, laneBackoff: await laneBackoffRefs(db) });
     wakeAtRefresh(pass.plans, wake);
     return { run: pass.plans.run, tracked: workRepos(scopes), plans: pass.plans, pass, wake, notes: {}, scopes, seqs };
   }
   const [scopes, seqs] = await db.together(() => Promise.all([loadRepoScopes(db), db.seqs()]));
-  const plans = await loadPlanSet(db);
+  const plans = await loadPlanSet(db, { laneBackoff: await laneBackoffRefs(db) });
   wakeAtRefresh(plans, wake);
   return { run: plans.run, tracked: workRepos(scopes), plans, wake, notes: {}, scopes, seqs };
 };
@@ -347,11 +347,28 @@ async function withPassReads<T>(db: Db, r: Pick<PassReads, "reads"> & Partial<Pa
   return await passScope.run({ extras: new Map(), act: new Map(), ...r, db }, fn);
 }
 
+/** The key of an ended job for lastJobEnd, `*` for a field the lookup leaves open. */
+const endKey = (step: string, repo: string | null | "*", requestedBy: string | null | "*", lane: number | null | "*"): string => JSON.stringify([step, repo, requestedBy, lane]);
+/** Per reading of the ended jobs, the newest one under every key a lookup can ask for: built once, then read for each candidate of a pass. */
+const endIndexes = new WeakMap<readonly EndedJob[], Map<string, EndedJob>>();
+function endIndexOf(ends: readonly EndedJob[]): Map<string, EndedJob> {
+  let m = endIndexes.get(ends);
+  if (m) return m;
+  m = new Map();
+  for (const e of ends) {
+    for (const repo of [e.repo, "*"] as const) for (const by of [e.requested_by, "*"] as const) for (const lane of [e.lane_number, "*"] as const) {
+      const k = endKey(e.step, repo, by, lane), was = m.get(k);
+      if (!was || e.id > was.id) m.set(k, e);
+    }
+  }
+  endIndexes.set(ends, m);
+  return m;
+}
+
 async function lastJobEnd(db: Db, step: string, repo: string | null, requestedBy?: string, lane?: number | null): Promise<JobEnd | undefined> {
   // The newest ended job of each step, repo, requester and lane PR; the answer is the newest of those that match. `lane`: only the
   // jobs of that lane PR (lanePrOf), or with null only the step's jobs without a lane.
-  let best: EndedJob | undefined;
-  for (const e of (await readsOf(db)).inputs.ends) if (e.step === step && (repo === null || e.repo === repo) && (requestedBy === undefined || e.requested_by === requestedBy) && (lane === undefined || e.lane_number === lane) && (!best || e.id > best.id)) best = e;
+  const best = endIndexOf((await readsOf(db)).inputs.ends).get(endKey(step, repo ?? "*", requestedBy ?? "*", lane === undefined ? "*" : lane));
   return best && { id: best.id, endedAt: best.ended_at!, state: best.state, items: best.items, acted: best.acted, lease_skips: best.lease_skips, lease_skip_keys: best.lease_skip_keys };
 }
 
@@ -1223,6 +1240,25 @@ export async function failureBackoff(db: Db, step: string, ms: number = Date.now
     if (!first || b.until < first.until) first = b;
   }
   return first;
+}
+
+/** The step whose per-item jobs update a PR's branch from the default branch (LANE_KINDS fixup: the conflict action). */
+const UPDATE_STEP = "fixup";
+
+/** The PRs (`repo#number`) whose own jobs of UPDATE_STEP wait out a failure backoff now: their update takes no place in the merge line (PassFacts.laneBackoff). */
+async function laneBackoffRefs(db: Db, ms: number = Date.now()): Promise<Set<string>> {
+  const lanes = new Map<string, StreakRow[]>();
+  for (const r of (await readsOf(db, ms)).inputs.streaks) {
+    if (r.step !== UPDATE_STEP || r.repo === null || r.lane_number === null) continue;
+    const k = `${r.repo}#${r.lane_number}`;
+    (lanes.get(k) ?? lanes.set(k, []).get(k)!).push(r);
+  }
+  const out = new Set<string>();
+  for (const [ref, rows] of lanes) {
+    const newest = rows.reduce((a, b) => (b.id > a.id ? b : a));
+    if (newest.state === "failed" && await streakBackoff(db, UPDATE_STEP, ms, rows, { repo: newest.repo, lane: newest.lane_number })) out.add(ref);
+  }
+  return out;
 }
 
 /** How recently a repo's job of a step must have run for a success there to keep the whole step out of its failure backoff. */

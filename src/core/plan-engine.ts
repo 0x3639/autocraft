@@ -137,6 +137,8 @@ export type PlanPassOptions = {
   first?: () => Promise<unknown>;
   /** The floor full load: a pass at least this long after the last full load loads everything. */
   fullEveryMs: number;
+  /** As on PassFacts. */
+  laneBackoff?: ReadonlySet<string>;
 };
 
 /**
@@ -196,7 +198,7 @@ export async function planPass(db: Db, o: PlanPassOptions): Promise<PlanPass> {
     s!.fingerprint = read.print;
   }
   const kept = states.get(db)!;
-  const pass = loadPass(now);
+  const pass = { ...loadPass(now), ...(o.laneBackoff ? { laneBackoff: o.laneBackoff } : {}) };
   const keptPrs = [...kept.prs.values()].sort(byRef);
   for (const facts of keptPrs) facts.now = now;
   const prPlans = decidePrs(keptPrs, pass);
@@ -206,7 +208,7 @@ export async function planPass(db: Db, o: PlanPassOptions): Promise<PlanPass> {
   const shadowRan = read.full !== null;
   const diffs: Diff[] = [];
   if (read.full) {
-    const full = decided(await read.full(), now);
+    const full = decided(await read.full(), now, o.laneBackoff);
     diffs.push(...shadowDiffs(plans, full));
     if (diffs.length && shadow === "throw") {
       states.delete(db);

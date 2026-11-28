@@ -52,6 +52,15 @@ export const UP_TO_DATE_REFUSAL = /not up to date with the base branch|head bran
  * branch moved before CI finished on each of them, so another update would most likely be overtaken too.
  */
 export const BASE_UPDATES_BEFORE_BATCH = 2;
+/** Why a batch whose PR is behind a default branch that requires up-to-date branches is closed and rebuilt on it (the start of its summary). */
+export const BEHIND_REBUILT = "the batch PR is behind";
+/** Rebuilds of a batch lineage in a row for being behind after which the default branch counts as outrunning its CI (src/merge/batch.ts). */
+export const BEHIND_REBUILDS = 3;
+/**
+ * The summary of an active batch that the default branch outran BEHIND_REBUILDS times in a row: it waits to be rebuilt, and the repo's
+ * direct merges and branch updates no longer wait for it. Only that note starts an active batch's summary with BEHIND_REBUILT.
+ */
+export const batchOutrun = (summary: string | null | undefined): boolean => !!summary?.startsWith(BEHIND_REBUILT);
 /** Why nothing merges a PR aimed elsewhere, whoever approves it. */
 export const OFF_DEFAULT_REASON = "its base is not the default branch";
 /** CI lets a head merge only once it passed, also where a person approved the merge and in a repo that has no CI. */

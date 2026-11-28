@@ -172,6 +172,7 @@ const BY_OTHERS: Partial<Record<WaitCode, string>> = {
   "fix-contributor": tk("Waiting for the contributor's fixes"),
   "conflict-contributor": tk("Waiting for the contributor to resolve the conflict with the base branch"),
   "conflict-person": tk("Waiting for someone to resolve the conflict with the base branch"),
+  "update-contributor": tk("Waiting for the contributor to update the branch from the default branch, or to allow edits by maintainers"),
   "changes-requested": tk("Waiting for the maintainer who asked for changes"),
   "repo-off": tk("Waiting for a maintainer to start it, or for automatic work to be switched on for the repo"),
   draft: tk("Waiting for the pull request to be marked ready for review"),
@@ -181,7 +182,9 @@ const BY_OTHERS: Partial<Record<WaitCode, string>> = {
 };
 
 /** The state line of an item whose merge waits for a step of AutoCraft's own that the plan names by its wait code. */
-const OWN_STEPS: Partial<Record<WaitCode, string>> = { followups: tk("Filing follow-ups before the merge"), "base-update": tk("Updating the branch from the default branch before the merge") };
+const OWN_STEPS: Partial<Record<WaitCode, string>> = { followups: tk("Filing follow-ups before the merge"), "base-update": tk("Updating the branch from the default branch before the merge"),
+  "update-line": tk("Waiting for its turn to update the branch from the default branch"), "batch-wait": tk("Waiting for the repo's merge batch in flight before the merge"),
+};
 
 /** Plan waits that name a person, shown only to readers who may see whom the work is for. */
 const NAMES_PERSON: ReadonlySet<WaitCode> = new Set(["actor-gone", "actor-unknown", "sign-in"]);

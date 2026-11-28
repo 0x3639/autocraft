@@ -12,7 +12,6 @@ import type { Refusal, WaitCode, Why } from "./codes.ts";
 import { mergeAllowed, personWork, pushAllowed } from "./gates.ts";
 import { liveAttempt, ownImplementation } from "./implementation.ts";
 import type { Action, MergePath, PassFacts, Plan, PlanState, PrFacts, QueueState, UnsentAsk, WorkflowFact } from "./plan.ts";
-import { isQueueState } from "./plan.ts";
 import { byScore } from "./work-score.ts";
 
 /** The start of a statement for a reason line: one line, at most 80 characters. */
@@ -460,7 +459,9 @@ function behindAloneWait(f: PrFacts): Wait | null {
   if (c?.baseOk && (c.bucket === "linting" || c.bucket === "done")) return system("base-update", "the update of its branch from the default branch, which requires up-to-date branches");
   if (c?.baseOk && c.bucket === "capped" && c.until !== undefined) return system("conflict-cap", `the update of its branch from the default branch, capped for today; next after ${new Date(c.until).toISOString().slice(11, 16)} UTC`);
   if (f.pushable && c?.baseOk && (c.bucket === "unapproved" || !fixAllowed(f) || !pushAllowed(f, "conflict"))) return pushOff(f);
-  const why = !c?.baseOk ? "its base is not a branch AutoCraft merges" : f.pushable ? "the update of its branch did not go through" : "AutoCraft may not push to its branch (a fork that does not allow edits by maintainers, or a long-lived branch)";
+  // GitHub shows the author the branch as out of date, with its update button: theirs to press, or to let maintainers push.
+  if (!f.pushable && c?.baseOk) return contributor("update-contributor", `the author to update its branch from the default branch, which requires up-to-date branches, or to allow edits by maintainers: AutoCraft may not push to it, and it merges only on its own, as ${alone}`);
+  const why = !c?.baseOk ? "its base is not a branch AutoCraft merges" : "the update of its branch did not go through";
   return person("merge-refused", `a person to update its branch on GitHub: it is behind the default branch, which requires up-to-date branches, and ${why}; it merges only on its own, as ${alone}`);
 }
 
@@ -771,13 +772,21 @@ export type LineHold = { kind: "update"; after: string } | { kind: "batch"; batc
 export const LINE_UPDATES = 1;
 
 /**
- * The holds of a set of PRs' plans: per repo, the merge order of the PRs whose merge moves the default branch next. A repo with a batch in
- * flight that holds a PR GitHub reported behind is one that requires up-to-date branches: its direct merges and branch updates wait for
- * the batch. Otherwise the PRs already updated and waiting for CI or their merge, then the PRs with a direct merge due, then those due
- * for an update (by work score, then number) form the line, and only the first LINE_UPDATES of it are updated; each other waits for the
- * one ahead of it. A PR that waits for a person or its contributor is out of the line.
+ * Whether a repo's batch in flight holds its direct merges and branch updates, from the facts of the repo's PRs (the planner's: every
+ * open PR; the merge step's: the batch members). A batch that holds a PR GitHub reported behind is in a repo that requires up-to-date
+ * branches, where a merge beside it leaves it behind; one the default branch outran (batchOutrun) holds nothing, as it waits to be rebuilt.
  */
-export function lineHolds(prs: readonly { facts: PrFacts; plan: Plan }[]): Map<PrFacts, LineHold> {
+export const batchHoldsLine = (facts: readonly PrFacts[]): boolean => facts.some((f) => f.inActiveBatch && f.behind && !f.batchOutrun);
+
+/**
+ * The holds of a set of PRs' plans: per repo, the merge order of the PRs whose merge moves the default branch next. While the repo's
+ * batch holds the line (batchHoldsLine), its direct merges and branch updates wait for the batch. Otherwise the PRs already updated whose
+ * CI on the updated branch is still to report, then the PRs with a direct merge due, then those due for an update (by work score, then
+ * number) form the line, and only the first LINE_UPDATES of it are updated; each other waits for the one ahead of it. An updated PR that
+ * waits for anything else (a Task Runner, a person, its contributor, a re-check) holds nobody, and a PR whose own update job waits out a
+ * failure backoff (PassFacts.laneBackoff) keeps its update but no place in the line.
+ */
+export function lineHolds(prs: readonly { facts: PrFacts; plan: Plan }[], pass: PassFacts = NO_PASS): Map<PrFacts, LineHold> {
   const out = new Map<PrFacts, LineHold>();
   const byRepo = new Map<string, { facts: PrFacts; plan: Plan }[]>();
   for (const p of prs) if (p.facts.ghState === "OPEN") byRepo.set(p.facts.repo, [...(byRepo.get(p.facts.repo) ?? []), p]);
@@ -785,16 +794,18 @@ export function lineHolds(prs: readonly { facts: PrFacts; plan: Plan }[]): Map<P
   const updating = (p: Plan) => p.actions.some((a) => a.kind === "conflict" && a.params?.update === true);
   const direct = (p: Plan) => p.actions.some((a) => a.kind === "merge" && a.params?.path === "direct");
   for (const list of byRepo.values()) {
-    if (list.some((p) => p.facts.inActiveBatch && p.facts.behind)) {
+    if (batchHoldsLine(list.map((p) => p.facts))) {
       const batch = list.find((p) => p.facts.integration)?.facts;
       for (const p of list) if (updating(p.plan) || direct(p.plan)) out.set(p.facts, { kind: "batch", batch: batch ? ref(batch) : null });
       continue;
     }
-    const due = list.filter((p) => updating(p.plan));
+    const backoff = (p: { facts: PrFacts }) => !!pass.laneBackoff?.has(ref(p.facts));
+    const due = list.filter((p) => updating(p.plan) && !backoff(p));
     if (!due.length) continue;
-    const moving = (p: { plan: Plan }) => p.plan.waitKind !== "person" && p.plan.waitKind !== "contributor";
-    const inFlight = list.filter((p) => !updating(p.plan) && !direct(p.plan) && isQueueState(p.plan.state) && p.facts.baseUpdates > 0 && !p.facts.behind && !p.facts.inActiveBatch
-      && p.facts.mergeable === "MERGEABLE" && p.facts.ci !== "failure" && moving(p));
+    // CI on the updated branch: running, or not yet reported at the new head.
+    const ciOnUpdate = (p: { facts: PrFacts; plan: Plan }) => p.plan.state === "waiting-ci" && p.plan.waitCode === "ci" && (p.facts.ci === "pending" || p.facts.ci === "unknown");
+    const inFlight = list.filter((p) => !updating(p.plan) && !direct(p.plan) && p.facts.baseUpdates > 0 && !p.facts.behind && !p.facts.inActiveBatch
+      && p.facts.mergeable === "MERGEABLE" && ciOnUpdate(p));
     const order = (a: { facts: PrFacts }, b: { facts: PrFacts }) => byScore(a.facts.score, b.facts.score) || a.facts.number - b.facts.number;
     const line = [...inFlight.sort(order), ...list.filter((p) => direct(p.plan)).sort(order), ...due.sort(order)];
     line.forEach((p, i) => { if (i >= LINE_UPDATES && updating(p.plan)) out.set(p.facts, { kind: "update", after: ref(line[i - 1]!.facts) }); });
@@ -805,7 +816,7 @@ export function lineHolds(prs: readonly { facts: PrFacts; plan: Plan }[]): Map<P
 /** The plans of a set of PRs decided together: each as decidePr decides it, with what its repo's merge order holds back (lineHolds). */
 export function decidePrs(facts: readonly PrFacts[], pass: PassFacts = NO_PASS): Plan[] {
   const first = facts.map((f) => ({ facts: f, plan: decidePr(f, pass) }));
-  const holds = lineHolds(first);
+  const holds = lineHolds(first, pass);
   return first.map(({ facts: f, plan }) => { const h = holds.get(f); return h ? decidePr(f, pass, h) : plan; });
 }
 
@@ -1022,8 +1033,6 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
     if (st === "ci-approval") return runsWait(f);
     // A batch holds its members' merges while merges are paused on the repo: the pause is what it waits on.
     if ((st === "in-batch" || st === "batch-checking") && f.tripped?.merge) return breakerWait("merge", f.tripped.merge);
-    if (hold?.kind === "batch" && (batchHeld || baseUpdateDue(f))) return system("batch", `the batch in flight in ${f.repo}${hold.batch ? ` (${hold.batch})` : ""}: the default branch requires up-to-date branches, so a merge beside it would leave it behind`);
-    if (hold?.kind === "update" && baseUpdateDue(f)) return system("base-update", `the update of its branch from the default branch, which requires up-to-date branches: next after ${hold.after} merges`);
     if (baseUpdateDue(f)) return system("base-update", "the update of its branch from the default branch, which requires up-to-date branches");
     const alone = behindAloneWait(f);
     if (alone) return alone;
@@ -1075,7 +1084,10 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
   // A review hold names what the pre-approved merge itself waits for, so it comes before the generic pre-approval wait.
   const filingWait = filingHeld === "retry" ? system("followups", `its follow-ups to be filed before the merge, again after ${new Date(f.followUps!.retry!.at).toISOString().slice(11, 16)}: the last try did not reach GitHub`)
     : filingHeld ? system("followups", "its follow-ups to be filed before the merge") : null;
-  const finalWait: Wait | null = filingWait ?? wait ?? (main ? null : draftWait ?? holdWait ?? closeWait ?? unreviewedWait(f))
+  // What the repo's merge line held back of the plan is what that work waits on, whatever else the PR's state names.
+  const lineWait: Wait | null = hold?.kind === "batch" && (batchHeld || baseUpdateDue(f)) ? system("batch-wait", `the batch in flight in ${f.repo}${hold.batch ? ` (${hold.batch})` : ""}: the default branch requires up-to-date branches, so a merge beside it would leave it behind`)
+    : hold?.kind === "update" && baseUpdateDue(f) ? system("update-line", `the update of its branch from the default branch, which requires up-to-date branches: next after ${hold.after} merges`) : null;
+  const finalWait: Wait | null = filingWait ?? lineWait ?? wait ?? (main ? null : draftWait ?? holdWait ?? closeWait ?? unreviewedWait(f))
     ?? (main ? null : reviewWait ?? (f.operator?.hold ? LEG : f.operator?.fix ? REQUEST_ENDS : null));
   return plan(state, { ...(e ? { path: e.path, reasons: e.reasons, note: e.note, conflictNote: e.conflictNote, eligible: eligible(f, e) } : {}), actions, wait: finalWait });
 }

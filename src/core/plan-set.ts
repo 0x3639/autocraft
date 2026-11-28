@@ -26,17 +26,19 @@ export type PlanSetOptions = {
   run?: string | null; now?: number; model?: string;
   /** Only these items, as "repo#number": their facts equal their entries in a full load at the same moment. */
   refs?: Iterable<string>;
+  /** As on PassFacts. */
+  laneBackoff?: ReadonlySet<string>;
 };
 
 /** Loads PR and item facts once and decides them. */
 export async function loadPlanSet(db: Db, opts: PlanSetOptions = {}): Promise<PlanSet> {
   const now = opts.now ?? Date.now();
-  return decided(await (await loadFacts(db, { now, run: opts.run, ...(opts.refs ? { refs: [...opts.refs] } : {}), ...(opts.model ? { model: opts.model } : {}) }))(), now);
+  return decided(await (await loadFacts(db, { now, run: opts.run, ...(opts.refs ? { refs: [...opts.refs] } : {}), ...(opts.model ? { model: opts.model } : {}) }))(), now, opts.laneBackoff);
 }
 
 /** The Plans of loaded facts. */
-export function decided({ run, prs, items }: LoadedFacts, now: number): PlanSet {
-  const pass = loadPass(now);
+export function decided({ run, prs, items }: LoadedFacts, now: number, laneBackoff?: ReadonlySet<string>): PlanSet {
+  const pass = { ...loadPass(now), ...(laneBackoff ? { laneBackoff } : {}) };
   const plans = decidePrs(prs, pass);
   return { run, now, pass, prs: prs.map((facts, i): PrPlan => ({ facts, plan: plans[i]! })), items: items.map((facts): ItemPlanned => ({ facts, plan: decideItem(facts) })) };
 }

@@ -26,6 +26,7 @@ import { listWorkflows } from "../data/workflow/index.ts";
 import type { Db } from "../db/index.ts";
 import { publishDelayMs, RUNS_WAIT_NOTE } from "../merge/batch-store.ts";
 import { t } from "../i18n/index.ts";
+import { batchOutrun } from "../core/rules.ts";
 
 /**
  * Decision: two passes in a row and five minutes. Passes run on every change, so two can be seconds apart, before the job a pass
@@ -152,8 +153,9 @@ export function idleOf(x: StallInput): Idle[] {
     const pr = b.prNumber === null ? undefined : x.plans.get(refOf(b.repo, b.prNumber));
     const moving = batchJobRepos.has(b.repo) || (b.taskId !== null && liveTasks.has(b.taskId)) || pr?.ci === "pending"
       || (b.prNumber !== null && (jobRefs.has(refOf(b.repo, b.prNumber)) || x.calls.has(refOf(b.repo, b.prNumber))))
-      // Waits that end by themselves or by a person: the push retry's time, the approval of the batch PR's runs.
-      || (b.prNumber === null && x.at - Date.parse(b.updatedAt) < publishDelayMs(b.retries)) || b.summary === RUNS_WAIT_NOTE;
+      // Waits that end by themselves or by a person: the push retry's time, the approval of the batch PR's runs, the rebuild of a batch
+      // the default branch outran (its note names the time).
+      || (b.prNumber === null && x.at - Date.parse(b.updatedAt) < publishDelayMs(b.retries)) || b.summary === RUNS_WAIT_NOTE || batchOutrun(b.summary);
     if (moving) continue;
     idleBatches.add(b.id);
     out.push({

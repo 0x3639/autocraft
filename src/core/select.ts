@@ -97,7 +97,9 @@ export async function planned(db: Db, kind: ActionKind, opts: PlannedOptions = {
     const stored = current && typeof load.run === "string" && load.run !== current.run ? null : due;
     const base = current && load.run !== undefined ? { ...current, run: load.run } : current;
     const facts = stored && !stored.length ? [] : await loadPrFacts(db, { ...load, ...(stored ? { refs: stored } : {}), ...(base ? { base } : {}) });
-    const plans = decidePrs(facts, pass);
+    // The PRs the stored Plans have due are past their repo's merge line already (decide.ts lineHolds, decided over every PR of the
+    // pass): each is decided alone, so a subset cannot hold one back that the planner let through.
+    const plans = stored ? facts.map((f) => decidePr(f, pass)) : decidePrs(facts, pass);
     source = facts.map((f, i) => ({ facts: f, plan: plans[i]! }));
   }
   for (const { facts, plan } of source) {

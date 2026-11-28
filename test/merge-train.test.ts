@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { batchSizeOf, mergeJobLimits } from "../src/merge/batch-store.ts";
 import { BEHIND_REBUILDS, runBatches, type BatchDeps } from "../src/merge/batch.ts";
+import { batchHoldsLine } from "../src/core/decide.ts";
+import { loadPrFacts } from "../src/core/facts.ts";
 import { loadTrains, saveTrainDepth } from "../src/data/merge/index.ts";
 import { endStoppedBatch } from "../src/merge/controls.ts";
 import type { Querier } from "../src/mirror.ts";
@@ -239,14 +241,14 @@ test("a car whose tip the cache lost is fetched again when the default branch mo
   assert.ok(!t.fake.lost.has(one!.commit_sha));
 });
 
-test("a batch on the default branch that reads behind is rebuilt on it, and after a few rebuilds in a row waits with its note", async () => {
+test("a batch on the default branch that reads behind is rebuilt on it while its CI runs, and after a few rebuilds in a row waits with its note and holds the repo's merges no more", async () => {
   const t = await setup(1);
   await t.ready(1);
   await t.run();
   for (let i = 0; i <= BEHIND_REBUILDS; i++) {
     const [b] = await t.active();
-    t.fake.behind.add(b!.pr_number!);
-    t.w.gh.live(b!.pr_number!, { ci: "success" });
+    // GitHub reports it behind before its CI ends.
+    t.w.gh.live(b!.pr_number!, { ci: "pending", mergeState: "BEHIND" });
     await t.run();
     const [next] = await t.active();
     assert.deepEqual(next?.members, [1]);
@@ -254,6 +256,8 @@ test("a batch on the default branch that reads behind is rebuilt on it, and afte
     else {
       assert.equal(next!.id, b!.id, "past the rebuilds in a row it waits");
       assert.match(next!.summary ?? "", /rebuilt again after/);
+      const [member] = await loadPrFacts(t.w.db, { refs: ["app#1"] });
+      assert.ok(member!.inActiveBatch && !batchHoldsLine([{ ...member!, behind: true }]), "the outrun batch holds no direct merge");
     }
   }
   assert.deepEqual(t.w.gh.writesOf("merge"), [], "GitHub refuses the merge of a behind batch PR, so none is tried");

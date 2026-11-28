@@ -96,8 +96,6 @@ export type MergeParams = {
   dryRun?: boolean;
   /** Only PRs this accepts are merged. */
   only?: (e: QueueEntry) => boolean;
-  /** The repo has a batch in flight: where the default branch requires up-to-date branches, a merge beside it would leave it behind, so none is made. */
-  besideBatch?: boolean;
   /** Called with the running count of PRs merged, after each merge. */
   onMerged?: (merged: number) => void;
   /** Who asked; default: an operator at the command line. */
@@ -285,9 +283,7 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
     // A retargeted PR is not a refusal either: the mirror takes the live base. A review that read another one is stale then and made again;
     // off the default branch the PR waits for a person.
     if (baseWhy) { await recordLiveBase(db, repo, e.number, e.head, info.baseRef); log(`  ${refOf(e)}: ${baseWhy}; not merged`); continue; }
-    const upToDate = info.mergeState === "BEHIND" || summary.merged.length || params.besideBatch ? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef) : null;
-    // The plan holds these back already (src/core/decide.ts lineHolds); a PR decided apart from its repo's batch is held here.
-    if (params.besideBatch && upToDate === true) { log(`  ${refOf(e)}: the default branch requires up-to-date branches and a batch is in flight; left for after it`); summary.attempted.pop(); continue; }
+    const upToDate = info.mergeState === "BEHIND" || summary.merged.length ? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef) : null;
     // Where the branch must be up to date, a merge of this run left the others behind, though GitHub may not report it yet: the next round reads them again.
     if (summary.merged.length && upToDate === true) { log(`  ${refOf(e)}: the default branch requires up-to-date branches and just moved; left for the next round`); summary.attempted.pop(); continue; }
     // GitHub reports BEHIND where the branch must be up to date: the refusal plans the update of the branch (src/core/decide.ts baseUpdateDue).
