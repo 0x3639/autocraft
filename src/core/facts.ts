@@ -145,6 +145,22 @@ const headOf = (d: PrPassData, ref: string, m: Mirrored): string | null =>
 const madeByUs = (pushes: PushEdge[], head: string): boolean =>
   pushes.some((e) => e.to === head && ((e.kind === "fixup" && e.state === "pushed") || (e.kind === "conflict" && e.state === "merged" && e.ownDiff === "same")));
 
+/**
+ * The verification a head takes over from the nearest earlier head when only our merges of the base branch that left the PR's own diff the
+ * same lie between: the merge brought in nothing of the PR's to verify again, and CI at the head runs on the merged code anyway.
+ */
+function verifyCarryOf(pushes: readonly PushEdge[], at: (head: string) => { state: string; kind: string | null; summary: string | null } | undefined, head: string): PrFacts["verifyCarry"] {
+  const seen = new Set<string>([head]);
+  for (let h = head; ; ) {
+    const m = pushes.find((e) => e.kind === "conflict" && e.to === h && e.state === "merged" && e.ownDiff === "same");
+    if (!m || seen.has(m.from)) return null;
+    seen.add((h = m.from));
+    const v = at(h);
+    if (!v) continue;
+    return v.state === "passed" || v.state === "ci-enough" ? { from: h, state: v.state, kind: v.kind, summary: v.summary } : null;
+  }
+}
+
 /** The pass universe: open PRs, merged PRs with a take review or merged by us, PRs of a live implementation attempt. */
 function inUniverse(d: PrPassData, ref: string, state: string): boolean {
   if (state === "OPEN") return true;
@@ -331,7 +347,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     score: workScore(wfFact) ?? d.ranks.get(ref)?.score ?? null, repoFacts: rf,
     review: null, post: { postable: false, posted: null },
     checksHere: false, checksOpen: false, ci: "unknown", vsMain: null, mergeable: i.mergeable ?? "UNKNOWN", unknown: null, runs: null,
-    lastMerge: null, runsApprovedAfterMerge: false, behind: false, staleCi: false, baseUpdates: 0, verifyOverride: false, verification: null, verifyUnavailable: null,
+    lastMerge: null, runsApprovedAfterMerge: false, behind: false, staleCi: false, baseUpdates: 0, verifyOverride: false, verification: null, verifyUnavailable: null, verifyCarry: null,
     handOver: false, mergeWaiting: false,
     premerge: null, premergeFixUsed: false, sensitive: null, statementConflicts: [], pushable: false, pushChain: [], conflict: null, inActiveBatch: d.merge.activeBatched.has(ref),
     ...(d.merge.outrunBatched.has(ref) ? { batchOutrun: true } : {}),
@@ -534,6 +550,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   // An error the person's approval went past is not run again: the approval merges it.
   const verifyAgainAt = v && !base.verifyOverride ? verifyRetryAt(v) : null;
   base.verification = v ? { state: v.state, kind: v.kind, summary: v.summary, note: v.note, ...(verifyAgainAt !== null ? { retryAt: verifyAgainAt } : {}) } : null;
+  if (!v && qh) base.verifyCarry = verifyCarryOf(patch.pushes, (h) => d.merge.verifications.get(`${ref}@${h}`), qh);
   const shots = state === "OPEN" ? d.merge.regressions.get(`${ref}@${qh}`) : undefined;
   if (shots && (!wfFact || shots.at > wfFact.since)) base.screenshots = { summary: shots.summary };
   if (!base.verification || base.verification.state === "stale") {

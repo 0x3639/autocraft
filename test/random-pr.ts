@@ -262,7 +262,7 @@ export function factsOf(w: PrRows): PrFacts {
     integration: w.integration, batchPr: w.integration, heldBacklog, quiet: w.quiet, score: 1,
     repoFacts: { noCi: w.noCi, implementOn: w.implementOn },
     review: null, post: { postable: false, posted: null }, checksHere: false, checksOpen: false, ci: "unknown", vsMain: null, mergeable: w.mergeable, unknown: null, runs: null, lastMerge: null, runsApprovedAfterMerge: false, behind: false, staleCi: false, baseUpdates: 0,
-    verifyOverride: false, verification: null, verifyUnavailable: null, handOver: false, mergeWaiting: false, premerge: null, premergeFixUsed: false, sensitive: null, statementConflicts: [], pushable: false, pushChain: [],
+    verifyOverride: false, verification: null, verifyUnavailable: null, verifyCarry: null, handOver: false, mergeWaiting: false, premerge: null, premergeFixUsed: false, sensitive: null, statementConflicts: [], pushable: false, pushChain: [],
     conflict: null, inActiveBatch: w.batch === "in-batch" || w.batch === "batch-checking", fixup: null, lint: [], cifix: null, postmerge: null, batch: null, mainFix: false, baseOffDefault: false,
     changesRequested: null, gateFailureNote: null,
     may: {

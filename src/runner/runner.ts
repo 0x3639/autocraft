@@ -437,7 +437,7 @@ export class Runner {
       try {
         // Detection read the database a moment ago; the switch may have been turned off since.
         if (await isEnabled(this.db)) {
-          await applyProposals(this.db, found.proposals, { log: this.o.log, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}), ...(found.obsolete ? { obsolete: found.obsolete } : {}) });
+          await applyProposals(this.db, found.proposals, { log: this.o.log, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}), ...(found.obsolete ? { obsolete: found.obsolete } : {}), ...(found.inline ? { inline: found.inline } : {}) });
           // A private fix that a switch-off cancelled is queued again once the pipeline is on.
           const fixes = await autoFixConfirmed(this.db);
           if (fixes) this.o.log(`autopilot: started the private fix of ${fixes} confirmed security findings`);

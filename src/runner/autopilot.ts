@@ -45,6 +45,10 @@ import { queueHead } from "../conversations/queue.ts";
 import { filingWakes, heldDue } from "../conversations/held.ts";
 import { defaultPerDay, lanesInOrder, limitSteps, zeroOnlySteps } from "../stages/registry.ts";
 import { premergeCandidates } from "../premerge/review.ts";
+import { carriedPremerges } from "../review/carry.ts";
+import { carriedReviewRows } from "../review/carry-step.ts";
+import { verifyRowsWithoutJob, type VerifyDue } from "../verify/index.ts";
+import { inlineOnly, inlineRefs, inlineRows, writeInline, type InlineRows } from "./inline.ts";
 import { pendingDefects, personDefects, postmergeDue, stuckFilings } from "../postmerge/select.ts";
 import { mainFixClock, mainFixDueRepos } from "../mainfix/index.ts";
 import { personStarted, statusDueIn, statusRetriesAt, statusRetriesDue } from "../prstatus/index.ts";
@@ -190,6 +194,11 @@ export type PlanCtx = {
   partial?: Set<string>;
   /** The incremental pass that built `plans`, when the planner keeps facts between passes. */
   pass?: PlanPass;
+  /**
+   * The rows of steps that call no model and write nothing to GitHub, by lane name (src/runner/inline.ts): set by the planner pass, which
+   * stores them as it applies; the lanes then leave those PRs out of their jobs. A lane run without it proposes jobs for them as for any PR.
+   */
+  inline?: Map<string, InlineRows>;
 };
 
 /** The tracked repos in scope for `what`, in name order; a context a test made without scopes has its `tracked` for everything. */
@@ -311,6 +320,8 @@ const extraOf = async (db: Db, extra: Lane["extra"]): Promise<string> => {
 };
 
 const repoOf = (c: { params: Params }): string | null => (typeof c.params.repo === "string" ? c.params.repo : null);
+/** A run id's time part. */
+const stamp = (): string => new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
 
 type JobEnd = { id: number; endedAt: string; state: string; items: number | null; acted: number | null; lease_skips: number | null; lease_skip_keys: string | null };
 
@@ -863,10 +874,21 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     topics: TASK_TOPICS,
     detect: async (db, ctx) => {
       const plans = await plansOf(db, ctx);
-      const build = await planned(db, "verify", { plans, bucket: "plan" });
+      let build = await planned(db, "verify", { plans, bucket: "plan" }), unavailable = await planned(db, "verify", { plans, bucket: "unavailable" });
+      let carry = await planned(db, "verify", { plans, bucket: "carry" });
+      if (ctx.inline) {
+        const due: VerifyDue[] = [...carry, ...unavailable, ...build].map(({ facts: f, action }) => ({
+          repo: f.repo, number: f.number, head: action.head!, bucket: String(action.params?.bucket), label: f.label, carry: f.verifyCarry, unavailable: f.verifyUnavailable,
+        }));
+        const made = await verifyRowsWithoutJob(db, due);
+        ctx.inline.set("verify", { ...inlineRows("verify"), verifications: [...made.values()] });
+        const left = (list: Planned[]) => list.filter((p) => !made.has(`${p.facts.repo}#${p.facts.number}`));
+        [build, unavailable, carry] = [left(build), left(unavailable), left(carry)];
+      }
       const calls = new Set(build.map((p) => `${p.facts.repo}#${p.facts.number}`));
       const order = flightFirst(plans, roundRobin(ctx.tracked, await cursorOf(db, ctx, "verify")));
-      const jobs = laneCandidates("verify", order, [...build, ...await planned(db, "verify", { plans, bucket: "unavailable" })].map(laneDue),
+      // Rows a lane run outside the planner pass made no room for go to the step's job, which stores them too.
+      const jobs = laneCandidates("verify", order, [...build, ...unavailable, ...carry].map(laneDue),
         (params, refs) => ({ step: "verify", params, ...(calls.has(`${params.repo}#${params.number}`) ? { refs } : {}) }));
       const fresh = new Map<string, boolean>();
       const out: Candidate[] = [];
@@ -949,7 +971,20 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     name: "review-carry",
     perRepo: true,
     // One job per PR; it makes no call.
-    detect: async (db, ctx) => laneCandidates("review-carry", [...ctx.tracked].sort(), (await planned(db, "carry", { plans: await plansOf(db, ctx) })).map(laneDue), (params) => ({ step: "review-carry", params })),
+    detect: async (db, ctx) => {
+      let due = await planned(db, "carry", { plans: await plansOf(db, ctx) });
+      if (ctx.inline) {
+        const rows = inlineRows("review-carry"), runId = `carry-inline-${stamp()}`;
+        for (const repo of [...new Set(due.map((p) => p.facts.repo))]) {
+          const carried = await carriedReviewRows(db, repo, due.filter((p) => p.facts.repo === repo).map((p) => ({ number: p.facts.number, head: p.action.head! })), runId);
+          rows.reviews.push(...carried.values());
+        }
+        ctx.inline.set("review-carry", rows);
+        const done = new Set(inlineRefs(rows));
+        due = due.filter((p) => !done.has(`${p.facts.repo}#${p.facts.number}`));
+      }
+      return laneCandidates("review-carry", [...ctx.tracked].sort(), due.map(laneDue), (params) => ({ step: "review-carry", params }));
+    },
   },
   {
     // The final Opus reviews, posted as one PR review each: in repos that are on, and on items a person started in any repo.
@@ -1054,7 +1089,18 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     perRepo: true,
     everyDue: true,
     detect: async (db, ctx) => {
-      const due = await premergeCandidates(db, { plans: await plansOf(db, ctx), by: "pipeline", ...(ctx.wake ? { wake: ctx.wake } : {}) });
+      let due = await premergeCandidates(db, { plans: await plansOf(db, ctx), by: "pipeline", ...(ctx.wake ? { wake: ctx.wake } : {}) });
+      if (ctx.inline) {
+        const at = new Date().toISOString(), rows = inlineRows("premerge");
+        const carried = await carriedPremerges(db, due.filter((e) => !e.facts.diffPending).map((e) => ({ repo: e.repo, number: e.number, head: e.head })), `premerge-inline-${stamp()}`, at);
+        for (const row of carried.values()) {
+          const n = row.findings?.length ?? 0;
+          rows.premerge.push(row);
+          rows.stages.push({ repo: row.repo, number: row.number, stage: "premerge-carried", at, actor: "premerge", note: n ? `pre-merge review carried from an earlier head, no model call: ${n} findings` : "pre-merge review not owed since the full review: clean, no model call" });
+        }
+        ctx.inline.set("premerge", rows);
+        due = due.filter((e) => !carried.has(`${e.repo}#${e.number}@${e.head}`));
+      }
       return laneCandidates("premerge", [...ctx.tracked].sort(), due.map(laneDue));
     },
   },
@@ -1411,6 +1457,8 @@ export type Detected = {
   timing?: { loadMs: number; lanesMs: number; cacheMs: number; written: number; deleted: number; pass?: string };
   /** The live workflows and merge batches nothing moved in the pass (src/workflow/stall-guard.ts), and the pass's time (ms). */
   stalls?: { at: number; idle: Idle[] };
+  /** Rows of steps that need no job (src/runner/inline.ts), which applyProposals stores before it queues the proposals. */
+  inline?: InlineRows[];
 };
 
 /** The fewest proposals one lane hands to apply: one per repo, in order, so that when the first is refused at enqueue (or the step is full at step_parallel) the next repo's goes in. */
@@ -1462,6 +1510,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   const { untaken, cap } = read;
   const ctx = await planCtx(db, opts.incremental === true || process.env.AUTOCRAFT_PLAN_SHADOW === "throw", read.own);
   ctx.detected = new Map();
+  ctx.inline = new Map();
   ctx.untaken = untaken;
   const loadMs = performance.now() - t0;
   const inScope = new Map<ScopeFor, Set<string>>();
@@ -1701,6 +1750,19 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   for (const { lane, c } of later) {
     try { await propose(lane, c); } catch (e) { log(`autopilot: ${lane.name}: ${(e as Error).message}`); }
   }
+  // The rows of steps that need no job, but not of a step that is paused, nor of a PR a running job of the step works already (it stores
+  // them). A queued job of the PR ends with no work left (obsoleteJobs), or finds the rows stored when it starts.
+  const inline: InlineRows[] = [];
+  for (const rows of ctx.inline.values()) {
+    try {
+      if (await pausedWhy(rows.step)) continue;
+      const kept = inlineOnly(rows, (repo, number) => !live.some((j) => j.state === "running" && j.step === rows.step && j.repo === repo && (j.number === null || j.number === number)));
+      const refs = inlineRefs(kept);
+      if (!refs.length) continue;
+      inline.push(kept);
+      for (const ref of refs) proposedRefs.push({ step: rows.step, repo: ref.slice(0, ref.lastIndexOf("#")), refs: [ref] });
+    } catch (e) { log(`autopilot: ${rows.step}: rows without a job: ${(e as Error).message}`); }
+  }
   // The lists the Next page shows come from the same pass, so the page needs no Plans of its own.
   let laneRows: LaneRow[] = [];
   const marks = new Map<string, LaneMark[]>();
@@ -1717,7 +1779,8 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     let states: StatusDiff | null = null;
     try {
       const jobs: JobRef[] = [...live.map((j) => ({ id: j.id, step: j.step, state: j.state === "running" ? "running" as const : "queued" as const, repo: j.repo, number: j.number, startedAt: j.started_at, requestedAt: j.requested_at ?? null })),
-        ...proposals.map((p) => ({ id: 0, step: p.step, state: "proposed" as const, repo: typeof p.params.repo === "string" ? p.params.repo : null, number: typeof p.params.number === "number" ? p.params.number : null, refs: proposalRefs.get(p) ?? [], startedAt: null, requestedAt: null }))];
+        ...proposals.map((p) => ({ id: 0, step: p.step, state: "proposed" as const, repo: typeof p.params.repo === "string" ? p.params.repo : null, number: typeof p.params.number === "number" ? p.params.number : null, refs: proposalRefs.get(p) ?? [], startedAt: null, requestedAt: null })),
+        ...inline.flatMap((r) => inlineRefs(r).map((ref) => ({ id: 0, step: r.step, state: "proposed" as const, repo: ref.slice(0, ref.lastIndexOf("#")), number: Number(ref.slice(ref.lastIndexOf("#") + 1)), refs: [], startedAt: null, requestedAt: null })))];
       const derived = await statusDiffOf(db, { inputs: diff.status, jobs, ...STEP_KINDS, lanes: marks, gates: { ...holds, ...ctx.holds }, ...(storedStatus ? { stored: storedStatus } : {}), nowMs: ms });
       states = derived.diff;
       for (const j of derived.staleJobs) {
@@ -1760,7 +1823,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
       stalls = { at: ms, idle: idleOf({ at: ms, ...stallReads, plans: planSummary(ctx.plans, stallReads), jobs, stepKinds: KINDS_BY_STEP, holds: itemHolds, failing: new Set(workflowFailuresOf(ctx.marks?.get(WORKFLOW_FAILURES_MARK)).map((f) => f.id)) }) };
     } catch (e) { log(`autopilot: stall guard: ${(e as Error).message}`); }
   }
-  return { proposals, obsolete, logs, wakeAt: wakes.length ? Math.min(...wakes) : null, status, timing: { loadMs, lanesMs, cacheMs, ...cache, ...(passKind ? { pass: passKind } : {}) }, ...(stalls ? { stalls } : {}) };
+  return { proposals, obsolete, logs, wakeAt: wakes.length ? Math.min(...wakes) : null, status, timing: { loadMs, lanesMs, cacheMs, ...cache, ...(passKind ? { pass: passKind } : {}) }, ...(stalls ? { stalls } : {}), ...(inline.length ? { inline } : {}) };
 }
 
 /** The items a queued or running job names: its own PR, and the `number` and `refs` of its params. */
@@ -1861,8 +1924,12 @@ const warned = new Set<string>();
  * Queues the proposals: per lane and repo the first one that is accepted. Returns the queued job ids. One reading decides them all,
  * and one transaction queues the jobs and writes the planner's marks.
  */
-export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOptions & { wakeAt?: number | null; status?: Record<string, string>; obsolete?: readonly ObsoleteJob[] } = {}): Promise<number[]> {
+export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOptions & { wakeAt?: number | null; status?: Record<string, string>; obsolete?: readonly ObsoleteJob[]; inline?: readonly InlineRows[] } = {}): Promise<number[]> {
   const lanes = opts.lanes ?? LANES, log = opts.log ?? (() => {});
+  // The rows that need no job go in first: the next pass plans from them, and a queued job of their PRs ends with no work left.
+  if (opts.inline?.length) {
+    try { await writeInline(db, opts.inline, log); } catch (e) { log(`autopilot: rows without a job: ${(e as Error).message}`); }
+  }
   // First, so the proposals that replace them are not refused as the same work.
   if (opts.obsolete?.length) await endObsolete(db, opts.obsolete, log);
   const accepted = proposals.length ? await acceptProposals(db, proposals, log) : [];
@@ -1944,7 +2011,7 @@ async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string
 /** Detection and queueing in one go, on one connection. */
 export async function planAutopilot(db: Db, opts: PlanOptions = {}): Promise<number[]> {
   const found = await detectAutopilot(db, opts);
-  return applyProposals(db, found.proposals, { ...opts, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}), ...(found.obsolete ? { obsolete: found.obsolete } : {}) });
+  return applyProposals(db, found.proposals, { ...opts, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}), ...(found.obsolete ? { obsolete: found.obsolete } : {}), ...(found.inline ? { inline: found.inline } : {}) });
 }
 
 /**

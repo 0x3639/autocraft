@@ -291,6 +291,11 @@ export type PrFacts = {
   verification: { state: string; kind: string | null; summary: string | null; note: string | null; retryAt?: number } | null;
   /** Why Verify cannot build the repo (private, not Rust without CI), or null. */
   verifyUnavailable: string | null;
+  /**
+   * The head has no verification, and only our merges of the base branch that left the PR's own diff unchanged lead to it from `from`, whose
+   * verification passed or found CI enough: that result is recorded at the head with no new run (src/verify/carry.ts). Null otherwise.
+   */
+  verifyCarry: { from: string; state: "passed" | "ci-enough"; kind: string | null; summary: string | null } | null;
 
   /** The merge leg of a workflow approved for merge (an approver, or a merge entry) is in the merge queue at the reviewed head: a hand-over. */
   handOver: boolean;
