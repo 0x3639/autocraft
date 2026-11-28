@@ -195,8 +195,12 @@ export async function pipelineWriteRooms(db: Db, repos: readonly string[], now: 
   }));
 }
 
-/** When a paced write may be tried again, as the wait line shows it: "GitHub write budget: retry at hh:mm UTC". */
-export const pacedLine = (e: WritePacedError, now: number = Date.now()): string => `GitHub write budget: retry at ${new Date(now + e.waitMs).toISOString().slice(11, 16)} UTC`;
+/** The wait line of work held for the GitHub write budget until `at` (ms): "GitHub write budget: retry at hh:mm UTC". */
+export const budgetLine = (at: number): string => `GitHub write budget: retry at ${new Date(at).toISOString().slice(11, 16)} UTC`;
+/** When a paced write may be tried again (ms). */
+export const pacedAt = (e: WritePacedError, now: number = Date.now()): number => now + e.waitMs;
+/** When a paced write may be tried again, as the wait line shows it. */
+export const pacedLine = (e: WritePacedError, now: number = Date.now()): string => budgetLine(pacedAt(e, now));
 
 /** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the writer lock); else how long to wait before the window frees. */
 async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {

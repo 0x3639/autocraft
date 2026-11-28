@@ -12,6 +12,7 @@ import { ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
+import { clearRunDenials } from "../data/merge/index.ts";
 
 export const WEBHOOK_PATH = "/webhooks/github";
 export const WEBHOOK_BODY_LIMIT = 1024 * 1024;
@@ -146,9 +147,22 @@ export async function handleDelivery(db: Db, secret: string | null, headers: { s
   // An installation on an account that is not an allowed owner is removed right after the answer; the sweep is the backup.
   if (event === "installation" || event === "installation_repositories") {
     void installationEvent(db, event, payload).catch((e: unknown) => console.log(`webhook ${event}: ${String((e as Error)?.message ?? e).slice(0, 200)}`));
+    void permissionsChanged(db, event, payload).catch((e: unknown) => console.log(`webhook ${event}: CI run approvals: ${String((e as Error)?.message ?? e).slice(0, 200)}`));
     return { status: 202, queued: 0 };
   }
   return { status: 202, queued: await queueDelivery(db, event, payload, new Date(), appSlug) };
+}
+
+/**
+ * An `installation` delivery (created, new permissions accepted) or `installation_repositories` (added): the permissions the app has on
+ * the account's repos may have changed, so the CI runs the ci-approve step was refused the approval of there are tried again (RUNS_DENIED). Returns how many PRs.
+ */
+export async function permissionsChanged(db: Db, event: string, payload: unknown): Promise<number> {
+  const p = (payload ?? {}) as { action?: unknown; installation?: { account?: { login?: unknown } } };
+  const acts = event === "installation" ? ["created", "new_permissions_accepted"] : event === "installation_repositories" ? ["added"] : [];
+  const owner = p.installation?.account?.login;
+  if (!acts.includes(String(p.action)) || typeof owner !== "string" || !owner) return 0;
+  return await clearRunDenials(db, (repo) => ownerOf(repo).toLowerCase() === owner.toLowerCase());
 }
 
 /** Requests older than this are dropped: the poll has read the item since. */

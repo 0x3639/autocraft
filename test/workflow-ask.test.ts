@@ -22,6 +22,8 @@ import { eventsOf, liveWorkflow } from "../src/workflow/store.ts";
 import type { ItemWorkflow } from "../src/workflow/types.ts";
 import { legWait } from "../src/workflow/waits.ts";
 import { setFeature } from "../src/build/features.ts";
+import { permissionsChanged } from "../src/github/webhooks.ts";
+import { ownerOf } from "../src/owners.ts";
 import { savePremerge } from "../src/premerge/store.ts";
 import { factsOf, prng, randomPrRows, rnd } from "./random-pr.ts";
 import { OPERATOR, T0, T1, untilQuiet, world, type World } from "./world-db.ts";
@@ -206,6 +208,11 @@ const ON_GITHUB = {
   "ci-approval-failed": {
     cause: (w: World) => w.db.run(w.db.k.insertInto("main.ci_run_approvals").values({ repo: "app", number: 1, head_oid: "sha1", cross_repo: 1, runs: JSON.stringify([{ id: 7, event: "pull_request" }]), approved: "[]", failed: JSON.stringify({ 7: 99 }), checked_at: T1 })),
     settle: (w: World) => w.db.run(w.db.k.updateTable("main.ci_run_approvals").set({ runs: "[]" })),
+  },
+  // GitHub refused the app the permission: granting it (the installation's delivery) lets AutoCraft approve the runs itself.
+  "ci-approval-denied": {
+    cause: (w: World) => w.db.run(w.db.k.insertInto("main.ci_run_approvals").values({ repo: "app", number: 1, head_oid: "sha1", cross_repo: 1, runs: JSON.stringify([{ id: 7, event: "pull_request" }]), approved: "[]", failed: JSON.stringify({ denied: 1 }), checked_at: T1 })),
+    settle: async (w: World) => { await permissionsChanged(w.db, "installation", { action: "new_permissions_accepted", installation: { account: { login: ownerOf("app") } } }); },
   },
 } as const;
 

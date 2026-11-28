@@ -6,6 +6,7 @@ import { loadMainFixPrs, attemptsIn, conflictAskRetryAtOf, conflictBucketOf, cif
 import { withConfig, config, switchedOn } from "../data/control/index.ts";
 import { loadUnsureHeads, unsentTries } from "../data/review/index.ts";
 import { prPass } from "../data/planner/index.ts";
+import { RUNS_DENIED } from "../data/merge/index.ts";
 import type { KeySource, Ref } from "../data/keys.ts";
 import { pushable, sameRepo } from "../fixup/pushable.ts";
 import { ENDED_STATES, type ImplementationState } from "../implement/types.ts";
@@ -231,10 +232,10 @@ type Ctx = {
 function runsOf(w: RunApproval | undefined, ciApproved: boolean): PrFacts["runs"] {
   if (!w) return null;
   const waiting = w.runs.length + (w.reread ? 1 : 0);
-  const failed = (id: number) => w.failed[String(id)] ?? 0;
-  const blocked: NonNullable<PrFacts["runs"]>["blocked"] = !waiting ? null : !ciApproved ? "off" : w.runs.some((x) => failed(x.id) >= MAX_FAILURES) ? "failed"
+  const failed = (id: number) => w.failed[String(id)] ?? 0, denied = !!w.failed[RUNS_DENIED];
+  const blocked: NonNullable<PrFacts["runs"]>["blocked"] = !waiting ? null : !ciApproved ? "off" : denied ? "denied" : w.runs.some((x) => failed(x.id) >= MAX_FAILURES) ? "failed"
     : !w.reread && (!w.crossRepo || !w.runs.some((x) => x.event === "pull_request")) ? "unsupported" : null;
-  return { waiting, reread: w.reread, crossRepo: w.crossRepo, approvable: w.runs.filter((x) => x.event === "pull_request" && failed(x.id) < MAX_FAILURES).length, blocked };
+  return { waiting, reread: w.reread, crossRepo: w.crossRepo, approvable: denied ? 0 : w.runs.filter((x) => x.event === "pull_request" && failed(x.id) < MAX_FAILURES).length, blocked };
 }
 
 /** The merge of the PR we made, for the review of what it landed; null without one, or in a repo that is not tracked. `postmerge_unscoped_since` is when merges outside the scope began to be reviewed. */

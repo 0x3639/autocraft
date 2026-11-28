@@ -22,6 +22,14 @@ export const NO_TAKER_SKIP = "no-taker:";
  * the step again, once the write budget has room (src/runner/autopilot.ts PACED_STEPS).
  */
 export const PACED_SKIP = "paced:";
+/** The skip key of an item's work a paced write left until `at` (ms): `paced:<repo>#<number>@<at>`. */
+export const pacedKey = (ref: string, at: number): string => `${PACED_SKIP}${ref}@${at}`;
+/** The latest time (ms) the PACED_SKIP keys among `keys` wait for; 0 without one (or one from before the keys carried it). */
+export function pacedUntil(keys: string | null): number {
+  try {
+    return Math.max(0, ...(JSON.parse(keys ?? "[]") as string[]).filter((k) => k.startsWith(PACED_SKIP)).map((k) => Number(k.slice(k.lastIndexOf("@") + 1)) || 0));
+  } catch { return 0; }
+}
 /** The prefix of the key that counts the pool units this process ran to an end other than a skip for want of a taker: no lease. */
 export const UNITS_RAN = "units-ran:";
 
