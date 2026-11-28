@@ -111,8 +111,15 @@ const fixing = (f: PrFacts): boolean => ["fix", "running"].includes(premergeFix(
 export const reviewFollowUpsDue = (f: PrFacts): boolean => reviewFollowUpsOwed(f) && !f.followUps?.reviewHeads.includes(f.review!.filingHead) && !f.followUps?.retry?.reviewHeads.includes(f.review!.filingHead);
 const reviewFollowUpsOwed = (f: PrFacts): boolean => {
   const r = f.review;
-  return !!workflowOf(f)?.approved && !!f.head && !!r && r.followUps > 0 && r.leadsToHead && !r.stale;
+  return filesFollowUps(f) && !!f.head && !!r && r.followUps > 0 && r.leadsToHead && !r.stale;
 };
+
+/**
+ * Who files follow-ups: a PR approved for merge (the findings that do not stop it), and a PR on the automatic path (only the doubts its
+ * reviews could not settle). The automatic path files once the merge is due, so a PR that never merges files nothing.
+ */
+const filesFollowUps = (f: PrFacts): boolean => !!workflowOf(f)?.approved || onAutoPath(f);
+const filesAtOnce = (f: PrFacts): boolean => !!workflowOf(f)?.approved;
 
 /**
  * The pre-merge review at the head of a PR approved for merge found defects that do not stop it, and none that do: the PR goes on to merge,
@@ -121,7 +128,7 @@ const reviewFollowUpsOwed = (f: PrFacts): boolean => {
 export const followUpsDue = (f: PrFacts): boolean => followUpsOwed(f) && !f.followUps?.heads.includes(f.head!) && !f.followUps?.retry?.heads.includes(f.head!);
 const followUpsOwed = (f: PrFacts): boolean => {
   const pm = f.premerge;
-  return !!workflowOf(f)?.approved && !!f.head && pm?.head === f.head && pm.hasFindings && pm.followUps > 0 && pm.defects === 0;
+  return filesFollowUps(f) && !!f.head && pm?.head === f.head && pm.hasFindings && pm.followUps > 0 && pm.defects === 0;
 };
 
 /** A filing of either source whose try sent nothing waits for its retry (src/core/rules.ts unsentAsk), and the merge waits with it until the last one. */
@@ -833,9 +840,12 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
   }
 
   // File the follow-ups of a PR approved for merge: the defects of its pre-merge review at the head that do not stop the merge, once per head.
-  if (!held && followUpsDue(f)) actions.push(act("followups", f.head, { source: "premerge" }));
-  // And the review's fixes and hold that do not block it: of the reviewed head, planned at the PR's head.
-  if (!held && reviewFollowUpsDue(f)) actions.push(act("followups", f.head, { source: "review", reviewHead: f.review!.filingHead }));
+  const fileFollowUps = () => {
+    if (followUpsDue(f)) actions.push(act("followups", f.head, { source: "premerge" }));
+    // And the review's fixes and hold that do not block it: of the reviewed head, planned at the PR's head.
+    if (reviewFollowUpsDue(f)) actions.push(act("followups", f.head, { source: "review", reviewHead: f.review!.filingHead }));
+  };
+  if (!held && filesAtOnce(f)) fileFollowUps();
 
   // Verify: a take at the head (or a merge entry, which has no review), CI not failing, not verified yet (a stale verification does not count).
   // A PR approved for merge is verified once, at the head it merges (verifyDue).
@@ -913,7 +923,10 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
     // A PR merges directly; one found behind that no update of ours brings up to date goes to a batch, unless it may only merge alone.
     const toBatch = batchFallback(f) && !singleOnly;
     const mergeDue = eligible(f, e) && (!refusedAsBefore(f, e) || toBatch) && !f.mergeWaiting && !baseUpdateDue(f);
-    if (mergeDue && filingFirst) filingHeld = retrying && !followUpsDue(f) && !reviewFollowUpsDue(f) ? "retry" : true;
+    if (mergeDue && filingFirst) {
+      filingHeld = retrying && !followUpsDue(f) && !reviewFollowUpsDue(f) ? "retry" : true;
+      if (!held && !filesAtOnce(f)) fileFollowUps();
+    }
     else if (mergeDue) actions.push(act("merge", qHead, { singleOnly, batchable: !singleOnly, path: toBatch ? "batch" : "direct" }));
   }
 

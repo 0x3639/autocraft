@@ -1814,6 +1814,7 @@ export interface OpusReviewHistory {
   job_id: number | null;
   decision: string | null;
   doubts: string | null;
+  lifted_at: string | null;
 }
 
 export interface OpusReviews {
@@ -3510,7 +3511,7 @@ export const COLUMNS = {
   oauth_states: ["state", "verifier", "return_to", "identity", "created_at"],
   operator_fixups: ["id", "repo", "number", "from_head", "instructions", "by", "at", "state", "preapproval_id"],
   opus_carried_fixes: ["repo", "number", "head_oid", "from_head", "file", "change", "outcome", "at"],
-  opus_review_history: ["repo", "number", "head_oid", "at", "model", "mode", "verdict", "sure", "reason", "risks", "fixes", "summary", "why", "public_review", "claims", "blocked_by", "trigger", "job_id", "decision", "doubts"],
+  opus_review_history: ["repo", "number", "head_oid", "at", "model", "mode", "verdict", "sure", "reason", "risks", "fixes", "summary", "why", "public_review", "claims", "blocked_by", "trigger", "job_id", "decision", "doubts", "lifted_at"],
   opus_reviews: ["repo", "number", "head_oid", "run_id", "at", "model", "mode", "base_head", "verdict", "sure", "reason", "fixes", "risks", "base_ref", "seen_at", "disc_hash", "public_review", "summary", "why", "conflicts", "claims", "blocked_by", "workflow", "size_cap", "decision", "doubts"],
   outside_admitted: ["repo", "number", "at"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],

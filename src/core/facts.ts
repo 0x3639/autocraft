@@ -444,7 +444,8 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     const claimsOwed = source ? followUpClaims({ ...source, verdict: source.sourceVerdict }, take).length : 0;
     base.review = {
       head: qh, at: qAt, verdict: verdict!, unsure, reason: latest!.reason ?? "", fixes: fixes.length,
-      followUps: !approved ? 0 : filingHead !== qh ? 1 : (({ fixes: x, hold, outside, doubts }) => x.length + (hold ? 1 : 0) + (outside ? 1 : 0) + doubts.length)(reviewFollowUps({ ...latest!, hold: latest!.workflow?.hold, blockedBy: latest!.blocked_by, outside: latest!.workflow?.outside_purpose }, wfFact?.dropped)) + claimsOwed,
+      // Elsewhere only the doubts it could not settle are filed (the automatic merge rule files them once it merges the PR).
+      followUps: !approved ? reviewFollowUps({ ...latest!, hold: latest!.workflow?.hold, blockedBy: latest!.blocked_by }, wfFact?.dropped).doubts.length : filingHead !== qh ? 1 : (({ fixes: x, hold, outside, doubts }) => x.length + (hold ? 1 : 0) + (outside ? 1 : 0) + doubts.length)(reviewFollowUps({ ...latest!, hold: latest!.workflow?.hold, blockedBy: latest!.blocked_by, outside: latest!.workflow?.outside_purpose }, wfFact?.dropped)) + claimsOwed,
       filingHead,
       leadsToHead: !!head && (qh === head || pushChainOf(patch.pushes, head).includes(qh)),
       stale: c.stale.has(`${ref}@${qh}`), staleActionable: c.staleActionable.has(`${ref}@${qh}`),
@@ -563,8 +564,8 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   if (pmRow) {
     const all = findingsOf(pmRow), approved = !!wfFact?.approved, dropped = base.workflow?.overruled ?? [];
     const defects = stoppingDefects(all, approved, dropped), filedDefects = approved ? followUpDefects(all).length : 0;
-    // Its unsettled doubts are filed with the defects that do not stop the merge.
-    const followUps = filedDefects + (approved ? storedDoubts(pmRow.doubts).length : 0);
+    // Its unsettled doubts are filed with the defects that do not stop the merge, and on the automatic path alone.
+    const followUps = filedDefects + storedDoubts(pmRow.doubts).length;
     base.premerge = { head: qh, at: pmRow.at, tries: pmRow.tries, lost: Number(pmRow.lost ?? 0), hasFindings: pmRow.findings !== null, unsure: pmRow.unsure !== 0, defects: defects.length, followUps, fixesSafe: defects.every((d) => defectFix(d).file !== NO_FILE) && parseFixes(JSON.stringify(defects.map(defectFix))).length === defects.length, minor: all.length - defects.length - filedDefects, error: pmRow.error ?? null };
     if (defects.length) {
       const defectsAt = (h: string) => { const r = d.review.premerge.get(`${ref}@${h}`); return r?.findings ? stoppingDefects(findingsOf(r), approved, dropped) : null; };

@@ -20,7 +20,7 @@ import { MAX_DIFF_CHARS, cachedDiff, cachedDiffBase, codeDiff, ghDelta, ghDiff, 
 import { roundOwnDiffs, type OwnDiffReader } from "./round-diff.ts";
 import { CARRIED } from "./carry.ts";
 import { selectOpusCandidates, type OpusCandidate } from "./opus-candidates.ts";
-import { carriedOutcome, doubtRisk, rawReason, type Doubt, type EarlierOpus, type OpusPr, type OpusReview, type ReviewDecision, type UnappliedFix } from "./opus-parse.ts";
+import { carriedOutcome, doubtRisk, rawReason, type Doubt, type EarlierOpus, type OpusPr, type OpusReview, type UnappliedFix } from "./opus-parse.ts";
 import { ourCommitsSince } from "./ours.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
@@ -57,11 +57,6 @@ async function failingRequired(db: Db, repo: string, number: number, head: strin
 
 export { MAX_DIFF_CHARS };
 export const TOO_LARGE = "too large to review automatically";
-/** The decision of a take whose review was not shown a maintainer's comment (too long for the prompt). */
-export const MAINT_DROPPED_DECISION: ReviewDecision = {
-  kind: "policy", question: "A maintainer's comment on this pull request was too long to include in the review. Does it change whether it merges?",
-  options: ["Merge it as reviewed", "Hold it for the maintainer's comment"],
-};
 
 export type OpusParams = {
   repo: string; limit?: number; dryRun?: boolean;
@@ -211,7 +206,7 @@ export type PreparedOpus =
   | { kind: "off"; why: string }
   | { kind: "large"; mode: "full" | "delta"; base: string | null; baseRef: string | null; /** Why, when it is not the whole PR's size (the review round's). */ reason?: string }
   | { kind: "no-threads"; error: string }
-  | { kind: "ready"; input: OpusPr; snap: Snapshot; mode: "full" | "delta"; base: string | null; baseRef: string | null; /** A maintainer's entry was left out of the discussion for length. */ maintDropped?: boolean };
+  | { kind: "ready"; input: OpusPr; snap: Snapshot; mode: "full" | "delta"; base: string | null; baseRef: string | null; /** A maintainer's entry was left out of the discussion for length. */ maintCut?: boolean };
 
 /** The person's decision that the change belongs in the app (core settledBy), as the prompt input carries it. */
 export function scopeSettled(w: ItemWorkflow | undefined): { scope_settled?: NonNullable<OpusPr["scope_settled"]> } {
@@ -302,12 +297,12 @@ export async function prepareOpusInput(db: Db, repo: string, c: OpusCandidate, d
     if (dd.text && !dd.testsOmitted.length) { mode = "delta"; diff = dd.text; base = earlier.head; }
   }
   if (diff.length > deps.maxChars) return { kind: "large", mode, base, baseRef };
-  let discussion: DiscussionEntry[], snap: Snapshot, maintDropped: boolean;
+  let discussion: DiscussionEntry[], snap: Snapshot, maintCut: boolean;
   try {
     // What the PR's previous review read is not lost to the budget silently: only maintainers' words since then must fit.
     const latest = rows.get(ref)?.[0];
     const since = latest ? latest.seen_at ?? latest.at : "";
-    ({ entries: discussion, snap, maintDropped } = await discussionOf(db, repo, c.number, deps.querier ? await withRetry(() => liveDiscussion(deps.querier!, db, repo, c.number)) : undefined, since));
+    ({ entries: discussion, snap, maintCut } = await discussionOf(db, repo, c.number, deps.querier ? await withRetry(() => liveDiscussion(deps.querier!, db, repo, c.number)) : undefined, since));
   } catch (e) {
     return { kind: "no-threads", error: String((e as Error).message ?? e) };
   }
@@ -325,7 +320,7 @@ export async function prepareOpusInput(db: Db, repo: string, c: OpusCandidate, d
     related_open: await relatedOpen(db, repo, c.number, cd.files),
     statements: await relatedStatements(db, repo, c.number), ...scope,
   };
-  return { kind: "ready", input, snap, mode, base, baseRef, ...(maintDropped ? { maintDropped } : {}) };
+  return { kind: "ready", input, snap, mode, base, baseRef, ...(maintCut ? { maintCut } : {}) };
 }
 
 export async function runOpusReview(db: Db, params: OpusParams, log: (line: string) => void = console.log, deps: OpusDeps = defaultOpusDeps()): Promise<OpusSummary> {
@@ -448,9 +443,10 @@ export async function runOpusReview(db: Db, params: OpusParams, log: (line: stri
         const left = outcomes.filter((u) => u.outcome === "unaddressed").map((u): Doubt => ({ doubt: `an earlier fix was neither made nor explained: ${u.file}: ${u.change.length > 100 ? `${u.change.slice(0, 100)}...` : u.change}`, tried: "" }));
         if (left.length) got = { ...got, doubts: [...got.doubts ?? [], ...left], risks: [...got.risks, ...left.map(doubtRisk)] };
       }
-      // A maintainer's word the model was not shown is no question of the code: only a person can say whether it changes the take.
-      if (p.maintDropped && got.sure && (got.verdict === "take" || got.verdict === "take-fix")) {
-        got = { ...got, sure: false, decision: MAINT_DROPPED_DECISION, risks: [...got.risks, "a maintainer's comment was left out of the review for length"] };
+      // A maintainer's entry too long even for its own budget was shown by its start and end: what the middle said is a doubt.
+      if (p.maintCut && (got.verdict === "take" || got.verdict === "take-fix")) {
+        const d: Doubt = { doubt: "a maintainer's comment was too long to show whole; the review read its start and end", tried: "" };
+        got = { ...got, doubts: [...got.doubts ?? [], d], risks: [...got.risks, doubtRisk(d)] };
       }
       await saveOpus(db, runId, c, { mode, base, baseRef, model: (r.ok && r.model) || deps.model, review: got, snap });
       await tally(c, got);

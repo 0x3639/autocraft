@@ -5,13 +5,16 @@ import { resolveKeys, type KeySource } from "../keys.ts";
 import { headRef, noKeys } from "./rows.ts";
 import type { HeadRef } from "./types.ts";
 
-/** The statement of `loadUnsureHeads`: the current and overwritten reviews of `keys` that were a take or take-fix with sure = 0. */
+/**
+ * The statement of `loadUnsureHeads`: the current and overwritten reviews of `keys` that were a take or take-fix with sure = 0. A history
+ * row whose unsure was lifted (`lifted_at`: an unsure review of the old rules that was reviewed again) does not count.
+ */
 export function unsureHeadsQuery(db: Db, keys: KeySource) {
   const q = queryDb(db);
-  const of = (table: "main.opus_review_history" | "main.opus_reviews") => q.k.selectFrom(`${table} as u` as "main.opus_reviews as u")
+  const of = (table: "main.opus_review_history" | "main.opus_reviews") => q.k.selectFrom(`${table} as u` as "main.opus_review_history as u")
     .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "u.repo").onRef("kk.number", "=", "u.number"))
     .select(["u.repo", "u.number", "u.head_oid"]).where("u.verdict", "in", ["take", "take-fix"]).where("u.sure", "=", 0);
-  return of("main.opus_review_history").unionAll(of("main.opus_reviews"));
+  return of("main.opus_review_history").where("u.lifted_at", "is", null).unionAll(of("main.opus_reviews"));
 }
 
 /** Every head of `keys` at which a stored Opus review (current or overwritten) was an unsure take or take-fix. 1 statement. */

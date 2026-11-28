@@ -27,6 +27,7 @@ import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { postmergeHeldSqlite } from "./db/postmerge-held.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
+import { unsureRereviewSqlite } from "./db/unsure-rereview.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { holdsToItemsSqlite } from "./db/holds-to-items.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
@@ -535,6 +536,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["opus_reviews", "doubts", "TEXT"],
   ["opus_review_history", "doubts", "TEXT"],
   ["premerge_reviews", "doubts", "TEXT"],
+  // When a history row's unsure no longer sticks to its head: set once for the unsure reviews of the old rules that were reviewed again (src/db/unsure-rereview.ts).
+  ["opus_review_history", "lifted_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -573,7 +576,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 27;
+const MIGRATION_VERSION = 28;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -626,6 +629,7 @@ function backfill(db: DatabaseSync): void {
   repoSwitchSqlite(db);
   postmergeHeldSqlite(db);
   switchOffUnapprovedSqlite(db);
+  unsureRereviewSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);
