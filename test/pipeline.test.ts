@@ -126,6 +126,7 @@ describe("pipeline api", () => {
 
   test("an operator requests and cancels, each audited", async () => {
     const boss = await signedIn("boss");
+    await db.prepare("UPDATE tracked_repos SET pipeline = 1 WHERE name = 'photocraft'").run();
     const j = await boss.post<Job>("/api/pipeline/jobs", { step: "test-echo", params: { n: 9, repo: "photocraft", run: "pass-2" } });
     assert.deepEqual(j.params, { n: 9, mode: "ok", repo: "photocraft", run: "pass-2" });
     assert.equal(j.requestedBy, "boss");
