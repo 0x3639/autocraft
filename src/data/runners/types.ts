@@ -49,6 +49,8 @@ export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since
 export type UserSettings = {
   reserve: Reserve; repos: string[]; maxCalls: number | null; interactiveSlots: number | null; manualOnly: boolean;
   skipTasks: string[]; taskItems: "all" | "started" | "mine"; runnerPrivate: boolean;
+  /** Fix red main on the user's Task Runners (src/remote/fix-red-main.ts): main-fix calls of `fixRedMainRepos` (empty: every repo), Manual only or not. */
+  fixRedMain: boolean; fixRedMainRepos: string[];
 };
 export type RunnerRow = {
   tokenId: number; login: string; role: Role | null; label: string | null; machine: Machine | null; helperVersion: string | null; createdAt: string; expiresAt: string;

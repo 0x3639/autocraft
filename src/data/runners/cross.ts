@@ -3,12 +3,12 @@
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
+import { ciEq, indexedBy, jsonEach, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
 import { MAINFIX_APPROVAL_STEP } from "../control/index.ts";
 import { endedByMerge, LIVE_STATES, MERGE_WAYS, MERGED_WORK_MS, worksOnPr } from "../workflow/fragments.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
-import { IDLE_FRESH_MS, INTERACTIVE_PROMPTS, TAKEABLE_BOUND_PROMPTS, LIVE_LEASE_MS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
+import { FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, IDLE_FRESH_MS, INTERACTIVE_PROMPTS, TAKEABLE_BOUND_PROMPTS, LIVE_LEASE_MS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
 import type { LiveLease, Tier } from "./types.ts";
 import { expireLeases } from "./calls-expiry.ts";
 import { unlease } from "./calls-unlease.ts";
@@ -59,7 +59,8 @@ export function readyWithRoomExpr(db: Db, eb: Eb, alias: string, cols: readonly 
  * call's `step` column), a call of the post-merge review's item may instead be a merged PR whose workflow, started or approved by
  * `login`, ended done through that merge since `now` less MERGED_WORK_MS (src/data/workflow/fragments.ts endedByMerge, which the Task
  * Runner snapshot reads too). With `stepRef` and `repoRef` (the call's `repo` column), a call of the main-fix step (MAINFIX_STEP) that
- * names no item may instead be on a repo whose Fix red main approval `login` gave (StartedCalls.owners in src/remote/started.ts).
+ * names no item may instead be on a repo whose Fix red main approval `login` gave (StartedCalls.owners in src/remote/started.ts), or one
+ * `login` opted in to fix (fixRedMainAllows).
  */
 export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: string, o: { stepRef?: string; repoRef?: string; now?: number; tierTokens?: readonly number[] } = {}): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
@@ -89,7 +90,28 @@ export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: stri
     w.exists(schemaEb(w).selectFrom("main.repo_step_approvals as fa").select(one).where("fa.repo", "=", ref<string>(o.repoRef)).where("fa.step", "=", MAINFIX_APPROVAL_STEP).where(ciEq(db, "fa.by", w.val(login)))),
     w.exists(schemaEb(w).selectFrom("main.tracked_repos as fo").select(one).where("fo.name", "=", ref<string>(o.repoRef)).where("fo.pipeline", "=", 1)),
   ]);
-  return w.or([itemsOwned, fixApproved]);
+  return w.or([itemsOwned, fixApproved, fixRedMainAllows(db, w, login, { stepRef: o.stepRef, repoRef: o.repoRef, callIdRef, now, tierTokens: o.tierTokens ?? [] })]);
+}
+
+/**
+ * A main-fix call (MAINFIX_STEP) that names no item, on a repo that is on with Fix red main approved, that `login` opted in to take (user_settings
+ * FIX_RED_MAIN_KEY "1", and FIX_RED_MAIN_REPOS_KEY absent or listing the repo) while no Task Runner of the approver could run it now
+ * (readyWithRoomExpr over `tierTokens`). The Task Runner snapshot's side is approvedFix in src/remote/started.ts.
+ */
+export function fixRedMainAllows(db: Db, eb: Eb, login: string, o: { stepRef: string; repoRef: string; callIdRef: string; now: number; tierTokens: readonly number[] }): Expression<SqlBool> {
+  const w = schemaEb(eb) as any;
+  const one = w.lit(1).as("one");
+  const setting = (alias: "fo" | "fr", key: string) => schemaEb(w).selectFrom(`main.user_settings as ${alias}`).select(one).where(ciEq(db, `${alias}.login`, w.val(login))).where(`${alias}.key`, "=", key);
+  return w.and([
+    w(o.stepRef, "=", MAINFIX_STEP),
+    w.not(w.exists(schemaEb(w).selectFrom("main.remote_call_items as fi").select(one).where("fi.call_id", "=", ref<number>(o.callIdRef)))),
+    w.exists(setting("fo", FIX_RED_MAIN_KEY).where("fo.value", "=", "1")),
+    w.not(w.exists(setting("fr", FIX_RED_MAIN_REPOS_KEY)
+      .where((x: any) => x.not(x.exists(schemaEb(x).selectFrom(jsonEach(db, "fr.value", "fe")).select(one).where("fe.value", "=", ref<string>(o.repoRef))))))),
+    w.exists(schemaEb(w).selectFrom("main.repo_step_approvals as fx").select(one).where("fx.repo", "=", ref<string>(o.repoRef)).where("fx.step", "=", MAINFIX_APPROVAL_STEP)
+      .where((x: any) => x.not(readyWithRoomExpr(db, x, "fx", ["by"], o.now, o.tierTokens)))),
+    w.exists(schemaEb(w).selectFrom("main.tracked_repos as ft").select(one).where("ft.name", "=", ref<string>(o.repoRef)).where("ft.pipeline", "=", 1)),
+  ]);
 }
 
 /**

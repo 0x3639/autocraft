@@ -18,7 +18,7 @@ export async function loadView(db: Db, now: number = Date.now()): Promise<Remote
   return { now, snapshot, accepted };
 }
 
-const DEFAULTS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false };
+const DEFAULTS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
 
 /** A runner user's settings (the defaults for a login the snapshot does not hold). */
 export const settingsOf = (s: RunnerSnapshot, login: string): UserSettings => s.settings.get(login.toLowerCase()) ?? DEFAULTS;

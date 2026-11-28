@@ -37,6 +37,9 @@ export const takeableBound = (promptId: string): boolean => TAKEABLE_BOUND_PROMP
 /** `user_settings` key of a login's Max calls at once and its largest value. */
 export const MAX_CALLS_KEY = "max_calls";
 export const MAX_CALLS_MAX = 64;
+/** `user_settings` keys of a login's Fix red main opt-in ("1") and the repos it covers (a JSON list; no row: every repo). */
+export const FIX_RED_MAIN_KEY = "fix_red_main";
+export const FIX_RED_MAIN_REPOS_KEY = "fix_red_main_repos";
 /** Runner statuses count as fresh for this long. */
 export const STATUS_FRESH_MS = scaled((300 + 60) * 1000);
 /** How long an empty claim counts as an idle helper: two claim intervals and some slack. */

@@ -13,7 +13,7 @@ import { itemsFit, type ItemFilter } from "./task-items.ts";
 import type { Tier } from "./protocol.ts";
 import { CALLER_STALE_MS } from "./room.ts";
 import type { Db } from "../db/index.ts";
-import { loadQueue, pickerLoginsOf, readyRunnersOf, type QueueSnapshot } from "../data/runners/index.ts";
+import { loadQueue, MAINFIX_STEP, pickerLoginsOf, readyRunnersOf, type QueueSnapshot } from "../data/runners/index.ts";
 import { canWriteOf as roomCanWrite, itemFilterIn, loadView, tiersOf, type RemoteView } from "./view.ts";
 
 /** A fresh, ready Task Runner of a user who is not cooled off. `free`: slots without the fast lane its token does not use, within the user's Max calls at once. */
@@ -82,8 +82,20 @@ export function whyWaiting(c: WhyCall, runners: readonly ReadyRunner[], ahead: n
   return mine.code === "behind" || mine.code === "busy" ? { code: "login", text: skippedBy(rel, theirs[0]!.login) } : rest;
 }
 
-/** whyWaiting past the call's pick, session, binding and people: what the ready runners' tiers, modes, rules, tasks, items and room say. */
+/** The codes of takerWhy that say no ready runner takes the call as automatic work. */
+const NO_AUTO: ReadonlySet<ModelQueueWhyCode> = new Set(["manual-only", "no-repo-access", "task-off", "items-off"]);
+
+/**
+ * whyWaiting past the call's pick, session, binding and people: what the ready runners' tiers, modes, rules, tasks, items and room say. A
+ * main-fix call that names no item and that no ready runner takes as automatic work waits for a runner with Fix red main on for its repo
+ * (fix-red-main.ts).
+ */
 function takerWhy(c: WhyCall, runners: readonly ReadyRunner[], ahead: number, canWrite: (login: string, repo: string) => boolean): { code: ModelQueueWhyCode; text: string } {
+  const why = autoWhy(c, runners, ahead, canWrite);
+  return c.step === MAINFIX_STEP && !c.refs?.length && NO_AUTO.has(why.code) ? { code: why.code, text: t("No ready Task Runner has Fix red main on for its repo") } : why;
+}
+
+function autoWhy(c: WhyCall, runners: readonly ReadyRunner[], ahead: number, canWrite: (login: string, repo: string) => boolean): { code: ModelQueueWhyCode; text: string } {
   const forTier = runners.filter((r) => r.tiers.has(c.tier));
   if (!forTier.length) return { code: "no-runner", text: `No Task Runner is ready for the ${c.tier} tier` };
   const auto = forTier.filter((r) => !r.manual);
