@@ -76,10 +76,12 @@ const trackerFor = (f: Defect, index: number, reviewAt: string | null, followups
 /**
  * Whether the pause one post-merge review put on its repo is over: the PR was reverted, its latest review has no pausing defect (also
  * once its defects are classed as not pausing), or the item that tracks each pausing defect's fix (the follow-up issue filed for it, or
- * the item it duplicates) is fixed. A defect not classed yet keeps the pause. Pure.
+ * the item it duplicates) is fixed. A defect not classed yet keeps the pause, and so does a PR with no review on record (`findings`
+ * null): nothing says what paused it. Pure.
  */
 export function causeEnded(o: { findings: readonly Defect[] | null; reviewAt: string | null; followups: readonly Followup[]; items: ReadonlyMap<number, Closed>; reverted: boolean }): boolean {
   if (o.reverted) return true;
+  if (o.findings === null) return false;
   return pausingDefects(o.findings).every(({ index, f }) => {
     if (defectClass(f) === undefined) return false;
     const tracker = trackerFor(f, index, o.reviewAt, o.followups);
@@ -126,8 +128,10 @@ export async function liftPostmergeTrips(db: Db, mainEnded: (repo: string, evide
   });
   const due = judged.filter(over);
 
-  // A trip that stays names what each of its causes waits for now (its defects classed since it tripped, a cause that ended).
-  const renamed = judged.filter((c) => !due.includes(c) && c.t.evidence.every((e, i) => e.startsWith(HELD_EVIDENCE) || c.prs[i] !== null)).flatMap((c) => {
+  // A trip that stays names what each of its causes waits for now (its defects classed since it tripped, a cause that ended); one with a
+  // cause whose review is not on record keeps the reason it has.
+  const onRecord = (c: (typeof judged)[number]): boolean => c.prs.every((n) => n === null || reviews.has(`${c.repo}#${n}`));
+  const renamed = judged.filter((c) => !due.includes(c) && onRecord(c) && c.t.evidence.every((e, i) => e.startsWith(HELD_EVIDENCE) || c.prs[i] !== null)).flatMap((c) => {
     const parts = c.t.evidence.flatMap((e, i) => {
       if (e.startsWith(HELD_EVIDENCE)) return [heldReason(e.slice(HELD_EVIDENCE.length) || "a person")];
       const n = c.prs[i]!;
