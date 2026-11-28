@@ -32,6 +32,7 @@ import { authFailure, laneForAction, noWriteReason, setExecState, SIGN_IN_REASON
 import { closeItem, commentOn, duplicateClose, UnsettledError, WritePacedError, type CloseHow, type Writer } from "../github/write.ts";
 import { Client, Transient, type Querier } from "../mirror.ts";
 import { jobItem } from "../runner/job-items.ts";
+import { rowRetryAt } from "../core/backoff.ts";
 import { commentApprovalOf } from "./approval.ts";
 import { CLOSE_KINDS } from "./gone.ts";
 import { readLive, type Live } from "./live.ts";
@@ -65,10 +66,17 @@ export type ActSummary = {
   held?: number;
   /** The write pacing's message when it held back a write. */
   paced?: string;
+  /** Why the run stopped for a failure of GitHub itself (githubWide): the job fails with it, so the repo's failure backoff applies. */
+  stopped?: string;
+  /** Rows not tried in this run: their last tries failed and their retry is later (core/backoff.ts rowRetryAt). */
+  waiting?: { ref: string; at: number; failures: number }[];
   note: string | null;
 };
 
-/** A close that fails this many times (not for a missing sign-in or access) has failed: the person sends the command again. */
+/**
+ * A close or author ask that fails this many times (not for a missing sign-in or access, nor GitHub-wide) has failed: the person sends the
+ * command again. Each failed try waits out its own backoff (core/backoff.ts rowRetryAt), while the job goes on with the repo's other rows.
+ */
 export const ACT_MAX_ATTEMPTS = 3;
 
 const refOf = (e: { repo: string; number: number }) => `${e.repo}#${e.number}`;
@@ -122,6 +130,13 @@ export async function runAct(db: Db, params: ActParams, log: (line: string) => v
   // Each close is a person's command, which is its approval in any repo (gates); they must still be able to act on it.
   // Heaviest workflow first, then in the order of the commands.
   let todo = await loadActionsDue(db, { repos: [repo], kinds: [...CLOSE_KINDS, "ask-author"] });
+  const startMs = now().getTime(), retryOf = (a: DueAction) => rowRetryAt(Number(a.attempts), a.updated_at);
+  const waiting = todo.filter((a) => retryOf(a) > startMs);
+  if (waiting.length) {
+    summary.waiting = waiting.map((a) => ({ ref: refOf(a), at: retryOf(a), failures: Number(a.attempts) }));
+    for (const w of summary.waiting) log(`  ${w.ref}: waits for its retry at ${new Date(w.at).toISOString().slice(11, 16)} UTC after ${w.failures} failure${w.failures === 1 ? "" : "s"}`);
+    todo = todo.filter((a) => retryOf(a) <= startMs);
+  }
   if (params.limit !== undefined) todo = todo.slice(0, Math.max(0, params.limit - cardWrites));
   if (dryRun) {
     for (const a of todo) log(a.kind === "ask-author" ? `  would ask the author of ${refOf(a)}` : `  would close ${refOf(a)}${a.close_as ? ` (${a.close_as})` : ""} as ${a.by}`);
@@ -140,7 +155,7 @@ export async function runAct(db: Db, params: ActParams, log: (line: string) => v
     if (r.kind === "done") (a.kind === "ask-author" ? summary.asked : summary.done).push(refOf(a));
     else if (r.kind === "skipped") summary.skipped.push({ ref: refOf(a), reason: r.reason });
     else if (r.kind === "failed") summary.failed.push({ ref: refOf(a), reason: r.reason });
-    else if (r.kind === "stop") { summary.failed.push({ ref: refOf(a), reason: r.reason }); break; }
+    else if (r.kind === "stop") { summary.stopped = `${refOf(a)}: ${r.reason}`; break; }
     else if (r.kind === "paced") { summary.paced = r.reason; break; }
   }
   log(`act ${repo}: ${summary.done.length} closed, ${summary.asked.length} authors asked, ${summary.skipped.length} skipped, ${summary.failed.length} failed`);
@@ -228,8 +243,8 @@ async function closeOne(db: Db, a: DueAction, o: { deps: ActDeps; by: By; log: (
       await say(`GitHub is failing, stopping: ${why}`);
       return { kind: "stop", reason: why };
     }
-    // The comment of a retry that already posted it is not repeated. After ACT_MAX_ATTEMPTS failed tries the close has failed; the
-    // others go on. The job ends as failed (see the step), so the registered failure backoff spaces the tries.
+    // The comment of a retry that already posted it is not repeated. After ACT_MAX_ATTEMPTS failed tries the close has failed. The
+    // others go on in this job; this row waits out its own backoff (rowRetryAt, from this write) before its next try.
     const attempts = a.attempts + 1;
     const last = attempts >= ACT_MAX_ATTEMPTS;
     const shown = last ? `stopped after ${attempts} failed tries: ${why}` : why;

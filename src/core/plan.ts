@@ -485,7 +485,11 @@ export type ItemFacts = {
   };
 
   /** A person's close of the item that the Act step carries out now (a `workflow_actions` row in `pending`), as that person. */
-  close: { id: number; by: string; weight: number; at: string; /** A comment to the PR's author that the review asked for, which acts for the person the work acts for. */ auto?: true } | null;
+  close: {
+    id: number; by: string; weight: number; at: string; /** A comment to the PR's author that the review asked for, which acts for the person the work acts for. */ auto?: true;
+    /** The row failed `failures` tries in a row (not GitHub-wide failures): it is tried again at `at` (ms), alone, while the step serves the repo's other rows. `ask`: an author ask. */
+    retry?: { at: number; failures: number; ask: boolean };
+  } | null;
 
   /** The open PR of an issue: one that closes or addresses it (`closes`), which holds it, else a person's PR that mentions it by number; null when there is none. */
   openPr: { number: number; closes: boolean } | null;

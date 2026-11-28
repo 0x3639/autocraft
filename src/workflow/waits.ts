@@ -15,6 +15,7 @@ import type { ActionKind } from "../core/plan.ts";
 import type { Db } from "../db/index.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { t, tk } from "../i18n/index.ts";
+import { rowRetryAt } from "../core/backoff.ts";
 import { loginWaitIn, takerTestIn, waitingOnIn, type RunnerHold } from "../remote/takers.ts";
 import { loadQueue } from "../data/runners/index.ts";
 import { loadView } from "../remote/view.ts";
@@ -23,7 +24,12 @@ import type { ItemWorkflow } from "./types.ts";
 /** What became of a close that is not made: it waits for its person, for the Act step, or it did not run. Null once it is made. */
 function closeWait(a: WorkflowAction | undefined): string | null {
   switch (a?.state) {
-    case "pending": return t("Closing as {login}", { login: a.by });
+    case "pending": {
+      const n = Number(a.attempts), at = rowRetryAt(n, a.updated_at);
+      if (!n) return t("Closing as {login}", { login: a.by });
+      const time = new Date(at).toISOString().slice(11, 16);
+      return n === 1 ? t("Closing as {login}: waits for its retry at {time} UTC after 1 failure", { login: a.by, time }) : t("Closing as {login}: waits for its retry at {time} UTC after {n} failures", { login: a.by, time, n });
+    }
     case "waiting-token": return t("Waiting for {login} to sign in to AutoCraft, so the close runs as them", { login: a.by });
     case "waiting-permission": return t("Not closed: {login} has no write access here", { login: a.by });
     case "failed": case "skipped": case "stopped": return t("Not closed: {why}", { why: a.reason ?? a.state });

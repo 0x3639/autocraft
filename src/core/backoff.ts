@@ -7,6 +7,9 @@ export const FAIL_BACKOFF_MAX_MS = 30 * 60_000;
 /** Minutes-long wait after `failures` failed jobs in a row: 1, 2, 4, 8, 16 minutes, then 30. */
 export const failureDelayMs = (failures: number): number => Math.min(FAIL_BACKOFF_MAX_MS, FAIL_BACKOFF_MS * 2 ** Math.max(0, failures - 1));
 
+/** When a row that failed `attempts` tries in a row, the last written at `updatedAt`, is tried again (failureDelayMs from that write); 0 when it has not failed. */
+export const rowRetryAt = (attempts: number, updatedAt: string): number => (attempts > 0 ? Date.parse(updatedAt) + failureDelayMs(attempts) : 0);
+
 /** The longest wait of the runner's own checks: they cost a few reads, and a merge leg stands still meanwhile. */
 export const RECHECK_MAX_MS = 2 * 60_000;
 

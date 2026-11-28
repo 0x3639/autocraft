@@ -57,7 +57,8 @@ import { NO_TAKER_SKIP, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
 import { APPROVED_LANE, approvedLane, hasApprovedLane, isHeadSha, ITEM_LANE, loadSteps, perItemLane, type Params, type StepDef } from "./steps.ts";
 import { repoInScope, type RepoScope, type ScopeFor } from "../core/scope.ts";
-import { loadRepoScopes } from "../data/workflow/index.ts";
+import { loadActionRetries, loadRepoScopes } from "../data/workflow/index.ts";
+import { CLOSE_KINDS } from "../act/gone.ts";
 import { refreshOutsideHolds } from "../outside.ts";
 import { ackDeadlines, addAudit, freshConfig, loadAuditMax, loadLiveConfig, loadStageLimits, loadTrips, readSettingsSnapshot, rereadSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
 import { dropJobCalls } from "./lifecycle.ts";
@@ -67,7 +68,7 @@ import { loadTakerSignature } from "../data/runners/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadDueOwnRetries } from "../data/implement/index.ts";
 import { loadRefereeFailureTimes } from "../data/triage/index.ts";
-import { failureDelayMs } from "../core/backoff.ts";
+import { failureDelayMs, rowRetryAt } from "../core/backoff.ts";
 import { STEP_STAGE, tripOf } from "../core/push-outcome.ts";
 import { planPass, type PlanPass } from "../core/plan-engine.ts";
 import { filterSeq, mapSeq, someSeq } from "../async-seq.ts";
@@ -247,6 +248,10 @@ async function servable(db: Db, ctx: PlanCtx, kind: ActionKind, step: string, fr
   if (!out.length && why !== null && ctx.notes) ctx.notes[step] ??= why;
   return out;
 }
+
+/** The Act step's closes and author asks whose last tries failed, with when each is tried again. */
+const actRetries = async (db: Db): Promise<{ id: number; failures: number; at: number }[]> =>
+  (await loadActionRetries(db, [...CLOSE_KINDS, "ask-author"])).map((r) => ({ id: r.id, failures: r.attempts, at: rowRetryAt(r.attempts, r.updatedAt) }));
 
 /** The round-robin cursor of a lane: the repo its last job took. */
 const cursorOf = async (db: Db, ctx: PlanCtx, name: "review" | "verify"): Promise<string | null> =>
@@ -643,13 +648,15 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   },
   {
     // The closes people asked for, queued card presses and held follow-up issues.
+    // A row whose last try failed waits out its own retry (rowRetryAt) while the repo's other rows go on; the lane runs again when it is due.
     name: "act",
     perRepo: true,
     scope: "cards",
     // Queued card presses: the drain runs when the first press fits under the daily limit, so the room (and the limit) is part of the input.
     extra: async (db) => {
-      const [h, { sig: held }, limit] = await db.together(() => Promise.all([queueHead(db), heldDue(db), actLimit(db)]));
-      return [h ? `queue:${h.fits ? 1 : 0}:${limit ?? "n"}` : "", held ? `${held}:${limit ?? "n"}` : ""].filter(Boolean).join("|");
+      const [h, { sig: held }, limit, retries] = await db.together(() => Promise.all([queueHead(db), heldDue(db), actLimit(db), actRetries(db)]));
+      const now = Date.now(), due = retries.filter((r) => r.at <= now).map((r) => `${r.id}:${r.failures}`).join(",");
+      return [h ? `queue:${h.fits ? 1 : 0}:${limit ?? "n"}` : "", held ? `${held}:${limit ?? "n"}` : "", due ? `retry:${due}` : ""].filter(Boolean).join("|");
     },
     detect: async (db, ctx) => {
       // Repos in the order of their best close: workflow weight, then repos that Act served least recently (so one busy repo does not keep the shared daily limit), then the oldest command.
@@ -659,13 +666,15 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         if (c && (!b || c.weight > b.weight || (c.weight === b.weight && c.at < b.at))) best.set(p.facts.repo, { weight: c.weight, at: c.at });
       }
       const first = { weight: Infinity, at: "" }, repos = reposFor(ctx, "cards");
-      const [approved, head, wakes, held] = await db.together(() => Promise.all([approvedRepos(db, repos, "comment"), queueHead(db), filingWakes(db), heldDue(db)]));
+      const [approved, head, wakes, held, retries] = await db.together(() => Promise.all([approvedRepos(db, repos, "comment"), queueHead(db), filingWakes(db), heldDue(db), actRetries(db)]));
       // The press at the head of the queue is carried out by the job of its repo once it fits; until then the planner wakes at the next UTC midnight, when room returns.
       if (head && !head.fits) ctx.wake?.push(nextUtcMidnight(Date.now()));
       else if (head && approved.has(head.repo)) best.set(head.repo, first);
       // Follow-up issues held until a PR merged: filed by the job of the PR's repo once it merged, dropped once it closed or its merge path ended.
-      // A row a stopped create left in `filing` is settled from its audit row once it is old enough: wake then.
+      // A row a stopped create left in `filing` is settled from its audit row once it is old enough, and a refused one is filed again after its backoff: wake then.
       ctx.wake?.push(...wakes);
+      // A close or author ask whose last try failed is planned again when its retry is due.
+      ctx.wake?.push(...retries.map((r) => r.at).filter((at) => at > Date.now()));
       for (const [repo, fits] of held.repos) {
         if (!fits) ctx.wake?.push(nextUtcMidnight(Date.now()));
         else if (approved.has(repo)) best.set(repo, first);

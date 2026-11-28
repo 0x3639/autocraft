@@ -96,6 +96,10 @@ export const openPrWait = (n: number): string => `open PR #${n}`;
 /** The same wait of a queued issue: its implementation starts once someone merged, closed or took up that PR. */
 export const answerPrWait = (n: number): string => `open PR #${n}, which closes it: answer that pull request`;
 
+/** The wait of a close or author ask whose last tries failed. */
+export const actRetryWait = (r: { at: number; failures: number; ask: boolean }): string =>
+  `the retry of its ${r.ask ? "comment to the author" : "close"} at ${new Date(r.at).toISOString().slice(11, 16)} UTC after ${r.failures} failure${r.failures === 1 ? "" : "s"}`;
+
 /** The wait of an open issue with nothing due and nothing to ask: it stays open as a request for anyone to pick up. */
 export const TRIAGE_WAIT = "an open request for a person to pick up";
 
@@ -154,7 +158,9 @@ export function decideItem(f: ItemFacts): ItemPlan {
   }
 
   // act: a person's close, or the comment that asks a PR's author for more work, whatever the item's scope (sending the item to the backlog takes it back). The command is its approval in any repo.
-  if (f.close && !f.held) actions.push(act("act", null, { bucket: "close", id: f.close.id, by: f.close.by }));
+  // A row whose last tries failed waits out its own backoff; the step serves the repo's other rows meanwhile.
+  const actRetry = f.close?.retry && f.now < f.close.retry.at ? f.close.retry : null;
+  if (f.close && !f.held && !actRetry) actions.push(act("act", null, { bucket: "close", id: f.close.id, by: f.close.by }));
   // implement: a queued issue's next step (implementStep); the breaker is applied by gates().
   const step = implementStep(f);
   if (step && "bucket" in step) actions.push(act("implement", null, { bucket: step.bucket }));
@@ -178,6 +184,7 @@ export function decideItem(f: ItemFacts): ItemPlan {
   // A queued issue waits on what holds its implementation.
   if (step && "wait" in step && f.open && idle) wait = step.wait;
   if (review && "wait" in review && f.open && idle) wait = review.wait;
+  if (actRetry && !f.held && idle) wait = system("act-retry", actRetryWait(actRetry));
   // An issue with nothing else due waits on the PR that closes it.
   if (wait === null && f.kind === "issue" && f.open && f.inScope && !f.held && idle) {
     if (f.openPr?.closes) wait = system("open-pr", openPrWait(f.openPr.number));

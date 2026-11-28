@@ -1,5 +1,5 @@
 // The Act step: a close command is carried out as the person who sent it, with the app's comment first. It waits for their sign-in,
-// leaves an item alone that closed or moved meanwhile, is taken back by a stop, and stops after repeated failures.
+// leaves an item alone that closed or moved meanwhile, is taken back by a stop, and waits out its own retry after a failure until it stops after repeated ones.
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
 import { endGoneCloses } from "../src/act/gone.ts";
@@ -49,7 +49,7 @@ async function readItem(w: World, q: string, vars: Record<string, unknown>, stat
 }
 
 /** The person's and the app's transports over the world's GitHub; `fail` throws for a write, `before` runs ahead of it. */
-function github(w: World, o: { signedIn?: () => boolean; states?: Record<number, string>; fail?: (s: Sent) => Error | null; before?: (s: Sent) => Promise<void> } = {}) {
+function github(w: World, o: { signedIn?: () => boolean; states?: Record<number, string>; fail?: (s: Sent) => Error | null; before?: (s: Sent) => Promise<void>; now?: () => number } = {}) {
   const sent: Sent[] = [];
   const through = (lane: Sent["lane"]) => ({ spent: 0, remaining: null as number | null, query: async (q: string, v?: object): Promise<any> => {
     const vars = (v ?? {}) as Record<string, unknown>;
@@ -68,12 +68,12 @@ function github(w: World, o: { signedIn?: () => boolean; states?: Record<number,
     permission: async () => "write",
     transports: () => ({ querier: through("person"), exec: async () => ({ code: 0, stdout: "", stderr: "" }) }),
   };
-  const deps = { querier: { ...w.gh.querier, query: async () => { throw new Error("the box's transport was used"); } }, now: () => new Date(T1), lane, app: { mint: async () => "app-token", appClient: () => through("app") } };
+  const deps = { querier: { ...w.gh.querier, query: async () => { throw new Error("the box's transport was used"); } }, now: () => new Date(o.now?.() ?? Date.parse(T1)), lane, app: { mint: async () => "app-token", appClient: () => through("app") } };
   return { sent, deps: deps as never, what: () => sent.map((s) => `${s.lane}:${s.what}`) };
 }
 const run = (w: World, g: { deps: never }, o: { onHandled?: (n: number) => void } = {}) => runAct(w.db, { repo: "app", dryRun: false, ...o }, quiet, g.deps);
 const actionOf = async (w: World, n: number) => (await loadActions(w.db, { refs: [{ repo: "app", number: n }] })).get(`app#${n}`)!.at(-1)!;
-const due = async (w: World) => (await plannedItems(w.db, "act", { repo: "app" })).map((p) => p.facts.number);
+const due = async (w: World, now?: number) => (await plannedItems(w.db, "act", { repo: "app", ...(now !== undefined && { now }) })).map((p) => p.facts.number);
 const line = async (w: World, n: number) => {
   const a = await actionOf(w, n);
   return await legWait(w.db, { id: a.workflow_id, repo: "app", number: n, kind: "issue", state: "closed" });
@@ -218,17 +218,29 @@ describe("a close that is not made", () => {
     assert.deepEqual([(await actionOf(w, 5)).state, g.sent.length], ["stopped", 0]);
   });
 
-  test("a close that fails three times has failed without blocking the others; the comment is posted once and a new command closes", async () => {
+  test("a close that fails waits out its own retry while the others run, has failed after three tries; the comment is posted once and a new command closes", async () => {
     const w = await fresh();
     await (await w.issue(5)).issue(6);
     await send(w, "close", 5);
     await send(w, "close", 6);
-    let broken = true;
-    const g = github(w, { fail: (s) => (broken && s.what === "close" && s.vars.id === "P5" ? new Error("GitHub refused the close") : null) });
+    let broken = true, ms = Date.parse(T1);
+    const g = github(w, { fail: (s) => (broken && s.what === "close" && s.vars.id === "P5" ? new Error("GitHub refused the close") : null), now: () => ms });
     const first = await run(w, g);
-    assert.deepEqual([first.done, first.failed.length], [["app#6"], 1]);
+    assert.deepEqual([first.done, first.failed.length, first.stopped], [["app#6"], 1, undefined]);
     assert.deepEqual([(await actionOf(w, 5)).state, (await actionOf(w, 5)).attempts], ["pending", 1]);
-    for (let i = 0; i < 3; i++) await run(w, g);
+    // Inside its backoff the row is neither planned nor tried, and its state line names the retry.
+    ms += 30_000;
+    assert.deepEqual(await due(w, ms), []);
+    assert.match(await line(w, 5) ?? "", /retry at 00:01 UTC after 1 failure/);
+    const waited = await run(w, g);
+    assert.deepEqual([waited.failed.length, waited.waiting?.map((x) => x.ref), (await actionOf(w, 5)).attempts], [0, ["app#5"], 1]);
+    // Once the backoff passed it is planned and tried again.
+    ms += 60_000;
+    assert.deepEqual(await due(w, ms), [5]);
+    await run(w, g);
+    assert.equal((await actionOf(w, 5)).attempts, 2);
+    ms += 3 * 60_000;
+    await run(w, g);
     const a = await actionOf(w, 5);
     assert.deepEqual([a.state, a.attempts], ["failed", 3]);
     assert.match(a.reason!, /stopped after 3 failed tries/);
@@ -245,7 +257,7 @@ describe("a close that is not made", () => {
     await send(w, "close", 5);
     await send(w, "close", 6);
     const down = await run(w, github(w, { fail: (s) => (s.what === "comment" ? new Error("HTTP 502 Bad Gateway") : null) }));
-    assert.deepEqual([down.done.length, down.failed.length, (await actionOf(w, 5)).attempts], [0, 1, 0]);
+    assert.deepEqual([down.done.length, !!down.stopped, (await actionOf(w, 5)).attempts], [0, true, 0]);
     await run(w, github(w, { fail: (s) => (s.what === "close" && s.vars.id === "P5" ? new Error("gh failed: Resource not accessible (HTTP 403)") : null) }));
     assert.deepEqual([(await actionOf(w, 5)).state, (await actionOf(w, 6)).state], ["waiting-permission", "done"]);
   });
