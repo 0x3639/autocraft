@@ -95,8 +95,7 @@ function facts(db: Db, scope: BrowseScope, inner: (eb: kx.AnyEb) => Expression<S
       rank("$.type").as("classified"),
       eb.case().when("i.kind", "=", "pr").then(kx.jsonNum(db, "i.closing_issues", "$[0]")).else(eb.ref("cl.pr")).end().as("linked"),
       eb.case()
-        // A row only the automatic merge rule started asks nobody (src/workflow/asked.ts): it is stopped, not waiting on a person.
-        .when(eb.and([eb("w.state", "in", [...ASKING_STATES]), eb("w.started_by", "=", RULE_STARTER), eb("w.approved_by", "is", null), eb("w.taken_by", "is", null)])).then("stopped")
+        // A question is a decision any maintainer with write access gives, also on a row only the automatic merge rule started: it waits on a person.
         .when("w.state", "in", [...ASKING_STATES]).then("waiting")
         .when("w.state", "=", "waiting").then("author")
         .when("w.state", "in", LIVE_STATES).then("running")
@@ -115,9 +114,14 @@ function facts(db: Db, scope: BrowseScope, inner: (eb: kx.AnyEb) => Expression<S
         .when("w.state", "=", "blocked").then("stopped")
         .when("w.state", "=", "waiting").then("waiting")
         .else("running").end().as("step_state"),
+      // In the reader's inbox: the people the question names (src/workflow/asked.ts) and whoever wrote in the item's conversation.
       eb.case().when(eb.and([
         eb("w.state", "in", [...ASKING_STATES]),
-        eb.or([eb.and([kx.ciEq(db, "w.started_by", eb.val(me)), eb("w.started_by", "<>", RULE_STARTER)]), kx.ciEq(db, eb.fn.coalesce("w.approved_by", eb.val("")), eb.val(me)), kx.ciEq(db, eb.fn.coalesce("w.taken_by", eb.val("")), eb.val(me))]),
+        eb.or([
+          eb.and([kx.ciEq(db, "w.started_by", eb.val(me)), eb("w.started_by", "<>", RULE_STARTER)]), kx.ciEq(db, eb.fn.coalesce("w.approved_by", eb.val("")), eb.val(me)), kx.ciEq(db, eb.fn.coalesce("w.taken_by", eb.val("")), eb.val(me)),
+          eb.exists(k.selectFrom("main.chat_messages as cm").innerJoin("main.chat_conversations as cc", "cc.id", "cm.conversation_id").select(one(eb))
+            .whereRef("cc.repo", "=", "i.repo").whereRef("cc.number", "=", "i.number").where("cm.kind", "=", "said").where(kx.ciEq(db, "cm.author", eb.val(me)))),
+        ]),
       ])).then(1).else(0).end().as("asks_me"),
       eb.case().when("w.approved_by", "is not", null).then(1).else(0).end().as("approved"),
       eb.case().when(isDuplicateClose(db, eb, "i.repo", "i.number")).then(1).else(0).end().as("duplicate"),
