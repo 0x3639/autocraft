@@ -1862,6 +1862,16 @@ export interface OutsideReleased {
   at: string;
 }
 
+export interface OverlapTries {
+  repo: string;
+  number: number;
+  head: string;
+  failures: Generated<number>;
+  reason: string | null;
+  changed: Generated<number>;
+  at: string;
+}
+
 export interface OwnCommits {
   repo: string;
   sha: string;
@@ -3047,6 +3057,7 @@ export interface DB {
   outside_admitted: OutsideAdmitted;
   outside_holds: OutsideHolds;
   outside_released: OutsideReleased;
+  overlap_tries: OverlapTries;
   own_commits: OwnCommits;
   own_pushes: OwnPushes;
   owner_statements: OwnerStatements;
@@ -3276,6 +3287,7 @@ export interface DB {
   "main.outside_admitted": OutsideAdmitted;
   "main.outside_holds": OutsideHolds;
   "main.outside_released": OutsideReleased;
+  "main.overlap_tries": OverlapTries;
   "main.own_commits": OwnCommits;
   "main.own_pushes": OwnPushes;
   "main.owner_statements": OwnerStatements;
@@ -3509,6 +3521,7 @@ export const COLUMNS = {
   outside_admitted: ["repo", "number", "at"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],
   outside_released: ["repo", "number", "by", "at"],
+  overlap_tries: ["repo", "number", "head", "failures", "reason", "changed", "at"],
   own_commits: ["repo", "sha", "action", "at"],
   own_pushes: ["repo", "number", "from_oid", "to_oid", "action", "at", "lines", "landed_at"],
   owner_statements: ["id", "source_kind", "source_id", "repo", "number", "item_title", "author", "text", "at", "embedding", "model", "ignored"],

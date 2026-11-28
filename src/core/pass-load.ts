@@ -15,7 +15,7 @@ import { loadIssueReviewFacts, type IssueReviewFact } from "../data/issuereview/
 import { loadHolds as loadOutsideHolds, type HoldInfo } from "../data/intake/index.ts";
 import { loadMergeFacts, loadOwnIntegration, loadVsMain, type MergeFacts, type VsMainRow } from "../data/merge/index.ts";
 import {
-  loadAuthorPermissions, loadComments, loadDiffFacts, loadFormalReviews, loadGates, loadItems, loadItemsWithHashes, loadOpenPrLinks, loadPrMirror, loadRepoCiSignals, loadRepos,
+  loadAuthorPermissions, loadComments, loadDiffFacts, loadFiles, loadFormalReviews, loadGates, loadItems, loadItemsWithHashes, loadOpenPrLinks, loadPrMirror, loadRepoCiSignals, loadRepos,
   type DiffFactsRow, type Gate, type PrMirror, type RepoCiSignals, type RepoRow, type ReviewFact,
 } from "../data/mirror/index.ts";
 import type { CommentOut, ItemHashes, ItemOf, OpenPrRow } from "../data/mirror/types.ts";
@@ -103,6 +103,8 @@ export type PrPassData = {
   postSource: Awaited<ReturnType<typeof postSourcesOf>>;
   /** The reviews that may carry to the PR's head (`carryHead`), whether or not they are stale. */
   carried: Map<RefKey, Carried>;
+  /** The changed paths at the current head of the open PRs with a live workflow (approved work lands together where they overlap). */
+  files: Map<RefKey, string[]>;
 };
 
 const refKey = (repo: string, number: number): RefKey => `${repo}#${number}`;
@@ -206,6 +208,7 @@ export async function loadPrPass(db: Db, keys: KeySource, o: PrPassOptions, endW
     inScope: scoped, mergeActions, mainRed, vsMain, batchBackoff, quiet, longLived, authorWrites: authorWritesIn(control.settings.get(PIPELINE_LOGIN_KEY), authorPerms, o.now), holds,
     tasks: new Map(), ownCommits: new Set(), statements: new Map(), act: new Map(),
     settled: new Map(), tiers: new Map(), postSource: async () => null, blockers: { item: new Map(), pending: new Set(), latest: new Map() }, carried: new Map(),
+    files: new Map(),
   };
   await endWave();
 
@@ -230,14 +233,16 @@ export async function loadPrPass(db: Db, keys: KeySource, o: PrPassOptions, endW
   for (const [key, r] of review.latest) if (mirror.get(key)?.item.state === "OPEN") for (const b of r.blocked_by) blockers.add(b);
   const authors = rows.scoped.flatMap((key) => { const i = mirror.get(key)!.item; return i.author ? [{ login: i.author, id: i.author_id ?? null }] : []; });
   const actors = [...workflow.live, ...workflow.ofPr].flatMap(([key, w]) => (workflow.actors.get(w.id) ?? []).map((login) => ({ login, repo: asRef(key).repo })));
-  const [tasks, ownCommits, premerge, membersInScope, settled, tiers, postSource, reads, act] = await Promise.all([
+  const approved = [...workflow.live.keys()].filter((key) => mirror.get(key)?.item.state === "OPEN").map(asRef);
+  const [tasks, ownCommits, premerge, membersInScope, settled, tiers, postSource, reads, act, files] = await Promise.all([
     loadTaskStates(db, patchTaskIds(patches)), loadOwnCommits(db, pairs),
     loadPremerge(db, entryHeads), loadInScope(db, members), loadSettled(db, rows.scoped.map(asRef), o.base.run), tiersOf(db, authors),
     postSourcesOf(db, rows.all.filter((key) => review.latest.get(key)?.mode === CARRIED || workflow.live.get(key)?.approved)), loadBlockerReads(db, blockers),
     actors.length ? loadActFacts(db, actors) : Promise.resolve(new Map<PermKey, ActFacts>()),
+    approved.length ? loadFiles(db, approved) : Promise.resolve(new Map<RefKey, { path: string }[]>()),
   ]);
   for (const k of membersInScope) data.inScope.add(k);
-  Object.assign(data, { tasks, ownCommits, settled, tiers, postSource, blockers: reads, act });
+  Object.assign(data, { tasks, ownCommits, settled, tiers, postSource, blockers: reads, act, files: new Map([...files].map(([key, rows]) => [key, rows.map((r) => r.path)])) });
   for (const [k, v] of premerge) data.review.premerge.set(k, v);
   await endWave();
 

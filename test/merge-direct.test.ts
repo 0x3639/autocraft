@@ -151,3 +151,27 @@ test("of the PRs behind the default branch only the first in merge order is upda
   assert.ok(!updates(plans[0]!) && !plans[1]!.actions.some((a) => a.kind === "merge"));
   assert.match(plans[1]!.wait ?? "", /batch in flight/);
 });
+
+test("approved PRs that change the same files go to one batch together; one whose combining failed twice merges on its own after the PR it overlaps", () => {
+  const ready = (number: number, files: string[], more = {}) => prFacts({ number, score: 50, handOver: true, files, ...more });
+  const merge = (p: ReturnType<typeof decidePr>) => p.actions.find((a) => a.kind === "merge");
+  // #1 and #3 share a generated file, #2 bridges #3 to #4; #5 changes nothing the others change.
+  const plans = decidePrs([ready(1, ["docs/api.md", "src/a.rs"]), ready(2, ["src/b.rs", "src/c.rs"]), ready(3, ["docs/api.md", "src/b.rs"]), ready(4, ["src/c.rs"]), ready(5, ["src/e.rs"])]);
+  const groups = plans.map((p) => merge(p)?.params?.overlap);
+  assert.ok(plans.slice(0, 4).every((p) => merge(p)?.params?.path === "batch"));
+  assert.equal(new Set(groups.slice(0, 4)).size, 1, "one connected set lands in one batch");
+  assert.equal(merge(plans[4]!)?.params?.path, "direct");
+  assert.equal(groups[4], undefined);
+
+  // Combining #2 failed twice at its head: it leaves the set and waits for #1, the PR ahead of it that it overlaps.
+  const failed = { overlapFailed: { failures: 2, reason: "the patch check rejected the combination" } };
+  const [first, second] = decidePrs([ready(1, ["docs/api.md"]), ready(2, ["docs/api.md"], failed)]);
+  assert.equal(merge(first!)?.params?.path, "direct", "a set of one is no set");
+  assert.equal(merge(second!), undefined);
+  assert.equal(second!.waitCode, "overlap");
+  assert.match(second!.wait ?? "", /merge of app#1 first.*failed 2 times/);
+  // A quiet fix or a PR whose files were not read is never grouped.
+  const [quiet, unread] = decidePrs([ready(1, ["docs/api.md"], { quiet: true }), prFacts({ number: 2, score: 50, handOver: true })]);
+  assert.equal(merge(quiet!)?.params?.path, "direct");
+  assert.equal(merge(unread!)?.params?.path, "direct");
+});

@@ -58,7 +58,7 @@ const lastLines = (text: string, n: number): string => text.split(/(?<=\n)/).sli
 
 type CheckSections = NonNullable<FixupCheckInput["conflict"]>["files"];
 /** The check's view of the sections; `answer(s)` gives the resolved text of a section. Measured as the prompt renders it. */
-const checkSections = (shown: ConflictFile[], answer: (s: ConflictSection) => string): CheckSections =>
+export const checkSections = (shown: ConflictFile[], answer: (s: ConflictSection) => string): CheckSections =>
   shown.map((f) => ({ path: f.path, sections: f.sections.map((s) => ({ id: s.id, line: s.line, before: lastLines(s.before, CHECK_CONTEXT), ours: s.ours, theirs: s.theirs, resolved: answer(s), after: s.after.split(/(?<=\n)/).slice(0, CHECK_CONTEXT).join("") })) }));
 const checkSize = (files: CheckSections): number => untrustedJson({ files }).length;
 

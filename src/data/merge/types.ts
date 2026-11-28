@@ -98,6 +98,10 @@ export type MergeFacts = {
   integration: Map<RefKey, BatchOfPr>;
   /** Refs that are, or were, the PR of some batch. */
   batchPrs: Set<RefKey>;
+  /** Heads whose combining with the overlapping PRs before them in a batch failed (src/merge/overlap.ts), with the last reason. */
+  overlapFailures: Map<HeadRef, { failures: number; reason: string | null }>;
+  /** Heads whose combination in a batch changed lines of their own diff. */
+  combinedHeads: Set<HeadRef>;
 };
 export type BatchMembership = { batchId: number; state: string; branch: string; prNumber: number | null };
 export type BatchPageView = { batch: BatchView; parent: BatchState | null; children: { id: number; createdAt: string }[] };

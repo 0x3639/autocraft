@@ -15,7 +15,7 @@ const parse = <T>(text: string | null | undefined, fallback: T): T => {
 
 /**
  * Every merge fact the planner needs for `keys`: attempts, merged history, verifications, run approvals, unknown state, batch
- * membership, screenshot regressions. 8 statements in one `together` wave whatever the key count, and one more when an integration PR is a merge
+ * membership, screenshot regressions, failed overlap tries. 9 statements in one `together` wave whatever the key count, and one more when an integration PR is a merge
  * train car built on another. An integration PR's `membersReviewed` is true while every member, and every member of the active cars below it,
  * has a final take or take-fix review at its batched head, or is approved for merge and handed over there with a clean pre-merge review.
  */
@@ -23,7 +23,7 @@ export async function loadMergeFacts(db: Db, keys: KeySource): Promise<MergeFact
   const q = queryDb(db);
   const k = q.k as any;
   const onKey = (alias: string) => (j: any) => j.onRef("kk.repo", "=", `${alias}.repo`).onRef("kk.number", "=", `${alias}.number`);
-  const [attempts, merged, verifs, runs, unknown, batches, batchPrs, regressions] = await db.together(() => Promise.all([
+  const [attempts, merged, verifs, runs, unknown, batches, batchPrs, regressions, overlaps] = await db.together(() => Promise.all([
     // The newest attempt at each head and the refusals there.
     q.all(k.selectFrom((eb: any) => eb.selectFrom("merges as m").innerJoin(resolveKeys(db, keys, "kk"), onKey("m"))
       .select((e: any) => [
@@ -48,12 +48,18 @@ export async function loadMergeFacts(db: Db, keys: KeySource): Promise<MergeFact
     q.all(k.selectFrom("merge_batches as b").innerJoin(resolveKeys(db, keys, "kk"), (j: any) => j.onRef("kk.repo", "=", "b.repo").onRef("kk.number", "=", "b.pr_number")).select(["b.repo", "b.pr_number"])) as Promise<any[]>,
     q.all(k.selectFrom("screenshot_runs as s").innerJoin(resolveKeys(db, keys, "kk"), onKey("s")).where("s.held", "=", 1)
       .select(["s.repo", "s.number", "s.head_sha", "s.comparison", "s.finished_at"])) as Promise<any[]>,
+    q.all(k.selectFrom("overlap_tries as o").innerJoin(resolveKeys(db, keys, "kk"), onKey("o")).where((eb: any) => eb.or([eb("o.failures", ">", 0), eb("o.changed", ">", 0)]))
+      .select(["o.repo", "o.number", "o.head", "o.failures", "o.reason", "o.changed"])) as Promise<any[]>,
   ]));
 
   const facts: MergeFacts = {
     attempts: new Map(), merged, verifications: new Map(), runs: new Map(), unknown: new Map(), batchStates: new Map(), batchFailedAt: new Map(), regressions: new Map(),
-    activeBatched: new Set(), integration: new Map(), batchPrs: new Set(batchPrs.map((r) => refOf(r.repo, r.pr_number))),
+    activeBatched: new Set(), integration: new Map(), batchPrs: new Set(batchPrs.map((r) => refOf(r.repo, r.pr_number))), overlapFailures: new Map(), combinedHeads: new Set(),
   };
+  for (const r of overlaps) {
+    if (Number(r.failures) > 0) facts.overlapFailures.set(headOf(r.repo, r.number, r.head), { failures: Number(r.failures), reason: r.reason ?? null });
+    if (Number(r.changed) > 0) facts.combinedHeads.add(headOf(r.repo, r.number, r.head));
+  }
   for (const r of attempts) {
     facts.attempts.set(headOf(r.repo, r.number, r.head_oid), { outcome: r.outcome, reason: r.reason, ci: r.ci, mergeable: r.mergeable, at: r.at, refusals: Number(r.refusals), path: r.path, method: r.method } as MergeAttempt);
   }

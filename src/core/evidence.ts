@@ -123,11 +123,12 @@ export function neededReview(w: GoneOnPr, pushes: readonly RecordedPush[], head:
 export type LandedApproval = { approvedAt: string; since: string; prOpenedAt: string | null };
 
 /** Why the merge of `head` gets a review of what it landed; null when it merged as a person approved it. */
-export function landedWhy(m: { head: string; approval: LandedApproval | null; pushes: readonly RecordedPush[] }): LandedWhy | null {
+export function landedWhy(m: { head: string; approval: LandedApproval | null; pushes: readonly RecordedPush[]; combined?: boolean }): LandedWhy | null {
   const a = m.approval;
   if (!a) return "rule";
   if (a.prOpenedAt !== null && Date.parse(a.prOpenedAt) > Date.parse(a.approvedAt)) return "implementation";
-  return codePushes(m.pushes, ownHeads(m.pushes, m.head), a.since).length ? "push" : null;
+  // A batch that combined it with overlapping PRs changed its own lines in the merge (src/merge/overlap.ts): that is our code too.
+  return m.combined || codePushes(m.pushes, ownHeads(m.pushes, m.head), a.since).length ? "push" : null;
 }
 
 // ---- CI

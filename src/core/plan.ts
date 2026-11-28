@@ -324,6 +324,10 @@ export type PrFacts = {
   conflict: { bucket: string; base: string; /** The base branch name is one fix-up may merge. */ baseOk: boolean; /** When a capped bucket ends, or an ask-retry bucket's comment is due again (ms). */ until?: number; } | null;
   /** Member of a merge batch that is checking or open, at any head. */
   inActiveBatch: boolean;
+  /** The changed paths at the head, on a PR with a live workflow whose files were read; absent otherwise (src/core/decide.ts overlapHolds). */
+  files?: readonly string[];
+  /** Failed tries at combining this head with the PRs it overlaps in a batch (src/merge/overlap.ts); absent when none failed. */
+  overlapFailed?: { failures: number; reason: string | null };
   /** Fix-up of a take-fix review at the current head: its usable fixes, the tries used (since the merge approval on a PR approved for merge) and the final rows recorded at the head (fixups.state, no source). */
   fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string } | null;
   /**
