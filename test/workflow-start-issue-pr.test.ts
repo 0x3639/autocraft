@@ -14,7 +14,6 @@ import { parse } from "../src/workflow/parse.ts";
 import { eventsOf, insertWorkflow, liveWorkflow, updateWorkflow, workflowHistory } from "../src/workflow/store.ts";
 import { loadPrWorkflows } from "../src/data/workflow/index.ts";
 import { implementMay, implementRefusal, moveTurns } from "../src/implement/gate.ts";
-import { setMergeApproval } from "../src/merge/approval.ts";
 import { LANES, planCtx } from "../src/runner/autopilot.ts";
 import { T0, T1 } from "./world-db.ts";
 import { actor, before, fails, implementing, implementJobs, legs8, MAINT, reviewed, run, send, settle, steps, unstarted } from "./workflow-start-world.ts";
@@ -180,8 +179,8 @@ test("a revision runs for whoever last answered, approved or started the issue's
 });
 
 test("implementing again leaves the PR of stopped work stopped, reopened or not", async () => {
+  // The repo is on, so its own rule could merge the PR were it not stopped.
   const w = await implementing("implement");
-  await setMergeApproval(w.db, MAINT, "app", true);
   await run(w, "stop", 7);
   // The work ran, was stopped and its PR closed before the next start.
   await w.db.run(w.db.k.updateTable("main.item_workflows").set({ started_at: T0 }).where("number", "=", 7));

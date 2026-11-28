@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { setCommentApproval } from "../src/act/approval.ts";
 import { runFixup } from "../src/fixup/index.ts";
 import { viewFile } from "../src/fixup/excerpt.ts";
 import { validatePatch } from "../src/fixup/patch.ts";
@@ -8,6 +7,7 @@ import { REPO_PATH } from "../src/sandbox/command.ts";
 import { fresh, T1, world } from "./helpers/fixup-world.ts";
 import type { Db } from "./helpers/raw-db.ts";
 import * as kx from "../src/db/kx.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 
 describe("candidate selection", () => {
 
@@ -192,7 +192,7 @@ describe("a second ask on a PR we already asked", () => {
   async function twice(push: "none" | "ours") {
     const w = world({ canModify: false });
     const db = await fresh(w.head, { canModify: false });
-    await setCommentApproval(db, "op", "app", true);
+    await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
     await runFixup(db, { repo: "app", dryRun: false }, () => {}, w.deps);
     assert.equal((await fixupRows(db))[0]!.state, "asked");
     for (const r of await db.all(db.k.selectFrom("audit").select([kx.rowid("audit").as("id"), "details"]).where("action", "=", "fixup-comment"))) {

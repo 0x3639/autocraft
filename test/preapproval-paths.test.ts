@@ -10,7 +10,7 @@ import type { CifixRow } from "../src/data/changes/types.ts";
 import { HEAD, prFacts } from "./world.ts";
 
 type Over = Parameters<typeof prFacts>[0];
-const NO_COMMENT = { repoFacts: { commentApproved: false } } as const;
+const OFF = { repoOn: false } as const;
 const LATER = { unsent: { until: Date.parse("2026-11-04T13:00:00Z") } } as const;
 const FINAL = { unsent: "final" } as const;
 const red = (o: Record<string, unknown> = {}, over: Over = {}): Over => ({
@@ -25,7 +25,7 @@ const CI: [string, Over, FixPath][] = [
   ["a push under way", red({ states: ["pushing"] }), "fix"],
   ["a required check still runs: the CI fix waits for the run to end", red({ running: true }), "fix"],
   ["the failure log could not be read yet: read again after a backoff", red({ readAgainAt: Date.parse("2026-11-04T13:00:00Z") }), "fix"],
-  ["a rerun waits for approval", red({ infraRuns: [7] }, { repoFacts: { ciApproved: false } }), null],
+  ["a rerun in a repo that is off", red({ infraRuns: [7] }, OFF), null],
   // A person approved the merge: what the CI fix gives up on is theirs, never the contributor's.
   ["the tries at the head are used: the approver is asked", red({ tries: 2, states: ["failed", "failed"] }), null],
   ["the pushes of the PR are used: the approver is asked", red({ totalPushes: 2 }), null],
@@ -53,8 +53,8 @@ const FIX: [string, Over, FixPath][] = [
   ["an ask that did not reach GitHub is not posted again: the approver is asked", takefix(LATER, CLOSED), null],
   ["the ask never reached GitHub", takefix(FINAL, CLOSED), null],
   ["the ask failed", takefix({ recorded: ["comment-failed"] }, CLOSED), null],
-  ["nobody can be asked: no comment approval", takefix({}, { ...CLOSED, ...NO_COMMENT }), null],
-  ["tries used up and no comment approval", takefix({ attempts: 2 }, NO_COMMENT), null],
+  ["nobody can be asked: the repo is off", takefix({}, { ...CLOSED, ...OFF }), null],
+  ["tries used up and the repo is off", takefix({ attempts: 2 }, OFF), null],
   ["nobody can be asked: a quiet PR", takefix({}, { ...CLOSED, quiet: true }), null],
   ["nobody to ask: a PR of our own", takefix({ recorded: ["asked"] }, { ...CLOSED, authorIsPipeline: true }), null],
 ];

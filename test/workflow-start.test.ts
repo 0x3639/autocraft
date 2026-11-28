@@ -15,17 +15,25 @@ import type { PrChecks } from "../src/review/checks.ts";
 import { T0, T1, type World } from "./world-db.ts";
 import { before, earlier, implementing, legs8, MAINT, mergesAsPerson, press, pushed, review, run, send, settle, unstarted } from "./workflow-start-world.ts";
 
-for (const pipeline of [true, false]) {
-  test(`merge on an unstarted PR of a repo without merge approval, its pipeline ${pipeline ? "on" : "off"}, merges as the sender`, async () => {
-    const w = await unstarted(pipeline);
-    await run(w, "merge");
-    await settle(w);
-    await mergesAsPerson(w);
-  });
-}
+test("merge on an unstarted PR merges as the sender", async () => {
+  const w = await unstarted();
+  await run(w, "merge");
+  await settle(w);
+  await mergesAsPerson(w);
+});
+
+test("merge on a PR of a repo that is off is refused, starts nothing and merges nothing", async () => {
+  const w = await unstarted(false);
+  const o = await send(w, "merge");
+  assert.equal(o.outcome, "refused");
+  assert.match(o.line, /AutoCraft is off for/);
+  await settle(w);
+  assert.equal(await liveWorkflow(w.db, "app", 1), null);
+  assert.deepEqual((await w.prPlan(1)).actions, []);
+});
 
 test("an approved review start in such a repo merges after its review", async () => {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await run(w, "review and merge");
   await settle(w);
   assert.equal((await preapprovalOf(w.db, "app", 1))?.state, "review");
@@ -36,7 +44,7 @@ test("an approved review start in such a repo merges after its review", async ()
 
 test("an item someone stopped, closed or put in the backlog starts again with every entry, and merges", async () => {
   for (const end of ["stop", "backlog", "close"]) {
-    const w = await unstarted(end !== "stop");
+    const w = await unstarted();
     for (const start of ["review", "fix-up", "review and merge", "fix-up and merge", "merge"]) {
       await run(w, start);
       const wf = (await liveWorkflow(w.db, "app", 1))!;
@@ -55,7 +63,7 @@ test("an item someone stopped, closed or put in the backlog starts again with ev
 });
 
 test("a stopped issue can be implemented again", async () => {
-  const w = await (await unstarted(false)).issue(7);
+  const w = await (await unstarted()).issue(7);
   for (const end of ["stop", "backlog", "close"]) {
     await run(w, "implement and merge", 7);
     assert.ok(implementStep((await loadItemFact(w.db, "app", 7))!), `planned again after ${end}`);
@@ -102,7 +110,7 @@ test("an approval while the merge leg of the PR's issue works is refused", async
 });
 
 test("a fix-up-and-merge card pressed on a workflow nobody approved approves it as the presser", async () => {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await run(w, "review");
   assert.equal((await liveWorkflow(w.db, "app", 1))!.approvedBy, null);
   await press(w, "fix-up, merge");
@@ -112,7 +120,7 @@ test("a fix-up-and-merge card pressed on a workflow nobody approved approves it 
 });
 
 test("a fix-up-and-merge card pressed on an unstarted PR starts it, approved by the presser", async () => {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await press(w, "fix-up, merge");
   await review(w);
   await settle(w);
@@ -121,7 +129,7 @@ test("a fix-up-and-merge card pressed on an unstarted PR starts it, approved by 
 
 test("trying a failed merge again approves as the person who pressed it, whatever became of its workflow", async () => {
   for (const ended of [false, true]) {
-    const w = await unstarted(false);
+    const w = await unstarted();
     await run(w, "review");
     const wf = (await liveWorkflow(w.db, "app", 1))!;
     await w.db.run(w.db.k.insertInto("main.preapprovals").values({ repo: "app", number: 1, by: "ann", at: T0, instructions: "rename a to b", state: "failed", from_head: "sha1", updated_at: T0, fix_id: 99, workflow_id: wf.id }));
@@ -139,7 +147,7 @@ test("trying a failed merge again approves as the person who pressed it, whateve
 test("implement on an issue whose earlier implementation ended starts afresh", async () => {
   const cases = [{ state: "closed", pr: "CLOSED" }, { state: "merged", pr: "MERGED" }, { state: "pr-opened", pr: "CLOSED" }, { state: "stuck", pr: "CLOSED" }, { state: "closed", pr: "OPEN" }] as const;
   for (const c of cases) {
-    const w = await (await unstarted(false)).issue(7);
+    const w = await (await unstarted()).issue(7);
     await setFeature(w.db, "implement", true, MAINT, "app");
     const id = await earlier(w, c);
     await run(w, "implement and merge", 7);
@@ -163,7 +171,7 @@ test("implement on an issue whose earlier implementation ended starts afresh", a
 });
 
 test("a PR closed during the workflow that opened it ends the workflow", async () => {
-  const w = await (await unstarted(false)).issue(7);
+  const w = await (await unstarted()).issue(7);
   await run(w, "implement and merge", 7);
   const id = await earlier(w, { state: "pr-opened", pr: "OPEN" });
   await settle(w);
@@ -195,7 +203,7 @@ test("a PR that a live implement workflow works on starts no work of its own, an
 });
 
 test("an approved PR that is a draft and has no leg waits to be marked ready, and its leg starts then", async () => {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await run(w, "merge");
   await settle(w);
   await w.db.run(w.db.k.deleteFrom("main.preapprovals"));
@@ -223,7 +231,7 @@ test("a merge nobody can make is refused with the reason, as an entry and on a s
     [/aimed at release/, (w: World) => w.db.run(w.db.k.updateTable("main.items").set({ base_ref: "release" }).where("number", "=", 1))],
     [/no CI/, (w: World) => w.db.run(w.db.k.updateTable("main.pr_checks").set({ overall: "none", checks: "[]" }))],
   ] as const) {
-    const w = await unstarted(false);
+    const w = await unstarted();
     await set(w);
     for (const text of ["merge", "review and merge"]) {
       const o = await send(w, text);
@@ -240,7 +248,7 @@ test("a merge nobody can make is refused with the reason, as an entry and on a s
 });
 
 test("an approved merge at a pre-merge defect whose fix-up rounds are used gets a fix-up of the defects as the approver, with no question", async () => {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await w.db.run(w.db.k.deleteFrom("main.premerge_reviews"));
   await run(w, "merge");
   await w.premerge(1, "defect", false);
@@ -254,7 +262,7 @@ test("an approved merge at a pre-merge defect whose fix-up rounds are used gets 
 });
 
 test("an approved merge at a pre-merge defect goes on without a question once the author's fix passes the review round", async () => {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await w.db.run(w.db.k.deleteFrom("main.premerge_reviews"));
   await run(w, "review and merge");
   await settle(w);
@@ -279,7 +287,7 @@ test("an approved merge at a pre-merge defect goes on without a question once th
 });
 
 test("drop of a blocking pre-merge finding overrules it and withdraws the fix-up AutoCraft asked for it: the merge goes on with green CI and no new pre-merge review", async () => {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await w.db.run(w.db.k.deleteFrom("main.premerge_reviews"));
   await run(w, "merge");
   await w.premerge(1, "defect", false);
@@ -299,7 +307,7 @@ test("drop of a blocking pre-merge finding overrules it and withdraws the fix-up
 });
 
 test("a dropped pre-merge finding the review repeats after an accepted author push is a new part, and dropping it again merges on green CI", async () => {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await w.db.run(w.db.k.deleteFrom("main.premerge_reviews"));
   await run(w, "merge");
   await w.premerge(1, "defect", false);

@@ -30,10 +30,9 @@ export const run = async (w: World, text: string, number = 1) => {
   assert.equal(o.outcome, "run", `${text}: ${o.line}`);
 };
 
-/** A feature PR nobody started, in a repo that approved neither merges nor pushes; its facts are ready for a merge at sha1. */
-export async function unstarted(pipeline = true): Promise<World> {
-  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT);
-  await w.db.run(w.db.k.updateTable("main.tracked_repos").set({ pipeline: pipeline ? 1 : 0 }));
+/** A feature PR nobody started, in a repo that is on (`on` false: off); its facts are ready for a merge at sha1. */
+export async function unstarted(on = true): Promise<World> {
+  const w = current = await (await (await world()).repo(on)).acting(MAINT);
   return await (await (await w.pr(1, { label: "feature" })).verified(1)).premerge(1, "clean");
 }
 export const settle = (w: World) => untilQuiet(w.db, [() => advanceWorkflows(w.db), () => advancePreapprovals(w.db)], 5);
@@ -83,7 +82,7 @@ export async function earlier(w: World, o: { state: string; pr: "CLOSED" | "MERG
 
 /** Issue 7 implemented (approved when `text` says so), PR 8 opened by it at sha8. */
 export async function implementing(text: string): Promise<World> {
-  const w = await (await unstarted(false)).issue(7);
+  const w = await (await unstarted()).issue(7);
   await run(w, text, 7);
   await earlier(w, { state: "pr-opened", pr: "OPEN" });
   await addOwnCommits(w.db, [{ repo: "app", sha: "sha8", action: "implement-push" }]);
@@ -121,7 +120,7 @@ export const pushRecorded = (w: World) => w.db.run(w.db.k.insertInto("main.push_
 
 /** A PR whose review conflicts with its base branch, back with its recommendation. */
 export async function conflicting(o: { verdict: "take" | "take-fix"; fixes?: { file: string; change: string; title?: string; major?: boolean }[]; canModify?: boolean; before?: (w: World) => Promise<unknown> }): Promise<World> {
-  const w = await unstarted(false);
+  const w = await unstarted();
   await w.db.run(w.db.k.updateTable("main.items").set({ base_ref: "main" }).where("number", "=", 1));
   await run(w, "review");
   await w.db.run(w.db.k.updateTable("main.pr_checks").set({ mergeable: "CONFLICTING", maintainer_can_modify: o.canModify === false ? 0 : 1 }));

@@ -17,8 +17,8 @@ const SECRET = "hook-secret";
 const OP_ID = 101;
 
 let current: World | null = null;
-const fresh = async (off: Parameters<World["repo"]>[0] = []): Promise<World> => {
-  const w = (current = await (await world()).repo(off));
+const fresh = async (on = true): Promise<World> => {
+  const w = (current = await (await world()).repo(on));
   await w.db.run(w.db.k.updateTable("access").set({ github_id: OP_ID }).where("login", "=", OPERATOR));
   await w.db.run(w.db.k.insertInto("settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
   return w;
@@ -451,16 +451,22 @@ describe("comment-time checks", () => {
     assert.equal(await started(w, 1), "review");
   });
 
-  test("a refused person's answer needs the repo's comment approval; the operator's own does not", async () => {
-    const w = await (await fresh(["comment"])).pr(1);
+  test("in a repo that is off a command runs nothing, and each commenter gets the refusal as one reply, posted as the app", async () => {
+    const w = await (await fresh(false)).pr(1);
     await w.db.run(w.db.k.insertInto("access").values({ login: "maint", role: "maintainer", github_id: 202 }));
     await deliver(w, payload({ body: `@${SLUG} review`, comment: 5001 }));
     await deliver(w, payload({ body: `@${SLUG} review`, login: "maint", id: 202, comment: 5002 }));
     const gh = ghFake();
-    await drained(w, { exec: gh.exec, perm: "no" });
-    // The operator's refusal is answered (the act rule allows them to act where they write); the other person's needs the repo's comment approval.
-    assert.equal((await rows(w))[0]!.state, "refused");
-    assert.equal(gh.posted.length, (await rows(w)).filter((r) => r.reply === "posted").length);
+    await drained(w, { exec: gh.exec });
+    assert.deepEqual((await rows(w)).map((r) => [r.state, r.reply]), [["refused", "posted"], ["refused", "posted"]]);
+    assert.equal(gh.posted.length, 2);
+    for (const p of gh.posted) assert.match(p.body, /AutoCraft is off for .*app/);
+    assert.equal(await started(w, 1), null);
+    const replies = await w.db.all(w.db.k.selectFrom("audit").select("login").where("action", "=", "github-command-reply"));
+    assert.deepEqual(replies.map((r) => r.login), ["github-command", "github-command"]);
+    // Nothing else of AutoCraft's was written there.
+    assert.equal((await drained(w, { exec: gh.exec })), 0);
+    assert.equal(gh.posted.length, 2);
   });
 
   test("prSince sees a force push, a later commit or a later first check suite on the head; a head without a check suite is unknown", async () => {

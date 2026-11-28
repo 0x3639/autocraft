@@ -41,7 +41,7 @@ async function reviewJob(w: World, review: IssueReview | null, o: { unsent?: boo
   return { posted, calls };
 }
 test("review on an issue runs its review as the starter's work, posts it (again after a post that sent nothing), and a yes to its close recommendation closes the issue as the review said", async () => {
-  const w = await (await unstarted(false)).issue(7);
+  const w = await (await unstarted()).issue(7);
   await run(w, "review", 7);
   assert.equal((await liveWorkflow(w.db, "app", 7))?.entry, "review");
   const jobs = await LANES.find((l) => l.name === "issue-review")!.detect(w.db, await planCtx(w.db));
@@ -72,7 +72,7 @@ test("review on an issue runs its review as the starter's work, posts it (again 
 });
 
 test("review and implement on an issue goes on to implement when the review recommends it, and asks when it recommends something else", async () => {
-  const w = await (await (await unstarted(false)).issue(7)).issue(9);
+  const w = await (await (await unstarted()).issue(7)).issue(9);
   await run(w, "review and implement", 7);
   await reviewJob(w, reviewOf("implement"));
   const wf = (await liveWorkflow(w.db, "app", 7))!;
@@ -85,7 +85,7 @@ test("review and implement on an issue goes on to implement when the review reco
 });
 
 test("review again on an issue's review runs it again, and a yes after three calls without a valid review tries again", async () => {
-  const w = await (await unstarted(false)).issue(7);
+  const w = await (await unstarted()).issue(7);
   await run(w, "review", 7);
   await run(w, "review", 7);
   assert.equal((await reviewJob(w, null)).calls, 1, "the review runs again on the newest request");
@@ -102,7 +102,7 @@ test("review again on an issue's review runs it again, and a yes after three cal
 });
 
 test("a question to the reporter that GitHub refuses comes back with GitHub's answer, and a yes posts it again without a model call", async () => {
-  const w = await (await unstarted(false)).issue(7);
+  const w = await (await unstarted()).issue(7);
   await run(w, "review", 7);
   await reviewJob(w, reviewOf("needs-info", { question: "Which version do you run?" }));
   await run(w, "yes", 7);
