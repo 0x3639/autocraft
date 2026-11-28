@@ -634,17 +634,17 @@ async function advance(db: Db, p: Row, ctx: LegContext | "ended" | "unlinked", p
     const name = p.fix_id !== null ? "the fix-up" : headName(p);
     if (r.kind === "take") {
       return void await move(db, p, "ci", { line: r.followUps ? `The review of ${name} finds nothing that blocks the approved merge; what it found goes to a follow-up issue: waiting for CI.`
-        : r.unsure ? `The review of ${name} says take but is unsure; ${approvedAhead(p)}, so it goes on: waiting for CI.` : `The review of ${name} says take; waiting for CI.` });
+        : r.unsure ? `The review of ${name} says take and leaves a decision to a person; ${approvedAhead(p)}, so it goes on: waiting for CI.` : `The review of ${name} says take; waiting for CI.` });
     }
     // The planner's fix-up of the review's fixes runs next, sure or unsure (fixupOf). Its push is our own (ownPush), so the row stays and the new head is reviewed.
     // Fixes we cannot make are the contributor's, whose push brings the workflow back; when they cannot be asked either, a person decides.
     const f = cur === head ? await factOf() : null;
     if (f?.mergeable === "CONFLICTING") return await onConflict(db, p, head, f);
     // Our implementation PR goes back to the session that wrote it instead; its push is our own as well.
-    if (f && revisesNow(f)) return await noteOnce(db, p, head, "review-revise", `The review of ${name} ${r.unsure ? "is unsure and asks" : "asks"} for fixes; ${approvedAhead(p)}, so the implementation session makes them.`);
+    if (f && revisesNow(f)) return await noteOnce(db, p, head, "review-revise", `The review of ${name} ${r.unsure ? "leaves a decision to a person and asks" : "asks"} for fixes; ${approvedAhead(p)}, so the implementation session makes them.`);
     const path = f && fixPath(f);
-    if (path === "fix") return await noteOnce(db, p, head, "review-fixup", `The review of ${name} ${r.unsure ? "is unsure and asks" : "asks"} for fixes; ${approvedAhead(p)}, so the fix-up runs.`);
-    if (path === "contributor") return await noteOnce(db, p, head, "review-ask", `The review of ${name} ${r.unsure ? "is unsure and asks" : "asks"} for fixes the pipeline cannot make: the merge stays approved and waits for the contributor, who is asked for them.`);
+    if (path === "fix") return await noteOnce(db, p, head, "review-fixup", `The review of ${name} ${r.unsure ? "leaves a decision to a person and asks" : "asks"} for fixes; ${approvedAhead(p)}, so the fix-up runs.`);
+    if (path === "contributor") return await noteOnce(db, p, head, "review-ask", `The review of ${name} ${r.unsure ? "leaves a decision to a person and asks" : "asks"} for fixes the pipeline cannot make: the merge stays approved and waits for the contributor, who is asked for them.`);
     const bucket = f ? fixupOf(f)?.bucket : undefined;
     return await stop(stopOf("fix-cannot-run", `the review of ${name} asks for fixes and its fix-up cannot run${bucket ? ` (${bucket})` : ""}`, bucket ? { bucket } : undefined));
   }

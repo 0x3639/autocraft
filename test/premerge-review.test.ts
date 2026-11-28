@@ -14,13 +14,13 @@ describe("premerge claims", () => {
   const claim = (impact: string | undefined, status = "contradicted") => ({ claim: "drop matches Place", status, evidence: "src/a.rs:10 lacks the check", impact });
   const parse = (claims?: unknown[]) => parsePremerge(withClaims(claims), REF, new Set(), [], "body")!;
 
-  test("a code-wrong claim is a defect; description-only is nothing; unknown is unsure, not a defect", () => {
+  test("a code-wrong claim is a defect; description-only is nothing; unknown is a doubt, not a defect or a question", () => {
     const bad = parse([claim("code-wrong")]);
     assert.deepEqual([bad.findings.length, bad.findings[0]!.severity, bad.findings[0]!.file, bad.findings[0]!.line, bad.unsure], [1, "defect", "src/a.rs", 10, false]);
     const stale = parse([claim("description-only")]);
     assert.deepEqual([stale.findings, stale.unsure], [[], false]);
     const unknown = parse([claim("unknown", "unverified")]);
-    assert.deepEqual([unknown.findings, unknown.unsure], [[], true]);
+    assert.deepEqual([unknown.findings, unknown.unsure, unknown.doubts.length], [[], false, 1]);
     assert.equal(parse([{ claim: "x", status: "verified", evidence: "src/a.rs:1 ok" }]).unsure, false);
     assert.equal(parse([]).unsure, false);
   });
@@ -32,8 +32,8 @@ describe("premerge claims", () => {
     assert.equal(r.unsure, false);
   });
 
-  test("missing claims with a description is unsure and a lint problem", () => {
-    assert.deepEqual([parse().findings, parse().unsure], [[], true]);
+  test("missing claims with a description is a doubt and a lint problem", () => {
+    assert.deepEqual([parse().findings, parse().unsure, parse().doubts.length], [[], false, 1]);
     assert.equal(parsePremerge(withClaims(), REF)!.unsure, false);
     assert.equal(lintPremerge(withClaims(), REF, "body")!.some((p) => p.field === "claims"), true);
   });

@@ -11,7 +11,7 @@ import { PREMERGE_DEFECT_REASON, PREMERGE_FAILED_REASON, PREMERGE_UNSURE_REASON,
 import { notBlocking, type Blocking } from "../premerge/types.ts";
 import { asSentence, clipText } from "../prose.ts";
 import type { ReviewRecommendation } from "../data/review/types.ts";
-import type { ReviewFix } from "../review/opus-parse.ts";
+import type { ReviewDecision, ReviewFix } from "../review/opus-parse.ts";
 import type { Found } from "./blockers.ts";
 import { listText } from "./status.ts";
 import type { PlanPart, Recommendation } from "./types.ts";
@@ -38,7 +38,22 @@ export function planOf(fixes: readonly ReviewFix[], before: readonly PlanPart[])
  * `finding`: what the review found, in the words it wrote for the PR (its public summary, which is posted anyway); null when it wrote none.
  * `blockedBy`: the open items a hold names as its reason (`repo#number`).
  */
-export type ReviewView = { verdict: string; sure: boolean; rec: ReviewRecommendation | null; finding?: string | null; blockedBy?: readonly string[]; /** A hold's blocking class; null: it blocks nothing an approval merges. */ hold?: Blocking | null };
+export type ReviewView = {
+  verdict: string; sure: boolean; rec: ReviewRecommendation | null; finding?: string | null; blockedBy?: readonly string[]; /** A hold's blocking class; null: it blocks nothing an approval merges. */ hold?: Blocking | null;
+  /** The question the review leaves to a person (the pre-merge review's, where it stopped the rule): the recommendation asks it first. */
+  decision?: ReviewDecision | null;
+};
+
+/** The question as a sentence: one without an end mark gets a question mark. */
+const asQuestion = (q: string): string => (/[.!?…]$/.test(q) ? q : `${q}?`);
+
+/** "The review asks: <question> Options: <a>; <b>." */
+export const decisionText = (d: ReviewDecision): string => (d.options.length
+  ? t("The review asks: {question} Options: {options}.", { question: asQuestion(d.question), options: d.options.join("; ") })
+  : t("The review asks: {question}", { question: asQuestion(d.question) }));
+
+/** The recommendation with the review's question before it: the person answers the question, and the sentence after it says what a yes runs. */
+const withDecision = (rec: Recommendation, d: ReviewDecision | null | undefined): Recommendation => (d ? { ...rec, text: `${decisionText(d)} ${rec.text}` } : rec);
 
 /** Characters of a review's finding a recommendation quotes. */
 const FINDING_CHARS = 300;
@@ -168,7 +183,7 @@ export function afterSteps(review: ReviewView | null, plan: readonly PlanPart[],
   const base = withFinding(recommended(review, plan), review?.finding ?? null), rec = onConflict(base, conflict);
   // Where the sentence is already about the conflict and who settles it, it is not said twice.
   const said = stop === "conflict" && ((!!conflict?.path && conflict.path !== "merge" && rec.merges) || mergedFirst(base, conflict));
-  return stop && !rec.close && !rec.backlog && !rec.author && !said ? { ...rec, text: STOPS[stop](rec.text) } : rec;
+  return withDecision(stop && !rec.close && !rec.backlog && !rec.author && !said ? { ...rec, text: STOPS[stop](rec.text) } : rec, review?.decision);
 }
 
 function recommended(review: ReviewView | null, plan: readonly PlanPart[]): Recommendation {
@@ -187,7 +202,7 @@ function recommended(review: ReviewView | null, plan: readonly PlanPart[]): Reco
   const fix = planned(plan);
   if (review?.verdict === "close") return { text: textFor({ close: true }), parts: { fix: [], drop }, merges: false, close: true };
   if (review?.verdict === "hold" && !fix.length) return held(review.finding ?? null, review.blockedBy ?? [], review.hold, drop);
-  // An unsure take with nothing to fix asks whether to merge it: the person's yes is the judgement the review could not make.
+  // A take that leaves a decision to a person, with nothing to fix, asks it (afterSteps withDecision); a yes merges it.
   return { text: textFor({ fix, merges: true }), parts: { fix, drop }, merges: true };
 }
 
@@ -287,9 +302,9 @@ const afterStop = (reason: string, go: (text: string) => Recommendation): Recomm
 
 /** The merge rule's reasons (core/decide.ts queueEntry) as a person reads them; a reason of its own wording is shown as it is. */
 const RULE_REASONS: readonly (readonly [(r: string) => boolean, () => string])[] = [
-  [(r) => r === UNSURE_REASON, () => t("the review is unsure")],
+  [(r) => r === UNSURE_REASON, () => t("the review leaves a decision to a person")],
   [(r) => r === PREMERGE_DEFECT_REASON, () => t("the pre-merge review found a defect")],
-  [(r) => r === PREMERGE_UNSURE_REASON, () => t("the pre-merge review could not verify a claim of the description")],
+  [(r) => r === PREMERGE_UNSURE_REASON, () => t("the pre-merge review leaves a decision to a person")],
   [(r) => r === PREMERGE_FAILED_REASON, () => t("the pre-merge review failed")],
   [(r) => r.startsWith("conflicts with "), () => t("it goes against an earlier statement of the owners")],
   [(r) => r.startsWith("verification failed") || r.startsWith("verification errored"), () => t("verification failed")],

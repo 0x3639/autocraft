@@ -20,7 +20,7 @@ import { MAX_DIFF_CHARS, cachedDiff, cachedDiffBase, codeDiff, ghDelta, ghDiff, 
 import { roundOwnDiffs, type OwnDiffReader } from "./round-diff.ts";
 import { CARRIED } from "./carry.ts";
 import { selectOpusCandidates, type OpusCandidate } from "./opus-candidates.ts";
-import { carriedOutcome, rawReason, type EarlierOpus, type OpusPr, type OpusReview, type UnappliedFix } from "./opus-parse.ts";
+import { carriedOutcome, doubtRisk, rawReason, type Doubt, type EarlierOpus, type OpusPr, type OpusReview, type UnappliedFix } from "./opus-parse.ts";
 import { ourCommitsSince } from "./ours.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
@@ -117,7 +117,7 @@ export async function saveOpus(db: Db, runId: string | null, c: { repo: string; 
   ]);
   await saveReviews(db, [{
     runId, repo: c.repo, number: c.number, head: c.head_oid, mode: s.mode, base: s.base, baseRef: baseRef ?? null, defaultBranch: repos.get(c.repo)?.default_branch ?? null,
-    model: s.model, review: { verdict: r.verdict, sure: r.sure, reason: r.reason, fixes: r.fixes as never, risks: r.risks, workflow: (r.workflow ?? null) as never, summary: r.summary, why: r.why, public: r.public, conflicts: r.conflicts, claims: r.claims },
+    model: s.model, review: { verdict: r.verdict, sure: r.sure, reason: r.reason, fixes: r.fixes as never, risks: r.risks, workflow: (r.workflow ?? null) as never, decision: r.decision ?? null, doubts: r.doubts ?? [], summary: r.summary, why: r.why, public: r.public, conflicts: r.conflicts, claims: r.claims },
     ...(s.snap ? { snap: { seen: s.snap.seen, hash: s.snap.hash } } : {}), blockedBy: blockers, jobId: currentJobId(), ...(s.sizeCap !== undefined ? { sizeCap: s.sizeCap } : {}),
   }]);
 }
@@ -206,7 +206,7 @@ export type PreparedOpus =
   | { kind: "off"; why: string }
   | { kind: "large"; mode: "full" | "delta"; base: string | null; baseRef: string | null; /** Why, when it is not the whole PR's size (the review round's). */ reason?: string }
   | { kind: "no-threads"; error: string }
-  | { kind: "ready"; input: OpusPr; snap: Snapshot; mode: "full" | "delta"; base: string | null; baseRef: string | null; /** A maintainer's entry was left out of the discussion for length. */ maintDropped?: boolean };
+  | { kind: "ready"; input: OpusPr; snap: Snapshot; mode: "full" | "delta"; base: string | null; baseRef: string | null; /** A maintainer's entry was left out of the discussion for length. */ maintCut?: boolean };
 
 /** The person's decision that the change belongs in the app (core settledBy), as the prompt input carries it. */
 export function scopeSettled(w: ItemWorkflow | undefined): { scope_settled?: NonNullable<OpusPr["scope_settled"]> } {
@@ -297,12 +297,12 @@ export async function prepareOpusInput(db: Db, repo: string, c: OpusCandidate, d
     if (dd.text && !dd.testsOmitted.length) { mode = "delta"; diff = dd.text; base = earlier.head; }
   }
   if (diff.length > deps.maxChars) return { kind: "large", mode, base, baseRef };
-  let discussion: DiscussionEntry[], snap: Snapshot, maintDropped: boolean;
+  let discussion: DiscussionEntry[], snap: Snapshot, maintCut: boolean;
   try {
     // What the PR's previous review read is not lost to the budget silently: only maintainers' words since then must fit.
     const latest = rows.get(ref)?.[0];
     const since = latest ? latest.seen_at ?? latest.at : "";
-    ({ entries: discussion, snap, maintDropped } = await discussionOf(db, repo, c.number, deps.querier ? await withRetry(() => liveDiscussion(deps.querier!, db, repo, c.number)) : undefined, since));
+    ({ entries: discussion, snap, maintCut } = await discussionOf(db, repo, c.number, deps.querier ? await withRetry(() => liveDiscussion(deps.querier!, db, repo, c.number)) : undefined, since));
   } catch (e) {
     return { kind: "no-threads", error: String((e as Error).message ?? e) };
   }
@@ -320,7 +320,7 @@ export async function prepareOpusInput(db: Db, repo: string, c: OpusCandidate, d
     related_open: await relatedOpen(db, repo, c.number, cd.files),
     statements: await relatedStatements(db, repo, c.number), ...scope,
   };
-  return { kind: "ready", input, snap, mode, base, baseRef, ...(maintDropped ? { maintDropped } : {}) };
+  return { kind: "ready", input, snap, mode, base, baseRef, ...(maintCut ? { maintCut } : {}) };
 }
 
 export async function runOpusReview(db: Db, params: OpusParams, log: (line: string) => void = console.log, deps: OpusDeps = defaultOpusDeps()): Promise<OpusSummary> {
@@ -438,13 +438,16 @@ export async function runOpusReview(db: Db, params: OpusParams, log: (line: stri
     if (got) {
       // The outcome is read from the uncut reason, as the lint does.
       const outcomes = (input.unapplied_fixes ?? []).map((u) => ({ ...u, outcome: carriedOutcome({ ...got!, reason: rawReason(gotText) ?? got!.reason }, u) }));
-      // A take that neither made nor explained an earlier fix goes to a person before it can merge.
+      // A take that neither made nor explained an earlier fix after the fix turn asked it to is an incomplete answer: a doubt, filed as a follow-up when the PR merges.
       if (got.verdict === "take") {
-        const risks = outcomes.filter((u) => u.outcome === "unaddressed").map((u) => `an earlier fix was neither made nor explained: ${u.file}: ${u.change.length > 100 ? `${u.change.slice(0, 100)}...` : u.change}`);
-        if (risks.length) got = { ...got, sure: false, risks: [...got.risks, ...risks] };
+        const left = outcomes.filter((u) => u.outcome === "unaddressed").map((u): Doubt => ({ doubt: `an earlier fix was neither made nor explained: ${u.file}: ${u.change.length > 100 ? `${u.change.slice(0, 100)}...` : u.change}`, tried: "" }));
+        if (left.length) got = { ...got, doubts: [...got.doubts ?? [], ...left], risks: [...got.risks, ...left.map(doubtRisk)] };
       }
-      // A maintainer's word the model was not shown leaves the take to a person.
-      if (p.maintDropped && got.sure && (got.verdict === "take" || got.verdict === "take-fix")) got = { ...got, sure: false, risks: [...got.risks, "a maintainer's comment was left out of the review for length"] };
+      // A maintainer's entry too long even for its own budget was shown by its start and end: what the middle said is a doubt.
+      if (p.maintCut && (got.verdict === "take" || got.verdict === "take-fix")) {
+        const d: Doubt = { doubt: "a maintainer's comment was too long to show whole; the review read its start and end", tried: "" };
+        got = { ...got, doubts: [...got.doubts ?? [], d], risks: [...got.risks, doubtRisk(d)] };
+      }
       await saveOpus(db, runId, c, { mode, base, baseRef, model: (r.ok && r.model) || deps.model, review: got, snap });
       await tally(c, got);
     } else {

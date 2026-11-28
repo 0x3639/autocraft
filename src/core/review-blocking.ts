@@ -38,19 +38,24 @@ const fileableOutside = (o: OutsidePurpose | null | undefined): OutsidePurpose |
 /** The follow-up line of lines outside the PR's purpose: "Outside the pull request's purpose (24 lines): <note>". */
 export const outsideText = (o: OutsidePurpose): string => `Outside the pull request's purpose (${o.lines} lines): ${o.note.trim()}`;
 
-/** A review as the follow-up rules read it: its verdict, fixes, hold class, the items a hold waits for and its lines outside the PR's purpose. */
-export type ReviewForFollowUps<F extends Fix> = { verdict: string; fixes: readonly F[]; hold?: Blocking | null; blockedBy?: readonly string[]; outside?: OutsidePurpose | null };
+/** A correctness question the review could not settle (review/opus-parse.ts Doubt). */
+type DoubtLike = { doubt: string; tried: string };
+
+/** A review as the follow-up rules read it: its verdict, fixes, hold class, the items a hold waits for, its lines outside the PR's purpose and its unsettled doubts. */
+export type ReviewForFollowUps<F extends Fix> = { verdict: string; fixes: readonly F[]; hold?: Blocking | null; blockedBy?: readonly string[]; outside?: OutsidePurpose | null; doubts?: readonly DoubtLike[] };
 
 /**
  * What the review of a PR approved for merge files as follow-ups: its fixes that do not block it and nobody dropped, the reason of
- * a hold that goes on (null when the hold gave none: there is nothing to file), and, when the PR goes on, its lines outside the PR's purpose.
+ * a hold that goes on (null when the hold gave none: there is nothing to file), and, when the PR goes on, its lines outside the PR's purpose
+ * and the doubts it could not settle.
  */
-export const reviewFollowUps = <F extends Fix>(r: ReviewForFollowUps<F>, dropped: readonly string[] | undefined): { fixes: F[]; hold: string | null; outside: OutsidePurpose | null } => {
+export const reviewFollowUps = <F extends Fix>(r: ReviewForFollowUps<F>, dropped: readonly string[] | undefined): { fixes: F[]; hold: string | null; outside: OutsidePurpose | null; doubts: DoubtLike[] } => {
   const goesOn = r.verdict === "take" || r.verdict === "take-fix" || holdGoesOn(r.verdict, r.hold, true, r.blockedBy);
   return {
     fixes: r.verdict === "take-fix" ? followUpFixes(r.fixes, dropped) : [],
     hold: holdGoesOn(r.verdict, r.hold, true, r.blockedBy) && r.hold!.why.trim() ? r.hold!.why : null,
     outside: goesOn ? fileableOutside(r.outside) : null,
+    doubts: goesOn ? (r.doubts ?? []).filter((d) => d.doubt.trim() && !REFERENCE_LEAK.test(d.doubt + d.tried)) : [],
   };
 };
 

@@ -27,6 +27,7 @@ import { repoSwitchPg, REPO_SWITCH_VERSION } from "./repo-switch.ts";
 import { postmergeHeldPg, POSTMERGE_HELD_VERSION } from "./postmerge-held.ts";
 import { switchOffUnapprovedPg, SWITCH_OFF_VERSION } from "./switch-off-unapproved.ts";
 import { runsRecheckPg, RUNS_RECHECK_VERSION } from "./runs-recheck.ts";
+import { unsureRereviewPg, UNSURE_REREVIEW_VERSION } from "./unsure-rereview.ts";
 import { retireFixAttemptsPg } from "./fix-retire.ts";
 import { backfillRefusalsPg } from "./refused-runs.ts";
 import { backfillRunTokensPg } from "./run-tokens.ts";
@@ -191,7 +192,7 @@ let stamp: string | undefined;
 /** The schema stamp a migrated Postgres database stores in settings: the schema file's stamp and the trigger and view generators. */
 export function pgStamp(): string {
   return stamp ??= createHash("sha256").update(pgSchemaStamp()).update(pgTriggerSql()).update(JSON.stringify(pgScopeViews("app"))).update(PIN_SEARCH_PATH)
-    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(`trip-split ${TRIP_SPLIT_VERSION}`).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(`holds-to-items ${HOLDS_TO_ITEMS_VERSION}`).update(`chat-backfill ${CHAT_BACKFILL_VERSION}`).update(`pings-settled ${PINGS_SETTLED_VERSION}`).update(`fixup-diff-held ${FIXUP_DIFF_VERSION}`).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(`postmerge-held ${POSTMERGE_HELD_VERSION}`).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).digest("hex").slice(0, 16);
+    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(`trip-split ${TRIP_SPLIT_VERSION}`).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(`holds-to-items ${HOLDS_TO_ITEMS_VERSION}`).update(`chat-backfill ${CHAT_BACKFILL_VERSION}`).update(`pings-settled ${PINGS_SETTLED_VERSION}`).update(`fixup-diff-held ${FIXUP_DIFF_VERSION}`).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(`postmerge-held ${POSTMERGE_HELD_VERSION}`).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(`unsure-rereview ${UNSURE_REREVIEW_VERSION}`).digest("hex").slice(0, 16);
 }
 
 export type { PgClient };
@@ -276,6 +277,7 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "held post-merge trip", table: "stage_trips", run: () => postmergeHeldPg(client) });
     await m.step({ label: "switch off unapproved repos", table: "tracked_repos", run: () => switchOffUnapprovedPg(client) });
     await m.step({ label: "recheck refused CI runs", table: "ci_run_approvals", run: () => runsRecheckPg(client) });
+    await m.step({ label: "review again the unsure reviews of the old rules", table: "opus_review_history", run: () => unsureRereviewPg(client) });
     await copyStatePg(client, m);
     await m.ddl(schema.filter(builtAfterCopy).join("\n"), "after the copy");
     await m.step({ label: "stamp", run: async () => void (await client.query(`INSERT INTO settings (key, value) VALUES ('schema_stamp', $1), ('schema_generation', $2)

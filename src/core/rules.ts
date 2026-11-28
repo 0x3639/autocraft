@@ -18,8 +18,9 @@ export const autoEligible = (p: { label: string | null; size: string; tier: stri
   !p.duplicates && !!p.label && RULE_LABELS.includes(p.label) && RULE_SIZES.includes(p.size) && (RULE_TIERS as string[]).includes(p.tier) && !p.labelUnsure && !p.needsDecisionFlag;
 
 /** Why an unsure Opus take waits for a person instead of merging by the rule. */
-export const UNSURE_REASON = "Opus was unsure";
-export const PREMERGE_UNSURE_REASON = "the pre-merge review could not verify a claim of the description";
+/** The review names a decision only a person can make (scope, policy, architecture, reference behaviour): the rule does not merge it. */
+export const UNSURE_REASON = "the review leaves a decision to a person";
+export const PREMERGE_UNSURE_REASON = "the pre-merge review leaves a decision to a person";
 export const PREMERGE_DEFECT_REASON = "the pre-merge review found a defect";
 export const PREMERGE_FAILED_REASON = "the pre-merge review failed";
 
