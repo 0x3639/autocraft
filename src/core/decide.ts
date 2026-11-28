@@ -318,12 +318,16 @@ export function standingWait(im: Pick<NonNullable<PrFacts["implementation"]>, "q
   return im.boxIdentity ? person("box-identity", BOX_IDENTITY_WAIT) : unknownWait(im.queuedBy, repo);
 }
 
+/** What a step that paused itself on the repo (its circuit breaker) waits on, with the cause the trip names. */
+const breakerWait = (stage: string, reason: unknown): Wait =>
+  person("breaker", `the circuit breaker of ${stage} to be resumed${typeof reason === "string" && reason ? ` (${reason})` : ""}`);
+
 /** A refusal as a wait: what ends it. */
 function waitOf(why: Refusal): Wait {
   const { need, stage, login, repo } = why.params ?? {};
   switch (why.code) {
     case "repo-approval": return person(why.code, `${need === "ci" ? "CI" : need === "labels" ? "label" : need} approval for the repo`);
-    case "breaker": return person(why.code, `the circuit breaker of ${stage} to be resumed`);
+    case "breaker": return breakerWait(String(stage), why.params?.reason);
     case "actor-gone": return goneWait(login, repo);
     case "actor-unknown": return unknownWait(login, repo);
     case "box-identity": return person(why.code, BOX_IDENTITY_WAIT);
@@ -888,6 +892,8 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
       return stuckState() ?? system("mergeable-unknown", `GitHub's merge state, unknown since ${f.unknown.since.slice(11, 16)} (unknown for ${f.unknown.reads} checks reads in a row)`);
     }
     if (st === "ci-approval") return runsWait(f);
+    // A batch holds its members' merges while merges are paused on the repo: the pause is what it waits on.
+    if ((st === "in-batch" || st === "batch-checking") && f.tripped?.merge) return breakerWait("merge", f.tripped.merge);
     if (st === "waiting-ci" && f.vsMain && "comparing" in f.vsMain) {
       return system("ci", `a comparison of its CI failures with the red default branch's${f.vsMain.at === null ? "" : `, read again after ${new Date(f.vsMain.at).toISOString().slice(11, 16)}`}`);
     }

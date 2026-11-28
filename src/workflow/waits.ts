@@ -43,7 +43,8 @@ export type WaitReader = { shown?: boolean };
  * Per workflow id the state line of a workflow whose started work waits for the app identity, whose merge leg waits for its approver's
  * sign-in, or for a pre-merge check or the model step of its first due action that no Task Runner can take, or that only the own runners of the people whose work it is take while
  * none of them can claim (offline, held for its usage, cooling off) or each leaves its queued call until its harness login renews, or for the contributor or a person on GitHub, or whose close is not made,
- * and the line of a done workflow whose PR merged with follow-ups filed or not posted; the others are absent. A live workflow whose check
+ * and the line of a done workflow whose PR merged with follow-ups filed or not posted; any other live workflow whose stored plan waits
+ * reads "Waiting for <the plan's wait>", so every wait names what ends it; the others are absent. A live workflow whose check
  * failed several passes in a row shows that instead. A reader who may not see whose Task Runner it is (`o.shown` false) reads "Waiting for a Task Runner".
  */
 export async function legWaits(db: Db, wfs: readonly Waiter[], nowMs: number = Date.now(), o: WaitReader = {}): Promise<Map<number, string>> {
@@ -105,7 +106,16 @@ async function legLines(db: Db, wfs: readonly Waiter[], nowMs: number, shown: bo
     const step = kind === undefined ? undefined : ACTION_STEP[kind];
     return step ? [{ w, step, number }] : [];
   });
-  if (!unread.length && !due.length) return out;
+  // Every other item whose plan waits names what it waits for: the plan's own wait (a paused step, its batch, CI, an answer).
+  const withPlanWaits = (): Map<number, string> => {
+    moving.forEach((w, i) => {
+      const p = plans.get(`${w.repo}#${planned[i]!.number}`), code = p?.view.waitCode;
+      if (out.has(w.id) || !p?.wait || (!shown && code && NAMES_PERSON.has(code))) return;
+      out.set(w.id, t("Waiting for {wait}", { wait: p.wait }));
+    });
+    return out;
+  };
+  if (!unread.length && !due.length) return withPlanWaits();
   const view = await loadView(db, nowMs), takes = takerTestIn(view);
   // Items with a queued call, read only while some runner waits for its login's renewal: a call already running waits for nothing.
   const queued = view.snapshot.runners.some((r) => (r.loginRenewsAt ?? 0) > nowMs)
@@ -118,7 +128,7 @@ async function legLines(db: Db, wfs: readonly Waiter[], nowMs: number, shown: bo
     const renew = queued.has(`${w.repo}#${number}`) ? loginWaitIn(view, call) : null;
     if (renew) add(w.id, shown ? t("Waiting for {login}'s Task Runner (login renews at {time} UTC)", { login: renew.login, time: new Date(renew.at).toISOString().slice(11, 16) }) : t("Waiting for a Task Runner"));
   }
-  return out;
+  return withPlanWaits();
 }
 
 /** The step that works an item's due action, for the actions whose step calls a model. */
@@ -154,7 +164,6 @@ const BY_OTHERS: Partial<Record<WaitCode, string>> = {
   "conflict-person": tk("Waiting for someone to resolve the conflict with the base branch"),
   "changes-requested": tk("Waiting for the maintainer who asked for changes"),
   "repo-approval": tk("Waiting for the repo's approval of the next step, on the Repos page"),
-  breaker: tk("Waiting for someone to resume the next step, which stopped itself here"),
   draft: tk("Waiting for the pull request to be marked ready for review"),
   "implement-question": tk("Waiting for the author's answer"),
   "issue-reporter": tk("Waiting for the reporter's answer"),
@@ -163,6 +172,9 @@ const BY_OTHERS: Partial<Record<WaitCode, string>> = {
 
 /** The state line of an item whose merge waits for a step of AutoCraft's own that the plan names by its wait code. */
 const OWN_STEPS: Partial<Record<WaitCode, string>> = { followups: tk("Filing follow-ups before the merge") };
+
+/** Plan waits that name a person, shown only to readers who may see whom the work is for. */
+const NAMES_PERSON: ReadonlySet<WaitCode> = new Set(["actor-gone", "actor-unknown", "sign-in"]);
 
 const HOLD_WORD: Record<RunnerHold, string> = { offline: tk("offline"), "usage-limit": tk("usage limit"), "cooling-off": tk("cooling off"), "not-ready": tk("not ready") };
 

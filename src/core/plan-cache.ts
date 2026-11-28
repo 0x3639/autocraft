@@ -2,10 +2,10 @@
 // dashboard to read. The planner is its only writer. This file turns a PlanSet into rows; data/planner savePlans writes the rows
 // that changed and deletes the rows of items that left the Plans, in one transaction.
 import { holdWait } from "../outside.ts";
-import { cifixBucket, fixupOf, mergeEntry, onAutoPath, queueEntry } from "./decide.ts";
+import { cifixBucket, fixupOf, mergeEntry, onAutoPath, queueEntry, TELLS } from "./decide.ts";
 import { mayRun } from "./authority.ts";
 import type { RefusalCode, WaitCode } from "./codes.ts";
-import { CLI_BY } from "./gates.ts";
+import { CLI_BY, TRIAGE } from "./gates.ts";
 import { nextStep } from "./decide-item.ts";
 import { isWork } from "./assignment.ts";
 import type { Action, ItemFacts, MergePath, Plan, PrFacts, WaitKind } from "./plan.ts";
@@ -123,6 +123,9 @@ type RowWait = { wait: string | null; waitKind: WaitKind | null; waitCode: WaitC
 const waitOfPlan = (p: Pick<Plan, "wait" | "waitKind" | "waitCode">): RowWait => ({ wait: p.wait, waitKind: p.waitKind, waitCode: p.waitCode ?? null });
 const NO_WAIT: RowWait = { wait: null, waitKind: null, waitCode: null };
 
+/** Actions that run beside a PR's path to merge. */
+const SIDE: ReadonlySet<Action["kind"]> = new Set(TRIAGE);
+
 /** One row per PR or item of the set. A PR with item facts gets both its plans in one row. */
 export function planRows(plans: PlanSet, plannedAt: string = new Date().toISOString()): PlanRow[] {
   const prs = new Map(plans.prs.map((p) => [`${p.facts.repo}#${p.facts.number}`, p]));
@@ -132,8 +135,10 @@ export function planRows(plans: PlanSet, plannedAt: string = new Date().toISOStr
     const pr = prs.get(ref) ?? null;
     prs.delete(ref);
     const actions = [...stored(f, item.actions), ...(pr ? stored(pr.facts, pr.plan.actions) : [])];
-    // Work that may run is what comes next, whatever else the plans wait on.
-    const work = actions.some((a) => isWork(a) && !a.refused);
+    // Work that may run is what comes next, whatever else the plans wait on; triage and what only tells GitHub move no step of the
+    // PR's path, so the wait its plan names stands beside them.
+    const prWaits = pr?.plan.wait != null;
+    const work = actions.some((a) => isWork(a) && !a.refused && !(prWaits && (SIDE.has(a.kind) || TELLS.has(a.kind))));
     const hold = f.outsideHold ?? pr?.facts.outsideHold;
     const wait: RowWait = hold ? { wait: holdWait(hold), waitKind: "system", waitCode: "outside-hold" } : work ? NO_WAIT : waitOfPlan(pr?.plan.wait != null ? pr.plan : item);
     rows.push({

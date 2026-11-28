@@ -81,7 +81,7 @@ function commandedBy(f: PrFacts | ItemFacts, a: Want): string | null {
 const refuse = (code: RefusalCode, text: string, params?: Params): Permission => ({ ok: false, why: { code, who: refusalWho(code), ...(params ? { params } : {}), text } });
 
 /** The triage steps of an item. */
-const TRIAGE: readonly ActionKind[] = ["classify", "referee", "prioritize", "embed", "dupes", "dupes-compare", "label"];
+export const TRIAGE: readonly ActionKind[] = ["classify", "referee", "prioritize", "embed", "dupes", "dupes-compare", "label"];
 /** What goes on while an item waits for a person's answer, or for a person to take the place of one who is gone: its bookkeeping, and the close a person commanded. */
 const GOES_ON: ReadonlySet<ActionKind> = new Set([...TRIAGE, "unassign", "post-review", "postmerge", "act"]);
 /** What may be planned outside the scope too. */
