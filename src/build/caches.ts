@@ -8,7 +8,7 @@ import { normalizeRepo } from "../cratemirror/git.ts";
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { filtered, isHiddenRepo, type HiddenRepos } from "../hidden-sql.ts";
-import { loadCacheReport, saveWarmReport } from "../data/build/index.ts";
+import { loadCacheReport, loadWarmReflink, saveWarmReport } from "../data/build/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import type { Placement } from "../warm/placement.ts";
 import type { NodeStatus } from "../warm/sync-agent.ts";
@@ -139,7 +139,7 @@ export function cacheNodes(stored: Pick<StoredCaches, "nodes" | "placement">, pu
 
 /** The report for a reader who may not see the `hidden` repositories. */
 export async function cacheReport(db: Db, hidden: HiddenRepos, now = Date.now()): Promise<CacheReport> {
-  const [cov, tracked, writer] = await db.together(async () => await Promise.all([warmCoverage(db), loadTrackedRepos(db), warmWriter(db)]));
+  const [cov, tracked, writer, reflink] = await db.together(async () => await Promise.all([warmCoverage(db), loadTrackedRepos(db), warmWriter(db), loadWarmReflink(db)]));
   const covered = new Map(cov.repos.map((r) => [r.repo, r.why]));
   const known = [...new Set([...tracked.keys(), ...covered.keys(), ...cov.added, ...cov.excluded])];
   const inputs = await loadCacheReport(db, known, { hiddenRepos: hidden, staff: false });
@@ -173,7 +173,7 @@ export async function cacheReport(db: Db, hidden: HiddenRepos, now = Date.now())
       head,
       last: l ? { id: l.id, state: l.state as TaskState, summary: l.summary, headSha: l.head_sha, endedAt: l.ended_at } : null,
       published: d ? { id: d.id, headSha: d.head_sha, image, endedAt: d.ended_at } : null,
-      warmTarget: isSet ? (set as CacheRepo["warmTarget"]) : autoWarmTarget(b), warmTargetSource: isSet ? "operator" : "auto",
+      warmTarget: isSet ? (set as CacheRepo["warmTarget"]) : autoWarmTarget(b, reflink), warmTargetSource: isSet ? "operator" : "auto",
       bytes: b,
       nodes: d ? freshNodes.filter((s) => s.keys[key]?.commit === d.head_sha).length : 0, of: freshNodes.length,
     };

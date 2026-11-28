@@ -414,4 +414,12 @@ test("warm link reuse: a group-writable or foreign-group file is fetched again, 
   assert.equal(s2.linked, 2, "g+w is refused, the other files are linked");
   assert.equal(statSync(join(next2, "d/f0")).ino, statSync(join(prevRoot, "d/f0")).ino);
   assert.notEqual(statSync(join(next2, "d/f1")).ino, statSync(join(prevRoot, "d/f1")).ino);
+  // A copy source (a node's warm store under a producer's writable target) never shares an inode.
+  const next3 = join(tmp, "next3");
+  const s3 = await applyManifest(manifest, { target: next3 }, fetch, { previous: { ...prev, copy: true } });
+  assert.equal(s3.cloned, 2, "the clean files come from the previous tree");
+  assert.equal(s3.fetched, 1, "the group-writable one is fetched");
+  assert.notEqual(statSync(join(next3, "d/f0")).ino, statSync(join(prevRoot, "d/f0")).ino);
+  assert.equal(readFileSync(join(next3, "d/f0"), "utf8"), "content of clean");
+  assert.equal(statSync(join(next3, "d/f0"), { bigint: true }).mtimeNs, mtimeNs);
 });

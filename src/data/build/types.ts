@@ -154,6 +154,8 @@ export type RepoSizing = {
   /** The history size, also when another source wins; null below the minimum of measured builds. */
   history: (StepMemory & { builds: number }) | null;
   warmTarget: WarmTarget; warmSource: WarmSource; autoWarmTarget: WarmTarget; warmBytes: number | null; updatedAt: string | null; reason: string | null;
+  /** Whether the build nodes reflink a warm copy into a pod's volume (loadWarmReflink). */
+  reflink: boolean;
 };
 /** One kind of change per row: `memory` (`memorySource` "oom" is a floor and is not audited), `warmTarget` (null: automatic), `reset` (memory back to automatic) or `clear` (the row removed). */
 export type SizePatch = { repo: string; memory?: StepMemory; memorySource?: "operator" | "oom"; warmTarget?: WarmTarget | null; reset?: boolean; clear?: boolean; reason?: string };
