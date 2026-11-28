@@ -36,24 +36,28 @@ const HEAD_SHA = /^[0-9a-f]{7,64}$/;
 export const isHeadSha = (v: unknown): v is string => typeof v === "string" && HEAD_SHA.test(v);
 
 /**
- * The `lane` of a job of a per-item step (Review, Post final reviews, Pre-merge review, Fix-up, Fix, Implement) that works one item
- * (`number`): `approved` for an item a person started or approved for merge (core/select.ts ownLane; every issue Implement works was
- * queued by a person), `item` for a PR nobody started. A job without a lane works every PR of the repo nobody started (a command-line
- * run), or the one item its `number` names. One live job per (step, item), so no item waits behind another (src/runner/concurrency.ts).
+ * The `lane` of a job of a per-item step that works one item (`number`): `approved` for an item a person started or approved for
+ * merge (core/select.ts ownLane; every issue Implement and Review issues work was queued by a person), `item` for one nobody started.
+ * Review, Post final reviews, Pre-merge review, Fix-up and Fix: a job without a lane works every PR of the repo nobody started, or the
+ * one its `number` names. The other per-item steps (ITEM_LANE_PARAM, ISSUE_LANE_PARAM): a job without a lane works the item its
+ * `number` names, or else every due item of the repo, and each item's lease keeps it from working an item another job works.
+ * One live job per (step, item), so no item waits behind another (src/runner/concurrency.ts).
  */
 export const APPROVED_LANE = "approved";
 export const ITEM_LANE = "item";
 const LANE_PARAM: ParamDef = { name: "lane", label: "Lane", kind: "enum", options: [APPROVED_LANE, ITEM_LANE], help: "approved: the pull request (number), which a person started or approved for merge; item: the pull request, which nobody started; empty: every pull request nobody started" };
-/** Implement's lane: every issue it works was queued by a person, so its planner jobs are all of the approved lane. */
-const IMPLEMENT_LANE_PARAM: ParamDef = { name: LANE_PARAM.name, label: "Lane", kind: "enum", options: [APPROVED_LANE], help: "approved: the planner's job for the queued issue (number), which runs beside the repo's other issues; empty: a run started by hand" };
+/** The lane of a per-item step whose items a person queued (Implement, Review issues): its planner jobs are all of the approved lane. */
+const ISSUE_LANE_PARAM: ParamDef = { name: LANE_PARAM.name, label: "Lane", kind: "enum", options: [APPROVED_LANE], help: "approved: the planner's job for the issue (number), which a person queued and which runs beside the repo's other issues; empty: a run started by hand" };
+/** The lane of the other per-item steps, whose job without a lane works every due item of the repo. */
+const ITEM_LANE_PARAM: ParamDef = { name: LANE_PARAM.name, label: "Lane", kind: "enum", options: [APPROVED_LANE, ITEM_LANE], help: "approved: the planner's job for the item (number), which a person started or approved for merge; item: the planner's job for an item nobody started; empty: a run started by hand, for the item (number) or every due item of the repo" };
 const PR_PARAM: ParamDef = { name: "number", label: "Pull request", kind: "int", min: 1, max: 1_000_000_000, help: "only this pull request" };
 /** The PR's head when the planner queued a per-item job, so its failures count per head (src/workflow/advance.ts laneStops); the job works the head the PR has when it runs. */
 const HEAD_PARAM: ParamDef = { name: "head", label: "Head", kind: "sha", cliOnly: true, help: "the pull request's head commit when the job was queued" };
 
-/** The `number` param of a job of a per-item step: the one PR it works. */
+/** The `number` param of a job of a per-item step: the one item it works. */
 const onlyPr = (params: Params): { number?: number } => (typeof params.number === "number" ? { number: params.number } : {});
 
-/** The step runs one job per item (Review, Post final reviews, Pre-merge review, Fix-up, Fix, Implement): `{ repo, number, lane: "approved" }` for an item a person started or approved (core/select.ts ownLane), `{ repo, number, lane: "item" }` for the others. */
+/** The step runs one job per item: `{ repo, number, lane: "approved" }` for an item a person started or approved (core/select.ts ownLane), `{ repo, number, lane: "item" }` for the others. */
 export const hasApprovedLane = (step: StepDef | undefined): boolean => !!step?.params.some((p) => p.name === LANE_PARAM.name);
 
 /** True for a job (its params, as an object or the stored JSON) of the approved lane. */
@@ -427,10 +431,13 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 10, help: "PRs to plan in this job" },
+      ITEM_LANE_PARAM,
+      PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { runVerify } = await import("../verify/index.ts");
-      const r = await runVerify(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), onHandled: ctx.handled, stopping: ctx.stopping, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
+      const r = await runVerify(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), ...onlyPr(ctx.params), onHandled: ctx.handled, stopping: ctx.stopping, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.usageRun(r.runId);
       // PRs skipped because GitHub could not be read (crates, diff, base) would otherwise leave an idle job that waits for its PRs to
       // change: failing it retries them after the failed-job backoff.
@@ -464,10 +471,10 @@ export const STEPS: StepDef[] = [
     stage: runStage("pr-build"),
     requires: "operator",
     models: [],
-    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
+    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }, ITEM_LANE_PARAM, PR_PARAM, HEAD_PARAM],
     run: async (ctx) => {
       const { runPrBuilds } = await import("../prbuild/index.ts");
-      const r = await runPrBuilds(ctx.db, String(ctx.params.repo), ctx.log);
+      const r = await runPrBuilds(ctx.db, String(ctx.params.repo), ctx.log, undefined, onlyPr(ctx.params).number);
       ctx.handled(r.queued + r.passed + r.failed + r.errors + r.stale + r.retried);
       return `${ctx.params.repo}: ${r.queued} queued, ${r.passed} passed, ${r.failed} failed (${r.disagreements} where CI passed), ${r.errors} errors, ${r.stale} stale, ${r.retried} retried`;
     },
@@ -516,7 +523,7 @@ export const STEPS: StepDef[] = [
       { name: "number", label: "Issue", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the queued issue" },
       { name: "bucket", label: "Work", kind: "enum", options: [...IMPLEMENT_BUCKETS], default: "plan", help: "plan, build from the stored plan, or revise our PR" },
       { name: "mode", label: "Mode", kind: "enum", options: ["normal", "dry"], default: "normal", cliOnly: true, help: "dry: plan only, storing and posting nothing (`implement run --plan-only --no-post`)" },
-      IMPLEMENT_LANE_PARAM,
+      ISSUE_LANE_PARAM,
     ],
     check: checkImplement,
     run: async (ctx) => {
@@ -745,11 +752,11 @@ export const STEPS: StepDef[] = [
     description: "Stores the earlier take or take-fix review on the new head of a pull request whose only new commit is our own checked fix-up. Calls no model, so it runs while models are paused. The Review step leaves such heads to it.",
     stage: runStage("review-carry"),
     requires: "operator",
-    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
+    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }, ITEM_LANE_PARAM, PR_PARAM, HEAD_PARAM],
     run: async (ctx) => {
       const { runCarry } = await import("../review/carry-step.ts");
       const repo = String(ctx.params.repo);
-      return `${repo}: carried ${await runCarry(ctx.db, repo, ctx.log, byOfJob(ctx.job.requestedBy))} reviews`;
+      return `${repo}: carried ${await runCarry(ctx.db, repo, ctx.log, byOfJob(ctx.job.requestedBy), onlyPr(ctx.params).number)} reviews`;
     },
   },
   {
@@ -805,10 +812,13 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 20, help: "pull requests to file follow-ups for in this job" },
+      ITEM_LANE_PARAM,
+      PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { runPremergeFollowups } = await import("../premerge/followups.ts");
-      const r = await runPremergeFollowups(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
+      const r = await runPremergeFollowups(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), ...onlyPr(ctx.params), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.acted(r.filed.length + r.commented.length + r.failed.length);
       return `${r.repo}: ${r.filed.length} follow-up issues opened, ${r.commented.length} comments, ${r.failed.length} failed, ${r.skipped.length} skipped`;
     },
@@ -823,10 +833,13 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 10, help: "merged pull requests to review in this job" },
+      ITEM_LANE_PARAM,
+      PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { runPostmerge } = await import("../postmerge/review.ts");
-      const r = await runPostmerge(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
+      const r = await runPostmerge(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), ...onlyPr(ctx.params), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       ctx.usageRun(r.runId);
       return `${r.repo}: reviewed ${r.reviewed} of ${r.candidates} candidates; ${r.findings} findings (${r.defects} defects), ${r.failed.length} without an answer`;
     },
@@ -962,11 +975,16 @@ export const STEPS: StepDef[] = [
     description: "Takes the pipeline's account off the open pull requests and issues that left the path to merge (waiting on a person, given up by a stage, out of scope), so someone else may pick them up. Only its own assignment is removed, and only while it is the sole assignee; the assignees are read from GitHub before each write. Calls no model.",
     stage: runStage("unassign"),
     requires: "operator",
-    params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      ITEM_LANE_PARAM,
+      { name: "number", label: "Item", kind: "int", min: 1, max: 1_000_000_000, help: "only this pull request or issue" },
+      HEAD_PARAM,
+    ],
     run: async (ctx) => {
       const { runUnassign } = await import("../unassign/index.ts");
       const repo = String(ctx.params.repo);
-      const r = await runUnassign(ctx.db, { repo, by: byOfJob(ctx.job.requestedBy), runId: `unassign-${ctx.job.id}`, log: ctx.log });
+      const r = await runUnassign(ctx.db, { repo, ...onlyPr(ctx.params), by: byOfJob(ctx.job.requestedBy), runId: `unassign-${ctx.job.id}`, log: ctx.log });
       ctx.acted(r.unassigned.length);
       if (r.due && r.failed.length === r.due) throw new Error(`${repo}: could not unassign on ${r.failed.join(", ")}`);
       return `${repo}: ${r.unassigned.length} unassigned${r.failed.length ? `, ${r.failed.length} failed` : ""}`;
@@ -988,7 +1006,8 @@ export const STEPS: StepDef[] = [
       const repo = String(ctx.params.repo);
       const r = await runPrStatus(ctx.db, { repo, by: byOfJob(ctx.job.requestedBy), runId: `pr-status-${ctx.job.id}`, limit: Number(ctx.params.limit), log: ctx.log });
       ctx.acted(r.posted.length + r.edited.length + r.pinged.length);
-      if (r.due && r.failed.length === r.due) throw new Error(`${repo}: no status comment could be written (${r.failed.join(", ")})`);
+      // A comment that could not be written waits out its own retry time (src/prstatus/index.ts retryAt) and is not due meanwhile, so
+      // the job does not fail: a failed job would hold the repo's other comments in the step's backoff.
       return `${repo}: ${r.posted.length} posted, ${r.edited.length} edited${r.pinged.length ? `, ${r.pinged.length} pinged` : ""}${r.pingFailed.length ? `, ${r.pingFailed.length} pings failed` : ""}${r.failed.length ? `, ${r.failed.length} failed` : ""}${r.gone.length ? `, ${r.gone.length} deleted on GitHub` : ""}${r.paced ? "; the rest wait for the write budget" : ""}`;
     },
   },
@@ -1001,13 +1020,16 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 50, default: 30, help: "pull requests to approve runs for in this job" },
+      ITEM_LANE_PARAM,
+      PR_PARAM,
+      HEAD_PARAM,
     ],
     run: async (ctx) => {
       const { approveRuns } = await import("../merge/ci-approval.ts");
       const { ghExec } = await import("../merge/safe-merge.ts");
       const { exec } = await import("../fixup/git.ts");
       const repo = String(ctx.params.repo);
-      const r = await approveRuns(ctx.db, repo, { gh: ghExec, exec, limit: Number(ctx.params.limit), log: ctx.log, by: byOfJob(ctx.job.requestedBy) });
+      const r = await approveRuns(ctx.db, repo, { gh: ghExec, exec, limit: Number(ctx.params.limit), ...onlyPr(ctx.params), log: ctx.log, by: byOfJob(ctx.job.requestedBy) });
       ctx.handled(r.approved.length + r.failed.length);
       if (r.failed.length) throw new Error(`${repo}: runs not approved on ${r.failed.join(", ")}`);
       return `${repo}: runs approved on ${r.approved.length} PRs, ${r.skipped.length} skipped`;
@@ -1102,6 +1124,7 @@ export const STEPS: StepDef[] = [
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "number", label: "Issue", kind: "int", min: 1, max: 1_000_000_000, help: "only this issue; empty: every issue of the repo whose review is due" },
+      ISSUE_LANE_PARAM,
     ],
     run: async (ctx) => {
       const { runIssueReviews } = await import("../issuereview/run.ts");

@@ -41,7 +41,7 @@ export type FixSessionsSetting = { steps: FixStep[]; repos: string[] | null };
 const stepParallelText = (raw: string | undefined): string => {
   if (raw === "none") return raw;
   const n = Number(raw);
-  return Number.isInteger(n) && n >= 1 && n <= 1000 ? String(n) : "1";
+  return Number.isInteger(n) && n >= 1 && n <= 1000 ? String(n) : "none";
 };
 
 /** Instance-scope keys by the property of `config(db)` that reads them. A key read two ways (the pipeline switch) has an entry per way. */
@@ -53,10 +53,10 @@ export const SETTINGS = {
   pipelineWrites: reg("pipeline_enabled", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1" || r === "drain"),
   pipelineChangedBy: reg<string | null>("pipeline_changed_by", "text", null, { live: true, owner: "jobs" }, (r) => r ?? null),
   pipelineChangedAt: reg<string | null>("pipeline_changed_at", "text", null, { live: true, owner: "jobs" }, (r) => r ?? null),
-  /** Repos at once per step: a whole number from 1 to 1000, or "none", as stored and shown. */
-  stepParallelSetting: reg("step_parallel", "text", "1", { live: true, owner: "jobs" }, stepParallelText),
+  /** Repos at once per step: a whole number from 1 to 1000, or "none" (the default), as stored and shown. */
+  stepParallelSetting: reg("step_parallel", "text", "none", { live: true, owner: "jobs" }, stepParallelText),
   /** The same as a number (Infinity for "none"). */
-  stepParallel: reg("step_parallel", "int", 1, { live: true, owner: "jobs" }, (r) => { const s = stepParallelText(r); return s === "none" ? Infinity : Number(s); }),
+  stepParallel: reg("step_parallel", "int", Infinity, { live: true, owner: "jobs" }, (r) => { const s = stepParallelText(r); return s === "none" ? Infinity : Number(s); }),
   jevParallel: reg("jev_parallel", "int", 4, { live: true, owner: "inference" }, (r) => intIn(r, 1, 100, 4)),
 
   pipelineLogin: reg<string | null>("pipeline_login", "text", null, { owner: "github" }, (r) => r ?? null),

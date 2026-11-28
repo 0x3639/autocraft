@@ -1,11 +1,11 @@
-// Which jobs may run together: one queued or running job per (step, repo), at most `step_parallel` repos per step,
-// and the named mutexes of StepDef.exclusive. The planner, the command-line gate and the runner use the same rules.
+// Which jobs may run together: one queued or running job per (step, repo), at most `step_parallel` repos per step (default none: no
+// limit), and the named mutexes of StepDef.exclusive. The planner, the command-line gate and the runner use the same rules.
 // A queued job that no Task Runner may take (untakenTest) holds no repo of the step.
 // Per-item steps (hasApprovedLane): each due item gets a job of its own, `{ repo, number, lane: "approved" }` for an item a person started
 // or approved for merge (ownLane in src/core/select.ts) and `{ repo, number, lane: "item" }` for the others. One live job per (step, repo,
 // number); such jobs neither count toward step_parallel nor wait for it, so no item waits for another item's job. A job of the step
 // without a lane (a command-line run) works the one item its `number` names, the same work as that item's job, or else the repo's
-// PRs nobody started, the same work as their item jobs.
+// due items (src/runner/steps.ts APPROVED_LANE says which), the same work as their item jobs.
 import { freshConfig, saveSettings } from "../data/control/index.ts";
 import { loadLiveJobs } from "../data/jobs/index.ts";
 import { taskOfStep, TASK_CHOICES } from "../remote/my-tasks.ts";
@@ -17,7 +17,6 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 
 export const STEP_PARALLEL_KEY = "step_parallel";
-export const STEP_PARALLEL_DEFAULT = 1;
 export const STEP_PARALLEL_MAX = 1000;
 
 export class ParallelError extends Error {
@@ -87,7 +86,7 @@ export const noRunnerForItems = (_repo: string, step: string, refs: readonly Ite
  * Runner may take now or whose step's task none of those takes (src/remote/takers.ts, the rule the runner's job starts and the
  * pools use). The runners are read once, on the first such job, so one test serves a whole pass. Never for a job with no repo. A job names no item (a `number` param is a security finding), so a runner that takes only some
  * items counts on the repos with such an item (src/remote/task-items.ts); the job's pools then ask about each unit's items.
- * With the job's due items (`refs`: one PR of a per-item lane, or the PRs a Verify job of the repo would plan) the test is the call's own: the job waits unless a call about one of them has a taker. Without
+ * With the job's due items (`refs`: the one item of a per-item lane's job) the test is the call's own: the job waits unless a call about one of them has a taker. Without
  * them, someone's started work elsewhere in the repo makes their runner a taker for the whole repo, although a call about an item
  * nobody started never reaches it and is withdrawn.
  */

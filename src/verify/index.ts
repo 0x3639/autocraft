@@ -72,7 +72,7 @@ export function defaultDeps(): VerifyDeps {
   };
 }
 
-export type VerifyParams = { repo: string; limit?: number; dryRun?: boolean; onHandled?: (n: number) => void; /** Who asked; a command-line run is an operator's. */ by?: By; /** True when no new item should start (cancel, deadline, pipeline off). */ stopping?: () => Promise<boolean> };
+export type VerifyParams = { repo: string; limit?: number; /** Only this PR (a per-item job). */ number?: number; dryRun?: boolean; onHandled?: (n: number) => void; /** Who asked; a command-line run is an operator's. */ by?: By; /** True when no new item should start (cancel, deadline, pipeline off). */ stopping?: () => Promise<boolean> };
 export type VerifySummary = {
   runId: string; repo: string; candidates: number; handled: number;
   kinds: Record<string, number>; errors: number; tasks: number[]; warm: number | null; skipped: string[];
@@ -116,8 +116,10 @@ const errorRow = (reason: string): Saved => ({ kind: "error", reason, plan: null
 
 export async function runVerify(db: Db, params: VerifyParams, log: (line: string) => void = console.log, deps: VerifyDeps = defaultDeps()): Promise<VerifySummary> {
   const { repo } = params;
-  const runId = `verify-${repo}-${now().replace(/[-:]/g, "").slice(0, 15)}`;
-  let cands = await selectCandidates(db, repo, undefined, params.by);
+  // One PR's job names it, so the jobs of one repo that start in the same second keep their usage apart.
+  const runId = `verify-${repo}${params.number === undefined ? "" : `-${params.number}`}-${now().replace(/[-:]/g, "").slice(0, 15)}`;
+  const only = <T extends { number: number }>(list: T[]): T[] => (params.number === undefined ? list : list.filter((c) => c.number === params.number));
+  let cands = only(await selectCandidates(db, repo, undefined, params.by));
   const summary: VerifySummary = { runId, repo, candidates: cands.length, handled: 0, kinds: {}, errors: 0, tasks: [], warm: null, skipped: [] };
   if (params.dryRun) {
     log(`verify ${repo}: ${cands.length} candidates; dry run, nothing fetched or asked`);
@@ -130,7 +132,7 @@ export async function runVerify(db: Db, params: VerifyParams, log: (line: string
   }
   cands = await takersCut(db, cands, params.limit, repo, (c) => c.number);
   // Nothing to build for these: recorded at once so the PR goes on to its merge approval.
-  const unavailable = await unavailableCandidates(db, repo, undefined, params.by);
+  const unavailable = (await unavailableCandidates(db, repo, undefined, params.by)).filter((u) => params.number === undefined || u.c.number === params.number);
   await saveVerifications(db, unavailable.map((u) => ({ c: u.c, v: unavailableRow(u.reason) })));
   for (const u of unavailable) {
     log(`  ${refOf(u.c)}: verification unavailable: ${u.reason}`);

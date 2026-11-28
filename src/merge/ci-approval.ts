@@ -8,7 +8,7 @@ import { jobItem } from "../runner/job-items.ts";
 import { MAX_FAILURES } from "../core/rules.ts";
 import { ciAt } from "../core/evidence.ts";
 import { optionalChecks } from "../optional-checks.ts";
-import { planned, runnable } from "../core/select.ts";
+import { planned, runnable, type Planned } from "../core/select.ts";
 import type { PlanSet } from "../core/plan-set.ts";
 import type { Exec } from "../fixup/git.ts";
 import { guard } from "../core/guard.ts";
@@ -101,11 +101,11 @@ export async function needsWork(db: Db, repo: string, by: By = CLI_BY, log: (lin
   return out.sort((a, b) => a.number - b.number);
 }
 
-/** The repos the step has work in, from a pass's Plans. */
-export async function ciApproveRepos(db: Db, plans: PlanSet, run: string | null): Promise<Set<string>> {
+/** The PRs the step has work on, from a pass's Plans. */
+export async function ciApproveDue(db: Db, plans: PlanSet, run: string | null): Promise<Planned[]> {
   const due = await planned(db, "approve-ci", { run, plans });
   const rows = await loadRunApprovals(db, due.map((p) => ({ repo: p.facts.repo, number: p.facts.number })));
-  return new Set(due.filter((p) => rows.has(headOf(p.facts.repo, p.facts.number, p.action.head!))).map((p) => p.facts.repo));
+  return due.filter((p) => rows.has(headOf(p.facts.repo, p.facts.number, p.action.head!)));
 }
 
 /** Runs of a candidate the step may still try: pull_request runs with fewer than MAX_FAILURES failed attempts. */
@@ -127,6 +127,8 @@ export type ApproveDeps = {
   exec: Exec;
   /** Most PRs to approve runs for. */
   limit: number;
+  /** Only this PR (a per-item job). */
+  number?: number;
   log?: (line: string) => void;
   /** Who asked; a command-line run is an operator's. */
   by?: By;
@@ -140,7 +142,7 @@ export async function approveRuns(db: Db, repo: string, d: ApproveDeps): Promise
   const out: ApproveResult = { approved: [], skipped: [], failed: [] };
   const save = async (c: Candidate, runs: WaitingRun[], approved: number[], failed: Record<string, number>): Promise<void> =>
     await saveRunResults(db, [{ key: headOf(repo, c.number, c.head), runs, approved, failed, approvedNow: approved.length > 0 }]);
-  for (const c of await needsWork(db, repo, d.by, log)) {
+  for (const c of (await needsWork(db, repo, d.by, log)).filter((x) => d.number === undefined || x.number === d.number)) {
     if (out.approved.length + out.failed.length >= d.limit) break;
     const ref = `${repo}#${c.number}`;
     let runs = c.runs;
