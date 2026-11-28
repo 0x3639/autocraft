@@ -29,7 +29,7 @@ import { BASE_NAME, BEHIND_REFUSAL, FILING_LEASE_MS, FIXUP_MAX_ATTEMPTS, MAX_FAI
 import { workScore } from "./work-score.ts";
 import { tripsOfRepo } from "./push-outcome.ts";
 import { pushAllowed } from "./gates.ts";
-import { landedOpen, writesOn } from "./decide.ts";
+import { landedOpen, REFUSED_RECHECK_MS, writesOn } from "./decide.ts";
 import { ciAt, landedWhy, neededReview, type CiState } from "./evidence.ts";
 import { standingFor } from "./standing.ts";
 import { mergeWaits, workflowGate } from "./may.ts";
@@ -516,7 +516,9 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   // A hand-over after a refusal (a person answered) asks for another try now, without waiting for CI or the mergeable state to change.
   const retried = last?.outcome === "refused" && !!handed && handed.updated_at > last.at;
   if (last && !retried) {
-    base.lastMerge = { outcome: last.outcome, reason: last.reason, ci: last.ci, mergeable: last.mergeable, refusals: last.refusals };
+    base.lastMerge = { outcome: last.outcome, reason: last.reason, ci: last.ci, mergeable: last.mergeable, refusals: last.refusals, at: last.at };
+    // A refusal waits for a changed CI or mergeable state only so long: the plan is due again when that ends.
+    if (last.outcome === "refused") c.refresh.soon(ref, Date.parse(last.at) + REFUSED_RECHECK_MS);
     base.runsApprovedAfterMerge = !!wait?.approvedAt && wait.approvedAt > last.at;
   }
   // GitHub reports the head behind its base, which it does where branches must be up to date (the checks read), or the merge step was refused for it.

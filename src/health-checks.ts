@@ -322,6 +322,24 @@ async function stepStalledChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return out;
 }
 
+/**
+ * The item states the planner derives in shadow: items that derive to no state (Stalled), items with an invariant flag beside their
+ * state, Working items past their state's or their step's deadline (Delayed), open tracked items with no row, and state changes the
+ * table does not allow. A warning while nothing decides on the states; `autocraft-server status faults` lists them.
+ */
+async function itemStatusCheck({ f }: CheckCtx): Promise<Check[]> {
+  const s = f.itemStatus;
+  const n = s.stalled + s.flagged + s.delayed + s.missing + s.disallowed;
+  if (n === 0) return [ok("item-status", "/items", { of: s.rows })];
+  const count = (k: number, one: string, many: string) => (k ? `${k} ${k === 1 ? one : many}` : null);
+  const parts = [
+    count(s.stalled, "item is stalled", "items are stalled"), count(s.flagged, "item breaks an invariant", "items break an invariant"),
+    count(s.delayed, "item is delayed", "items are delayed"), count(s.missing, "open item has no state", "open items have no state"),
+    count(s.disallowed, "state change is not in the table", "state changes are not in the table"),
+  ].filter(Boolean);
+  return [{ id: "item-status", state: "warn", text: `Item states (shadow): ${parts.join("; ")}`, brief: "Some items have no known way forward", since: s.oldest, count: n, of: s.rows, to: "/items" }];
+}
+
 /** Open items that nothing will move and nobody is asked about (fail), or that have not changed for days (warn). Read from the result the runner stores after planner passes. */
 async function livenessCheck({ f }: CheckCtx): Promise<Check[]> {
   const l = f.liveness;
@@ -512,7 +530,7 @@ async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Chec
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

@@ -1339,6 +1339,46 @@ export interface ItemStage {
   reviewed: Generated<number>;
 }
 
+export interface ItemStatus {
+  repo: string;
+  number: number;
+  kind: string;
+  head: string | null;
+  state: string;
+  label: string;
+  step: string | null;
+  on_class: string | null;
+  holder: string | null;
+  executor: string | null;
+  executor_id: number | null;
+  external: string | null;
+  external_ref: string | null;
+  scope: string | null;
+  owner: string | null;
+  who: string | null;
+  delivered: string | null;
+  wait_code: string | null;
+  flags: string | null;
+  flag_detail: string | null;
+  detail: string | null;
+  background: string | null;
+  key: string;
+  since: string;
+  step_since: string | null;
+  deadline_at: string | null;
+  progress_at: string | null;
+}
+
+export interface ItemStatusMoves {
+  day: string;
+  from_state: string;
+  to_state: string;
+  allowed: number;
+  n: number;
+  last_ref: string;
+  last_at: string;
+}
+
 export interface ItemWorkflows {
   id: Generated<number>;
   repo: string;
@@ -2970,6 +3010,8 @@ export interface DB {
   item_settled_dirty: ItemSettledDirty;
   item_settled_runs: ItemSettledRuns;
   item_stage: ItemStage;
+  item_status: ItemStatus;
+  item_status_moves: ItemStatusMoves;
   item_workflows: ItemWorkflows;
   items: Items;
   jev_unsure: JevUnsure;
@@ -3197,6 +3239,8 @@ export interface DB {
   "main.item_settled_dirty": ItemSettledDirty;
   "main.item_settled_runs": ItemSettledRuns;
   "main.item_stage": ItemStage;
+  "main.item_status": ItemStatus;
+  "main.item_status_moves": ItemStatusMoves;
   "main.item_workflows": ItemWorkflows;
   "main.items": Items;
   "main.jev_unsure": JevUnsure;
@@ -3428,6 +3472,8 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
+  item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
+  item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits"],
   items: ["repo", "number", "kind", "state", "title", "body", "url", "author", "author_type", "author_association", "created_at", "updated_at", "closed_at", "merged_at", "merged_by", "state_reason", "is_draft", "labels", "assignees", "comments_count", "reactions_count", "additions", "deletions", "changed_files", "head_ref", "head_oid", "head_repo", "base_ref", "maintainer_can_modify", "mergeable", "review_decision", "ci_state", "closing_issues", "detail_level", "embed_hash", "class_hash", "class_scheme", "jev_failed_hash", "text_refs", "author_id"],
   jev_unsure: ["prompt_id", "ref", "input_hash", "answer", "at"],

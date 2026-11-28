@@ -50,7 +50,9 @@ import { mainFixClock, mainFixDueRepos } from "../mainfix/index.ts";
 import { personStarted, statusDueIn, statusRetriesAt, statusRetriesDue } from "../prstatus/index.ts";
 import { waitsForHaiku } from "../priority/index.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
-import { loadLivenessState, loadStoredPlans } from "../data/planner/index.ts";
+import { loadItemStatus, loadLivenessState, loadStoredPlans, saveItemStatus, type StatusDiff } from "../data/planner/index.ts";
+import { statusDiffOf } from "../core/status/pass.ts";
+import type { GateKind, GateNote, JobRef, LaneMark } from "../core/status/derive.ts";
 import { PIPELINE_DRAIN } from "../core/rules.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, UNITS_RAN } from "./leases.ts";
@@ -168,6 +170,8 @@ export type PlanCtx = {
   wake?: number[];
   /** Why a stage waits on an outside system (CI, the sandbox), keyed by step; shown on the Pipeline page. */
   notes?: Record<string, string>;
+  /** The notes as the item state machine reads them: what class of hold each is (src/core/status/derive.ts GateNote). */
+  holds?: Record<string, GateNote>;
   /** The pass's reading of the Task Runners (untakenTest); a lane run without it reads them on first use. */
   untaken?: UntakenTest;
   /** The planner marks and round-robin cursors (lane_state), as the pass read them. */
@@ -257,7 +261,7 @@ async function servable(db: Db, ctx: PlanCtx, kind: ActionKind, step: string, fr
     return w === null;
   });
   // With nothing left, the step's status names the wait rather than "nothing to do".
-  if (!out.length && why !== null && ctx.notes) ctx.notes[step] ??= why;
+  if (!out.length && why !== null && ctx.notes) { ctx.notes[step] ??= why; (ctx.holds ??= {})[step] ??= { why, kind: "capacity" }; }
   return out;
 }
 
@@ -669,7 +673,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         if (wait === undefined) return false;
         if (wait <= PACE_MAX_WAIT_MS) return true;
         ctx.wake?.push(now + wait);
-        if (ctx.notes) ctx.notes["labels-apply"] ??= `The GitHub write budget for ${repo} is used up until ${hhmm(now + wait)}`;
+        if (ctx.notes) { ctx.notes["labels-apply"] ??= `The GitHub write budget for ${repo} is used up until ${hhmm(now + wait)}`; (ctx.holds ??= {})["labels-apply"] ??= { why: ctx.notes["labels-apply"], kind: "timer", until: now + wait }; }
         return false;
       }).map((repo) => ({ step: "labels-apply", params: { repo } }));
     },
@@ -713,6 +717,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
           ctx.wake?.push(Date.parse(last.endedAt) + WAITING_CI_RECHECK_MS);
           const n = ciWaits.get(repo)?.size ?? 0;
           (ctx.notes ??= {})[step] = n ? `waiting for CI on ${n} PR${n === 1 ? "" : "s"} in ${repo}` : `waiting for the batch PR's CI in ${repo}`;
+          (ctx.holds ??= {})[step] = { why: ctx.notes[step]!, kind: "ci" };
           return true;
         }
         return false;
@@ -807,6 +812,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
           if (failed.length === ctx.tracked.length) throw e;
           console.error(`autopilot: fixup: ${repo}: ${(e as Error).message}`);
           (ctx.notes ??= {}).fixup ??= `the fix-ups of ${repo} could not be selected: ${(e as Error).message}`;
+          (ctx.holds ??= {}).fixup ??= { why: ctx.notes.fixup, kind: "none" };
           (ctx.partial ??= new Set()).add(`fixup\0${repo}`);
         }
       }
@@ -994,7 +1000,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         const wait = waits.get(repo)!;
         if (wait <= PACE_MAX_WAIT_MS) return true;
         ctx.wake?.push(now + wait);
-        if (ctx.notes) ctx.notes["pr-status"] ??= `The GitHub write budget for ${repo} is used up until ${hhmm(now + wait)}`;
+        if (ctx.notes) { ctx.notes["pr-status"] ??= `The GitHub write budget for ${repo} is used up until ${hhmm(now + wait)}`; (ctx.holds ??= {})["pr-status"] ??= { why: ctx.notes["pr-status"], kind: "timer", until: now + wait }; }
         return false;
       }).sort((a, b) => first(a) - first(b) || a.localeCompare(b)).map((repo) => ({ step: "pr-status", params: { repo } }));
     },
@@ -1398,19 +1404,22 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   ctx.marks = (await readsOf(db, ms)).inputs.marks;
   const perLane = Math.max(PROPOSALS_PER_LANE, Math.min(cap, 16));
   // Pause and limit do not change during the pass: one answer per step.
-  const paused = new Map<string, string | null>();
+  const paused = new Map<string, { why: string; wakeAt: number | null } | null>();
   const limitLeft = new Map<string, { limit?: number } | null>();
 
-  const pausedWhy = async (stepName: string): Promise<string | null> => {
+  const pausedWhy = async (stepName: string): Promise<{ why: string; wakeAt: number | null } | null> => {
     if (!paused.has(stepName)) {
       const p = await pauseOf(db, stepName, ms, { backoff: false });
-      const why = p?.why ?? null;
-      paused.set(stepName, why);
+      paused.set(stepName, p);
       if (p?.wakeAt != null) ctx.wake?.push(p.wakeAt);
     }
     return paused.get(stepName)!;
   };
-  const note = (stepName: string, why: string) => { status[stepName] ??= why; };
+  // What holds each step back, for the item states: the class of the note, and its end when it has one.
+  const holds: Record<string, GateNote> = {};
+  const proposalRefs = new Map<object, number[]>();
+  const hold = (stepName: string, kind: GateKind, why: string, until?: number) => { holds[stepName] ??= { why, kind, ...(until !== undefined ? { until } : {}) }; };
+  const note = (stepName: string, why: string, kind: GateKind, until?: number) => { status[stepName] ??= why; hold(stepName, kind, why, until); };
   // The facts digest of each PR of the pass, for the fingerprints of per-item jobs and of repo jobs proposed for their items; made on first use.
   let sigs: Map<string, PrFacts> | null = null;
   const digests = new Map<string, string>();
@@ -1446,11 +1455,13 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     if (!step) return null;
     const pending: Active[] = proposals.filter((p) => p.step === stepName).map((p) => ({ ...wantOf(p.step, p.params), id: 0, state: "proposed", number: typeof p.params.number === "number" ? p.params.number : null }));
     const repo0 = typeof params.repo === "string" ? params.repo : null;
-    if (await jobBlock(db, steps, wantOf(stepName, params), { extra: pending, precheck, untaken, active, cap })) { held = `${stepName}: no room for another job now`; return null; }
-    const reason = await pausedWhy(stepName);
-    if (reason) { note(stepName, reason); held = `${stepName}: ${reason}`; return null; }
+    const block = await jobBlock(db, steps, wantOf(stepName, params), { extra: pending, precheck, untaken, active, cap });
+    if (block) { hold(stepName, "capacity", block); held = `${stepName}: no room for another job now`; return null; }
+    const pause = await pausedWhy(stepName);
+    // A daily limit of 0 is a person's switch; a reached limit ends at midnight.
+    if (pause) { note(stepName, pause.why, pause.wakeAt === null ? "switch" : "timer", pause.wakeAt ?? undefined); held = `${stepName}: ${pause.why}`; return null; }
     const waits = repo0 === null ? null : await untaken({ step: stepName, repo: repo0, params, ...(refs ? { refs } : {}) });
-    if (waits !== null) { note(stepName, waits); held = `${stepName}: ${waits}`; return null; }
+    if (waits !== null) { note(stepName, waits, "capacity"); held = `${stepName}: ${waits}`; return null; }
     if (lane) {
       const repo = typeof params.repo === "string" ? params.repo : null;
       const fp = await fingerprintOf(db, lane, stepName, params, seqs, await prSig(params), await refsSig(refs));
@@ -1459,18 +1470,18 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
       if (b) {
         ctx.wake?.push(b.until);
         const where = repo === null ? "" : ` on ${pr === null ? repo : `${repo}#${pr}`}`;
-        note(stepName, `failed ${b.failures} time${b.failures === 1 ? "" : "s"} in a row${where}; retry at ${hhmm(b.until)}`);
+        note(stepName, `failed ${b.failures} time${b.failures === 1 ? "" : "s"} in a row${where}; retry at ${hhmm(b.until)}`, "timer", b.until);
         held = `${stepName}: retry at ${hhmm(b.until)}`;
         const key = `${stepName}:${repo ?? ""}:${b.until}`;
         if (!warned.has(key)) { warned.add(key); log(`autopilot: ${stepName}: failed ${b.failures} times in a row${where}; retry at ${hhmm(b.until)}`); }
         return null;
       }
-      const idle = poll ? null : await unchangedSinceIdle(db, stepName, repo, fp, { lane: pr, byRefs: refs !== undefined, topics: lane.topics ?? INPUT_TOPICS });
-      if (idle) { note(stepName, idle); return null; }
+      const idle = poll ? null : await unchangedSinceIdle(db, stepName, repo, fp, { lane: pr, byRefs: refs !== undefined, topics: lane.topics ?? INPUT_TOPICS, ms });
+      if (idle) { ctx.wake?.push(idle.until); note(stepName, idle.why, idle.parked ? "capacity" : "timer", idle.until); return null; }
       if (lane.minGapMs) {
         const last = await lastJobEnd(db, stepName, repo, AUTOPILOT_USER);
         const next = last ? Date.parse(last.endedAt) + lane.minGapMs : 0;
-        if (next > ms) { ctx.wake?.push(next); held = `${stepName}: next at ${hhmm(next)}`; return null; }
+        if (next > ms) { ctx.wake?.push(next); hold(stepName, "timer", "the step's minimum gap between jobs", next); held = `${stepName}: next at ${hhmm(next)}`; return null; }
       }
     }
     if (!limitLeft.has(stepName)) limitLeft.set(stepName, await jobLimit(db, step, ms, undefined, untaken));
@@ -1488,8 +1499,8 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   }
   // The lanes' reads and what the writes below compare with go out together. A read that fails here runs again by itself where it is used.
   const ahead = async <T>(p: Promise<T>): Promise<T | undefined> => { try { return await p; } catch { return undefined; } };
-  const [storedLanes, storedPlans, liveness, stallReads] = await db.together(() => Promise.all([
-    opts.lanes ? undefined : ahead(loadLanes(db)), ahead(loadStoredPlans(db)), ahead(loadLivenessState(db)), opts.lanes ? undefined : ahead(loadStallReads(db)),
+  const [storedLanes, storedPlans, liveness, stallReads, storedStatus] = await db.together(() => Promise.all([
+    opts.lanes ? undefined : ahead(loadLanes(db)), ahead(loadStoredPlans(db)), ahead(loadLivenessState(db)), opts.lanes ? undefined : ahead(loadStallReads(db)), ahead(loadItemStatus(db)),
     ...lanes.filter((l) => !closed.has(l.name) || (!opts.lanes && LANE_KINDS[l.name])).map(async (l) => {
       await Promise.all([ahead(detectOf(db, ctx, l)), closed.has(l.name) ? undefined : ahead(extraOf(db, l.extra))]);
     }),
@@ -1508,7 +1519,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     try { tops.set(lane.name, await lane.topScore(db, ctx)); } catch (e) { log(`autopilot: ${lane.name}: ${(e as Error).message}`); }
   }
   // What moves or holds each item in the pass, for the stall guard: the refs of the proposed jobs, and the named reasons jobs were held back.
-  const proposedRefs: StallInput["jobs"] = [], holds = new Map<string, string>();
+  const proposedRefs: StallInput["jobs"] = [], itemHolds = new Map<string, string>();
   const refsOfCandidate = (c: Candidate): string[] => {
     const out = new Set<string>();
     for (const x of [c, c.gate]) {
@@ -1518,29 +1529,31 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     }
     return [...out];
   };
-  const hold = (c: Candidate, why: string | null): void => { if (why) for (const r of refsOfCandidate(c)) if (!holds.has(r)) holds.set(r, why); };
+  const holdItem = (c: Candidate, why: string | null): void => { if (why) for (const r of refsOfCandidate(c)) if (!itemHolds.has(r)) itemHolds.set(r, why); };
   for (const lane of orderLanes(lanes, tops)) {
     try {
       if (closed.has(lane.name)) continue;
       const candidates = await detectOf(db, ctx, lane);
-      if (!candidates.length) { for (const s of lane.steps ?? []) note(s, "nothing to do"); continue; }
+      if (!candidates.length) { for (const s of lane.steps ?? []) note(s, "nothing to do", "none"); continue; }
       let taken = 0, items = 0;
       for (const c of candidates) {
         // A job of a PR a person started or approved is proposed as soon as it is due. Item jobs have a budget of their own per pass,
         // so one pass does not queue a job for every due PR at once; ended jobs make the planner due, and the next pass adds more.
         const lanePr = c.gate?.params ?? c.params, item = lanePrOf(lanePr) !== null && !approvedLane(lanePr);
-        if (item && items >= ITEM_PROPOSALS_PER_LANE) { hold(c, `${c.step}: more jobs than one pass queues; the next pass queues more`); continue; }
+        if (item && items >= ITEM_PROPOSALS_PER_LANE) { holdItem(c, `${c.step}: more jobs than one pass queues; the next pass queues more`); continue; }
         const scope = scopeOf(c.scope ?? lane.scope ?? "work");
         const outside = [c, c.gate].find((x) => x && typeof x.params.repo === "string" && !scope.has(x.params.repo));
-        if (outside) { note(outside.step, "outside the pipeline scope"); hold(c, "outside the pipeline scope"); continue; }
-        if (c.gate && !await gate(c.gate.step, c.gate.params, lane, c.gate.poll, false, c.gate.refs)) { hold(c, held); continue; }
+        if (outside) { note(outside.step, "outside the pipeline scope", "none"); holdItem(c, "outside the pipeline scope"); continue; }
+        if (c.gate && !await gate(c.gate.step, c.gate.params, lane, c.gate.poll, false, c.gate.refs)) { holdItem(c, held); continue; }
         const g = await gate(c.step, c.params, lane, c.poll, false, c.refs);
-        if (!g) { hold(c, held); continue; }
+        if (!g) { holdItem(c, held); continue; }
         // A lane PR's own job works one PR: it keeps no more of the daily limit than that.
         const limit = g.limit === undefined ? undefined : lanePrOf(c.params) !== null ? Math.min(g.limit, 1) : g.limit;
         const params: Params = { ...c.params, ...(limit === undefined ? {} : { limit }) };
         proposedRefs.push({ step: c.step, repo: typeof c.params.repo === "string" ? c.params.repo : null, refs: refsOfCandidate(c) });
-        proposals.push({ lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs, await prSig(c.params), await refsSig(c.refs)), ...(c.gate ? { gate: (({ refs: _, ...g }) => g)(c.gate) } : {}) });
+        const proposal = { lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs, await prSig(c.params), await refsSig(c.refs)), ...(c.gate ? { gate: (({ refs: _, ...g }) => g)(c.gate) } : {}) };
+        proposals.push(proposal);
+        if (c.refs?.length) proposalRefs.set(proposal, c.refs.map((r) => r.number));
         if (item) items++;
         else if (!approvedLane(lanePr) && ++taken >= perLane) break;
       }
@@ -1550,8 +1563,9 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   }
   // The lists the Next page shows come from the same pass, so the page needs no Plans of its own.
   let laneRows: LaneRow[] = [];
+  const marks = new Map<string, LaneMark[]>();
   if (!opts.lanes) {
-    try { laneRows = await changedLanes(db, lanes, ctx, storedLanes); } catch (e) { log(`autopilot: next items: ${(e as Error).message}`); }
+    try { laneRows = await changedLanes(db, lanes, ctx, storedLanes, marks); } catch (e) { log(`autopilot: next items: ${(e as Error).message}`); }
   }
   const lanesMs = performance.now() - t0 - loadMs;
   // The Plan cache: the planner's output for the dashboard. It is written with the Next lists and the pass's records in one transaction.
@@ -1559,12 +1573,25 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   const t1 = performance.now();
   try {
     const diff = await planCacheDiff(db, ctx.plans!, storedPlans);
+    // The item states, in shadow: derived from the same plans, the pass's jobs and proposals, the lanes' blocks and the gate's notes.
+    let states: StatusDiff | null = null;
+    try {
+      const jobs: JobRef[] = [...live.map((j) => ({ id: j.id, step: j.step, state: j.state === "running" ? "running" as const : "queued" as const, repo: j.repo, number: j.number, startedAt: j.started_at, requestedAt: j.requested_at ?? null })),
+        ...proposals.map((p) => ({ id: 0, step: p.step, state: "proposed" as const, repo: typeof p.params.repo === "string" ? p.params.repo : null, number: typeof p.params.number === "number" ? p.params.number : null, refs: proposalRefs.get(p) ?? [], startedAt: null, requestedAt: null }))];
+      const derived = await statusDiffOf(db, { inputs: diff.status, jobs, ...STEP_KINDS, lanes: marks, gates: { ...holds, ...ctx.holds }, ...(storedStatus ? { stored: storedStatus } : {}), nowMs: ms });
+      states = derived.diff;
+      for (const j of derived.staleJobs) {
+        const key = `stale-job:${j.id}`;
+        if (!warned.has(key)) { warned.add(key); log(`autopilot: item status: job ${j.id} (${j.step}) for ${j.ref} queued since ${j.requestedAt} for work no item has due`); }
+      }
+    } catch (e) { log(`autopilot: item status: ${(e as Error).message}`); }
     const write = async (): Promise<void> => {
       await saveLanes(db, laneRows, true);
       cache = await writePlanDiff(db, diff);
+      if (states) await saveItemStatus(db, states);
       await ctx.pass?.finish(performance.now() - t0);
     };
-    if (laneRows.length || diff.changed || ctx.pass?.logged) await db.write(write);
+    if (laneRows.length || diff.changed || states?.changed.length || states?.gone.length || ctx.pass?.logged) await db.write(write);
     else await write();
   } catch (e) { log(`autopilot: plan cache: ${(e as Error).message}`); }
   const cacheMs = performance.now() - t1;
@@ -1586,11 +1613,11 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         const kinds = new Set<string>(LANE_KINDS[lane.name] ?? []), why = (lane.steps ?? []).map((s) => status[s]).find((x) => !!x) ?? "its steps cannot start now";
         for (const { facts, plan } of [...ctx.plans.prs, ...ctx.plans.items]) {
           const ref = `${facts.repo}#${facts.number}`;
-          if (!holds.has(ref) && plan.actions.some((a) => kinds.has(a.kind) && a.permission?.ok)) holds.set(ref, `${lane.name}: ${why}`);
+          if (!itemHolds.has(ref) && plan.actions.some((a) => kinds.has(a.kind) && a.permission?.ok)) itemHolds.set(ref, `${lane.name}: ${why}`);
         }
       }
       const jobs: StallInput["jobs"] = [...live.map((j) => ({ step: j.step, repo: j.repo, refs: liveJobRefs(j) })), ...proposedRefs];
-      stalls = { at: ms, idle: idleOf({ at: ms, ...stallReads, plans: planSummary(ctx.plans, stallReads), jobs, stepKinds: STEP_KINDS, holds, failing: new Set(workflowFailuresOf(ctx.marks?.get(WORKFLOW_FAILURES_MARK)).map((f) => f.id)) }) };
+      stalls = { at: ms, idle: idleOf({ at: ms, ...stallReads, plans: planSummary(ctx.plans, stallReads), jobs, stepKinds: KINDS_BY_STEP, holds: itemHolds, failing: new Set(workflowFailuresOf(ctx.marks?.get(WORKFLOW_FAILURES_MARK)).map((f) => f.id)) }) };
     } catch (e) { log(`autopilot: stall guard: ${(e as Error).message}`); }
   }
   return { proposals, obsolete, logs, wakeAt: wakes.length ? Math.min(...wakes) : null, status, timing: { loadMs, lanesMs, cacheMs, ...cache, ...(passKind ? { pass: passKind } : {}) }, ...(stalls ? { stalls } : {}) };
@@ -1658,12 +1685,15 @@ function takerPartOf(fp: string, topics: readonly string[]): string | null {
  * A job without items that handled nothing, ran no pool unit to an end (UNITS_RAN) and only left work no Task Runner takes waits for
  * the takers, not for the rest of its input: it runs again once the taker signature, the work people started or approved (STARTED_TOPICS) or the lane's extra reading
  * changes. On a busy repo the other counters move on every pass, while the work it left stays untaken.
+ * Either holds for IDLE_RECHECK_MS after the job's end at most (`until`): an input the fingerprint misses then costs that long, not a stop.
  */
-async function unchangedSinceIdle(db: Db, step: string, repo: string | null, fp: string, o: { lane?: number | null; byRefs?: boolean; topics?: readonly string[] } = {}): Promise<string | null> {
+async function unchangedSinceIdle(db: Db, step: string, repo: string | null, fp: string, o: { lane?: number | null; byRefs?: boolean; topics?: readonly string[]; ms?: number } = {}): Promise<{ why: string; until: number; parked: boolean } | null> {
   const lane = o.lane ?? null;
   const last = await lastJobEnd(db, step, repo, AUTOPILOT_USER, lane);
   const onlyLeft = !!last && !o.byRefs && onlyUntaken(last);
   if (!last || last.state !== "done" || !(wasIdle(last) || onlyLeft)) return null;
+  const until = Date.parse(last.endedAt) + IDLE_RECHECK_MS;
+  if (!(until > (o.ms ?? Date.now()))) return null;
   // A job that skipped items another job was working retries once no running job holds a lease on any of them. While one does, the step stays parked, so the planner does not queue it in a loop.
   // Skips for want of a taker do not count: such a step is woken by the taker signature in its fingerprint.
   const leaseKeys = leaseSkipKeys(last.lease_skip_keys);
@@ -1674,8 +1704,11 @@ async function unchangedSinceIdle(db: Db, step: string, repo: string | null, fp:
   const topics = o.topics ?? INPUT_TOPICS;
   if (parked ? (takerPartOf(fp, topics) ?? fp) !== (takerPartOf(rec.fp, topics) ?? rec.fp) : rec.fp !== fp) return null;
   if ((await releasedAt(db, step) ?? "") > last.endedAt) return null;
-  return parked ? "no Task Runner takes the work it left; it runs again when a Task Runner can take it" : "nothing to do: its input has not changed since the last run";
+  return { why: parked ? "no Task Runner takes the work it left; it runs again when a Task Runner can take it" : "nothing to do: its input has not changed since the last run", until, parked };
 }
+
+/** The longest a step that handled nothing waits for its input to change before it runs again anyway (unchangedSinceIdle). Registered in the waits (Idle re-check). */
+export const IDLE_RECHECK_MS = 60 * 60_000;
 
 /** True when a job's pool units ran to an end other than a skip for want of a taker (UNITS_RAN): one may wait on work that is still going. */
 function unitsRan(keys: string | null): boolean {
@@ -1830,10 +1863,24 @@ export const LANE_KINDS: Record<string, ActionKind[]> = {
 };
 
 /** Per step, the plan actions its lane's jobs work on (LANE_KINDS by the lane's steps): what a repo job that names no item works. */
-const STEP_KINDS: ReadonlyMap<string, ReadonlySet<string>> = (() => {
+const KINDS_BY_STEP: ReadonlyMap<string, ReadonlySet<string>> = (() => {
   const m = new Map<string, Set<string>>();
   for (const lane of LANES) for (const step of lane.steps ?? []) for (const k of LANE_KINDS[lane.name] ?? []) (m.get(step) ?? m.set(step, new Set()).get(step)!).add(k);
   return m;
+})();
+
+/** The action kinds of each step's jobs and the steps of each action kind, from the lanes (the item state machine's executors). */
+export const STEP_KINDS = (() => {
+  const byStep = new Map<string, string[]>(), byKind = new Map<string, string[]>();
+  for (const lane of LANES) {
+    for (const step of lane.steps ?? []) {
+      for (const k of LANE_KINDS[lane.name] ?? []) {
+        if (!(byStep.get(step) ?? byStep.set(step, []).get(step)!).includes(k)) byStep.get(step)!.push(k);
+        if (!(byKind.get(k) ?? byKind.set(k, []).get(k)!).includes(step)) byKind.get(k)!.push(step);
+      }
+    }
+  }
+  return { kindsOfStep: (s: string): readonly string[] => byStep.get(s) ?? [], stepsOfKind: (k: string): readonly string[] => byKind.get(k) ?? [] };
 })();
 
 /** Lanes whose jobs are not about listed items (counters, collection, operator messages, per-repo scans); every other lane needs a LANE_KINDS entry. */
@@ -1848,6 +1895,8 @@ export type LaneItem = {
   blocked: string | null;
   /** The code of a refused action, or null. */
   refusal: RefusalCode | null;
+  /** What `blocked` is: outside the pipeline scope, a refusal, or no Task Runner takes it. */
+  blockedBy: "outside" | "refused" | "capacity" | null;
 };
 
 /**
@@ -1878,6 +1927,7 @@ export async function laneItems(db: Db, ctx: PlanCtx, lane: Pick<Lane, "name" | 
     all.push({
       repo: f.repo, number: f.number, kind: "kind" in f ? f.kind : "pr", action: a.kind, bucket: typeof a.params?.bucket === "string" ? a.params.bucket : null,
       rank: f.score, inFlight: inFlightNow(f, state), next: false, blocked, refusal: outside ? null : refused?.code ?? null,
+      blockedBy: blocked === null ? null : outside ? "outside" : refused ? "refused" : "capacity",
     });
   };
   for (const k of kinds) {
@@ -1903,12 +1953,18 @@ export type StoredLaneItems = Record<string, { total: number; items: LaneItem[] 
 type LaneRow = { lane: string; total: number; items: unknown[]; at: string };
 
 /** Each lane's items as this pass sees them: only the lanes that differ from the stored lists. The table belongs to the `plans` topic, which the planner does not take as input. */
-async function changedLanes(db: Db, lanes: Lane[], ctx: PlanCtx, stored?: Awaited<ReturnType<typeof loadLanes>>): Promise<LaneRow[]> {
+async function changedLanes(db: Db, lanes: Lane[], ctx: PlanCtx, stored?: Awaited<ReturnType<typeof loadLanes>>, marks?: Map<string, LaneMark[]>): Promise<LaneRow[]> {
   const old = new Map(stored ?? await loadLanes(db));
   const at = new Date().toISOString();
   const changed: LaneRow[] = [];
   for (const lane of lanes) {
     const all = await laneItems(db, ctx, lane);
+    if (marks) for (const i of all) {
+      if (i.blocked === null || i.blockedBy === null) continue;
+      const k = `${i.repo}#${i.number}`, m: LaneMark = { kind: i.action, why: i.blockedBy, blocked: i.blocked, refusal: i.refusal };
+      const l = marks.get(k);
+      if (l) l.push(m); else marks.set(k, [m]);
+    }
     const prev = old.get(lane.name);
     old.delete(lane.name);
     if (!all.length) { if (prev) changed.push({ lane: lane.name, total: 0, items: [], at }); continue; }
