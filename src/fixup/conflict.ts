@@ -18,7 +18,7 @@ import { findingsWord, lintVerdict, testsNoteOf } from "../prepush/tests.ts";
 import { cachedDiff } from "../review/diff.ts";
 import { mergeInAllowed } from "../merge/base.ts";
 import { MAX_DIFF_CHARS } from "../review/opus.ts";
-import { changedHunks, changedLines, hasBinary, ownDiffKey } from "../review/own-diff.ts";
+import { changedHunks, changedLines, sameAfterCleanMerge } from "../review/own-diff.ts";
 import { checkLine, parseCheck, recordCheck } from "../patchcheck/index.ts";
 import { CHECK_DIFF_CAP, CHECK_PATCH_CAP, type FixupCheckInput } from "../patchcheck/types.ts";
 import { CLAUDE_PROMPTS, untrustedJson } from "../prompts/index.ts";
@@ -91,7 +91,7 @@ async function record(db: Db, at: string, c: ConflictCandidate, state: string, r
 
 /**
  * Whether the PR's own diff is unchanged by the merge, read from the local commits (no GitHub call, and no wait for GitHub to show the new head).
- * Only a clean git merge is `same`: the key ignores line positions, so a model resolution may have moved PR lines. A binary file is `changed`.
+ * Only a clean git merge is `same` (sameAfterCleanMerge): the comparison ignores line positions, so a model resolution may have moved PR lines. A binary file is `changed`.
  * `delta` is what changed, for the review; `lines` how many of the PR's lines a model's resolution changed (a clean merge changes none). All
  * are null when git cannot say.
  */
@@ -99,7 +99,7 @@ async function ownDiffAfterMerge(git: Git, head: string, baseSha: string, commit
   try {
     const mb = (await git.must(["merge-base", head, baseSha])).trim();
     const before = await git.diffText(mb, head), after = await git.diffText(baseSha, commit);
-    if (!resolved.length && !hasBinary(before) && !hasBinary(after) && ownDiffKey(before) === ownDiffKey(after)) return { ownDiff: "same", delta: null, lines: 0 };
+    if (!resolved.length && sameAfterCleanMerge(before, after)) return { ownDiff: "same", delta: null, lines: 0 };
     // Over the review's size cap the delta is not kept: the review then reads the whole diff (and is refused as too large if that is over the cap too).
     const delta = changedHunks(before, after, resolved) || null;
     return { ownDiff: "changed", delta: delta && delta.length <= MAX_DIFF_CHARS ? delta : null, lines: resolved.length ? changedLines(before, after) : 0 };

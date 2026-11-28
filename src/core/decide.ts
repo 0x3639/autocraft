@@ -41,13 +41,21 @@ export const workflowOf = (f: Pick<PrFacts, "workflow">): WorkflowFact | null =>
 export const writesOn = (f: Pick<PrFacts, "repoOn" | "workflow" | "standing">): boolean => f.repoOn || personWork(f);
 /** A maintainer approved the PR for merge: its work runs in the approved job of each per-repo step, apart from the repo's other work (src/runner/concurrency.ts). */
 export const approvedForMerge = (f: Pick<PrFacts, "workflow">): boolean => !!workflowOf(f)?.approved;
+/** CI at the head has not failed and can let the PR merge once it passes: Verify and the pre-merge review run while it runs. */
+const ciOpen = (f: PrFacts): boolean => f.ci !== "failure" && !unmergeable(f).length;
 /**
- * Verify may run at the head: always on a merge entry, which has no review; on another PR approved for merge only once, at the head it merges: CI green and its pre-merge review there
+ * Verify may run at the head: always on a merge entry, which has no review; on another PR approved for merge only once, at the head it merges: CI not failed and its pre-merge review there
  * without a defect that stops it, or its leg handed it to the merge queue at that head, which a person's answer does past a failed pre-merge review
- * (src/preapproval). Until then the PR waits for those steps, not for verification.
+ * (src/preapproval). Until then the PR waits for those steps, not for verification. A result carried from an earlier head costs nothing and is recorded at once.
  */
 const verifyDue = (f: PrFacts): boolean =>
-  !approvedForMerge(f) || mergeEntry(f) || (ciAllows(f.ci) && (f.handOver || (f.premerge?.head === f.head && f.premerge.hasFindings && f.premerge.defects === 0)));
+  !approvedForMerge(f) || mergeEntry(f) || !!f.verifyCarry || (ciOpen(f) && (f.handOver || (f.premerge?.head === f.head && f.premerge.hasFindings && f.premerge.defects === 0)));
+/** The queue states in which the pre-merge review of a PR on its way to a merge runs: while CI runs or waits for its run approval, beside Verify, or as the last step. */
+const PREMERGE_STATES: readonly QueueState[] = ["waiting-premerge", "waiting-ci", "ci-approval", "waiting-verify"];
+/** The pre-merge review is due at the head before CI's answer: the head will merge as it is unless CI fails, so the review does not wait for CI. */
+const premergeEarly = (f: PrFacts, e: Entry): boolean =>
+  e.state !== "waiting-premerge" && PREMERGE_STATES.includes(e.state) && (e.path === "rule" || e.path === "maintainer") && (e.premerge === "none" || e.premerge === "retry")
+  && ciOpen(f) && f.mergeable !== "CONFLICTING" && !f.draft && !baseUpdateDue(f);
 /**
  * An unstarted PR that the workflow takes up by itself: a small or medium bug fix on the merge rule's criteria.
  * Not once its workflow (an implementation PR's: its issue's) ended: stopped, sent to the backlog, closed or done with an answer that
@@ -890,10 +898,11 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
 
   // Review: no review at the head, or one made stale (a PR at its re-review cap waits).
   // A head whose earlier review carries over our checked fix-up is carried, not reviewed.
-  // A due review waits while another item blocks the PR, CI at the head has not passed, or the day's review cap is used (src/review/gate.ts); a carry only waits for CI.
+  // A due review waits while another item blocks the PR, CI at the head has not passed, or the day's review cap is used (src/review/gate.ts); a carry
+  // only waits for red CI: it calls no model, and the steps after it (pre-merge review, Verify) run while CI runs.
   let reviewWait: Wait | null = null;
   if (!held && !f.draft && !!f.head && !mx && f.carriable) {
-    if (f.reviewHold?.kind === "ci") reviewWait = reviewHoldWait(f.reviewHold);
+    if (f.reviewHold?.kind === "ci" && f.reviewHold.red) reviewWait = reviewHoldWait(f.reviewHold);
     else actions.push(act("carry", f.head));
   } else if (!held && reviewDue(f)) {
     if (f.reviewHold) reviewWait = reviewHoldWait(f.reviewHold);
@@ -919,7 +928,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
   const verifiable = !baseUpdateDue(f) && (mx ? !!f.head : !!r && r.head === f.head && r.verdict === "take" && !r.stale && verifyDue(f));
   const again = f.verification?.retryAt !== undefined && f.verification.retryAt <= f.now;
   if (!held && !f.draft && verifiable && f.ci !== "failure" && (!f.verification || f.verification.state === "stale" || again)) {
-    actions.push(act("verify", f.head, { bucket: f.verifyUnavailable ? "unavailable" : "plan" }));
+    actions.push(act("verify", f.head, { bucket: f.verifyCarry ? "carry" : f.verifyUnavailable ? "unavailable" : "plan" }));
   }
 
   // Approve the CI runs GitHub holds for a fork PR's reviewed head (a merge entry's head).
@@ -983,7 +992,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
   let filingHeld: boolean | "retry" = false;
   let batchHeld = false;
   if (e) {
-    if (e.state === "waiting-premerge" && mergeAllowed(f) && premergeRetryDue(f)) actions.push(act("premerge", qHead));
+    if ((e.state === "waiting-premerge" || premergeEarly(f, e)) && mergeAllowed(f) && premergeRetryDue(f)) actions.push(act("premerge", qHead));
     // The follow-ups of an approved PR are filed before it merges; a filing the pipeline's own job may not run (refused, or the pipeline off) holds nothing back.
     const retrying = followUpsRetrying(f);
     const filingFirst = (followUpsDue(f) || reviewFollowUpsDue(f) || retrying) && mayRun({ facts: f, action: act("followups", f.head) }, "pipeline").ok;
@@ -1003,7 +1012,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
   if (f.operator?.hold) for (let i = actions.length - 1; i >= 0; i--) if (["merge", ...(mx ? [] : ["premerge"])].includes(actions[i]!.kind)) actions.splice(i, 1);
   // Its pre-merge review is the one thing it still needs from the queue: the merge is handed over only after a clean one at the head.
   const premergePlanned = (): boolean => actions.some((a) => a.kind === "premerge");
-  if (f.operator?.premerge && e && inQueue && !premergePlanned() && mergeAllowed(f) && !f.draft && !f.baseOffDefault && ciAllows(f.ci) && f.mergeable === "MERGEABLE" && premergeRetryDue(f)) actions.push(act("premerge", qHead));
+  if (f.operator?.premerge && e && inQueue && !premergePlanned() && mergeAllowed(f) && !f.draft && !f.baseOffDefault && ciOpen(f) && f.mergeable === "MERGEABLE" && premergeRetryDue(f)) actions.push(act("premerge", qHead));
 
   // A diff that waits for what the merge rule reads beside it is read again by the pre-merge step, with no model call; after a read that left it waiting, an hour later.
   if (f.diffPending && r && f.ghState === "OPEN" && rereadDue(f, pass) && !premergePlanned()) actions.push(act("premerge", r.head));
