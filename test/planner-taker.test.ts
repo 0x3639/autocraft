@@ -13,7 +13,7 @@ process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", i
 const { connect } = await import("../src/db.ts");
 const { enqueue, getJob } = await import("../src/runner/jobs.ts");
 const { noRunnerFor, noRunnerForTask, setStepParallel } = await import("../src/runner/concurrency.ts");
-const { applyProposals, detectAutopilot, laneCandidates, reservedByJobs } = await import("../src/runner/autopilot.ts");
+const { applyProposals, detectAutopilot, laneCandidates, reservedByJobs, setEnabled } = await import("../src/runner/autopilot.ts");
 const { legWait } = await import("../src/workflow/waits.ts");
 const { liveWorkflow } = await import("../src/workflow/store.ts");
 const { SNAPSHOT_CACHE_MS } = await import("../src/data/runners/snapshot-cache.ts");
@@ -32,6 +32,8 @@ test("a Task Runner that takes only deckcraft: deckcraft is planned, photocraft 
   await storeStatus(db, token, "olga", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
   await setUserRepos(db, "olga", ["deckcraft"]);
   await setStepParallel(db, 1, "test");
+  // On, so the planner's own deckcraft job waits for nothing.
+  await setEnabled(db, true, "test");
 
   const lane = (repos: string[]) => [{ name: "model", steps: ["test-model"], perRepo: true, detect: async () => repos.map((repo) => ({ step: "test-model", params: { repo } })) }];
   const both = await detectAutopilot(db, { lanes: lane(["photocraft", "deckcraft"]) });
