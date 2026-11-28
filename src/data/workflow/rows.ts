@@ -208,7 +208,7 @@ export async function listWorkflows(db: Db, f: WorkflowFilter = {}): Promise<Ite
     .$if(!!f.refs, (b: any) => b.where(kx.refIn(db, "w", pairs(f.refs!))))
     .$if(!!f.prs, (b: any) => b.where(kx.tupleIn(db, ["w.repo", "w.pr_number"], f.prs!.map((r) => [r.repo, r.number] as const), ["text", "bigint"])))
     .$if(!!f.states, (b: any) => b.where(kx.inList(db, "w.state", f.states!)))
-    .$if(!!f.logins, (b: any) => b.where((eb: any) => eb.or([loginIn(db, eb, "w.started_by", f.logins!, "ls"), loginIn(db, eb, "w.approved_by", f.logins!, "la")])))
+    .$if(!!f.logins, (b: any) => b.where((eb: any) => eb.or([loginIn(db, eb, "w.started_by", f.logins!, "ls"), loginIn(db, eb, "w.approved_by", f.logins!, "la"), loginIn(db, eb, "w.taken_by", f.logins!, "lt")])))
     .$if(f.approved !== undefined, (b: any) => b.where("w.approved_by", f.approved ? "is not" : "is", null))
     .$if(f.recAfter !== undefined, (b: any) => b.where("w.rec_at", ">", f.recAfter!))
     .$if(!!f.storedBlockers, (b: any) => b.where(kx.inList(db, "w.blocker", f.storedBlockers!)))

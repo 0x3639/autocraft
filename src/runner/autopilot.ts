@@ -52,7 +52,7 @@ import { waitsForHaiku } from "../priority/index.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
 import { loadItemStatus, loadLivenessState, loadStoredPlans, saveItemStatus, type StatusDiff } from "../data/planner/index.ts";
 import { statusDiffOf } from "../core/status/pass.ts";
-import type { GateKind, GateNote, JobRef, LaneMark } from "../core/status/derive.ts";
+import { gateKey, type GateNote, type JobRef, type LaneMark } from "../core/status/derive.ts";
 import { PIPELINE_DRAIN } from "../core/rules.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, PACED_SKIP, UNITS_RAN } from "./leases.ts";
@@ -265,7 +265,8 @@ async function servable(db: Db, ctx: PlanCtx, kind: ActionKind, step: string, fr
     return w === null;
   });
   // With nothing left, the step's status names the wait rather than "nothing to do".
-  if (!out.length && why !== null && ctx.notes) { ctx.notes[step] ??= why; (ctx.holds ??= {})[step] ??= { why, kind: "capacity" }; }
+  if (!out.length && why !== null && ctx.notes) ctx.notes[step] ??= why;
+  for (const [repo, w] of byRepo) if (w !== null) (ctx.holds ??= {})[gateKey(step, repo)] ??= { why: w, kind: "capacity" };
   return out;
 }
 
@@ -677,7 +678,9 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         if (wait === undefined) return false;
         if (wait <= PACE_MAX_WAIT_MS) return true;
         ctx.wake?.push(now + wait);
-        if (ctx.notes) { ctx.notes["labels-apply"] ??= `The GitHub write budget for ${repo} is used up until ${hhmm(now + wait)}`; (ctx.holds ??= {})["labels-apply"] ??= { why: ctx.notes["labels-apply"], kind: "timer", until: now + wait }; }
+        const why = `The GitHub write budget for ${repo} is used up until ${hhmm(now + wait)}`;
+        if (ctx.notes) ctx.notes["labels-apply"] ??= why;
+        (ctx.holds ??= {})[gateKey("labels-apply", repo)] ??= { why, kind: "timer", until: now + wait };
         return false;
       }).map((repo) => ({ step: "labels-apply", params: { repo } }));
     },
@@ -706,7 +709,12 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       for (const [repo, at] of backoffs) {
         if (at <= Date.now()) continue;
         ctx.wake?.push(at);
-        for (const p of merges) if (p.facts.repo === repo && p.action.params?.path === "batch") (ctx.itemWaits ??= new Map()).set(`${repo}#${p.facts.number}`, `merge: the next batch of ${repo} starts after ${hhmm(at)}, as the last batches could not be published`);
+        for (const p of merges) {
+          if (p.facts.repo !== repo || p.action.params?.path !== "batch") continue;
+          const why = `merge: the next batch of ${repo} starts after ${hhmm(at)}, as the last batches could not be published`;
+          (ctx.itemWaits ??= new Map()).set(`${repo}#${p.facts.number}`, why);
+          (ctx.holds ??= {})[gateKey("merge", repo, p.facts.number)] = { why, kind: "timer", until: at };
+        }
       }
       const out: Candidate[] = [];
       // No other stage refreshes a PR that waits only for CI or for GitHub to compute its mergeable state: a queue entry waiting for CI, a PR
@@ -728,7 +736,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
           ctx.wake?.push(Date.parse(last.endedAt) + WAITING_CI_RECHECK_MS);
           const n = ciWaits.get(repo)?.size ?? 0;
           (ctx.notes ??= {})[step] = n ? `waiting for CI on ${n} PR${n === 1 ? "" : "s"} in ${repo}` : `waiting for the batch PR's CI in ${repo}`;
-          (ctx.holds ??= {})[step] = { why: ctx.notes[step]!, kind: "ci" };
+          (ctx.holds ??= {})[gateKey(step, repo)] = { why: ctx.notes[step]!, kind: "ci" };
           return true;
         }
         return false;
@@ -823,7 +831,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
           if (failed.length === ctx.tracked.length) throw e;
           console.error(`autopilot: fixup: ${repo}: ${(e as Error).message}`);
           (ctx.notes ??= {}).fixup ??= `the fix-ups of ${repo} could not be selected: ${(e as Error).message}`;
-          (ctx.holds ??= {}).fixup ??= { why: ctx.notes.fixup, kind: "none" };
+          (ctx.holds ??= {})[gateKey("fixup", repo)] ??= { why: `the fix-ups of ${repo} could not be selected: ${(e as Error).message}`, kind: "none" };
           (ctx.partial ??= new Set()).add(`fixup\0${repo}`);
         }
       }
@@ -1011,7 +1019,9 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         const wait = waits.get(repo)!;
         if (wait <= PACE_MAX_WAIT_MS) return true;
         ctx.wake?.push(now + wait);
-        if (ctx.notes) { ctx.notes["pr-status"] ??= `The GitHub write budget for ${repo} is used up until ${hhmm(now + wait)}`; (ctx.holds ??= {})["pr-status"] ??= { why: ctx.notes["pr-status"], kind: "timer", until: now + wait }; }
+        const why = `The GitHub write budget for ${repo} is used up until ${hhmm(now + wait)}`;
+        if (ctx.notes) ctx.notes["pr-status"] ??= why;
+        (ctx.holds ??= {})[gateKey("pr-status", repo)] ??= { why, kind: "timer", until: now + wait };
         return false;
       }).sort((a, b) => first(a) - first(b) || a.localeCompare(b)).map((repo) => ({ step: "pr-status", params: { repo } }));
     },
@@ -1440,8 +1450,10 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   // What holds each step back, for the item states: the class of the note, and its end when it has one.
   const holds: Record<string, GateNote> = {};
   const proposalRefs = new Map<object, number[]>();
-  const hold = (stepName: string, kind: GateKind, why: string, until?: number) => { holds[stepName] ??= { why, kind, ...(until !== undefined ? { until } : {}) }; };
-  const note = (stepName: string, why: string, kind: GateKind, until?: number) => { status[stepName] ??= why; hold(stepName, kind, why, until); };
+  // A hold is kept for the repo, or the item, it holds (gateKey): one repo's wait does not hold the step's items in the others.
+  type Where = { repo: string | null; number?: number | null };
+  const hold = (stepName: string, n: GateNote, at?: Where) => { holds[gateKey(stepName, at?.repo, at?.number)] ??= n; };
+  const note = (stepName: string, n: GateNote, at?: Where) => { status[stepName] ??= n.why; hold(stepName, n, at); };
   // The facts digest of each PR of the pass, for the fingerprints of per-item jobs and of repo jobs proposed for their items; made on first use.
   let sigs: Map<string, PrFacts> | null = null;
   const digests = new Map<string, string>();
@@ -1477,13 +1489,14 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     if (!step) return null;
     const pending: Active[] = proposals.filter((p) => p.step === stepName).map((p) => ({ ...wantOf(p.step, p.params), id: 0, state: "proposed", number: typeof p.params.number === "number" ? p.params.number : null }));
     const repo0 = typeof params.repo === "string" ? params.repo : null;
+    const inRepo: Where = { repo: repo0 }, onItem: Where = { repo: repo0, number: lanePrOf(params) };
     const block = await jobBlock(db, steps, wantOf(stepName, params), { extra: pending, precheck, untaken, active, cap });
-    if (block) { hold(stepName, "capacity", block); held = `${stepName}: no room for another job now`; return null; }
+    if (block) { hold(stepName, { why: block, kind: "capacity" }, inRepo); held = `${stepName}: no room for another job now`; return null; }
     const pause = await pausedWhy(stepName);
-    // A daily limit of 0 is a person's switch; a reached limit ends at midnight.
-    if (pause) { note(stepName, pause.why, pause.wakeAt === null ? "switch" : "timer", pause.wakeAt ?? undefined); held = `${stepName}: ${pause.why}`; return null; }
+    // A daily limit of 0 is a person's switch; a reached limit ends at midnight. Either holds the step everywhere.
+    if (pause) { note(stepName, { why: pause.why, kind: pause.wakeAt === null ? "switch" : "timer", ...(pause.wakeAt !== null ? { until: pause.wakeAt } : {}) }); held = `${stepName}: ${pause.why}`; return null; }
     const waits = repo0 === null ? null : await untaken({ step: stepName, repo: repo0, params, ...(refs ? { refs } : {}) });
-    if (waits !== null) { note(stepName, waits, "capacity"); held = `${stepName}: ${waits}`; return null; }
+    if (waits !== null) { note(stepName, { why: waits, kind: "capacity" }, inRepo); held = `${stepName}: ${waits}`; return null; }
     if (lane) {
       const repo = typeof params.repo === "string" ? params.repo : null;
       const fp = await fingerprintOf(db, lane, stepName, params, seqs, await prSig(params), await refsSig(refs));
@@ -1492,18 +1505,19 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
       if (b) {
         ctx.wake?.push(b.until);
         const where = repo === null ? "" : ` on ${pr === null ? repo : `${repo}#${pr}`}`;
-        note(stepName, `failed ${b.failures} time${b.failures === 1 ? "" : "s"} in a row${where}; retry at ${hhmm(b.until)}`, "timer", b.until);
+        note(stepName, { why: `failed ${b.failures} time${b.failures === 1 ? "" : "s"} in a row${where}; retry at ${hhmm(b.until)}`, kind: "timer", until: b.until }, onItem);
         held = `${stepName}: retry at ${hhmm(b.until)}`;
         const key = `${stepName}:${repo ?? ""}:${b.until}`;
         if (!warned.has(key)) { warned.add(key); log(`autopilot: ${stepName}: failed ${b.failures} times in a row${where}; retry at ${hhmm(b.until)}`); }
         return null;
       }
-      const idle = poll ? null : await unchangedSinceIdle(db, stepName, repo, fp, { lane: pr, byRefs: refs !== undefined, topics: lane.topics ?? INPUT_TOPICS, ms });
-      if (idle) { ctx.wake?.push(idle.until); note(stepName, idle.why, idle.parked ? "capacity" : "timer", idle.until); return null; }
+      const idle = poll ? null : await unchangedSinceIdle(db, stepName, repo, fp, { lane: pr, byRefs: refs !== undefined, topics: lane.topics ?? INPUT_TOPICS });
+      // Unchanged input is re-checked when the input changes; a started item it holds too long is re-planned by the stall guard.
+      if (idle) { note(stepName, idle.parked ? { why: idle.why, kind: "capacity" } : { why: idle.why, kind: "none", holder: `input:${stepName}` }, onItem); return null; }
       if (lane.minGapMs) {
         const last = await lastJobEnd(db, stepName, repo, AUTOPILOT_USER);
         const next = last ? Date.parse(last.endedAt) + lane.minGapMs : 0;
-        if (next > ms) { ctx.wake?.push(next); hold(stepName, "timer", "the step's minimum gap between jobs", next); held = `${stepName}: next at ${hhmm(next)}`; return null; }
+        if (next > ms) { ctx.wake?.push(next); hold(stepName, { why: "the step's minimum gap between jobs", kind: "timer", until: next }, inRepo); held = `${stepName}: next at ${hhmm(next)}`; return null; }
       }
     }
     if (!limitLeft.has(stepName)) limitLeft.set(stepName, await jobLimit(db, step, ms, undefined, untaken));
@@ -1584,7 +1598,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     const [b, writes] = [await budgetOf(repo), PACED_STEPS[c.step] ? await writesOf(c.step, repo, n) : 1];
     if (b.room >= writes) { b.room -= writes; return null; }
     ctx.wake?.push(b.nextAt);
-    note(c.step, `The GitHub write budget for ${repo} is used up until ${hhmm(b.nextAt)}`, "timer", b.nextAt);
+    note(c.step, { why: `The GitHub write budget for ${repo} is used up until ${hhmm(b.nextAt)}`, kind: "timer", until: b.nextAt }, { repo });
     const line = `GitHub write budget: retry at ${hhmm(b.nextAt)}`;
     (ctx.paced ??= new Map()).set(`${repo}#${n}`, line);
     return line;
@@ -1611,7 +1625,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     try {
       if (closed.has(lane.name)) continue;
       const candidates = await detectOf(db, ctx, lane);
-      if (!candidates.length) { for (const s of lane.steps ?? []) note(s, "nothing to do", "none"); continue; }
+      if (!candidates.length) { for (const s of lane.steps ?? []) note(s, { why: "nothing to do", kind: "none" }); continue; }
       let taken = 0, items = 0;
       for (const c of candidates) {
         // A job of a PR a person started or approved is proposed as soon as it is due. Item jobs have a budget of their own per pass,
@@ -1620,7 +1634,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         if (item && items >= ITEM_PROPOSALS_PER_LANE) { holdItem(c, `${c.step}: more jobs than one pass queues; the next pass queues more`); continue; }
         const scope = scopeOf(c.scope ?? lane.scope ?? "work");
         const outside = [c, c.gate].find((x) => x && typeof x.params.repo === "string" && !scope.has(x.params.repo));
-        if (outside) { note(outside.step, "outside the pipeline scope", "none"); holdItem(c, "outside the pipeline scope"); continue; }
+        if (outside) { note(outside.step, { why: "outside the pipeline scope", kind: "none" }, { repo: outside.params.repo as string }); holdItem(c, "outside the pipeline scope"); continue; }
         if (item && PACED_STEPS[c.step]) { later.push({ lane, c }); items++; continue; }
         if (!await propose(lane, c)) continue;
         if (item) items++;
@@ -1762,15 +1776,13 @@ function takerPartOf(fp: string, topics: readonly string[]): string | null {
  * A job without items that handled nothing, ran no pool unit to an end (UNITS_RAN) and only left work no Task Runner takes waits for
  * the takers, not for the rest of its input: it runs again once the taker signature, the work people started or approved (STARTED_TOPICS) or the lane's extra reading
  * changes. On a busy repo the other counters move on every pass, while the work it left stays untaken.
- * Either holds for IDLE_RECHECK_MS after the job's end at most (`until`): an input the fingerprint misses then costs that long, not a stop.
+ * A started item an input the fingerprint misses holds back is re-planned by the stall guard (src/workflow/stall-guard.ts), which drops its fingerprints.
  */
-async function unchangedSinceIdle(db: Db, step: string, repo: string | null, fp: string, o: { lane?: number | null; byRefs?: boolean; topics?: readonly string[]; ms?: number } = {}): Promise<{ why: string; until: number; parked: boolean } | null> {
+async function unchangedSinceIdle(db: Db, step: string, repo: string | null, fp: string, o: { lane?: number | null; byRefs?: boolean; topics?: readonly string[] } = {}): Promise<{ why: string; parked: boolean } | null> {
   const lane = o.lane ?? null;
   const last = await lastJobEnd(db, step, repo, AUTOPILOT_USER, lane);
   const onlyLeft = !!last && !o.byRefs && onlyUntaken(last);
   if (!last || last.state !== "done" || !(wasIdle(last) || onlyLeft)) return null;
-  const until = Date.parse(last.endedAt) + IDLE_RECHECK_MS;
-  if (!(until > (o.ms ?? Date.now()))) return null;
   // A job that skipped items another job was working retries once no running job holds a lease on any of them. While one does, the step stays parked, so the planner does not queue it in a loop.
   // Skips for want of a taker do not count: such a step is woken by the taker signature in its fingerprint.
   const leaseKeys = leaseSkipKeys(last.lease_skip_keys);
@@ -1781,11 +1793,8 @@ async function unchangedSinceIdle(db: Db, step: string, repo: string | null, fp:
   const topics = o.topics ?? INPUT_TOPICS;
   if (parked ? (takerPartOf(fp, topics) ?? fp) !== (takerPartOf(rec.fp, topics) ?? rec.fp) : rec.fp !== fp) return null;
   if ((await releasedAt(db, step) ?? "") > last.endedAt) return null;
-  return { why: parked ? "no Task Runner takes the work it left; it runs again when a Task Runner can take it" : "nothing to do: its input has not changed since the last run", until, parked };
+  return { why: parked ? "no Task Runner takes the work it left; it runs again when a Task Runner can take it" : "nothing to do: its input has not changed since the last run", parked };
 }
-
-/** The longest a step that handled nothing waits for its input to change before it runs again anyway (unchangedSinceIdle). Registered in the waits (Idle re-check). */
-export const IDLE_RECHECK_MS = 60 * 60_000;
 
 /** True when a job's pool units ran to an end other than a skip for want of a taker (UNITS_RAN): one may wait on work that is still going. */
 function unitsRan(keys: string | null): boolean {

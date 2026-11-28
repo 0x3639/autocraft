@@ -123,8 +123,12 @@ export async function home(db: Db, req: Req): Promise<MaintainHome> {
 async function askedRefs(db: Db, req: Req): Promise<string[]> {
   if (req.user.role === "viewer") return [];
   const me = req.user.login.toLowerCase();
-  const [repos, wfs, said] = await db.together(() => Promise.all([visibleRepos(db, req), listWorkflows(db, { states: [...ASKING_STATES] }), loadSaidRefs(db, req.user.login)]));
-  const visible = new Set(repos);
+  const [repos, named, said] = await db.together(() => Promise.all([
+    visibleRepos(db, req), listWorkflows(db, { states: [...ASKING_STATES], logins: [req.user.login] }), loadSaidRefs(db, req.user.login),
+  ]));
+  const visible = new Set(repos), have = new Set(named.map((w) => `${w.repo}#${w.number}`));
+  const others = [...said].filter((r) => !have.has(r) && visible.has(refParts(r).repo)).map(refParts);
+  const wfs = [...named, ...(others.length ? await listWorkflows(db, { states: [...ASKING_STATES], refs: others }) : [])];
   return wfs.filter((w) => visible.has(w.repo) && openRecommendation(w) !== null && (isAsked(w, me) || said.has(`${w.repo}#${w.number}`)))
     .sort((a, b) => ((a.recAt ?? "") < (b.recAt ?? "") ? -1 : 1)).map((w) => `${w.repo}#${w.number}`);
 }
