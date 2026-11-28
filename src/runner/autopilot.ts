@@ -172,6 +172,8 @@ export type PlanCtx = {
   notes?: Record<string, string>;
   /** The notes as the item state machine reads them: what class of hold each is (src/core/status/derive.ts GateNote). */
   holds?: Record<string, GateNote>;
+  /** Items whose due work waits for a named reason a lane found (for the stall guard), by `repo#number`. */
+  itemWaits?: Map<string, string>;
   /** The pass's reading of the Task Runners (untakenTest); a lane run without it reads them on first use. */
   untaken?: UntakenTest;
   /** The planner marks and round-robin cursors (lane_state), as the pass read them. */
@@ -693,10 +695,17 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       // The merge queue: PRs with a queue state (merged ones too) whose merge is approved, by a person or by the repo.
       const queue = plans.prs.filter((p) => p.facts.ghState !== "CLOSED" && isQueueState(p.plan.state) && mergePermission(p.facts).ok)
         .map((p) => ({ repo: p.facts.repo, number: p.facts.number, state: p.plan.state, eligible: p.plan.eligible }));
-      const due = new Set((await planned(db, "merge", { plans })).map((p) => p.facts.repo));
+      const merges = await planned(db, "merge", { plans });
+      const due = new Set(merges.map((p) => p.facts.repo));
       const batches = await batchesDue(db);
-      // A repo whose last batches could not be published starts no batch until its backoff ends (single merges go on): the planner wakes then.
-      for (const at of due.size ? (await publishBackoffs(db, new Date(), [...due])).values() : []) ctx.wake?.push(at);
+      // A repo whose last batches could not be published starts no batch until its backoff ends (direct merges go on): the planner wakes
+      // then, and the PRs that go to a batch wait for it.
+      const backoffs = due.size ? await publishBackoffs(db, new Date(), [...due]) : new Map<string, number>();
+      for (const [repo, at] of backoffs) {
+        if (at <= Date.now()) continue;
+        ctx.wake?.push(at);
+        for (const p of merges) if (p.facts.repo === repo && p.action.params?.path === "batch") (ctx.itemWaits ??= new Map()).set(`${repo}#${p.facts.number}`, `merge: the next batch of ${repo} starts after ${hhmm(at)}, as the last batches could not be published`);
+      }
       const out: Candidate[] = [];
       // No other stage refreshes a PR that waits only for CI or for GitHub to compute its mergeable state: a queue entry waiting for CI, a PR
       // whose approved merge waits in ci for CI the stored checks do not settle (src/preapproval), or a red head due for its comparison with a red main. A due merge job reads only the PRs it merges,
@@ -1519,7 +1528,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     try { tops.set(lane.name, await lane.topScore(db, ctx)); } catch (e) { log(`autopilot: ${lane.name}: ${(e as Error).message}`); }
   }
   // What moves or holds each item in the pass, for the stall guard: the refs of the proposed jobs, and the named reasons jobs were held back.
-  const proposedRefs: StallInput["jobs"] = [], itemHolds = new Map<string, string>();
+  const proposedRefs: StallInput["jobs"] = [], itemHolds = new Map<string, string>(ctx.itemWaits ?? []);
   const refsOfCandidate = (c: Candidate): string[] => {
     const out = new Set<string>();
     for (const x of [c, c.gate]) {
