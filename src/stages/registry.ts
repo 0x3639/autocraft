@@ -124,7 +124,7 @@ export const STAGES: StageDef[] = [
 
     ],
     writes: [{ what: "Type and flag labels", approval: "label" }],
-    person: "Per-repo approval",
+    person: "The repo switched on",
   },
   {
     id: "review", title: "Review", order: 7, runStage: 5, docSection: "Review", mode: "steps",
@@ -172,7 +172,7 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "fixup", title: "Fix-up", order: 9, runStage: 6, docSection: "Fix-up", mode: "steps",
-    description: "For a take-with-fixes review, applies the listed small fixes to the contributor's branch, or posts them as a comment when the branch cannot be pushed to (on a PR approved for merge, its approver is asked instead). For a wanted PR whose gate check fails, runs the formatter, reruns an infrastructure failure once, or has a model patch the code. For a red default branch in an approved repo, reruns a flaky failure once, opens an issue for an infrastructure failure and a fix PR for a code failure.",
+    description: "For a take-with-fixes review, applies the listed small fixes to the contributor's branch, or posts them as a comment when the branch cannot be pushed to (on a PR approved for merge, its approver is asked instead). For a wanted PR whose gate check fails, runs the formatter, reruns an infrastructure failure once, or has a model patch the code. For a red default branch in a repo whose Fix red main approval is on, reruns a flaky failure once, opens an issue for an infrastructure failure and a fix PR for a code failure.",
     steps: [{ name: "fixup", maxMin: 120, label: "Fix-up", limit: null, seeded: 20 }, { name: "cifix", maxMin: 120, label: "CI fix", limit: null }, { name: "cifix-rerun", maxMin: 10, label: "CI fix reruns", limit: 30 }, { name: "main-fix", maxMin: 60, label: "Fix red main", limit: 20 }],
     lanes: [{ name: "fixup", steps: ["fixup"], order: 13 }, { name: "cifix", steps: ["cifix"], order: 24 }, { name: "cifix-rerun", steps: ["cifix-rerun"], order: 25 }, { name: "main-fix", steps: ["main-fix"], order: 26 }],
     models: [{ model: "sonnet", use: "Writes the patch or edits the PR in a workspace session, and resolves conflicts" }, { model: "opus", use: "Checks the patch" }, { model: "haiku", use: "Sorts a red default branch's failed checks (flaky, infra or code)" }],
@@ -193,7 +193,7 @@ export const STAGES: StageDef[] = [
       { name: "Autorepin retry", why: "An autorepin attempt that did not finish (GitHub could not be read, the head moved, the lockfile task failed) starts again", howLong: "1 minute between tries, at most 5; then the autorepin fails with a comment on the PR", showsAs: "none (the comment on the PR tells the outcome)", kind: "backoff" },
     ],
     writes: [{ what: "Push to the PR branch", approval: "push" }, { what: "Comment with the fixes", approval: "comment" }, { what: "Rerun failed CI jobs", approval: "ci" }, { what: "Rerun a red default branch's failed jobs; open a fix PR from the pipeline account's fork; open an issue for an infrastructure failure", approval: "main-fix" }],
-    person: "Per-repo approval",
+    person: "The repo switched on",
   },
   {
     id: "verify", title: "Verify", order: 10, runStage: 6, docSection: "Verify", mode: "steps",
@@ -261,11 +261,11 @@ export const STAGES: StageDef[] = [
       { name: "Stopped held follow-up create", why: "A process stopped while it opened a follow-up issue held until the merge; its audit row tells whether the issue was opened or never sent only once no create can still be running", howLong: "10 minutes after the create started; no timer runs, the planner wakes then", showsAs: "Item page: the held issue, then \"the create's outcome is unknown, check GitHub\" when the audit row cannot tell", kind: "backoff" },
     ],
     writes: [{ what: "Comment, then close", approval: "comment" }, { what: "Comment to a pull request's author, as the app (the command, or the start of the person whose work it is, is the approval)" }],
-    person: "Per-repo approval",
+    person: "The repo switched on",
   },
   {
     id: "postmerge", title: "Post-merge review", order: 13, runStage: 8, docSection: "Post-merge review", mode: "steps",
-    description: "Opus reviews what landed with a merge nobody approved, or whose code the pipeline changed after the approval, reading it with the pipeline's own commits and reviews of the PR, and lists defects and minor findings; a PR that merged as a person approved it gets no such review. Each defect that no open item covers becomes one follow-up issue in repos approved for commenting, except on a security fix whose advisory is not published yet (its findings are only shown); minor findings are only shown. Once an hour, while an operator has named an eval repo, the self-evaluation looks for stalls, loops, repeated failures and cost outliers in AutoCraft's own records; Opus investigates each new or grown cause in the eval repo's code, and each real defect becomes one issue there.",
+    description: "Opus reviews what landed with a merge nobody approved, or whose code the pipeline changed after the approval, reading it with the pipeline's own commits and reviews of the PR, and lists defects and minor findings; a PR that merged as a person approved it gets no such review. Each defect that no open item covers becomes one follow-up issue in repos that are on, except on a security fix whose advisory is not published yet (its findings are only shown); minor findings are only shown. Once an hour, while an operator has named an eval repo, the self-evaluation looks for stalls, loops, repeated failures and cost outliers in AutoCraft's own records; Opus investigates each new or grown cause in the eval repo's code, and each real defect becomes one issue there.",
     steps: [{ name: "postmerge", maxMin: 30, label: "Post-merge review", limit: null }, { name: "postmerge-file", maxMin: 10, label: "File follow-up issues", limit: 20 }, { name: "eval", maxMin: 90 }],
     lanes: [{ name: "postmerge", steps: ["postmerge"], order: 22 }, { name: "postmerge-file", steps: ["postmerge-file"], order: 23 }, { name: "eval", steps: ["eval"], order: 32 }],
     models: [{ model: "opus", use: "Reviews merged PRs", remark: "Reads the merge commit and lists findings; the reply is linted like the Review stage's" }, { model: "opus", use: "Investigates self-evaluation causes", remark: "Reads the eval repo's code; every claim needs path:line" }],
@@ -278,7 +278,7 @@ export const STAGES: StageDef[] = [
       { name: "Eval investigation", why: "A cause waits for its investigation while no Task Runner takes the eval repo or no checkout of it could be made, or its last call failed", howLong: "Until the next hourly run", showsAs: "\"waits for the next run\" in the eval job's log", kind: "external" },
     ],
     writes: [{ what: "Follow-up issue", approval: "comment" }, { what: "Self-evaluation issue or comment on the eval repo (setting eval_repo)" }],
-    person: "Per-repo approval",
+    person: "The repo switched on",
   },
 ];
 
