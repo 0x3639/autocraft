@@ -12,20 +12,32 @@ import { applyManifest, clearDir, decodeManifest, ManifestError, MTIME_SLACK_NS,
 import { WarmStore } from "../src/warm/store-client.ts";
 import { podPhase } from "../src/worker/pod.ts";
 
-/** In-memory WebDAV: PUT needs an existing parent collection (as many servers do), writes need Basic auth. */
-function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { body: Buffer; modified: number }>; puts: string[]; refusedMoves: () => number }> {
+/**
+ * In-memory WebDAV: PUT needs an existing parent collection (as many servers do), writes need Basic auth. Like the cache's
+ * server, a write locks its paths while it runs and another write of a locked path answers 423.
+ */
+function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { body: Buffer; modified: number }>; puts: string[]; refusedMoves: () => number; lockedAnswers: () => number }> {
   const files = new Map<string, { body: Buffer; modified: number }>();
   const dirs = new Set<string>([""]);
   const puts: string[] = [];
-  let refused = 0;
+  const locks = new Set<string>();
+  let refused = 0, locked = 0;
   const auth = `Basic ${Buffer.from("w:secret").toString("base64")}`;
   const server = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const c of req) chunks.push(c as Buffer);
     const path = decodeURIComponent(new URL(req.url!, "http://x").pathname).replace(/^\/+/, "").replace(/\/+$/, "");
     const parent = path.split("/").slice(0, -1).join("/");
-    const send = (code: number, body = "", headers: Record<string, string> = {}) => res.writeHead(code, headers).end(body);
-    if (["PUT", "DELETE", "MKCOL", "MOVE"].includes(req.method!) && req.headers.authorization !== auth) return send(401);
+    const write = ["PUT", "DELETE", "MKCOL", "MOVE"].includes(req.method!);
+    const held = write ? [path, ...(req.method === "MOVE" ? [decodeURIComponent(new URL(String(req.headers.destination)).pathname).replace(/^\/+/, "")] : [])] : [];
+    const busy = held.some((p) => locks.has(p));
+    if (!busy) for (const p of held) locks.add(p);
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const send = (code: number, body = "", headers: Record<string, string> = {}) => {
+      if (!busy) for (const p of held) locks.delete(p);
+      res.writeHead(code, headers).end(body);
+    };
+    if (write && req.headers.authorization !== auth) return send(401);
+    if (busy) return (locked++, send(423));
     if (req.method === "GET" || req.method === "HEAD") {
       const f = files.get(path);
       if (!f) return send(404);
@@ -50,6 +62,8 @@ function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { 
       return send(201);
     }
     if (req.method === "MKCOL") {
+      // The server checks and creates the collection while holding the lock, so parallel creators overlap.
+      await new Promise((r) => setTimeout(r, 10));
       if (dirs.has(path)) return send(405);
       if (!dirs.has(parent)) return send(409);
       dirs.add(path);
@@ -66,7 +80,7 @@ function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { 
     }
     send(405);
   });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, files, puts, refusedMoves: () => refused })));
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, files, puts, refusedMoves: () => refused, lockedAnswers: () => locked })));
 }
 
 /** Sets an exact nanosecond mtime, which Node's utimes cannot. */
@@ -208,7 +222,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   assert.equal(await podPhase("warm-restore", env({ AUTOCRAFT_WARM_TARGET: join(tmp, "r10"), AUTOCRAFT_WARM_VERIFY_KEYS: join(tmp, "ec.pem") })), 1);
 });
 
-test("warm store: two publishers of the same blob both succeed and the blob survives", async (t) => {
+test("warm store: two publishers of the same blob both succeed through the server's locks and the blob survives", async (t) => {
   const tmp = mkdtempSync(join(tmpdir(), "warm-race-"));
   const dav = await fakeDav();
   t.after(() => {
@@ -222,6 +236,7 @@ test("warm store: two publishers of the same blob both succeed and the blob surv
   const [a, b] = await Promise.all([pub("one"), pub("two")]);
   assert.ok(a.uploaded > 0 && b.uploaded > 0, "both found the blobs missing");
   assert.ok(dav.refusedMoves() > 0, "the later move kept the stored blob");
+  assert.ok(dav.lockedAnswers() > 0, "the publishers met the server's locks");
   assert.ok(![...dav.files.keys()].some((p) => p.includes(".tmp-")), "no temporary upload is left");
   for (const key of ["one", "two"]) assert.ok(await store().restore(key, { target: join(tmp, key, "target"), cargo: join(tmp, key, "cargo") }, [publicKey]));
 });
