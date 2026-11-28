@@ -6,7 +6,6 @@ import type { Db } from "../db/index.ts";
 import { exec } from "../fixup/git.ts";
 import { guardItem } from "../core/guard.ts";
 import { byOfJob } from "../core/gates.ts";
-import { repoOn } from "../data/control/index.ts";
 import { textHash } from "../core/open-prs.ts";
 import { permKey, standings } from "../data/access/index.ts";
 import { loadGuidanceTurns } from "../data/conversations/index.ts";
@@ -355,7 +354,8 @@ async function moveOn(ctx: StepContext, impl: Implementation, p: { round: number
   let refused = false;
   try {
     state = await finishPlan(db, impl, p, {
-      commentsApproved: await repoOn(db, impl.repo) && !("refused" in g),
+      // A person queued the issue: its questions to the author need no repo switch.
+      commentsApproved: !("refused" in g),
       postComment: async (text) => {
         if ("refused" in g) { refused = true; throw new Error(g.refused); }
         const r = await ghComment({ db, login: IMPLEMENT_ASKER }, g, exec, "implement-question", { repo: impl.repo, number: impl.number, pr: false }, { by: "model", kind: "comment", model: PROMPT.models[0] }, text, { call: p.callId, round: p.round });

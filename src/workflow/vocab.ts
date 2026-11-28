@@ -180,7 +180,7 @@ export type ControlDef = { control: Control; name: string; short: string };
 export const CONTROLS: readonly ControlDef[] = [
   { control: "resume-breaker", name: tk("Resume"), short: tk("Resume a step its circuit breaker paused.") },
   { control: "release-outside", name: tk("Release"), short: tk("Release an outside author's held items.") },
-  { control: "set-automatic", name: tk("Repository switch"), short: tk("Turn AutoCraft on or off for a repository: off, it syncs and reads only.") },
+  { control: "set-automatic", name: tk("Automatic"), short: tk("Turn automatic work on a repository on or off.") },
   { control: "runner-settings", name: tk("Task Runner settings"), short: tk("Choose what your Task Runner takes.") },
 ];
 

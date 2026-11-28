@@ -1,5 +1,5 @@
 // Fix red main (control): a per-repo approval of its own beside the repo switch, a row of repo_step_approvals with step `mainfix`.
-// The main-fix step acts only in a repo that is on and has the approval, and its calls are the work of who gave it
+// A person gives it, so the main-fix step acts in a repo that has it whether or not the repo's automatic work is on, and its calls are the work of who gave it
 // (src/data/runners/cross.ts). The table's rows of other steps are from a release before the repo switch and are not read.
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";

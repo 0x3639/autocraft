@@ -11,7 +11,7 @@ import { acts, baseMerged, conflicting, conflictRow, MAINT, mergesAsPerson, push
 test("an approved start of a conflicting PR says who settles the conflict, before any review of it", async () => {
   for (const [canModify, text] of [[false, /until (the contributor|someone) resolves the conflict/], [true, /AutoCraft merges that branch into it first/]] as const) {
     for (const start of ["merge", "review and merge", "fix-up and merge"]) {
-      const w = await unstarted();
+      const w = await unstarted(false);
       await w.db.run(w.db.k.updateTable("main.items").set({ base_ref: "main", mergeable: "CONFLICTING", maintainer_can_modify: canModify ? 1 : 0 }).where("number", "=", 1));
       await w.db.run(w.db.k.updateTable("main.pr_checks").set({ mergeable: "CONFLICTING", maintainer_can_modify: canModify ? 1 : 0 }));
       const o = await send(w, start);
@@ -20,7 +20,7 @@ test("an approved start of a conflicting PR says who settles the conflict, befor
       w.close();
     }
     // Nothing to say without the approval.
-    const w = await unstarted();
+    const w = await unstarted(false);
     await w.db.run(w.db.k.updateTable("main.items").set({ base_ref: "main", mergeable: "CONFLICTING" }).where("number", "=", 1));
     assert.doesNotMatch((await send(w, "review")).line, /conflict/);
     w.close();
@@ -30,7 +30,7 @@ test("an approved start of a conflicting PR says who settles the conflict, befor
 test("the recommendation on a conflicting PR runs on a yes: the merge is approved, the base is merged in, then the fixes nobody dropped are made", async () => {
   const fixes = [{ file: "src/lib.rs", change: "rename a to b", title: "rename a" }, { file: "src/lib.rs", change: "drop the copy", title: "drop the copy" }];
   for (const text of ["yes", "fix 1, drop 2, merge", "fix-up and merge", "drop 2"]) {
-    const w = await unstarted();
+    const w = await unstarted(false);
     await w.db.run(w.db.k.updateTable("main.items").set({ base_ref: "main" }).where("number", "=", 1));
     await run(w, "review");
     await w.db.run(w.db.k.updateTable("main.pr_checks").set({ mergeable: "CONFLICTING" }));
@@ -75,7 +75,7 @@ test("the recommendation on a conflicting PR runs on a yes: the merge is approve
 
 test("a yes on a conflicting PR with nothing to fix approves the merge, and the leg goes on until the base is merged in, whatever CI says", async () => {
   for (const ci of ["success", "pending", "failure", "none"]) {
-    const w = await unstarted();
+    const w = await unstarted(false);
     await w.db.run(w.db.k.updateTable("main.items").set({ base_ref: "main" }).where("number", "=", 1));
     await run(w, "review");
     await w.db.run(w.db.k.updateTable("main.pr_checks").set({ mergeable: "CONFLICTING", overall: ci }));
@@ -101,7 +101,7 @@ test("a yes on a conflicting PR with nothing to fix approves the merge, and the 
 
 test("a recommendation on a conflicting PR offers nothing that is refused", async () => {
   for (const verdict of ["take-fix", "hold"] as const) {
-    const w = await unstarted();
+    const w = await unstarted(false);
     await w.db.run(w.db.k.updateTable("main.items").set({ base_ref: "main" }).where("number", "=", 1));
     await run(w, "review");
     await w.db.run(w.db.k.updateTable("main.pr_checks").set({ mergeable: "CONFLICTING" }));

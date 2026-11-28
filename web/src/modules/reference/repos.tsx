@@ -1,4 +1,4 @@
-// Repos: each repository with its counts and its On/Off switch; a repository page with paused steps and, folded, its settings.
+// Repos: each repository with its counts and its switch for automatic work; a repository page with paused steps and, folded, its settings.
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { t } from "../../../../src/i18n/index.ts";
@@ -95,7 +95,7 @@ function ReposList() {
                 <p className="text-sm text-ink/70">{counts(r)}</p>
                 {r.trips.length > 0 && <p className="text-sm text-warn">{t("{n} paused", { n: r.trips.length })}</p>}
               </div>
-              <OnOff r={r} flip={flip} label={t("AutoCraft on {repo}", { repo: r.name })} />
+              <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
             </li>
           ))}
         </List>
@@ -141,8 +141,11 @@ function RepoPage({ name }: { name: string }) {
             {counts(r)} · <Link to={`/items?repo=${name}&show=all`} className="rounded text-accent-ink underline underline-offset-2">{t("Items")}</Link>
           </p>
           <div className="flex min-h-11 items-center justify-between gap-3 text-md">
-            <span>{t("AutoCraft")}</span>
-            <OnOff r={r} flip={flip} label={t("AutoCraft on {repo}", { repo: r.name })} />
+            <span className="flex flex-col">
+              <span>{t("Automatic work")}</span>
+              <span className="text-sm text-ink/70">{t("Triage, reviews, fixes and merges of items nobody started")}</span>
+            </span>
+            <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
           </div>
           {r.trips.length > 0 && (
             <section aria-label={t("Paused")} className="flex flex-col gap-2 border-t border-line pt-4">

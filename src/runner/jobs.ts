@@ -5,7 +5,7 @@ import type { Job, JobDetail, JobFilter, JobList, JobParams, JobState, JobUsage 
 import type { HiddenRepos } from "../data/control/index.ts";
 import { enqueueJobs, listJobs as loadJobPage, loadJobDetail, loadJobs, loadPrunable, removeJobs, type JobRow } from "../data/jobs/index.ts";
 import { trackedNames } from "../repos.ts";
-import { knownStep, loadSteps, modelsOf, ParamError, repoRefusal, validateParams, type StepDef } from "./steps.ts";
+import { knownStep, loadSteps, modelsOf, ParamError, validateParams, type StepDef } from "./steps.ts";
 import { untakenTest, type UntakenTest } from "./concurrency.ts";
 import { cancelJob, JobError } from "./lifecycle.ts";
 import { scrub } from "./scrub.ts";
@@ -69,8 +69,8 @@ async function stepOf(name: unknown): Promise<StepDef> {
   return step;
 }
 
-/** Validated params for a step, or a 400. `names`: the tracked repos, and `on`: those that are on, when the caller read them. */
-export async function checkRequest(db: Db, stepName: unknown, rawParams: unknown, names?: string[], on?: ReadonlySet<string>): Promise<{ step: StepDef; params: JobParams }> {
+/** Validated params for a step, or a 400. `names`: the tracked repos, when the caller read them. */
+export async function checkRequest(db: Db, stepName: unknown, rawParams: unknown, names?: string[]): Promise<{ step: StepDef; params: JobParams }> {
   const step = await stepOf(stepName);
   let params: JobParams;
   try {
@@ -83,7 +83,7 @@ export async function checkRequest(db: Db, stepName: unknown, rawParams: unknown
   if (params.lane !== undefined && params.lane !== "" && typeof params.number !== "number") throw new JobError(400, "a job with a lane needs its item (number)");
   const why = step.available?.() ?? null;
   if (why) throw new JobError(409, why);
-  const refused = await repoRefusal(db, step, params, on) ?? (step.check ? await step.check(db, params) : null);
+  const refused = step.check ? await step.check(db, params) : null;
   if (refused) throw new JobError(409, refused);
   return { step, params };
 }

@@ -134,23 +134,9 @@ export type StepDef = {
   available?: () => string | null;
   /** Checks a request beyond the schema (null = fine), at request time and again before the run. */
   check?: (db: Db, params: Params) => Promise<Promise<string | null> | string | null>;
-  /** The step only reads, so it also runs for a repo that is off; every other step with a repo is refused there (repoRefusal). */
-  readsOnly?: true;
   /** Runs the step in the job's child process and returns a one-line summary. */
   run: (ctx: StepContext) => Promise<string>;
 };
-
-/**
- * Why a job of `step` may not run for the repo it names: a repo that is off gets no step that writes on GitHub or calls a model, whoever
- * asks. Read at request time and again before the run, so the refusal is the job's error, on the Pipeline page and in its log.
- */
-export async function repoRefusal(db: Db, step: Pick<StepDef, "readsOnly">, p: Params, on?: ReadonlySet<string>): Promise<string | null> {
-  if (step.readsOnly || typeof p.repo !== "string" || p.repo === "") return null;
-  const { repoOffText } = await import("../core/scope.ts");
-  if (on) return on.has(p.repo) ? null : repoOffText(p.repo);
-  const { repoOn } = await import("../data/control/index.ts");
-  return await repoOn(db, p.repo) ? null : repoOffText(p.repo);
-}
 
 export function modelsOf(step: StepDef | undefined, params: Params): string[] {
   const m = step?.models;
@@ -165,7 +151,7 @@ async function checkNightlyOn(db: Db, p: Params): Promise<string | null> {
   return await featureOn(db, "nightly", String(p.repo)) ? null : `the Nightly checks feature is off for ${p.repo}`;
 }
 
-/** Acting on a red default branch needs the repo's own Fix red main approval, beside its switch (repoRefusal). */
+/** Acting on a red default branch needs the repo's own Fix red main approval, which a person gives per repo; the repo's switch does not apply. */
 async function checkMainFixApproved(db: Db, p: Params): Promise<string | null> {
   const { loadMainFixApprovals } = await import("../data/control/index.ts");
   return (await loadMainFixApprovals(db, [String(p.repo)])).has(String(p.repo)) ? null : `fixing a red main in ${p.repo} is not approved`;
@@ -257,7 +243,7 @@ export const STEPS: StepDef[] = [
   {
     name: "labels-ensure",
     title: "Create the pipeline labels on GitHub",
-    description: "Creates the labels of the set that the repo is missing. Refused while the repo is off.",
+    description: "Creates the labels of the set that the repo is missing, on an operator's request.",
     stage: runStage("labels-ensure"),
     requires: "operator",
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
@@ -303,7 +289,6 @@ export const STEPS: StepDef[] = [
     description: "Reads the head commit and the checks of the default branch of every synced repo from GitHub in one query, and stores the state of each: green, red, optional failing, running or no CI. Writes nothing to GitHub.",
     stage: runStage("main-ci"),
     requires: "operator",
-    readsOnly: true,
     params: [{ name: "repo", label: "Repo", kind: "repo", help: "every synced repo when empty" }],
     run: async (ctx) => {
       const { pollMainCi } = await import("../mainci/index.ts");
@@ -319,7 +304,6 @@ export const STEPS: StepDef[] = [
     description: "Reads the CI and merge state of every open pull request of one repo from GitHub. Writes nothing to GitHub.",
     stage: runStage("checks"),
     requires: "operator",
-    readsOnly: true,
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
     run: async (ctx) => {
       const { runChecks } = await import("../review/index.ts");
@@ -883,7 +867,7 @@ export const STEPS: StepDef[] = [
     name: "conversation",
     priority: 1,
     title: "Answer conversations",
-    description: "Answers each operator's message in an item's conversation with one Opus call, with read-only tools on the item's repository, the workspace and the item tools. The reply may propose action cards that a person runs with a button; nothing runs by itself. Messages are answered even for a repo whose pipeline is off. Each answered message counts as one item.",
+    description: "Answers each operator's message in an item's conversation with one Opus call, with read-only tools on the item's repository, the workspace and the item tools. The reply may propose action cards that a person runs with a button; nothing runs by itself. Messages are answered also in a repo whose automatic work is off. Each answered message counts as one item.",
     stage: runStage("conversation"),
     requires: "operator",
     models: ["opus"],
@@ -990,14 +974,14 @@ export const STEPS: StepDef[] = [
   {
     name: "pr-status",
     title: "PR status comments",
-    description: "Keeps one status comment on each pull request the pipeline works on, in repos where the PR status switch is on, and on each issue or PR a person started or approved, in any repo: posted once the item is past triage or started, then edited in place when its status changes, and when it merges or closes. Calls no model.",
+    description: "Keeps one status comment on each pull request the pipeline works on, in repos that are on, and on each issue or PR a person started or approved, in any repo: posted once the item is past triage or started, then edited in place when its status changes, and when it merges or closes. Calls no model.",
     stage: runStage("pr-status"),
     requires: "operator",
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 2000, default: 100, help: "comments to post or edit in this job" },
     ],
-    // No check on the repo's PR status switch: the comments of started items need none (src/prstatus/index.ts runPrStatus guards each write).
+    // No check on the repo's switch: the comments of started items need none (src/prstatus/index.ts runPrStatus guards each write).
     run: async (ctx) => {
       const { runPrStatus } = await import("../prstatus/index.ts");
       const repo = String(ctx.params.repo);
@@ -1079,7 +1063,7 @@ export const STEPS: StepDef[] = [
     name: "main-fix",
     priority: 1,
     title: "Handle a red default branch",
-    description: "For a repo that is on and approved for it whose default branch is red, reads the failed gate checks' logs and has Haiku sort each: a flaky failure gets its failed jobs rerun once, an infrastructure failure opens an issue in the repo, and a code failure is recorded as needing a fix and gets a fix PR (the CI fix patch path against the default branch head: Sonnet patch, Opus check, pushed to the pipeline account's fork) unless main is green again or an open PR already covers it.",
+    description: "For a repo approved for it whose default branch is red, reads the failed gate checks' logs and has Haiku sort each: a flaky failure gets its failed jobs rerun once, an infrastructure failure opens an issue in the repo, and a code failure is recorded as needing a fix and gets a fix PR (the CI fix patch path against the default branch head: Sonnet patch, Opus check, pushed to the pipeline account's fork) unless main is green again or an open PR already covers it.",
     stage: runStage("main-fix"),
     requires: "operator",
     models: ["haiku", "sonnet", "opus"],

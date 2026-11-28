@@ -47,7 +47,8 @@ function OpenItem({ repo, number, login, onClose }: { repo: string; number: numb
   const { data: m, error: mError } = useQuery(`maintain-item:${repo}#${number}`, (a) => a.maintainItem.get(repo, number));
   const { data: d, error } = useItemPage(repo, number);
   const chat = useItemChat(repo, number);
-  const off = useRepoSwitch(repo).data?.on === false;
+  // A started item runs whatever the repo's switch says: only one nobody started shows that automatic work is off.
+  const off = useRepoSwitch(repo).data?.on === false && !!m && !m.status?.live;
   const [saved, setTab] = usePref<Tab>(login, "items:panel-tab", "autocraft");
   const tab = TABS.includes(saved) ? saved : "autocraft";
   const heading = useRef<HTMLHeadingElement>(null);

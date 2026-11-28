@@ -159,7 +159,7 @@ const BY_OTHERS: Partial<Record<WaitCode, string>> = {
   "conflict-contributor": tk("Waiting for the contributor to resolve the conflict with the base branch"),
   "conflict-person": tk("Waiting for someone to resolve the conflict with the base branch"),
   "changes-requested": tk("Waiting for the maintainer who asked for changes"),
-  "repo-off": tk("Waiting for AutoCraft to be switched on for the repo"),
+  "repo-off": tk("Waiting for a maintainer to start it, or for automatic work to be switched on for the repo"),
   breaker: tk("Waiting for someone to resume the next step, which stopped itself here"),
   draft: tk("Waiting for the pull request to be marked ready for review"),
   "implement-question": tk("Waiting for the author's answer"),
@@ -174,7 +174,7 @@ const HOLD_WORD: Record<RunnerHold, string> = { offline: tk("offline"), "usage-l
 
 /** Why the review post of a started item may not run, by the refusal's code: the stored plan keeps the code only. */
 const NOT_POSTED: Partial<Record<RefusalCode, string>> = {
-  "repo-off": tk("AutoCraft is off for {repo}, so it posts nothing there"),
+  "repo-off": tk("automatic work is off for {repo}, and only the automatic merge rule started this item"),
   "actor-gone": tk("the person this item acts for can no longer act on {repo}"),
   "actor-unknown": tk("GitHub has not answered on the access of the person this item acts for"),
   "box-identity": tk("AutoCraft writes as its own account; an operator switches it to its GitHub App"),

@@ -30,7 +30,7 @@ export async function afterBatch(db: Db, repo: string, numbers: readonly number[
   const [scopes, live] = await db.together(() => Promise.all([loadRepoScopes(db, [repo]), loadPrWorkflows(db, numbers.map((number) => ({ repo, number })))]));
   const idle = repoInScope(scopes.get(repo), "builds") ? [] : numbers.filter((n) => !live.has(refOf(repo, n)));
   if (!idle.length) return ` ${rebuilt}`;
-  const wait = `The repo's pipeline is off, so ${idle.map((n) => `#${n}`).join(", ")} ${idle.length === 1 ? "waits until someone starts it" : "wait until someone starts them"} or the pipeline is on again`;
+  const wait = `Automatic work is off for the repo, so ${idle.map((n) => `#${n}`).join(", ")} ${idle.length === 1 ? "waits until someone starts it" : "wait until someone starts them"} or automatic work is on again`;
   return ` ${wait}${idle.length < numbers.length ? "; the others are rebuilt in a new batch" : ""}.`;
 }
 

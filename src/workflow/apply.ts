@@ -110,7 +110,7 @@ type ItemNow = { kind: ItemKind; state: string; head: string | null };
  */
 type Work = { live: Map<string, ItemWorkflow>; works: Map<string, ItemWorkflow>; held: Map<string, ItemWorkflow>; closing: Map<string, WorkflowAction[]>; ownPr: Map<string, ItemWorkflow> };
 /** What a command batch reads once for all its items. `many`: a list; a run may change the work on an item later in it, which is read again. */
-type Batch = Work & { tracked: Set<string>; /** The tracked repos that are on. */ on: Set<string>; items: Map<string, ItemNow>; many: boolean };
+type Batch = Work & { tracked: Set<string>; items: Map<string, ItemNow>; many: boolean };
 
 async function loadWork(db: Db, refs: { repo: string; number: number }[]): Promise<Work> {
   if (!refs.length) return { live: new Map(), works: new Map(), held: new Map(), closing: new Map(), ownPr: new Map() };
@@ -155,17 +155,12 @@ async function loadWork(db: Db, refs: { repo: string; number: number }[]): Promi
   return { live, works: new Map(works), held, closing, ownPr };
 }
 
-/** The refusal of a command in a repo that is off, on every surface; on GitHub it is the one reply AutoCraft posts there (src/github/commands.ts). */
-export const repoOffCommandLine = (repo: string): string =>
-  t("AutoCraft is off for {repo}: it syncs and reads there only, and runs no command. A maintainer with write access switches it on.", { repo: slugOf(repo) });
-
 async function loadBatch(db: Db, written: readonly ItemRef[]): Promise<Batch> {
-  const repos = await loadTrackedRepos(db);
-  const tracked = new Set(repos.keys());
+  const tracked = new Set((await loadTrackedRepos(db)).keys());
   const refs = written.flatMap((x) => { const repo = trackedRepo(tracked, x.repo); return repo ? [{ repo, number: x.number }] : []; });
   const [items, work] = await db.together(() => Promise.all([refs.length ? loadItems(db, refs, "pr") : new Map(), loadWork(db, refs)]));
   return {
-    ...work, tracked, on: new Set([...repos.values()].filter((t) => t.on).map((t) => t.name)), many: written.length > 1,
+    ...work, tracked, many: written.length > 1,
     items: new Map([...items].map(([k, it]) => [k, { kind: it.kind as ItemKind, state: it.state, head: it.head_oid }])),
   };
 }
@@ -262,8 +257,6 @@ async function tryOne(db: Db, actor: Actor, via: Surface, input: CommandInput, t
   // The CLI runs on the box, as nobody's login.
   const no = via === "cli" ? null : await actRefusal(db, actor, repo);
   if (no) return out("refused", await refusalOf(no, actor, repo));
-  // A repo that is off takes no command: nothing would run there, so the command is refused where the person gave it.
-  if (!batch.on.has(repo)) return out("refused", repoOffCommandLine(repo));
   const login = actor.login!;
   const ref = refText(repo, target.number);
   const key = `${repo}#${target.number}`;
@@ -817,8 +810,8 @@ export async function runControl(db: Db, actor: Actor, via: Surface, input: Cont
       return await controlStep(() => fx.resumeBreaker(db, login, input.key), t("Resumed {key} (by {login}).", { key: input.key, login }));
     case "set-automatic":
       return await controlStep(() => fx.setAutomatic(db, login, repo, input.on), input.on
-        ? t("AutoCraft is on for {repo} (by {login}).", { repo: slugOf(repo), login })
-        : t("AutoCraft is off for {repo} (by {login}): it syncs and reads only.", { repo: slugOf(repo), login }));
+        ? t("Automatic work is on for {repo} (by {login}).", { repo: slugOf(repo), login })
+        : t("Automatic work is off for {repo} (by {login}).", { repo: slugOf(repo), login }));
     default: {
       const ref = refText(repo, input.item.number);
       const it = (await loadItems(db, [{ repo, number: input.item.number }], "pr")).get(`${repo}#${input.item.number}`);

@@ -68,7 +68,6 @@ async function finding(state: string, extra: Record<string, string | number | nu
 const stateOf = async (n: number) => (await rawFinding(db, "photocraft", n))!;
 
 before(async () => {
-  await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
   await db.run(db.k.insertInto("security_scans").values({ id: 1, repo: "photocraft", state: "done", started_by: "boss", started_at: "2026-11-05T00:00:00Z", commit_sha: SHA }));
 });
 
@@ -224,7 +223,6 @@ describe("private fix and landing", () => {
     const got = (await claim(db, id, 2)).tasks.map((t) => t.id);
     assert.deepEqual(got, [fix]);
     assert.ok(!got.includes(other));
-    await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }));
   });
 
   test("a pull request closed without merging returns the fix to ready", async () => {

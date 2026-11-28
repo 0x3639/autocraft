@@ -105,13 +105,11 @@ describe("blocked repos and permission reads", () => {
     assert.equal((await doCard(w.db, a, "op", d as never)).card.state, "queued");
     await w.db.run(w.db.k.updateTable("tracked_repos").set({ pipeline: 0 }).where("name", "=", "app"));
     await limit(w, 10);
-    // The blocked press holds no place: a new press is answered at once, refused in the repo that is off, instead of queueing behind it.
-    const fresh = (await doCard(w.db, await commentCard(w, 2), "op", d as never)).card;
-    assert.equal(fresh.state, "failed");
-    assert.match(fresh.error ?? "", /AutoCraft is off for app/);
+    // The blocked press holds no place: a new press runs at once instead of queueing behind it.
+    assert.equal((await doCard(w.db, await commentCard(w, 2), "op", d as never)).card.state, "done");
     await run(w, d);
     assert.equal((await state(w, a)).state, "failed");
-    assert.match((await state(w, a)).error ?? "", /Act cannot run for app now: AutoCraft is off for app/);
+    assert.match((await state(w, a)).error ?? "", /Act cannot run for app now: the pipeline is off for app/);
   });
 
   test("a partial permission read is transient; only an empty list or a lower permission is no", async () => {

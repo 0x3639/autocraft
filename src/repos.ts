@@ -146,7 +146,7 @@ const sub: Record<string, (args: string[]) => Promise<void | Promise<void>>> = {
     const name = need(a, "untrack <name>");
     console.log(await untrackRepo(await openDb(), "cli", name) ? `untracked ${name}; its rows stay in the mirror (repos purge ${name} deletes them)` : `${name} was not tracked`);
   },
-  // On: AutoCraft does everything the workflow does in the repo; off: it syncs and reads only.
+  // The repo's switch for automatic work: on, AutoCraft also works the items nobody started; off, only what people start runs there.
   switch: async (a) => {
     const usage = "switch <name> [on|off]";
     const name = need(a, usage);

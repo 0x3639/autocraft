@@ -40,7 +40,7 @@ export type MayResult = { ok: true; as: "person" | "repo"; by: string } | { ok: 
 
 const person = (by: string): MayResult => ({ ok: true, as: "person", by });
 const refuse = (code: RefusalCode, why: string): Extract<MayResult, { ok: false }> => ({ ok: false, code, why });
-const REPO_OFF = "AutoCraft is off for the repo; an operator, or a maintainer of the repo, switches it on.";
+const REPO_OFF = "Automatic work is off for the repo; a maintainer starts the item, or switches automatic work on.";
 const ENDS_WITH_RECOMMENDATION = "Nobody approved this yet; the workflow ends with a recommendation.";
 
 /** Workflow ends by which a person took the item out of the pipeline: nothing merges it until someone starts it again. */

@@ -416,5 +416,5 @@ export async function autorepin(c: Ctx, args: string, githubId: number | null): 
 
 export const releaseHeldItem = async (c: Ctx): Promise<void> => { await step(() => releaseHeld(c.db, c.by, [{ repo: c.item.repo, number: c.item.number }])); };
 export const resumeBreaker = (db: Db, by: string, key: string): Promise<void> => step(() => resumeStage(db, key, by));
-/** The repo's switch: on, AutoCraft does everything the workflow does there; off, it syncs and reads only. */
+/** The repo's switch: whether AutoCraft does automatic work there, on items nobody started; what people start runs either way. */
 export const setAutomatic = async (db: Db, by: string, repo: string, on: boolean): Promise<boolean> => (await step(() => setRepoSwitches(db, [{ repo, on }], by))).changed.length > 0;

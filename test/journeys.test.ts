@@ -126,7 +126,7 @@ describe("PR journeys", () => {
     assert.deepEqual((await merged(w)).map((r) => [r.number, r.head_oid, r.outcome]), [[1, "sha1", "merged"], [2, "sha2", "merged"]]);
   });
 
-  test("the batch PR's runs are approved at the batch tip, and not in a repo that is off, even when people started its members", async () => {
+  test("the batch PR's runs are approved at the batch tip when people started its members in a repo whose pipeline is off", async () => {
     const w = await (await (await (await (await (await (await (await (await fresh()).pr(1)).review(1)).verified(1)).premerge(1, "clean")).pr(2)).review(2)).verified(2)).premerge(2, "clean");
     await runBatches(w.db, { repo: "app" }, quiet, w.gh.batchDeps());
     const tip = (await w.db.get(w.db.k.selectFrom("merge_batches").select("commit_sha as c").where("pr_number", "=", 900)))!.c;
@@ -139,9 +139,6 @@ describe("PR journeys", () => {
     await w.db.run(w.db.k.updateTable("tracked_repos").set({ pipeline: 0 }).where("name", "=", "app"));
     assert.equal((await plan()).state, "out-of-scope");
     for (const n of [1, 2]) await w.workflow(n);
-    assert.equal((await plan()).state, "out-of-scope", "started work does not reach past the switch");
-    assert.deepEqual((await plan()).actions, []);
-    await w.db.run(w.db.k.updateTable("tracked_repos").set({ pipeline: 1 }).where("name", "=", "app"));
     assert.deepEqual((await plan()).actions.map((a) => [a.kind, a.head]), [["approve-ci", tip]]);
   });
 

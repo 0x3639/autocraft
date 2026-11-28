@@ -231,16 +231,17 @@ export function workScores(db: Db): SelectQueryBuilder<any, any, { repo: string;
 }
 
 /**
- * The item is in the pipeline: its repo is on, and it has a live workflow (`liveWorkflowExpr`) or is auto-eligible: an outside-author hold
- * does not keep it back, and no person ended it or the issue it implements.
+ * The item is in the pipeline: `liveWorkflowExpr`, or auto-eligible: the repo's pipeline is on, an outside-author hold does not keep it back,
+ * and no person ended it or the issue it implements.
  */
 export function inScopeExpr(_db: Db, eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> {
-  return eb.and([control.pipelineOn(eb, repo), eb.or([liveWorkflowExpr(eb, repo, number), autoEligibleExpr(eb, repo, number)])]);
+  return eb.or([liveWorkflowExpr(eb, repo, number), autoEligibleExpr(eb, repo, number)]);
 }
 
-/** The auto-eligible half of `inScopeExpr` without its repo's switch, for a statement that has `liveWorkflowExpr` as a column already and reads the switch itself. */
+/** The auto-eligible half of `inScopeExpr`, for a statement that has `liveWorkflowExpr` as a column already. */
 export function autoEligibleExpr(eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> {
   return eb.and([
+    control.pipelineOn(eb, repo),
     eb.not(intake.heldExpr(eb, repo, number)),
     eb.not(endedByPerson(eb, repo, number)),
   ]);
@@ -249,6 +250,15 @@ export function autoEligibleExpr(eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): Alia
 /** A live workflow that came back to a person. */
 export const needsPerson = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.item_workflows as np").select(one(eb)).where("np.repo", "=", kx.exprOf(eb, repo)).where("np.number", "=", kx.exprOf(eb, number)).where("np.state", "in", ASKING_STATES));
+
+/** The repo has a live workflow. */
+export const startedRepo = (eb: kx.AnyEb, repoCol: kx.Ex): AliasableExpression<SqlBool> =>
+  eb.exists(kx.schemaEb(eb).selectFrom("main.item_workflows as sr").select(one(eb)).where("sr.repo", "=", kx.exprOf(eb, repoCol)).where("sr.state", "in", LIVE_STATES));
+
+/** A close a person asked for in the repo is to be carried out. */
+export const closeDueIn = (eb: kx.AnyEb, repoCol: kx.Ex): AliasableExpression<SqlBool> =>
+  eb.exists(kx.schemaEb(eb).selectFrom("main.workflow_actions as ca").select(one(eb)).where("ca.repo", "=", kx.exprOf(eb, repoCol)).where("ca.state", "=", "pending")
+    .where("ca.kind", "in", ["close", "comment-close"]));
 
 /** Items with a live workflow, optionally of some repos. */
 registerKeySource<{ repos?: string[] }>("workflow.liveItems", (db, o) =>

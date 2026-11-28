@@ -21,6 +21,7 @@ import { yesClause } from "../src/workflow/status.ts";
 import { eventsOf, liveWorkflow } from "../src/workflow/store.ts";
 import type { ItemWorkflow } from "../src/workflow/types.ts";
 import { legWait } from "../src/workflow/waits.ts";
+import { setCommentApproval } from "../src/act/approval.ts";
 import { setFeature } from "../src/build/features.ts";
 import { savePremerge } from "../src/premerge/store.ts";
 import { factsOf, prng, randomPrRows, rnd } from "./random-pr.ts";
@@ -46,7 +47,7 @@ const actions = async (w: World) => (await w.prPlan(1)).actions.map((a) => a.kin
 
 /** A PR with a take review, green CI and a clean pre-merge review, `text` said on it by MAINT. */
 async function started(text: string, o: { review?: boolean } = {}, author?: string): Promise<World> {
-  const w = current = await (await (await world()).repo()).acting(MAINT, ANN);
+  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
   if (author) await w.db.run(w.db.k.insertInto("settings").values({ key: "pipeline_login", value: author }));
   await w.pr(1, { label: "feature", ...(author ? { author } : {}) });
   await (await w.verified(1)).premerge(1, "clean");
@@ -301,7 +302,7 @@ test("a pre-merge stop of an approved PR with no fix round left gets a fix-up of
 
 test("a merge entry whose verification failed gets a fix-up after its pre-merge review, with no question, and merges nothing before it", async () => {
   for (const [found, fixable] of [["clean", true], ["defect", true], ["defect", false]] as const) {
-    const w = current = await (await (await world()).repo()).acting(MAINT, ANN);
+    const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
     await w.pr(1, { label: "feature" });
     await say(w, "merge");
     await pause();
@@ -319,7 +320,7 @@ test("a merge entry whose verification failed gets a fix-up after its pre-merge 
     w.close();
   }
   // An errored verification is no finding: no fix-up and no merge, and the plan waits for AutoCraft to run it again.
-  const w = current = await (await (await world()).repo()).acting(MAINT, ANN);
+  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
   await w.pr(1, { label: "feature" });
   await say(w, "merge");
   await pause();
@@ -334,7 +335,7 @@ test("a merge entry whose verification failed gets a fix-up after its pre-merge 
 });
 
 test("the word merge past a pre-merge review that failed for good hands the approved PR over, which merges once verified on green CI", async () => {
-  const w = current = await (await (await world()).repo()).acting(MAINT, ANN);
+  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
   await w.pr(1, { label: "feature" });
   await say(w, "review and merge");
   await w.review(1);
@@ -448,7 +449,7 @@ test("an earlier review of the commit whose review failed is named, and the word
 
 /** Issue 7 implemented by PR 1, whose review failed for good at sha1; `before` runs before that question is answered. */
 async function implementedFailed(): Promise<World> {
-  const w = current = await (await (await world()).repo()).acting(MAINT, ANN);
+  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
   await w.issue(7);
   await setFeature(w.db, "implement", true, MAINT, "app");
   await say(w, "implement and merge", MAINT, 7);
@@ -536,6 +537,7 @@ test("the word merge on red CI that nothing repairs runs the recommendation", as
 test("red CI that ended the merge leg is one question: green CI closes it and a new leg starts", async () => {
   for (const own of [false, true]) {
     const w = await started("review and merge", {}, own ? "op-bot" : undefined);
+    if (!own) await setCommentApproval(w.db, OPERATOR, "app", false);
     await pause();
     await w.db.run(w.db.k.updateTable("main.preapprovals").set({ state: "ci" }));
     await w.db.run(w.db.k.updateTable("main.pr_checks").set({ overall: "failure", checks: JSON.stringify([{ name: "test", state: "failure" }]) }));
@@ -580,11 +582,12 @@ test("fixes nobody can make that block the merge are never dropped: the author i
     protected: (w) => w.review(1, { verdict: "take-fix", fixes: [{ file: ".git/config", change: "drop the hook path" }, { file: "../deny.toml", change: "allow the licence" }] }),
     "cannot run": async (w) => {
       await w.db.run(w.db.k.updateTable("main.pr_checks").set({ maintainer_can_modify: 0 }));
+      await setCommentApproval(w.db, OPERATOR, "app", false);
       await w.review(1, { verdict: "take-fix", fixes: [{ file: "src/a.rs", change: "rename a" }, { file: "src/b.rs", change: "rename b" }] });
     },
   };
   for (const [name, set] of Object.entries(cases)) for (const start of ["review and merge", "review"]) {
-    const w = current = await (await (await world()).repo()).acting(MAINT, ANN);
+    const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
     await w.pr(1, { label: "feature" });
     await (await w.verified(1)).premerge(1, "clean");
     await say(w, start);
@@ -631,7 +634,7 @@ test("CI fixes that failed twice on a PR approved for merge come back to a perso
 });
 
 test("an implementation that ended without a pull request is asked about, and a yes implements the issue again", async () => {
-  const w = current = await (await (await world()).repo()).acting(MAINT, ANN);
+  const w = current = await (await (await world()).repo(["merge", "push"])).acting(MAINT, ANN);
   await w.issue(7);
   await setFeature(w.db, "implement", true, MAINT, "app");
   await say(w, "implement", MAINT, 7);

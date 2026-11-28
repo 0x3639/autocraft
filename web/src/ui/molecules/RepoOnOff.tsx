@@ -5,7 +5,7 @@ import { Badge } from "../atoms/Badge";
 import { Switch } from "../atoms/Switch";
 import { cn } from "../cn";
 
-/** A repo's one switch with its state word; whoever may not flip it sees the state as a badge. `label`: the switch's name, the repo by default. */
+/** A repo's switch for automatic work with its state word; whoever may not flip it sees the state as a badge. `label`: the switch's name, the repo by default. */
 export function RepoOnOff({ repo, on, mayFlip, onFlip, label, className }: { repo: string; on: boolean; mayFlip: boolean; onFlip: (on: boolean) => void; label?: string; className?: string }) {
   const [said, setSaid] = useState("");
   const word = on ? t("On") : t("Off");
@@ -17,7 +17,7 @@ export function RepoOnOff({ repo, on, mayFlip, onFlip, label, className }: { rep
         on={on}
         label={label ?? repo}
         onChange={(next) => {
-          setSaid(next ? t("{repo} is on", { repo }) : t("{repo} is off", { repo }));
+          setSaid(next ? t("Automatic work on {repo} is on", { repo }) : t("Automatic work on {repo} is off", { repo }));
           onFlip(next);
         }}
       />
@@ -26,10 +26,10 @@ export function RepoOnOff({ repo, on, mayFlip, onFlip, label, className }: { rep
   );
 }
 
-/** "Off" on an item whose repo is switched off; it opens the repo's page. */
+/** "Off" on an item nobody started whose repo's automatic work is off; it opens the repo's page. */
 export function RepoOffBadge({ repo, className }: { repo: string; className?: string }) {
   return (
-    <Link to={`/repos/${repo}`} aria-label={t("Off: {repo} is off", { repo })} title={t("{repo} is off", { repo })} className={cn("inline-flex rounded-full", className)}>
+    <Link to={`/repos/${repo}`} aria-label={t("Off: automatic work is off for {repo}", { repo })} title={t("Automatic work is off for {repo}", { repo })} className={cn("inline-flex rounded-full", className)}>
       <Badge>{t("Off")}</Badge>
     </Link>
   );

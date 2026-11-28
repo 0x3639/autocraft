@@ -1,4 +1,4 @@
-// Red default branch: for a repo that is on, with the "Fix red main" approval, whose current head is red, each failed gate check is
+// Red default branch: for a repo with the "Fix red main" approval whose current head is red, each failed gate check is
 // read (the CI fix reader) and sorted by Haiku, without tools:
 //   flaky  a timeout, a network error, a cancelled job or a lost runner: the failed jobs are rerun once per head. Red again
 //          at the same head counts as code.
@@ -39,9 +39,7 @@ import { ghExec, type Gh } from "../merge/safe-merge.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { cleanLine } from "../review/post-template.ts";
 import { scrub } from "../runner/scrub.ts";
-import { repoOn } from "../data/control/index.ts";
 import { mainFixRepos } from "./approval.ts";
-import { repoOffText } from "../core/scope.ts";
 import { repeatAfter } from "../core/rules.ts";
 import { lintReadyIn, openFixPrs, type FixPrDeps } from "./pr.ts";
 import { REASON_WORDS, VERDICTS, type MainFixInput, type MainFixVerdict } from "./types.ts";
@@ -523,15 +521,10 @@ async function settleReruns(db: Db, repo: string, cur: Current, deps: MainFixDep
   }
 }
 
-/** One repo: nothing while it is off or without the approval; then answers, rerun results and, for a red head with no rows, the reading and sorting. */
+/** One repo: nothing without the approval; then answers, rerun results and, for a red head with no rows, the reading and sorting. */
 export async function runMainFix(db: Db, params: { repo: string; onHandled?: (n: number) => void; stopping?: () => Promise<boolean>; by?: By }, log: (line: string) => void = console.log, deps: MainFixDeps = defaultDeps()): Promise<MainFixSummary> {
   const { repo } = params;
   const s: MainFixSummary = { repo, classified: 0, reran: 0, needsFix: 0, issues: 0, prs: 0, note: null };
-  if (!await repoOn(db, repo)) {
-    s.note = repoOffText(repo);
-    log(`main-fix ${repo}: ${s.note}; nothing done`);
-    return s;
-  }
   if (!(await loadMainFixApprovals(db, [repo])).has(repo)) {
     s.note = `fixing a red main in ${repo} is not approved`;
     log(`main-fix ${repo}: ${s.note}; nothing done`);
@@ -593,7 +586,7 @@ async function markUnread(db: Db, repo: string, head: string, why: string | null
 
 export const commands = {
   "main-fix": {
-    summary: "main-fix --repo R [--apply]: sort the failed checks of a red default branch and rerun, ask or record; without --apply, lists the stored rows. Needs the repo's Fix red main approval and is refused while the repo is off",
+    summary: "main-fix --repo R [--apply]: sort the failed checks of a red default branch and rerun, ask or record; without --apply, lists the stored rows. Needs the repo's Fix red main approval",
     async run(args: string[]): Promise<void> {
       const i = args.indexOf("--repo");
       if (i < 0 || !args[i + 1]) throw new Error("usage: main-fix --repo R [--apply]");

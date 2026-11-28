@@ -172,7 +172,7 @@ export type PrFacts = {
   refreshAt?: number;
   /** The global pipeline switch. decide() ignores it; gates() applies it to the pipeline's own writes. */
   pipelineOn: boolean;
-  /** The repo's switch: while it is off gates() refuses every action, whoever asks, and the item waits for it (decide.ts REPO_OFF). */
+  /** The repo's switch: while it is off gates() refuses the automatic work of an item nobody started (decide.ts REPO_OFF); a started item's work goes on. */
   repoOn: boolean;
   /** The push stages that stopped themselves on this item's repo (circuit breaker), by stage name (fixup, cifix, implement, merge): the reason. gates() refuses their writes. */
   tripped?: Partial<Record<"fixup" | "cifix" | "implement" | "merge", string>>;

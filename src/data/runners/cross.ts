@@ -16,7 +16,7 @@ import { unlease } from "./calls-unlease.ts";
 /** The step of the post-merge review: its calls (the review and the calls it makes, a reference check say) are work of the workflow that merged their PR (endedByMerge), also once it ended. */
 export const POSTMERGE_STEP = "postmerge";
 
-/** The step of Fix red main: its calls name no item and are the work of who approved Fix red main on the call's repo (repo_step_approvals, step `mainfix`), while the repo is on. */
+/** The step of Fix red main: its calls name no item and are the work of who approved Fix red main on the call's repo (repo_step_approvals, step `mainfix`), whether or not the repo's automatic work is on. */
 export const MAINFIX_STEP = "main-fix";
 
 /**
@@ -88,13 +88,12 @@ export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: stri
     w(o.stepRef, "=", MAINFIX_STEP),
     w.not(w.exists(items())),
     w.exists(schemaEb(w).selectFrom("main.repo_step_approvals as fa").select(one).where("fa.repo", "=", ref<string>(o.repoRef)).where("fa.step", "=", MAINFIX_APPROVAL_STEP).where(ciEq(db, "fa.by", w.val(login)))),
-    w.exists(schemaEb(w).selectFrom("main.tracked_repos as fo").select(one).where("fo.name", "=", ref<string>(o.repoRef)).where("fo.pipeline", "=", 1)),
   ]);
   return w.or([itemsOwned, fixApproved, fixRedMainAllows(db, w, login, { stepRef: o.stepRef, repoRef: o.repoRef, callIdRef, now, tierTokens: o.tierTokens ?? [] })]);
 }
 
 /**
- * A main-fix call (MAINFIX_STEP) that names no item, on a repo that is on with Fix red main approved, that `login` opted in to take (user_settings
+ * A main-fix call (MAINFIX_STEP) that names no item, on a repo with Fix red main approved, that `login` opted in to take (user_settings
  * FIX_RED_MAIN_KEY "1", and FIX_RED_MAIN_REPOS_KEY absent or listing the repo) while no Task Runner of the approver could run it now
  * (readyWithRoomExpr over `tierTokens`). The Task Runner snapshot's side is approvedFix in src/remote/started.ts.
  */
@@ -110,7 +109,6 @@ export function fixRedMainAllows(db: Db, eb: Eb, login: string, o: { stepRef: st
       .where((x: any) => x.not(x.exists(schemaEb(x).selectFrom(jsonEach(db, "fr.value", "fe")).select(one).where("fe.value", "=", ref<string>(o.repoRef))))))),
     w.exists(schemaEb(w).selectFrom("main.repo_step_approvals as fx").select(one).where("fx.repo", "=", ref<string>(o.repoRef)).where("fx.step", "=", MAINFIX_APPROVAL_STEP)
       .where((x: any) => x.not(readyWithRoomExpr(db, x, "fx", ["by"], o.now, o.tierTokens)))),
-    w.exists(schemaEb(w).selectFrom("main.tracked_repos as ft").select(one).where("ft.name", "=", ref<string>(o.repoRef)).where("ft.pipeline", "=", 1)),
   ]);
 }
 

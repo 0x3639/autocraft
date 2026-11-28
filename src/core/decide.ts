@@ -9,7 +9,7 @@ import { UNCHECKED_REASON } from "./sensitive.ts";
 import { inFlightNow, isWork, unassignActions } from "./assignment.ts";
 import { mayRun, permitted } from "./authority.ts";
 import type { Refusal, WaitCode, Why } from "./codes.ts";
-import { mergeAllowed, pushAllowed } from "./gates.ts";
+import { mergeAllowed, personWork, pushAllowed } from "./gates.ts";
 import { liveAttempt, ownImplementation } from "./implementation.ts";
 import type { Action, MergePath, PassFacts, Plan, PlanState, PrFacts, QueueState, UnsentAsk, WorkflowFact } from "./plan.ts";
 
@@ -34,6 +34,9 @@ const verifyFailed = (f: PrFacts): boolean => f.verification?.state === "failed"
 
 /** The PR's live maintainer workflow, or null. */
 export const workflowOf = (f: Pick<PrFacts, "workflow">): WorkflowFact | null => f.workflow ?? null;
+
+/** AutoCraft writes on the PR (comments, CI run approvals): automatic work in a repo that is on, or the work a person started, in any repo. */
+export const writesOn = (f: Pick<PrFacts, "repoOn" | "workflow" | "standing">): boolean => f.repoOn || personWork(f);
 /** A maintainer approved the PR for merge: its work runs in the approved job of each per-repo step, apart from the repo's other work (src/runner/concurrency.ts). */
 export const approvedForMerge = (f: Pick<PrFacts, "workflow">): boolean => !!workflowOf(f)?.approved;
 /**
@@ -269,11 +272,11 @@ const LEG = system("leg", "its pre-approved merge");
 /** What an item stopped at a blocker waits on. */
 const ASKS_AGAIN = person("blocked", "a maintainer's answer to the question it stopped with");
 const BATCH = system("batch", "its batch");
-/** What every item of a repo that is off waits on: nothing of AutoCraft's runs there. */
-export const REPO_OFF = person("repo-off", "AutoCraft to be switched on for the repo");
+/** What an item nobody started waits on in a repo that is off: AutoCraft does no automatic work there. */
+export const REPO_OFF = person("repo-off", "a maintainer to start it, or automatic work to be switched on for the repo");
 const RED_CI = person("ci-fix-failed", "a person to look at the red CI");
-/** What a push that may not be made waits on: the repo's switch, or, in a repo that is on, the maintainer's answer the started review ends with. */
-const pushOff = (f: Pick<PrFacts, "repoOn">): Wait => (f.repoOn ? ANSWER : REPO_OFF);
+/** What a push that may not be made waits on: the repo's switch for a PR nobody started, or the maintainer's answer the started review ends with. */
+const pushOff = (f: Pick<PrFacts, "repoOn" | "workflow" | "standing">): Wait => (writesOn(f) ? ANSWER : REPO_OFF);
 const RESOLVE = person("conflict-person", "a person to resolve the conflict");
 const CI_AUTHOR = contributor("ci-contributor", "the contributor to fix CI");
 const AUTHOR_FIXES = contributor("fix-contributor", "the contributor's fixes");
@@ -390,7 +393,7 @@ export function fixupOf(f: PrFacts): { bucket: FixupBucket; done: boolean } | nu
   // A maintainer's changes-requested review is the person's to resolve first.
   if (f.mergeable === "CONFLICTING" || x.fixes === 0 || f.changesRequested) return null;
   const has = (s: string) => x.recorded.includes(s);
-  const commenting = f.repoOn;
+  const commenting = writesOn(f);
   // A PR a person approved for merge is never handed to its contributor: what our fix-up cannot make goes back to that person, as a question (fix-cannot-run).
   const owned = mergeOwned(f);
   const toPerson = { bucket: "hold", done: false } as const;
@@ -445,7 +448,7 @@ export type CifixBucket = "unreviewed" | "comment-wait" | "work" | "unapproved" 
 export const mergeOwned = (f: PrFacts): boolean => { const w = workflowOf(f); return !!w && (w.approved || w.entry === "merge"); };
 
 /** The CI fix may have the failed jobs rerun: the repo approves CI reruns, and a review read the head (none at a head the contributor pushed). */
-export const cifixMayRerun = (f: PrFacts): boolean => f.repoOn && !f.gateRed;
+export const cifixMayRerun = (f: PrFacts): boolean => writesOn(f) && !f.gateRed;
 
 /** CI is red at the head, the review gate waits on it, and no take review covers the head. */
 function unreviewedRed(f: PrFacts): boolean {
@@ -467,7 +470,7 @@ export function cifixBucket(f: PrFacts): CifixBucket | null {
   // The next review waits for green CI at a head no take review covers, and the CI fix needs a take review: the contributor is asked once.
   if (c && unreviewedRed(f)) {
     if (CIFIX_FINAL_STATES.some((s) => c.states.includes(s)) || c.unsent === "final") return "done";
-    return f.repoOn && !f.quiet ? (c.unsent ? "comment-wait" : "unreviewed") : "cannot-push";
+    return writesOn(f) && !f.quiet ? (c.unsent ? "comment-wait" : "unreviewed") : "cannot-push";
   }
   // A merge-entry PR has no review to work from: its CI is fixed against its head. A review-entry PR not approved for merge gets no fix work.
   const mx = mergeEntry(f);
@@ -493,7 +496,7 @@ export function cifixBucket(f: PrFacts): CifixBucket | null {
   if (c.readAgainAt !== undefined) return "read-wait";
   if (c.infraRuns && c.rerunAt === null) return "rerun";
   if (c.rerunAt !== null && !(c.checksAt && c.checksAt > c.rerunAt)) return "rerun-wait";
-  if (!f.pushable && (!f.repoOn || f.quiet)) return "cannot-push";
+  if (!f.pushable && (!writesOn(f) || f.quiet)) return "cannot-push";
   if (f.pushable && !pushAllowed(f, "cifix")) return "unapproved";
   return "work";
 }
@@ -506,7 +509,7 @@ function cifixOf(f: PrFacts): "work" | "collect" | "rerun" | "capped" | "ask" | 
   // A fix given up or capped at this head: the contributor is asked once.
   // Not on a quiet pull request, not for our own breakage, and not when the fix-up already asked at this head: one comment per head.
   // A PR a person approved for merge goes back to that person instead (its workflow stops with the question).
-  if ((b === "failed" || b === "capped") && f.repoOn && !f.quiet && !f.brokeByUs && !mergeOwned(f) && fixupOf(f)?.bucket !== "asked") return "ask";
+  if ((b === "failed" || b === "capped") && writesOn(f) && !f.quiet && !f.brokeByUs && !mergeOwned(f) && fixupOf(f)?.bucket !== "asked") return "ask";
   // No rerun at a head the contributor pushed that no review has read.
   if (b === "rerun") return cifixMayRerun(f) ? "rerun" : "other";
   return b === "work" || b === "collect" || b === "capped" ? b : "other";
@@ -574,7 +577,7 @@ const stuckWait = (f: PrFacts): Wait | null => {
   if (f.mergeable === "CONFLICTING" && f.conflict && ["ask", "asked", "held"].includes(f.conflict.bucket)) {
     // The person who approved the merge settles a conflict our step could not, whether or not the contributor was asked too.
     if (mergeOwned(f)) return RESOLVE;
-    return f.conflict.bucket === "held" ? (f.repoOn || f.quiet ? RESOLVE : REPO_OFF) : contributor("conflict-contributor", "the contributor to resolve the conflict");
+    return f.conflict.bucket === "held" ? (writesOn(f) || f.quiet ? RESOLVE : REPO_OFF) : contributor("conflict-contributor", "the contributor to resolve the conflict");
   }
   if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "unapproved" && fixAllowed(f)) return pushOff(f);
   if (f.mergeable === "CONFLICTING" && f.conflict) {
@@ -590,20 +593,20 @@ const stuckWait = (f: PrFacts): Wait | null => {
   const cf = cifixBucket(f);
   if (cf === "unapproved") return pushOff(f);
   // A finished formatter run or lint task whose patch may not be delivered.
-  const undelivered = f.pushable ? (pushAllowed(f, "cifix") ? null : pushOff(f)) : f.quiet ? RED_CI : f.repoOn ? null : REPO_OFF;
+  const undelivered = f.pushable ? (pushAllowed(f, "cifix") ? null : pushOff(f)) : f.quiet ? RED_CI : writesOn(f) ? null : REPO_OFF;
   const linted = cf === "linting" && f.lint.some((l) => l.step === "cifix" && l.ended);
   if (undelivered && (cf === "collect" || linted)) return undelivered;
   if (cf === "formatting" || (cf === "linting" && !linted)) return system("ci-running", "the formatter or lint run of the CI fix");
   if (cf === "rerun-wait") return system("ci-running", "the rerun of the failed CI jobs");
   if (cf === "ci-running") return system("ci-running", "the CI run to finish before the CI fix reads its log");
   if (cf === "read-wait") return system("ci-running", `the CI failure log, read again${f.cifix?.readAgainAt === undefined ? "" : ` after ${new Date(f.cifix.readAgainAt).toISOString().slice(11, 16)}`}: GitHub had no new log to download yet`);
-  if (cf === "rerun" && !f.repoOn) return REPO_OFF;
+  if (cf === "rerun" && !writesOn(f)) return REPO_OFF;
   if (cf === "comment-wait") return unsentWait("the CI fix comment", unsentUntil(f.cifix?.unsent));
   if (cf === "done" && (f.cifix?.askedPatch || (f.cifix?.states.includes("asked") && !mergeOwned(f)))) return CI_AUTHOR;
   if (cf === "done" && (f.cifix?.states.includes("comment-failed") || f.cifix?.unsent === "final")) return person("ask-failed", "a person: the CI fix comment failed");
   if (cf === "done" && f.cifix?.states.includes("pushing")) return system("ci-running", "the push of the CI fix");
   if (cf === "done" && f.cifix?.states.some((s) => s === "push-denied" || s === "cannot-push")) return person("ci-fix-failed", "a person to fix CI: the CI fix could not push");
-  if (cf === "failed" || cf === "capped") return f.brokeByUs ? person("ci-own-breakage", f.brokeByDrift ? "a person to fix CI, which fails since the base branch moved" : "a person to fix CI our push broke") : f.quiet || mergeOwned(f) ? RED_CI : f.repoOn ? CI_AUTHOR : REPO_OFF;
+  if (cf === "failed" || cf === "capped") return f.brokeByUs ? person("ci-own-breakage", f.brokeByDrift ? "a person to fix CI, which fails since the base branch moved" : "a person to fix CI our push broke") : f.quiet || mergeOwned(f) ? RED_CI : writesOn(f) ? CI_AUTHOR : REPO_OFF;
   return cf === "cannot-push" ? (f.quiet ? RED_CI : REPO_OFF) : null;
 };
 
@@ -612,7 +615,7 @@ const unreviewedWait = (f: PrFacts): Wait | null => {
   if (!f.cifix || !unreviewedRed(f)) return null;
   const s = f.cifix.states;
   if (s.includes("asked")) return CI_AUTHOR;
-  if (!f.repoOn) return REPO_OFF;
+  if (!writesOn(f)) return REPO_OFF;
   if (s.includes("comment-failed") || f.cifix.unsent === "final") return person("ask-failed", "a person: the comment to the contributor failed");
   if (f.cifix.unsent) return unsentWait("the comment asking the contributor to fix CI", f.cifix.unsent.until);
   if (s.includes("skipped")) return person("ci-nothing-to-fix", `a person: CI is red and the CI fix has nothing to fix${f.cifix.skipReason ? ` (${excerpt(f.cifix.skipReason)})` : ""}`);
@@ -653,7 +656,7 @@ function unassignOf(f: PrFacts, state: PlanState, actions: Action[]): Action[] {
   const retrying = (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "ask-retry") || fx?.bucket === "ask-retry" || cf === "comment-wait";
   const gaveUp = state === "opus-close" || state === "verify-failed" || state === "verify-error" || state === "batch-failed" || conflictStuck
     || (!!fx && (fx.bucket === "cannot-push" || fx.bucket === "asked" || (fx.bucket === "hold" && !fx.done))) || cf === "failed" || cf === "capped" || cf === "cannot-push" || cf === "done"
-    || (state === "ci-approval" && !f.repoOn) || ownImplementation(f)?.state === "stuck";
+    || (state === "ci-approval" && !writesOn(f)) || ownImplementation(f)?.state === "stuck";
   const keep = working || retrying || (!gaveUp && (waitingToReview || PROGRESS_STATES.has(state)));
   return unassignActions(f.assignment, f.ghState === "OPEN", !keep);
 }
@@ -668,7 +671,7 @@ function fixupWait(f: PrFacts, fx: { bucket: FixupBucket; done: boolean } | null
   switch (fx?.bucket) {
     case "asked": return AUTHOR_FIXES;
     case "ask-retry": return unsentWait("the comment asking the contributor for the fixes", unsentUntil(f.fixup?.unsent));
-    case "cannot-push": return f.fixup?.recorded.includes("comment-failed") || f.fixup?.unsent === "final" ? person("ask-failed", "a person: the ask comment failed") : f.quiet ? ANSWER : f.repoOn ? AUTHOR_FIXES : REPO_OFF;
+    case "cannot-push": return f.fixup?.recorded.includes("comment-failed") || f.fixup?.unsent === "final" ? person("ask-failed", "a person: the ask comment failed") : f.quiet ? ANSWER : writesOn(f) ? AUTHOR_FIXES : REPO_OFF;
     // On a PR approved for merge, fixes our fix-up cannot make go back to its approver (fixupOf).
     case "hold": return fx.done ? system("fix-running", "the new review of our pushed fix-up") : mergeOwned(f) ? ANSWER : REPO_OFF;
     case "unapproved": return pushOff(f);
@@ -704,7 +707,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
 
   const pm = f.postmerge;
   const postmerge = pm && landedOpen(pm) && !(pm.review && pm.review.at > new Date(f.now - RETRY_AFTER_MS).toISOString()) ? [act("postmerge", pm.head)] : [];
-  // What a merge landed is reviewed outside the scope too, in a repo that is on (gates.ts). An open item of a repo that is off waits for its switch.
+  // What a merge landed is reviewed outside the scope too (gates.ts). An open item nobody started in a repo that is off waits for a person or its switch.
   if (!f.inScope) return open ? plan("out-of-scope", { actions: unassignActions(f.assignment, open, true), ...(f.repoOn ? {} : { wait: REPO_OFF }) }) : plan("closed", { actions: postmerge });
   // Our own integration PRs only carry reviewed PRs: their runs wait for approval like a member's.
   if (f.integration) {
@@ -849,7 +852,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
     // A CI fix of our own breakage is reviewed against the head before the push.
     const reviewed = l.source === "operator" || (mx && notHeld(f)) || (l.step === "cifix" && (!!f.brokeByUs || !!f.gateRed) && !!r && takeReview && notHeld(f)) || (!!r && takeReview && r.head === f.head && !r.stale && notHeld(f));
     // A patch of the review's or the pre-merge review's own fixes, stored before a maintainer took the PR up for review only, is not pushed.
-    const approved = f.pushable ? pushAllowed(f, l.step, l.source === "operator") && (l.source === "operator" || fixAllowed(f)) : l.step === "cifix" && f.repoOn && !f.quiet;
+    const approved = f.pushable ? pushAllowed(f, l.step, l.source === "operator") && (l.source === "operator" || fixAllowed(f)) : l.step === "cifix" && writesOn(f) && !f.quiet;
     // A CI fix patch whose comment did not reach GitHub is posted again once the backoff ends, and not after the last one.
     const unsentHeld = l.step === "cifix" && !!f.cifix?.unsent;
     if (basic && reviewed && approved && !unsentHeld) actions.push(act("lint", f.head, { bucket: l.step, source: l.source }));

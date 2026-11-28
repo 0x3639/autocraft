@@ -171,7 +171,7 @@ export function OptionalChecks({ r, write }: { r: TrackedRepo; write: Write }) {
   );
 }
 
-/** Fix red main: its own approval beside the repo switch; it acts only while the repo is on. A switch for whoever may manage the repo, the state for others. */
+/** Fix red main: its own approval beside the repo switch; a person gives it, so it acts whether or not automatic work is on. A switch for whoever may manage the repo, the state for others. */
 export function MainFixing({ r, write }: { r: TrackedRepo; write: Write }) {
   const api = useApi();
   const me = useUser().login;

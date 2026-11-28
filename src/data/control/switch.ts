@@ -1,11 +1,13 @@
-// The repo switch (control): one per tracked repo, `tracked_repos.pipeline`. On, AutoCraft does everything the workflow does in the
-// repo; off, it syncs and reads only: no GitHub writes and no model calls. The global switch (settings `pipeline_enabled`) stays above it.
+// The repo switch (control): one per tracked repo, `tracked_repos.pipeline`. It gates AutoCraft's automatic work: on, AutoCraft also works
+// the items nobody started (triage, reviews, fix-ups, the automatic merge rule); off, only what a person started, approved or asked for
+// runs there. The global switch (settings `pipeline_enabled`) stays above it.
 import type { SelectQueryBuilder } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
-import { repoOffText } from "../../core/scope.ts";
+import { repoInScope } from "../../core/scope.ts";
+import { repoScopeCols, repoScopeOf } from "../workflow/scope.ts";
 import { SETTINGS } from "./settings.ts";
 import type { RepoGuard, RepoSwitchRow, SwitchedOn, TrackedRepo } from "./types.ts";
 
@@ -56,22 +58,27 @@ export async function loadRepoGuards(db: Db, repos: RepoKeys): Promise<Map<strin
 }
 
 /**
- * Why Act cannot run for each repo, null when it can: the pipeline is off or draining, the repo is off, or the Act limit is 0.
- * `defaults` are the step defaults of the daily limits, for an Act limit nobody set.
+ * Why Act cannot run for each repo, null when it can: the pipeline is off or draining, the repo is out of scope for cards (off, with no
+ * live workflow and no close a person asked for), or the Act limit is 0. `defaults` are the step defaults of the daily limits, for an Act
+ * limit nobody set.
  */
 export async function loadActBlocked(db: Db, repos: RepoKeys, defaults?: Record<string, number | null>): Promise<Map<string, string | null>> {
   const out = new Map<string, string | null>();
   if (isEmpty(repos)) return out;
   const q = queryDb(db);
   const [rows, sw, act] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom(repoSet(db, repos).as("rk")).leftJoin("main.tracked_repos as t", "t.name", "rk.repo").select(["rk.repo as repo", "t.pipeline as pipeline"])),
+    q.all(q.k.selectFrom(repoSet(db, repos).as("rk")).leftJoin("main.tracked_repos as t", "t.name", "rk.repo")
+      .select((eb) => ["rk.repo as repo", "t.name as tracked", ...repoScopeCols(eb, "t")])),
     q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", "pipeline_enabled")),
     q.get(q.k.selectFrom("main.stage_limits").select(["per_day", "limit_set"]).where("step", "=", "act")),
   ]));
   const raw = sw?.value ?? undefined;
   const off = SETTINGS.pipelineEnabled.read(raw) ? null : SETTINGS.pipelineDraining.read(raw) ? "the pipeline is draining" : "the pipeline is off";
   const perDay = act && act.limit_set === 1 ? act.per_day : defaults?.act ?? null;
-  for (const r of rows) out.set(r.repo, off ?? (Number(r.pipeline) !== 1 ? repoOffText(r.repo) : perDay === 0 ? "the daily limit of Act is 0" : null));
+  for (const r of rows) {
+    const inScope = repoInScope(r.tracked === null ? undefined : repoScopeOf(r as any), "cards");
+    out.set(r.repo, off ?? (!inScope ? `automatic work is off for ${r.repo}` : perDay === 0 ? "the daily limit of Act is 0" : null));
+  }
   return out;
 }
 

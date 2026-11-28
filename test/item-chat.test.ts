@@ -132,7 +132,7 @@ test("a command written in the chat is stored as the person's message, linked to
   const k = db.k as any;
   await db.run(k.insertInto("access").values({ login: "op", role: "operator" }));
   await db.run(k.insertInto("settings").values({ key: "github_identity", value: "app" }));
-  await db.run(k.insertInto("tracked_repos").values({ name: "photocraft", workflow: "new", pipeline: 1 }).onConflict((oc: any) => oc.column("name").doUpdateSet({ workflow: "new", pipeline: 1 })));
+  await db.run(k.insertInto("tracked_repos").values({ name: "photocraft", workflow: "new" }).onConflict((oc: any) => oc.column("name").doUpdateSet({ workflow: "new" })));
   const post = (role: "operator" | "viewer", text: string): Req => ({ ...req(role), json: { conversation: "main", text } });
   await assert.rejects(postChat(db, post("viewer", "weight low")), { status: 403 });
 
@@ -152,7 +152,7 @@ test("a command written in the chat is stored as the person's message, linked to
 test("a command list is stored only on items its sender may write to: never for a viewer, and not on another owner's repo or an unknown item", async () => {
   const db = await seed();
   const k = db.k as any;
-  await db.run(k.insertInto("tracked_repos").values({ name: "photocraft", workflow: "new", pipeline: 1 }).onConflict((oc: any) => oc.column("name").doUpdateSet({ workflow: "new", pipeline: 1 })));
+  await db.run(k.insertInto("tracked_repos").values({ name: "photocraft", workflow: "new" }).onConflict((oc: any) => oc.column("name").doUpdateSet({ workflow: "new" })));
   const send = (role: "maintainer" | "viewer", text: string): Req => ({
     ...req("viewer"), method: "POST", params: {}, json: { text },
     user: { login: role === "maintainer" ? "mia" : "guest", role, canWrite: async () => role === "maintainer", canRead: async () => true },
@@ -175,7 +175,7 @@ test("a command list is stored only on items its sender may write to: never for 
 test("a command for a list of items is one message on each item, holding the command words and none of the items", async () => {
   const db = await seed();
   const k = db.k as any;
-  await db.run(k.insertInto("tracked_repos").values({ name: "photocraft", workflow: "new", pipeline: 1 }).onConflict((oc: any) => oc.column("name").doUpdateSet({ workflow: "new", pipeline: 1 })));
+  await db.run(k.insertInto("tracked_repos").values({ name: "photocraft", workflow: "new" }).onConflict((oc: any) => oc.column("name").doUpdateSet({ workflow: "new" })));
   await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 8, kind: "issue", state: "OPEN", author: "dev", created_at: at(0), head_oid: null }));
   await listCommand(db, { ...req("operator"), method: "POST", params: {}, json: { text: "hold:\nphotocraft#7\nphotocraft#8" } });
   const rows = await db.all(k.selectFrom("chat_messages as m").innerJoin("chat_conversations as c", "c.id", "m.conversation_id")

@@ -101,16 +101,17 @@ describe("worker API", () => {
       body: body === undefined ? undefined : Buffer.isBuffer(body) ? new Uint8Array(body) : typeof body === "string" ? body : JSON.stringify(body),
     });
 
-  test("a batch build in a repo that is off is not claimed, whoever started its members", async () => {
+  test("a batch build in a repo that is off is claimed only when a person started every member", async () => {
     await clear();
     const e = await env();
     await task({ repo: "vault" });
     const read = await loadClaimInputs(db, e.id, Date.now());
     const pick = async (members: number[]) => {
-      const inputs = { ...read, batches: new Map(read.candidates.map((t) => [t.id, { repo: "vault", members }])) as unknown as typeof read.batches };
+      const inputs = { ...read, startedRefs: new Set(["vault#1"]) as typeof read.startedRefs, batches: new Map(read.candidates.map((t) => [t.id, { repo: "vault", members }])) as unknown as typeof read.batches };
       return (await pickTasks(db, e.id, 1, Date.now(), { inputs })).picks.length;
     };
-    assert.equal(await pick([1]), 0);
+    assert.equal(await pick([1, 2]), 0);
+    assert.equal(await pick([1]), 1);
     assert.equal(await pick([]), 0);
   });
 

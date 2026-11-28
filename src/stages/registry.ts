@@ -124,7 +124,7 @@ export const STAGES: StageDef[] = [
 
     ],
     writes: [{ what: "Type and flag labels", approval: "label" }],
-    person: "The repo switched on",
+    person: "Automatic work on, or a person's start",
   },
   {
     id: "review", title: "Review", order: 7, runStage: 5, docSection: "Review", mode: "steps",
@@ -193,7 +193,7 @@ export const STAGES: StageDef[] = [
       { name: "Autorepin retry", why: "An autorepin attempt that did not finish (GitHub could not be read, the head moved, the lockfile task failed) starts again", howLong: "1 minute between tries, at most 5; then the autorepin fails with a comment on the PR", showsAs: "none (the comment on the PR tells the outcome)", kind: "backoff" },
     ],
     writes: [{ what: "Push to the PR branch", approval: "push" }, { what: "Comment with the fixes", approval: "comment" }, { what: "Rerun failed CI jobs", approval: "ci" }, { what: "Rerun a red default branch's failed jobs; open a fix PR from the pipeline account's fork; open an issue for an infrastructure failure", approval: "main-fix" }],
-    person: "The repo switched on",
+    person: "Automatic work on, or a person's start",
   },
   {
     id: "verify", title: "Verify", order: 10, runStage: 6, docSection: "Verify", mode: "steps",
@@ -231,8 +231,8 @@ export const STAGES: StageDef[] = [
       { name: "Transient merge refusal", why: "The merge command was refused because GitHub or the network failed (a 5xx, a timeout, a rate limit), which says nothing about the PR", howLong: "One more try at the next merge job; a second such refusal at the head waits for a person", showsAs: "Queue state `refused`, with the reason", kind: "backoff" },
       { name: "Mergeable state unknown", why: "GitHub has not computed whether a PR with a take review and green CI merges; the checks job reads it every minute", howLong: "After 5 checks reads in a row that still show an unknown state, the PR is requested once from GitHub's REST endpoint, which starts the computation; a null answer ends the wait and the PR waits for a person, until the state is known. No timer", showsAs: "Plan wait: GitHub's merge state, unknown for n checks reads, then a person's wait with the reason", kind: "backoff" },
       { name: "Upstream CI of PRs and open batch PRs", why: "External: a queued PR waiting for CI, or a pre-approved merge waiting in ci whose stored checks are pending or of another head. The checks job reads them whether or not the repo has a batch open or a merge due; members of a batch the merge job works are read by that job, with the batch PR", howLong: "Read again every minute per repo while any waits", showsAs: "\"waiting for CI on N PRs in repo\"", kind: "external" },
-      { name: "Runs waiting for approval", why: "GitHub holds the runs of an outside contributor's PR until a maintainer approves them; the pipeline approves them once the head has a final take or take-fix review, in a repo that is On", howLong: "Until the step runs (read again with each checks job)", showsAs: "Queue state `ci-approval`", kind: "external" },
-      { name: "Batch PR runs awaiting approval", why: "The batch PR comes from the pipeline account's fork, so GitHub may hold its workflow runs (`action_required`) until a maintainer approves them; the ci-approve step approves them when the repo is On and every member was reviewed at its batched head", howLong: "Until the runs are approved and finish (read again with each checks job)", showsAs: "Batch note \"batch PR runs wait for a maintainer's approval\"", kind: "external" },
+      { name: "Runs waiting for approval", why: "GitHub holds the runs of an outside contributor's PR until a maintainer approves them; the pipeline approves them once the head has a final take or take-fix review, in a repo whose automatic work is on or on a PR a person started", howLong: "Until the step runs (read again with each checks job)", showsAs: "Queue state `ci-approval`", kind: "external" },
+      { name: "Batch PR runs awaiting approval", why: "The batch PR comes from the pipeline account's fork, so GitHub may hold its workflow runs (`action_required`) until a maintainer approves them; the ci-approve step approves them when the repo's automatic work is on or a person started every member, and every member was reviewed at its batched head", howLong: "Until the runs are approved and finish (read again with each checks job)", showsAs: "Batch note \"batch PR runs wait for a maintainer's approval\"", kind: "external" },
       { name: "Batch build task", why: "With Build batches on, a build worker builds and tests the combined tree before the batch PR opens", howLong: "Until the task ends (minutes to an hour); at most 3 hours, then the PR opens anyway; an environment error is queued again up to 3 times", showsAs: "Batch page: Sandbox build and test events; batch state checking", kind: "external" },
       { name: "Batch push retry", why: "Pushing the batch branch or opening its PR failed", howLong: "1, 2, 4, 8 minutes (at most 30); the batch fails after 5 failures and its PRs return to the queue", showsAs: "Batch state `checking` with the error", kind: "backoff" },
       { name: "Batch publish backoff", why: "The repo's last batches failed to push or open their PR (a GitHub outage, a refused push): their PRs are back in the queue, and the next batch waits so the repo does not rebuild and retry in a loop", howLong: "30 minutes after the newest such batch, doubling with each one in a row up to 4 hours; failures over a day old do not count, and a batch PR that opens ends the run. Single merges do not wait", showsAs: "Merge job log \"the next batch starts after <time>, as the last batches could not be published\"; the failed batches on the Batches page", kind: "backoff" },
@@ -262,11 +262,11 @@ export const STAGES: StageDef[] = [
       { name: "Stopped held follow-up create", why: "A process stopped while it opened a follow-up issue held until the merge; its audit row tells whether the issue was opened or never sent only once no create can still be running", howLong: "10 minutes after the create started; no timer runs, the planner wakes then", showsAs: "Item page: the held issue, then \"the create's outcome is unknown, check GitHub\" when the audit row cannot tell", kind: "backoff" },
     ],
     writes: [{ what: "Comment, then close", approval: "comment" }, { what: "Comment to a pull request's author, as the app (the command, or the start of the person whose work it is, is the approval)" }],
-    person: "The repo switched on",
+    person: "Automatic work on, or a person's start",
   },
   {
     id: "postmerge", title: "Post-merge review", order: 13, runStage: 8, docSection: "Post-merge review", mode: "steps",
-    description: "Opus reviews what landed with a merge nobody approved, or whose code the pipeline changed after the approval, reading it with the pipeline's own commits and reviews of the PR, and lists defects and minor findings; a PR that merged as a person approved it gets no such review. Each defect that no open item covers becomes one follow-up issue in repos that are on, except on a security fix whose advisory is not published yet (its findings are only shown); minor findings are only shown. Once an hour, while an operator has named an eval repo, the self-evaluation looks for stalls, loops, repeated failures and cost outliers in AutoCraft's own records; Opus investigates each new or grown cause in the eval repo's code, and each real defect becomes one issue there.",
+    description: "Opus reviews what landed with a merge nobody approved, or whose code the pipeline changed after the approval, reading it with the pipeline's own commits and reviews of the PR, and lists defects and minor findings; a PR that merged as a person approved it gets no such review. Each defect that no open item covers becomes one follow-up issue in repos whose automatic work is on, except on a security fix whose advisory is not published yet (its findings are only shown); minor findings are only shown. Once an hour, while an operator has named an eval repo, the self-evaluation looks for stalls, loops, repeated failures and cost outliers in AutoCraft's own records; Opus investigates each new or grown cause in the eval repo's code, and each real defect becomes one issue there.",
     steps: [{ name: "postmerge", maxMin: 30, label: "Post-merge review", limit: null }, { name: "postmerge-file", maxMin: 10, label: "File follow-up issues", limit: 20 }, { name: "eval", maxMin: 90 }],
     lanes: [{ name: "postmerge", steps: ["postmerge"], order: 22 }, { name: "postmerge-file", steps: ["postmerge-file"], order: 23 }, { name: "eval", steps: ["eval"], order: 32 }],
     models: [{ model: "opus", use: "Reviews merged PRs", remark: "Reads the merge commit and lists findings; the reply is linted like the Review stage's" }, { model: "opus", use: "Investigates self-evaluation causes", remark: "Reads the eval repo's code; every claim needs path:line" }],
@@ -279,7 +279,7 @@ export const STAGES: StageDef[] = [
       { name: "Eval investigation", why: "A cause waits for its investigation while no Task Runner takes the eval repo or no checkout of it could be made, or its last call failed", howLong: "Until the next hourly run", showsAs: "\"waits for the next run\" in the eval job's log", kind: "external" },
     ],
     writes: [{ what: "Follow-up issue", approval: "comment" }, { what: "Self-evaluation issue or comment on the eval repo (setting eval_repo)" }],
-    person: "The repo switched on",
+    person: "Automatic work on, or a person's start",
   },
 ];
 

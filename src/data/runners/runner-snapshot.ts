@@ -23,12 +23,12 @@ export type SnapshotDeps = {
   started: (db: Db, now: number) => Promise<{ live: { repo: string; number: number; entry: string; startedBy: string; approvedBy: string | null; state: string; takenBy?: string[] }[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null; takenBy?: string[] }[]; merged?: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }>;
   /** Non-write permission checks of every login with a live runner credential, by "login\nrepo", with when each was checked. */
   denials: (db: Db, logins: { runners: true }, now: number) => Promise<Map<string, { checkedAt: string }>>;
-  /** The repos that are on and approved for Fix red main, with who approved each (its calls are their work); left out, the control module's rows. */
+  /** The repos approved for Fix red main, with who approved each (its calls are their work); left out, the control module's rows. */
   mainFix?: (db: Db) => Promise<{ repo: string; by: string }[]>;
 };
 const mainFixApprovers = async (db: Db): Promise<{ repo: string; by: string }[]> => {
   const [tracked, approvals] = await db.together(() => Promise.all([loadTrackedRepos(db), loadMainFixApprovals(db, "all")]));
-  return [...approvals].flatMap(([repo, a]) => (tracked.get(repo)?.on ? [{ repo, by: a.by }] : []));
+  return [...approvals].flatMap(([repo, a]) => (tracked.has(repo) ? [{ repo, by: a.by }] : []));
 };
 const REAL: SnapshotDeps = { started: loadStartedWork, denials: loadPermissionDenials, mainFix: mainFixApprovers };
 

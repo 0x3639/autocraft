@@ -574,8 +574,8 @@ export interface RepoLabels {
 }
 
 /**
- * A repo's switch (GET /api/repos/:repo/switch; POST with `{ on }` answers the same). On: AutoCraft does everything the workflow does
- * there; off: it syncs and reads only, with no GitHub writes and no model calls.
+ * A repo's switch for automatic work (GET /api/repos/:repo/switch; POST with `{ on }` answers the same). On: AutoCraft also works the
+ * items nobody started there (triage, reviews, fixes, the automatic merge rule); off: only what people start, approve or command runs.
  */
 export interface RepoSwitch {
   repo: RepoName;
@@ -599,13 +599,13 @@ export interface TrackedRepo {
   syncedAt: string | null;
   /** null for repos that are not tracked */
   labels: RepoLabels | null;
-  /** Fix red main: reruns flaky failed jobs on a red default branch, pushes a fix PR and opens an issue for an infrastructure failure, while the repo is on; null for repos that are not tracked. */
+  /** Fix red main: reruns flaky failed jobs on a red default branch, pushes a fix PR and opens an issue for an infrastructure failure, whether or not automatic work is on; null for repos that are not tracked. */
   mainFixing: RepoApproval | null;
   /** Checks whose failure does not stop a merge or turn main red; set by operators. Empty for repos that are not tracked. */
   optionalChecks: string[];
   /** Check names seen on the repo's recent PRs and default-branch heads. */
   seenChecks: string[];
-  /** The repo's switch (RepoSwitch): on, AutoCraft does everything the workflow does here; off, sync and reads only. False for repos that are not tracked. */
+  /** The repo's switch for automatic work (RepoSwitch). False for repos that are not tracked. */
   on: boolean;
   /** Whether the viewer may flip this repo's switch: an operator, or a maintainer with write access to the repo. */
   canSwitch: boolean;

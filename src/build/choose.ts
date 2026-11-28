@@ -38,6 +38,13 @@ export const claimConfigKeys = (inputs: Pick<ClaimInputs, "candidates">): string
 /** The task builds code from a PR: its head, or an integration branch of PRs. */
 const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.number !== null;
 
+/** The refs of the items a task builds: its PR, or the members of its batch. */
+function refsOf(t: TaskRecord, inputs: ClaimInputs): string[] {
+  if (t.number !== null) return [`${t.repo}#${t.number}`];
+  const b = inputs.batches.get(t.id);
+  return b ? b.members.map((n) => `${b.repo}#${n}`) : [];
+}
+
 /**
  * Picks the oldest of the highest priority of `inputs.candidates` that the environment may run, at most
  * min(free, its slots minus the tasks it is running). A disabled, paused or unreported environment gets none.
@@ -71,7 +78,7 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
     const feature = SWITCHED.find(([step]) => step === t.step)?.[1];
     if (feature && !o.config.repo(t.repo).buildFeature(feature)) continue;
     // Operator smoke tests and the security fix's builds run anywhere; pipeline builds only where taskInScope says so.
-    if (t.step !== "smoke-test" && t.step !== "fix-check" && !taskInScope(inputs.tracked.get(t.repo))) continue;
+    if (t.step !== "smoke-test" && t.step !== "fix-check" && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
     // A warm build waits for its repo's interval and takes the newest default-branch head, with the plan this environment runs.
     let head = t.headSha, base = t.baseSha;
     if (t.step === WARM_STEP) {

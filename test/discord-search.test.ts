@@ -86,7 +86,7 @@ const emb = async (repo: string, number: number, vec: Uint8Array, at: string) =>
   await db.run(db.k.insertInto("item_embeddings").values({ repo, number, model: "fake", hash: "h", vec, at }));
 
 before(async () => {
-  await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft", pipeline: 1 }, { name: "secret", pipeline: 1 }]).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
+  await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.insertInto("repos").values([{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "secret", owner: "storytold", visibility: "private" }])
     .onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
   await db.run(db.k.insertInto("discord_channels").values([
@@ -315,7 +315,7 @@ describe("rest", () => {
 
 describe("repo named in the question", () => {
   before(async () => {
-    await db.run(db.k.insertInto("tracked_repos").values({ name: "vectorcraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
+    await db.run(db.k.insertInto("tracked_repos").values({ name: "vectorcraft" }).onConflict((oc) => oc.doNothing()));
     await db.run(db.k.insertInto("repos").values({ name: "vectorcraft", owner: "storytold", visibility: "public" }).onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
     const title = "Crash in layers";
     await db.run(db.k.insertInto("items").values({ repo: "vectorcraft", number: 1, kind: "issue", state: "OPEN", title, body: "", url: "https://github.com/storytold/vectorcraft/issues/1" }));

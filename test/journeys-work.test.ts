@@ -197,10 +197,10 @@ describe("CI fix journey", () => {
   });
 });
 
-describe("a person's start and a person's hold", () => {
-  /** The repo is on; `mira` and the operator may act. The Task Runner takes every call. */
+describe("a repo with no step approvals", () => {
+  /** No approvals; `mira` and the operator may act. The Task Runner takes every call. */
   const unapproved = async (): Promise<World> => {
-    const w = keep(await (await (await world()).repo()).acting("mira", OPERATOR));
+    const w = keep(await (await (await world()).repo(["merge", "push", "comment", "ci", "fixissue"])).acting("mira", OPERATOR));
     await reportingTaskRunner(w.db);
     return w;
   };
@@ -218,11 +218,11 @@ describe("a person's start and a person's hold", () => {
   const actions = async (w: World, n: number) => (await w.prPlan(n)).actions.map((a) => [a.kind, a.params?.bucket, a.params?.source].filter(Boolean).join(":"));
   const lastTask = async (w: World) => ((await w.rows("SELECT id FROM build_tasks ORDER BY id DESC LIMIT 1"))[0] as { id: number }).id;
 
-  test("a merge a person started runs as them; a PR a person holds is left alone, also when the same job works the repo", async () => {
+  test("a merge a person started runs as them; a PR nobody started is left alone, also when the same job works the repo", async () => {
     const w = await unapproved();
-    // #1 is held: ready by the rule otherwise. #2 is started.
+    // #1 nobody started: ready by the rule. #2 is started.
     for (const n of [1, 2]) await (await (await (await w.pr(n)).review(n)).verified(n)).premerge(n, "clean");
-    for (const n of [1, 2]) await say(w, "hold", n);
+    assert.equal((await w.prPlan(1)).state, "ready");
     assert.deepEqual(await jobs(w, "merge"), []);
     await say(w, "merge", 2);
     assert.deepEqual(await actions(w, 2), ["merge"]);
@@ -234,10 +234,10 @@ describe("a person's start and a person's hold", () => {
     assert.deepEqual(await jobs(w, "merge"), []);
   });
 
-  test("the checks of a merge a person started are read again while its CI runs; a PR a person holds is not polled", async () => {
+  test("the checks of a merge a person started are read again while its CI runs; a PR nobody started is not polled", async () => {
     const w = await unapproved();
     await (await w.pr(1, { ci: "pending" })).review(1);
-    await say(w, "hold", 1);
+    assert.equal((await w.prPlan(1)).state, "waiting-ci");
     assert.deepEqual(await jobs(w, "merge"), []);
     await say(w, "merge", 1);
     assert.equal((await w.prPlan(1)).state, "waiting-ci");
@@ -256,12 +256,11 @@ describe("a person's start and a person's hold", () => {
     assert.deepEqual((await premergeCandidates(w.db, { repo: "app", at: wake[0]! })).map((c) => c.number), [1]);
   });
 
-  test("a person's fix-up is pushed; the review fixes of a PR a person holds are not", async () => {
+  test("a person's fix-up is pushed; the review fixes of a PR nobody started are not", async () => {
     const git = gitWorld(2);
     const w = await unapproved();
     await (await w.pr(1)).review(1, { verdict: "take-fix" });
     await (await w.pr(2, { head: git.head })).review(2, { verdict: "take-fix" });
-    for (const n of [1, 2]) await say(w, "hold", n);
     assert.deepEqual(await jobs(w, "fixup"), []);
     await say(w, "fix-up", 2);
     await w.db.run(w.db.k.updateTable("opus_reviews").set({ at: new Date().toISOString() }).where("number", "=", 2));
@@ -275,15 +274,13 @@ describe("a person's start and a person's hold", () => {
     assert.deepEqual(git.pushes.map((p) => p.lease), [git.head]);
   });
 
-  test("the CI fix of an approved PR is pushed; the red CI of a PR a person holds is left alone", async () => {
+  test("the CI fix of an approved PR is pushed; the red CI of a PR nobody started is left alone", async () => {
     const git = gitWorld(2, "fn a() {}\nfn main() { b(); }\n");
     const w = await unapproved();
     await (await w.pr(1, { ci: "failure" })).review(1);
     await (await w.pr(2, { head: git.head, ci: "failure" })).review(2);
-    for (const n of [1, 2]) await say(w, "hold", n);
     assert.deepEqual(await jobs(w, "cifix"), []);
-    const held = await w.prPlan(1);
-    assert.deepEqual([held.state, held.actions], ["out-of-scope", []]);
+    assert.deepEqual([(await w.prPlan(1)).wait, (await w.prPlan(1)).waitKind], ["push approval for the repo", "person"]);
     await say(w, "merge", 2);
     assert.deepEqual(await actions(w, 2), ["cifix:work"]);
     assert.deepEqual(await jobs(w, "cifix"), ["cifix"]);
@@ -323,8 +320,9 @@ describe("a person's start and a person's hold", () => {
     const grant = async (n: number) => await guardItem(w.db, { repo: "app", number: n }, { kind: "implement", bucket: "plan" }, "pipeline");
     assert.ok(!("refused" in await grant(5)));
     assert.match((await grant(4) as { refused: string }).refused, /issue is not queued/);
-    // The repo-level writes of the implementation need the repo's switch only: the item's own guard above holds the person's command.
-    assert.ok(!("refused" in await guardRepo(w.db, "app", "fix-issue", "pipeline")));
+    const repoGrant = async (n: number) => await guardRepo(w.db, "app", "fix-issue", "pipeline", undefined, { members: [await implementMay(w.db, "app", n)] });
+    assert.ok(!("refused" in await repoGrant(5)));
+    assert.ok("refused" in await repoGrant(4));
 
     // Its PR came back with fixes: the session revises it.
     await (await w.pr(6, { author: "pipeline-bot" })).review(6, { verdict: "take-fix" });
@@ -361,7 +359,7 @@ describe("a person's start and a person's hold", () => {
     const ctx = await planCtx(w.db);
     assert.deepEqual(await actions(w, 2), ["fixup:fix:operator"]);
     const good = ctx.plans!.prs.find((p) => p.facts.number === 2)!;
-    ctx.plans!.prs.push({ facts: { ...good.facts, repo: "bad", review: null, may: { ...good.facts.may!, repoOn: { by: OPERATOR, at: T1 } } }, plan: { ...good.plan, repo: "bad", actions: [{ kind: "fixup", head: good.plan.head, params: { bucket: "fix", source: "review" } }] } });
+    ctx.plans!.prs.push({ facts: { ...good.facts, repo: "bad", review: null, may: { ...good.facts.may!, repoPush: { by: OPERATOR, at: T1 } } }, plan: { ...good.plan, repo: "bad", actions: [{ kind: "fixup", head: good.plan.head, params: { bucket: "fix", source: "review" } }] } });
     ctx.tracked = ["bad", "app"];
     assert.deepEqual((await LANES.find((l) => l.name === "fixup")!.detect(w.db, ctx)).map((c) => c.params.repo), ["app"]);
     assert.match(ctx.notes!.fixup ?? "", /bad/);

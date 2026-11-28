@@ -64,7 +64,7 @@ const workflow = async (repo: string, number: number, state: string, rec: object
 
 before(async () => {
   for (const name of ["texturecraft", "photocraft"]) {
-    await db.run(db.k.insertInto("tracked_repos").values([{ name, pipeline: 1 }]).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
+    await db.run(db.k.insertInto("tracked_repos").values([{ name }]).onConflict((oc) => oc.doNothing()));
     await db.run(db.k.insertInto("repos").values([{ name, owner: "storytold", visibility: "public" }]).onConflict((oc) => oc.doNothing()));
     await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: name, permission: "write", checked_at: new Date().toISOString() }));
   }

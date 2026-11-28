@@ -215,7 +215,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["decisions", "prepared_discussion", "TEXT"],
   ["decisions", "prepare_failed_head", "TEXT"],
   ["decisions", "prepare_requested_at", "TEXT"],
-  // The repo's switch (src/data/control/repos.ts): on, AutoCraft does everything the workflow does there; off, it syncs and reads only.
+  // The repo's switch (src/data/control/repos.ts): it gates automatic work, on items nobody started.
   ["tracked_repos", "pipeline", "INTEGER NOT NULL DEFAULT 0"],
   ["conversation_turns", "seq", "INTEGER"],
   ["conversation_turns", "claim", "TEXT"],

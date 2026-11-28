@@ -155,7 +155,7 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 export const TOOLS = [
   {
     name: "list_repos",
-    description: "The tracked storytold repositories you can see, each with its switch (on: AutoCraft does everything the workflow does there; off: it syncs and reads only) and its pull requests waiting for a fix-up the pipeline could not make.",
+    description: "The tracked storytold repositories you can see, each with its switch for automatic work (on: AutoCraft also works the items nobody started; off: only what people start runs there) and its pull requests waiting for a fix-up the pipeline could not make.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -227,7 +227,7 @@ export const WORKFLOW_COMMAND_TOOLS = [
   },
   {
     name: "set_repo_switch",
-    description: "Switches AutoCraft on or off for one repository, as your user: on, AutoCraft does everything the workflow does there (what runs on whose Task Runner stays each maintainer's settings); off, it syncs and reads only, with no GitHub writes and no model calls. Operators, and maintainers with write access to the repository.",
+    description: "Switches automatic work on or off for one repository, as your user: on, AutoCraft also triages, reviews, fixes and merges the items nobody started, under the automatic merge rule (what runs on whose Task Runner stays each maintainer's settings); off, only the work people start, approve or command runs there. Operators, and maintainers with write access to the repository.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo", "on"],
       properties: { repo: { type: "string", description: "The repository, e.g. \"photocraft\"." }, on: { type: "boolean" } },

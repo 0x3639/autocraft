@@ -52,7 +52,7 @@ export type StatusInput = {
   next: string | null;
   /** A due review is held because another item blocks the PR (reviewHold kind "blocked"). */
   reviewBlocked?: boolean;
-  /** False for an open item whose repo's Pipeline switch is off and that nobody started: AutoCraft does nothing with it. */
+  /** False for an open item whose repo's automatic work is off and that nobody started: AutoCraft does nothing with it. */
   inPipeline?: boolean;
   /** Held for model work because its author is outside the team (src/outside.ts). */
   outside?: OutsideHoldInfo;

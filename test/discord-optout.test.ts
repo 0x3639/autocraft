@@ -57,7 +57,7 @@ const started = async (): Promise<string[]> =>
   (await db.all(db.k.selectFrom("main.item_workflows").select(["repo", "number"]))).map((r) => `${r.repo}#${r.number}`).sort();
 
 before(async () => {
-  await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft", pipeline: 1 }]).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
+  await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.insertInto("repos").values([{ name: "photocraft", owner: "storytold", visibility: "public" }]).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1 }]));
   for (const n of [4, 7]) {

@@ -327,7 +327,7 @@ export async function setSingleMerge(db: Db, req: Req): Promise<{ max: number }>
   }
 }
 
-// An operator, or a maintainer with write permission on the repo (read live from GitHub), switches AutoCraft on or off for it (off: sync and reads only).
+// An operator, or a maintainer with write permission on the repo (read live from GitHub), switches its automatic work on or off (off: only what people start runs there).
 const maySwitch = async (req: Req, repo: string): Promise<boolean> => await mayRunRepo(req.user, repo);
 
 /** One repo's build feature switch (src/dash/api/build.ts switchFeature holds the rule). */
@@ -352,7 +352,7 @@ export async function repoSwitch(db: Db, req: Req, repo: string): Promise<RepoSw
   return await switchOf(db, req, repo);
 }
 
-/** POST /api/repos/:repo/switch `{ on }`: on, AutoCraft does everything the workflow does in the repo; off, it syncs and reads only. */
+/** POST /api/repos/:repo/switch `{ on }`: on, AutoCraft also works the items nobody started in the repo; off, only what people start runs there. */
 export async function flipRepoSwitch(db: Db, req: Req, repo: string): Promise<RepoSwitch> {
   const on = body(req).on;
   if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
@@ -502,7 +502,7 @@ export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<Trac
 }
 
 // An operator, or a maintainer with write access to the repo, lets the pipeline act on a red default branch in a repo (rerun failed jobs,
-// push a fix PR, open an issue for an infrastructure failure), which it does only while the repo is on.
+// push a fix PR, open an issue for an infrastructure failure), whether or not the repo's automatic work is on.
 export async function mainFixApproval(db: Db, req: Req, approved: boolean): Promise<TrackedRepo> {
   const name = required(body(req).name, "name");
   await requireRunRepo(req, name);

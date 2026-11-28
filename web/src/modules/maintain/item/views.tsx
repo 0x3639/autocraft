@@ -198,7 +198,8 @@ function Header({ m, d, status, state, next, onDuplicates, toggle }: { m: Mainta
   const weight = m.status?.live ? m.status.weight : null;
   const [KindIcon, tone, kindLabel] = KIND_STATE[d.kind][d.state];
   const worst = [...m.security].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])[0];
-  const off = useRepoSwitch(d.repo).data?.on === false;
+  // A started item runs whatever the repo's switch says: only one nobody started shows that automatic work is off.
+  const off = useRepoSwitch(d.repo).data?.on === false && !m.status?.live;
   return (
     <header className="shrink-0 border-b border-line bg-panel">
       <div className="mx-auto w-full max-w-[784px] px-4 pb-2.5 pt-1 md:px-8 md:pb-4 md:pt-3">

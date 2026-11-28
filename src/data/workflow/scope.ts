@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
-import { inScopeExpr } from "./fragments.ts";
+import { closeDueIn, inScopeExpr, startedRepo } from "./fragments.ts";
 import type { RefKey } from "./types.ts";
 
 /** The refs of `keys` that are in scope, whatever their kind or state. 1 statement. */
@@ -16,11 +16,18 @@ export async function loadInScope(db: Db, keys: KeySource): Promise<Set<RefKey>>
   return new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`));
 }
 
-/** What decides the scope of each tracked repo (of `repos`), in name order: its switch. 1 statement. */
+/** The columns of a repo's scope facts over `t` (an alias of `tracked_repos`). */
+export const repoScopeCols = (eb: kx.AnyEb, t: string) =>
+  [eb.ref(`${t}.pipeline`).as("repo_on"), startedRepo(eb, `${t}.name`).as("live"), closeDueIn(eb, `${t}.name`).as("close")] as const;
+
+export const repoScopeOf = (r: { repo_on: unknown; live: unknown; close: unknown }): RepoScope =>
+  ({ on: !!Number(r.repo_on), live: !!Number(r.live), close: !!Number(r.close) });
+
+/** What decides the scope of each tracked repo (of `repos`), in name order. 1 statement. */
 export async function loadRepoScopes(db: Db, repos?: readonly string[]): Promise<Map<string, RepoScope>> {
   if (repos && !repos.length) return new Map();
   const q = queryDb(db);
-  const rows = await q.all((q.k as any).selectFrom("main.tracked_repos as t").select(["t.name as name", "t.pipeline as pipeline"])
-    .$if(!!repos, (b: any) => b.where(kx.inList(db, "t.name", [...repos!]))).orderBy("t.name"), { label: "workflow.loadRepoScopes" }) as { name: string; pipeline: unknown }[];
-  return new Map(rows.map((r) => [r.name, { on: Number(r.pipeline) === 1 }]));
+  const rows = await q.all((q.k as any).selectFrom("main.tracked_repos as t").select((eb: any) => ["t.name as name", ...repoScopeCols(eb, "t")])
+    .$if(!!repos, (b: any) => b.where(kx.inList(db, "t.name", [...repos!]))).orderBy("t.name"), { label: "workflow.loadRepoScopes" }) as { name: string; repo_on: unknown; live: unknown; close: unknown }[];
+  return new Map(rows.map((r) => [r.name, repoScopeOf(r)]));
 }

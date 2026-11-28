@@ -29,7 +29,7 @@ const decision = (db: Db, id: string, x: Record<string, string | number | null>)
 async function legacy(): Promise<Db> {
   const db = await connectDb(":memory:");
   await db.prepare("DELETE FROM main.tracked_repos").run();
-  await insert(db, "tracked_repos", { name: "demo", workflow: "legacy", pipeline: 1 });
+  await insert(db, "tracked_repos", { name: "demo", workflow: "legacy" });
   await insert(db, "tracked_repos", { name: "pilot", workflow: "new" });
   await setting(db, STATE_COPY_DONE, COPIED);
   await setting(db, "runner_heartbeat", AFTER);

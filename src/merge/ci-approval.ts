@@ -2,7 +2,7 @@
 // contributors, once the current head has a final take or take-fix review: the review read that code, and the
 // runs use GitHub's runners. The checks sync records the waiting runs per PR head from the check suites in its
 // query (recordRuns); a merge refused for `action_required` marks the head for a read of its runs (markReread).
-// The ci-approve step approves them (approveRuns) in repos that are on.
+// The ci-approve step approves them (approveRuns) in repos that are on, and on PRs a person started in any repo.
 import { jobItem } from "../runner/job-items.ts";
 import { leaseItem } from "../runner/leases.ts";
 import { MAX_FAILURES } from "../core/rules.ts";

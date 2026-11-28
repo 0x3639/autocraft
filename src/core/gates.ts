@@ -1,11 +1,13 @@
 // The gates on writes: the order in which an action that is due is refused or let through (src/core/authority.ts permit), the kind of
 // GitHub write each action makes, the repo's switch and the global pipeline switch. Pure. What is due does not depend on it (decide.ts).
+// The repo's switch gates automatic work only: work a person started, approved or asked for makes its writes in a repo that is off.
 import { refusalWho, type Params, type RefusalCode } from "./codes.ts";
 import { isAccepted } from "./evidence.ts";
 import { ownImplementation } from "./implementation.ts";
 import type { ActionKind, ItemFacts, Permission, PrFacts } from "./plan.ts";
 import { handsOff, mayMerge, mayPush, mergeApproved, type MayResult, type MergeInputs } from "./may.ts";
 import { tripStageOf } from "./push-outcome.ts";
+import { RULE_STARTER } from "../workflow/types.ts";
 import { repoOffText } from "./scope.ts";
 
 /** Who asks for a write: the pipeline itself (the autopilot), or an operator (a job they requested, or a command they ran). */
@@ -23,11 +25,22 @@ export type RepoGate = { on: boolean; pipelineOn: boolean };
 /** What a repo-level write is: a kind of write, `security` for a security fix's writes (approved per finding), or null for none of them. */
 export type RepoNeed = RepoWrite | "security" | null;
 
-/** Why a repo-level write is refused, or null: the pipeline's own writes need the global switch, and every write needs the repo's switch. */
-export function gateRepo(a: RepoGate, by: By, repo: string): string | null {
+/**
+ * Why a repo-level write of kind `need` is refused, or null: the pipeline's own writes need the global switch, and those of a kind
+ * (automatic work) the repo's switch. A write a person asked for (a job they requested, a command, a card they pressed), one with no
+ * kind (`need` null) and a security fix's (approved per finding) need no repo switch.
+ */
+export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): string | null {
   if (by === "pipeline" && !a.pipelineOn) return "The pipeline is off";
-  return a.on ? null : repoOffText(repo);
+  return by !== "pipeline" || need === null || need === "security" || a.on ? null : repoOffText(repo);
 }
+
+/**
+ * Whether the item's work is a person's: a live workflow that a person started, approved or answered; one only the automatic merge rule
+ * started (RULE_STARTER) is automatic work until a person answers it. Its writes need no repo switch.
+ */
+export const personWork = (f: Pick<PrFacts | ItemFacts, "workflow" | "standing">): boolean =>
+  !!f.workflow && (f.workflow.startedBy !== RULE_STARTER || f.workflow.approved || !!f.standing?.work);
 
 /** The kind of GitHub write an action makes, or null for an action that writes nothing there. */
 export function writeOf(f: { pushable?: boolean }, a: Want): RepoWrite | null {
@@ -114,8 +127,6 @@ export function gatePermission(f: PrFacts | ItemFacts, a: Want, by: By): Permiss
   if (by === "pipeline" && !f.pipelineOn) return refuse("pipeline-off", "The pipeline is off");
   // An implement action of a live attempt whose PR merged or closed only ends the attempt and its workspace: no write, no breaker.
   if (a.kind === "implement" && endsAttempt(f)) return { ok: true, as: "app", by: null };
-  // A repo that is off gets no write and no model call, whoever asks.
-  if (!f.repoOn) return refuse("repo-off", repoOffText(f.repo), { repo: f.repo });
   const need = writeOf(f as { pushable?: boolean }, a);
   const unapproved = (code: RefusalCode, why: string, params: Params = {}): Permission =>
     (need === "merge" || need === "push" ? refuse(code, why, { need, repo: f.repo, ...params }) : refuse(code, why, params));
@@ -151,8 +162,8 @@ export function gatePermission(f: PrFacts | ItemFacts, a: Want, by: By): Permiss
     if (!may.ok) return unapproved(may.code, may.why);
     return { ok: true, as: need === "merge" && may.as === "person" ? `user:${may.by}` : "app", by: { kind: may.as, login: may.by } };
   }
-  // The repo is on: its comments, labels and CI run approvals need nothing more. An item (no PR facts) has no merge and no push of its own.
-  return { ok: true, as: "app", by: null };
+  // Comments, labels and CI run approvals: automatic work needs the repo's switch; a started item's work does not. An item (no PR facts) has no merge and no push of its own.
+  return f.repoOn || personWork(f) ? { ok: true, as: "app", by: null } : refuse("repo-off", repoOffText(f.repo), { need, repo: f.repo });
 }
 
 /** Why the write is refused, or null. */

@@ -45,7 +45,7 @@ import { queueHead } from "../conversations/queue.ts";
 import { filingWakes, heldDue } from "../conversations/held.ts";
 import { defaultPerDay, lanesInOrder, limitSteps, zeroOnlySteps } from "../stages/registry.ts";
 import { premergeCandidates } from "../premerge/review.ts";
-import { pendingDefects, postmergeDue, stuckFilings } from "../postmerge/select.ts";
+import { pendingDefects, personDefects, postmergeDue, stuckFilings } from "../postmerge/select.ts";
 import { mainFixClock, mainFixDueRepos } from "../mainfix/index.ts";
 import { statusDueIn, statusRetriesAt, statusRetriesDue } from "../prstatus/index.ts";
 import { waitsForHaiku } from "../priority/index.ts";
@@ -673,10 +673,11 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         if (c && (!b || c.weight > b.weight || (c.weight === b.weight && c.at < b.at))) best.set(p.facts.repo, { weight: c.weight, at: c.at });
       }
       const first = { weight: Infinity, at: "" }, repos = reposFor(ctx, "cards");
-      const [approved, head, wakes, held, retries] = await db.together(() => Promise.all([onRepos(db, repos), queueHead(db), filingWakes(db), heldDue(db), actRetries(db)]));
+      // Presses and held follow-ups are what people asked for: they need no repo switch, only the repo's scope for cards.
+      const [head, wakes, held, retries] = await db.together(() => Promise.all([queueHead(db), filingWakes(db), heldDue(db), actRetries(db)]));
       // The press at the head of the queue is carried out by the job of its repo once it fits; until then the planner wakes at the next UTC midnight, when room returns.
       if (head && !head.fits) ctx.wake?.push(nextUtcMidnight(Date.now()));
-      else if (head && approved.has(head.repo)) best.set(head.repo, first);
+      else if (head) best.set(head.repo, first);
       // Follow-up issues held until a PR merged: filed by the job of the PR's repo once it merged, dropped once it closed or its merge path ended.
       // A row a stopped create left in `filing` is settled from its audit row once it is old enough, and a refused one is filed again after its backoff: wake then.
       ctx.wake?.push(...wakes);
@@ -684,7 +685,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       ctx.wake?.push(...retries.map((r) => r.at).filter((at) => at > Date.now()));
       for (const [repo, fits] of held.repos) {
         if (!fits) ctx.wake?.push(nextUtcMidnight(Date.now()));
-        else if (approved.has(repo)) best.set(repo, first);
+        else best.set(repo, first);
       }
       const served = new Map(await mapSeq(repos, async (repo) => [repo, (await lastJobEnd(db, "act", repo))?.endedAt ?? ""]));
       const cmp = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0);
@@ -819,7 +820,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db, ctx) => laneCandidates("review-carry", [...ctx.tracked].sort(), (await planned(db, "carry", { plans: await plansOf(db, ctx) })).map(laneDue), (params) => ({ step: "review-carry", params })),
   },
   {
-    // The final Opus reviews, posted as one PR review each in repos approved for comments.
+    // The final Opus reviews, posted as one PR review each: in repos that are on, and on items a person started in any repo.
     name: "review-post",
     perRepo: true,
     // One job per PR, so a review GitHub keeps refusing backs off alone and holds no other PR's post.
@@ -880,9 +881,9 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     },
   },
   {
-    // One status comment per PR, in repos with the PR status switch on, and per item a person started or approved in any repo: queued
+    // One status comment per PR, in repos that are on, and per item a person started or approved in any repo: queued
     // when the item's status line differs from the posted one.
-    // Every tracked repo, not only those in scope: comments already posted get their last Merged or Closed edit after the repo's Pipeline is switched off.
+    // Every tracked repo, not only those in scope: the comments of items people started go on in a repo that is off.
     name: "pr-status",
     perRepo: true,
     scope: "cleanup",
@@ -926,7 +927,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db, ctx) => laneCandidates("premerge-followups", [...ctx.tracked].sort(), (await planned(db, "followups", { plans: await plansOf(db, ctx) })).map(laneDue), (params) => ({ step: "premerge-followups", params })),
   },
   {
-    // Opus reviews what the pipeline's merges landed, also where the Pipeline switch is off; reads only, so it needs no repo approval.
+    // Opus reviews what the pipeline's merges landed, also where the repo is off now; reads only, so it needs no repo switch.
     name: "postmerge",
     perRepo: true,
     scope: "cleanup",
@@ -934,7 +935,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db, ctx) => laneCandidates("postmerge", reposFor(ctx, "cleanup"), (await postmergeDue(db, await plansOf(db, ctx), Date.now(), ctx.run)).map(laneDue)),
   },
   {
-    // The defects of those reviews become issues in repos approved for comments. A row a stopped create left in `filing` is settled from its audit row once it is old enough: wake then.
+    // The defects of those reviews become issues in repos that are on, and those of merges a person approved in any repo. A row a stopped create left in `filing` is settled from its audit row once it is old enough: wake then.
     name: "postmerge-file",
     perRepo: true,
     scope: "cleanup",
@@ -942,12 +943,14 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       const tracked = reposFor(ctx, "cleanup"), { wake } = ctx;
       const [defects, stuck, approved] = await db.together(() => Promise.all([pendingDefects(db), stuckFilings(db, { now: Date.now() }), onRepos(db, tracked)]));
       wake?.push(...stuck.wakes);
+      // In a repo that is off, only the defects of merges a person approved are filed (src/postmerge/file.ts).
+      const theirs = new Set((await personDefects(db, defects.filter((d) => !approved.has(d.repo)))).map((d) => d.repo));
       const pending = new Set([...defects.map((d) => d.repo), ...stuck.due.map((x) => x.row.repo)]);
-      return tracked.filter((repo) => approved.has(repo) && pending.has(repo)).sort().map((repo) => ({ step: "postmerge-file", params: { repo } }));
+      return tracked.filter((repo) => (approved.has(repo) || theirs.has(repo)) && pending.has(repo)).sort().map((repo) => ({ step: "postmerge-file", params: { repo } }));
     },
   },
   {
-    // A red default branch in a repo approved for it: flaky failures are rerun once, code failures are recorded.
+    // A red default branch in a repo approved for Fix red main: flaky failures are rerun once, code failures are recorded.
     name: "main-fix",
     perRepo: true,
     // A rerun waits for the next reading of the head or a time limit, and a failure log not readable yet is read again after the
@@ -1560,7 +1563,7 @@ export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOp
 async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string) => void): Promise<{ p: Proposal; params: Params }[]> {
   const steps = await loadSteps(), ms = Date.now();
   const untaken = await untakenTest(db, steps);
-  const [loaded, cap, names, on] = await db.together(() => Promise.all([loadReads(db, ms), stepParallel(db), trackedNames(db), onRepos(db, "all"), untaken.load?.()]));
+  const [loaded, cap, names] = await db.together(() => Promise.all([loadReads(db, ms), stepParallel(db), trackedNames(db), untaken.load?.()]));
   const active: Active[] = loaded.inputs.live.map((j) => ({ id: j.id, step: j.step, state: j.state, repo: j.repo, number: j.number, params: j.params }));
   // The jobs accepted here count against the limits of the next ones.
   const reads: Reads = { ...loaded, inputs: { ...loaded.inputs, live: [...loaded.inputs.live] } };
@@ -1573,7 +1576,7 @@ async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string
   // The checks of the requests go out together; a refusal is told when its proposal's turn comes.
   const checks = new Map<Proposal, Promise<Awaited<ReturnType<typeof checkRequest>>>>();
   await db.together(async () => {
-    for (const p of proposals) checks.set(p, checkRequest(db, p.step, p.params, names, on));
+    for (const p of proposals) checks.set(p, checkRequest(db, p.step, p.params, names));
     await Promise.allSettled(checks.values());
   });
   await withPassReads(db, { reads }, async () => {
@@ -1584,7 +1587,7 @@ async function acceptProposals(db: Db, proposals: Proposal[], log: (line: string
       try {
         if (await blocked(p.step, p.params) || (p.gate && await blocked(p.gate.step, p.gate.params))) continue;
         // A failed read of one check fails its whole wave: the check then runs by itself.
-        const { step, params: checked } = await checks.get(p)!.catch((e: unknown) => { if (e instanceof JobError) throw e; return checkRequest(db, p.step, p.params, names, on); });
+        const { step, params: checked } = await checks.get(p)!.catch((e: unknown) => { if (e instanceof JobError) throw e; return checkRequest(db, p.step, p.params, names); });
         let params: Params = checked;
         // The limit is what is left now, so two proposals of one step cannot both carry the whole remainder.
         if (typeof params.limit === "number") {
