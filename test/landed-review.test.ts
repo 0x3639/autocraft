@@ -51,7 +51,7 @@ test("a merge is reviewed when nobody approved it or our push changed code after
   }
 });
 
-/** PRs 1-5 in a repo with its Pipeline off, each merged through its merge leg: 2 after our fix-up, 4 implementing issue 40 whose merge was approved before the PR; 5 has no leg. */
+/** PRs 1-5 in a repo that is on, each merged through its merge leg: 2 after our fix-up, 4 implementing issue 40 whose merge was approved before the PR; 5 has no leg. */
 async function merged(): Promise<World> {
   let w = current = await (await world()).repo();
   for (const n of [1, 2, 3, 4, 5]) w = await w.pr(n);
@@ -70,22 +70,21 @@ async function merged(): Promise<World> {
   await db.run(db.k.insertInto("merge_batches").values({ id: 1, repo: "app", branch: "b", state: "open", base_sha: "m", commit_sha: "t", created_at: day(5), updated_at: day(5) }));
   await recordLanded(db, { batchId: 1, runId: "r", at: day(5), mergeSha: "mm", members: [2, 3].map((n) => ({ number: n, head: `sha${n}`, path: "rule", ci: "success", mergeable: "MERGEABLE" })), by: "batch" });
   await db.run(db.k.updateTable("item_workflows").set({ state: "done" }).where("repo", "=", "app"));
-  await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 0 }).where("name", "=", "app"));
   return w;
 }
 
-test("each merge, batched or not, goes by its own approval and pushes, also where the Pipeline switch is off", async () => {
+test("each merge, batched or not, goes by its own approval and pushes", async () => {
   const { db } = await merged();
   assert.deepEqual(Object.fromEntries(await loadLandedWhy(db, [1, 2, 3, 4, 5].map((number) => ({ repo: "app", number })))),
     { "app#1": null, "app#2": "push", "app#3": null, "app#4": "implementation", "app#5": "rule" });
   assert.deepEqual((await selectPostmerge(db, "app", Date.parse(day(6)))).map((m) => m.number), [2, 4, 5]);
   const lane = LANES.find((l) => l.name === "postmerge")!;
   assert.equal(lane.scope, "cleanup");
-  assert.deepEqual((await lane.detect(db, await planCtx(db))).map((c) => c.params.repo), ["app"]);
-  // The reviewed ones are done; their merges outside the scope count from the setting only.
+  assert.deepEqual((await lane.detect(db, await planCtx(db))).map((c) => [c.params.repo, c.params.number]), [["app", 2], ["app", 4], ["app", 5]], "one job per merged PR");
+  // The reviewed ones are done; in a repo that is off nothing is reviewed.
   await savePostmerge(db, [2, 4].map((number) => ({ repo: "app", number, merge_sha: "m", at: day(6), model: "opus", run_id: "r", findings: [], error: null })));
   assert.deepEqual((await selectPostmerge(db, "app", Date.parse(day(6)))).map((m) => m.number), [5]);
-  await db.run(db.k.updateTable("settings").set({ value: day(6) }).where("key", "=", "postmerge_unscoped_since"));
+  await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 0 }).where("name", "=", "app"));
   assert.deepEqual(await selectPostmerge(db, "app", Date.parse(day(6))), []);
 });
 
@@ -102,7 +101,7 @@ test("an approving answer accepts our pushes up to when its question was asked, 
   assert.equal(await why(), null, "the question was asked after it");
 });
 
-test("the defects of a review outside the scope are filed", async () => {
+test("the defects of a post-merge review are filed", async () => {
   const { db } = await merged();
   const defect = { severity: "defect" as const, title: "Parser drops a line", body: "The last line is dropped.", file: null, line: 1, scenario: null, duplicate_of: null };
   await savePostmerge(db, [{ repo: "app", number: 2, merge_sha: "m", at: day(6), model: "opus", run_id: "r", findings: [defect] as never, error: null }]);
