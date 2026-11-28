@@ -6,7 +6,7 @@
 // The PR's fix session and its workspace are never touched. The review takes a workspace only while one of the environment's slots
 // stays free for fix steps. When the workspace cannot be had now (a quiet pull request, no cluster, no environment, no slot to
 // spare, a slow or failed start) the review runs read-only over its checkout, as with the switch off, and never waits for a pod past
-// REVIEW_WORKSPACE_READY_MS. The post-merge review always runs read-only.
+// REVIEW_WORKSPACE_READY_MS. A pod lost while the tree is made ready is resumed within that wait. The post-merge review always runs read-only.
 import { randomBytes } from "node:crypto";
 import { CancelledError, currentJob, isHalt, StoppedError, WaitLimitError } from "../agents/call.ts";
 import type { WorkspaceAsk } from "../classify/run.ts";
@@ -100,12 +100,15 @@ export async function inReviewWorkspace<T>(db: Db, deps: ReviewWorkspaceDeps | n
   };
   /** A resumed run's earlier call still open in the workspace, and why the review's call could not be bound (it runs read-only). */
   let earlier: number | null = null, refused: string | null = null;
+  /** Set once a reseed at `at` went through: a pod lost after it comes back with the reseeded tree. */
+  let reseeded = false;
   /** Gets the ready tree for a new call: reseeded when an earlier run used it, the dependencies fetched, the documents put. */
   const prepare = async (row: WorkspaceRow, reseed: boolean): Promise<string | null> => {
     let w = row;
     if (reseed) {
       const r = await reseedWorkspace(db, env.api, row.id, at, await sourceArchive(item.repo, at), SEED_LIMIT_MS);
       if (!r.ok) return `the review workspace could not be reseeded: ${r.reason}`;
+      reseeded = true;
       w = { ...row, base_commit: r.baseCommit };
     }
     await fetchIfNeeded(env, w, at);
@@ -132,12 +135,26 @@ export async function inReviewWorkspace<T>(db: Db, deps: ReviewWorkspaceDeps | n
       id = made;
       log(`  ${ref}: review workspace ${id} requested on ${envId} at ${short(at)}`);
     }
-    const row = await waitReady(env, id, until);
-    if ("pending" in row) return `the review workspace: ${row.pending}`;
-    if ("lost" in row) return `the review workspace: ${row.lost}`;
-    earlier = reused ? await openCall(db, row) : null;
-    const bad = earlier !== null ? null : await prepare(row, reused);
-    if (bad) return bad;
+    for (let first = true;; first = false) {
+      const row = await waitReady(env, id, until);
+      if ("pending" in row) return `the review workspace: ${row.pending}`;
+      if ("lost" in row) return `the review workspace: ${row.lost}`;
+      if (first) earlier = reused ? await openCall(db, row) : null;
+      if (earlier !== null) break;
+      const done = await prepare(row, reused && !reseeded).then((bad) => ({ bad }), (e: unknown) => ({ error: e }));
+      if ("error" in done && isHalt(done.error)) throw done.error;
+      // A pod taken away while the tree was made ready (preempted for a CI runner, or its node gone) parks the workspace before
+      // any call is bound to it: the review resumes it and makes it ready again, within the same deadline, else runs read-only.
+      const cur = await getWorkspace(db, id);
+      if (cur?.state === "ready" && cur.pod === row.pod) {
+        if ("error" in done) throw done.error;
+        if (done.bad) return done.bad;
+        break;
+      }
+      const what = `the review workspace lost its pod while it was made ready${cur?.error ? ` (${scrub(cur.error)})` : cur ? ` (it is ${cur.state})` : ""}`;
+      if (Date.now() > until.all) return what;
+      log(`  ${ref}: ${what}; resuming it`);
+    }
     log(`  ${ref}: review in workspace ${id} at ${short(at)}${earlier !== null ? ` (call ${earlier} of the earlier run kept for adoption)` : reused ? " (reseeded)" : ""}`);
     return id;
   })().catch((e: unknown) => {

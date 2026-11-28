@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { StoppedError } from "../src/agents/call.ts";
 import { createEnv, updateEnv } from "../src/build/envs.ts";
 import type { CallDeps } from "../src/build/session-turns.ts";
-import { getWorkspace } from "../src/build/workspaces.ts";
+import { getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import { loadSessions } from "../src/fixsession/store.ts";
 import { setFixSessions } from "../src/fixsession/switch.ts";
 import { prStep, runStep } from "../src/fixsession/turn.ts";
@@ -84,6 +84,58 @@ test("a review with `review` on runs in the PR's workspace and stores its verdic
   assert.deepEqual(await verdict(2), [["take", 1]]);
   assert.ok(log.some((l) => /app#2: read-only review: .*no kubernetes environment is enabled/.test(l)));
   w.close();
+});
+
+test("a review whose workspace pod is taken away while the tree is made ready resumes it and reviews in it", async () => {
+  const work = join(top, "lost");
+  mkdirSync(join(work, "src"), { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: work, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(work, "src/lib.rs"), "pub fn a() -> u8 { 1 }\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "one");
+  const head = git("rev-parse", "HEAD");
+  const fixups = process.env.AUTOCRAFT_FIXUP_DIR;
+  process.env.AUTOCRAFT_FIXUP_DIR = join(top, "lost-fixups");
+  execFileSync("git", ["clone", "-q", "--bare", work, join(top, "lost-fixups/app")]);
+  try {
+    const w = await (await (await world()).repo()).pr(1, { head });
+    const db = w.db;
+    await reportingTaskRunner(db);
+    await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 4, settings: { image: "autocraft:test" } }, "op");
+    await setFixSessions(db, { steps: ["review"], repos: null }, "op");
+    const pod = fixPod(db, { top: join(top, "lost-pods"), src: work, head, launch: true });
+    pod.model(() => ({}), take("app#1"));
+    // A read-only review would be answered here.
+    await w.models(() => JSON.stringify(take("app#1")));
+    // The pod is preempted the first time the documents are read, after the dependency fetch: the launcher parks the workspace.
+    let lost = false;
+    const docs = async () => {
+      if (!lost) {
+        lost = true;
+        const ws = await db.all(db.k.selectFrom("main.workspaces").select("id").where("owner", "like", "review %").where("state", "=", "ready"));
+        assert.equal(ws.length, 1);
+        assert.ok(await moveWorkspace(db, Number(ws[0]!.id), ["ready"], "parked", { pod: null, error: "The workspace pod disappeared (deleted, or its node went away)" }));
+      }
+      return { "AGENTS.txt": "Test with cargo test.\n" };
+    };
+    const deps: OpusDeps = {
+      fetchDiff: async () => ({ ok: true, text: DIFF }), fetchDelta: async () => ({ ok: false, tooLarge: false, error: "unused" }), model: "opus", maxChars: 120_000,
+      workspace: { env: () => ({ api: pod.api, pollMs: 20 }), calls: pod.deps.calls, docs },
+    };
+    const log: string[] = [];
+    await runOpusReview(db, { repo: "app", number: 1 }, (l) => log.push(l), deps);
+    assert.ok(lost);
+    const call = pod.queued[0];
+    assert.ok(call, `the review was queued as a workspace call: ${log.join(" / ")}`);
+    assert.equal(readFileSync(join(pod.root(call.workspaceId), "repo-docs/AGENTS.txt"), "utf8"), "Test with cargo test.\n", "the resumed workspace got its documents");
+    assert.ok(log.some((l) => /app#1: the review workspace lost its pod while it was made ready .*; resuming it/.test(l)));
+    assert.ok(!log.some((l) => /read-only review/.test(l)));
+    assert.deepEqual((await w.rows("SELECT verdict, sure FROM opus_reviews WHERE number = ?", 1)).map((r) => [r.verdict, r.sure]), [["take", 1]]);
+    w.close();
+  } finally {
+    process.env.AUTOCRAFT_FIXUP_DIR = fixups;
+  }
 });
 
 test("a fix step resumed after a halt redoes its turn on a tree reseeded since the turn was queued", async () => {
