@@ -922,9 +922,10 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
     actions.push(act("verify", f.head, { bucket: f.verifyUnavailable ? "unavailable" : "plan" }));
   }
 
-  // Approve the CI runs GitHub holds for a fork PR's reviewed head (a merge entry's head).
-  if (!held && qHead && (mx || (r && takeReview && r.head === f.head)) && f.checksHere && f.checksOpen && f.runs
-    && (f.runs.reread || (f.runs.crossRepo && f.runs.approvable > 0))) actions.push(act("approve-ci", qHead));
+  // Approve the CI runs GitHub holds for a fork PR's reviewed head (a merge entry's head); on a PR a person started, approved or commanded, at its head, reviewed or not.
+  const approveHead = mx || (r && takeReview && r.head === f.head) ? qHead : personWork(f) ? f.head : null;
+  if (!held && approveHead && f.checksHere && f.checksOpen && f.runs
+    && (f.runs.reread || (f.runs.crossRepo && f.runs.approvable > 0))) actions.push(act("approve-ci", approveHead));
 
   // Fix-up of a take-fix review's fixes, or of the pre-merge review's defect fixes.
   const fx = fixupOf(f);
