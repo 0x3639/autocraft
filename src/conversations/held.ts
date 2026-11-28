@@ -169,7 +169,7 @@ export async function fileHeldFollowups(db: Db, repo: string, deps: HeldDeps = {
       if (!(e instanceof IssueError) || !e.clear) { s.unknown++; break; }
       // The write pacing, a rate limit of GitHub's or a failure before the request: nothing was made and no try is counted. The job fails; the failure backoff ignores the pacing's message, so the next pass runs it again.
       if (e.later) {
-        await markHeld(db, [{ id: h.id, from: "filing", set: { state: "held", attempts: h.attempts } }]);
+        await markHeld(db, [{ id: h.id, from: "filing", set: { state: "held", attempts: h.attempts, updated_at: h.updated_at } }]);
         s.paced = reason;
         break;
       }
