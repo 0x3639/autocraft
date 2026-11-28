@@ -3,11 +3,11 @@
 // maintainers also see override notes. The access list and every write here
 // are for operators. The server has already checked the Origin, the CSRF
 // header and the body size on POSTs.
-import { filtered, isHiddenRepo, listAuditPage, loadStepApprovals, loadTrackedRepos, setPipelineFlags, type HiddenRepos } from "../../data/control/index.ts";
+import { filtered, isHiddenRepo, listAuditPage, loadTrackedRepos, setPipelineFlags, type HiddenRepos } from "../../data/control/index.ts";
 import { endSessionById, listSessions, loadOverrides } from "../../data/access/index.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import type {
-  AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, Tier, TrackedRepo, WhitelistRule,
+  AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, Tier, TrackedRepo, WhitelistRule,
 } from "../../../web/src/api/types.ts";
 import { AccessError, addLogin, getAccess, isRole, LOGIN, listAccess, removeLogin, ROLES, setRole } from "../../access.ts";
 import { setApproval } from "../../labels/approval.ts";
@@ -31,7 +31,6 @@ import { dropSessionTokens } from "../server/user-tokens.ts";
 import { endTokens, listAllTokens, revokeAnyToken } from "../mcp/tokens.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
-import type { Step } from "../../data/control/types.ts";
 import { hiddenRepos, visibleRepos } from "./visible.ts";
 import { canSeeInternals } from "./staff.ts";
 import type { Db } from "../../db/index.ts";
@@ -280,24 +279,18 @@ export async function allRepos(db: Db, req: Req): Promise<TrackedRepo[]> {
 /** Every known repo, or the named one, with its settings: one wave whatever the number of repos (and one before it for the tracked names outside a read request, which shares them). */
 async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]> {
   const tracked = [...(await loadTrackedRepos(db, only === undefined ? undefined : [only])).keys()];
-  const [rows, approvals, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
-    listAll(db), loadStepApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
+  const [rows, plans, optional, seen, shown, switches] = await db.together(() => Promise.all([
+    listAll(db), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
   ]));
   return await Promise.all(rows.filter((r) => only === undefined || r.name === only).map(async (r): Promise<TrackedRepo> => {
     const t = !!r.tracked;
-    const of = approvals.get(r.name) ?? {};
-    const approval = (step: Step): RepoApproval | null => t ? { approved: !!of[step], approvedBy: of[step]?.by ?? null, approvedAt: of[step]?.at ?? null } : null;
     const c = countPlan(plans.get(r.name) ?? []);
-    const labels = approval("labels");
-    const canSwitch = t && await maySwitch(req, r.name);
     return {
       name: r.name, owner: r.owner, tracked: t, openPrs: r.open_prs, openIssues: r.open_issues, mirrored: r.rows, syncedAt: r.synced_at,
-      labels: labels && { ...labels, toAdd: c.toAdd, skipped: c.already + c.unsettled, conflicts: c.conflicts },
-      merging: approval("merge"), pushing: approval("push"), commenting: approval("comment"), fixing: approval("fixissue"), mainFixing: approval("mainfix"), ciApproving: approval("ci"), statusComments: approval("prstatus"),
+      labels: t ? { toAdd: c.toAdd, skipped: c.already + c.unsettled, conflicts: c.conflicts } : null,
       optionalChecks: t ? optional(r.name) : [], seenChecks: t ? seen.get(r.name) ?? [] : [],
-      pipeline: t && !!r.pipeline,
-      canSwitch,
-      canManage: canSwitch,
+      on: t && !!r.pipeline,
+      canManage: t && await maySwitch(req, r.name),
       buildFeatures: t ? shown.map((feature) => ({ feature, on: switches(feature, r.name) })) : [],
     };
   }));

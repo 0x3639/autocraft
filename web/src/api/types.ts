@@ -556,22 +556,24 @@ export interface OverrideInput {
 }
 
 /** The Label stage for one repo: approval and what the plan holds. */
-export interface RepoApproval {
-  approved: boolean;
-  approvedBy: string | null;
-  approvedAt: string | null;
-}
-
 export interface RepoLabels {
-  approved: boolean;
-  approvedBy: string | null;
-  approvedAt: string | null;
   /** open items that would get labels */
   toAdd: number;
   /** open items with nothing to add: already labelled or not settled */
   skipped: number;
   /** open items with a different type label set by a person */
   conflicts: number;
+}
+
+/** GET/POST /api/repos/:repo/switch. Off: AutoCraft syncs and reads the repo, with no GitHub writes or model calls; on: everything. */
+export interface RepoSwitch {
+  repo: string;
+  on: boolean;
+  /** Who flipped it last, and when; null when nobody has. */
+  by: string | null;
+  at: string | null;
+  /** The reader may flip it: an operator, or a maintainer with write access to the repo. */
+  mayFlip: boolean;
 }
 
 export interface TrackedRepo {
@@ -586,29 +588,13 @@ export interface TrackedRepo {
   syncedAt: string | null;
   /** null for repos that are not tracked */
   labels: RepoLabels | null;
-  /** Whether the pipeline may merge pull requests here; null for repos that are not tracked */
-  merging: RepoApproval | null;
-  /** Whether the Fix-up step may push to contributor branches here; null for repos that are not tracked */
-  pushing: RepoApproval | null;
-  /** Whether the Act step may comment on and close items here; null for repos that are not tracked */
-  commenting: RepoApproval | null;
-  /** Fix issues: pushes to the pipeline's fork and opens PRs and comments for issue fixes. */
-  fixing: RepoApproval | null;
-  /** Fix red main: reruns flaky failed jobs on a red default branch and opens an issue on an operator's answer. */
-  mainFixing: RepoApproval | null;
-  /** CI runs: approves the runs GitHub holds for reviewed outside pull requests. */
-  ciApproving: RepoApproval | null;
-  /** PR status comments: one status comment per pull request, edited in place. */
-  statusComments: RepoApproval | null;
   /** Checks whose failure does not stop a merge or turn main red; set by operators. Empty for repos that are not tracked. */
   optionalChecks: string[];
   /** Check names seen on the repo's recent PRs and default-branch heads. */
   seenChecks: string[];
-  /** Whether the pipeline stages run on this repo; off means sync only. False for repos that are not tracked. */
-  pipeline: boolean;
-  /** Whether the viewer may switch this repo's pipeline: an operator, or a maintainer with write access to the repo. */
-  canSwitch: boolean;
-  /** The caller may change the repo's GitHub-write approvals, optional checks and build features (the same rule as canSwitch). */
+  /** The repo's switch (RepoSwitch); false for repos that are not tracked. */
+  on: boolean;
+  /** The caller may change the repo's switch, optional checks and build features: an operator, or a maintainer with write access to the repo. */
   canManage: boolean;
   /** The build features shown for the repo, each with its switch; empty for repos that are not tracked. */
   buildFeatures: RepoBuildFeature[];
@@ -2784,7 +2770,8 @@ export interface MaintainRunnerLine {
 /** One tracked repo on the Repos page: its counts, whether automatic work is on, and the breakers that paused a step. */
 export interface MaintainRepo {
   name: RepoName;
-  automatic: boolean;
+  /** The repo's switch (RepoSwitch). */
+  on: boolean;
   /** The reader runs the repo: an operator, or a maintainer with write access. */
   canRun: boolean;
   open: number;

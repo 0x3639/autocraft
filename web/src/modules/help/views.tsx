@@ -387,7 +387,7 @@ function flows(): { title: string; note?: string; rows: FlowRow[] }[] {
     },
     {
       title: t("Automatic, for everything new"),
-      note: t("Only small and medium bug fixes and infra changes from contributors with a good merge history, in repos where automatic work is on. Everything else waits for a maintainer's command."),
+      note: t("Only small and medium bug fixes and infra changes from contributors with a good merge history, in repos that are on. Everything else waits for a maintainer's command."),
       rows: [
         { text: t("Classify: kind, size, duplicates, priority") },
         { text: t("Review, and fix if needed") },
@@ -477,7 +477,7 @@ function Examples() {
 function Roles() {
   const rows: [string, string[]][] = [
     [t("Viewer"), [t("Reads items, Work queue, Stats, Prompts, Environments, Repos and Scans, without security findings."), t("Sends no commands.")]],
-    [t("Maintainer (write access on the repo)"), [t("Starts, answers, approves the merge, holds, resumes and closes any item in that repo."), t("Turns the repo's automatic handling on or off, resumes paused steps and releases outside authors' items."), t("Starts security scans with a spend cap and sees their findings."), t("Connects a Task Runner.")]],
+    [t("Maintainer (write access on the repo)"), [t("Starts, answers, approves the merge, holds, resumes and closes any item in that repo."), t("Turns the repo on or off, resumes paused steps and releases outside authors' items."), t("Starts security scans with a spend cap and sees their findings."), t("Connects a Task Runner.")]],
     [t("Operator"), [t("Everything a maintainer can, on every repo where they have write access."), t("Admin: users and access, accounts, inference, GitHub App, Discord, limits, health, sweeps, audit log.")]],
     [t("Outside contributor"), [t("Sees the status of their own issues and pull requests.")]],
   ];

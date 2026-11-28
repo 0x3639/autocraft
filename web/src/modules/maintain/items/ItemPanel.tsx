@@ -6,7 +6,7 @@ import { XIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useApi, useQuery } from "../../../api/client";
 import type { ViewProps } from "../../../registry/types";
-import { useItemChat, useItemPage } from "../../../lib/hooks";
+import { useItemChat, useItemPage, useRepoSwitch } from "../../../lib/hooks";
 import { itemPath } from "../../../lib/links";
 import { itemChatStatus } from "../../../lib/status";
 import { usePref } from "../../../shell/layoutStorage";
@@ -14,6 +14,7 @@ import { GithubButton } from "../../../ui/atoms/GithubButton";
 import { ItemIcon } from "../../../ui/atoms/ItemIcon";
 import { Pending } from "../../../ui/atoms/Pending";
 import { ItemStatusLine } from "../../../ui/molecules/chat/ItemStatusLine";
+import { RepoOffBadge } from "../../../ui/molecules/RepoOnOff";
 import { Tabs } from "../../../ui/molecules/Tabs";
 import { GithubSide } from "../../../ui/organisms/GithubSide";
 import { ItemChatPane } from "../../../ui/organisms/ItemChatPane";
@@ -46,6 +47,7 @@ function OpenItem({ repo, number, login, onClose }: { repo: string; number: numb
   const { data: m, error: mError } = useQuery(`maintain-item:${repo}#${number}`, (a) => a.maintainItem.get(repo, number));
   const { data: d, error } = useItemPage(repo, number);
   const chat = useItemChat(repo, number);
+  const off = useRepoSwitch(repo).data?.on === false;
   const [saved, setTab] = usePref<Tab>(login, "items:panel-tab", "autocraft");
   const tab = TABS.includes(saved) ? saved : "autocraft";
   const heading = useRef<HTMLHeadingElement>(null);
@@ -80,6 +82,7 @@ function OpenItem({ repo, number, login, onClose }: { repo: string; number: numb
           <span className="code min-w-0 flex-1 truncate text-sm text-ink/70" title={ref}>
             {ref}
           </span>
+          {off && <RepoOffBadge repo={repo} />}
           <GithubButton href={d.github.url} label={t("Open {item} on GitHub", { item: ref })} className="my-0" />
           <button
             type="button"

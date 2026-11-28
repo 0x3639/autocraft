@@ -87,6 +87,7 @@ import type {
   SearchHit,
   SimilarHit,
   TrackedRepo,
+  RepoSwitch,
   FindingAction,
   FindingView,
   ScanDetail,
@@ -179,13 +180,13 @@ export interface Api {
      * names. `asked`: the `asked` of the rows shown, by repo#number.
      */
     command(text: string, opts?: { items?: string[]; asked?: Record<string, string> }): Promise<MaintainCommandResult>;
-    /** Repos: every tracked repo the reader may see with its counts, Automatic state and paused steps. */
+    /** Repos: every tracked repo the reader may see with its counts, switch and paused steps. */
     repos(): Promise<MaintainRepo[]>;
     /** Per visible repo, the started items that wait for an answer; repos with none are left out. */
     /** Open questions addressed to the reader. */
     asked(): Promise<{ count: number }>;
     /** A registered workflow control (resume a breaker, switch Automatic); answers with the line every surface shows. */
-    control(input: { control: "resume-breaker"; key: string } | { control: "set-automatic"; repo: RepoName; on: boolean }): Promise<{ ok: boolean; line: string }>;
+    control(input: { control: "resume-breaker"; key: string }): Promise<{ ok: boolean; line: string }>;
   };
   /** The item page: the item's workflow read, its command box and its controls. */
   maintainItem: {
@@ -236,29 +237,17 @@ export interface Api {
     finding(repo: RepoName, number: number): Promise<FindingView>;
     act(repo: RepoName, number: number, action: FindingAction, reason?: string): Promise<FindingView>;
   };
+  /** A tracked repo's one switch; everyone reads it, operators and maintainers with write access flip it. */
+  repoSwitch: {
+    get(repo: RepoName): Promise<RepoSwitch>;
+    set(repo: RepoName, on: boolean): Promise<RepoSwitch>;
+  };
   /** Operator only: every org repo and whether it is tracked. */
   repoAdmin: {
     list(): Promise<TrackedRepo[]>;
     track(name: RepoName): Promise<TrackedRepo[]>;
     untrack(name: RepoName): Promise<TrackedRepo[]>;
-    /** Lets the Label stage write labels to this repo on GitHub, or stops it. */
-    approveLabels(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the pipeline merge pull requests in this repo, or stops it. */
-    approveMerging(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the Fix-up step push commits to contributor branches here, or stops it. */
-    approvePushing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the Act step comment on and close items here, or stops it. */
-    approveCommenting(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the Implement step push implementations, open pull requests and comment on issues here, or stops it. */
-    approveFixing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    approveStatusComments(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the Fix red main step rerun failed jobs on a red default branch here and open an issue on an operator's answer, or stops it. */
-    approveMainFixing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
-    /** Lets the CI-approve step approve the CI runs GitHub holds for reviewed outside pull requests here, or stops it. */
-    approveCiRuns(name: RepoName, approved: boolean): Promise<TrackedRepo>;
     setOptionalCheck(name: RepoName, check: string, on: boolean): Promise<TrackedRepo>;
-    /** Switches the pipeline stages on or off for this repo (off: sync only). */
-    setPipeline(name: RepoName, on: boolean): Promise<TrackedRepo>;
     /** Switches one build feature for this repo. */
     setBuildFeature(name: RepoName, feature: BuildFeatureName, on: boolean): Promise<TrackedRepo>;
   };

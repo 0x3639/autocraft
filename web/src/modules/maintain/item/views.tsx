@@ -18,7 +18,7 @@ import { t, tk } from "../../../../../src/i18n/index.ts";
 import { useApi, useQuery } from "../../../api/client";
 import type { ItemChatState } from "../../../api/types";
 import type { ItemKind, ItemPageData, ItemState, MaintainItem } from "../../../api/types";
-import { useItemChat, useItemPage } from "../../../lib/hooks";
+import { useItemChat, useItemPage, useRepoSwitch } from "../../../lib/hooks";
 import { itemChatStatus } from "../../../lib/status";
 import type { ViewProps } from "../../../registry/types";
 import { useIsPhone } from "../../../shell/useMedia";
@@ -27,6 +27,7 @@ import { GithubLinkButton } from "../../../ui/atoms/GithubButton";
 import { Pending } from "../../../ui/atoms/Pending";
 import { cn } from "../../../ui/cn";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
+import { RepoOffBadge } from "../../../ui/molecules/RepoOnOff";
 import { ItemStatusLine } from "../../../ui/molecules/chat/ItemStatusLine";
 import { GithubSide } from "../../../ui/organisms/GithubSide";
 import { ItemChatPane } from "../../../ui/organisms/ItemChatPane";
@@ -197,6 +198,7 @@ function Header({ m, d, status, state, next, onDuplicates, toggle }: { m: Mainta
   const weight = m.status?.live ? m.status.weight : null;
   const [KindIcon, tone, kindLabel] = KIND_STATE[d.kind][d.state];
   const worst = [...m.security].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])[0];
+  const off = useRepoSwitch(d.repo).data?.on === false;
   return (
     <header className="shrink-0 border-b border-line bg-panel">
       <div className="mx-auto w-full max-w-[784px] px-4 pb-2.5 pt-1 md:px-8 md:pb-4 md:pt-3">
@@ -213,6 +215,7 @@ function Header({ m, d, status, state, next, onDuplicates, toggle }: { m: Mainta
                 {t(kindLabel)}
               </Badge>
             </span>
+            {off && <RepoOffBadge repo={d.repo} className={HIT} />}
             {weight && <Badge tone={weight === "urgent" ? "bad" : weight === "low" ? "neutral" : "warn"}>{weight}</Badge>}
             {m.duplicates.length > 0 && (
               <button type="button" onClick={onDuplicates} className={HIT}>
