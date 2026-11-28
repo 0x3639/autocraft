@@ -252,6 +252,23 @@ async function workflowChecks({ f }: CheckCtx): Promise<Check[]> {
   }) satisfies Check);
 }
 
+/**
+ * One check for the stall guard (src/workflow/stall-guard.ts): the live workflows and merge batches that no job, call or build moves and
+ * that wait for nothing known, also after a fresh re-plan. Each is a bug: it fails, with the count and the oldest.
+ */
+async function stallCheck({ f }: CheckCtx): Promise<Check[]> {
+  const list = f.stalls.filter((s) => s.stalledAt !== null);
+  if (!list.length) return [ok("stalls", "/pipeline", { count: 0 })];
+  const oldest = [...list].sort((a, b) => a.since.localeCompare(b.since))[0]!;
+  const name = oldest.kind === "batch" ? `merge batch #${oldest.batchId} of ${oldest.repo}` : `${oldest.repo}#${oldest.number}`;
+  const to = oldest.kind === "item" && oldest.number !== null ? itemsListPath([{ repo: oldest.repo, number: oldest.number }]) : "/pipeline";
+  return [{
+    id: "stalls", state: "fail", count: list.length, since: oldest.since, to,
+    text: `${list.length} stalled (no step can run and nothing they wait for is known); the oldest is ${name}, since ${oldest.since.slice(11, 16)} UTC`,
+    brief: "Some items are stalled",
+  }];
+}
+
 /** Rows read per pass: the jobs table is large, so only the newest ids are looked at. */
 const STEP_WINDOW = 20_000;
 const STEP_DAYS = 7;
@@ -495,7 +512,7 @@ async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Chec
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stepStalledChecks, livenessCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

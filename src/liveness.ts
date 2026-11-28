@@ -23,7 +23,7 @@ export type ItemFlags = { question: boolean; started: boolean };
 const PARKED_STATES: ReadonlySet<string> = new Set(["backlog", "held-backlog", "draft", "out-of-scope", "not-started"]);
 const PARKED_WAITS: ReadonlySet<WaitCode> = new Set(["repo-approval", "ended", "open-request"]);
 /** Waits on a pipeline step that has no action due: nothing is working on them. */
-const INTERNAL_WAITS: ReadonlySet<WaitCode> = new Set(["triage"]);
+const INTERNAL_WAITS: ReadonlySet<WaitCode> = new Set(["triage", "no-step"]);
 
 export type Verdict = { live: true; cause: LiveCause } | { live: false; cause: StuckCause };
 

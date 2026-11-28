@@ -6,7 +6,7 @@ import { isWork, unassignActions } from "./assignment.ts";
 import { IMPLEMENT_START_RETRIES, issueReviewDueAt } from "./backoff.ts";
 import { permitted } from "./authority.ts";
 import type { WaitCode } from "./codes.ts";
-import { BOX_IDENTITY_WAIT, decidePr, implementOffWait, notStarted, ownRetryWait, refusedWait, standingWait, TELLS, waitFields, type Wait } from "./decide.ts";
+import { BOX_IDENTITY_WAIT, decidePr, implementOffWait, notStarted, ownRetryWait, refusedWait, standingWait, TELLS, waitFields, waitOrNoStep, type Wait } from "./decide.ts";
 import { REFEREE_RETRY_MS, alreadyLabeled, isScope, labelsToAdd } from "./item-rules.ts";
 import { unsentAsk } from "./rules.ts";
 import type { Action, ItemFacts, ItemPlan, ItemState, ItemView, PassFacts, PrFacts } from "./plan.ts";
@@ -114,7 +114,7 @@ export function itemState(f: ItemFacts): ItemState {
 
 const WAITS: Partial<Record<ItemState, Wait>> = {
   "held-backlog": system("ended", "a Backlog hold"), "referee-due": system("triage", "the label referee"),
-  "waiting-haiku": system("triage", "Haiku's second opinion"),
+  "waiting-haiku": system("triage", "Haiku's second opinion"), unclassified: system("triage", "its classification"),
 };
 
 /** The item has no priority row at its current text hash; the prioritize step asks it unless a classify request does. */
@@ -183,7 +183,8 @@ export function decideItem(f: ItemFacts): ItemPlan {
     if (f.openPr?.closes) wait = system("open-pr", openPrWait(f.openPr.number));
     else if (state === "classified") wait = system("open-request", TRIAGE_WAIT);
   }
-  return { repo: f.repo, number: f.number, kind: f.kind, state, actions: due, ...waitFields(wait ?? refusedWait(due)) };
+  // An item a live workflow works on is never left with no step and no wait.
+  return { repo: f.repo, number: f.number, kind: f.kind, state, actions: due, ...waitFields(waitOrNoStep(wait ?? refusedWait(due), due, f.kind === "issue" && f.open && f.inScope && f.workflow?.state === "running")) };
 }
 
 /** The Work page's next-step text (rank/next.ts nextStepOf), from the item's state and, for a PR, the facts of its review-to-merge path. */

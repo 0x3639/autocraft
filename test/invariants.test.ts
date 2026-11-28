@@ -19,6 +19,8 @@ import { randomItem } from "./random-item.ts";
 
 const CASES = Number(process.env.INVARIANT_CASES ?? 4000);
 
+/** The plan names what it waits for: a wait that is not the no-step marker (src/core/decide.ts NO_STEP), which is a dead end. */
+const waits = (p: Pick<Plan, "wait" | "waitCode">): boolean => p.wait !== null && p.waitCode !== "no-step";
 const has = (p: Plan, kind: string, pred: (a: Action) => boolean = () => true) => p.actions.filter((a) => a.kind === kind && pred(a));
 const label = (a: Action) => a.kind + (a.params?.bucket ? `:${String(a.params.bucket)}` : "") + (a.params?.source ? `/${String(a.params.source)}` : "");
 /** An action that pushes a commit to the PR's branch. */
@@ -101,7 +103,7 @@ function safety({ w, f, p }: Case): Violation[] {
   // An unsure head merges only when a PR approved for merge was handed over at it.
   if (f.review?.unsure && !mergeEntry && merges.length) need("unsure", f.handOver && w.workflow?.approvedBy, "merge on an unsure head that nobody handed over");
   // A merge entry whose head holds a push of ours that a model has to read gets that review, unless something names what it waits for.
-  if (f.reviewOwed && f.ghState === "OPEN" && f.inScope && !f.draft && !f.pushedOff && !(f.review && f.review.head === f.head)) need("owed-review", has(p, "review").length || has(p, "carry").length || p.wait !== null, "nothing plans the review our push owes");
+  if (f.reviewOwed && f.ghState === "OPEN" && f.inScope && !f.draft && !f.pushedOff && !(f.review && f.review.head === f.head)) need("owed-review", has(p, "review").length || has(p, "carry").length || waits(p), "nothing plans the review our push owes");
   if (merges.length) {
     if (w.workflow) need("unapproved", w.workflow.approvedBy && f.handOver, "merge of a started PR that nobody handed over");
     if (!mergeEntry) need("reviewed", f.review && f.review.head === f.head && (f.review.verdict === "take" || f.review.verdict === "take-fix"), "merge without a take review of the head");
@@ -130,11 +132,11 @@ function safety({ w, f, p }: Case): Violation[] {
   // were found at the review's head; a head that moved past it is read first (a review, or the carry of our checked pushes).
   if (f.operator?.premerge && premergeFix(f) === "fix" && f.ci === "success" && f.mergeable === "MERGEABLE" && !f.pushedOff) {
     const readsHead = !!f.review && f.review.head !== f.head && (has(p, "review").length > 0 || has(p, "carry").length > 0);
-    need("premerge-fix", p.wait !== null || has(p, "fixup").length || has(p, "verify").length || readsHead || f.operator.fix || f.draft || !f.review || f.review.stale, "a pre-merge fix-up that can be made is not planned");
+    need("premerge-fix", waits(p) || has(p, "fixup").length || has(p, "verify").length || readsHead || f.operator.fix || f.draft || !f.review || f.review.stale, "a pre-merge fix-up that can be made is not planned");
   }
   // A refused merge of a started PR is never all there is: something says what it waits for.
   if (w.workflow) for (const a of merges) if (runs(a) === false && f.pipelineOn && !f.tripped?.merge && !named(f, a)) {
-    need("refused-merge", p.wait !== null || f.operator?.hold, `a merge its gate refuses (${gates(f, wantOf(a), "pipeline")}) with no wait and no leg at work`);
+    need("refused-merge", waits(p) || f.operator?.hold, `a merge its gate refuses (${gates(f, wantOf(a), "pipeline")}) with no wait and no leg at work`);
   }
   return out;
 }
@@ -182,8 +184,8 @@ async function progress(c: Case): Promise<Violation[]> {
   const out: Violation[] = [];
   for (const a of p.actions) if (isWork(a) && gates(f, wantOf(a), "pipeline") === null && !await taken({ f, p: { ...p, actions: [a] } })) out.push({ rule: "untaken", detail: `no lane takes ${label(a)}` });
   if (await taken(c)) return out;
-  if (p.wait === null) return p.actions.some((a) => isWork(a) && named(f, a)) ? out : [...out, { rule: "dead-end", detail: `state ${p.state}, actions [${p.actions.map(label).join(", ")}], no lane takes one and nothing is waited for` }];
-  const ends = p.waitKind === "system" ? OWN_WAITS[p.wait] : undefined;
+  if (!waits(p)) return p.actions.some((a) => isWork(a) && named(f, a)) ? out : [...out, { rule: "dead-end", detail: `state ${p.state}, actions [${p.actions.map(label).join(", ")}], no lane takes one and nothing is waited for` }];
+  const ends = p.waitKind === "system" && p.wait !== null ? OWN_WAITS[p.wait] : undefined;
   return ends && !ends(c) ? [...out, { rule: "false-wait", detail: `waits for ${p.wait}, which nothing is working on` }] : out;
 }
 
@@ -222,14 +224,6 @@ const EXCEPTIONS: Exception[] = [
   {
     id: "pipeline-off", rules: ["dead-end"], why: "The plan shows what would run with the pipeline on.",
     covers: (c) => refusedFor(c, /^The pipeline is off$/), example: greenRows({ pipelineOn: false }),
-  },
-  {
-    id: "request-window", rules: ["dead-end", "false-wait"], why: "A fix-up request that cannot run (any more) holds the fix-ups of the reviews back until the next leg pass ends the request (endStaleRequests).",
-    covers: ({ f, p }) => !!f.operator?.fix && !p.actions.some((a) => a.params?.source === "operator"), example: greenRows({ request: { from: "c0", by: "noor", id: 41 }, pushable: false, legs: [], review: reviewed("take-fix"), workflow: startedAs("fixup", { approvedBy: null }) }),
-  },
-  {
-    id: "opus-close", rules: ["dead-end"], why: "A review that says close plans no wait: the workflow asks for a started PR, and an unstarted one waits for someone to pick it up.",
-    covers: ({ p }) => p.state === "opus-close", example: greenRows({ workflow: null, legs: [], review: reviewed("close") }),
   },
 ];
 
@@ -273,5 +267,17 @@ test("the plan of an item never plans a forbidden write", () => {
     try { checkItem(item); } catch (e) {
       throw new Error(`INVARIANT_SEED=${seed} case ${i}: ${(e as Error).message}\n${JSON.stringify(item)}`, { cause: e });
     }
+  }
+});
+
+test("the plan of an issue a live workflow works on always names its step or what it waits for", () => {
+  const seed = process.env.INVARIANT_SEED ? Number(process.env.INVARIANT_SEED) : (Date.now() & 0x7fffffff);
+  const x = rnd(prng(seed));
+  for (let i = 0; i < CASES; i++) {
+    const item = randomItem(x);
+    const f: ItemFacts = { ...item, kind: "issue", workflow: { entry: x.pick(["implement", "implement", "review"] as const), state: "running", approved: x.bool(), startedBy: "maint", startedAt: "2026-11-04T08:00:00.000Z", own: true } };
+    if (!f.open || !f.inScope) continue;
+    const p = decideItem(f);
+    assert.ok(waits(p) || p.actions.some((a) => isWork(a) && a.permission?.ok), `INVARIANT_SEED=${seed} case ${i}: state ${p.state}, actions [${p.actions.map(label).join(", ")}], no wait\n${JSON.stringify(f)}`);
   }
 });

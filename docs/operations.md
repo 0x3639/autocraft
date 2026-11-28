@@ -589,6 +589,18 @@ To run it as a systemd user service, fill in the placeholders of `deploy/craft-r
 
 From a shell: `autocraft-server pipeline on [--if-draining]|off|drain|status` flips the switch and `pipeline limit <step> --per-day N|none` sets a stage's daily limit (both recorded as `cli`). `autocraft-server runner steps` lists steps and their params, `runner enqueue <step> [--<param> <value> ...]` queues a job by hand for debugging (recorded as `cli`), `runner jobs [--state S]` lists jobs, `runner cancel <id>` cancels one.
 
+### Stall guard
+
+After every planner pass the runner checks each live workflow (state `running`) and each open merge batch for something that moves it: a queued or running job that names it (for a batch: its repo's `merge` or `checks` job), a queued or leased model call or a live build task about it, a job the pass proposed for it, or a named wait whose end AutoCraft re-checks (a person, the contributor, CI or GitHub, a Task Runner, a backoff with its time, a step held for a stated reason). A due action alone does not count. Code: `src/workflow/stall-guard.ts`.
+
+| Idle for | What happens |
+|---|---|
+| 2 passes in a row and 5 minutes | The runner logs it and re-plans from scratch: a full planner pass, with the job fingerprints of the item's repo dropped. |
+| A pass after the re-plan | The item or batch is stalled: one `stall` audit row with the plan facts and the last job that handled it; the item's status line reads "Stalled: no step can run and nothing it waits for is known (since hh:mm UTC)"; the `stalls` health check fails with the count and the oldest. |
+| Something moves it again | The stall clears by itself. |
+
+With the pipeline switch off nothing counts as stalled. `autocraft-server stalls` lists what is stalled, since when, the last thing that happened and the plan facts; `autocraft-server workflow status <repo>` shows each workflow's status line. A stall is a bug: the plan of a started item names a step or a wait by construction (`src/core/decide.ts` `NO_STEP`, checked by `test/invariants.test.ts`).
+
 ### Self-evaluation
 
 The hourly self-evaluation (step `eval`, [docs/pipeline.md](docs/pipeline.md#self-evaluation)) is off until an operator names the repo it reads and files on, normally the AutoCraft repository itself:

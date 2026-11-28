@@ -31,6 +31,11 @@ export async function loadBatches(db: Db, ids: number[]): Promise<Map<number, Ba
   return new Map(rows.map((r) => [r.id, toBatchView(r)]));
 }
 
+/** Every batch that is still being worked on (ACTIVE_BATCH), with members, oldest first. 1 statement. */
+export async function loadActiveBatches(db: Db): Promise<BatchView[]> {
+  return (await queryDb(db).all(batchViews(db).where("b.state", "in", ACTIVE_BATCH).orderBy("b.id"))).map(toBatchView);
+}
+
 /** One-key wrapper over `loadBatches`. */
 export async function getBatch(db: Db, id: number): Promise<BatchView | undefined> {
   return (await loadBatches(db, [id])).get(id);
@@ -111,8 +116,7 @@ export async function loadBatchesByTask(db: Db, taskIds: number[]): Promise<Map<
 
 /** Active batches that are open, or checking and past their retry wait, with member refs. */
 export async function loadBatchDue(db: Db, now: Date): Promise<BatchDue[]> {
-  const rows = (await queryDb(db).all(batchViews(db).where("b.state", "in", ACTIVE_BATCH).orderBy("b.id"))).map(toBatchView);
-  return rows.filter((b) => b.state === "open" || now.getTime() - Date.parse(b.updated_at) >= publishDelayMs(b.retries))
+  return (await loadActiveBatches(db)).filter((b) => b.state === "open" || now.getTime() - Date.parse(b.updated_at) >= publishDelayMs(b.retries))
     .map((b) => ({ repo: b.repo, id: b.id, memberRefs: b.members.map((m) => refOf(b.repo, m.number)) }));
 }
 

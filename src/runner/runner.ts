@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { dbEnv, dbLockName, dbTarget } from "../db/open.ts";
 import { advancePreapprovals, preapprovalInputs } from "../preapproval/index.ts";
 import { applyProposals, AUTOPILOT_USER, isEnabled, KEY_ENABLED, loadPlanDue, planDue, type Detected } from "./autopilot.ts";
+import { guardPass, type GuardState } from "../workflow/stall-guard.ts";
 import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
@@ -181,6 +182,10 @@ export class Runner {
   private readonly failedWorkflows = new Map<number, FailedCheck>();
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
+  /** The stall guard's entries between planner passes (src/workflow/stall-guard.ts); undefined until its first pass. */
+  private stallGuard: GuardState | undefined;
+  /** The stall guard wrote a re-plan: the planner passes again at once. */
+  private replanDue = false;
   private readonly planThread: OffThread;
   private readonly o: Required<Omit<RunnerOptions, "db" | "lockFile" | "detect" | "maxMin" | "graceMs" | "noProgressMin">> & { lockFile: string | null };
   private readonly detect: (nowMs: number) => Promise<Detected>;
@@ -440,6 +445,16 @@ export class Runner {
         this.planRetry = null;
         this.passed("autopilot");
       } catch (e) { this.planFault("autopilot", e); }
+      // With the switch off nothing is expected to move, so nothing counts as stalled.
+      if (found.stalls) {
+        try {
+          const on = await isEnabled(this.db);
+          const g = await guardPass(this.db, this.stallGuard, on ? found.stalls : { at: found.stalls.at, idle: [] }, this.o.log);
+          this.stallGuard = g.state;
+          if (g.replan) this.replanDue = true;
+          this.passed("stall guard");
+        } catch (e) { this.fault("stall guard", e); }
+      }
     }
     // What a part reads while nothing wrote since the wave.
     const wave = (): TickReads["wave"] => (read.stale ? null : read.wave);
@@ -466,7 +481,8 @@ export class Runner {
     try {
       const due = await planDue(this.db, read.at, wave()?.plan ?? undefined);
       this.passed("planner reads");
-      if (!due && (!this.planRetry || read.at < this.planRetry.at)) return;
+      if (!due && !this.replanDue && (!this.planRetry || read.at < this.planRetry.at)) return;
+      this.replanDue = false;
     } catch (e) {
       this.fault("planner reads", e);
       return;
