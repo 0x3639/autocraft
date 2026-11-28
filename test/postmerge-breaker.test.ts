@@ -6,7 +6,7 @@ import { loadTrips, tripStage } from "../src/data/control/index.ts";
 import { listWorkflows } from "../src/data/workflow/index.ts";
 import { liftPostmergeTrips } from "../src/postmerge/breaker.ts";
 import { CLASS_TRIES, classTryWaitMs, type BlockingJudge } from "../src/postmerge/classify.ts";
-import { queueFollowupFixes } from "../src/postmerge/fix-followups.ts";
+import { FOLLOWUP_STARTS_PER_PASS, queueFollowupFixes, setFollowupImplement } from "../src/postmerge/fix-followups.ts";
 import type { Finding } from "../src/postmerge/parse.ts";
 import { saveReview } from "../src/postmerge/review.ts";
 import type { BlockingClass } from "../src/premerge/types.ts";
@@ -86,4 +86,17 @@ test("a regression pauses nothing and its follow-up is implemented; security pau
   await followUp(db, "loss", at, true);
   await lift(db);
   assert.equal(await paused(db, "loss"), true, "a held trip lifts only by a person");
+});
+
+test("follow-up fixes start at most 3 a poll, and none while the setting is off", async () => {
+  const db = await connectDb(":memory:");
+  await db.run(db.k.insertInto("settings").values({ key: "pipeline_enabled", value: "1" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "1" })));
+  const at = "2026-01-01T01:00:00Z";
+  const repos = ["r1", "r2", "r3", "r4", "r5"];
+  for (const repo of repos) { await reviewed(db, repo, "regression", at); await followUp(db, repo, at, false); }
+  await setFollowupImplement(db, false, "op");
+  assert.deepEqual(await queueFollowupFixes(db), [], "switched off");
+  await setFollowupImplement(db, true, "op");
+  assert.equal((await queueFollowupFixes(db)).length, FOLLOWUP_STARTS_PER_PASS);
+  assert.equal((await queueFollowupFixes(db)).length, repos.length - FOLLOWUP_STARTS_PER_PASS, "the rest on the next poll");
 });
