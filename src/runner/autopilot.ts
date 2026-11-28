@@ -76,6 +76,8 @@ import { leaseTurnover } from "../remote/calls.ts";
 import { fixWorkspaceReading } from "../fixsession/workspace.ts";
 import type { Db } from "../db/index.ts";
 import { createHash } from "node:crypto";
+import { idleOf, loadStallReads, planSummary, type Idle, type StallInput } from "../workflow/stall-guard.ts";
+import { workflowFailuresOf, WORKFLOW_FAILURES_MARK } from "../data/jobs/index.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a release. */
 export const PLAN_EVERY_MS = 5 * 60_000;
@@ -1247,6 +1249,8 @@ export type Detected = {
   proposals: Proposal[]; logs: string[]; wakeAt?: number | null; status?: Record<string, string>;
   /** Milliseconds the pass spent: loading and deciding the Plans, the lanes, writing the Plan cache; and the cache rows written and deleted. */
   timing?: { loadMs: number; lanesMs: number; cacheMs: number; written: number; deleted: number; pass?: string };
+  /** The live workflows and merge batches nothing moved in the pass (src/workflow/stall-guard.ts), and the pass's time (ms). */
+  stalls?: { at: number; idle: Idle[] };
 };
 
 /** The fewest proposals one lane hands to apply: one per repo, in order, so that when the first is refused at enqueue (or the step is full at step_parallel) the next repo's goes in. */
@@ -1337,16 +1341,19 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
    * The job's `limit` (undefined when the step has none), or null when it cannot start now. With `lane`, the
    * input checks apply too: failure backoff and "nothing changed since a job that handled nothing".
    */
+  // Why gate() last held a job back, when that reason is a named wait (src/workflow/stall-guard.ts); null for "unchanged since a job that handled nothing".
+  let held: string | null = null;
   const gate = async (stepName: string, params: Params, lane?: Lane, poll = false, precheck = false, refs?: readonly ItemRef[]): Promise<{ limit?: number } | null> => {
+    held = null;
     const step = steps.get(stepName);
     if (!step) return null;
     const pending: Active[] = proposals.filter((p) => p.step === stepName).map((p) => ({ ...wantOf(p.step, p.params), id: 0, state: "proposed", number: typeof p.params.number === "number" ? p.params.number : null }));
     const repo0 = typeof params.repo === "string" ? params.repo : null;
-    if (await jobBlock(db, steps, wantOf(stepName, params), { extra: pending, precheck, untaken, active, cap })) return null;
+    if (await jobBlock(db, steps, wantOf(stepName, params), { extra: pending, precheck, untaken, active, cap })) { held = `${stepName}: no room for another job now`; return null; }
     const reason = await pausedWhy(stepName);
-    if (reason) { note(stepName, reason); return null; }
+    if (reason) { note(stepName, reason); held = `${stepName}: ${reason}`; return null; }
     const waits = repo0 === null ? null : await untaken({ step: stepName, repo: repo0, params, ...(refs ? { refs } : {}) });
-    if (waits !== null) { note(stepName, waits); return null; }
+    if (waits !== null) { note(stepName, waits); held = `${stepName}: ${waits}`; return null; }
     if (lane) {
       const repo = typeof params.repo === "string" ? params.repo : null;
       const fp = await fingerprintOf(db, lane, stepName, params, seqs, await prSig(params), await refsSig(refs));
@@ -1356,6 +1363,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         ctx.wake?.push(b.until);
         const where = repo === null ? "" : ` on ${pr === null ? repo : `${repo}#${pr}`}`;
         note(stepName, `failed ${b.failures} time${b.failures === 1 ? "" : "s"} in a row${where}; retry at ${hhmm(b.until)}`);
+        held = `${stepName}: retry at ${hhmm(b.until)}`;
         const key = `${stepName}:${repo ?? ""}:${b.until}`;
         if (!warned.has(key)) { warned.add(key); log(`autopilot: ${stepName}: failed ${b.failures} times in a row${where}; retry at ${hhmm(b.until)}`); }
         return null;
@@ -1365,10 +1373,11 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
       if (lane.minGapMs) {
         const last = await lastJobEnd(db, stepName, repo, AUTOPILOT_USER);
         const next = last ? Date.parse(last.endedAt) + lane.minGapMs : 0;
-        if (next > ms) { ctx.wake?.push(next); return null; }
+        if (next > ms) { ctx.wake?.push(next); held = `${stepName}: next at ${hhmm(next)}`; return null; }
       }
     }
     if (!limitLeft.has(stepName)) limitLeft.set(stepName, await jobLimit(db, step, ms, undefined, untaken));
+    if (!limitLeft.get(stepName)) held = `${stepName}: the daily limit is reached`;
     return limitLeft.get(stepName)!;
   };
 
@@ -1382,8 +1391,8 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   }
   // The lanes' reads and what the writes below compare with go out together. A read that fails here runs again by itself where it is used.
   const ahead = async <T>(p: Promise<T>): Promise<T | undefined> => { try { return await p; } catch { return undefined; } };
-  const [storedLanes, storedPlans, liveness] = await db.together(() => Promise.all([
-    opts.lanes ? undefined : ahead(loadLanes(db)), ahead(loadStoredPlans(db)), ahead(loadLivenessState(db)),
+  const [storedLanes, storedPlans, liveness, stallReads] = await db.together(() => Promise.all([
+    opts.lanes ? undefined : ahead(loadLanes(db)), ahead(loadStoredPlans(db)), ahead(loadLivenessState(db)), opts.lanes ? undefined : ahead(loadStallReads(db)),
     ...lanes.filter((l) => !closed.has(l.name) || (!opts.lanes && LANE_KINDS[l.name])).map(async (l) => {
       await Promise.all([ahead(detectOf(db, ctx, l)), closed.has(l.name) ? undefined : ahead(extraOf(db, l.extra))]);
     }),
@@ -1394,6 +1403,18 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     if (!lane.topScore) continue;
     try { tops.set(lane.name, await lane.topScore(db, ctx)); } catch (e) { log(`autopilot: ${lane.name}: ${(e as Error).message}`); }
   }
+  // What moves or holds each item in the pass, for the stall guard: the refs of the proposed jobs, and the named reasons jobs were held back.
+  const proposedRefs: StallInput["jobs"] = [], holds = new Map<string, string>();
+  const refsOfCandidate = (c: Candidate): string[] => {
+    const out = new Set<string>();
+    for (const x of [c, c.gate]) {
+      if (!x) continue;
+      for (const r of x.refs ?? []) out.add(`${r.repo}#${r.number}`);
+      if (typeof x.params.repo === "string" && typeof x.params.number === "number") out.add(`${x.params.repo}#${x.params.number}`);
+    }
+    return [...out];
+  };
+  const hold = (c: Candidate, why: string | null): void => { if (why) for (const r of refsOfCandidate(c)) if (!holds.has(r)) holds.set(r, why); };
   for (const lane of orderLanes(lanes, tops)) {
     try {
       if (closed.has(lane.name)) continue;
@@ -1404,16 +1425,17 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         // A job of a PR a person started or approved is proposed as soon as it is due. Item jobs have a budget of their own per pass,
         // so one pass does not queue a job for every due PR at once; ended jobs make the planner due, and the next pass adds more.
         const lanePr = c.gate?.params ?? c.params, item = lanePrOf(lanePr) !== null && !approvedLane(lanePr);
-        if (item && items >= ITEM_PROPOSALS_PER_LANE) continue;
+        if (item && items >= ITEM_PROPOSALS_PER_LANE) { hold(c, `${c.step}: more jobs than one pass queues; the next pass queues more`); continue; }
         const scope = scopeOf(c.scope ?? lane.scope ?? "work");
         const outside = [c, c.gate].find((x) => x && typeof x.params.repo === "string" && !scope.has(x.params.repo));
-        if (outside) { note(outside.step, "outside the pipeline scope"); continue; }
-        if (c.gate && !await gate(c.gate.step, c.gate.params, lane, c.gate.poll, false, c.gate.refs)) continue;
+        if (outside) { note(outside.step, "outside the pipeline scope"); hold(c, "outside the pipeline scope"); continue; }
+        if (c.gate && !await gate(c.gate.step, c.gate.params, lane, c.gate.poll, false, c.gate.refs)) { hold(c, held); continue; }
         const g = await gate(c.step, c.params, lane, c.poll, false, c.refs);
-        if (!g) continue;
+        if (!g) { hold(c, held); continue; }
         // A lane PR's own job works one PR: it keeps no more of the daily limit than that.
         const limit = g.limit === undefined ? undefined : lanePrOf(c.params) !== null ? Math.min(g.limit, 1) : g.limit;
         const params: Params = { ...c.params, ...(limit === undefined ? {} : { limit }) };
+        proposedRefs.push({ step: c.step, repo: typeof c.params.repo === "string" ? c.params.repo : null, refs: refsOfCandidate(c) });
         proposals.push({ lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs, await prSig(c.params), await refsSig(c.refs)), ...(c.gate ? { gate: (({ refs: _, ...g }) => g)(c.gate) } : {}) });
         if (item) items++;
         else if (!approvedLane(lanePr) && ++taken >= perLane) break;
@@ -1451,7 +1473,36 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   Object.assign(status, ctx.notes ?? {});
   for (const p of proposals) delete status[p.step];
   const wakes = (ctx.wake ?? []).filter((t) => t > ms);
-  return { proposals, logs, wakeAt: wakes.length ? Math.min(...wakes) : null, status, timing: { loadMs, lanesMs, cacheMs, ...cache, ...(passKind ? { pass: passKind } : {}) } };
+  let stalls: Detected["stalls"];
+  if (stallReads && ctx.plans) {
+    try {
+      // The items of a lane none of whose steps can start wait for the reason its steps give.
+      for (const lane of lanes) {
+        if (!closed.has(lane.name)) continue;
+        const kinds = new Set<string>(LANE_KINDS[lane.name] ?? []), why = (lane.steps ?? []).map((s) => status[s]).find((x) => !!x) ?? "its steps cannot start now";
+        for (const { facts, plan } of [...ctx.plans.prs, ...ctx.plans.items]) {
+          const ref = `${facts.repo}#${facts.number}`;
+          if (!holds.has(ref) && plan.actions.some((a) => kinds.has(a.kind) && a.permission?.ok)) holds.set(ref, `${lane.name}: ${why}`);
+        }
+      }
+      const jobs: StallInput["jobs"] = [...live.map((j) => ({ step: j.step, repo: j.repo, refs: liveJobRefs(j) })), ...proposedRefs];
+      stalls = { at: ms, idle: idleOf({ at: ms, ...stallReads, plans: planSummary(ctx.plans, stallReads), jobs, stepKinds: STEP_KINDS, holds, failing: new Set(workflowFailuresOf(ctx.marks?.get(WORKFLOW_FAILURES_MARK)).map((f) => f.id)) }) };
+    } catch (e) { log(`autopilot: stall guard: ${(e as Error).message}`); }
+  }
+  return { proposals, logs, wakeAt: wakes.length ? Math.min(...wakes) : null, status, timing: { loadMs, lanesMs, cacheMs, ...cache, ...(passKind ? { pass: passKind } : {}) }, ...(stalls ? { stalls } : {}) };
+}
+
+/** The items a queued or running job names: its own PR, and the `number` and `refs` of its params. */
+function liveJobRefs(j: { repo: string | null; number: number | null; params: string }): string[] {
+  const out = new Set<string>();
+  if (j.repo !== null && j.number !== null) out.add(`${j.repo}#${j.number}`);
+  try {
+    const p = JSON.parse(j.params) as Record<string, unknown>;
+    const repo = typeof p.repo === "string" ? p.repo : j.repo;
+    if (repo !== null && typeof p.number === "number") out.add(`${repo}#${p.number}`);
+    if (Array.isArray(p.refs)) for (const r of p.refs as { repo?: unknown; number?: unknown }[]) if (typeof r?.repo === "string" && typeof r.number === "number") out.add(`${r.repo}#${r.number}`);
+  } catch { /* params that do not parse name nothing more */ }
+  return [...out];
 }
 
 /**
@@ -1671,6 +1722,13 @@ export const LANE_KINDS: Record<string, ActionKind[]> = {
   implement: ["implement"], "issue-review": ["issue-review"], "issue-review-post": ["issue-review-post"], referee: ["referee"], "review-carry": ["carry"], "review-post": ["post-review"],
   "ci-approve": ["approve-ci"], cifix: ["cifix", "lint"], unassign: ["unassign"], premerge: ["premerge"], "premerge-followups": ["followups"],
 };
+
+/** Per step, the plan actions its lane's jobs work on (LANE_KINDS by the lane's steps): what a repo job that names no item works. */
+const STEP_KINDS: ReadonlyMap<string, ReadonlySet<string>> = (() => {
+  const m = new Map<string, Set<string>>();
+  for (const lane of LANES) for (const step of lane.steps ?? []) for (const k of LANE_KINDS[lane.name] ?? []) (m.get(step) ?? m.set(step, new Set()).get(step)!).add(k);
+  return m;
+})();
 
 /** Lanes whose jobs are not about listed items (counters, collection, operator messages, per-repo scans); every other lane needs a LANE_KINDS entry. */
 export const NO_ITEM_LANES = ["rank", "verify-collect", "pr-build", "conversation", "conversation-maintainer", "postmerge", "postmerge-file", "main-fix", "cifix-rerun", "nightly", "eval", "pr-status"];

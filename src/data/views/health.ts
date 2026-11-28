@@ -33,6 +33,8 @@ export type HealthFacts = {
   jobCapacity: string | null;
   /** Live workflows whose check keeps failing (src/workflow/advance.ts), as the runner stored them last. */
   workflowFailures: jobs.WorkflowFailure[];
+  /** The live workflows and merge batches the stall guard found stalled (src/workflow/stall-guard.ts). */
+  stalls: jobs.StallRecord[];
   leaders: LeaderFacts[];
   endpoint: EndpointStatus | null;
   envs: HealthEnv[];
@@ -113,7 +115,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const unbound = syncState.author_ids_error ? new Set((await mirror.loadUnboundLoginPrs(db)).map((r) => r.login)).size : 0;
   const ackAt = ack?.at ?? null;
   return {
-    heartbeat: lanes.get("mark|heartbeat|")?.value ?? null, tickFailure: failureOf(lanes.get("mark|tick_failure|")?.value), jobCapacity: lanes.get("mark|job_capacity|")?.value ?? null, workflowFailures: jobs.workflowFailuresOf(lanes.get(`mark|${jobs.WORKFLOW_FAILURES_MARK}|`)?.value),
+    heartbeat: lanes.get("mark|heartbeat|")?.value ?? null, tickFailure: failureOf(lanes.get("mark|tick_failure|")?.value), jobCapacity: lanes.get("mark|job_capacity|")?.value ?? null, workflowFailures: jobs.workflowFailuresOf(lanes.get(`mark|${jobs.WORKFLOW_FAILURES_MARK}|`)?.value), stalls: jobs.stallsOf(lanes.get(`mark|${jobs.STALLS_MARK}|`)?.value),
     leaders, endpoint, envs: envs as HealthEnv[],
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
     syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns, liveness,

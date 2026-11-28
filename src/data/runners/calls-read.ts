@@ -132,3 +132,10 @@ export async function loadLeaseTurnover(db: Db, logins: string[]): Promise<Map<L
 export async function loadQueue(db: Db, now: number): Promise<QueueSnapshot> {
   return await loadQueueFor(db, now);
 }
+
+/** The items of every queued or leased call, and the job each belongs to (the stall guard's "a call works on it"). 1 statement. */
+export async function loadLiveCallItems(db: Db): Promise<{ jobId: number | null; items: ItemRef[] }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["job_id", "items"]).where("state", "in", ["queued", "leased"]));
+  return rows.map((r) => ({ jobId: r.job_id === null ? null : Number(r.job_id), items: items(r.items) }));
+}

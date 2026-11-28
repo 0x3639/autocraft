@@ -16,7 +16,9 @@ export type WaitCode = RefusalCode
   | "fix-contributor" | "fix-running" | "fix-failed" | "conflict-contributor" | "conflict-person" | "conflict-cap"
   | "ci-contributor" | "ci-running" | "ci-fix-failed" | "ci-own-breakage" | "ci-nothing-to-fix" | "ask-unsent" | "ask-failed" | "lint"
   | "screenshots" | "revision" | "revision-failed" | "implement-question" | "implement-stuck" | "implement-off" | "implement-ended" | "implement-room"
-  | "implement-start-retry" | "implement-retry" | "issue-review-retry" | "act-retry" | "issue-reporter" | "open-pr" | "draft" | "mirror" | "triage" | "open-request" | "outside-hold";
+  | "implement-start-retry" | "implement-retry" | "issue-review-retry" | "act-retry" | "issue-reporter" | "open-pr" | "draft" | "mirror" | "triage" | "open-request" | "outside-hold"
+  // No step is planned and no wait is known: a bug of the decision, never a state of its own (decide.ts NO_STEP).
+  | "no-step";
 
 /** Why a merge leg ended without a merge. */
 export type StopCode =

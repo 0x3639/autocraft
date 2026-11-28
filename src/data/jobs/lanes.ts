@@ -7,7 +7,7 @@ import { loadHeldLeaseKeys } from "./leases.ts";
 import { RUNNER_STOPPED } from "./fragments.ts";
 import { loadLiveJobs } from "./queue.ts";
 import { approvedOf, nowIso, numberOf, perItemOf } from "./sql.ts";
-import type { EndedJob, FpRecord, JobState, LaneInputs, LaneRun, LaneStateKind, LaneStatePut, LaneStateRow, StoredLane, StoredLaneItems, StreakRow, WorkflowFailure } from "./types.ts";
+import type { EndedJob, FpRecord, JobState, LaneInputs, LaneRun, LaneStateKind, LaneStatePut, LaneStateRow, StoredLane, StoredLaneItems, StallRecord, StreakRow, WorkflowFailure } from "./types.ts";
 
 const PIPELINE_USER = "pipeline";
 /** Pipeline jobs of the last this-many ids are looked at for failure streaks; older failures no longer delay anything. */
@@ -196,4 +196,33 @@ export async function loadWorkflowFailures(db: Db): Promise<WorkflowFailure[]> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("lane_state").select("value").where("kind", "=", "mark").where("step", "=", WORKFLOW_FAILURES_MARK).where("repo", "=", ""));
   return workflowFailuresOf(r?.value);
+}
+
+/** The lane_state mark of the workflows and batches the stall guard tracks (src/workflow/stall-guard.ts), as the runner stored them last. */
+export const STALLS_MARK = "stalls";
+
+/** Parses the stored mark; an empty or unreadable one is none. */
+export function stallsOf(value: string | null | undefined): StallRecord[] {
+  if (!value) return [];
+  try {
+    const v = JSON.parse(value) as unknown;
+    return Array.isArray(v) ? v.filter((x): x is StallRecord => !!x && typeof x === "object" && typeof (x as StallRecord).key === "string" && typeof (x as StallRecord).since === "string") : [];
+  } catch { return []; }
+}
+
+export async function saveStalls(db: Db, list: readonly StallRecord[]): Promise<void> {
+  await saveLaneState(db, [{ kind: "mark", step: STALLS_MARK, value: list.length ? JSON.stringify(list) : "" }]);
+}
+
+export async function loadStalls(db: Db): Promise<StallRecord[]> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("lane_state").select("value").where("kind", "=", "mark").where("step", "=", STALLS_MARK).where("repo", "=", ""));
+  return stallsOf(r?.value);
+}
+
+/** Deletes every job fingerprint of the repos: a job that handled nothing is no longer held back as unchanged (the stall guard's re-plan). */
+export async function dropRepoFps(db: Db, repos: readonly string[]): Promise<number> {
+  if (!repos.length) return 0;
+  const q = queryDb(db);
+  return (await q.run(q.k.deleteFrom("lane_state").where("kind", "=", "fp").where(kx.inList(db, "repo", [...repos])))).changes;
 }

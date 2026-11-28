@@ -78,3 +78,13 @@ export type StoredLaneItems = Map<string, StoredLane>;
 
 export type StatRow = { scope: string; minute: string; statements: number; round_trips: number; ms: number; calls: number };
 export type StepQueryStat = { step: string; items: number; effects: number; statements: number; round_trips: number; ms: number; started_at: string };
+
+/**
+ * A live workflow or an open merge batch that nothing moves (src/workflow/stall-guard.ts): no job, model call or build works on it
+ * and nothing it waits for is known, also after a fresh re-plan. `key`: `item:<repo>#<n>` or `batch:<id>`. `last`: the last thing that
+ * happened to it, as the guard read it. `detail`: the plan facts at the stall, for the diagnosis.
+ */
+export type StallRecord = {
+  key: string; kind: "item" | "batch"; repo: string; number: number | null; workflowId: number | null; batchId: number | null;
+  since: string; replannedAt: string | null; stalledAt: string | null; last: string | null; detail: string;
+};

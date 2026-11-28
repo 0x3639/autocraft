@@ -274,6 +274,7 @@ const ASKS_AGAIN = person("blocked", "a maintainer's answer to the question it s
 const BATCH = system("batch", "its batch");
 /** What an item nobody started waits on in a repo that is off: AutoCraft does no automatic work there. */
 export const REPO_OFF = person("repo-off", "a maintainer to start it, or automatic work to be switched on for the repo");
+const REQUEST_ENDS = system("leg", "the end of the fix-up request, which can no longer run");
 const RED_CI = person("ci-fix-failed", "a person to look at the red CI");
 /** What a push that may not be made waits on: the repo's switch for a PR nobody started, or the maintainer's answer the started review ends with. */
 const pushOff = (f: Pick<PrFacts, "repoOn" | "workflow" | "standing">): Wait => (writesOn(f) ? ANSWER : REPO_OFF);
@@ -681,7 +682,8 @@ function fixupWait(f: PrFacts, fx: { bucket: FixupBucket; done: boolean } | null
     case "unapproved": return pushOff(f);
     case "ask": case "fix": return null;
     // A review that asks for fixes and lists none the fix-up can make.
-    default: return f.fixup?.fixes === 0 ? ANSWER : system("fix-running", "the review's fixes to be applied");
+    // A person's fix-up request that can no longer run holds the review's fixes back until the leg pass ends it (src/preapproval endStaleRequests).
+    default: return f.operator?.fix ? REQUEST_ENDS : f.fixup?.fixes === 0 ? ANSWER : system("fix-running", "the review's fixes to be applied");
   }
 }
 
@@ -697,12 +699,28 @@ function notStartedWait(f: PrFacts): Wait {
 /** PassFacts of a decision that has none to give: no re-read pace holds the next diff re-read. */
 export const NO_PASS: PassFacts = { rereadPaceAt: 0 };
 
+/**
+ * The wait of a plan that plans no step and names nothing it waits for. No decision path may end there: the status says so in plain
+ * words instead of showing nothing, the planner's stall guard (src/workflow/stall-guard.ts) counts it as no wait, and the random
+ * decision tests (test/invariants.test.ts) fail on it.
+ */
+export const NO_STEP: Wait = system("no-step", "a step: none is planned and nothing it waits for is known");
+/** Plan states that end the work on an open PR, or that a person or its author put it in: they need no step and no wait. */
+const SETTLED_STATES: ReadonlySet<PlanState> = new Set(["out-of-scope", "integration", "backlog", "held-backlog", "closed", "merged"]);
+
+/** An item's wait, never none while it is open, in scope, not settled and has no step that moves it: NO_STEP then. */
+export function waitOrNoStep(wait: Wait | null, actions: readonly Action[], open: boolean): Wait | null {
+  if (wait !== null || !open || actions.some((a) => isWork(a) && !TELLS.has(a.kind))) return wait;
+  return NO_STEP;
+}
+
 export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
   const plan = (state: PlanState, p: Partial<Omit<Plan, "wait" | "waitKind" | "waitCode">> & { wait?: Wait | null } = {}): Plan => {
     const actions = permitted(f, p.actions ?? []);
+    const wait = waitOrNoStep(p.wait ?? refusedWait(actions), actions, f.ghState === "OPEN" && f.inScope && !f.integration && !SETTLED_STATES.has(state));
     return {
       repo: f.repo, number: f.number, head: f.head, state, path: null, reasons: [], note: null, eligible: false, conflictNote: null, ...p,
-      ...waitFields(p.wait ?? refusedWait(actions)), actions,
+      ...waitFields(wait), actions,
     };
   };
   const act = (kind: Action["kind"], head: string | null, params?: Record<string, unknown>): Action => ({ kind, head, ...(params ? { params } : {}) });
@@ -930,6 +948,8 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
   const draftWait: Wait | null = state === "draft" && isDraft(f) ? contributor("draft", "the pull request to be marked ready for review") : null;
   // A hold review waits for a maintainer's answer to the workflow's recommendation.
   const holdWait: Wait | null = !holdState ? null : idleCi ? person("ci-nothing-to-fix", MAINTAINER_ANSWER_WAIT) : ANSWER;
+  // A review that says close: a started PR's workflow asks its maintainer (src/workflow/ask.ts); one nobody started waits for someone to take it up.
+  const closeWait: Wait | null = state !== "opus-close" || !r || held ? null : workflowOf(f) ? ANSWER : person("not-started", "a maintainer: the review says close");
   // An implementation PR whose session revises it, or whose revision is stuck: that is what it waits on, whatever the queue state.
   const implWait: Wait | null = implHeld ?? (im?.state === "revising" ? system("revision", `the implementation session's revision for #${im.issue}`)
     : im?.state === "stuck" ? person("implement-stuck", `a maintainer's answer on the stuck implementation of #${im.issue}`)
@@ -940,6 +960,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
   // A review hold names what the pre-approved merge itself waits for, so it comes before the generic pre-approval wait.
   const filingWait = filingHeld === "retry" ? system("followups", `its follow-ups to be filed before the merge, again after ${new Date(f.followUps!.retry!.at).toISOString().slice(11, 16)}: the last try did not reach GitHub`)
     : filingHeld ? system("followups", "its follow-ups to be filed before the merge") : null;
-  const finalWait: Wait | null = filingWait ?? wait ?? (main ? null : draftWait ?? holdWait ?? unreviewedWait(f)) ?? (main ? null : reviewWait ?? (f.operator?.hold ? LEG : null));
+  const finalWait: Wait | null = filingWait ?? wait ?? (main ? null : draftWait ?? holdWait ?? closeWait ?? unreviewedWait(f))
+    ?? (main ? null : reviewWait ?? (f.operator?.hold ? LEG : f.operator?.fix ? REQUEST_ENDS : null));
   return plan(state, { ...(e ? { path: e.path, reasons: e.reasons, note: e.note, conflictNote: e.conflictNote, eligible: eligible(f, e) } : {}), actions, wait: finalWait });
 }

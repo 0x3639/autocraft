@@ -9,7 +9,8 @@ import { loadFollowupRows, loadPremerge, loadPremergeFollowups, PREMERGE_MAX_TRI
 import { loadShown } from "../data/mirror/index.ts";
 import { loadActions, loadLegs, loadLinks, type WorkflowAction } from "../data/workflow/index.ts";
 import { loadPlans } from "../data/planner/index.ts";
-import { loadWorkflowFailures } from "../data/jobs/index.ts";
+import { loadStalls, loadWorkflowFailures } from "../data/jobs/index.ts";
+import { stallLine } from "./stall-guard.ts";
 import type { RefusalCode, WaitCode } from "../core/codes.ts";
 import type { ActionKind } from "../core/plan.ts";
 import type { Db } from "../db/index.ts";
@@ -54,10 +55,13 @@ export type WaitReader = { shown?: boolean };
  * failed several passes in a row shows that instead. A reader who may not see whose Task Runner it is (`o.shown` false) reads "Waiting for a Task Runner".
  */
 export async function legWaits(db: Db, wfs: readonly Waiter[], nowMs: number = Date.now(), o: WaitReader = {}): Promise<Map<number, string>> {
-  const out = await legLines(db, wfs, nowMs, o.shown ?? true), failing = wfs.length ? await loadWorkflowFailures(db) : [];
+  const out = await legLines(db, wfs, nowMs, o.shown ?? true);
+  const [failing, stalled] = wfs.length ? await db.together(() => Promise.all([loadWorkflowFailures(db), loadStalls(db)])) : [[], []];
   // A workflow whose check keeps failing stands still whatever else it waits for (src/workflow/advance.ts FAILING_SHOWN); the error is in the health checks.
   const ids = new Set(wfs.map((w) => w.id));
   for (const f of failing) if (ids.has(f.id)) out.set(f.id, t("AutoCraft has failed to check this item since {time} UTC and keeps trying", { time: f.since.slice(11, 16) }));
+  // A workflow the stall guard found stalled (src/workflow/stall-guard.ts) says so: nothing else names what it waits for.
+  for (const s of stalled) if (s.stalledAt !== null && s.workflowId !== null && ids.has(s.workflowId)) out.set(s.workflowId, stallLine(s));
   return out;
 }
 

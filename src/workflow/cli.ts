@@ -5,6 +5,7 @@ import { listWorkflows } from "../data/workflow/index.ts";
 import { openDb } from "../db/open.ts";
 import { findAutoStops } from "./auto-stop.ts";
 import { legWaits, notPostedLines } from "./waits.ts";
+import { loadStalls } from "../data/jobs/index.ts";
 import { queuedOfItems } from "../runner/why-queued.ts";
 
 const USAGE = "usage: workflow status [repo] | workflow auto-stops [repo]";
@@ -34,6 +35,19 @@ async function status(repo: string | undefined): Promise<void> {
   if (!repo && !live.length) console.log("no live workflows");
 }
 
+/** The workflows and merge batches the stall guard reports stalled, oldest first, with the last thing that happened to each and the plan facts. */
+async function stalls(): Promise<void> {
+  const db = await openDb();
+  const list = (await loadStalls(db)).filter((s) => s.stalledAt !== null);
+  if (!list.length) { console.log("nothing is stalled"); return; }
+  console.log(`${list.length} stalled`);
+  for (const s of list) {
+    console.log(`  ${s.kind === "batch" ? `${s.repo} merge batch #${s.batchId}` : `${s.repo}#${s.number}${s.workflowId === null ? "" : ` (workflow ${s.workflowId})`}`}: since ${s.since.slice(0, 16).replace("T", " ")} UTC, re-planned ${s.replannedAt?.slice(11, 16) ?? "-"}`);
+    console.log(`    last: ${s.last ?? "-"}`);
+    console.log(`    plan: ${s.detail}`);
+  }
+}
+
 async function autoStops(repo: string | undefined): Promise<void> {
   const db = await openDb();
   const stops = await findAutoStops(db, repo ? { repos: [repo] } : {});
@@ -45,6 +59,13 @@ async function autoStops(repo: string | undefined): Promise<void> {
 }
 
 export const commands = {
+  stalls: {
+    summary: "stalls: the live workflows and merge batches that nothing moves and that wait for nothing known (the stall guard), with since when and the last thing that happened, read only",
+    async run(): Promise<void> {
+      try { await stalls(); } catch (e) { console.error((e as Error).message); process.exit(1); }
+      process.exit(0);
+    },
+  },
   workflow: {
     summary: "workflow status [repo]: the live workflows of each tracked repo; workflow auto-stops [repo]: what the next pass starts for the automatic merge rule's stops, read only",
     async run(args: string[]): Promise<void> {
