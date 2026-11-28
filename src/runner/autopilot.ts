@@ -55,7 +55,7 @@ import { PIPELINE_DRAIN } from "../core/rules.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
-import { APPROVED_LANE, approvedLane, hasApprovedLane, isHeadSha, ITEM_LANE, knownStep, laneOf, loadSteps, perItemLane, type Params, type StepDef } from "./steps.ts";
+import { APPROVED_LANE, approvedLane, hasApprovedLane, isHeadSha, ITEM_LANE, laneOf, loadSteps, perItemLane, type Params, type StepDef } from "./steps.ts";
 import { repoInScope, repoOffText, type RepoScope, type ScopeFor } from "../core/scope.ts";
 import { loadActionRetries, loadRepoScopes } from "../data/workflow/index.ts";
 import { CLOSE_KINDS } from "../act/gone.ts";
