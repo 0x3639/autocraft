@@ -154,12 +154,12 @@ export async function handleDelivery(db: Db, secret: string | null, headers: { s
 }
 
 /**
- * An `installation` delivery (created, new permissions accepted) or `installation_repositories` (added): the permissions the app has on
+ * An `installation` delivery (created, new permissions accepted, unsuspend) or `installation_repositories` (added): the permissions the app has on
  * the account's repos may have changed, so the CI runs the ci-approve step was refused the approval of there are tried again (RUNS_DENIED). Returns how many PRs.
  */
 export async function permissionsChanged(db: Db, event: string, payload: unknown): Promise<number> {
   const p = (payload ?? {}) as { action?: unknown; installation?: { account?: { login?: unknown } } };
-  const acts = event === "installation" ? ["created", "new_permissions_accepted"] : event === "installation_repositories" ? ["added"] : [];
+  const acts = event === "installation" ? ["created", "new_permissions_accepted", "unsuspend"] : event === "installation_repositories" ? ["added"] : [];
   const owner = p.installation?.account?.login;
   if (!acts.includes(String(p.action)) || typeof owner !== "string" || !owner) return 0;
   return await clearRunDenials(db, (repo) => ownerOf(repo).toLowerCase() === owner.toLowerCase());

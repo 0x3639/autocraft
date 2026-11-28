@@ -18,7 +18,7 @@ import { SECONDARY_LIMIT, SECONDARY_PAUSE_MS } from "../data/control/index.ts";
 import type { Gh } from "./safe-merge.ts";
 import { slugOf } from "../owners.ts";
 import { loadChecks } from "../data/mirror/index.ts";
-import { loadRunApprovals, markRereads, recordRuns as saveRuns, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
+import { loadRunApprovals, markRereads, recordRuns as saveRuns, RUNS_DENIED, runsSig, saveRunResults } from "../data/merge/index.ts";
 import type { RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
 
@@ -38,10 +38,11 @@ const NO_PERMISSION = /Resource not accessible by integration|Must have admin ri
 const headOf = (repo: string, number: number, head: string): string => `${repo}#${number}@${head}`;
 
 /**
- * Records the workflow runs waiting for approval at each open PR's head, from the check suites the sync read. `dropDenied`: the sync
- * clears the marks of refused permission (RUNS_DENIED), as under the box identity, where no event says the permission changed.
+ * Records the workflow runs waiting for approval at each open PR's head, from the check suites the sync read. `recheckDenied`: a mark of
+ * refused permission (RUNS_DENIED) is cleared once the waiting runs differ from those it was set for, as under the box identity, where
+ * no event says the permission changed.
  */
-export async function recordRuns(db: Db, rows: readonly RunsInput[], at = new Date().toISOString(), o: { dropDenied?: boolean } = {}): Promise<void> {
+export async function recordRuns(db: Db, rows: readonly RunsInput[], at = new Date().toISOString(), o: { recheckDenied?: boolean } = {}): Promise<void> {
   await saveRuns(db, [...rows], at, o);
 }
 
@@ -190,7 +191,7 @@ export async function approveRuns(db: Db, repo: string, d: ApproveDeps): Promise
         // GitHub's secondary rate limit says nothing about the run: the write module pauses the key, and the run is tried after it, uncounted.
         else if (SECONDARY_LIMIT.test(answer)) { pace(Date.now() + SECONDARY_PAUSE_MS); break; }
         // One refusal is enough: every run of the PR gets the same answer until the permission is granted, which clears the mark (RUNS_DENIED).
-        else if (NO_PERMISSION.test(answer)) { denied = true; failed[RUNS_DENIED] = 1; break; }
+        else if (NO_PERMISSION.test(answer)) { denied = true; failed[RUNS_DENIED] = runsSig(runs.filter((x) => !done.includes(x.id) && !gone.includes(x.id))); break; }
         else if (REPEATABLE.test(answer)) { bad++; failed[run.id] = (failed[run.id] ?? 0) + 1; refusal ??= (r.stderr || r.stdout).trim().replace(/^gh: /, "").slice(0, 120); }
         else { bad++; log(`${ref}: run ${run.id}: ${(r.stderr || r.stdout).trim().slice(0, 120)}; will retry`); }
       }

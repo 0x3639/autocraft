@@ -120,8 +120,8 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
     repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft ? 1 : 0, overall: r.overall, checks: JSON.stringify(r.checks),
     mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,
   })), at);
-  // Under the box identity no event says its permissions changed, so a refused approval is tried again after each sync.
-  await recordRuns(db, rows, at, { dropDenied: await githubIdentity(db) === "box" });
+  // Under the box identity no event says its permissions changed: a refused approval is tried again once a sync reads other waiting runs.
+  await recordRuns(db, rows, at, { recheckDenied: await githubIdentity(db) === "box" });
   await settlePushing(db, rows, at);
   await resolvePushes(db, rows.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, checks: JSON.stringify(r.checks) })), at);
   await noteMergeable(db, rows, at);
