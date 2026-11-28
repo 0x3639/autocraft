@@ -21,7 +21,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { connect } from "node:net";
 import { isAbsolute, join, relative } from "node:path";
 import type { PodTask } from "../build/tasks.ts";
-import { BadBlobError, clearDir, DEFAULT_EXCLUDES, loadEd25519, removeCargoLocks, WARM_BASE_MARK, type Roots } from "../warm/manifest.ts";
+import { BadBlobError, clearDir, DEFAULT_EXCLUDES, loadEd25519, removeCargoLocks, WARM_BASE_MARK, type ManifestHeader, type Roots } from "../warm/manifest.ts";
 import { WarmStore } from "../warm/store-client.ts";
 import { markBuildStart, readBuildStart, trimTarget } from "../warm/trim.ts";
 import { readToolchain, toolchainRefusal, type BuiltWith } from "../warm/toolchain.ts";
@@ -32,7 +32,7 @@ import { collectArtifacts, contentTypeOf } from "./executor.ts";
 import { resolveGate } from "./gate.ts";
 import { applyPatch } from "./patch.ts";
 import { downloadAndExtract } from "./tarball.ts";
-import { cargoLockOf, warmCopyPhase, writeChanged } from "./warm-copy.ts";
+import { cargoLockOf, setExtMtimes, setMtimes, warmCopyPhase, writeChanged } from "./warm-copy.ts";
 
 const MAX_SOURCE_BYTES = 300 * 1024 * 1024;
 /** Kubernetes keeps at most 4096 bytes of a termination message. */
@@ -206,7 +206,8 @@ export async function mirrorWaitPhase(e: PodEnv, address: string | undefined, po
  *   SIGNING_KEY      private key PEM file (publish)
  *   TARGET, CARGO_HOME  the dirs to fill or publish; restore skips one that is unset. Publish them at the paths the
  *                    build used: the manifest records them, and cargo's fingerprints only match at the same paths.
- *   CHECKOUT, IMAGE, ENV_HASH  recorded in the manifest header
+ *   CHECKOUT, IMAGE, ENV_HASH  recorded in the manifest header; on a restore, ENV_HASH (the producer's CI env) decides
+ *                    whether the gate's checkouts get old mtimes (restoredMtimes)
  *   TOOLCHAIN_DIR    where the pod's toolchain-id container wrote `rustc -vV` and the image's toolchain file
  *                    (src/warm/toolchain.ts): publish records them, restore matches versions on them
  *   REPO, COMMIT     default to the task file's repo and head
@@ -355,6 +356,8 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
     const s = r.stats;
     const summary = `warm restore: ${key}@${r.latest.commit.slice(0, 12)}, ${s.files} files (${(s.bytes / 1024 ** 3).toFixed(2)} GB), ${s.fetched} fetched, ${s.linked + s.copied} linked or copied, in ${((Date.now() - t0) / 1000).toFixed(1)} s`;
     e.log(summary);
+    const envHash = w.v("ENV_HASH");
+    if (envHash !== undefined) e.log(`warm restore: ${restoredMtimes(e.work, r.latest.commit, r.manifest.header, envHash)}`);
     out({ ok: true, warm: { key, commit: r.latest.commit, stored: r.latest.stored, image: r.manifest.header.image, envHash: r.manifest.header.envHash, files: s.files, bytes: s.bytes, fetched: s.fetched, fetchedBytes: s.fetchedBytes }, summary });
     return 0;
   } catch (err) {
@@ -368,6 +371,24 @@ async function restorePhase(e: PodEnv, env: NodeJS.ProcessEnv): Promise<number> 
       return 1;
     }
     return cold(`warm restore failed: ${(err as Error).message}`, err instanceof BadBlobError ? [err.sha256] : []);
+  }
+}
+
+/**
+ * A producer's checkout mtimes for a build on the restored version of `commit`, as warm-copy sets a consumer's: unchanged
+ * files to 2001, the gate's checkouts too when the version was built with this CI env. Without it every workspace crate, and
+ * every crate that reads the gate's checkouts, rebuilds on each producer run. A failure part way leaves files at their
+ * unpack time, which counts them as changed.
+ */
+function restoredMtimes(work: string, commit: string, header: ManifestHeader, envHash: string): string {
+  if (!existsSync(join(work, "src"))) return "no checkout in the task's volume; its mtimes stay as unpacked";
+  const trimmed = header.trimmed === true;
+  try {
+    const src = setMtimes(work, commit, trimmed);
+    if (!trimmed || header.envHash !== envHash) return `${src}; the gate's checkouts count as changed (${trimmed ? "built with another CI env" : "untrimmed version"})`;
+    return `${src}; ${setExtMtimes(work)} files of the gate's checkouts set to 2001-01-01`;
+  } catch (err) {
+    return `could not set the checkout's mtimes (${(err as Error).message}); every file not yet set counts as changed`;
   }
 }
 

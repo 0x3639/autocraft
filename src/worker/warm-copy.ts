@@ -455,7 +455,9 @@ export async function copyTree(from: string, to: string, opts: { journal?: strin
     if (rootMade) renameSync(root, to);
     for (const l of links) linkSync(join(to, l.first), join(to, l.path));
     // After everything is created in them: a later entry would change a dir's mtime, and a read-only dir is filled first.
-    await pool([...(rootFresh ? [""] : []), ...made.map((m) => m.rel)], COPY_PARALLEL, (r) => attrs(r ? join(from, r) : from, r ? join(to, r) : to));
+    // A root that existed may be a mount point the pod's user does not own (a memory-backed volume): its mode and times stay.
+    const ownRoot = rootMade || (rootFresh && lstatSync(to).uid === process.getuid!());
+    await pool([...(ownRoot ? [""] : []), ...made.map((m) => m.rel)], COPY_PARALLEL, (r) => attrs(r ? join(from, r) : from, r ? join(to, r) : to));
   } catch (e) {
     try {
       for (const p of added) removeTree(p);

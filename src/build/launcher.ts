@@ -887,8 +887,11 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
     await patchRun(db, run.task_id, { key_hash: hashKey(key) });
     spec = (ctx) => taskPod(ctx, c.image!, key);
   } else if (stage === STAGE_SOURCE) {
-    // The source pod lists what changed since the version the node holds now; a later version means touching every file.
-    const commit = (await warmTargetOf(c, t)) !== "none" ? nodeWarm(c, t.repo, run.node)?.commit ?? null : null;
+    // The source pod lists what changed since the version the node holds now; a later version means touching every file. A
+    // warm producer restores the store's newest version, which the newest one any node holds names (the restore checks it).
+    const commit = t.step === WARM_STEP
+      ? c.state.warm?.warmNodesFor(warmKeyOf(t.repo))[0]?.commit ?? null
+      : (await warmTargetOf(c, t)) !== "none" ? nodeWarm(c, t.repo, run.node)?.commit ?? null : null;
     spec = (ctx) => sourcePod(ctx, c.image!, commit);
   }
   else if (stage >= FIRST_GROUP && stage < FIRST_GROUP + groups.length) {
