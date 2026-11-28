@@ -216,7 +216,7 @@ export function questionFor(f: PrFacts, p: Plan, o: Asked): Question | null {
   const code = p.waitCode;
   if (busy || !code || !p.waitKind || !needsQuestion(code, p.waitKind, o.approved)) return null;
   // The implementation's own question, and a review that says hold or close: what the person has not answered comes back by itself (question.ts, blockers.ts).
-  if (code === "implement-question" || code === "implement-stuck" || p.state === "opus-hold" && code === "answer") return null;
+  if (code === "implement-question" || code === "implement-stuck" || (p.state === "opus-hold" || p.state === "opus-close") && code === "answer") return null;
   const rec = recFor(code, f, p.wait, o);
   // Blocking fixes of an approved PR that nobody can make: a fix that could not be made.
   const notMade = o.approved && (code === "answer" || code === "ask-failed");

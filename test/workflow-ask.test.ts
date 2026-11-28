@@ -75,7 +75,7 @@ test("a person wait of a started PR has a question that a yes runs, unless its p
     const refused = (a: (typeof p.actions)[number]) => (a.permission && !a.permission.ok ? a.permission.why : null);
     const busy = p.actions.some((a) => worksOn(a) && (refused(a)?.who !== "person" || refused(a)?.code === "blocked"));
     const gone = f.standing?.merge?.standing === "no" || f.standing?.work?.standing === "no" || !!f.mergeLacksAccess;
-    const own = p.waitCode === "implement-stuck" || p.waitCode === "implement-question" || (approved && p.state === "opus-hold");
+    const own = p.waitCode === "implement-stuck" || p.waitCode === "implement-question" || (approved && (p.state === "opus-hold" || p.state === "opus-close"));
     if (!gone && !busy && !own && p.waitCode && needsQuestion(p.waitCode, p.waitKind!, approved)) assert.ok(q, at);
     if (!q) continue;
     asked++;
