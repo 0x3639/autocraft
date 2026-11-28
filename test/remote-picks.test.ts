@@ -568,6 +568,37 @@ describe("picks and Manual only", async () => {
     await clear();
   });
 
+  test("Fix red main on a Manual only runner takes the main-fix calls of the chosen repos and nothing else; the approver's runner comes first", async () => {
+    const mainFix = async () => {
+      const id = await q({ items: [], promptId: "mainfix.classify" });
+      await db.run(db.k.updateTable("remote_calls").set({ repo: "photocraft" }).where("id", "=", id));
+      dropQueueCache(db);
+      return id;
+    };
+    await setMainFixApproval(db, "alice", "photocraft", true);
+    await unfresh("alice");
+    await setManualOnly(db, "bob", true);
+    await setManualOnly(db, "olga", true);
+    const call = await mainFix();
+    await q();
+    assert.equal(await leased("olga"), null, "Manual only without the opt-in: no main-fix call");
+    await userSettings.setSettings(db, req("bob", "maintainer", { json: { fixRedMain: true, fixRedMainRepos: ["photocraft"] } }));
+    assert.equal(await leased("bob"), call, "the opt-in takes the main-fix call while the approver's runner is away");
+    assert.equal(await leased("bob"), null, "and not the ordinary call");
+    await clear();
+    await ready("alice");
+    assert.equal(await leased("alice"), null, "nothing queued: the approver's runner is idle with room");
+    const next = await mainFix();
+    assert.equal(await leased("bob"), null, "the approver's ready runner comes first");
+    assert.equal(await leased("alice"), next);
+    await userSettings.setSettings(db, req("bob", "maintainer", { json: { fixRedMain: false, fixRedMainRepos: [] } }));
+    await setManualOnly(db, "bob", false);
+    await setManualOnly(db, "olga", false);
+    await setMainFixApproval(db, "alice", "photocraft", false);
+    for (const login of ["alice", "bob", "olga"]) await ready(login);
+    await clear();
+  });
+
   test("why a call waits", () => {
     const r = (o: Partial<ReadyRunner> = {}): ReadyRunner => ({ login: "bob", role: "maintainer", manual: false, tiers: new Set<Tier>(["top"]), free: 1, repos: null, skip: new Set<string>(), ...o });
     const c = { tier: "top" as Tier, promptId: "review.opus", step: "opus-review", repos: ["photocraft"], followUp: false, picked: null };

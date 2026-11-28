@@ -18,10 +18,13 @@
 // while no runner of that person is ready with room (boundTakers; the lease's condition is boundTakeAllows in cross.ts).
 // A repo's Fix red main approval (src/mainfix/approval.ts) makes the main-fix step's calls in that repo, which name no item, the work
 // of the person who gave it, until it is revoked (approvedFix; the lease's condition is the MAINFIX_STEP branch of startedWorkAllows).
+// While no Task Runner of theirs is ready with room for the call's tier, they are also the work of each person whose Fix red main
+// opt-in covers the repo (fix-red-main.ts; the lease's condition is fixRedMainAllows in src/data/runners/cross.ts).
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import type { Entry } from "../workflow/types.ts";
 import { judges, roleFits } from "./rules.ts";
+import { fixRedMainCovers } from "./fix-red-main.ts";
 import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
 import { IDLE_FRESH_MS, LIVE_LEASE_MS, MAINFIX_STEP, POSTMERGE_STEP, takeableBound, type RunnerRow, type RunnerSnapshot } from "../data/runners/index.ts";
@@ -63,7 +66,8 @@ export type StartedCalls = {
    * The lowercase logins whose call one with these items is: those that started or approved work on every one of them, or took it onto
    * their Task Runner while no runner of those is ready with room. For a call of the
    * post-merge review (`step` postmerge), a merged PR's workflow that ended done through that merge lately counts as such work. A call
-   * of the main-fix step that names no item is the work of who approved Fix red main on every one of `repos`.
+   * of the main-fix step that names no item is the work of who approved Fix red main on every one of `repos`, and, while no runner of an
+   * approver of them is ready with room for `tier`, of the people whose Fix red main opt-in covers them.
    */
   owners: (refs: readonly ItemRef[], step?: string, tier?: Tier, repos?: readonly string[]) => ReadonlySet<string>;
   /** The tiers the lowercase login's fresh, ready Task Runners offer while the login is not cooling off (empty: none). */
@@ -76,7 +80,7 @@ export type StartedCalls = {
    * The lowercase logins whose started work a call or job is: with `refs`, owners(refs); without (a job asked about before its
    * items are known), the logins with such a runner that have, in every one of `repos`, a live workflow AutoCraft is working
    * on (running or waiting) whose steps include `step`'s task (for the post-merge review step, or a PR whose workflow ended done through its
-   * merge lately), or for the main-fix step that approved Fix red main there. No step: none.
+   * merge lately), or for the main-fix step as owners says for a call that names no item. No step: none.
    */
   ownersFor: (c: { repos: readonly string[]; refs?: readonly ItemRef[]; step?: string; tier?: Tier }) => ReadonlySet<string>;
   /**
@@ -94,7 +98,7 @@ export type StartedCalls = {
   boundTakers: (c: { prompt_id: string; refs: readonly ItemRef[]; forLogin: string; tier?: Tier; refusedToken?: number | null }) => ReadonlySet<string>;
   /**
    * The part one of a call's people has in its work, to name them to a reader who may not see logins: approver, else starter, else taker.
-   * A call that names no item: approver for who approved Fix red main on `repos` (main-fix step), else none.
+   * A call that names no item: approver for who approved Fix red main on `repos` (main-fix step), else none (an opted-in person).
    */
   roleOf: (login: string, c: { refs: readonly ItemRef[]; repos: readonly string[]; step?: string }) => OwnerRole | undefined;
 };
@@ -169,12 +173,17 @@ function buildStarted(v: RemoteView): StartedCalls {
     add(byMerged, p.repo, p.prNumber, [p.started_by, p.approved_by]);
     add(approvers, p.repo, p.prNumber, [p.approved_by]);
   }
-  // Who approved Fix red main, by repo: the main-fix step's item-less calls there are theirs.
+  // Who approved Fix red main, by repo: the main-fix step's item-less calls there are theirs, the approver first; the people whose
+  // opt-in covers the repos take them while no runner of an approver can run them now.
   const fixers = new Map<string, string>(snapshot.started.mainfix.map((a) => [a.repo, a.by.toLowerCase()]));
-  const approvedFix = (repos: readonly string[], step?: string): ReadonlySet<string> => {
-    if (step !== MAINFIX_STEP || !repos.length) return NONE;
-    const by = fixers.get(repos[0]!);
-    return by !== undefined && repos.every((x) => fixers.get(x) === by) ? new Set([by]) : NONE;
+  const optedIn = [...snapshot.settings].filter(([, set]) => set.fixRedMain);
+  const isApprover = (login: string, repos: readonly string[]): boolean => repos.length > 0 && repos.every((x) => fixers.get(x) === login);
+  const approvedFix = (repos: readonly string[], step?: string, tier?: Tier): ReadonlySet<string> => {
+    if (step !== MAINFIX_STEP || !repos.length || !repos.every((x) => fixers.has(x))) return NONE;
+    const by = new Set(repos.map((x) => fixers.get(x)!));
+    const out = new Set(by.size === 1 ? by : []);
+    if (optedIn.length && ![...by].some((l) => readyOf(l, tier))) for (const [login, set] of optedIn) if (fixRedMainCovers(set, repos)) out.add(login);
+    return out.size ? out : NONE;
   };
   const runnersOf = new Map<string, { role: string; tokens: Map<number, Set<Tier>> }>();
   for (const r of snapshot.runners) {
@@ -198,7 +207,7 @@ function buildStarted(v: RemoteView): StartedCalls {
   // The room's write rule: only a non-write permission confirmed within the cache's lifetime leaves a login out.
   const canWrite = canWriteOf(snapshot);
   const owners = (refs: readonly ItemRef[], step?: string, tier?: Tier, repos: readonly string[] = []): ReadonlySet<string> => {
-    if (!refs.length) return approvedFix(repos, step);
+    if (!refs.length) return approvedFix(repos, step, tier);
     const postmerge = step === POSTMERGE_STEP;
     if (!byItem.size && !(postmerge && byMerged.size)) return NONE;
     const of = (r: ItemRef): ReadonlySet<string> | undefined => {
@@ -218,7 +227,7 @@ function buildStarted(v: RemoteView): StartedCalls {
     if (c.refs) return owners(c.refs, c.step, c.tier, c.repos);
     if (c.step === undefined || !c.repos.length) return NONE;
     if (c.step === MAINFIX_STEP) {
-      const fix = approvedFix(c.repos, c.step);
+      const fix = approvedFix(c.repos, c.step, c.tier);
       return new Set(logins.filter((l) => fix.has(l)));
     }
     const task = taskOfStep(c.step);
@@ -231,7 +240,7 @@ function buildStarted(v: RemoteView): StartedCalls {
     owners, runnerLogins,
     roleOf: (login, c) => {
       const key = login.toLowerCase();
-      if (!c.refs.length) return approvedFix(c.repos, c.step).has(key) ? "approver" : undefined;
+      if (!c.refs.length) return c.step === MAINFIX_STEP && isApprover(key, c.repos) ? "approver" : undefined;
       if (c.refs.some((r) => approvers.get(`${r.repo}#${r.number}`)?.has(key))) return "approver";
       return c.refs.some((r) => byItem.get(`${r.repo}#${r.number}`)?.has(key) || byMerged.get(`${r.repo}#${r.number}`)?.has(key)) ? "starter" : "taker";
     },

@@ -24,7 +24,7 @@ const TASKS = [
 export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | "inference" | "runners" | "modelQueue"> & { meSettings: Api["me"]["settings"] } {
   let jev: JevStatus = { enabled: true, unavailable: null };
   let inference: InferenceSettings = { models: { top: ["opus", "astra"], mid: ["sonnet"], small: ["haiku"] }, minEffort: { top: "high" } };
-  let settings: MySettings = { reserve: { fiveHour: 20, weekly: 10 }, maxCalls: null, interactiveSlots: 1, manualOnly: false, tasks: TASKS.map((t) => t.id), taskChoices: TASKS, taskItems: "all", runnerPrivate: false, setupDismissed: false, repos: ["designcraft", "photocraft", "textcraft"], repoChoices: ["designcraft", "fontcraft", "gridcraft", "iconcraft", "pdfcraft", "photocraft", "Sheetcraft", "wordcraft"] };
+  let settings: MySettings = { reserve: { fiveHour: 20, weekly: 10 }, maxCalls: null, interactiveSlots: 1, manualOnly: false, tasks: TASKS.map((t) => t.id), taskChoices: TASKS, taskItems: "all", runnerPrivate: false, fixRedMain: true, fixRedMainRepos: ["photocraft"], setupDismissed: false, repos: ["designcraft", "photocraft", "textcraft"], repoChoices: ["designcraft", "fontcraft", "gridcraft", "iconcraft", "pdfcraft", "photocraft", "Sheetcraft", "wordcraft"] };
   const at = (ms: number) => new Date(NOW + ms).toISOString();
   const wait = <T>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 60));
 
@@ -130,7 +130,7 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
         if (me.role === "viewer") throw new Error("viewers have no settings");
         const ok = (n: number) => Number.isInteger(n) && n >= 0 && n <= 90;
         if (body.reserve && (!ok(body.reserve.fiveHour) || !ok(body.reserve.weekly))) throw new Error("keep-free values are whole numbers from 0 to 90");
-        settings = { ...settings, ...structuredClone(body), ...(body.repos && { repos: [...new Set(body.repos)].sort() }), ...(body.tasks && { tasks: TASKS.map((t) => t.id).filter((id) => body.tasks!.includes(id)) }) };
+        settings = { ...settings, ...structuredClone(body), ...(body.repos && { repos: [...new Set(body.repos)].sort() }), ...(body.fixRedMainRepos && { fixRedMainRepos: [...new Set(body.fixRedMainRepos)].sort() }), ...(body.tasks && { tasks: TASKS.map((t) => t.id).filter((id) => body.tasks!.includes(id)) }) };
         changed();
         return wait(structuredClone(settings));
       },
