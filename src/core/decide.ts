@@ -1059,7 +1059,8 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
     if (st === "ready" && e?.path === "maintainer") return system("hand-over", "the approved merge to be handed over to its approver");
     return WAITS[st] ?? null;
   };
-  const draftWait: Wait | null = state === "draft" && isDraft(f) ? contributor("draft", "the pull request to be marked ready for review") : null;
+  // A PR the checks read as no longer open (gone) is a draft until the mirror shows it closed, with or without a queue entry.
+  const draftWait: Wait | null = state !== "draft" || !f.draft ? null : f.gone ? system("mirror", "the mirror to show that it is closed") : contributor("draft", "the pull request to be marked ready for review");
   // A hold review waits for a maintainer's answer to the workflow's recommendation.
   const holdWait: Wait | null = !holdState ? null : idleCi ? person("ci-nothing-to-fix", MAINTAINER_ANSWER_WAIT) : ANSWER;
   // A review that says close: a started PR's workflow asks its maintainer (src/workflow/ask.ts); one nobody started waits for someone to take it up.
