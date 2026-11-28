@@ -629,7 +629,9 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       const young = new Set(waiting.filter((p) => { const u = updated.get(`${p.facts.repo}#${p.facts.number}`); return !!u && Date.now() - Date.parse(u) <= 3600_000; })
         .map((p) => p.facts.repo));
       for (const repo of [...ciWait].sort()) {
-        if (out.some((c) => c.params.repo === repo)) continue;
+        // A review of the repo without checks first reads fresh ones. A checks job ahead of a review starts only with its review, which may
+        // wait for a Task Runner: this one is proposed after it, and the pass refuses it as the same work when that one is proposed.
+        if (out.some((c) => c.params.repo === repo && !c.gate)) continue;
         const last = await lastJobEnd(db, "checks", repo);
         const gap = young.has(repo) ? WAITING_CI_RECHECK_MS : 5 * 60_000;
         if (last && Date.now() - Date.parse(last.endedAt) < gap) {
