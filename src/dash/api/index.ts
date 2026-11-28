@@ -462,8 +462,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "PUT", pattern: "/api/admin/discord/react", operator: true, handler: ok(discord.putReact) },
     { method: "PUT", pattern: "/api/admin/discord/role-panel", operator: true, handler: ok(discord.putRolePanel) },
     { method: "PUT", pattern: "/api/sandbox/workspace", operator: true, handler: ok(adm.setWorkspaceInfo) },
-    get("/api/merge/single", adm.singleMerge),
-    { method: "PUT", pattern: "/api/merge/single", operator: true, handler: ok(adm.setSingleMerge) },
     { method: "GET", pattern: "/api/settings/inference", operator: true, handler: ok(inference.get) },
     { method: "PUT", pattern: "/api/settings/inference", operator: true, handler: ok(inference.put) },
     { method: "GET", pattern: "/api/settings/jev", operator: true, handler: ok(inference.getJev) },

@@ -20,7 +20,6 @@ import { optionalChecksOf, seenChecksOf, setOptionalCheck } from "../../optional
 import { setMainFixApproval } from "../../mainfix/approval.ts";
 import { setStatusApproval } from "../../prstatus/approval.ts";
 import { setWorkspaceExcluded, workspaceExcluded } from "../../sandbox/workspace.ts";
-import { setSingleMergeMax, singleMergeMax } from "../../merge/single.ts";
 import { isFeature, repoSwitches, shownFeatures } from "../../build/features.ts";
 import { switchFeature } from "./build.ts";
 import { countPlan, planLabelsOf } from "../../labels/plan.ts";
@@ -365,18 +364,6 @@ export async function setWorkspaceInfo(db: Db, req: Req): Promise<{ excluded: st
   requireOperator(req, "change the workspace");
   try {
     return { excluded: await setWorkspaceExcluded(db, body(req).excluded, req.user.login) };
-  } catch (e) {
-    throw new HttpError(400, (e as Error).message);
-  }
-}
-
-export const singleMerge = async (db: Db): Promise<{ max: number }> => ({ max: await singleMergeMax(db) });
-
-// Only an operator changes how many ready PRs merge one at a time.
-export async function setSingleMerge(db: Db, req: Req): Promise<{ max: number }> {
-  requireOperator(req, "change the single-merge limit");
-  try {
-    return { max: await setSingleMergeMax(db, body(req).max, req.user.login) };
   } catch (e) {
     throw new HttpError(400, (e as Error).message);
   }

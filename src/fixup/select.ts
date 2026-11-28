@@ -83,6 +83,7 @@ export async function selectFixups(db: Db, repo: string, run?: string | null, pl
     const c: ConflictCandidate = {
       repo, number: f.number, head: action.head!, base: f.conflict!.base, title: titleOf(f.number),
       reason: wantedFor(f), attempt: triesIn(reads.conflictRows.get(`${repo}#${f.number}`) ?? [], action.head!) + 1, pushable: f.pushable,
+      ...(action.params?.update === true ? { update: true } : {}),
     };
     (action.params?.bucket === "merge" ? out.conflictMerge : out.conflictAsk).push(c);
   }

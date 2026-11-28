@@ -164,6 +164,19 @@ export function madeBy(edges: readonly PushEdge[], head: string): MadeBy | null 
   return null;
 }
 
+/** How many of our merges of the base branch in a row made `head`: 0 when its newest commit is not one. */
+export function baseMergesTo(edges: readonly PushEdge[], head: string): number {
+  const seen = new Set<string>();
+  let n = 0;
+  for (let h = head; !seen.has(h); n++) {
+    seen.add(h);
+    const m = madeBy(edges, h);
+    if (m?.kind !== "conflict") return n;
+    h = m.from;
+  }
+  return n;
+}
+
 /** Our conflict merge to `to` kept the PR's own diff the same. */
 export function sameDiffMerge(edges: readonly PushEdge[], to: string): boolean {
   return edges.some((e) => e.kind === "conflict" && e.to === to && e.state === "merged" && e.ownDiff === "same");

@@ -328,7 +328,7 @@ export const STEPS: StepDef[] = [
   {
     name: "merge",
     title: "Merge queued pull requests",
-    description: "Lands the pull requests of one repo that may merge in integration batches: up to 10 at a time are merged into one integration branch, checked in the sandbox, opened as one pull request on the storytold repo and merged with merge commits through the safe-merge command once upstream CI is green. A failed batch is split in half; a single failing PR is held. Pull requests in a repo the sandbox cannot build are merged one at a time. When a few pull requests are ready (at most the single-merge limit, 3 by default), each is mergeable with green CI and no two change the same file, they are merged one at a time in order without a batch; each is checked again just before its merge and the first that is no longer ready ends the round.",
+    description: "Merges the pull requests of one repo that may merge directly into the default branch, one at a time, through the safe-merge command: each is read again just before its merge and must still be mergeable at the reviewed head with green CI. Where the default branch requires up-to-date branches, a pull request that is behind is updated from it first (the conflict step's merge of the base) and merged once CI is green on the new head. A pull request whose branch the default branch outran on two updates in a row, or that cannot be updated, goes to an integration batch instead: up to 50 merged into one integration branch, opened as one pull request and merged once its CI is green; a failed batch is traced, rerun or split. Pull requests already in a batch stay there.",
     stage: runStage("merge"),
     requires: "operator",
     models: [],
@@ -338,15 +338,11 @@ export const STEPS: StepDef[] = [
     ],
     // No repo check: whether a PR may merge is its own (src/core/may.ts), applied by the step to each PR.
     run: async (ctx) => {
-      const { runMerge } = await import("../merge/index.ts");
       const { runBatches } = await import("../merge/batch.ts");
       const { runSingles } = await import("../merge/single.ts");
       const repo = String(ctx.params.repo), limit = Number(ctx.params.limit);
       const singly = await runSingles(ctx.db, { repo, limit, onMerged: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
-      if (singly) {
-        ctx.acted(singly.merged.length);
-        return `${repo}: ${singly.merged.length} merged singly, ${singly.refused.length} refused`;
-      }
+      const direct = singly?.merged.length ?? 0;
       // Batches land under what the day's merge limit leaves, read again before each landing, not under this job's share of it (the
       // share bounds what it starts). The day's usage counts this job's items as far as they were written; the rest of what it landed
       // is taken off here.
@@ -360,14 +356,11 @@ export const STEPS: StepDef[] = [
         if (perDay === null) return Infinity;
         return perDay - await usageToday(ctx.db, "merge") - Math.max(0, landed - (await writtenNow() - itemsBefore));
       };
-      const b = await runBatches(ctx.db, { repo, limit, onMerged: ctx.handled, by: byOfJob(ctx.job.requestedBy), dayLeft }, ctx.log);
+      // The batches advance what they hold and start only the PRs the plan sends to them.
+      const b = await runBatches(ctx.db, { repo, fallbackOnly: true, limit: Math.max(0, limit - direct), onMerged: (n) => ctx.handled(direct + n), by: byOfJob(ctx.job.requestedBy), dayLeft: async (landed) => await dayLeft(direct + landed) }, ctx.log);
       ctx.usageRun(b.runId);
-      let single = { merged: [] as string[], attempted: [] as string[], refused: [] as unknown[] };
-      if (limit > b.merged.length) {
-        single = await runMerge(ctx.db, { repo, limit: limit - b.merged.length, dryRun: false, singleOnly: true, onMerged: (n) => ctx.handled(b.merged.length + n), by: byOfJob(ctx.job.requestedBy) }, ctx.log);
-      }
-      ctx.acted(b.started.length + b.published.length + b.split.length + b.superseded.length + b.failed.length + single.merged.length + b.merged.length);
-      return `${repo}: ${b.merged.length} merged in batches (${b.started.length} started, ${b.published.length} opened, ${b.split.length} split), ${single.merged.length} merged singly`;
+      ctx.acted(b.started.length + b.published.length + b.split.length + b.superseded.length + b.failed.length + b.merged.length + direct);
+      return `${repo}: ${direct} merged directly${singly?.refused.length ? ` (${singly.refused.length} refused)` : ""}, ${b.merged.length} merged in batches (${b.started.length} started, ${b.published.length} opened, ${b.split.length} split)`;
     },
   },
   {

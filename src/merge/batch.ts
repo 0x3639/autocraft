@@ -43,6 +43,7 @@ import { branchOf, forkOf, mainHeadOf } from "../github/fork.ts";
 import type { Querier } from "../mirror.ts";
 import { refreshChecks, type PrChecks } from "../review/checks.ts";
 import { BatchGit } from "./batch-git.ts";
+import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
 import { firstRefusal, mergeVerdicts } from "./approval.ts";
 import { baseRefusal, recordLiveBase } from "./base.ts";
@@ -114,6 +115,8 @@ export type BatchParams = {
   dayLeft?: (landed: number) => Promise<number>;
   /** Who asked; default: an operator at the command line. */
   by?: By;
+  /** Start batches only of the PRs the plan sends to the batches; the others are merged directly. Without it every PR that may merge is batched. */
+  fallbackOnly?: boolean;
 };
 
 export type BatchSummary = { runId: string; repo: string; started: string[]; published: string[]; merged: number[]; failed: number[]; split: string[]; superseded: string[]; waiting: string[] };
@@ -397,8 +400,9 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     const none = { cands: [], max: 0, due: 0, backoff: null };
     const room = left() - reserved;
     if (!repoInScope(scope, "work") || room <= 0) return none;
-    // PRs in a repo Verify cannot build are left to the single-PR merge (the plan's merge action is not batchable).
-    const due = (await planned(db, "merge", { repo, by })).filter((p) => p.action.params?.batchable && !taken.has(p.facts.number));
+    // In the merge step a batch takes only the PRs whose plan sends them to the batches (the default branch outran the updates of their
+    // branches, src/core/decide.ts); it merges the others directly (src/merge/single.ts).
+    const due = (await planned(db, "merge", { repo, by })).filter((p) => p.action.params?.batchable && (!params.fallbackOnly || p.action.params?.path === "batch") && !taken.has(p.facts.number));
     if (!due.length) return none;
     const backoff = (await publishBackoffs(db, d.now(), [repo])).get(repo);
     if (backoff !== undefined && backoff > d.now().getTime()) return { ...none, due: due.length, backoff };
@@ -1050,38 +1054,7 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
 
   const trainState = async () => (await loadTrains(db, [repo]))[0]!;
 
-  /**
-   * What the default branch says about up-to-date branches: its rules (true: a required-checks rule asks for up-to-date branches), its
-   * classic protection's required checks (strict, loose, missing: GitHub answered 404) and, when `branchToo`, whether the branch is
-   * protected at all. Null: not read.
-   */
-  async function upToDateRules(branchToo: boolean): Promise<{ rules: boolean | null; protection: "strict" | "loose" | "missing" | null; protectedBranch: boolean | null }> {
-    let rules: boolean | null = null, protection: "strict" | "loose" | "missing" | null = null, protectedBranch: boolean | null = null;
-    const r = await d.exec("gh", ["api", `repos/${slugOf(repo)}/rules/branches/${branch}`]);
-    if (r.code === 0) {
-      try {
-        const list = JSON.parse(r.stdout) as { type?: string; parameters?: { strict_required_status_checks_policy?: boolean } }[];
-        if (Array.isArray(list)) rules = list.some((x) => x.type === "required_status_checks" && x.parameters?.strict_required_status_checks_policy === true);
-      } catch { /* not read */ }
-    }
-    const p = await d.exec("gh", ["api", `repos/${slugOf(repo)}/branches/${branch}/protection/required_status_checks`]);
-    if (p.code === 0) {
-      try {
-        const strict = (JSON.parse(p.stdout) as { strict?: unknown }).strict;
-        if (typeof strict === "boolean") protection = strict ? "strict" : "loose";
-      } catch { /* not read */ }
-    } else if (/\bHTTP 404\b|Not Found|not protected|not enabled/i.test(`${p.stderr} ${p.stdout}`)) protection = "missing";
-    if (branchToo) {
-      const b = await d.exec("gh", ["api", `repos/${slugOf(repo)}/branches/${branch}`]);
-      if (b.code === 0) {
-        try {
-          const v = (JSON.parse(b.stdout) as { protected?: unknown }).protected;
-          if (typeof v === "boolean") protectedBranch = v;
-        } catch { /* not read */ }
-      }
-    }
-    return { rules, protection, protectedBranch };
-  }
+  const upToDateRules = (branchToo: boolean) => readUpToDate(d.exec, repo, branch, branchToo);
 
   /**
    * The depth the train runs at now, read at a car start: the repo's depth, or 1 while its note stands. Above depth 1 the branch's rules
