@@ -217,8 +217,6 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["decisions", "prepare_requested_at", "TEXT"],
   // The repo's switch (src/data/control/repos.ts): on, AutoCraft does everything the workflow does there; off, it syncs and reads only.
   ["tracked_repos", "pipeline", "INTEGER NOT NULL DEFAULT 0"],
-  ["tracked_repos", "switched_by", "TEXT"],
-  ["tracked_repos", "switched_at", "TEXT"],
   ["conversation_turns", "seq", "INTEGER"],
   ["conversation_turns", "claim", "TEXT"],
   ["conversation_turns", "claimed_at", "TEXT"],
@@ -406,6 +404,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["pr_status_comments", "ping_failures", "INTEGER NOT NULL DEFAULT 0"],
   // Model replies at a red default-branch head that sorted none of its failed checks (src/mainfix): the third gives the head up.
   ["main_fixes", "tries", "INTEGER NOT NULL DEFAULT 0"],
+  // Who last flipped the repo's switch (tracked_repos.pipeline), and when.
+  ["tracked_repos", "switched_by", "TEXT"],
+  ["tracked_repos", "switched_at", "TEXT"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
