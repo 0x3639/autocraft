@@ -8,6 +8,13 @@ import { headOf, refOf } from "./read.ts";
 import { splitHead } from "./settle.ts";
 import type { HeadRef, RunApproval, RunResult, RunsInput, WaitingRun } from "./types.ts";
 
+/**
+ * The key in a row's `failed` map that says GitHub refused the identity the permission to approve runs at the head: AutoCraft tries
+ * again at a new head, once the installation's permissions change (clearRunDenials), or under the box identity, which has no such
+ * signal, at the next checks sync.
+ */
+export const RUNS_DENIED = "denied";
+
 /** How long approved runs may stay unfinished before the PR is trusted to CI's own state again. */
 const APPROVED_TTL_MS = 2 * 3_600_000;
 
@@ -32,7 +39,7 @@ export async function loadRunApprovals(db: Db, keys: KeySource): Promise<Map<Hea
  * Records the workflow runs waiting for approval at each open PR's head, from the check suites the sync read. The previous rows are read
  * and rewritten in one `db.write` because `approved` and `reread` carry over from them; the repos' switches are read before it.
  */
-export async function recordRuns(db: Db, rows: RunsInput[], at: string): Promise<void> {
+export async function recordRuns(db: Db, rows: RunsInput[], at: string, o: { dropDenied?: boolean } = {}): Promise<void> {
   const open = new Map<string, RunsInput>();
   for (const c of rows) if (c.state === "OPEN") open.set(refOf(c.repo, c.number), c);
   if (open.size === 0) return;
@@ -59,11 +66,30 @@ export async function recordRuns(db: Db, rows: RunsInput[], at: string): Promise
       if (!prev && !waiting.length) continue;
       // With the repo off nothing clears a mark the suites do not confirm, so the sync does.
       const reread = same?.reread && (suites.some((x) => x.conclusion === "ACTION_REQUIRED") || on.has(c.repo)) ? 1 : 0;
-      puts.push({ repo: c.repo, number: c.number, head_oid: c.head_oid, cross_repo: c.cross_repo ? 1 : 0, runs: JSON.stringify(waiting), approved: JSON.stringify(left), reread, failed: same?.failed ?? "{}", checked_at: at, approved_at: same?.approved_at ?? null });
+      puts.push({ repo: c.repo, number: c.number, head_oid: c.head_oid, cross_repo: c.cross_repo ? 1 : 0, runs: JSON.stringify(waiting), approved: JSON.stringify(left), reread, failed: o.dropDenied && same ? withoutDenied(same.failed) : same?.failed ?? "{}", checked_at: at, approved_at: same?.approved_at ?? null });
     }
     for (const values of kx.batches(puts))
       await q.run(q.k.insertInto("ci_run_approvals").values(values)
         .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head_oid", "cross_repo", "runs", "approved", "reread", "failed", "checked_at", "approved_at"]))));
+  });
+}
+
+const withoutDenied = (failed: string): string => {
+  const f = parse<Record<string, number>>(failed, {});
+  if (!(RUNS_DENIED in f)) return failed;
+  delete f[RUNS_DENIED];
+  return JSON.stringify(f);
+};
+
+/** Clears the RUNS_DENIED mark of the rows of the repos `which` names, so the ci-approve step tries their runs again. Returns how many rows it cleared. */
+export async function clearRunDenials(db: Db, which: (repo: string) => boolean): Promise<number> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const rows = (await q.all(q.k.selectFrom("ci_run_approvals").select(["repo", "number", "head_oid", "failed"])
+      .where((eb) => kx.like(db, eb.ref("failed"), eb.val(`%"${RUNS_DENIED}"%`))))).filter((r) => which(r.repo));
+    for (const r of rows)
+      await q.run(q.k.updateTable("ci_run_approvals").set({ failed: withoutDenied(r.failed) }).where("repo", "=", r.repo).where("number", "=", r.number).where("head_oid", "=", r.head_oid));
+    return rows.length;
   });
 }
 

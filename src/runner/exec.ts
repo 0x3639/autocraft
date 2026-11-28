@@ -8,14 +8,14 @@ import { AUTOPILOT_USER, KEY_ENABLED } from "./autopilot.ts";
 import { loadLiveConfig, readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../data/control/index.ts";
 import { loadJobUsage } from "../data/inference/index.ts";
 import { openJobPulse, type JobPulse, type JobResult } from "../data/jobs/index.ts";
-import { leaseSkipKeys, leaseSkips, PACED_SKIP, skipItem } from "./leases.ts";
+import { leaseSkipKeys, leaseSkips, pacedKey, skipItem } from "./leases.ts";
 import { jobRow, scrub, type JobRow } from "./jobs.ts";
 import { recordResult } from "../data/jobs/index.ts";
 import { loadSteps, validateParams, type StepContext } from "./steps.ts";
 import { JOB_DEADLINE_ENV, SLICE_SHARE } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
-import { pacedLine, stopWrites, WritePacedError } from "../github/write.ts";
+import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/write.ts";
 import { jobItem } from "./job-items.ts";
 
 const liveWrites = async (db: Db): Promise<boolean> => { const c = await loadLiveConfig(db); return c.pipelineEnabled || c.drain; };
@@ -161,9 +161,9 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     // A write the budget held back is no failure of the step or its items: the job ends waiting, with the time the budget frees,
     // and its work is left for a later job (no failure count, no backoff), which the planner queues once the budget has room.
     if (e instanceof WritePacedError) {
-      const line = pacedLine(e);
+      const at = pacedAt(e), line = budgetLine(at);
       const repo = typeof params.repo === "string" ? params.repo : null, number = typeof params.number === "number" ? params.number : null;
-      skipItem(`${PACED_SKIP}${repo ?? ""}#${number ?? ""}`, ctx.log, e.message);
+      skipItem(pacedKey(`${repo ?? ""}#${number ?? ""}`, at), ctx.log, e.message);
       if (repo !== null && number !== null) await jobItem(db, repo, number, line, ctx.log);
       const result = { usage: await usageJson(), leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys(), summary: `waiting: ${line}` };
       console.log(`${new Date().toISOString()} done: ${result.summary}`);

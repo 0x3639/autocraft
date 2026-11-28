@@ -1,5 +1,5 @@
 // A GitHub write the budget holds back fails no job: the job ends waiting with its item's wait line, no failure counts and the
-// planner queues the work again. The planner queues no more per-item write jobs than the budget has room for, the items a person
+// planner queues the work again once the budget frees. The planner queues no more per-item write jobs than the budget has room for, the items a person
 // started or approved first, and wakes when the budget frees.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -43,7 +43,10 @@ test("a paced write ends the job waiting, with the item's wait line, and the wor
   assert.match((await loadJobItems(db, [job.id])).get(job.id)?.[0]?.outcome ?? "", /^GitHub write budget: retry at/);
   assert.equal(await failureBackoff(db, "test-paced", Date.now(), { repo: "a", lane: 7 }), null, "no failure streak, no backoff");
   const lanes = [{ name: "lane", steps: ["test-paced"], perRepo: true, detect: async () => laneCandidates("test-paced", ["a"], [{ repo: "a", number: 7, approved: false }]) }];
-  assert.equal((await detectAutopilot(db, { lanes })).proposals.length, 1, "the waiting work is not taken for a job that had nothing to do");
+  const held = await detectAutopilot(db, { lanes });
+  assert.equal(held.proposals.length, 0, "not queued again before the budget frees");
+  assert.ok(held.wakeAt !== null && held.wakeAt !== undefined && held.wakeAt > Date.now(), "the planner wakes when it frees");
+  assert.equal((await detectAutopilot(db, { lanes, nowMs: Date.now() + 31_000 })).proposals.length, 1, "queued again once it frees, not taken for a job that had nothing to do");
 });
 
 test("per-item write jobs are capped to the write budget, those of started items first, and the planner wakes when it frees", async () => {

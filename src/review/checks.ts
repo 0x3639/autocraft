@@ -5,6 +5,7 @@ import { overallsAt, type Suite } from "../merge/ci-approval.ts";
 import type { Db } from "../db/index.ts";
 import { resolvePushes } from "../data/control/index.ts";
 import { recordRuns } from "../data/merge/index.ts";
+import { githubIdentity } from "../github/identity.ts";
 import { noteMergeable } from "../merge/mergeable.ts";
 import { settlePushing } from "../prepush/settle.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
@@ -119,7 +120,8 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
     repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft ? 1 : 0, overall: r.overall, checks: JSON.stringify(r.checks),
     mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,
   })), at);
-  await recordRuns(db, rows, at);
+  // Under the box identity no event says its permissions changed, so a refused approval is tried again after each sync.
+  await recordRuns(db, rows, at, { dropDenied: await githubIdentity(db) === "box" });
   await settlePushing(db, rows, at);
   await resolvePushes(db, rows.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, checks: JSON.stringify(r.checks) })), at);
   await noteMergeable(db, rows, at);

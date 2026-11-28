@@ -73,6 +73,8 @@ export function sizeOf(linesChanged: number): Size {
 
 /** Approval attempts per CI run before the PR is left to a person. */
 export const MAX_FAILURES = 2;
+/** What a person grants so AutoCraft may approve CI runs. */
+export const RUNS_PERMISSION = "the GitHub App's Actions permission (read and write)";
 /** Pre-merge tries of a head an hour apart (RETRY_AFTER_MS); the tries after them are 6 hours apart, for about a day. */
 export const PREMERGE_QUICK_TRIES = 3;
 /** A failed head counts as failed after this many pre-merge tries: the quick ones, then 4 slow ones. */

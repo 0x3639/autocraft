@@ -4,8 +4,8 @@
 // query (recordRuns); a merge refused for `action_required` marks the head for a read of its runs (markReread).
 // The ci-approve step approves them (approveRuns) in repos that are on, and on PRs a person started in any repo.
 import { jobItem } from "../runner/job-items.ts";
-import { leaseItem, PACED_SKIP, skipItem } from "../runner/leases.ts";
-import { MAX_FAILURES } from "../core/rules.ts";
+import { leaseItem, pacedKey, skipItem } from "../runner/leases.ts";
+import { MAX_FAILURES, RUNS_PERMISSION } from "../core/rules.ts";
 import { ciAt } from "../core/evidence.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { planned, runnable, type Planned } from "../core/select.ts";
@@ -13,11 +13,12 @@ import type { PlanSet } from "../core/plan-set.ts";
 import type { Exec } from "../fixup/git.ts";
 import { guard } from "../core/guard.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
-import { ghApproveRun, pacedLine, WritePacedError, type Writer } from "../github/write.ts";
+import { budgetLine, ghApproveRun, pacedAt, WritePacedError, type Writer } from "../github/write.ts";
+import { SECONDARY_LIMIT, SECONDARY_PAUSE_MS } from "../data/control/index.ts";
 import type { Gh } from "./safe-merge.ts";
 import { slugOf } from "../owners.ts";
 import { loadChecks } from "../data/mirror/index.ts";
-import { loadRunApprovals, markRereads, recordRuns as saveRuns, saveRunResults } from "../data/merge/index.ts";
+import { loadRunApprovals, markRereads, recordRuns as saveRuns, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
 import type { RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
 
@@ -33,14 +34,15 @@ const REPEATABLE = /HTTP (403|422)/;
 const NOT_WAITING = /not waiting for approval/i;
 /** GitHub's answer when the identity may not approve runs: asking again changes nothing until the permission is granted. */
 const NO_PERMISSION = /Resource not accessible by integration|Must have admin rights/i;
-/** What a person grants so AutoCraft can approve runs. */
-const PERMISSION = "the GitHub App's Actions permission (read and write)";
 
 const headOf = (repo: string, number: number, head: string): string => `${repo}#${number}@${head}`;
 
-/** Records the workflow runs waiting for approval at each open PR's head, from the check suites the sync read. */
-export async function recordRuns(db: Db, rows: readonly RunsInput[], at = new Date().toISOString()): Promise<void> {
-  await saveRuns(db, [...rows], at);
+/**
+ * Records the workflow runs waiting for approval at each open PR's head, from the check suites the sync read. `dropDenied`: the sync
+ * clears the marks of refused permission (RUNS_DENIED), as under the box identity, where no event says the permission changed.
+ */
+export async function recordRuns(db: Db, rows: readonly RunsInput[], at = new Date().toISOString(), o: { dropDenied?: boolean } = {}): Promise<void> {
+  await saveRuns(db, [...rows], at, o);
 }
 
 /** A merge was refused because of `action_required` runs the sync does not list: the step reads that head's runs. */
@@ -126,8 +128,9 @@ export type ApproveDeps = {
   by?: By;
 };
 /**
- * `failed`: PRs with runs GitHub refused or did not answer for, which a later job tries again. `paced`: the GitHub write budget ran out,
- * and when it frees ("GitHub write budget: retry at hh:mm UTC"); the PRs not reached are left for a later job.
+ * `failed`: PRs with runs GitHub refused or did not answer for, which a later job tries again. `paced`: the GitHub write budget ran out
+ * (or GitHub answered with its secondary rate limit), and when it frees ("GitHub write budget: retry at hh:mm UTC"); the PRs not reached
+ * are left for a later job.
  */
 export type ApproveResult = { approved: string[]; skipped: string[]; failed: string[]; paced: string | null };
 
@@ -136,13 +139,15 @@ export async function approveRuns(db: Db, repo: string, d: ApproveDeps): Promise
   const log = d.log ?? (() => {});
   const w: Writer = { db, login: ACTOR };
   const out: ApproveResult = { approved: [], skipped: [], failed: [], paced: null };
+  let pacedUntil = 0;
+  const pace = (at: number): void => { pacedUntil = at; out.paced = budgetLine(at); };
   const save = async (c: Candidate, runs: WaitingRun[], approved: number[], failed: Record<string, number>): Promise<void> =>
     await saveRunResults(db, [{ key: headOf(repo, c.number, c.head), runs, approved, failed, approvedNow: approved.length > 0 }]);
   for (const c of (await needsWork(db, repo, d.by, log)).filter((x) => d.number === undefined || x.number === d.number)) {
     if (out.approved.length + out.failed.length >= d.limit) break;
     const ref = `${repo}#${c.number}`;
     // The budget is the identity's on the repo's owner: once it ran out, the PRs after this one wait for it as well.
-    if (out.paced !== null) { await jobItem(db, repo, c.number, out.paced, log); skipItem(`${PACED_SKIP}${ref}`, log, out.paced, ref); continue; }
+    if (out.paced !== null) { await jobItem(db, repo, c.number, out.paced, log); skipItem(pacedKey(ref, pacedUntil), log, out.paced, ref); continue; }
     const release = await leaseItem(db, `approve-ci:${ref}`, log);
     if (!release) continue;
     try {
@@ -164,7 +169,7 @@ export async function approveRuns(db: Db, repo: string, d: ApproveDeps): Promise
         continue;
       }
       const todo = runs.filter((r) => r.event === "pull_request" && (c.failed[r.id] ?? 0) < MAX_FAILURES);
-      const failed = { ...c.failed };
+      const failed: Record<string, number> = { ...c.failed };
       // `done`: approved now; `gone`: waiting for no approval any more. Both leave the waiting list, and neither is a failure.
       const done: number[] = [], gone: number[] = [];
       let stopped: string | null = null, denied = false, refusal: string | null = null, bad = 0;
@@ -176,25 +181,27 @@ export async function approveRuns(db: Db, repo: string, d: ApproveDeps): Promise
           r = await ghApproveRun(w, d.exec, g, run.id, { head: c.head, workflow: run.name });
         } catch (e) {
           if (!(e instanceof WritePacedError)) throw e;
-          out.paced = pacedLine(e);
+          pace(pacedAt(e));
           break;
         }
         const answer = `${r.stderr} ${r.stdout}`;
         if (r.code === 0) done.push(run.id);
         else if (NOT_WAITING.test(answer)) gone.push(run.id);
-        // One refusal is enough: every run of the PR, and every later try, gets the same answer until the permission is granted.
-        else if (NO_PERMISSION.test(answer)) { denied = true; for (const x of todo) failed[x.id] = MAX_FAILURES; break; }
+        // GitHub's secondary rate limit says nothing about the run: the write module pauses the key, and the run is tried after it, uncounted.
+        else if (SECONDARY_LIMIT.test(answer)) { pace(Date.now() + SECONDARY_PAUSE_MS); break; }
+        // One refusal is enough: every run of the PR gets the same answer until the permission is granted, which clears the mark (RUNS_DENIED).
+        else if (NO_PERMISSION.test(answer)) { denied = true; failed[RUNS_DENIED] = 1; break; }
         else if (REPEATABLE.test(answer)) { bad++; failed[run.id] = (failed[run.id] ?? 0) + 1; refusal ??= (r.stderr || r.stdout).trim().replace(/^gh: /, "").slice(0, 120); }
         else { bad++; log(`${ref}: run ${run.id}: ${(r.stderr || r.stdout).trim().slice(0, 120)}; will retry`); }
       }
       const settled = [...done, ...gone];
       await save(c, runs.filter((r) => !settled.includes(r.id)), done, failed);
       if (stopped !== null) { await jobItem(db, repo, c.number, `CI runs not approved: ${stopped}`, log); out.skipped.push(ref); continue; }
-      if (denied) { await jobItem(db, repo, c.number, `CI runs not approved: GitHub refuses the approval without ${PERMISSION}; a person approves them on GitHub or grants it`, log); out.skipped.push(ref); continue; }
+      if (denied) { await jobItem(db, repo, c.number, `CI runs not approved: GitHub refuses the approval without ${RUNS_PERMISSION}; they are tried again once it is granted`, log); out.skipped.push(ref); continue; }
       if (out.paced !== null) {
         await jobItem(db, repo, c.number, settled.length ? `approved ${done.length} of ${todo.length} CI runs; ${out.paced}` : out.paced, log);
         // Refusals before the budget ran out are counted in `failed`; the job that takes the rest reads them.
-        skipItem(`${PACED_SKIP}${ref}`, log, out.paced, ref);
+        skipItem(pacedKey(ref, pacedUntil), log, out.paced, ref);
         continue;
       }
       (bad ? out.failed : out.approved).push(ref);

@@ -25,7 +25,7 @@ import { planCacheDiff, writePlanDiff } from "../core/plan-cache.ts";
 import { refreshLiveness } from "../liveness.ts";
 import { embedderId, modelName } from "../embed/model.ts";
 import { jevUsable } from "../agents/jev.ts";
-import { PACE_MAX_WAIT_MS, pipelineWriteRooms, pipelineWriteWaits } from "../github/write.ts";
+import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteRooms, pipelineWriteWaits } from "../github/write.ts";
 import { embedDue } from "../embed/store.ts";
 import { selectFixups } from "../fixup/select.ts";
 import { onRepos } from "../data/control/index.ts";
@@ -55,7 +55,7 @@ import { statusDiffOf } from "../core/status/pass.ts";
 import { gateKey, type GateNote, type JobRef, type LaneMark } from "../core/status/derive.ts";
 import { PIPELINE_DRAIN } from "../core/rules.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
-import { NO_TAKER_SKIP, PACED_SKIP, UNITS_RAN } from "./leases.ts";
+import { NO_TAKER_SKIP, PACED_SKIP, pacedUntil, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
 import { APPROVED_LANE, approvedLane, hasApprovedLane, isHeadSha, ITEM_LANE, laneOf, loadSteps, perItemLane, type Params, type StepDef } from "./steps.ts";
 import { repoInScope, repoOffText, type RepoScope, type ScopeFor } from "../core/scope.ts";
@@ -1385,6 +1385,8 @@ const ITEM_PROPOSALS_PER_LANE = 24;
  * Per-item steps whose work is GitHub writes, with no model call before them: the planner queues no more of their jobs in a pass than
  * the write budget of the repo's owner has room for (pipelineWriteRooms), the jobs of items a person started or approved first, and
  * the rest wait for the budget. Each gives the writes one job makes for its PR (at most 10 are counted, so a job always fits a free minute).
+ * A job is queued while the budget has room for one write: one that needs more makes what fits and leaves the rest for a later job
+ * (Approve waiting CI runs keeps the runs it approved).
  */
 const PACED_STEPS: Record<string, (f: PrFacts | undefined) => number> = {
   "ci-approve": (f) => Math.min(10, Math.max(1, f?.runs?.approvable ?? 1)),
@@ -1511,6 +1513,16 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         if (!warned.has(key)) { warned.add(key); log(`autopilot: ${stepName}: failed ${b.failures} times in a row${where}; retry at ${hhmm(b.until)}`); }
         return null;
       }
+      // The last job ended waiting for the GitHub write budget: it is not queued again before the time the budget frees, whatever its lane.
+      const until = pacedUntil((await lastJobEnd(db, stepName, repo, AUTOPILOT_USER, pr))?.lease_skip_keys ?? null);
+      if (until > ms) {
+        ctx.wake?.push(until);
+        const line = budgetLine(until);
+        note(stepName, { why: `The GitHub write budget${repo === null ? "" : ` for ${repo}`} is used up until ${hhmm(until)}`, kind: "timer", until }, { repo, number: pr });
+        if (repo !== null && pr !== null) (ctx.paced ??= new Map()).set(`${repo}#${pr}`, line);
+        held = `${stepName}: ${line}`;
+        return null;
+      }
       const idle = poll ? null : await unchangedSinceIdle(db, stepName, repo, fp, { lane: pr, byRefs: refs !== undefined, topics: lane.topics ?? INPUT_TOPICS });
       // Unchanged input is re-checked when the input changes; a started item it holds too long is re-planned by the stall guard.
       if (idle) { note(stepName, idle.parked ? { why: idle.why, kind: "capacity" } : { why: idle.why, kind: "none", holder: `input:${stepName}` }, onItem); return null; }
@@ -1567,7 +1579,8 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   };
   const holdItem = (c: Candidate, why: string | null): void => { if (why) for (const r of refsOfCandidate(c)) if (!itemHolds.has(r)) itemHolds.set(r, why); };
   // The write budget of each pacing key (src/github/write.ts), read on the first per-item job of a PACED_STEPS step, less the writes of
-  // such jobs already queued; each proposed job takes its writes from it.
+  // such jobs already queued or running (a running job's writes so far count twice, which errs on the side of fewer jobs that end paced);
+  // each proposed job takes its writes from it.
   const rooms = new Map<string, { room: number; nextAt: number }>(), keyOf = new Map<string, string>();
   let factsOf: Map<string, PrFacts> | null = null;
   const writesOf = async (step: string, repo: string, number: number): Promise<number> => {
@@ -1576,7 +1589,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   };
   const budgetOf = async (repo: string): Promise<{ room: number; nextAt: number }> => {
     if (!keyOf.has(repo)) {
-      const queued = live.filter((j) => j.state === "queued" && j.repo !== null && j.number !== null && PACED_STEPS[j.step] && perItemLane(j.params));
+      const queued = live.filter((j) => (j.state === "queued" || j.state === "running") && j.repo !== null && j.number !== null && PACED_STEPS[j.step] && perItemLane(j.params));
       const fresh = [...new Set([repo, ...ctx.tracked, ...queued.map((j) => j.repo!)])].filter((r) => !keyOf.has(r));
       for (const [r, b] of await pipelineWriteRooms(db, fresh, ms)) {
         keyOf.set(r, b.key);
@@ -1586,20 +1599,24 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     }
     return rooms.get(keyOf.get(repo)!)!;
   };
+  /** Whether the candidate's per-item job writes to GitHub against the budget: a PACED_STEPS step, or a step whose last job for the PR ended waiting for it (its PACED_SKIP key). */
+  const writesPaced = async (c: Candidate): Promise<boolean> => {
+    const n = lanePrOf(c.params), repo = c.params.repo;
+    if (n === null || typeof repo !== "string") return false;
+    return !!PACED_STEPS[c.step] || endedPaced((await lastJobEnd(db, c.step, repo, AUTOPILOT_USER, n))?.lease_skip_keys ?? null);
+  };
   /**
-   * Takes a per-item job's writes from its repo's budget; the wait line when the budget has no room for them. A per-item job of any other
-   * step whose last job for the PR ended waiting for the budget (its PACED_SKIP key) needs room for one write, so it is not queued again
-   * only to wait once more.
+   * Takes a per-item job's writes from its repo's budget, at most what is left; the wait line when the budget has no room for one write.
+   * A job of a step outside PACED_STEPS counts one write.
    */
   const takeWrites = async (c: Candidate): Promise<string | null> => {
-    const n = lanePrOf(c.params), repo = c.params.repo;
-    if (n === null || typeof repo !== "string") return null;
-    if (!PACED_STEPS[c.step] && !endedPaced((await lastJobEnd(db, c.step, repo, AUTOPILOT_USER, n))?.lease_skip_keys ?? null)) return null;
+    if (!await writesPaced(c)) return null;
+    const n = lanePrOf(c.params)!, repo = c.params.repo as string;
     const [b, writes] = [await budgetOf(repo), PACED_STEPS[c.step] ? await writesOf(c.step, repo, n) : 1];
-    if (b.room >= writes) { b.room -= writes; return null; }
+    if (b.room >= 1) { b.room -= Math.min(b.room, writes); return null; }
     ctx.wake?.push(b.nextAt);
     note(c.step, { why: `The GitHub write budget for ${repo} is used up until ${hhmm(b.nextAt)}`, kind: "timer", until: b.nextAt }, { repo });
-    const line = `GitHub write budget: retry at ${hhmm(b.nextAt)}`;
+    const line = budgetLine(b.nextAt);
     (ctx.paced ??= new Map()).set(`${repo}#${n}`, line);
     return line;
   };
@@ -1619,7 +1636,8 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     if (c.refs?.length) proposalRefs.set(proposal, c.refs.map((r) => r.number));
     return true;
   };
-  // Item jobs of PACED_STEPS steps wait until every lane's jobs of items a person started or approved took their writes.
+  // Item jobs that write against the budget (writesPaced) wait until every lane's jobs of items a person started or approved took their
+  // writes. A started item's job is held only when no write is left, so nothing after it in the pass takes room ahead of it.
   const later: { lane: Lane; c: Candidate }[] = [];
   for (const lane of orderLanes(lanes, tops)) {
     try {
@@ -1635,7 +1653,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         const scope = scopeOf(c.scope ?? lane.scope ?? "work");
         const outside = [c, c.gate].find((x) => x && typeof x.params.repo === "string" && !scope.has(x.params.repo));
         if (outside) { note(outside.step, { why: "outside the pipeline scope", kind: "none" }, { repo: outside.params.repo as string }); holdItem(c, "outside the pipeline scope"); continue; }
-        if (item && PACED_STEPS[c.step]) { later.push({ lane, c }); items++; continue; }
+        if (item && await writesPaced(c)) { later.push({ lane, c }); items++; continue; }
         if (!await propose(lane, c)) continue;
         if (item) items++;
         else if (!approvedLane(lanePr) && ++taken >= perLane) break;

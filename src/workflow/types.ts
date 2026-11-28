@@ -88,7 +88,7 @@ export type Recommendation = {
   /** A yes runs no step of its own: the work goes on in the name of the person who says it, or AutoCraft looks again at what they settled on GitHub. */
   goes?: "on" | "look";
   /** What the question is about, which may clear without an answer: the question closes then and the item goes on. `lane`: the merge itself was refused for its approver's access. */
-  cause?: { code: "actor-gone"; lane?: true } | { code: "base-off-default" | "no-ci" | "mergeable-stuck" | "ci-approval-failed" | "red-ci" }
+  cause?: { code: "actor-gone"; lane?: true } | { code: "base-off-default" | "no-ci" | "mergeable-stuck" | "ci-approval-failed" | "ci-approval-denied" | "red-ci" }
     /** The fix-up made nothing at the head for a hold row in `state` (too-large, cannot-push, push-denied); it clears once that row is superseded. */
     | { code: "fix-unmade"; state: string }
     /** The merge leg ended because the try of its fix-up request `fix` ended in `state`; it clears once that try is superseded. */

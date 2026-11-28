@@ -57,13 +57,14 @@ const REVIEW_AGAIN: Partial<Record<WaitCode, (f?: PrFacts) => string>> = {
   "revision-failed": () => t("The implementation session ended, and its pull request is not ready to merge."),
 };
 
-type GithubCode = "base-off-default" | "no-ci" | "mergeable-stuck" | "ci-approval-failed";
+type GithubCode = "base-off-default" | "no-ci" | "mergeable-stuck" | "ci-approval-failed" | "ci-approval-denied";
 /** What only a person can change on GitHub. */
 const ON_GITHUB: Record<GithubCode, () => string> = {
   "base-off-default": () => t("Its base is not the default branch, and AutoCraft merges only into that: change its base on GitHub."),
   "no-ci": () => t("The repo has no CI, and AutoCraft merges only on green CI: add a CI workflow, or merge it on GitHub."),
   "mergeable-stuck": () => t("GitHub still reports the merge state as unknown: close and reopen the pull request on GitHub, which makes GitHub compute it."),
   "ci-approval-failed": () => t("AutoCraft could not approve its CI runs: approve them on GitHub."),
+  "ci-approval-denied": () => t("GitHub does not let AutoCraft approve its CI runs: grant the GitHub App's Actions permission (read and write), or approve them on GitHub."),
 };
 
 const onGithub = (code: WaitCode): code is GithubCode => Object.hasOwn(ON_GITHUB, code);
@@ -279,6 +280,7 @@ export function causeWent(cause: Recommendation["cause"], f: PrFacts | ItemFacts
     case "mergeable-stuck": return unknownStuck(f) === null && (f.mergeable === "MERGEABLE" || f.mergeable === "CONFLICTING") ? t("GitHub says whether it can be merged now.") : null;
     case "red-ci": return f.ci === "success" && !redAtHead(f) ? t("CI is green now.") : null;
     case "ci-approval-failed": return f.ci !== "unknown" && f.runs?.blocked !== "failed" && f.runs?.blocked !== "unsupported" ? t("Its CI runs wait for no approval any more.") : null;
+    case "ci-approval-denied": return f.ci !== "unknown" && f.runs?.blocked !== "denied" ? t("AutoCraft may approve its CI runs again.") : null;
     case "fix-unmade": {
       // The hold row at the head is gone (superseded); an approved PR's own fix-up runs again only while its tries last (fixupOf).
       const r = f.review;

@@ -36,7 +36,7 @@ export type QueueEntry = {
   /** Actions runs at the reviewed head that wait for a maintainer's approval (see ci-approval.ts); 0 when none or unknown. */
   runsWaiting: number;
   /** Why the pipeline does not approve them: the repo is Off, approving failed twice, or they are not runs it approves (not a fork's pull_request); null when it will. */
-  runsBlocked: "off" | "failed" | "unsupported" | null;
+  runsBlocked: "off" | "denied" | "failed" | "unsupported" | null;
   /** The repo has no CI at all (not just no checks on this PR yet). */
   noCi: boolean;
   refusedReason: string | null;
