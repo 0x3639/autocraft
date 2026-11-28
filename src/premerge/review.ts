@@ -117,7 +117,21 @@ export async function runPremerge(db: Db, params: PremergeParams, log: (line: st
     if (!release) return;
     try { await fn(); } finally { await release(); }
   };
-  await pool(cands.map((e) => async () => await leased(e, async () => {
+  // A head of a PR approved for merge that owes no reading of its own (our base merge that kept the PR's own diff, a checked fix-up) gets
+  // its row without a model call, so it does not wait for room on a Task Runner.
+  const calls: PremergeItem[] = [];
+  for (const e of cands) {
+    const kept = carried.get(`${refOf(e)}@${e.head}`);
+    if (!kept) { calls.push(e); continue; }
+    await leased(e, async () => {
+      await saveReviews(db, [kept]);
+      const n = kept.findings?.length ?? 0;
+      await jobItem(db, repo, e.number, n ? `pre-merge review carried from an earlier head, no model call: ${n} findings` : "pre-merge review not owed since the full review: clean, no model call", log);
+      s.carried++;
+      params.onHandled?.(++handled);
+    });
+  }
+  await pool(calls.map((e) => async () => await leased(e, async () => {
     const ref = refOf(e), head = e.head;
     const fail = async (error: string, final = false, lost = false) => {
       await jobItem(db, repo, e.number, error, log);
@@ -142,16 +156,6 @@ export async function runPremerge(db: Db, params: PremergeParams, log: (line: st
       const d = await rereadDiff(db, repo, e.number, head, deps.fetchDiff, liveBase, deps.now?.() ?? Date.now());
       if (d.ok && d.base && liveBase !== undefined && d.base !== liveBase) await recordLiveBase(db, repo, e.number, head, d.base, { by: "premerge", keepDiff: true });
       await jobItem(db, repo, e.number, d.ok ? "diff read again for the merge rule" : `diff not read again: ${d.error}`, log);
-      params.onHandled?.(++handled);
-      return;
-    }
-    // A head of a PR approved for merge that owes no reading of its own gets its row without a model call.
-    const kept = carried.get(`${ref}@${head}`);
-    if (kept) {
-      await saveReviews(db, [kept]);
-      const n = kept.findings?.length ?? 0;
-      await jobItem(db, repo, e.number, n ? `pre-merge review carried from an earlier head, no model call: ${n} findings` : "pre-merge review not owed since the full review: clean, no model call", log);
-      s.carried++;
       params.onHandled?.(++handled);
       return;
     }
@@ -193,7 +197,7 @@ export async function runPremerge(db: Db, params: PremergeParams, log: (line: st
       else await fail(!r.ok && r.error.startsWith(REFUSED_PREFIX) ? `retry: ${r.error}` : "retry: no valid reply from the model");
     }
     params.onHandled?.(++handled);
-  })), poolRoom(db, () => [repo], (i) => [{ repo, number: cands[i]!.number }]));
+  })), poolRoom(db, () => [repo], (i) => [{ repo, number: calls[i]!.number }]));
   log(`premerge ${repo}: ${s.reviewed} reviewed, ${s.carried} carried, ${s.findings} findings (${s.defects} blocking defects, ${s.notBlocking} not blocking), ${s.failed.length} without an answer, ${s.off.length} off the path, ${s.moved.length} moved`);
   return s;
 }

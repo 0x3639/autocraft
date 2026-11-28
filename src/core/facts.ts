@@ -2,7 +2,7 @@
 // core/pass-load.ts. Each concept has one definition here.
 import { listQuietPrs } from "../data/security/index.ts";
 import { HOLD_MAX, loadOwnLogins, permKey, standing, type ActFacts, type ActIdentity, type PermKey, type Standing } from "../data/access/index.ts";
-import { loadMainFixPrs, attemptsIn, conflictAskRetryAtOf, conflictBucketOf, cifixAt, fixupAtHead, lintOf, operatorTriesIn, premergeFixRunningIn, premergeFixUsedIn, premergeStalledIn, pushChainOf, type PushEdge } from "../data/changes/index.ts";
+import { loadMainFixPrs, attemptsIn, conflictAskRetryAtOf, conflictBucketOf, cifixAt, fixupAtHead, lintOf, operatorTriesIn, premergeFixRunningIn, premergeFixUsedIn, premergeStalledIn, pushChainOf, baseMergesTo, type PushEdge } from "../data/changes/index.ts";
 import { withConfig, config, switchedOn } from "../data/control/index.ts";
 import { loadUnsureHeads, unsentTries } from "../data/review/index.ts";
 import { prPass } from "../data/planner/index.ts";
@@ -25,7 +25,7 @@ import { staleFrom } from "../review/discussion.ts";
 import { holdsFrom, MIN_INTERVAL_KEY, minIntervalOf, nextUtcMidnight, type HoldCheck } from "../review/gate.ts";
 import { personReviewSince, roundWaits } from "./author-round.ts";
 import { NOT_RUST_REASON, PRIVATE_REASON, cachedRust } from "../verify/candidates.ts";
-import { BASE_NAME, FILING_LEASE_MS, FIXUP_MAX_ATTEMPTS, MAX_FAILURES, OFF_DEFAULT_REASON, PIPELINE_LOGIN_KEY, RULE_SIZES, pipelineWrites, sizeOf, unsentAsk, verifyRetryAt } from "./rules.ts";
+import { BASE_NAME, BEHIND_REFUSAL, FILING_LEASE_MS, FIXUP_MAX_ATTEMPTS, MAX_FAILURES, OFF_DEFAULT_REASON, PIPELINE_LOGIN_KEY, RULE_SIZES, pipelineWrites, sizeOf, unsentAsk, verifyRetryAt } from "./rules.ts";
 import { workScore } from "./work-score.ts";
 import { tripsOfRepo } from "./push-outcome.ts";
 import { pushAllowed } from "./gates.ts";
@@ -330,7 +330,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     score: workScore(wfFact) ?? d.ranks.get(ref)?.score ?? null, repoFacts: rf,
     review: null, post: { postable: false, posted: null },
     checksHere: false, checksOpen: false, ci: "unknown", vsMain: null, mergeable: i.mergeable ?? "UNKNOWN", unknown: null, runs: null,
-    lastMerge: null, runsApprovedAfterMerge: false, verifyOverride: false, verification: null, verifyUnavailable: null,
+    lastMerge: null, runsApprovedAfterMerge: false, behind: false, baseUpdates: 0, verifyOverride: false, verification: null, verifyUnavailable: null,
     handOver: false, mergeWaiting: false,
     premerge: null, premergeFixUsed: false, sensitive: null, statementConflicts: [], pushable: false, pushChain: [], conflict: null, inActiveBatch: d.merge.activeBatched.has(ref),
     fixup: null, lint: [], cifix: null, postmerge: null, batch: null, mainFix: false, baseOffDefault: false, changesRequested: null, gateFailureNote: null,
@@ -480,10 +480,11 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   /**
    * The conflict with the base branch at the queue head. A held PR has it only while someone works it (a live workflow, or a person's
    * fix-up queued at its head), since an approval or that fix-up merges the base into it (decide.ts conflictWanted); a hold nobody
-   * started keeps the facts it always had.
+   * started keeps the facts it always had. A PR the merge step found behind a base that requires up-to-date branches has them too:
+   * the conflict step updates its branch with the same merge of the base.
    */
   const conflictFacts = (): void => {
-    if (base.mergeable !== "CONFLICTING" || !i.base_ref) return;
+    if ((base.mergeable !== "CONFLICTING" && !base.behind) || !i.base_ref) return;
     // The comment asks the author to resolve it: never a bot, AutoCraft itself, or a quiet PR's author. Our own merge of the base still goes.
     const askless = authorUnaskable({ login: i.author, type: i.author_type, quiet: !!base.quiet, own: d.ownLogins }) !== null;
     const bucket = conflictBucketOf(patch.conflicts, { head: qh, pushable: base.pushable, gone: qh === head && !pushedOff, uncapped: owned !== null }, { push: pushAllowed(base, "conflict") || (!!base.operator?.fix && pushAllowed(base, "conflict", true)), comment: writesOn(base) && !askless }, now);
@@ -518,6 +519,9 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     base.lastMerge = { outcome: last.outcome, reason: last.reason, ci: last.ci, mergeable: last.mergeable, refusals: last.refusals };
     base.runsApprovedAfterMerge = !!wait?.approvedAt && wait.approvedAt > last.at;
   }
+  // GitHub reports the head behind its base, which it does where branches must be up to date (the checks read), or the merge step was refused for it.
+  base.behind = (ch?.head_oid === qh && ch.merge_state === "BEHIND") || (base.lastMerge?.outcome === "refused" && !!base.lastMerge.reason?.startsWith(BEHIND_REFUSAL));
+  base.baseUpdates = baseMergesTo(patch.pushes, qh);
   const v = d.merge.verifications.get(`${ref}@${qh}`);
   // The leg went to the queue over this result: the person had seen it when they answered (src/preapproval handOver).
   base.verifyOverride = !!handed && !!v?.finishedAt && (v.state === "failed" || v.state === "error") && v.finishedAt <= handed.updated_at;

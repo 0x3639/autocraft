@@ -594,7 +594,7 @@ From a shell: `autocraft-server pipeline on [--if-draining]|off|drain|status` fl
 
 ### Stall guard
 
-After every planner pass the runner checks each live workflow (state `running`) and each open merge batch for something that moves it: a queued or running job that names it (for a batch: its repo's `merge` or `checks` job), a queued or leased model call or a live build task about it, a job the pass proposed for it, or a named wait whose end AutoCraft re-checks (a person, the contributor, CI or GitHub, a Task Runner, a backoff with its time, a step held for a stated reason). A due action alone does not count. Code: `src/workflow/stall-guard.ts`.
+After every planner pass the runner checks each live workflow (state `running`) and each open merge batch for something that moves it: a queued or running job that names it (for a batch: its repo's `merge` or `checks` job; for an item whose merge is due, direct or into a batch: its repo's `merge` job), a queued or leased model call or a live build task about it, a job the pass proposed for it, or a named wait whose end AutoCraft re-checks (a person, the contributor, CI or GitHub, a Task Runner, a backoff with its time, a step held for a stated reason). A due action alone does not count. Code: `src/workflow/stall-guard.ts`.
 
 | Idle for | What happens |
 |---|---|

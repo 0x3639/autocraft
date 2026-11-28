@@ -2,7 +2,7 @@
 import {
   BATCHABLE, OFF_DEFAULT_REASON, passesNote, autoEligible, PREMERGE_DEFECT_REASON, PREMERGE_UNSURE_REASON, PREMERGE_FAILED_REASON, PREMERGE_MAX_TRIES, premergeRetryAt, RETRY_AFTER_MS,
   RULE_LABELS, RULE_SIZES, RULE_TIERS, UNSURE_REASON, VERIFY_UNAVAILABLE, ciAllows, conflictNote, verifyAllows, verifyOk,
-  FIXUP_MAX_ATTEMPTS, CIFIX_FINAL_STATES, CIFIX_MAX_PUSHES_PER_PR, CIFIX_MAX_TRIES, CIFIX_MAX_TRIES_PER_PR, STATE_REFUSAL, TRANSIENT_REFUSAL,
+  FIXUP_MAX_ATTEMPTS, CIFIX_FINAL_STATES, CIFIX_MAX_PUSHES_PER_PR, CIFIX_MAX_TRIES, CIFIX_MAX_TRIES_PER_PR, STATE_REFUSAL, TRANSIENT_REFUSAL, BASE_UPDATES_BEFORE_BATCH,
 } from "./rules.ts";
 import { IMPLEMENT_RETRIES } from "./backoff.ts";
 import { UNCHECKED_REASON } from "./sensitive.ts";
@@ -420,6 +420,18 @@ export function fixupOf(f: PrFacts): { bucket: FixupBucket; done: boolean } | nu
 /** The last refusal came from GitHub or the network and was tried once only: the merge is tried again. */
 const transientRetry = (f: PrFacts): boolean => f.lastMerge?.outcome === "refused" && !!f.lastMerge.reason && TRANSIENT_REFUSAL.test(f.lastMerge.reason) && (f.lastMerge.refusals ?? 1) < 2;
 
+/**
+ * GitHub reports the PR behind a default branch that requires up-to-date branches (or the merge step was refused for it), its CI is green,
+ * and the conflict step merges the base into it: the branch may be pushed to (in a repo that is Off, only for work a person started), and the default branch did not outrun BASE_UPDATES_BEFORE_BATCH
+ * updates of it in a row. Verify and the merge wait for the updated head.
+ */
+export const baseUpdateDue = (f: PrFacts): boolean =>
+  f.behind && f.mergeable === "MERGEABLE" && ciAllows(f.ci) && f.baseUpdates < BASE_UPDATES_BEFORE_BATCH && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
+  && !f.draft && fixAllowed(f) && conflictWanted(f) && pushAllowed(f, "conflict");
+
+/** A PR found behind that no update of ours brings up to date in time (or at all): it merges through an integration batch, built on the default branch. */
+const batchFallback = (f: PrFacts): boolean => f.behind && !baseUpdateDue(f);
+
 /** The last merge try was refused for a reason that is not about CI, mergeable or the head, and nothing changed since: only a person can clear it. */
 export function refusalStuck(f: PrFacts): boolean {
   const m = f.lastMerge;
@@ -820,7 +832,8 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
 
   // Verify: a take at the head (or a merge entry, which has no review), CI not failing, not verified yet (a stale verification does not count).
   // A PR approved for merge is verified once, at the head it merges (verifyDue).
-  const verifiable = mx ? !!f.head : !!r && r.head === f.head && r.verdict === "take" && !r.stale && verifyDue(f);
+  // A head that is updated from the base first is not verified: the updated head is (verified once, on the head that merges).
+  const verifiable = !baseUpdateDue(f) && (mx ? !!f.head : !!r && r.head === f.head && r.verdict === "take" && !r.stale && verifyDue(f));
   const again = f.verification?.retryAt !== undefined && f.verification.retryAt <= f.now;
   if (!held && !f.draft && verifiable && f.ci !== "failure" && (!f.verification || f.verification.state === "stale" || again)) {
     actions.push(act("verify", f.head, { bucket: f.verifyUnavailable ? "unavailable" : "plan" }));
@@ -847,6 +860,9 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
     // theirs too (core/may.ts mayPush).
     const byFix = !fixAllowed(f) && !!f.operator?.fix;
     if ((f.conflict.bucket === "merge" && !f.changesRequested) || f.conflict.bucket === "ask") actions.push(act("conflict", f.head, { bucket: f.conflict.bucket, ...(byFix ? { source: "operator" } : {}) }));
+  } else if (baseUpdateDue(f) && !held) {
+    // The same merge of the base brings a PR that is behind up to date; it never asks the contributor (a branch we cannot push goes to a batch).
+    actions.push(act("conflict", f.head, { bucket: "merge", update: true }));
   }
 
   // An implementation PR goes back to its session for the review's fixes and red CI, after a conflict is merged away.
@@ -886,11 +902,12 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
     // The follow-ups of an approved PR are filed before it merges; a filing the pipeline's own job may not run (refused, or the pipeline off) holds nothing back.
     const retrying = followUpsRetrying(f);
     const filingFirst = (followUpsDue(f) || reviewFollowUpsDue(f) || retrying) && mayRun({ facts: f, action: act("followups", f.head) }, "pipeline").ok;
-    if (eligible(f, e) && !refusedAsBefore(f, e) && !f.mergeWaiting && filingFirst) filingHeld = retrying && !followUpsDue(f) && !reviewFollowUpsDue(f) ? "retry" : true;
-    else if (eligible(f, e) && !refusedAsBefore(f, e) && !f.mergeWaiting) {
-      const singleOnly = f.verification?.state === VERIFY_UNAVAILABLE || f.verifyOverride || f.mainFix;
-      actions.push(act("merge", qHead, { singleOnly, batchable: !singleOnly }));
-    }
+    const singleOnly = f.verification?.state === VERIFY_UNAVAILABLE || f.verifyOverride || f.mainFix;
+    // A PR merges directly; one found behind that no update of ours brings up to date goes to a batch, unless it may only merge alone.
+    const toBatch = batchFallback(f) && !singleOnly;
+    const mergeDue = eligible(f, e) && (!refusedAsBefore(f, e) || toBatch) && !f.mergeWaiting && !baseUpdateDue(f);
+    if (mergeDue && filingFirst) filingHeld = retrying && !followUpsDue(f) && !reviewFollowUpsDue(f) ? "retry" : true;
+    else if (mergeDue) actions.push(act("merge", qHead, { singleOnly, batchable: !singleOnly, path: toBatch ? "batch" : "direct" }));
   }
 
   // A pre-approved merge before its hand-over: the PR is not merged or batched meanwhile (src/preapproval).
@@ -917,6 +934,11 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
     if (st === "ci-approval") return runsWait(f);
     // A batch holds its members' merges while merges are paused on the repo: the pause is what it waits on.
     if ((st === "in-batch" || st === "batch-checking") && f.tripped?.merge) return breakerWait("merge", f.tripped.merge);
+    if (baseUpdateDue(f)) return system("base-update", "the update of its branch from the default branch, which requires up-to-date branches");
+    if (st === "waiting-ci" && f.baseUpdates > 0 && f.mergeable === "MERGEABLE") return system("ci", "CI on its branch, updated from the default branch");
+    if ((st === "in-batch" || st === "batch-checking") && f.behind) {
+      return system("batch", f.baseUpdates >= BASE_UPDATES_BEFORE_BATCH ? `its batch: the default branch moved before CI finished on the last ${f.baseUpdates} updates of its branch` : "its batch: its branch is behind the default branch and AutoCraft cannot update it");
+    }
     if (st === "waiting-ci" && f.vsMain && "comparing" in f.vsMain) {
       return system("ci", `a comparison of its CI failures with the red default branch's${f.vsMain.at === null ? "" : `, read again after ${new Date(f.vsMain.at).toISOString().slice(11, 16)}`}`);
     }

@@ -74,3 +74,13 @@ test("a running workflow that nothing moves is re-planned, then stalled until a 
     await t.close();
   }
 });
+
+test("a due direct merge moves while its repo's merge job is queued or running", () => {
+  const input = (jobs: StallInput["jobs"]): StallInput => ({
+    at: Date.now(), workflows: [{ id: 1, repo: "o/app", number: 7, kind: "pr", prNumber: null, step: "merge" }],
+    plans: new Map([["o/app#7", { state: "ready", actions: ["merge"], wait: null, waitKind: null, waitCode: null, ci: "success" }]]),
+    jobs, stepKinds: new Map([["merge", new Set(["merge"])], ["checks", new Set<string>()]]), calls: new Set(), tasks: [], batches: [], holds: new Map(), failing: new Set(),
+  });
+  assert.equal(idleOf(input([{ step: "merge", repo: "o/app", refs: [] }])).length, 0);
+  assert.equal(idleOf(input([{ step: "checks", repo: "o/app", refs: [] }])).length, 1, "a checks job merges nothing");
+});

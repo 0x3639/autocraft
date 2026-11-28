@@ -39,7 +39,17 @@ export const UNKNOWN_REREADS = 1;
 export const TRANSIENT_REFUSAL = /\b5\d\d\b|timed? ?out|ETIMEDOUT|ECONN|EAI_AGAIN|rate limit|temporar|unavailable|bad gateway/i;
 
 /** A merge refusal that only reports the state of CI, mergeable or the head: it clears when that state changes. Any other refusal is asked about. */
-export const STATE_REFUSAL = /^(not ready at merge time|head moved|no longer open|GitHub returned no such PR|the operator's merge answer is gone|verification at)/;
+export const STATE_REFUSAL = /^(not ready at merge time|head moved|no longer open|GitHub returned no such PR|the operator's merge answer is gone|verification at|behind the default branch)/;
+/**
+ * The merge step's refusal of a PR that GitHub reports behind its base on a default branch that requires up-to-date branches. The conflict
+ * step then merges the base into the branch (an update of ours, which keeps the approval), and the PR merges once CI is green on the new head.
+ */
+export const BEHIND_REFUSAL = "behind the default branch, which requires branches to be up to date before merging";
+/**
+ * Updates of a PR's branch from its base in a row after which a PR found behind again goes to the integration batches instead: the default
+ * branch moved before CI finished on each of them, so another update would most likely be overtaken too.
+ */
+export const BASE_UPDATES_BEFORE_BATCH = 2;
 /** Why nothing merges a PR aimed elsewhere, whoever approves it. */
 export const OFF_DEFAULT_REASON = "its base is not the default branch";
 /** CI lets a head merge only once it passed, also where a person approved the merge and in a repo that has no CI. */

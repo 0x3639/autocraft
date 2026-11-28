@@ -35,11 +35,11 @@ test("a write and its audit row land together, and a failed outer transaction ke
   assert.equal((await loadTrackedRepos(db)).get("app")?.on, true);
   assert.deepEqual(await actions(db), ["repo-track", "repo-pipeline"]);
 
-  const save = () => saveSettings(db, [{ key: "single_merge_max", value: "7" }], "op");
+  const save = () => saveSettings(db, [{ key: "review_min_interval_minutes", value: "7" }], "op");
   await failing(save);
-  assert.ok(!(await listSettings(db)).some((r) => r.key === "single_merge_max"));
+  assert.ok(!(await listSettings(db)).some((r) => r.key === "review_min_interval_minutes"));
   assert.deepEqual(await actions(db), ["repo-track", "repo-pipeline"]);
   await save();
-  assert.ok((await listSettings(db)).some((r) => r.key === "single_merge_max"));
+  assert.ok((await listSettings(db)).some((r) => r.key === "review_min_interval_minutes"));
   assert.deepEqual(await actions(db), ["repo-track", "repo-pipeline", "settings-save"]);
 }));

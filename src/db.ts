@@ -52,6 +52,8 @@ export function dataDir(env: NodeJS.ProcessEnv = process.env): string {
 
 // Columns added to existing tables before the module state (ADDED_COLUMNS joins the lists).
 const BASE_COLUMNS: [table: string, column: string, type: string][] = [
+  // GitHub's merge state status at the head (BEHIND: the base has commits the head lacks, where branches must be up to date), src/core/facts.ts behind.
+  ["pr_checks", "merge_state", "TEXT"],
   ["opus_reviews", "base_ref", "TEXT"],
   ["fast_track", "weight", "INTEGER NOT NULL DEFAULT 5"],
   ["items", "reactions_count", "INTEGER"],

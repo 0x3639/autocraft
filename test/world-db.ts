@@ -36,7 +36,7 @@ export const CHECK = "gate / test";
 
 /** What reached GitHub. `head` is the head the write was for, where the write names one. */
 export type Write = { kind: "merge" | "assign" | "comment" | "close" | "pr" | "push"; number: number; head?: string; detail?: string };
-type Live = { head: string; state: string; draft?: boolean; mergeable: string; ci: string; authors: string[]; assignees: string[] };
+type Live = { head: string; state: string; draft?: boolean; mergeable: string; /** GitHub's merge state status, when the test sets one. */ mergeState?: string; ci: string; authors: string[]; assignees: string[] };
 
 /**
  * Runs `passes` in turn, up to `most` rounds, until each has run and written nothing since the last write: a pass reads the
@@ -108,7 +108,7 @@ export async function world() {
         const l = live.get(x)!;
         const done = l.ci !== "pending";
         return [`pr${x}`, {
-          number: x, state: l.state, isDraft: l.draft ?? false, headRefOid: l.head, mergeable: l.mergeable, maintainerCanModify: true,
+          number: x, state: l.state, isDraft: l.draft ?? false, headRefOid: l.head, mergeable: l.mergeable, mergeStateStatus: l.mergeState ?? null, maintainerCanModify: true,
           commits: { nodes: [{ commit: { oid: l.head, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: CHECK, status: done ? "COMPLETED" : "IN_PROGRESS", conclusion: done ? l.ci.toUpperCase() : null }] } } } }] },
         }];
       })) };
@@ -249,8 +249,8 @@ export async function world() {
     /** Sync saw a push: the PR has a new head, with green checks at it. */
     async synced(n: number, head: string) {
       await db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = ?").run(head, n);
-      await db.prepare("UPDATE pr_checks SET head_oid = ?, overall = 'success', mergeable = 'MERGEABLE', fetched_at = ? WHERE repo = 'app' AND number = ?").run(head, T1, n);
-      live.get(n)!.head = head;
+      await db.prepare("UPDATE pr_checks SET head_oid = ?, overall = 'success', mergeable = 'MERGEABLE', merge_state = NULL, fetched_at = ? WHERE repo = 'app' AND number = ?").run(head, T1, n);
+      Object.assign(live.get(n)!, { head, mergeState: undefined });
       return w;
     },
     /** An open issue with its classification. */

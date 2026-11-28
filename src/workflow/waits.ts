@@ -181,7 +181,7 @@ const BY_OTHERS: Partial<Record<WaitCode, string>> = {
 };
 
 /** The state line of an item whose merge waits for a step of AutoCraft's own that the plan names by its wait code. */
-const OWN_STEPS: Partial<Record<WaitCode, string>> = { followups: tk("Filing follow-ups before the merge") };
+const OWN_STEPS: Partial<Record<WaitCode, string>> = { followups: tk("Filing follow-ups before the merge"), "base-update": tk("Updating the branch from the default branch before the merge") };
 
 /** Plan waits that name a person, shown only to readers who may see whom the work is for. */
 const NAMES_PERSON: ReadonlySet<WaitCode> = new Set(["actor-gone", "actor-unknown", "sign-in"]);

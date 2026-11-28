@@ -19,6 +19,8 @@ export type PrChecks = {
   repo: string; number: number; head_oid: string; state: string; is_draft: boolean;
   overall: Overall; checks: { name: string; state: CheckState }[];
   mergeable: string | null; maintainer_can_modify: boolean;
+  /** GitHub's merge state status (CLEAN, BEHIND, BLOCKED, ...), null when not reported. */
+  merge_state?: string | null;
   /** The PR comes from a fork, and the workflow runs' check suites at its head. */
   cross_repo?: boolean; suites?: Suite[];
 };
@@ -26,7 +28,7 @@ export type PrChecks = {
 export function checksQuery(numbers: number[]): string {
   const prs = numbers.map((n) => `
     pr${n}: pullRequest(number: ${n}) {
-      number state isDraft headRefOid mergeable maintainerCanModify isCrossRepository
+      number state isDraft headRefOid mergeable mergeStateStatus maintainerCanModify isCrossRepository
       commits(last: 1) { nodes { commit { oid
         checkSuites(last: 20, filterBy: { appId: 15368 }) { nodes { status conclusion workflowRun { databaseId event workflow { name } } } }
         statusCheckRollup { contexts(first: 100) { nodes {
@@ -65,7 +67,7 @@ export function overallOf(states: CheckState[]): Overall {
 }
 
 type PrNode = {
-  number: number; state: string; isDraft: boolean; headRefOid: string; mergeable: string | null; maintainerCanModify: boolean; isCrossRepository?: boolean;
+  number: number; state: string; isDraft: boolean; headRefOid: string; mergeable: string | null; mergeStateStatus?: string | null; maintainerCanModify: boolean; isCrossRepository?: boolean;
   commits?: { nodes?: { commit?: { oid?: string; checkSuites?: { nodes?: ({ status?: string; conclusion?: string | null; workflowRun?: { databaseId?: number | null; event?: string; workflow?: { name?: string } | null } | null } | null)[] }; statusCheckRollup?: { contexts?: { nodes?: Ctx[] } } | null } }[] };
 };
 
@@ -99,7 +101,7 @@ export function parseChecks(repo: string, repository: Record<string, PrNode | nu
     out.push({
       repo, number: node.number, head_oid: node.headRefOid, state: node.state, is_draft: !!node.isDraft,
       overall: unsettled && overall !== "failure" ? "pending" : overall, checks,
-      mergeable: node.mergeable ?? null, maintainer_can_modify: !!node.maintainerCanModify,
+      mergeable: node.mergeable ?? null, merge_state: node.mergeStateStatus ?? null, maintainer_can_modify: !!node.maintainerCanModify,
       cross_repo: !!node.isCrossRepository, suites,
     });
   }
@@ -115,7 +117,7 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
   rows = [...new Map(rows.map((r) => [`${r.repo}#${r.number}`, r])).values()];
   await saveCheckRows(db, rows.map((r) => ({
     repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft ? 1 : 0, overall: r.overall, checks: JSON.stringify(r.checks),
-    mergeable: r.mergeable, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,
+    mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,
   })), at);
   await recordRuns(db, rows, at);
   await settlePushing(db, rows, at);

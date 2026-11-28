@@ -229,7 +229,7 @@ describe("a repo whose automatic work is off", () => {
     assert.deepEqual(await actions(w, 2), ["merge"]);
     assert.deepEqual(await jobs(w, "merge"), ["merge"]);
     const lane: LaneDeps = { vault: { userToken: async () => ({ ok: true, access: "token" }) }, permission: async () => "write" };
-    const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, { ...w.gh.mergeDeps(), lane }, async () => ({ ok: true, text: DIFF }));
+    const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, { ...w.gh.mergeDeps(), lane });
     assert.deepEqual(s?.merged, ["app#2"]);
     assert.deepEqual(w.gh.writesOf("merge").map((x) => x.number), [2]);
     assert.deepEqual(await jobs(w, "merge"), []);

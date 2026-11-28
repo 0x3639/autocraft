@@ -5,6 +5,8 @@
 //
 // Without --apply it is a dry run: it reads the local tables only, calls nothing and writes nothing.
 import { baseRefusal, recordLiveBase } from "./base.ts";
+import { requiresUpToDate } from "./up-to-date.ts";
+import { BEHIND_REFUSAL } from "../core/rules.ts";
 import { inRepoScope } from "../runner/scope.ts";
 import { mergeVerdicts } from "./approval.ts";
 import { DRAFT_REFUSAL } from "./safe-merge.ts";
@@ -82,6 +84,8 @@ export type MergeDeps = {
   lane?: LaneDeps;
   /** `$AUTOCRAFT_MERGE_CMD`, default the built-in `safe-merge`. */
   mergeCommand: string;
+  /** Whether the repo's default branch requires up-to-date branches (true, false, null: not read); default: its rules and protection, read through gh. */
+  upToDate?: (repo: string, branch: string) => Promise<boolean | null>;
 };
 
 export type MergeParams = {
@@ -92,10 +96,6 @@ export type MergeParams = {
   dryRun?: boolean;
   /** Only PRs this accepts are merged. */
   only?: (e: QueueEntry) => boolean;
-  /** Only the PRs whose merge action is single-only are merged (the rest are left to the integration batches). */
-  singleOnly?: boolean;
-  /** Stop at the first PR that is refused; the rest wait for the next round. */
-  stopOnRefusal?: boolean;
   /** Called with the running count of PRs merged, after each merge. */
   onMerged?: (merged: number) => void;
   /** Who asked; default: an operator at the command line. */
@@ -205,11 +205,11 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
   const by = params.by ?? CLI_BY;
   const mays = (await planned(db, "merge", { repo, refused: true })).map((p) => ({ p, may: mayRun(p, by) }));
   const due = mays.flatMap(({ p, may }) => (may.ok ? [p] : []));
-  const mergeDue = new Map(due.map((p) => [p.facts.number, { singleOnly: p.action.params?.singleOnly === true, verifyOverride: p.facts.verifyOverride }]));
+  const mergeDue = new Map(due.map((p) => [p.facts.number, { verifyOverride: p.facts.verifyOverride }]));
   const scores = await loadWorkScores(db, open.map((e) => ({ repo, number: e.number })));
   const score = (e: QueueEntry) => scores.get(refOf(e)) ?? NO_WORKFLOW_SCORE;
   // In work order (src/core/work-score.ts), unstarted PRs by number.
-  let picks = open.filter((e) => mergeDue.has(e.number) && (!params.only || params.only(e)) && (!params.singleOnly || mergeDue.get(e.number)!.singleOnly))
+  let picks = open.filter((e) => mergeDue.has(e.number) && (!params.only || params.only(e)))
     .sort((a, b) => score(b) - score(a) || a.number - b.number);
   if (params.limit !== undefined) picks = picks.slice(0, params.limit);
   const summary: MergeSummary = { runId, repo, dryRun, states, attempted: [], merged: [], refused: [] };
@@ -243,7 +243,6 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
 
   // One PR at a time; any error that isn't a refusal stops the run.
   for (const e of picks) {
-    if (params.stopOnRefusal && summary.refused.length) break;
     // Asked again now: a repo switch turned off or a workflow that stopped since the plan was made leaves the PR alone.
     const may = (await mergeVerdicts(db, repo, [{ number: e.number, head: e.head }])).get(e.number)!;
     if (!may.ok) { log(`  ${refOf(e)}: not merged: ${may.why.text}`); continue; }
@@ -262,8 +261,8 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
     summary.attempted.push(refOf(e));
     seen = null;
     const [ch] = await refreshChecks(db, d.querier, repo, [e.number]);
-    // GitHub often has no mergeable state yet right after a merge: end the round without a refusal on record.
-    if (params.stopOnRefusal && summary.merged.length && ch?.state === "OPEN" && ch.mergeable === "UNKNOWN") { log(`  ${refOf(e)}: GitHub has not computed its mergeable state yet; left for the next round`); summary.attempted.pop(); break; }
+    // GitHub often has no mergeable state yet right after a merge: the PR is left for the next round without a refusal on record.
+    if (summary.merged.length && ch?.state === "OPEN" && ch.mergeable === "UNKNOWN") { log(`  ${refOf(e)}: GitHub has not computed its mergeable state yet; left for the next round`); summary.attempted.pop(); continue; }
     if (!ch) { await refuse(e, null, "GitHub returned no such PR"); continue; }
     const ci = await ciNow(db, repo, ch);
     seen = { ci, mergeable: ch.mergeable ?? "UNKNOWN" };
@@ -284,6 +283,11 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
     // A retargeted PR is not a refusal either: the mirror takes the live base. A review that read another one is stale then and made again;
     // off the default branch the PR waits for a person.
     if (baseWhy) { await recordLiveBase(db, repo, e.number, e.head, info.baseRef); log(`  ${refOf(e)}: ${baseWhy}; not merged`); continue; }
+    const upToDate = info.mergeState === "BEHIND" || summary.merged.length ? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef) : null;
+    // Where the branch must be up to date, a merge of this run left the others behind, though GitHub may not report it yet: the next round reads them again.
+    if (summary.merged.length && upToDate === true) { log(`  ${refOf(e)}: the default branch requires up-to-date branches and just moved; left for the next round`); summary.attempted.pop(); continue; }
+    // GitHub reports BEHIND where the branch must be up to date: the refusal plans the update of the branch (src/core/decide.ts baseUpdateDue).
+    if (info.mergeState === "BEHIND" && upToDate !== false) { await refuse(e, null, BEHIND_REFUSAL); continue; }
     // Not a refusal: no merges row, so the queue keeps the PR and takes it up again once it is reviewed again.
     // The same read checks for a maintainer's changes-requested review, whatever merge command runs next.
     const gate = await liveGateChecked(db, d.querier, repo, e.number, e.head, log);

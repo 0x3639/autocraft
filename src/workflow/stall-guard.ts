@@ -37,7 +37,7 @@ export const STALL_GRACE_MS = 5 * 60_000;
 /** Decision: one re-plan per item or batch per hour. A re-plan runs a full pass and the jobs of the lanes that work it again. */
 export const REPLAN_EVERY_MS = 60 * 60_000;
 
-/** Steps whose repo jobs work the repo's merge batches (src/runner/autopilot.ts merge lane): they count for batches, not for an item outside one. */
+/** Steps whose repo jobs work the repo's merge batches (src/runner/autopilot.ts merge lane): they count for batches, and the merge job for an item outside one only through its due merge (a direct merge, or the batch it goes into). */
 const BATCH_STEPS: ReadonlySet<string> = new Set(["merge", "checks"]);
 
 /**
@@ -145,6 +145,7 @@ export function idleOf(x: StallInput): Idle[] {
   // Repo jobs that name no item work every item of their repo whose due action their lane takes.
   const repoJobs = x.jobs.filter((j) => j.repo !== null && !j.refs.length && !BATCH_STEPS.has(j.step));
   const batchJobRepos = new Set(x.jobs.filter((j) => j.repo !== null && BATCH_STEPS.has(j.step)).map((j) => j.repo!));
+  const mergeJobRepos = new Set(x.jobs.filter((j) => j.repo !== null && j.step === "merge").map((j) => j.repo!));
 
   const idleBatches = new Set<number>();
   for (const b of x.batches) {
@@ -176,7 +177,7 @@ export function idleOf(x: StallInput): Idle[] {
       if (batch) return !idleBatches.has(batch.id);
       if (!p) return false;
       if (namedWait(p)) return true;
-      if (p.actions.includes("merge") && trainRepos.has(w.repo)) return true;
+      if (p.actions.includes("merge") && (trainRepos.has(w.repo) || mergeJobRepos.has(w.repo))) return true;
       return repoJobs.some((j) => j.repo === w.repo && p.actions.some((k) => x.stepKinds.get(j.step)?.has(k)));
     });
     if (moves) continue;

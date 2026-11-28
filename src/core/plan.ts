@@ -279,6 +279,10 @@ export type PrFacts = {
   lastMerge: { outcome: string; reason: string | null; ci: string | null; mergeable: string | null; /** Refused tries at this head. */ refusals?: number } | null;
   /** Runs were approved after that attempt. */
   runsApprovedAfterMerge: boolean;
+  /** That attempt was refused because the PR is behind a default branch that requires up-to-date branches (BEHIND_REFUSAL). */
+  behind: boolean;
+  /** Our merges of the base branch in a row that made the reviewed head (src/data/changes baseMergesTo). */
+  baseUpdates: number;
   /** The merge was approved after the failed or errored verification of the head: that approval stands over it. */
   verifyOverride: boolean;
   /** `retryAt`: an errored verification that AutoCraft runs again then (ms; src/core/rules.ts verifyRetryAt); absent once its runs again are used up, and when a person's approval went past the error (verifyOverride). */

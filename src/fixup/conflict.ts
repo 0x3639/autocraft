@@ -254,7 +254,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
     if (!pr) return;
     if (pr.baseRefName && pr.baseRefName !== c.base) { await skip(`the base branch is now ${pr.baseRefName}`); return; }
     if (!await mergeInAllowed(db, x.repo, c.number, c.head, c.base)) { await skip(`${c.base} is neither the default branch nor the base the review read`); return; }
-    if (pr.mergeable !== "CONFLICTING") { x.log(`  ${ref}: skipped: GitHub no longer reports a conflict`); return; }
+    if (c.update ? pr.mergeable !== "MERGEABLE" : pr.mergeable !== "CONFLICTING") { x.log(`  ${ref}: skipped: ${c.update ? `GitHub reports its mergeable state as ${(pr.mergeable ?? "unknown").toLowerCase()}` : "GitHub no longer reports a conflict"}`); return; }
     const writes = pr.headRepository ? await ensureAuthorWrites(db, x.repo, c.number, pr.headRepository.nameWithOwner) : "no";
     if (writes === "unknown") { x.log(`  ${ref}: skipped: the author's permission could not be read yet`); return; }
     if (!pr.headRepository || !pushable(pr.headRepository.nameWithOwner, x.repo, pr.maintainerCanModify, pr.headRefName, await longLivedOf(db, x.repo), !!pr.headRef?.branchProtectionRule, writes === "yes")) { x.log(`  ${ref}: skipped: the branch is no longer pushable`); return; }
@@ -455,7 +455,9 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
     merged = true;
     if (own.ownDiff) await setOwnDiff(db, [{ repo: x.repo, number: c.number, toHead: commit, ownDiff: own.ownDiff, ownDelta: own.delta }]);
     x.summary.pushed.push(ref);
-    x.log(`  ${ref}: merged ${c.base} into the branch: ${short(commit)} on ${short(head)}${files.length ? `, resolved ${files.join(", ")}` : ""}`);
+    x.log(`  ${ref}: merged ${c.base} into the branch: ${short(commit)} on ${short(head)}${files.length ? `, resolved ${files.join(", ")}` : c.update ? " to bring it up to date" : ""}`);
+    // An update of a branch that was only behind says nothing the PR's checks and history do not show.
+    if (c.update && !files.length) return;
     const note: Note = files.length ? { by: "model", kind: "comment", model: CONFLICT.models[0] } : { by: "fixed" };
     const prev = await newestConflictNote(x, c, db);
     const cm = prev
