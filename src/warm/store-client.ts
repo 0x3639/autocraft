@@ -124,7 +124,7 @@ export class WebDav {
       })();
       this.made.set(path, p);
       // A failed creation is asked again by the next upload.
-      p.catch(() => this.made.delete(path));
+      void p.catch(() => this.made.delete(path));
     }
     return p;
   }
