@@ -12,6 +12,8 @@ import type { Action, ItemFacts, MergePath, Plan, PrFacts, WaitKind } from "./pl
 import { isQueueState } from "./plan.ts";
 import { statusOf, type ItemStatus } from "./item-status.ts";
 import { loadPlanSet, type PlanSet, type PlanSetOptions } from "./plan-set.ts";
+import { statusInputOf } from "./status/input.ts";
+import type { StateInput } from "./status/derive.ts";
 import { diffPlans, loadStoredPlans, savePlans, type PlanDiff, type StoredPlans } from "../data/planner/index.ts";
 import type { Db } from "../db/index.ts";
 
@@ -123,8 +125,8 @@ type RowWait = { wait: string | null; waitKind: WaitKind | null; waitCode: WaitC
 const waitOfPlan = (p: Pick<Plan, "wait" | "waitKind" | "waitCode">): RowWait => ({ wait: p.wait, waitKind: p.waitKind, waitCode: p.waitCode ?? null });
 const NO_WAIT: RowWait = { wait: null, waitKind: null, waitCode: null };
 
-/** One row per PR or item of the set. A PR with item facts gets both its plans in one row. */
-export function planRows(plans: PlanSet, plannedAt: string = new Date().toISOString()): PlanRow[] {
+/** One row per PR or item of the set. A PR with item facts gets both its plans in one row. `status` receives each row's status input (core/status). */
+export function planRows(plans: PlanSet, plannedAt: string = new Date().toISOString(), status?: StateInput[]): PlanRow[] {
   const prs = new Map(plans.prs.map((p) => [`${p.facts.repo}#${p.facts.number}`, p]));
   const rows: PlanRow[] = [];
   for (const { facts: f, plan: item } of plans.items) {
@@ -136,6 +138,7 @@ export function planRows(plans: PlanSet, plannedAt: string = new Date().toISOStr
     const work = actions.some((a) => isWork(a) && !a.refused);
     const hold = f.outsideHold ?? pr?.facts.outsideHold;
     const wait: RowWait = hold ? { wait: holdWait(hold), waitKind: "system", waitCode: "outside-hold" } : work ? NO_WAIT : waitOfPlan(pr?.plan.wait != null ? pr.plan : item);
+    status?.push(statusInputOf({ item: f, itemState: item.state, pr: pr?.facts ?? null, planState: pr ? pr.plan.state : item.state }, actions, wait));
     rows.push({
       repo: f.repo, number: f.number, kind: f.kind, head: pr?.facts.head ?? null, state: pr ? pr.plan.state : item.state, item_state: item.state,
       actions: JSON.stringify(actions), wait: wait.wait, reasons: JSON.stringify(pr?.plan.reasons ?? []), note: pr?.plan.note ?? null,
@@ -144,21 +147,25 @@ export function planRows(plans: PlanSet, plannedAt: string = new Date().toISOStr
   }
   // PRs outside the item facts: merged ones with a take review, and PRs of repos that are not tracked.
   for (const { facts: f, plan } of prs.values()) {
-    rows.push({ repo: f.repo, number: f.number, kind: "pr", head: f.head, state: plan.state, item_state: null, actions: JSON.stringify(stored(f, plan.actions)), wait: plan.wait, reasons: JSON.stringify(plan.reasons), note: plan.note, view: JSON.stringify(viewOf({ facts: f, plan }, null, waitOfPlan(plan), plannedAt)) });
+    const actions = stored(f, plan.actions);
+    rows.push({ repo: f.repo, number: f.number, kind: "pr", head: f.head, state: plan.state, item_state: null, actions: JSON.stringify(actions), wait: plan.wait, reasons: JSON.stringify(plan.reasons), note: plan.note, view: JSON.stringify(viewOf({ facts: f, plan }, null, waitOfPlan(plan), plannedAt)) });
+    status?.push(statusInputOf({ item: null, itemState: null, pr: f, planState: plan.state }, actions, waitOfPlan(plan)));
   }
   return rows;
 }
 
 export type PlanHistoryRow = { id: number; head: string | null; oldState: string | null; newState: string; oldWait: string | null; wait: string | null; reasons: string[]; at: string };
 
-export type PlanCacheDiff = { rows: PlanRow[]; at: string; stored: StoredPlans; changed: boolean; diff: PlanDiff };
+/** `status`: each row's status input, for the item states the planner derives beside the rows. */
+export type PlanCacheDiff = { rows: PlanRow[]; status: StateInput[]; at: string; stored: StoredPlans; changed: boolean; diff: PlanDiff };
 
 /** What the Plans change in the stored rows; nothing is written. `stored`: the stored rows, when the caller read them. */
 export async function planCacheDiff(db: Db, plans: PlanSet, stored?: StoredPlans, at: string = new Date().toISOString()): Promise<PlanCacheDiff> {
-  const rows = planRows(plans, at);
+  const status: StateInput[] = [];
+  const rows = planRows(plans, at, status);
   const have = stored ?? await loadStoredPlans(db);
   const diff = diffPlans(rows, have);
-  return { rows, at, stored: have, changed: diff.changed.length > 0 || diff.gone.length > 0, diff };
+  return { rows, status, at, stored: have, changed: diff.changed.length > 0 || diff.gone.length > 0, diff };
 }
 
 /** Writes what planCacheDiff() found; inside the caller's transaction when one is open. */

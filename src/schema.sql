@@ -2379,6 +2379,27 @@ CREATE TABLE IF NOT EXISTS liveness_items (
   checked_at TEXT NOT NULL,
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
+-- The item state machine (src/core/status): one row per item of the plan cache, derived by the planner beside item_plans in shadow;
+-- nothing decides on it yet. `key` names the condition `since` counts from (a fault keeps the `since` of the state it was found in);
+-- `deadline_at` is when the state must have moved, null for parked and terminal states.
+CREATE TABLE IF NOT EXISTS item_status (
+  repo TEXT NOT NULL, number INTEGER NOT NULL,
+  kind TEXT NOT NULL,                 -- pr | issue
+  state TEXT NOT NULL,                -- src/core/status/states.ts STATE_KINDS
+  step TEXT, resource TEXT, external TEXT,
+  executor_kind TEXT, executor_id INTEGER, -- the job that carries a running or queued step
+  owner TEXT,                         -- who acts next: autocraft | external | author | maintainers | holder
+  who TEXT,                           -- asking: the logins asked, comma-separated; held: who held it
+  wait_code TEXT,
+  invariant TEXT,                     -- a fault: the invariant that failed (src/core/status/derive.ts INVARIANTS)
+  detail TEXT,                        -- the wait or refusal in words, or a fault's evidence
+  background TEXT,                    -- triage or bookkeeping that runs beside the main state
+  key TEXT NOT NULL,
+  since TEXT NOT NULL,
+  deadline_at TEXT,
+  PRIMARY KEY (repo, number)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS item_status_state ON item_status(state, since);
 CREATE TABLE IF NOT EXISTS job_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   job_id INTEGER NOT NULL,
@@ -2545,7 +2566,7 @@ CREATE TABLE IF NOT EXISTS item_workflows (
   accepted_head TEXT,                 -- the PR head a person accepted; NULL: base_head and the merge legs say it (src/core/evidence.ts acceptedHeads)
   review_asked_at TEXT,               -- a merge entry: a person asked for a model review of the head, newer than this; null when it merges without one
   taken_by TEXT,                      -- a row the automatic merge rule started: the person whose answer last ran on it, who its questions go to (src/workflow/asked.ts)
-  closed_waits TEXT                   -- JSON {head, waits}: the plan waits whose questions closed by themselves at that head; each closes so once there (src/workflow/advance.ts)
+  closed_waits TEXT                   -- JSON {head, waits, at}: the plan waits whose questions closed by themselves at that head; each closes so again there only after CLOSED_WAIT_MS (src/workflow/advance.ts)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS item_workflows_live ON item_workflows(repo, number) WHERE state IN ('running', 'waiting', 'blocked', 'recommending');
 CREATE INDEX IF NOT EXISTS item_workflows_item ON item_workflows(repo, number, id);

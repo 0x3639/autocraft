@@ -50,7 +50,9 @@ import { mainFixClock, mainFixDueRepos } from "../mainfix/index.ts";
 import { statusDueIn, statusRetriesAt, statusRetriesDue } from "../prstatus/index.ts";
 import { waitsForHaiku } from "../priority/index.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
-import { loadLivenessState, loadStoredPlans } from "../data/planner/index.ts";
+import { loadItemStatus, loadLivenessState, loadStoredPlans, saveItemStatus, type StatusDiff } from "../data/planner/index.ts";
+import { statusDiffOf } from "../core/status/pass.ts";
+import type { JobRef, LaneMark } from "../core/status/derive.ts";
 import { PIPELINE_DRAIN } from "../core/rules.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, UNITS_RAN } from "./leases.ts";
@@ -1355,8 +1357,8 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         if (!warned.has(key)) { warned.add(key); log(`autopilot: ${stepName}: failed ${b.failures} times in a row${where}; retry at ${hhmm(b.until)}`); }
         return null;
       }
-      const idle = poll ? null : await unchangedSinceIdle(db, stepName, repo, fp, { lane: pr, byRefs: refs !== undefined, topics: lane.topics ?? INPUT_TOPICS });
-      if (idle) { note(stepName, idle); return null; }
+      const idle = poll ? null : await unchangedSinceIdle(db, stepName, repo, fp, { lane: pr, byRefs: refs !== undefined, topics: lane.topics ?? INPUT_TOPICS, ms });
+      if (idle) { ctx.wake?.push(idle.until); note(stepName, idle.why); return null; }
       if (lane.minGapMs) {
         const last = await lastJobEnd(db, stepName, repo, AUTOPILOT_USER);
         const next = last ? Date.parse(last.endedAt) + lane.minGapMs : 0;
@@ -1377,8 +1379,8 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   }
   // The lanes' reads and what the writes below compare with go out together. A read that fails here runs again by itself where it is used.
   const ahead = async <T>(p: Promise<T>): Promise<T | undefined> => { try { return await p; } catch { return undefined; } };
-  const [storedLanes, storedPlans, liveness] = await db.together(() => Promise.all([
-    opts.lanes ? undefined : ahead(loadLanes(db)), ahead(loadStoredPlans(db)), ahead(loadLivenessState(db)),
+  const [storedLanes, storedPlans, liveness, storedStatus] = await db.together(() => Promise.all([
+    opts.lanes ? undefined : ahead(loadLanes(db)), ahead(loadStoredPlans(db)), ahead(loadLivenessState(db)), ahead(loadItemStatus(db)),
     ...lanes.filter((l) => !closed.has(l.name) || (!opts.lanes && LANE_KINDS[l.name])).map(async (l) => {
       await Promise.all([ahead(detectOf(db, ctx, l)), closed.has(l.name) ? undefined : ahead(extraOf(db, l.extra))]);
     }),
@@ -1419,8 +1421,9 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   }
   // The lists the Next page shows come from the same pass, so the page needs no Plans of its own.
   let laneRows: LaneRow[] = [];
+  const marks = new Map<string, LaneMark[]>();
   if (!opts.lanes) {
-    try { laneRows = await changedLanes(db, lanes, ctx, storedLanes); } catch (e) { log(`autopilot: next items: ${(e as Error).message}`); }
+    try { laneRows = await changedLanes(db, lanes, ctx, storedLanes, marks); } catch (e) { log(`autopilot: next items: ${(e as Error).message}`); }
   }
   const lanesMs = performance.now() - t0 - loadMs;
   // The Plan cache: the planner's output for the dashboard. It is written with the Next lists and the pass's records in one transaction.
@@ -1428,12 +1431,20 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   const t1 = performance.now();
   try {
     const diff = await planCacheDiff(db, ctx.plans!, storedPlans);
+    // The item states, in shadow: derived from the same plans, the pass's jobs and proposals, the lanes' blocks and the gate's notes.
+    let states: StatusDiff | null = null;
+    try {
+      const jobs: JobRef[] = [...live.map((j) => ({ id: j.id, step: j.step, state: j.state === "running" ? "running" as const : "queued" as const, repo: j.repo, number: j.number, startedAt: j.started_at, requestedAt: j.requested_at ?? null })),
+        ...proposals.map((p) => ({ id: 0, step: p.step, state: "proposed" as const, repo: typeof p.params.repo === "string" ? p.params.repo : null, number: typeof p.params.number === "number" ? p.params.number : null, startedAt: null, requestedAt: null }))];
+      states = (await statusDiffOf(db, { inputs: diff.status, jobs, ...STEP_KINDS, lanes: marks, notes: { ...status, ...ctx.notes }, ...(storedStatus ? { stored: storedStatus } : {}), nowMs: ms })).diff;
+    } catch (e) { log(`autopilot: item status: ${(e as Error).message}`); }
     const write = async (): Promise<void> => {
       await saveLanes(db, laneRows, true);
       cache = await writePlanDiff(db, diff);
+      if (states) await saveItemStatus(db, states);
       await ctx.pass?.finish(performance.now() - t0);
     };
-    if (laneRows.length || diff.changed || ctx.pass?.logged) await db.write(write);
+    if (laneRows.length || diff.changed || states?.changed.length || states?.gone.length || ctx.pass?.logged) await db.write(write);
     else await write();
   } catch (e) { log(`autopilot: plan cache: ${(e as Error).message}`); }
   const cacheMs = performance.now() - t1;
@@ -1498,12 +1509,15 @@ function takerPartOf(fp: string, topics: readonly string[]): string | null {
  * A job without items that handled nothing, ran no pool unit to an end (UNITS_RAN) and only left work no Task Runner takes waits for
  * the takers, not for the rest of its input: it runs again once the taker signature, the work people started or approved (STARTED_TOPICS) or the lane's extra reading
  * changes. On a busy repo the other counters move on every pass, while the work it left stays untaken.
+ * Either holds for IDLE_RECHECK_MS after the job's end at most (`until`): an input the fingerprint misses then costs that long, not a stop.
  */
-async function unchangedSinceIdle(db: Db, step: string, repo: string | null, fp: string, o: { lane?: number | null; byRefs?: boolean; topics?: readonly string[] } = {}): Promise<string | null> {
+async function unchangedSinceIdle(db: Db, step: string, repo: string | null, fp: string, o: { lane?: number | null; byRefs?: boolean; topics?: readonly string[]; ms?: number } = {}): Promise<{ why: string; until: number } | null> {
   const lane = o.lane ?? null;
   const last = await lastJobEnd(db, step, repo, AUTOPILOT_USER, lane);
   const onlyLeft = !!last && !o.byRefs && onlyUntaken(last);
   if (!last || last.state !== "done" || !(wasIdle(last) || onlyLeft)) return null;
+  const until = Date.parse(last.endedAt) + IDLE_RECHECK_MS;
+  if (!(until > (o.ms ?? Date.now()))) return null;
   // A job that skipped items another job was working retries once no running job holds a lease on any of them. While one does, the step stays parked, so the planner does not queue it in a loop.
   // Skips for want of a taker do not count: such a step is woken by the taker signature in its fingerprint.
   const leaseKeys = leaseSkipKeys(last.lease_skip_keys);
@@ -1514,8 +1528,11 @@ async function unchangedSinceIdle(db: Db, step: string, repo: string | null, fp:
   const topics = o.topics ?? INPUT_TOPICS;
   if (parked ? (takerPartOf(fp, topics) ?? fp) !== (takerPartOf(rec.fp, topics) ?? rec.fp) : rec.fp !== fp) return null;
   if ((await releasedAt(db, step) ?? "") > last.endedAt) return null;
-  return parked ? "no Task Runner takes the work it left; it runs again when a Task Runner can take it" : "nothing to do: its input has not changed since the last run";
+  return { why: parked ? "no Task Runner takes the work it left; it runs again when a Task Runner can take it" : "nothing to do: its input has not changed since the last run", until };
 }
+
+/** The longest a step that handled nothing waits for its input to change before it runs again anyway (unchangedSinceIdle). Registered in the waits (Idle re-check). */
+export const IDLE_RECHECK_MS = 60 * 60_000;
 
 /** True when a job's pool units ran to an end other than a skip for want of a taker (UNITS_RAN): one may wait on work that is still going. */
 function unitsRan(keys: string | null): boolean {
@@ -1667,6 +1684,20 @@ export const LANE_KINDS: Record<string, ActionKind[]> = {
   "ci-approve": ["approve-ci"], cifix: ["cifix", "lint"], unassign: ["unassign"], premerge: ["premerge"], "premerge-followups": ["followups"],
 };
 
+/** The action kinds of each step's jobs and the steps of each action kind, from the lanes (the item state machine's executors). */
+export const STEP_KINDS = (() => {
+  const byStep = new Map<string, string[]>(), byKind = new Map<string, string[]>();
+  for (const lane of LANES) {
+    for (const step of lane.steps ?? []) {
+      for (const k of LANE_KINDS[lane.name] ?? []) {
+        if (!(byStep.get(step) ?? byStep.set(step, []).get(step)!).includes(k)) byStep.get(step)!.push(k);
+        if (!(byKind.get(k) ?? byKind.set(k, []).get(k)!).includes(step)) byKind.get(k)!.push(step);
+      }
+    }
+  }
+  return { kindsOfStep: (s: string): readonly string[] => byStep.get(s) ?? [], stepsOfKind: (k: string): readonly string[] => byKind.get(k) ?? [] };
+})();
+
 /** Lanes whose jobs are not about listed items (counters, collection, operator messages, per-repo scans); every other lane needs a LANE_KINDS entry. */
 export const NO_ITEM_LANES = ["rank", "verify-collect", "pr-build", "conversation", "conversation-maintainer", "postmerge", "postmerge-file", "main-fix", "cifix-rerun", "nightly", "eval", "pr-status"];
 
@@ -1734,12 +1765,17 @@ export type StoredLaneItems = Record<string, { total: number; items: LaneItem[] 
 type LaneRow = { lane: string; total: number; items: unknown[]; at: string };
 
 /** Each lane's items as this pass sees them: only the lanes that differ from the stored lists. The table belongs to the `plans` topic, which the planner does not take as input. */
-async function changedLanes(db: Db, lanes: Lane[], ctx: PlanCtx, stored?: Awaited<ReturnType<typeof loadLanes>>): Promise<LaneRow[]> {
+async function changedLanes(db: Db, lanes: Lane[], ctx: PlanCtx, stored?: Awaited<ReturnType<typeof loadLanes>>, marks?: Map<string, LaneMark[]>): Promise<LaneRow[]> {
   const old = new Map(stored ?? await loadLanes(db));
   const at = new Date().toISOString();
   const changed: LaneRow[] = [];
   for (const lane of lanes) {
     const all = await laneItems(db, ctx, lane);
+    if (marks) for (const i of all) {
+      const k = `${i.repo}#${i.number}`, m = { kind: i.action, blocked: i.blocked, refusal: i.refusal };
+      const l = marks.get(k);
+      if (l) l.push(m); else marks.set(k, [m]);
+    }
     const prev = old.get(lane.name);
     old.delete(lane.name);
     if (!all.length) { if (prev) changed.push({ lane: lane.name, total: 0, items: [], at }); continue; }

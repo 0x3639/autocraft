@@ -305,6 +305,18 @@ async function stepStalledChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return out;
 }
 
+/**
+ * The item states the planner derives in shadow: items whose state broke an invariant (faults) and items past their state's deadline.
+ * A warning while nothing decides on the states; `autocraft-server status faults` lists them.
+ */
+async function itemStatusCheck({ f }: CheckCtx): Promise<Check[]> {
+  const s = f.itemStatus;
+  if (s.faults === 0 && s.overdue === 0) return [ok("item-status", "/items", { of: s.rows })];
+  const parts = [s.faults ? `${s.faults} item${s.faults === 1 ? " is" : "s are"} in a fault state` : null, s.overdue ? `${s.overdue} ${s.overdue === 1 ? "is" : "are"} past their state's deadline` : null].filter(Boolean);
+  const since = [s.oldestFault, s.oldestOverdue].filter((x): x is string => x !== null).sort()[0] ?? null;
+  return [{ id: "item-status", state: "warn", text: `Item states (shadow): ${parts.join("; ")}`, brief: "Some items have no known way forward", since, count: s.faults + s.overdue, of: s.rows, to: "/items" }];
+}
+
 /** Open items that nothing will move and nobody is asked about (fail), or that have not changed for days (warn). Read from the result the runner stores after planner passes. */
 async function livenessCheck({ f }: CheckCtx): Promise<Check[]> {
   const l = f.liveness;
@@ -495,7 +507,7 @@ async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Chec
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stepStalledChecks, livenessCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

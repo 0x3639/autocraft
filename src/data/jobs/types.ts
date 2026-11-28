@@ -9,7 +9,7 @@ export type JobState = "queued" | "running" | "done" | "failed" | "cancelled";
 /** A `jobs` row with `state` typed. */
 export type JobRow = Omit<Selectable<DB["jobs"]>, "state"> & { state: JobState };
 export type NewJob = { step: string; params: Record<string, unknown>; repo: string | null; by: string };
-export type LiveJob = { id: number; step: string; state: JobState; repo: string | null; number: number | null; params: string; items: number | null; requested_by: string; resumes: number; cancel_requested_at: string | null; started_at: string | null; pid: number | null };
+export type LiveJob = { id: number; step: string; state: JobState; repo: string | null; number: number | null; params: string; items: number | null; requested_by: string; requested_at?: string; resumes: number; cancel_requested_at: string | null; started_at: string | null; pid: number | null };
 export type QueuedJob = { id: number; step: string; repo: string | null; params: string; limit: number | null; requested_by: string; resumes: number };
 export type RunningState = { id: number; cancel_requested_at: string | null; error: string | null; started_at: string | null; queued: boolean; lastLeaseAt: number | null };
 export type LogCursor = { lastSeq: number; lastNextStart: number; bytes: number[] };

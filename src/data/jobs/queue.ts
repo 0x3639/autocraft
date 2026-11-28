@@ -74,7 +74,7 @@ export async function listJobs(db: Db, filter: { step?: string; state?: string; 
 
 const liveJobs = (db: Db) => {
   const q = queryDb(db);
-  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "resumes", "cancel_requested_at", "started_at", "pid"])
+  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid"])
     .$narrowType<{ state: JobState }>().where("state", "in", ["queued", "running"]).orderBy("id");
 };
 

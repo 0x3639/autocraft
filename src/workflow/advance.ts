@@ -57,7 +57,7 @@ import { afterPush, atBlocker, conflictOf, droppedOf, onConflict, planOf, textFo
 import { askedBy, isOpenQuestion, openQuestionOf, viewOf } from "./question.ts";
 import { issueRecommendation, recommendsImplement } from "./issue-review.ts";
 import { listText, ROUND_STEP, stepsFor, type StepName } from "./status.ts";
-import { authorAsk, RULE_STARTER, type AuthorAsk, type Blocker, type ItemWorkflow, type PlanPart, type Recommendation } from "./types.ts";
+import { authorAsk, RULE_STARTER, type AuthorAsk, type Blocker, type ClosedWaits, type ItemWorkflow, type PlanPart, type Recommendation } from "./types.ts";
 import { candidatePr, workOf } from "./work.ts";
 
 const ACTOR = "pipeline";
@@ -202,8 +202,21 @@ function recounted(pass: Pass, w: ItemWorkflow, ref: string, head: string, f: Pr
   return count >= FAILED_TWICE ? null : t("The {step} has not failed twice since, so the work goes on.", { step: p.step });
 }
 
-/** The name under which a question's cause closes by itself at most once per head (ItemWorkflow.closedWaits): a plan wait, or a lane step's failures; null for the causes that settle for good. */
+/** The name under which a question's cause closes by itself at most once per head and CLOSED_WAIT_MS (ItemWorkflow.closedWaits): a plan wait, or a lane step's failures; null for the causes that settle for good. */
 const closeKey = (c: Recommendation["cause"]): string | null => (c?.code === "wait" ? c.wait : c?.code === "lane-failed" ? `lane:${c.lane}` : null);
+
+/**
+ * How long a cause that closed its question by itself at a head keeps the question that comes back for it there from closing by itself
+ * again, so the two cannot alternate on every pass. Past it the cause is checked again: a cause the facts misread costs this, not a stop.
+ */
+export const CLOSED_WAIT_MS = 60 * 60_000;
+/** When the question with `cause` at `head` may close by itself again (ms), or null when it may now. A record without its time (stored before it had one) has run out. */
+export function closedUntil(closed: ClosedWaits | null, cause: Recommendation["cause"], head: string | null, at: string): number | null {
+  const k = closeKey(cause), keyHead = cause?.code === "lane-failed" ? cause.head : head;
+  if (k === null || keyHead === null || closed?.head !== keyHead || !closed.waits.includes(k) || closed.at === undefined) return null;
+  const until = Date.parse(closed.at) + CLOSED_WAIT_MS;
+  return until > Date.parse(at) ? until : null;
+}
 
 /** The facts as the item's plan reads them once its question closed. */
 const asRunning = (f: PrFacts): PrFacts => (f.may.workflow ? { ...f, may: { ...f.may, workflow: { ...f.may.workflow, state: "running", blocker: null } } } : f);
@@ -589,10 +602,8 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
   }
   /** The question made at `head`: one that follows another the author pushed past says so. */
   const ask = (rec: Recommendation, head: string): Recommendation => {
-    // A wait whose question closed by itself at this head once comes back as a question that only an answer closes, so it cannot close and come back in a loop.
-    const k = closeKey(rec.cause), closed = w.closedWaits;
-    const kept = k !== null && closed?.head === head && closed.waits.includes(k) ? (({ cause: _, ...r }) => r)(rec) : rec;
-    return w.recHead !== null && !ownChain(pass, key(w.repo, target!), w.recHead, head) ? afterPush(kept) : kept;
+    // A wait whose question closed by itself at this head keeps its cause: the pass does not close it by itself again before closedUntil.
+    return w.recHead !== null && !ownChain(pass, key(w.repo, target!), w.recHead, head) ? afterPush(rec) : rec;
   };
   /** The attempt's open question, as the issue's recommendation; a stuck attempt of an approved issue is a step that failed twice. */
   const comeBack = async (patch: WorkflowPatch, head: string | null): Promise<{ to: ItemWorkflow["state"] | null } | null> => {
@@ -614,7 +625,7 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
     writes.closed.push({ w, line: t("The question closed without an answer: {why} {rec}", { why, rec: w.rec!.text }), at, retry: waiting.map((a) => a.id) });
     // A lane step's question is about the head its jobs failed at, which a new head is what closes it: it is recorded there.
     const c = w.rec?.cause, k = closeKey(c), keyHead = c?.code === "lane-failed" ? c.head : head;
-    const closedWaits = k !== null && keyHead !== null ? { head: keyHead, waits: [...(w.closedWaits?.head === keyHead ? w.closedWaits.waits : []), k] } : w.closedWaits;
+    const closedWaits = k !== null && keyHead !== null ? { head: keyHead, waits: [...new Set([...(w.closedWaits?.head === keyHead ? w.closedWaits.waits : []), k])], at: pass.at } : w.closedWaits;
     const on = { state: "running", rec: null, recAt: null, recHead: null, blocker: null, blockerParams: null, closedWaits } as const satisfies WorkflowPatch;
     Object.assign(base, on);
     w = { ...w, ...on };
@@ -713,7 +724,9 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
       laneDone: (lane, at) => (pass.laneRuns.get(ref) ?? []).some((r) => r.step === lane && r.head === at && r.state === "done" && r.endedAt > (w.recAt ?? "")),
       unread: () => (head ? reviewAt(pass, ref, head)?.model === null : undefined),
     };
-    const went = head && w.recHead !== null && now?.head === head ? causeWent(w.rec?.cause, now, approved, causeNow) ?? recounted(pass, w, ref, head, now) : null;
+    const closedTill = closedUntil(w.closedWaits, w.rec?.cause, head, pass.at);
+    if (closedTill !== null) pass.wake(closedTill);
+    const went = head && w.recHead !== null && now?.head === head ? (closedTill === null ? causeWent(w.rec?.cause, now, approved, causeNow) : null) ?? recounted(pass, w, ref, head, now) : null;
     if (went === null) return settle(base);
     const cause = w.rec?.cause?.code;
     legWent = cause === "fix-unmade" || cause === "leg" ? fixUnmade

@@ -275,7 +275,7 @@ export type PrFacts = {
   } | null;
 
   /** The latest merge attempt at the reviewed head. */
-  lastMerge: { outcome: string; reason: string | null; ci: string | null; mergeable: string | null; /** Refused tries at this head. */ refusals?: number } | null;
+  lastMerge: { outcome: string; reason: string | null; ci: string | null; mergeable: string | null; /** Refused tries at this head. */ refusals?: number; /** When the last try was made. */ at?: string } | null;
   /** Runs were approved after that attempt. */
   runsApprovedAfterMerge: boolean;
   /** The merge was approved after the failed or errored verification of the head: that approval stands over it. */

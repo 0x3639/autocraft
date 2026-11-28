@@ -233,11 +233,18 @@ const eligible = (f: PrFacts, e: Entry): boolean =>
   !f.draft && ownImplementation(f)?.state !== "revising" && e.path !== null && e.path !== "maintainer" && verifyAllows(e.path, f.verification?.state, f.verifyOverride) && ciAllows(f.ci) && f.mergeable === "MERGEABLE"
   && (e.state === "ready" || e.state === "decision-answered-merge" || e.state === "refused");
 
-/** A PR refused at its current head waits until its CI or mergeable state differs from what GitHub reported at the refusal. */
+/** The longest a refused merge waits for its CI or mergeable state to change before it is tried again anyway (refusedAsBefore). Registered in the waits (Refused merge re-check). */
+export const REFUSED_RECHECK_MS = 30 * 60_000;
+
+/**
+ * A PR refused at its current head waits until its CI or mergeable state differs from what GitHub reported at the refusal, for
+ * REFUSED_RECHECK_MS at most: a change those two states do not show costs that long, not a stop.
+ */
 const refusedAsBefore = (f: PrFacts, e: Entry): boolean => {
   const m = f.lastMerge;
   if (e.state !== "refused" || m?.outcome !== "refused") return false;
   if (f.runsApprovedAfterMerge || transientRetry(f)) return false;
+  if (m.at !== undefined && f.now - Date.parse(m.at) >= REFUSED_RECHECK_MS) return false;
   return m.ci === null || m.mergeable === null || (m.ci === f.ci && m.mergeable === f.mergeable);
 };
 
