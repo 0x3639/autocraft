@@ -11,7 +11,7 @@ import type { ConflictTurn } from "../fixsession/messages.ts";
 import { lintParent, prStep, runStep, type StepEnv, type StepOutcome } from "../fixsession/turn.ts";
 import { endSessionWorkspaces, openSession, WorkspaceUnavailable } from "../fixsession/workspace.ts";
 import type { Git } from "./git.ts";
-import { answersFromFile, hasMarkers, type BuildScripts, type ConflictFile, type Resolution } from "./patch.ts";
+import { answersFromFile, endNewline, hasMarkers, spliceSections, type BuildScripts, type ConflictFile, type Resolution } from "./patch.ts";
 import type { FixSessionDeps } from "./session.ts";
 
 /** A conflicted file as the merge tree holds it: its sections, its text with LF line ends, its mode and whether it had CRLF ones. */
@@ -20,6 +20,17 @@ export type ConflictShown = {
   /** Generated output (generatedBy on either side): resolved by running its generator in the session, never by hand; `command` from its header. */
   generated?: { command: string | null };
 };
+
+/**
+ * A shown file's text with its resolved sections spliced in, in the file's own line endings; null when the resolution adds lines that are
+ * neither side or declares code, imports or dependencies (spliceSections). The conflict step and a batch's overlap combining both write it.
+ */
+export function splicedShown(t: ConflictShown, sections: ReadonlyMap<number, string>): string | null {
+  const spliced = spliceSections(t.content, t.view.sections.map((s) => sections.get(s.id)!), t.view.path);
+  if (spliced === null) return null;
+  const text = endNewline(t.content, spliced);
+  return t.crlf ? text.replace(/\r?\n/g, "\r\n") : text;
+}
 
 /** The ref that keeps a PR's conflict commit in AutoCraft's clone. */
 export const conflictRef = (repo: string, n: number): string => `refs/autocraft/conflict/${repo}-${n}`;

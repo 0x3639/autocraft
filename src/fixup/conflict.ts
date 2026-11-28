@@ -30,8 +30,8 @@ import { RETRY_STATE } from "../core/rules.ts";
 import type { Git } from "./git.ts";
 import { dropSessions, sessionAsk, storeSessions, type Kept, type SessionLedger } from "../prepush/resume.ts";
 import { noteLive, type FixupDeps, type FixupSummary, type PrNode } from "./index.ts";
-import { answerText, generatedBy, GENERATED_HOLD, buildScriptsAt, conflictView, endNewline, hasMarkers, locateInHead, parseResolution, resolvablePath, spliceSections, type BuildScripts, type ConflictFile, type ConflictSection, type Resolution } from "./patch.ts";
-import { conflictSeed, sessionResolution, type ConflictShown } from "./conflict-session.ts";
+import { answerText, generatedBy, GENERATED_HOLD, buildScriptsAt, conflictView, hasMarkers, locateInHead, parseResolution, resolvablePath, type BuildScripts, type ConflictFile, type ConflictSection, type Resolution } from "./patch.ts";
+import { conflictSeed, sessionResolution, splicedShown, type ConflictShown } from "./conflict-session.ts";
 import { defaultSessionDeps } from "./session.ts";
 import { fixSessionsOn } from "../fixsession/switch.ts";
 import { endStepPod } from "../fixsession/park.ts";
@@ -60,7 +60,7 @@ const lastLines = (text: string, n: number): string => text.split(/(?<=\n)/).sli
 
 type CheckSections = NonNullable<FixupCheckInput["conflict"]>["files"];
 /** The check's view of the sections; `answer(s)` gives the resolved text of a section. Measured as the prompt renders it. */
-const checkSections = (shown: ConflictFile[], answer: (s: ConflictSection) => string): CheckSections =>
+export const checkSections = (shown: ConflictFile[], answer: (s: ConflictSection) => string): CheckSections =>
   shown.map((f) => ({ path: f.path, sections: f.sections.map((s) => ({ id: s.id, line: s.line, before: lastLines(s.before, CHECK_CONTEXT), ours: s.ours, theirs: s.theirs, resolved: answer(s), after: s.after.split(/(?<=\n)/).slice(0, CHECK_CONTEXT).join("") })) }));
 const checkSize = (files: CheckSections): number => untrustedJson({ files }).length;
 
@@ -410,8 +410,8 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
         const res = await resolveFile(f);
         if (res === null) { await retry(`the model gave no answer for ${f.path}`); return; }
         if (!res.ok) { await fail("refused", `${f.path}: ${res.reason}`); return; }
-        const spliced = spliceSections(t.content, f.sections.map((s) => res.sections.get(s.id)!), f.path);
-        if (spliced === null) { await fail("refused", `the resolution of ${f.path} adds lines that are neither side, or declares code, imports or dependencies`); return; }
+        const content = splicedShown(t, res.sections);
+        if (content === null) { await fail("refused", `the resolution of ${f.path} adds lines that are neither side, or declares code, imports or dependencies`); return; }
         if (quiet) {
           // Lines from either side are public already; only the lines the model wrote are checked.
           const written = f.sections.flatMap((sec) => {
@@ -421,8 +421,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
           const word = written.length ? patchGiveaway(`diff --git a/${f.path} b/${f.path}\n--- a/${f.path}\n+++ b/${f.path}\n@@ -1 +1 @@\n${written.map((l) => `+${l}`).join("\n")}\n`) : null;
           if (word) { await fail("refused", QUIET_PATCH_REFUSAL); return; }
         }
-        const text = endNewline(t.content, spliced);
-        resFiles.push({ path: f.path, mode: t.mode, content: t.crlf ? text.replace(/\r?\n/g, "\r\n") : text });
+        resFiles.push({ path: f.path, mode: t.mode, content });
         const sections = checkSections([f], (s) => answerText(res.sections.get(s.id)!));
         if (checkSize(sections) > CHECK_PATCH_CAP) { await fail("refused", `the resolved sections of ${f.path} are over the ${CHECK_PATCH_CAP} character limit for the check`); return; }
         const checkReply = await x.d.check(db, [{ ref, title: c.title, review_reason: c.reason, fixes: [], diff: prDiff.text.slice(0, CHECK_DIFF_CAP), patch: "", conflict: { base: c.base, files: sections }, ...repoDir }], checkout);

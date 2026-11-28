@@ -259,7 +259,7 @@ function landedOf(d: PrPassData, ref: string, inScope: boolean): PrFacts["postme
   const m = d.merge.merged.get(ref), at = (key: string): string => d.control.settings.get(key) ?? "9999";
   if (!m || !d.control.tracked.has(asRef(ref).repo)) return null;
   return {
-    mergedAt: m.firstAt, head: m.lastHead, why: landedWhy({ head: m.lastHead, approval: d.landedApprovals.get(ref)?.get(m.lastHead) ?? null, pushes: d.ownPushes.get(ref) ?? [] }),
+    mergedAt: m.firstAt, head: m.lastHead, why: landedWhy({ head: m.lastHead, approval: d.landedApprovals.get(ref)?.get(m.lastHead) ?? null, pushes: d.ownPushes.get(ref) ?? [], combined: d.merge.combinedHeads.has(`${ref}@${m.lastHead}`) }),
     since: [at("postmerge_since"), ...(inScope ? [] : [at("postmerge_unscoped_since")])].sort().at(-1)!, review: d.review.postmerge.get(ref) ?? null,
   };
 }
@@ -355,6 +355,10 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     may: { repoOn: on, workflow: workflowGate(wfRow, { legs: operator?.legs ?? [] }), ended: d.workflow.ended.get(ref) ?? null, pushes: moves, ownHead: !!head && ownHead(head),
       fixupBy: (head ? operator?.requests.findLast((r) => r.from_head === head)?.by : undefined) ?? null },
   };
+  const files = d.files.get(ref);
+  if (files?.length) base.files = files;
+  const overlap = head ? d.merge.overlapFailures.get(`${ref}@${head}`) : undefined;
+  if (overlap) base.overlapFailed = overlap;
   base.inFlight = state === "OPEN" && !integration && isOwn(i.author) && c.ownPrs.has(ref);
   const acts = { act: d.act, identity: c.identity, now, soon: (at: number | undefined) => refresh.soon(ref, at) };
   if (implementation?.ownRetry) refresh.soon(ref, implementation.ownRetry.dueAt);

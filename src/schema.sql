@@ -1621,6 +1621,17 @@ CREATE TABLE IF NOT EXISTS merge_batch_prs (
   PRIMARY KEY (batch_id, number)
 );
 CREATE INDEX IF NOT EXISTS merge_batch_prs_pr ON merge_batch_prs(number, head_oid);
+-- Tries at combining a PR with the overlapping PRs merged before it in an integration batch (src/merge/overlap.ts): the real
+-- failures at its head. Two of them and the PR lands on its own, after the PRs it overlaps (src/core/decide.ts overlapHolds).
+CREATE TABLE IF NOT EXISTS overlap_tries (
+  repo TEXT NOT NULL, number INTEGER NOT NULL,
+  head TEXT NOT NULL,                 -- the PR head the batch merged
+  failures INTEGER NOT NULL DEFAULT 0,
+  reason TEXT,                        -- why the last try failed (public-safe, one line)
+  changed INTEGER NOT NULL DEFAULT 0, -- lines of the PR's own diff the last combination that worked changed: its merge is reviewed after it lands
+  at TEXT NOT NULL,
+  PRIMARY KEY (repo, number, head)
+);
 
 -- The PR status comment of each PR (src/prstatus): one comment, edited in place when the status line changes.
 CREATE TABLE IF NOT EXISTS pr_status_comments (

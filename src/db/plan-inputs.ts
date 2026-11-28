@@ -123,6 +123,8 @@ export function planInputsWith(o: { permReadTtlMs: number }): PlanInput[] {
       noTopic: "Written by the collect job (job-ends).",
     },
     { table: "merges", class: "item", why: "Merge attempts of one PR." },
+    { table: "overlap_tries", class: "item", why: "Failed tries at combining one PR head with the PRs it overlaps in a batch." },
+    { table: "pr_files", class: "item", why: "The changed files of one PR head: approved PRs that change the same files land together." },
     { table: "operator_fixups", class: "item", why: "An operator's fix-up request on one PR." },
     {
       table: "opus_review_history", class: "item", why: "Overwritten reviews of one PR (unsure heads, review counts).",

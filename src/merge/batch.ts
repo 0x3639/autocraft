@@ -43,6 +43,7 @@ import { branchOf, forkOf, mainHeadOf } from "../github/fork.ts";
 import type { Querier } from "../mirror.ts";
 import { refreshChecks, type PrChecks } from "../review/checks.ts";
 import { BatchGit } from "./batch-git.ts";
+import { combineOverlap, type CombineDeps } from "./overlap.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
 import { firstRefusal, mergeVerdicts } from "./approval.ts";
@@ -59,6 +60,7 @@ import { jobItem } from "../runner/job-items.ts";
 import { leaseItem } from "../runner/leases.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { addAudit } from "../data/control/index.ts";
+import { recordOverlapTry } from "../data/merge/index.ts";
 import { loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTrains, loadVsMainAt, MAX_TRAIN_DEPTH, openBatch, recordLanded as saveLanded, saveTrainDepth, saveTrainNote, updateBatches, type VsMainRow } from "../data/merge/index.ts";
 import type { BatchRow, StageRow } from "../data/merge/types.ts";
 import { loadChecks, loadItems, loadMainCiAt } from "../data/mirror/index.ts";
@@ -106,6 +108,8 @@ export type BatchDeps = {
   root: string;
   /** Reads a maintainer's write permission through the GitHub App (default `appPermission`). */
   permission?: RefreshDeps["permission"];
+  /** What combining overlapping members runs on: their fix sessions and the patch check (src/merge/overlap.ts). */
+  combine?: CombineDeps;
 };
 
 export type BatchParams = {
@@ -131,7 +135,8 @@ const oneLine = (s: string, n = 200) => s.replace(/\s+/g, " ").trim().slice(0, n
 const diffProblem = (patch: string): string =>
   Buffer.byteLength(patch) > MAX_PATCH_BYTES ? "larger than the task limit" : /^Binary files |^GIT binary patch/m.test(patch) ? "binary" : "";
 
-type Cand = { number: number; head: string; size: string; lines: number };
+/** `overlap`: the PRs it lands together with, as the plan groups them (src/core/decide.ts overlapHolds). */
+type Cand = { number: number; head: string; size: string; lines: number; overlap?: string };
 /** PRs a batch takes after its own members, and the batch size they fill up to. */
 type Extra = { cands: Cand[]; max: number };
 /** Where a car is built: on the tip of the active car `below`, or on the default branch (null); `side`: beside the train (a split half, a traced PR's test). */
@@ -178,11 +183,28 @@ export function areaFirst<T extends { number: number }>(ranked: readonly T[], ar
   return [...same, ...ranked.filter((c) => areaOf(c.number) !== area)];
 }
 
+/**
+ * Candidates with the members of each overlap group next to each other, where the group's first member is: a batch then takes the PRs
+ * that change the same files together.
+ */
+export function groupsTogether<T extends { overlap?: string }>(cands: readonly T[]): T[] {
+  const out: T[] = [];
+  const done = new Set<string>();
+  for (const c of cands) {
+    if (c.overlap === undefined) { out.push(c); continue; }
+    if (done.has(c.overlap)) continue;
+    done.add(c.overlap);
+    out.push(...cands.filter((x) => x.overlap === c.overlap));
+  }
+  return out;
+}
+
 export async function defaultBatchDeps(): Promise<BatchDeps> {
   const { Client } = await import("../mirror.ts");
+  const { defaultDeps } = await import("../fixup/index.ts");
   return {
     exec, querier: new Client(1000), run: mergeRun, mergeCommand: envVar("MERGE_CMD") || DEFAULT_MERGE_COMMAND,
-    mainHead: mainHeadOf, now: () => new Date(), root: fixupDir(),
+    mainHead: mainHeadOf, now: () => new Date(), root: fixupDir(), combine: { check: defaultDeps().check },
   };
 }
 
@@ -281,6 +303,31 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     return built.chain.length ? openChain(built, parentId, opts) : null;
   }
 
+  /**
+   * The batch's merge commit of candidate `c` at `sha` onto `onto`, the members `before` merged on the base, which it conflicts with
+   * (src/merge/overlap.ts); null when it waits for a later batch. Each try is recorded: two real failures at its head and the plan lands it
+   * on its own (src/core/decide.ts overlapHolds).
+   */
+  async function combine(c: Cand, sha: string, onto: string, before: number[], author: { name: string; email: string }): Promise<string | null> {
+    const ref = refOf(c.number);
+    const title = (await loadItems(db, [{ repo, number: c.number }], "card")).get(ref)?.title ?? "";
+    const r = await combineOverlap(db, git, {
+      repo, number: c.number, title, head: sha, onto, base: `${branch} with ${before.map((n) => `#${n}`).join(", ")} merged`, author, by, root: d.root, log, scrub,
+    }, d.combine ?? { check: async () => null });
+    if (r.kind === "skip" || r.kind === "wait") { log(`  ${ref}: conflicts with the batch so far and is not combined now (${oneLine(r.reason)}); waits for the next one`); return null; }
+    if (r.kind === "failed") {
+      const reason = oneLine(scrub(r.reason));
+      await recordOverlapTry(db, { repo, number: c.number, head: sha, failed: true, count: r.count, reason, at: at() });
+      await audit("overlap-combine", ref, { run: runId, head: sha, outcome: "failed", reason, with: before });
+      log(`  ${ref}: combining it with ${before.map((n) => `#${n}`).join(", ")} failed: ${reason}; waits for the next one`);
+      return null;
+    }
+    await recordOverlapTry(db, { repo, number: c.number, head: sha, failed: false, changed: r.ownLines, reason: null, at: at() });
+    await audit("overlap-combine", ref, { run: runId, head: sha, outcome: "combined", files: r.files, ownLines: r.ownLines, checked: r.checked, with: before });
+    log(`  ${ref}: combined with ${before.map((n) => `#${n}`).join(", ")}${r.files.length ? `, resolved ${r.files.join(", ")}` : ""}${r.ownLines ? `; ${r.ownLines} of its own lines changed, read by the patch check` : ""}`);
+    return r.commit;
+  }
+
   /** The merge commits of the candidates that go into a batch, in order, on `base`; `extra` marks a PR from `opts.extra`. Writes nothing but the cache. */
   async function chainOf(cands: Cand[], max: number, opts: { onBase?: string; extra?: Extra; place?: Place } = {}): Promise<Chain> {
     const place = opts.place ?? ON_MAIN;
@@ -322,8 +369,15 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
       if (approvers.gone.length) { log(`  ${refOf(c.number)}: left out: ${approvers.gone[0]!.why}`); continue; }
       if (approvers.unsure) { log(`  ${refOf(c.number)}: left out: GitHub could not confirm the write permission of who approved it`); continue; }
       const tree = await git.mergeTree(cur, sha);
-      if (!tree) { log(`  ${refOf(c.number)}: conflicts with the batch so far; waits for the next one`); continue; }
-      const next = await git.mergeCommit(tree, [cur, sha], `Merge pull request #${c.number}`, { name: author.name, email: author.email });
+      let next: string;
+      if (tree) next = await git.mergeCommit(tree, [cur, sha], `Merge pull request #${c.number}`, { name: author.name, email: author.email });
+      else {
+        // One that merges cleanly on the base conflicts only with the members taken before it: it overlaps them, and is combined with them.
+        if (!chain.length || !await git.mergeTree(base, sha)) { log(`  ${refOf(c.number)}: conflicts with the batch so far; waits for the next one`); continue; }
+        const combined = await combine(c, sha, cur, chain.map((x) => x.cand.number), { name: author.name, email: author.email });
+        if (!combined) continue;
+        next = combined;
+      }
       if (mainNow && !await git.mergeTree(mainNow, next)) { log(`  ${refOf(c.number)}: conflicts with ${branch} at ${short(mainNow)} on top of the car below; waits for a later car`); continue; }
       cur = next;
       chain.push({ cand: c, commit: cur, extra: !cands.includes(c) });
@@ -413,8 +467,8 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     const [scores, sizes, areas] = await db.together(() => Promise.all([loadWorkScores(db, keys), loadBatchSizes(db, [repo]), loadItemAreas(db, keys)]));
     const score = (n: number) => scores.get(refOf(n)) ?? NO_WORKFLOW_SCORE;
     const ranked = due.sort((a, b) => score(b.facts.number) - score(a.facts.number) || a.facts.number - b.facts.number)
-      .map((p): Cand => ({ number: p.facts.number, head: p.action.head!, size: p.facts.size, lines: p.facts.lines }));
-    return { cands: areaFirst(ranked, (n) => areas.get(refOf(n))?.area ?? null), max: Math.min(sizes.get(repo)!, room), due: due.length, backoff: null };
+      .map((p): Cand => ({ number: p.facts.number, head: p.action.head!, size: p.facts.size, lines: p.facts.lines, ...(typeof p.action.params?.overlap === "string" ? { overlap: p.action.params.overlap } : {}) }));
+    return { cands: groupsTogether(areaFirst(ranked, (n) => areas.get(refOf(n))?.area ?? null)), max: Math.min(sizes.get(repo)!, room), due: due.length, backoff: null };
   }
 
   /** The PRs to leave out of a fill: `also` and every PR in an active batch of the repo; `reserved`: how many of those are in active batches other than `except`. */

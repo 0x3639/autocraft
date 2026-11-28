@@ -852,14 +852,66 @@ export function lineHolds(prs: readonly { facts: PrFacts; plan: Plan }[], pass: 
   return out;
 }
 
-/** The plans of a set of PRs decided together: each as decidePr decides it, with what its repo's merge order holds back (lineHolds). */
+/** Failed tries at combining a PR with the PRs it overlaps after which it lands on its own (src/merge/overlap.ts). */
+export const OVERLAP_TRIES = 2;
+
+/**
+ * How a PR that changes files another approved PR with a merge due changes lands: `together` with them in one integration batch (the
+ * group is named by its first ref), or on its own `after` the PR ahead of it, once combining it failed OVERLAP_TRIES times.
+ */
+export type OverlapHold = { kind: "together"; group: string } | { kind: "after"; after: string; reason: string | null };
+
+/**
+ * The overlap holds of a set of PRs' plans. Two PRs overlap when their merges are due (and may go to a batch), both have a live workflow
+ * whose files are read, and they change a file in common: merged one by one, each merge would leave the other conflicting, to be merged
+ * with the default branch, reviewed and run through CI again. Per repo, the connected sets of overlapping PRs land together; the batch
+ * combines a member that conflicts with the members before it in a fix session (src/merge/overlap.ts). A PR whose combining failed
+ * OVERLAP_TRIES times at its head stays out of the sets and merges on its own after the first PR it overlaps in merge order; once that
+ * one merged, its conflict goes through the conflict step as any other.
+ */
+export function overlapHolds(prs: readonly { facts: PrFacts; plan: Plan }[]): Map<PrFacts, OverlapHold> {
+  const out = new Map<PrFacts, OverlapHold>();
+  const due = (p: { facts: PrFacts; plan: Plan }) => !!p.facts.files?.length && !p.facts.quiet && !p.facts.inActiveBatch
+    && p.plan.actions.some((a) => a.kind === "merge" && a.params?.batchable === true);
+  const byRepo = new Map<string, PrFacts[]>();
+  for (const p of prs) if (due(p)) byRepo.set(p.facts.repo, [...(byRepo.get(p.facts.repo) ?? []), p.facts]);
+  const ref = (f: PrFacts) => `${f.repo}#${f.number}`;
+  const order = (a: PrFacts, b: PrFacts) => byScore(a.score, b.score) || a.number - b.number;
+  const shares = (a: PrFacts, b: PrFacts) => { const s = new Set(a.files); return b.files!.some((p) => s.has(p)); };
+  const gaveUp = (f: PrFacts) => (f.overlapFailed?.failures ?? 0) >= OVERLAP_TRIES;
+  for (const list of byRepo.values()) {
+    if (list.length < 2) continue;
+    list.sort(order);
+    const tried = list.filter((f) => !gaveUp(f));
+    // Connected sets by a shared file: each PR joins the set of the first earlier PR it overlaps, merging the sets it bridges.
+    const root = new Map<PrFacts, PrFacts>(tried.map((f) => [f, f]));
+    const find = (f: PrFacts): PrFacts => { let r = f; while (root.get(r) !== r) r = root.get(r)!; return r; };
+    for (let i = 0; i < tried.length; i++) for (let j = 0; j < i; j++) {
+      if (!shares(tried[i]!, tried[j]!)) continue;
+      const a = find(tried[i]!), b = find(tried[j]!);
+      if (a !== b) root.set(order(a, b) <= 0 ? b : a, order(a, b) <= 0 ? a : b);
+    }
+    const size = new Map<PrFacts, number>();
+    for (const f of tried) size.set(find(f), (size.get(find(f)) ?? 0) + 1);
+    for (const f of tried) if (size.get(find(f))! > 1) out.set(f, { kind: "together", group: ref(find(f)) });
+    for (const f of list) {
+      if (!gaveUp(f)) continue;
+      const ahead = list.find((o) => o !== f && order(o, f) < 0 && shares(f, o));
+      if (ahead) out.set(f, { kind: "after", after: ref(ahead), reason: f.overlapFailed!.reason });
+    }
+  }
+  return out;
+}
+
+/** The plans of a set of PRs decided together: each as decidePr decides it, with what its repo's merge order holds back (lineHolds) and which PRs land together (overlapHolds). */
 export function decidePrs(facts: readonly PrFacts[], pass: PassFacts = NO_PASS): Plan[] {
   const first = facts.map((f) => ({ facts: f, plan: decidePr(f, pass) }));
   const holds = lineHolds(first, pass);
-  return first.map(({ facts: f, plan }) => { const h = holds.get(f); return h ? decidePr(f, pass, h) : plan; });
+  const overlaps = overlapHolds(first);
+  return first.map(({ facts: f, plan }) => { const h = holds.get(f), o = overlaps.get(f); return h || o ? decidePr(f, pass, h, o) : plan; });
 }
 
-export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold): Plan {
+export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold, overlap?: OverlapHold): Plan {
   const plan = (state: PlanState, p: Partial<Omit<Plan, "wait" | "waitKind" | "waitCode">> & { wait?: Wait | null } = {}): Plan => {
     const actions = permitted(f, p.actions ?? []);
     const wait = waitOrNoStep(p.wait ?? refusedWait(actions), actions, f.ghState === "OPEN" && f.inScope && !f.integration && !SETTLED_STATES.has(state));
@@ -1035,7 +1087,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
   }
 
   let filingHeld: boolean | "retry" = false;
-  let batchHeld = false;
+  let batchHeld = false, overlapHeld = false;
   if (e) {
     if ((e.state === "waiting-premerge" || premergeEarly(f, e)) && mergeAllowed(f) && premergeRetryDue(f)) actions.push(act("premerge", qHead));
     // The follow-ups of an approved PR are filed before it merges; a filing the pipeline's own job may not run (refused, or the pipeline off) holds nothing back.
@@ -1043,17 +1095,20 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
     const filingFirst = (followUpsDue(f) || reviewFollowUpsDue(f) || retrying) && mayRun({ facts: f, action: act("followups", f.head) }, "pipeline").ok;
     const singleOnly = aloneWhy(f) !== null;
     // A PR merges directly; one found behind that no update of ours brings up to date goes to a batch, unless it may only merge alone: that
-    // one waits (behindAloneWait), as GitHub refuses its merge. A direct merge waits while its repo's batch is in flight (LineHold).
-    const toBatch = batchFallback(f) && !singleOnly;
+    // one waits (behindAloneWait), as GitHub refuses its merge. A direct merge waits while its repo's batch is in flight (LineHold). PRs that
+    // change the same files go to a batch together, or one by one where combining them failed (OverlapHold).
+    const together = overlap?.kind === "together" && !singleOnly;
+    const toBatch = (batchFallback(f) || together) && !singleOnly;
     const staleOk = staleAccepted(f);
     const mergeDue = eligible(f, e) && (!refusedAsBefore(f, e) || toBatch || staleOk) && !f.mergeWaiting && !baseUpdateDue(f) && behindAloneWait(f) === null;
     batchHeld = mergeDue && hold?.kind === "batch" && !toBatch;
-    if (batchHeld) { /* waits for the batch in flight (queueWait) */ }
+    overlapHeld = mergeDue && !toBatch && overlap?.kind === "after";
+    if (batchHeld || overlapHeld) { /* waits for the batch in flight, or for the PR it overlaps (queueWait) */ }
     else if (mergeDue && filingFirst) {
       filingHeld = retrying && !followUpsDue(f) && !reviewFollowUpsDue(f) ? "retry" : true;
       if (!held && !filesAtOnce(f)) fileFollowUps();
     }
-    else if (mergeDue) actions.push(act("merge", qHead, { singleOnly, batchable: !singleOnly, path: toBatch ? "batch" : "direct", ...(staleOk ? { staleOk } : {}) }));
+    else if (mergeDue) actions.push(act("merge", qHead, { singleOnly, batchable: !singleOnly, path: toBatch ? "batch" : "direct", ...(staleOk ? { staleOk } : {}), ...(together ? { overlap: overlap.group } : {}) }));
   }
 
   // A pre-approved merge before its hand-over: the PR is not merged or batched meanwhile (src/preapproval).
@@ -1080,6 +1135,9 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold)
     if (st === "ci-approval") return runsWait(f);
     // A batch holds its members' merges while merges are paused on the repo: the pause is what it waits on.
     if ((st === "in-batch" || st === "batch-checking") && f.tripped?.merge) return breakerWait("merge", f.tripped.merge);
+    if (overlapHeld && overlap?.kind === "after") {
+      return system("overlap", `the merge of ${overlap.after} first: both change the same files, and combining them in one batch failed ${OVERLAP_TRIES} times${overlap.reason ? ` (${excerpt(overlap.reason)})` : ""}`);
+    }
     if (baseUpdateDue(f)) return system("base-update", `the update of its branch from the default branch, ${updateWhy(f)}`);
     const alone = behindAloneWait(f);
     if (alone) return alone;

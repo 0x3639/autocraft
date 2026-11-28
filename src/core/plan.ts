@@ -333,6 +333,10 @@ export type PrFacts = {
   inActiveBatch: boolean;
   /** Its active batch is one the default branch outran (batchOutrun, src/core/rules.ts): the repo's merges no longer wait for it. */
   batchOutrun?: boolean;
+  /** The changed paths at the head, on a PR with a live workflow whose files were read; absent otherwise (src/core/decide.ts overlapHolds). */
+  files?: readonly string[];
+  /** Failed tries at combining this head with the PRs it overlaps in a batch (src/merge/overlap.ts); absent when none failed. */
+  overlapFailed?: { failures: number; reason: string | null };
   /** Fix-up of a take-fix review at the current head: its usable fixes, the tries used (since the merge approval on a PR approved for merge) and the final rows recorded at the head (fixups.state, no source). */
   fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string; /** A failure of AutoCraft's own or GitHub's at the head: the fix-up runs again at `at`. */ retry?: { at: number; why: string } } | null;
   /**

@@ -150,7 +150,7 @@ const WAIT: Record<WaitCode, WaitClass | null> = {
   "repo-off": held("repo"), breaker: q("breaker"), "author-ask": author, untracked: unpicked, unplanned: unpicked, other: ask,
   answer: ask, "not-started": unpicked, ci: ext("ci"), "mergeable-unknown": ext("github-data"), "mergeable-stuck": ask, premerge: q("timer", "premerge"),
   verification: q("capacity", "verify"), "verification-failed": ask, "verification-error": ask, "ci-approval": ext("ci"), "ci-approval-failed": ask, "ci-approval-denied": ask,
-  batch: { to: "car" }, "batch-failed": ask,
+  batch: { to: "car" }, overlap: q("none", "merge"), "batch-failed": ask,
   // The repo's merge line (decide.ts lineHolds): a direct merge or branch update waits its turn behind the batch or the PR ahead of it.
   "batch-wait": q("capacity", "merge"), "update-line": q("capacity", "fix"), "changes-requested": ask, "merge-refused": ask, "refusal-retry": ext("github-data"), "base-update": q("none", "fix"),
   "sign-in": ask, "hand-over": q("none", "merge"), followups: q("timer", "followups"), leg: { to: "running", executor: "leg", step: "merge" }, "base-off-default": ask,

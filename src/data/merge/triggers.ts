@@ -10,6 +10,7 @@ registerTriggerSource("queue",
   { table: "merges" },
   { table: "merge_batches" },
   { table: "merge_batch_prs" },
+  { table: "overlap_tries" },
 );
 
 // The build feature switches (settings rows `build_feature:*`); not planner input.
