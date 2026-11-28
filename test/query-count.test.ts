@@ -162,7 +162,9 @@ test("the lanes of repos with the write steps on, and the queueing of a pass's p
     // The steps' own request checks read per proposal (in shared waves); the rest of queueing does not.
     const steps = await loadSteps(), free = (await detectAutopilot(w.db)).proposals.filter((p) => !steps.get(p.step)!.check);
     assert.ok(free.length > 1, "several proposals, or the count below says nothing");
-    return () => applyProposals(w.db, n === 2 ? free.slice(0, 1) : free, {});
+    // The small size queues one proposal of each step, so both sizes take the same paths (a per-item job's fingerprint prune runs once per apply).
+    const onePerStep = [...new Map(free.map((p) => [p.step, p])).values()];
+    return () => applyProposals(w.db, n === 2 ? onePerStep : free, {});
   }), 2, 5);
 });
 

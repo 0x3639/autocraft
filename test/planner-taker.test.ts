@@ -186,7 +186,7 @@ test("a Verify job of a repo is proposed only while a call about one of the PRs 
 
     await setUserRepos(db, "olga", ["deckcraft", "app"]);
     const found = await detectAutopilot(db, { lanes });
-    assert.deepEqual(found.proposals.map((p) => [p.step, p.params.repo]), [["verify", "app"]]);
-    assert.equal((await applyProposals(db, found.proposals, { lanes })).length, 1, "the job is queued");
+    assert.deepEqual(found.proposals.map((p) => [p.step, p.params.repo, p.params.number]).sort(), [["verify", "app", 1], ["verify", "app", 2]], "one job per PR it would plan");
+    assert.equal((await applyProposals(db, found.proposals, { lanes })).length, 2, "the jobs are queued");
   } finally { w.close(); }
 });

@@ -5029,6 +5029,7 @@ export const CLI_COMMANDS = [
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved" },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you" },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their fix-ups waiting" },
+  { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch AutoCraft on or off for a repository: off, it syncs and reads only", why: () => "only operators, and maintainers with write access to the repository, switch it" },
   { path: ["fixups"], tool: "list_fixups", usage: "[--repo R] [--limit N]", summary: "PRs whose review fixes the pipeline could not apply" },
   { path: ["prompts"], tool: "list_prompts", usage: "", summary: "the model prompts, each with its active revision and whether an edit runs; the repos with guidance" },
   { path: ["prompts", "show"], tool: "get_prompt", args: ["id"], usage: "<id> [--repo R] [--raw]", summary: "a prompt's text form with its locked blocks (--raw: only the text, to edit; repo.guidance --repo R: a repo's guidance)" },
