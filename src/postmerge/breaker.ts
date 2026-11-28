@@ -1,7 +1,8 @@
 // The merge breaker a post-merge review trips. Pausing a whole repo's merges is for repo-wide danger only: a security defect or data
 // loss (a merge that broke the default branch's build or tests trips the red-main breaker, src/mainci). A regression or an off-purpose
 // change pauses nothing: its follow-up issue is filed and AutoCraft implements it (src/postmerge/fix-followups.ts). A defect stored
-// without a class pauses until it is classed (src/postmerge/classify.ts). Every pause lifts by itself once what caused it is fixed on
+// without a class pauses until it is classed (src/postmerge/classify.ts), or, when its readings ran out, until a person resumes the
+// merges. Every pause lifts by itself once what caused it is fixed on
 // the default branch or reverted (src/mainci/index.ts calls liftPostmergeTrips on its poll), unless a person holds the trip.
 import { loadTrips, resumeTripsIf, setTripReasons, TRIP_REASON_SEPARATOR } from "../data/control/index.ts";
 import { loadItems, loadRevertPrs } from "../data/mirror/index.ts";
@@ -9,10 +10,10 @@ import { loadFollowups, loadPostmerge, type Followup, type PostmergeRow } from "
 import type { Db } from "../db/index.ts";
 import { parseTripKey } from "../core/push-outcome.ts";
 import { blockingOf, type BlockingClass } from "../premerge/types.ts";
-import { classifyStored, modelBlockingJudge, type BlockingJudge } from "./classify.ts";
+import { classGaveUp, classifyStored, modelBlockingJudge, type BlockingJudge } from "./classify.ts";
 
 /** A finding as a fresh reply or a stored review row holds it. */
-type Defect = { severity?: unknown; blocking?: unknown; duplicate_of?: unknown };
+type Defect = { severity?: unknown; blocking?: unknown; duplicate_of?: unknown; class_tries?: unknown };
 
 /** Marks the evidence a post-merge defect trips a merge breaker with: `postmerge:<repo>#<n>`. */
 export const POSTMERGE_EVIDENCE = "postmerge:";
@@ -45,6 +46,11 @@ const plural = (n: number, one: string, many: string): string => (n === 1 ? one 
 export function tripReason(ref: string, defects: readonly { f: Defect }[]): string {
   const n = defects.length;
   const unclassed = defects.filter(({ f }) => defectClass(f) === undefined).length;
+  const gaveUp = defects.filter(({ f }) => classGaveUp(f)).length;
+  if (gaveUp) {
+    return `merges paused: ${gaveUp} ${plural(gaveUp, "defect", "defects")} in ${ref} could not be classed, until a person who has read ${plural(gaveUp, "it", "them")} resumes the merges, `
+      + `${plural(n, "its fix merges", "their fixes merge")}, or ${ref} is reverted`;
+  }
   if (unclassed) {
     return `merges paused: ${n} ${plural(n, "defect", "defects")} in ${ref} not classed yet, until AutoCraft classes ${plural(n, "it", "them")} and none is a security or data-loss defect, `
       + `${plural(n, "its fix merges", "their fixes merge")}, or ${ref} is reverted`;
@@ -98,7 +104,7 @@ export const reverts = (p: { title: string; body: string }, number: number): boo
  * cause, keeps it. The clear compares the evidence it judged, so a cause added meanwhile keeps the trip until the next poll. A trip that
  * stays with only post-merge causes and holds gets a reason that names what each of them waits for now. Returns the keys lifted.
  */
-export async function liftPostmergeTrips(db: Db, mainEnded: (repo: string, evidence: string) => boolean | null, log: (line: string) => void = () => {}, o: { judge?: BlockingJudge } = {}): Promise<string[]> {
+export async function liftPostmergeTrips(db: Db, mainEnded: (repo: string, evidence: string) => boolean | null, log: (line: string) => void = () => {}, o: { judge?: BlockingJudge; now?: number; settle?: boolean } = {}): Promise<string[]> {
   const trips = [...(await loadTrips(db)).values()].flatMap((t) => { const k = parseTripKey(t.stage); return k?.stage === "merge" ? [{ t, repo: k.repo }] : []; });
   const causes = trips.map(({ t, repo }) => ({ t, repo, prs: t.evidence.map((e) => (e.startsWith(HELD_EVIDENCE) ? null : postmergeCauseOf(e, repo))) }));
   const judged = causes.filter((c) => c.prs.some((n) => n !== null));
@@ -108,7 +114,8 @@ export async function liftPostmergeTrips(db: Db, mainEnded: (repo: string, evide
   const reverted = (repo: string, n: number): boolean => revertPrs.some((p) => p.repo === repo && reverts(p, n));
   const reviews = new Map<string, PostmergeRow>(stored);
   const toClass = refs.flatMap((r) => { const rv = reviews.get(`${r.repo}#${r.number}`); return rv && !reverted(r.repo, r.number) ? [rv] : []; });
-  for (const [k, rv] of await classifyStored(db, toClass, o.judge ?? modelBlockingJudge, log)) reviews.set(k, rv);
+  // The classes the readings started here find are read on a later poll (`settle`: in this call).
+  for (const [k, rv] of await classifyStored(db, toClass, o.judge ?? modelBlockingJudge, log, { ...(o.now !== undefined ? { now: o.now } : {}), ...(o.settle ? { settle: true } : {}) })) reviews.set(k, rv);
 
   const trackers = refs.flatMap((r) => {
     const rv = reviews.get(`${r.repo}#${r.number}`), rows = followups.get(`${r.repo}#${r.number}`) ?? [];

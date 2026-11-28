@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { loadTrips, tripStage } from "../src/data/control/index.ts";
 import { listWorkflows } from "../src/data/workflow/index.ts";
 import { liftPostmergeTrips } from "../src/postmerge/breaker.ts";
-import type { BlockingJudge } from "../src/postmerge/classify.ts";
+import { CLASS_TRIES, classTryWaitMs, type BlockingJudge } from "../src/postmerge/classify.ts";
 import { queueFollowupFixes } from "../src/postmerge/fix-followups.ts";
 import type { Finding } from "../src/postmerge/parse.ts";
 import { saveReview } from "../src/postmerge/review.ts";
@@ -18,7 +18,7 @@ const defect = (cls: BlockingClass | null | undefined): Finding => ({
 const paused = async (db: Db, repo: string): Promise<boolean> => (await loadTrips(db)).has(`merge:${repo}`);
 /** A judge that classes every defect as `cls`, as Jev would when sure. */
 const judging = (cls: BlockingClass | null): BlockingJudge => ({ jev: async () => cls, haiku: async () => undefined });
-const lift = (db: Db, judge: BlockingJudge = judging(null)) => liftPostmergeTrips(db, () => false, () => {}, { judge });
+const lift = (db: Db, judge: BlockingJudge = judging(null), now = Date.now()) => liftPostmergeTrips(db, () => false, () => {}, { judge, now, settle: true });
 
 /** PR #1 of `repo` merged on alice's approval, and its post-merge review with one defect of class `cls` (undefined: no class). */
 async function reviewed(db: Db, repo: string, cls: BlockingClass | null | undefined, at: string): Promise<void> {
@@ -66,8 +66,19 @@ test("a regression pauses nothing and its follow-up is implemented; security pau
   await lift(db, { jev: async () => undefined, haiku: async () => undefined });
   assert.equal(await paused(db, "old"), true, "no reading classed it");
   await lift(db, judging("regression"));
+  assert.equal(await paused(db, "old"), true, "the next reading waits for its backoff");
+  await lift(db, judging("regression"), Date.now() + classTryWaitMs(1));
   assert.equal(await paused(db, "old"), false);
   assert.deepEqual(await queueFollowupFixes(db), ["old#50"]);
+
+  // A defect no reading classes is read CLASS_TRIES times with growing waits, then left to a person, and the trip says so.
+  await reviewed(db, "lost", undefined, at);
+  let reads = 0, now = Date.now();
+  const none: BlockingJudge = { jev: async () => { reads++; return undefined; }, haiku: async () => undefined };
+  for (let i = 0; i < CLASS_TRIES + 3; i++, now += 61 * 60_000) await lift(db, none, now);
+  assert.equal(reads, CLASS_TRIES);
+  assert.equal(await paused(db, "lost"), true);
+  assert.match((await loadTrips(db)).get("merge:lost")!.reason, /could not be classed, until a person who has read it resumes the merges/);
 
   // A data-loss trip a person holds stays once the fix merged; a person's resume is what ends it.
   await reviewed(db, "loss", "data-loss", at);

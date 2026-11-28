@@ -4,6 +4,7 @@ import type { LintProblem } from "../replylint.ts";
 import { REFERENCE_LEAK } from "../review/opus-parse.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { BLOCKING_CLASSES, blockingOf, type Blocking } from "../premerge/types.ts";
+import type { ClassTries } from "./classify.ts";
 
 export const SEVERITIES = ["defect", "minor"] as const;
 export type Severity = (typeof SEVERITIES)[number];
@@ -28,6 +29,8 @@ export type Finding = {
    * no valid class, and on reviews stored before the field existed: such a defect counts as blocking.
    */
   blocking?: Blocking;
+  /** Internal: the class readings started on a defect stored without a class (src/postmerge/classify.ts). */
+  class_tries?: ClassTries;
   /** Internal: the stage that should have caught it, and why it did not. */
   missed_by: string;
   missed_why: string;
