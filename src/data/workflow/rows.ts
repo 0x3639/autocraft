@@ -548,13 +548,14 @@ export async function loadQueuePositions(db: Db, f: { repos?: string[] } = {}): 
   return out;
 }
 
-/** Items a person started or approved (case-insensitive login), with the PRs implement workflows of those work on; narrowed by workflow state, refs, repos and open state. */
+/** Items with a workflow (of `login`, case-insensitive, who started or approved it), with the PRs implement workflows of those work on; narrowed by workflow state, refs, repos, open state and `people`. */
 export async function loadStartedRefs(db: Db, f: StartedFilter = {}): Promise<Set<RefKey>> {
   const out = new Set<RefKey>();
   if (f.refs?.length === 0 || f.repos?.length === 0 || f.states?.length === 0) return out;
   const q = queryDb(db);
   const k = q.k as any;
-  const who = (b: any) => f.login === undefined ? b : b.where((eb: any) => eb.or([loginIn(db, eb, "w.started_by", [f.login!], "ls"), loginIn(db, eb, "w.approved_by", [f.login!], "la")]));
+  const byLogin = (b: any) => f.login === undefined ? b : b.where((eb: any) => eb.or([loginIn(db, eb, "w.started_by", [f.login!], "ls"), loginIn(db, eb, "w.approved_by", [f.login!], "la")]));
+  const who = (b: any) => !f.people ? byLogin(b) : byLogin(b).where((eb: any) => eb.or([eb("w.started_by", "<>", RULE_STARTER), eb("w.approved_by", "is not", null)]));
   const states = f.states ?? LIVE_STATES;
   const own = who(k.selectFrom("main.item_workflows as w").select(["w.repo as repo", "w.number as number"]).where("w.state", "in", states));
   const viaPr = who(k.selectFrom(linkRows(db, states).as("l")).innerJoin("main.item_workflows as w", "w.id", "l.wid").select(["l.repo as repo", "l.pr as number"]));

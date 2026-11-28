@@ -18,8 +18,7 @@ import type { PrChecks } from "../review/checks.ts";
 import type { KeySource } from "../data/keys.ts";
 import type { Db } from "../db/index.ts";
 import { slugOf } from "../owners.ts";
-import { listWorkflows } from "../data/workflow/index.ts";
-import { RULE_STARTER } from "../workflow/types.ts";
+import { loadStartedRefs } from "../data/workflow/index.ts";
 
 /**
  * A red default-branch head a PR's failures are compared with: its sha, the checks that failed there, when it stops counting as red
@@ -260,16 +259,15 @@ const COMPARE_PER_JOB = 10;
 export async function compareRepo(db: Db, gh: Gh, repo: string, prs: readonly PrChecks[], log: (line: string) => void, now: () => Date = () => new Date()): Promise<number> {
   const red = (await redMainHeads(db, now().getTime())).get(repo);
   if (!red) return 0;
-  const [optional, batches, live] = await db.together(() => Promise.all([optionalChecks(db, repo), loadOwnIntegration(db, [repo]), listWorkflows(db, { live: true, repos: [repo] })]));
-  // A PR's own workflow, or the issue workflow whose implementation it is.
-  const people = new Set(live.filter((w) => w.approvedBy !== null || w.startedBy !== RULE_STARTER).flatMap((w) => [w.number, ...(w.prNumber ? [w.prNumber] : [])]));
+  // `people`: PRs whose own live workflow, or the issue workflow whose implementation they are, a person started or approved.
+  const [optional, batches, people] = await db.together(() => Promise.all([optionalChecks(db, repo), loadOwnIntegration(db, [repo]), loadStartedRefs(db, { repos: [repo], people: true })]));
   const open = prs.filter((p) => p.state === "OPEN" && !batches.has(`${repo}#${p.number}`));
   const rows = await loadVsMain(db, open.map((p) => ({ repo, number: p.number })));
   const due = open.flatMap((p) => {
     const failing = p.checks.filter((c) => c.state === "failure" && !optional.includes(c.name)).map((c) => c.name);
     const prev = rows.get(`${repo}#${p.number}@${p.head_oid}`) ?? null;
     const st = vsMainStatus({ failing, red, row: prev, now: now().getTime() });
-    return st.skip || !st.due ? [] : [{ p, failing, prev, row: st.row, person: people.has(p.number) }];
+    return st.skip || !st.due ? [] : [{ p, failing, prev, row: st.row, person: people.has(`${repo}#${p.number}`) }];
   }).sort((a, b) => Number(b.person) - Number(a.person) || Number(a.row !== null) - Number(b.row !== null) || (a.row?.readAt ?? "").localeCompare(b.row?.readAt ?? "") || a.p.number - b.p.number);
   let read = 0, others = 0;
   for (const { p, failing, prev, person } of due) {

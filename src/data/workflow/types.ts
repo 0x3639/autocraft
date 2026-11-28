@@ -62,7 +62,9 @@ export type StartedWork = {
   /** Merged PRs whose workflow ended done through the merge lately (fragments.ts endedByMerge): their post-merge review is that workflow's work. */
   merged: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[];
 };
-export type StartedFilter = { /** Live states only. */ states?: WorkflowState[]; refs?: { repo: string; number: number }[]; login?: string; repos?: string[]; openOnly?: boolean };
+export type StartedFilter = { /** Live states only. */ states?: WorkflowState[]; refs?: { repo: string; number: number }[]; login?: string; repos?: string[]; openOnly?: boolean;
+  /** Only workflows a person started or approved: not those the automatic merge rule started that nobody approved. */
+  people?: boolean };
 
 export type LegState = "fixup" | "review" | "ci" | "queued" | "merged" | "cancelled" | "failed";
 export type Preapproval = Omit<Selectable<DB["preapprovals"]>, "state"> & { state: LegState };
