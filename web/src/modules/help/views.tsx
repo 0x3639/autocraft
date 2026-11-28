@@ -247,7 +247,7 @@ function Commands() {
           {t("On Discord and in an agent, write them inline:")} <Code>merge photocraft#803 photocraft#19</Code>, {t("or as a list after a colon:")} <Code>merge, urgent: photocraft#803 #19</Code>. {t("A bare number takes the repo before it. Each item gets its own answer line. A GitHub comment acts only on the item it is written on.")}
         </p>
         <p>
-          {t("In this app, tick the items on Items, or paste text with refs or links into its search box to list exactly those items and tick them with Select all shown, then write only the command's words in the command bar:")} <Code>review and merge</Code>.
+          {t("In this app, tick the items on Items, or paste text with refs or links into its search box to list exactly those items and tick them with Select all, then write only the command's words in the command bar:")} <Code>review and merge</Code>.
         </p>
       </Part>
       <Part title={t("More commands")}>

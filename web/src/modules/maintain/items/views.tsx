@@ -15,7 +15,7 @@ import {
   AUTOCRAFT_STATES, DEFAULT_QUERY, itemOfValue, itemsTerm, KINDS, MAX_ITEMS, PRESETS, PRIORITIES, parseItemQuery, presetOf, splitWords, STEPS, termValues, tokens, withTerm,
   type QueryKey, type QueryTerm, type StepValue,
 } from "../../../../../src/core/item-query.ts";
-import { itemsIn, listForm, parse, wordsBesideItems } from "../../../../../src/workflow/parse.ts";
+import { itemsIn, listForm, parse } from "../../../../../src/workflow/parse.ts";
 import { useApi, useQuery } from "../../../api/client";
 import { usePageProject } from "../../../api/scope";
 import type { BrowseAutocraft, BrowseRow, BrowseStepState, MaintainCommandResult } from "../../../api/types";
@@ -160,20 +160,46 @@ function Tick({ id, label, checked, disabled, onChange, inputRef }: { id?: strin
   );
 }
 
-/** The list header's tick: every row of this page the reader may run commands on; mixed while only some are ticked. */
-function SelectAll({ refs, picked, onPick, boxRef }: { refs: string[]; picked: ReadonlySet<string>; onPick: (refs: string[], on: boolean) => void; boxRef: RefObject<HTMLInputElement> }) {
+/**
+ * The list header's tick: every row of this page the reader may run commands on; mixed while only some are ticked. When the result
+ * runs past this page and fits in one command, `everything` selects all of it.
+ */
+function SelectAll({ refs, whole, total, everything, picked, onPick, boxRef }: {
+  refs: string[]; whole: boolean; total: number; everything: (() => Promise<string[]>) | null; picked: ReadonlySet<string>; onPick: (refs: string[], on: boolean) => void; boxRef: RefObject<HTMLInputElement>;
+}) {
   const id = useId();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const on = refs.filter((r) => picked.has(r)).length;
   const all = refs.length > 0 && on === refs.length;
   useEffect(() => {
     if (boxRef.current) boxRef.current.indeterminate = on > 0 && !all;
   }, [on, all, boxRef]);
+  const label = whole ? t("Select all {n}", { n: num(refs.length) }) : t("Select all {n} on this page", { n: num(refs.length) });
+  const selectEverything = async () => {
+    if (!everything || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onPick(await everything(), true);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
-    <div className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-sm text-ink/80">
-      <Tick id={id} inputRef={boxRef} label={t("Select all shown")} checked={all} disabled={!refs.length} onChange={() => onPick(refs, !all)} />
-      <label htmlFor={id} className={cn(refs.length ? "cursor-pointer" : "opacity-50")}>
-        {t("Select all shown")}
+    <div className="flex flex-wrap items-center gap-x-2 border-b border-line px-3 py-1.5 text-sm text-ink/80">
+      <Tick id={id} inputRef={boxRef} label={label} checked={all} disabled={!refs.length} onChange={() => onPick(refs, !all)} />
+      <label htmlFor={id} className={cn("num", refs.length ? "cursor-pointer" : "opacity-50")}>
+        {label}
       </label>
+      {everything && (
+        <Button variant="ghost" size="sm" loading={busy} onClick={() => void selectEverything()} className="num max-md:h-11">
+          {t("Select all {n}", { n: num(total) })}
+        </Button>
+      )}
+      <ErrorLine error={error} className="basis-full" />
     </div>
   );
 }
@@ -348,7 +374,7 @@ function Who({ r, byCreated, className }: { r: BrowseRow; byCreated: boolean; cl
 
 function Row({ r, opened, byCreated, picking, picked, may, onPick, onOpen, phone, reply }: {
   phone: boolean; r: BrowseRow; opened: boolean; byCreated: boolean; picking: boolean; picked: boolean; may: boolean; onPick: (on: boolean) => void; onOpen: ((keyboard: boolean) => void) | null;
-  /** The reply to the command sent to the pasted list, for this item. */
+  /** This item's reply to the last command sent from the bar. */
   reply?: ItemReply;
 }) {
   // On desktop the row itself takes the focus: a click on it, away from its links and tick box, or Enter on it opens the item
@@ -393,7 +419,7 @@ function Row({ r, opened, byCreated, picking, picked, may, onPick, onOpen, phone
   );
 }
 
-/** What the command sent to a pasted list answered for one item: the confirmation line, or why it did not run. */
+/** What the last command answered for one item: the confirmation line, or why it did not run. */
 type ItemReply = { ran: boolean; line: string };
 
 function ReplyLine({ reply }: { reply: ItemReply }) {
@@ -527,38 +553,50 @@ function activeFilters(q: string): { chips: ActiveFilter[]; count: number } {
   return { chips, count };
 }
 
-/** The bar pinned under the list while items are ticked: the count, Clear, the command's words, Run, and the reply lines. */
-function CommandBar({ text, setText, items, onClear, onDone, reply, onCloseReply }: {
-  text: string; setText: (s: string) => void; items: string[]; onClear: () => void; onDone: (r: MaintainCommandResult | null, error: string | null) => void;
-  reply: { lines: string[]; ok: boolean } | null; onCloseReply: () => void;
+/** The bar pinned under the list while items are ticked: the count, Clear, the command's words, Send, the common commands, the result line and each item's reply. */
+/** The common commands, offered as quick choices that fill the command field (src/workflow/vocab.ts has them all). */
+const QUICK_COMMANDS = ["review", "review and merge", "merge", "fix-up", "implement", "backlog", "hold", "close"];
+
+/** The reply to the last command: the result line, and each item's reply (empty when it named none). */
+type BarReply = { text: string; items: { ref: string; reply: ItemReply }[]; ok: boolean };
+
+function CommandBar({ text, setText, items, shown, onClear, onDone, reply, onCloseReply }: {
+  text: string; setText: (s: string) => void; items: string[]; onClear: () => void; onDone: (command: string, r: MaintainCommandResult | null, error: string | null) => void;
+  /** Refs of the rows on screen: their replies show under the row, the rest in the bar. */
+  shown: ReadonlySet<string>;
+  reply: BarReply | null; onCloseReply: () => void;
 }) {
   const api = useApi();
   const phone = useIsPhone();
   const [busy, setBusy] = useState(false);
   const [showReply, setShowReply] = useState(!phone);
-  const read = parse(text);
-  // The ticks are the items: text that names items as well, or more items than one command takes, does not run.
-  const blocked = items.length > ITEMS_MAX ? t("At most {n} items in one command.", { n: ITEMS_MAX })
-    : (read.kind !== "ambiguous" && read.items?.length) || listForm(text) ? t("Write only the command's words while items are ticked.")
+  const words = text.trim();
+  const read = parse(words);
+  // The selection is the items: text that names items as well, or more items than one command takes, does not run.
+  const blocked = items.length > ITEMS_MAX ? t("{n} selected: a command takes at most {max} items.", { n: num(items.length), max: num(ITEMS_MAX) })
+    : (read.kind !== "ambiguous" && read.items?.length) || listForm(words) ? t("Write only the command's words while items are selected.")
     : null;
   const run = async () => {
-    if (!text.trim() || busy || blocked || !items.length) return;
+    if (!words || busy || blocked || !items.length) return;
     setBusy(true);
     try {
-      onDone(await api.maintain.command(text, { items }), null);
+      onDone(words, await api.maintain.command(words, { items }), null);
     } catch (e) {
-      onDone(null, (e as Error).message);
+      onDone(words, null, (e as Error).message);
     } finally {
       setBusy(false);
     }
   };
+  const n = items.length;
+  const offList = reply?.items.filter((x) => !shown.has(x.ref)) ?? [];
+  const sendLabel = !words ? t("Send") : n === 1 ? t("Send “{command}” to 1 item", { command: words }) : t("Send “{command}” to {n} items", { command: words, n: num(n) });
   return (
     <section aria-label={t("Command")} className="shrink-0 border-t border-line-strong bg-raised shadow-[0_-6px_18px_rgba(0,0,0,0.14)]">
       <div className="mx-auto flex max-w-[880px] flex-col gap-2 px-4 py-2.5 md:px-6">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          {items.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {n > 0 ? (
             <span className="flex items-center gap-1">
-              <span className="num text-sm font-medium">{items.length === 1 ? t("1 selected") : t("{n} selected", { n: num(items.length) })}</span>
+              <span className="num text-sm font-medium">{n === 1 ? t("1 selected") : t("{n} selected", { n: num(n) })}</span>
               <span aria-hidden className="text-ink/50">·</span>
               <Button variant="ghost" size="sm" onClick={onClear} className="max-md:h-11">
                 {t("Clear")}
@@ -567,54 +605,72 @@ function CommandBar({ text, setText, items, onClear, onDone, reply, onCloseReply
           ) : (
             <span className="text-sm text-ink/70">{t("No items selected")}</span>
           )}
-          {items.length > 0 && (
-            <form
-              className="flex min-w-0 flex-1 basis-72 items-center gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void run();
-              }}
-            >
-              <label htmlFor="items-command" className="shrink-0 text-sm font-medium">
-                {t("Command")}
-              </label>
-              <Input
-                id="items-command"
-                value={text}
-                autoComplete="off"
-                placeholder="review and merge"
-                aria-describedby={blocked ? "items-command-blocked" : undefined}
-                aria-invalid={blocked ? true : undefined}
-                onChange={(e) => setText(e.target.value)}
-                className="code min-w-0 flex-1"
-              />
-              <Button type="submit" variant="primary" loading={busy} disabled={!text.trim() || !!blocked} className="max-md:h-11">
-                {t("Run")}
-              </Button>
-            </form>
-          )}
           {reply && (
             <span className="ml-auto flex items-center gap-1">
-              <Button id="items-command-reply-toggle" variant="ghost" size="sm" icon={CaretDownIcon} aria-expanded={showReply} aria-controls="items-command-reply" onClick={() => setShowReply(!showReply)} className={cn("max-md:h-11 [&>svg]:transition-transform", !showReply && "[&>svg]:-rotate-90")}>
-                {t("Reply")}
-              </Button>
+              {offList.length > 0 && (
+                <Button id="items-command-reply-toggle" variant="ghost" size="sm" icon={CaretDownIcon} aria-expanded={showReply} aria-controls="items-command-reply" onClick={() => setShowReply(!showReply)} className={cn("max-md:h-11 [&>svg]:transition-transform", !showReply && "[&>svg]:-rotate-90")}>
+                  {t("Replies")}
+                </Button>
+              )}
               <Button variant="ghost" size="sm" icon={XIcon} aria-label={t("Close reply")} onClick={onCloseReply} className="max-md:h-11 max-md:w-11" />
             </span>
           )}
         </div>
+        {n > 0 && (
+          <form
+            className="flex flex-wrap items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run();
+            }}
+          >
+            <label htmlFor="items-command" className="shrink-0 text-sm font-medium">
+              {t("Command")}
+            </label>
+            <Input
+              id="items-command"
+              value={text}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="review and merge"
+              aria-describedby={blocked ? "items-command-blocked" : undefined}
+              aria-invalid={blocked ? true : undefined}
+              onChange={(e) => setText(e.target.value)}
+              className="code min-w-0 flex-1 basis-48"
+            />
+            <Button type="submit" variant="primary" icon={PaperPlaneRightIcon} loading={busy} disabled={!words || !!blocked} className="max-w-full max-md:h-11 max-md:w-full">
+              <span className="truncate">{sendLabel}</span>
+            </Button>
+          </form>
+        )}
+        {n > 0 && (
+          <ul aria-label={t("Common commands")} className="scrollbar-none -mx-4 flex gap-1.5 overflow-x-auto px-4 md:mx-0 md:flex-wrap md:px-0">
+            {QUICK_COMMANDS.map((w) => (
+              <li key={w} className="shrink-0">
+                <Chip active={words === w} onClick={() => setText(w)} className="code max-md:h-11">
+                  {w}
+                </Chip>
+              </li>
+            ))}
+          </ul>
+        )}
         {blocked && (
           <p id="items-command-blocked" className="text-sm text-warn">
             {blocked}
           </p>
         )}
-        {/* Folded, the lines stay in the live region, so they are still read out. */}
-        <div id="items-command-reply" aria-live="polite" className={cn("flex max-h-40 flex-col gap-1 overflow-y-auto empty:hidden", !showReply && "sr-only")}>
-          {reply?.lines.map((l, i) => (
-            <p key={i} className={cn("text-sm", reply.ok ? "text-ink/80" : "text-warn")}>
-              {l}
-            </p>
-          ))}
-        </div>
+        <p aria-live="polite" className={cn("text-sm font-medium empty:hidden", reply && !reply.ok && "text-warn")}>
+          {reply?.text ?? ""}
+        </p>
+        {offList.length > 0 && (
+          <ul id="items-command-reply" hidden={!showReply} aria-label={t("Replies for items not shown")} className="flex max-h-32 flex-col gap-1 overflow-y-auto">
+            {offList.map((x) => (
+              <li key={x.ref} className={cn("text-sm [overflow-wrap:anywhere]", x.reply.ran ? "text-ink/80" : "text-bad")}>
+                <span className="code">{x.ref}</span>: {x.reply.line}
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     </section>
   );
@@ -733,40 +789,7 @@ function ViewChips({ picked, counts, onPick }: { picked: string | null; counts: 
   );
 }
 
-/**
- * The one action of a pasted list that starts with a command: the command goes to each listed item on its own, through the same
- * command core and permission checks as a command written on the item, and each item's reply shows beside its row.
- */
-function SendToList({ words, refs, onSent }: { words: string; refs: string[]; onSent: (r: MaintainCommandResult) => void }) {
-  const api = useApi();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const send = async () => {
-    if (busy || !refs.length) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const r = await api.maintain.command(words, { items: refs });
-      if (r.items.length) onSent(r);
-      else setError(r.lines.join(" ") || t("The command did not run."));
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-  const n = refs.length;
-  return (
-    <div className="flex flex-col gap-2">
-      <Button variant="primary" icon={PaperPlaneRightIcon} loading={busy} onClick={() => void send()} className="self-start max-md:h-11 max-md:w-full">
-        {n === 1 ? t("Send “{command}” to 1 item", { command: words }) : t("Send “{command}” to {n} items", { command: words, n: num(n) })}
-      </Button>
-      <ErrorLine error={error} />
-    </div>
-  );
-}
-
-/** What the sent command did, over the whole list. */
+/** What the sent command did, over all its items. */
 function sentText(command: string, r: MaintainCommandResult): string {
   const ran = r.items.filter((x) => x.outcome === "run").length;
   const total = r.items.length;
@@ -820,14 +843,13 @@ export function ItemsView(props: ViewProps) {
   const [typed, setTyped] = useState(url.q);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [cmd, setCmd] = useState("");
-  const [reply, setReply] = useState<{ lines: string[]; ok: boolean } | null>(null);
+  const [reply, setReply] = useState<BarReply | null>(null);
   const [announced, setAnnounced] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
-  // A pasted list: the query it became, the command's words when it starts with a command, and how many items it named past the
-  // most a list holds; then each item's reply once the command was sent.
-  const [pasted, setPasted] = useState<{ q: string; words: string | null; over: number } | null>(null);
-  const [sent, setSent] = useState<{ q: string; replies: Map<string, ItemReply>; text: string } | null>(null);
-  const sentLine = useRef<HTMLParagraphElement>(null);
+  // A pasted list: the query it became and how many items it named past the most a list holds.
+  const [pasted, setPasted] = useState<{ q: string; over: number } | null>(null);
+  // Each item's reply to the last command, shown beside its row until the reply is closed.
+  const [replies, setReplies] = useState<Map<string, ItemReply> | null>(null);
   const selectAllBox = useRef<HTMLInputElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const writes = user.role !== "viewer" && user.runRepos.length > 0;
@@ -840,7 +862,7 @@ export function ItemsView(props: ViewProps) {
 
   // A search by meaning embeds the words; the qualifiers still filter its hits, which keep their order.
   const split = url.meaning ? splitWords(url.q) : null;
-  // A list of named items shows on one page, so Select all shown covers all of them.
+  // A list of named items shows on one page, so the header's Select all covers all of them.
   const limit = termValues(url.q, "items").length ? MAX_ITEMS : PAGE;
   const { data, error } = useQuery(`maintain-browse:${url.q}:${url.offset}:${url.meaning}:${limit}`, async (a) => {
     if (!split?.words) return a.maintain.browse({ q: url.q, offset: url.offset, limit });
@@ -860,16 +882,13 @@ export function ItemsView(props: ViewProps) {
   const openItem = useOpenItem();
   const openRow = phone ? null : (ref: string, keyboard = true) => openItem(ref.slice(0, ref.lastIndexOf("#")), Number(ref.slice(ref.lastIndexOf("#") + 1)), { keyboard });
 
-  // Text that names items becomes the list of exactly those items, in the order written; a bare #n names an item only on a page
-  // scoped to one repo. Words the command parser reads, beside the items, become the list's command.
+  // Text that names items becomes the list of exactly those items, in the order written, like any other search; the words beside
+  // them are dropped. A bare #n names an item only on a page scoped to one repo.
   const toList = (text: string): boolean => {
     const items = itemsIn(text, project ?? undefined);
     if (!items.length) return false;
     const q = itemsTerm(items, ownerOfRepo);
-    const words = wordsBesideItems(text, project ?? undefined);
-    const over = Math.max(0, items.length - termValues(q, "items").length);
-    setPasted({ q, words: words && parse(words, project ? { repo: project } : {}).kind !== "ambiguous" ? words : null, over });
-    setSent(null);
+    setPasted({ q, over: Math.max(0, items.length - termValues(q, "items").length) });
     setTyped(q);
     set(q);
     return true;
@@ -884,14 +903,11 @@ export function ItemsView(props: ViewProps) {
   const named = namedOnly(url.q);
   const missing = data && named ? named.filter((x) => !data.rows.some((r) => refOf(r) === x.ref)).map((x) => x.shown) : [];
   const shownPaste = pasted && pasted.q === url.q ? pasted : null;
-  const command = writes && shownPaste?.words && data && data.rows.length > 0 ? shownPaste.words : null;
-  const replies = sent && sent.q === url.q ? sent.replies : null;
-  const onSent = (r: MaintainCommandResult) => {
-    const text = sentText(pasted?.words ?? "", r);
-    setSent({ q: url.q, replies: new Map(r.items.map((x) => [refOf(x), { ran: x.outcome === "run", line: x.line }])), text });
-    setAnnounced(text);
-    requestAnimationFrame(() => sentLine.current?.focus());
-  };
+  const api = useApi();
+  // Every item of the result, past this page, when it fits in one command: one read of all of it. The order and filters are the query's.
+  const everything = data && !split?.words && data.total > data.rows.length && data.total <= ITEMS_MAX
+    ? async () => (await api.maintain.browse({ q: url.q, offset: 0, limit: ITEMS_MAX })).rows.filter((r) => user.runRepos.includes(r.repo)).map(refOf)
+    : null;
 
   const select = (next: Set<string>) => {
     setPicked(next);
@@ -910,16 +926,19 @@ export function ItemsView(props: ViewProps) {
   };
   // The items the command ran on leave the selection; those it refused or could not read stay ticked. The reply lines are the
   // announcement, so the selection's live region goes quiet.
-  const done = (r: MaintainCommandResult | null, err: string | null) => {
+  const done = (command: string, r: MaintainCommandResult | null, err: string | null) => {
     setAnnounced("");
-    if (!r) {
-      setReply({ lines: [err ?? ""], ok: false });
+    if (!r || !r.items.length) {
+      setReplies(null);
+      setReply({ text: r ? r.lines.join(" ") || t("The command did not run.") : err ?? "", items: [], ok: false });
       return;
     }
     const ran = new Set(r.items.filter((x) => x.outcome === "run").map(refOf));
     if (ran.size) setPicked((prev) => new Set([...prev].filter((p) => !ran.has(p))));
-    const ok = r.items.length > 0 && ran.size === r.items.length;
-    setReply({ lines: r.lines, ok });
+    const ok = ran.size === r.items.length;
+    const each = r.items.map((x) => ({ ref: refOf(x), reply: { ran: x.outcome === "run", line: x.line } }));
+    setReplies(new Map(each.map((x) => [x.ref, x.reply])));
+    setReply({ text: sentText(command, r), items: each, ok });
     if (ok) setCmd("");
     // Every item ran, so the selection is empty and the command input goes away.
     if (ran.size && ran.size >= picked.size) refocus();
@@ -989,13 +1008,6 @@ export function ItemsView(props: ViewProps) {
           {shownPaste && shownPaste.over > 0 && (
             <p className="text-sm text-warn">{t("A list holds at most {max} items: the last {n} pasted are left out.", { max: num(MAX_ITEMS), n: num(shownPaste.over) })}</p>
           )}
-          {command !== null && (replies ? (
-            <p ref={sentLine} tabIndex={-1} className="text-sm font-medium outline-none">
-              {sent!.text}
-            </p>
-          ) : (
-            <SendToList words={command} refs={data!.rows.map(refOf)} onSent={onSent} />
-          ))}
 
           {!data ? (
             <Pending error={error} />
@@ -1003,7 +1015,17 @@ export function ItemsView(props: ViewProps) {
             missing.length ? null : <div className="rounded-lg border border-line px-4 py-6 text-md">{t("No items match.")}</div>
           ) : (
             <div className="rounded-lg border border-line bg-panel">
-              {writes && <SelectAll refs={data.rows.filter((r) => user.runRepos.includes(r.repo)).map(refOf)} picked={picked} onPick={pick} boxRef={selectAllBox} />}
+              {writes && (
+                <SelectAll
+                  refs={data.rows.filter((r) => user.runRepos.includes(r.repo)).map(refOf)}
+                  whole={data.total <= data.rows.length}
+                  total={data.total}
+                  everything={everything}
+                  picked={picked}
+                  onPick={pick}
+                  boxRef={selectAllBox}
+                />
+              )}
               {openRow && (
                 <span id={ROW_HINT} hidden>
                   {t("Enter opens it beside the list")}
@@ -1032,7 +1054,7 @@ export function ItemsView(props: ViewProps) {
           {missing.length > 0 && <NotFound refs={missing} />}
         </div>
       </div>
-      {barShown && <CommandBar text={cmd} setText={setCmd} items={[...picked]} onClear={clear} onDone={done} reply={reply} onCloseReply={() => { setReply(null); refocus(); }} />}
+      {barShown && <CommandBar text={cmd} setText={setCmd} items={[...picked]} shown={new Set(data?.rows.map(refOf) ?? [])} onClear={clear} onDone={done} reply={reply} onCloseReply={() => { setReply(null); setReplies(null); refocus(); }} />}
     </div>
   );
   if (phone) return list;

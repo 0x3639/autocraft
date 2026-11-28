@@ -133,6 +133,11 @@ function sorted(rows: Row[], q: ItemQuery): Row[] {
   });
 }
 
+/** The seeded row of `repo#n`, for mock writes that answer by the item's state. */
+export function browseRowOf(ref: string): BrowseRow | undefined {
+  return ROWS.find((r) => `${r.repo}#${r.number}` === ref);
+}
+
 export function browseFor(me: User, query: BrowseQuery): BrowseResult {
   const staff = me.role !== "viewer";
   const repo = requestProject();
