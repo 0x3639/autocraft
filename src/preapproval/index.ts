@@ -252,7 +252,7 @@ export async function checkFixup(db: Db, o: { repo: string; number: number; by: 
   const checks = (await loadChecks(db, [{ repo, number }])).get(ref) as PrChecksView | undefined;
   if (fact.mergeable === "CONFLICTING" && !o.afterBase) throw new PreapprovalRefused(`${ref} conflicts with its base branch: the conflict merge comes first`);
   // A person's fix-up runs as that person (mayPush, src/core/may.ts); the repo's push approval is for pushes nobody asked for.
-  const may = mayPush({ kind: "fixup", repoApproval: null, workflow: null, operatorFix: true, by });
+  const may = mayPush({ kind: "fixup", repoOn: null, workflow: null, operatorFix: true, by });
   if (!may.ok) throw new PreapprovalRefused(may.why);
   const writes = await ensureAuthorWrites(db, repo, number, it.head_repo);
   if (writes === "unknown") throw new NotYet("the author's permission on the repository could not be read yet; try again");

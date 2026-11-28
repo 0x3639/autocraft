@@ -3111,7 +3111,7 @@ CREATE TABLE IF NOT EXISTS webhook_redeliveries (
   updated_at TEXT NOT NULL
 ) WITHOUT ROWID;
 
--- Per-repo step approvals (control): the repo lets AutoCraft run the step where no person asked for it.
+-- Retired (src/db/retired-names.ts): per-repo step approvals, replaced by the repo's switch (tracked_repos.pipeline). A release before that reads them.
 CREATE TABLE IF NOT EXISTS repo_step_approvals (
   repo TEXT NOT NULL,
   step TEXT NOT NULL,                 -- merge | push | comment | fixissue | labels | mainfix | prstatus | ci

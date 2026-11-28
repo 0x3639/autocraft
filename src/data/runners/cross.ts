@@ -1,4 +1,4 @@
-// reads: workflow.item_workflows, workflow.item_runners (and through workflow.worksOnPr implement.implementations), mirror.items, access.mcp_tokens, access.access, control.repo_step_approvals
+// reads: workflow.item_workflows, workflow.item_runners (and through workflow.worksOnPr implement.implementations), mirror.items, access.mcp_tokens, access.access, control.tracked_repos
 // The conditions that must hold at the instant of the lease, under the login's lock, so they cannot be loaded beforehand.
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
@@ -15,7 +15,7 @@ import { unlease } from "./calls-unlease.ts";
 /** The step of the post-merge review: its calls (the review and the calls it makes, a reference check say) are work of the workflow that merged their PR (endedByMerge), also once it ended. */
 export const POSTMERGE_STEP = "postmerge";
 
-/** The step of Fix red main: its calls name no item and are the work of who approved Fix red main on the call's repo (repo_step_approvals, step `mainfix`). */
+/** The step of Fix red main: its calls name no item and are the work of who switched the call's repo on (tracked_repos.switched_by). */
 export const MAINFIX_STEP = "main-fix";
 
 /**
@@ -85,7 +85,8 @@ export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: stri
   const fixApproved = w.and([
     w(o.stepRef, "=", MAINFIX_STEP),
     w.not(w.exists(items())),
-    w.exists(schemaEb(w).selectFrom("main.repo_step_approvals as fa").select(one).where("fa.repo", "=", ref<string>(o.repoRef)).where("fa.step", "=", "mainfix").where(ciEq(db, "fa.by", w.val(login)))),
+    w.exists(schemaEb(w).selectFrom("main.tracked_repos as fa").select(one).where("fa.name", "=", ref<string>(o.repoRef)).where("fa.pipeline", "=", 1)
+      .where((x: any) => ciEq(db, x.fn.coalesce("fa.switched_by", "fa.added_by"), w.val(login)))),
   ]);
   return w.or([itemsOwned, fixApproved]);
 }

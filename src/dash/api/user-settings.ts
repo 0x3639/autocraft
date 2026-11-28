@@ -17,7 +17,7 @@ import type { Db } from "../../db/index.ts";
 
 /** Repos with the pipeline on where the user has write permission, the permission a claim requires. */
 async function repoChoices(db: Db, req: Req): Promise<string[]> {
-  const repos = [...(await loadTrackedRepos(db)).values()].filter((r) => r.pipeline).map((r) => r.name).sort();
+  const repos = [...(await loadTrackedRepos(db)).values()].filter((r) => r.on).map((r) => r.name).sort();
   const ok = await Promise.all(repos.map((r) => req.user.canWrite(r).catch(() => false)));
   return repos.filter((_, i) => ok[i]);
 }

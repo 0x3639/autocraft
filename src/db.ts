@@ -24,6 +24,7 @@ import { featuresRepoOnlySqlite } from "./db/feature-repo-only.ts";
 import { pingsSettledSqlite } from "./db/pings-settled.ts";
 import { fixupDiffHeldSqlite } from "./db/fixup-diff-held.ts";
 import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
+import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { holdsToItemsSqlite } from "./db/holds-to-items.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
@@ -214,7 +215,10 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["decisions", "prepared_discussion", "TEXT"],
   ["decisions", "prepare_failed_head", "TEXT"],
   ["decisions", "prepare_requested_at", "TEXT"],
+  // The repo's switch (src/data/control/repos.ts): on, AutoCraft does everything the workflow does there; off, it syncs and reads only.
   ["tracked_repos", "pipeline", "INTEGER NOT NULL DEFAULT 0"],
+  ["tracked_repos", "switched_by", "TEXT"],
+  ["tracked_repos", "switched_at", "TEXT"],
   ["conversation_turns", "seq", "INTEGER"],
   ["conversation_turns", "claim", "TEXT"],
   ["conversation_turns", "claimed_at", "TEXT"],
@@ -603,6 +607,7 @@ function backfill(db: DatabaseSync): void {
   pingsSettledSqlite(db);
   fixupDiffHeldSqlite(db);
   sonarOptionalSqlite(db);
+  repoSwitchSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);

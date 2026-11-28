@@ -127,7 +127,7 @@ export async function loadRunnerHealth(db: Db, now: number, th: HealthThresholds
   return {
     queued: { total: total.n, oldestMs: total.oldestMs, byTier: Object.fromEntries(tiers.map((t) => [t, bucket(`tier_${t}`)])), interactive: bucket("interactive") },
     lastLeaseAt: last?.at == null ? null : Number(last.at), ready: Number(ready!.n), manualOnly: Number(ready!.manual),
-    noTakerRepos: noTaker.filter((r) => tracked.get(r.repo)?.pipeline).map((r) => ({ repo: r.repo, since: Number(r.since) })),
+    noTakerRepos: noTaker.filter((r) => tracked.get(r.repo)?.on).map((r) => ({ repo: r.repo, since: Number(r.since) })),
     operatorRunners: operators.map((o) => ({ login: o.login, interactiveSlots: slotsOf(o.slots) })),
   };
 }

@@ -24,7 +24,7 @@ import { withNote } from "../github/note.ts";
 import { CLI_BY, type By, type Want } from "../core/gates.ts";
 import { guard, guardClaim, guardRepo, liveOf } from "../core/guard.ts";
 import { ghAskComment, ghComment, ghEditComment, pushBranch, type Note, type Writer } from "../github/write.ts";
-import { loadAuditActions, loadStepApprovals, loadTrackedRepos } from "../data/control/index.ts";
+import { loadAuditActions, loadTrackedRepos } from "../data/control/index.ts";
 import { finishPatch, loadPatchFacts, recordPushing, storePatch } from "../data/changes/index.ts";
 import { applyLocal, loadItems, loadPrMirror } from "../data/mirror/index.ts";
 import { loadReviewsAt } from "../data/review/index.ts";
@@ -783,19 +783,6 @@ export const commands = {
       }
       const f = parseArgs(args);
       await runFixup(await openDb(), { repo: f.repo, limit: f.limit, dryRun: !f.apply });
-    },
-  },
-  "push-approval": {
-    summary: "push-approval [--repo R]: which repos the operator approved for fix-up pushes",
-    async run(args: string[]): Promise<void> {
-      const i = args.indexOf("--repo");
-      const db = await openDb();
-      const repos = i >= 0 ? [args[i + 1]!] : [...(await loadTrackedRepos(db)).keys()].sort();
-      const approvals = await loadStepApprovals(db, repos, ["push"]);
-      for (const r of repos) {
-        const a = approvals.get(r)?.push;
-        console.log(`${r}\t${a ? `approved by ${a.by} at ${a.at}` : "not approved"}`);
-      }
     },
   },
 };

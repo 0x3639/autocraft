@@ -4,7 +4,6 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { loadTrackedRepos } from "../control/index.ts";
 import { loadBatchesByTask } from "../merge/index.ts";
-import { loadStartedRefs } from "../workflow/index.ts";
 import { ENV_COLUMNS, hasPatchExpr, TASK_COLUMNS, toEnv, toEnvTask, toTask, type EnvDbRow, type RunningRow, type TaskDbRow } from "./rows.ts";
 import { loadSizings, loadWarmFacts } from "./sizes.ts";
 import { loadWorkerUpdate } from "./build-state.ts";
@@ -18,8 +17,7 @@ export const CLAIM_CANDIDATES = 500;
  * Everything one claim pass reads, in two waves whatever the queue length: wave 1 the environment and its running count, the queued
  * candidates (without patches: `hasPatch` tells, `loadTasks` with `patch` reads the picked ones), the other enabled environments, the
  * tracked repos and the pending worker update; wave 2 what depends on the candidates: sizings, the warm
- * facts of the warm candidates' repos (when `warm` names the writer's image), the refs started in the candidates' repos and the merge
- * batches of the candidate tasks. Feature switches come from `config(db)`. 13 statements at most.
+ * facts of the warm candidates' repos (when `warm` names the writer's image) and the merge batches of the candidate tasks. Feature switches come from `config(db)`. 13 statements at most.
  */
 export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm?: { version: string; rev: number; image: string | null }): Promise<ClaimInputs> {
   const q = queryDb(db);
@@ -34,15 +32,14 @@ export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm
   const candidates = (queued as TaskDbRow[]).map(toTask);
   const repos = [...new Set(candidates.map((t) => t.repo))];
   const warmRepos = [...new Set(candidates.filter((t) => t.step === WARM_STEP).map((t) => t.repo))];
-  const [sizings, warmFacts, started, batches] = await db.together(async () => await Promise.all([
+  const [sizings, warmFacts, batches] = await db.together(async () => await Promise.all([
     repos.length ? loadSizings(db, repos) : Promise.resolve(new Map()),
     warm?.image && warmRepos.length ? loadWarmFacts(db, warmRepos, { version: warm.version, rev: warm.rev, image: warm.image }) : Promise.resolve(new Map()),
-    repos.length ? loadStartedRefs(db, { repos, openOnly: true }) : Promise.resolve(new Set<string>()),
     candidates.length ? loadBatchesByTask(db, candidates.map((t) => t.id)) : Promise.resolve(new Map()),
   ]));
   return {
     env: envRows[0] ? toEnv(envRows[0] as EnvDbRow, [], nowMs) : null, running: Number(running?.n ?? 0), candidates, otherEnvs: (others as EnvDbRow[]).map((r) => toEnv(r, [], nowMs)),
-    sizings, warm: warmFacts, startedRefs: started, batches, tracked, pendingUpdate: update.pending,
+    sizings, warm: warmFacts, batches, tracked, pendingUpdate: update.pending,
   };
 }
 

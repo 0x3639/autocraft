@@ -1,28 +1,22 @@
-// Which tracked repos the pipeline works, and which build tasks it runs: one rule per kind of work. Pure.
+// Which tracked repos the pipeline works, and which build tasks it runs. Pure.
 
 /**
- * What a repo is in scope for:
- * - `work`: the steps on items, the merge steps among them; its Pipeline switch is on, or a workflow is live in it;
- * - `cards`: what people asked for one by one, closes and the action cards of conversations; as `work`, or a close is due in it;
- * - `cleanup`: taking back what the pipeline left in it, and the last word on what it did; every tracked repo;
- * - `builds`: build tasks and merge batches of items nobody started; the switch.
+ * What a repo is in scope for. Every kind of work needs the repo's switch on: off, AutoCraft syncs and reads the repo only.
+ * - `work`: the steps on items, the merge steps among them;
+ * - `cards`: what people asked for one by one, closes and the action cards of conversations;
+ * - `cleanup`: taking back what the pipeline left in it, and the last word on what it did;
+ * - `builds`: build tasks and merge batches.
  */
 export type ScopeFor = "work" | "cards" | "cleanup" | "builds";
 
-/** A tracked repo: its Pipeline switch, whether a workflow is live in it and whether a close a person asked for is due. */
-export type RepoScope = { pipeline: boolean; live: boolean; close: boolean };
+/** A tracked repo: its switch. */
+export type RepoScope = { on: boolean };
 
 /** `r` undefined: the repo is not tracked. */
-export function repoInScope(r: RepoScope | undefined, what: ScopeFor): boolean {
-  if (!r) return false;
-  switch (what) {
-    case "builds": return r.pipeline;
-    case "work": return r.pipeline || r.live;
-    case "cards": return r.pipeline || r.live || r.close;
-    case "cleanup": return true;
-  }
-}
+export const repoInScope = (r: RepoScope | undefined, _what: ScopeFor): boolean => r?.on === true;
 
-/** Whether a build task for `refs` (its PR, or the members of its batch) runs: in a repo in scope for builds, or when a person started every item it is for. */
-export const taskInScope = (r: Pick<RepoScope, "pipeline"> | undefined, refs: readonly string[], started: ReadonlySet<string>): boolean =>
-  !!r?.pipeline || (refs.length > 0 && refs.every((ref) => started.has(ref)));
+/** Whether a build task for the items of a repo runs: its repo is on. */
+export const taskInScope = (r: RepoScope | undefined): boolean => r?.on === true;
+
+/** Why AutoCraft does nothing in a repo whose switch is off, as a person reads it. */
+export const repoOffText = (repo: string): string => `AutoCraft is off for ${repo}`;

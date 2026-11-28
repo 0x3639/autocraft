@@ -6,12 +6,14 @@ import type { InstanceConfig } from "./settings.ts";
 /** The repos a viewer may not see; a list from the dashboard carries the visible repos in `visible`. */
 export type HiddenRepos = string[] & { visible?: string[] };
 
-export type Step = "merge" | "push" | "comment" | "fixissue" | "labels" | "mainfix" | "prstatus" | "ci";
-export type StepApproval = { by: string; at: string };
-export type StepApprovals = Partial<Record<Step, StepApproval>>;
-export type RepoNeed = Step | "pipeline";
-export type RepoGuard = { approvals: StepApprovals; pipelineOn: boolean };
-export type TrackedRepo = { name: string; pipeline: boolean; addedBy: string | null; addedAt: string | null };
+/** Who switched a repo on, and when. */
+export type SwitchedOn = { by: string; at: string };
+/** A tracked repo's switch (src/data/control/switch.ts); `by` and `at`: its last flip, null when nobody flipped it. */
+export type RepoSwitchRow = { repo: string; on: boolean; by: string | null; at: string | null };
+/** What a GitHub write in a repo is gated on: the repo's switch and the global switch. */
+export type RepoGuard = { on: boolean; pipelineOn: boolean };
+/** `on`: the repo's switch, with who flipped it last and when. */
+export type TrackedRepo = { name: string; on: boolean; switchedBy: string | null; switchedAt: string | null; addedBy: string | null; addedAt: string | null };
 
 export type TripRow = { stage: string; active: boolean; reason: string; evidence: string[]; trippedAt: string; clearedAt: string | null; clearedBy: string | null };
 export type LimitRow = { step: string; perDay: number | null; updatedBy: string | null; updatedAt: string | null; resetAt: string | null };
@@ -43,11 +45,10 @@ export type SettingKey = string;
 export type SettingRow = { key: SettingKey; repo: string | null; value: string | null; def: SettingDef | null };
 export type SettingPatch = { key: SettingKey; repo?: string; value: string | null };
 
-/** Everything the pass and every job needs: all settings rows, tracked repos, step approvals, active trips and limits. */
+/** Everything the pass and every job needs: all settings rows, tracked repos with their switches, active trips and limits. */
 export type ControlSnapshot = {
   settings: Map<string, string | null>;
   tracked: Map<string, TrackedRepo>;
-  approvals: Map<string, StepApprovals>;
   trips: Map<string, TripRow>;
   limits: Map<string, LimitRow>;
 };

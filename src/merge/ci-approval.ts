@@ -2,8 +2,7 @@
 // contributors, once the current head has a final take or take-fix review: the review read that code, and the
 // runs use GitHub's runners. The checks sync records the waiting runs per PR head from the check suites in its
 // query (recordRuns); a merge refused for `action_required` marks the head for a read of its runs (markReread).
-// The ci-approve step approves them (approveRuns) for repos an operator approved. Set only from the dashboard
-// (src/dash/api/admin.ts).
+// The ci-approve step approves them (approveRuns) in repos that are on.
 import { jobItem } from "../runner/job-items.ts";
 import { MAX_FAILURES } from "../core/rules.ts";
 import { ciAt } from "../core/evidence.ts";
@@ -17,25 +16,13 @@ import { ghApproveRun, type Writer } from "../github/write.ts";
 import { trackedNames } from "../repos.ts";
 import type { Gh } from "./safe-merge.ts";
 import { slugOf } from "../owners.ts";
-import { repoStepApproval, setStepApproval } from "../data/control/index.ts";
-import type { StepApproval } from "../data/control/types.ts";
 import { loadChecks } from "../data/mirror/index.ts";
 import { loadRunApprovals, markRereads, recordRuns as saveRuns, saveRunResults } from "../data/merge/index.ts";
 import type { RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
-export type CiApproval = StepApproval;
 export type { Suite, WaitingRun };
-
-export async function ciApprovalOf(db: Db, repo: string): Promise<CiApproval | null> {
-  return await repoStepApproval(db, repo, "ci");
-}
-
-// Returns false when nothing changed.
-export async function setCiApproval(db: Db, by: string, repo: string, approved: boolean): Promise<boolean> {
-  return await setStepApproval(db, [{ repo, step: "ci", on: approved }], by) > 0;
-}
 
 /** The stage's audit login. */
 export const ACTOR = "ci-approve";
@@ -180,24 +167,3 @@ export async function approveRuns(db: Db, repo: string, d: ApproveDeps): Promise
   }
   return out;
 }
-
-export const commands = {
-  "ci-approval": {
-    summary: "ci-approval [--repo R] [on|off]: whether the pipeline may approve waiting CI runs of reviewed outside PRs, per tracked repo; on or off with --repo sets it",
-    async run(args: string[]): Promise<void> {
-      const db = await openDb();
-      const i = args.indexOf("--repo");
-      const set = args.find((a) => a === "on" || a === "off");
-      if (set) {
-        const repo = i >= 0 ? args[i + 1] ?? "" : "";
-        if (!repo) throw new Error("ci-approval --repo R on|off");
-        console.log(await setCiApproval(db, "cli", repo, set === "on") ? `${repo}: CI run approval ${set}` : `${repo}: CI run approval was already ${set}`);
-        return;
-      }
-      for (const repo of i >= 0 ? [args[i + 1] ?? ""] : await trackedNames(db)) {
-        const a = await ciApprovalOf(db, repo);
-        console.log(`${repo}\t${a ? `approved by ${a.by} at ${a.at}` : "not approved"}`);
-      }
-    },
-  },
-};

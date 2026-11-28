@@ -4,7 +4,7 @@
 // what they write; the command core (apply.ts) writes that in one transaction with the workflow row, so no check reads state the
 // command itself creates and a refusal leaves nothing behind. Nothing here touches item_workflows.
 import { endWorkspace } from "../build/workspaces.ts";
-import { resumeStage, setPipelineFlags } from "../data/control/index.ts";
+import { resumeStage, setRepoSwitches } from "../data/control/index.ts";
 import { cancelUnopened } from "../data/implement/index.ts";
 import { releaseHeld } from "../data/intake/index.ts";
 import { loadChecks, loadItems, loadRepoCiSignals, loadRepos } from "../data/mirror/index.ts";
@@ -32,7 +32,7 @@ import { requestRepin } from "../repin/index.ts";
 import { markReviewsStale } from "../review/discussion.ts";
 import { LANE_STEPS } from "./blockers.ts";
 import { authorUnaskable } from "./unaskable.ts";
-import { actBlocked } from "../core/repo-approvals.ts";
+import { actBlocked } from "../data/control/index.ts";
 import { RULE_STARTER, type AuthorAsk, type ItemKind, type ItemWorkflow, type PlanPart, type Surface } from "./types.ts";
 
 /**
@@ -414,5 +414,5 @@ export async function autorepin(c: Ctx, args: string, githubId: number | null): 
 
 export const releaseHeldItem = async (c: Ctx): Promise<void> => { await step(() => releaseHeld(c.db, c.by, [{ repo: c.item.repo, number: c.item.number }])); };
 export const resumeBreaker = (db: Db, by: string, key: string): Promise<void> => step(() => resumeStage(db, key, by));
-/** The repo's Automatic switch: whether AutoCraft works its items without a person picking them (the per-repo Pipeline switch). */
-export const setAutomatic = async (db: Db, by: string, repo: string, on: boolean): Promise<boolean> => (await step(() => setPipelineFlags(db, [{ repo, on }], by))).changed.length > 0;
+/** The repo's switch: on, AutoCraft does everything the workflow does there; off, it syncs and reads only. */
+export const setAutomatic = async (db: Db, by: string, repo: string, on: boolean): Promise<boolean> => (await step(() => setRepoSwitches(db, [{ repo, on }], by))).changed.length > 0;

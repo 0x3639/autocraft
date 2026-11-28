@@ -11,7 +11,7 @@ import { openJobPulse, type JobPulse, type JobResult } from "../data/jobs/index.
 import { leaseSkipKeys, leaseSkips } from "./leases.ts";
 import { jobRow, scrub, type JobRow } from "./jobs.ts";
 import { recordResult } from "../data/jobs/index.ts";
-import { loadSteps, validateParams, type StepContext } from "./steps.ts";
+import { loadSteps, repoRefusal, validateParams, type StepContext } from "./steps.ts";
 import { JOB_DEADLINE_ENV, SLICE_SHARE } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
@@ -109,7 +109,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
   let params;
   try {
     params = validateParams(step, JSON.parse(row.params), o.tracked);
-    const why = step.available?.() ?? (step.check ? await step.check(db, params) : null);
+    const why = step.available?.() ?? await repoRefusal(db, step, params) ?? (step.check ? await step.check(db, params) : null);
     if (why) return await fail(why);
   } catch (e) {
     return await fail((e as Error).message);

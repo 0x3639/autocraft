@@ -219,7 +219,7 @@ export async function dupeMemberRows(db: Db, repo?: string): Promise<DupeMember[
       .innerJoin(k.selectFrom("e").select(["e.repo", "e.a as number"]).union(k.selectFrom("e").select(["e.repo", "e.b as number"])).as("m"), onKey("m", "i"))
       .select((eb: any) => [...cols.map((c) => `i.${c}`), liveWorkflowIn(eb, "i.repo", "i.number").as("started")]))
     .selectFrom("s")
-    .select((eb: any) => [...cols.map((c) => `s.${c}`), "s.started", eb.or([eb.ref("s.started"), autoEligibleExpr(eb, "s.repo", "s.number")]).as("in_scope"),
+    .select((eb: any) => [...cols.map((c) => `s.${c}`), "s.started", eb.and([control.pipelineOn(eb, "s.repo"), eb.or([eb.ref("s.started"), autoEligibleExpr(eb, "s.repo", "s.number")])]).as("in_scope"),
       eb.selectFrom("duplicate_pairs as rp").select(kx.groupConcat(db, "rp.b", ",", "rp.b").as("r"))
         .whereRef("rp.repo", "=", "s.repo").whereRef("rp.a", "=", "s.number").where("rp.by_operator", "=", 1).as("ruled")])
     .orderBy("s.repo").orderBy("s.number")) as (Omit<DupeMember, "in_scope" | "started"> & { in_scope: unknown; started: unknown })[];

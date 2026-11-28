@@ -45,7 +45,7 @@ import { verificationOf } from "../data/merge/index.ts";
 import { loadBlockerReads, openFrom, type BlockerReads } from "../review/blockers.ts";
 import { nextUtcMidnight } from "../review/discussion.ts";
 import { authorUnaskable } from "./unaskable.ts";
-import { actBlocked } from "../core/repo-approvals.ts";
+import { actBlocked } from "../data/control/index.ts";
 import { causeWent, fixable, itemQuestion, legStop, questionFor, type CauseNow, type Question } from "./ask.ts";
 import { asksNobody } from "./asked.ts";
 import { headKey, premergeOf, recheckRuleRow, startAutoStops } from "./auto-stop.ts";

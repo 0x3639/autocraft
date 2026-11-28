@@ -34,6 +34,8 @@ import type { MaintainRow } from "../../../web/src/api/types.ts";
 import { loadItems } from "../../data/mirror/index.ts";
 import { loadLegPass, loadPrWorkflows } from "../../data/workflow/index.ts";
 import { loadQuiet } from "../../data/security/index.ts";
+import { onRepos } from "../../data/control/index.ts";
+import { runControl } from "../../workflow/apply.ts";
 import { loadUserRuns } from "../../data/inference/index.ts";
 import { loadHeldFixups } from "../../data/views/held-fixups.ts";
 import { queuedOfItems } from "../../runner/why-queued.ts";
@@ -139,7 +141,7 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 export const TOOLS = [
   {
     name: "list_repos",
-    description: "The tracked storytold repositories you can see, each with its pull requests waiting for a fix-up the pipeline could not make.",
+    description: "The tracked storytold repositories you can see, each with its switch (on: AutoCraft does everything the workflow does there; off: it syncs and reads only) and its pull requests waiting for a fix-up the pipeline could not make.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -209,6 +211,15 @@ export const WORKFLOW_COMMAND_TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
+  {
+    name: "set_repo_switch",
+    description: "Switches AutoCraft on or off for one repository, as your user: on, AutoCraft does everything the workflow does there (what runs on whose Task Runner stays each maintainer's settings); off, it syncs and reads only, with no GitHub writes and no model calls. Operators, and maintainers with write access to the repository.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["repo", "on"],
+      properties: { repo: { type: "string", description: "The repository, e.g. \"photocraft\"." }, on: { type: "boolean" } },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ] as const;
 
 export const MODEL_CALL_TOOLS = [
@@ -275,7 +286,8 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   const held = await loadHeldFixups(env.db, { repos, repo: null, limit: 10_000, light: true });
   const counts = new Map<string, number>();
   for (const h of held) counts.set(h.repo, (counts.get(h.repo) ?? 0) + 1);
-  const rows = repos.map((repo) => ({ repo, fixupsWaiting: counts.get(repo) ?? 0 }));
+  const on = await onRepos(env.db, repos);
+  const rows = repos.map((repo) => ({ repo, on: on.has(repo), fixupsWaiting: counts.get(repo) ?? 0 }));
   return show(`${rows.length} repositories. Use list_fixups with a repo to see the work, or my_items for your own.`, "repositories", rows);
 }
 
@@ -365,6 +377,16 @@ async function myItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
 function helpText(): ToolResult {
   const lines = COMMANDS.map((c) => `${c.usage}${c.answer ? " (answer to a plan only)" : ""}: ${t(c.does)} ${t(c.back)} Example: ${c.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines].join("\n") };
+}
+
+async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const a = args(raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
+  const user = await env.user(true);
+  const repo = a.repo as string;
+  if (!(await allVisibleRepos(env.db, reqOf(user))).includes(repo)) throw new BadArgs(`${repo} is not a repository AutoCraft tracks`);
+  const r = await runControl(env.db, { login: user.login, canWrite: (x: string) => user.canWrite(x) }, "agent", { control: "set-automatic", repo, on: a.on as boolean });
+  return { text: r.line };
 }
 
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -574,6 +596,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "my_items": return await myItems(env, raw);
       case "help": args(raw, {}); return helpText();
       case "command": return await sendCommand(env, raw);
+      case "set_repo_switch": return await setRepoSwitch(env, raw);
       case "next_task": return await nextTask(env, raw);
       case "task_status": return await taskStatus(env, raw);
       case "my_work": return await myWork(env, raw);

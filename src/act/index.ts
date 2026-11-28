@@ -32,7 +32,6 @@ import { authFailure, laneForAction, noWriteReason, setExecState, SIGN_IN_REASON
 import { closeItem, commentOn, duplicateClose, UnsettledError, WritePacedError, type CloseHow, type Writer } from "../github/write.ts";
 import { Client, Transient, type Querier } from "../mirror.ts";
 import { jobItem } from "../runner/job-items.ts";
-import { commentApprovalOf } from "./approval.ts";
 import { CLOSE_KINDS } from "./gone.ts";
 import { readLive, type Live } from "./live.ts";
 import { stillActs } from "./still.ts";
@@ -353,18 +352,6 @@ export const commands = {
     async run(args: string[]): Promise<void> {
       const f = parseArgs(args);
       await runAct(await openDb(), { repo: f.repo, limit: f.limit, dryRun: !f.apply });
-    },
-  },
-  "comment-approval": {
-    summary: "comment-approval [--repo R]: which repos an operator approved for comments and closes",
-    async run(args: string[]): Promise<void> {
-      const i = args.indexOf("--repo");
-      const db = await openDb();
-      const repos = i >= 0 ? [args[i + 1]!] : [...(await loadTrackedRepos(db)).keys()].sort();
-      for (const r of repos) {
-        const a = await commentApprovalOf(db, r);
-        console.log(`${r}\t${a ? `approved by ${a.by} at ${a.at}` : "not approved"}`);
-      }
     },
   },
 };

@@ -28,7 +28,7 @@ import { jevUsable } from "../agents/jev.ts";
 import { PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/write.ts";
 import { embedDue } from "../embed/store.ts";
 import { selectFixups } from "../fixup/select.ts";
-import { approvedRepos } from "../core/repo-approvals.ts";
+import { onRepos } from "../data/control/index.ts";
 import { ciApproveRepos } from "../merge/ci-approval.ts";
 import { batchesDue, mergeJobLimits, publishBackoffs } from "../merge/batch-store.ts";
 import { trackedNames } from "../repos.ts";
@@ -661,7 +661,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         if (c && (!b || c.weight > b.weight || (c.weight === b.weight && c.at < b.at))) best.set(p.facts.repo, { weight: c.weight, at: c.at });
       }
       const first = { weight: Infinity, at: "" }, repos = reposFor(ctx, "cards");
-      const [approved, head, wakes, held] = await db.together(() => Promise.all([approvedRepos(db, repos, "comment"), queueHead(db), filingWakes(db), heldDue(db)]));
+      const [approved, head, wakes, held] = await db.together(() => Promise.all([onRepos(db, repos), queueHead(db), filingWakes(db), heldDue(db)]));
       // The press at the head of the queue is carried out by the job of its repo once it fits; until then the planner wakes at the next UTC midnight, when room returns.
       if (head && !head.fits) ctx.wake?.push(nextUtcMidnight(Date.now()));
       else if (head && approved.has(head.repo)) best.set(head.repo, first);
@@ -882,7 +882,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     extra: async (db) => await statusRetriesDue(db),
     detect: async (db, ctx) => {
       const now = Date.now();
-      const [repos, approved] = await db.together(() => Promise.all([ctx.scopes ? reposFor(ctx, "cleanup") : trackedNames(db), approvedRepos(db, "all", "prstatus")]));
+      const [repos, approved] = await db.together(() => Promise.all([ctx.scopes ? reposFor(ctx, "cleanup") : trackedNames(db), onRepos(db, "all")]));
       const [retries, dueIn, waits] = await db.together(() => Promise.all([statusRetriesAt(db, repos, now), statusDueIn(db, repos, now, approved), pipelineWriteWaits(db, "pr-status-comment", repos, now)]));
       for (const at of retries.values()) ctx.wake?.push(at);
       return repos.filter((repo) => {
@@ -936,7 +936,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     scope: "cleanup",
     detect: async (db, ctx) => {
       const tracked = reposFor(ctx, "cleanup"), { wake } = ctx;
-      const [defects, stuck, approved] = await db.together(() => Promise.all([pendingDefects(db), stuckFilings(db, { now: Date.now() }), approvedRepos(db, tracked, "comment")]));
+      const [defects, stuck, approved] = await db.together(() => Promise.all([pendingDefects(db), stuckFilings(db, { now: Date.now() }), onRepos(db, tracked)]));
       wake?.push(...stuck.wakes);
       const pending = new Set([...defects.map((d) => d.repo), ...stuck.due.map((x) => x.row.repo)]);
       return tracked.filter((repo) => approved.has(repo) && pending.has(repo)).sort().map((repo) => ({ step: "postmerge-file", params: { repo } }));

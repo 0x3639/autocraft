@@ -17,10 +17,9 @@ registerTriggerSource("limits",
   { table: "stage_trips" },
 );
 
-// Settings a page shows, and the per-repo step approvals (a table of their own).
+// Settings a page shows (the repo switches are on `repos`).
 registerTriggerSource("settings",
   { table: "settings", when: shownSettings("new_key") },
-  { table: "repo_step_approvals" },
 );
 
 // Rows of the audit table that record a write on GitHub.

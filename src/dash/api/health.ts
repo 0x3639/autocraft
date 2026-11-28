@@ -50,7 +50,7 @@ export type ProblemFacts = { hidden: HiddenRepos; staff: boolean; nowMs: number;
 export async function healthProblems(db: Db, o: ProblemFacts): Promise<{ state: PipelineSwitch; problems: HealthProblem[] }> {
   const { hidden, staff, facts, ci } = o;
   // Repos with the pipeline off are off by design; their red mains stay on the Main CI page.
-  const on = new Set([...facts.health.tracked.values()].filter((r) => r.pipeline).map((r) => r.name));
+  const on = new Set([...facts.health.tracked.values()].filter((r) => r.on).map((r) => r.name));
   const [state, outage, checks] = await Promise.all([
     pipelineSwitch(db),
     jevEnabled(db).then(async (enabled) => (enabled ? await jevOutage(db) : null)),
