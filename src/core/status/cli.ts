@@ -1,6 +1,6 @@
 // `autocraft-server status`: the item states the planner derives in shadow (item_status): each item's label, machine state and
 // fields; the Stalled, flagged and Delayed rows; the state changes the table does not allow.
-import { loadItemStatusRows, loadStatusHealth, loadStatusMoves, type ItemStatusRow } from "../../data/planner/status.ts";
+import { loadItemStatusRows, loadStatusHealth, loadStatusMoves, type ItemStatusRow } from "../../data/planner/index.ts";
 import { openDb } from "../../db/open.ts";
 import { delayed, INVARIANTS, type Invariant } from "./derive.ts";
 

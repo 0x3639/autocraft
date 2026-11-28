@@ -60,11 +60,11 @@ test("label, Discord and sort qualifiers combine, negation and paging hold, pres
     assert.equal(facets.labels[0], "bug");
     assert.ok(facets.authors.includes("eve"));
 
-    // A row only the automatic merge rule started asks nobody: it is stopped, not waiting on a person.
+    // A question waits on a person also on a row only the automatic merge rule started: the repo's maintainers find it with the filter.
     const wf = (number: number, startedBy: string) => ({ repo: "app", number, kind: "issue", entry: "review", state: "recommending", started_by: startedBy, started_at: at(1), started_via: "github", updated_at: at(1) });
     await db.run(db.k.insertInto("main.item_workflows").values([wf(2, "automatic merge rule"), wf(3, "ann")] as never));
-    assert.deepEqual(await numbers("autocraft:waiting"), [3]);
-    assert.deepEqual(await numbers("autocraft:stopped"), [2]);
+    assert.deepEqual((await numbers("autocraft:waiting")).sort(), [2, 3]);
+    assert.deepEqual(await numbers("autocraft:stopped"), []);
   } finally {
     await db.close?.();
   }
