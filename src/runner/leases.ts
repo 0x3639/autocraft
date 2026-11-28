@@ -17,6 +17,11 @@ export const leaseSkipKeys = (): string[] => [...skippedKeys, ...(ran ? [`${UNIT
 
 /** The prefix of the skip key of a call withdrawn for lack of a taker, or of a pool unit left unstarted for that reason: no lease; the planner's taker signature wakes the step. */
 export const NO_TAKER_SKIP = "no-taker:";
+/**
+ * The prefix of the skip key of work a paced GitHub write left (src/github/write.ts WritePacedError): no lease, so the planner queues
+ * the step again, once the write budget has room (src/runner/autopilot.ts PACED_STEPS).
+ */
+export const PACED_SKIP = "paced:";
 /** The prefix of the key that counts the pool units this process ran to an end other than a skip for want of a taker: no lease. */
 export const UNITS_RAN = "units-ran:";
 

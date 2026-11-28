@@ -4,7 +4,7 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { itemsStartedSince, limitResets } from "./cross.ts";
 import { loadHeldLeaseKeys } from "./leases.ts";
-import { RUNNER_STOPPED } from "./fragments.ts";
+import { PACED_SUMMARY, RUNNER_STOPPED } from "./fragments.ts";
 import { loadLiveJobs } from "./queue.ts";
 import { approvedOf, nowIso, numberOf, perItemOf } from "./sql.ts";
 import type { EndedJob, FpRecord, JobState, LaneInputs, LaneRun, LaneStateKind, LaneStatePut, LaneStateRow, StoredLane, StoredLaneItems, StallRecord, StreakRow, WorkflowFailure } from "./types.ts";
@@ -17,6 +17,12 @@ const STREAK_ROWS = 12;
 
 /** The start of the UTC day that `ms` falls in, as job times are stored. */
 export const dayStart = (ms: number): string => `${new Date(ms).toISOString().slice(0, 10)}T00:00:00.000Z`;
+
+/** A job the GitHub write pacing held back, which says nothing about its items: one that ended waiting for the budget, or failed as paced. */
+const notPaced = (db: Db, eb: kx.AnyEb) => eb.and([
+  eb.not(kx.like(db, eb.fn.coalesce("error", eb.val("")), eb.val("write paced:%"))),
+  eb.not(kx.like(db, eb.fn.coalesce("summary", eb.val("")), eb.val(`${PACED_SUMMARY}%`))),
+]);
 
 /** Postgres reads a JSON number as text. */
 const laneNum = (n: unknown): number | null => (n === null || n === undefined ? null : Number(n));
@@ -36,7 +42,7 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
   const recent = q.k.selectFrom("jobs").select((eb) => ["step", "repo", "id", "state", "error", "ended_at", laneNumber(eb)])
     .where("id", ">", windowStart)
     .where("requested_by", "=", PIPELINE_USER).where("state", "in", ["done", "failed"])
-    .where((eb) => eb.and([notStopped(eb), eb.not(kx.like(db, eb.fn.coalesce("error", eb.val("")), eb.val("write paced:%")))]));
+    .where((eb) => eb.and([notStopped(eb), notPaced(db, eb)]));
   const ranked = q.k.selectFrom(recent.as("j")).select((eb) => ["j.step", "j.repo", "j.id", "j.state", "j.error", "j.ended_at", "j.lane_number",
     eb.fn.agg<number>("row_number").over((o) => o.partitionBy(["j.step", "j.repo", "j.lane_number"]).orderBy("j.id", "desc")).as("rn"),
     eb.fn.max<number | null>(eb.case().when("j.state", "=", "done").then(eb.ref("j.id")).end()).over((o) => o.partitionBy(["j.step", "j.repo", "j.lane_number"])).as("last_ok")]);
@@ -166,7 +172,7 @@ export async function loadLaneRuns(db: Db, refs: readonly { repo: string; number
     .where("requested_by", "=", PIPELINE_USER).where("ended_at", ">", since).where("state", "in", ["done", "failed"])
     .where((eb) => kx.inList(db, eb.ref("step"), steps)).where((eb) => kx.inList(db, eb.ref("repo"), [...new Set(refs.map((r) => r.repo))]))
     .where(kx.inList(db, numberOf(db), [...new Set(refs.map((r) => r.number))], "bigint"))
-    .where((eb) => approvedOf(db, eb))
+    .where((eb) => approvedOf(db, eb)).where((eb) => notPaced(db, eb))
     .orderBy("id"));
   const wanted = new Set(refs.map((r) => `${r.repo}#${r.number}`));
   return rows.flatMap((r) => {
