@@ -553,9 +553,8 @@ describe("picks and Manual only", async () => {
     await clear();
   });
 
-  test("a repo's Fix red main approval, while the repo is on, makes its main-fix calls the approver's: their runner takes them outside its repos, others pass them over", async () => {
+  test("a repo's Fix red main approval makes its main-fix calls the approver's: their runner takes them outside its repos, others pass them over", async () => {
     await setUserRepos(db, "alice", ["deckcraft"]);
-    await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 1 }).where("name", "=", "photocraft"));
     const call = await q({ items: [], promptId: "mainfix.classify" });
     await db.run(db.k.updateTable("remote_calls").set({ repo: "photocraft" }).where("id", "=", call));
     dropQueueCache(db);
@@ -566,7 +565,6 @@ describe("picks and Manual only", async () => {
     assert.equal(await leased("alice"), call, "her runner takes it outside her repos");
     await setMainFixApproval(db, "alice", "photocraft", false);
     await setUserRepos(db, "alice", []);
-    await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 0 }).where("name", "=", "photocraft"));
     await clear();
   });
 
@@ -585,10 +583,7 @@ describe("picks and Manual only", async () => {
     await q();
     assert.equal(await leased("olga"), null, "Manual only without the opt-in: no main-fix call");
     await userSettings.setSettings(db, req("bob", "maintainer", { json: { fixRedMain: true, fixRedMainRepos: ["photocraft"] } }));
-    assert.equal(await leased("bob"), null, "photocraft is off: the opt-in takes nothing there");
-    await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 1 }).where("name", "=", "photocraft"));
-    dropQueueCache(db);
-    assert.equal(await leased("bob"), call, "the opt-in takes the main-fix call while the approver's runner is away");
+    assert.equal(await leased("bob"), call, "the opt-in takes the main-fix call while the approver's runner is away, also where automatic work is off");
     assert.equal(await leased("bob"), null, "and not the ordinary call");
     await clear();
     await ready("alice");
@@ -600,7 +595,6 @@ describe("picks and Manual only", async () => {
     await setManualOnly(db, "bob", false);
     await setManualOnly(db, "olga", false);
     await setMainFixApproval(db, "alice", "photocraft", false);
-    await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 0 }).where("name", "=", "photocraft"));
     for (const login of ["alice", "bob", "olga"]) await ready(login);
     await clear();
   });

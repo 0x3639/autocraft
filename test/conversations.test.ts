@@ -241,11 +241,12 @@ describe("Do it", () => {
     const audited = await db.all(db.k.selectFrom("audit").select(["login", "action"]).where("action", "in", ["assign", "act-request-reviewers", "act-reopen", "act-transfer", "act-open-issue"]));
     assert.equal(audited.length, 5);
     assert.ok(audited.every((a) => a.login === "op"));
-    // GitHub's answer now decides, not the cached permission; a repo that is off refuses the press.
+    // GitHub's answer now decides, not the cached permission.
     permission = "READ";
     assert.match((await press(2, [{ kind: "request_reviewers", logins: ["rev"] }])).error ?? "", /does not have write access/);
+    // A press is the presser's own command: it runs in a repo whose automatic work is off too.
     await setRepoSwitches(db, [{ repo: "lib", on: false }], "op");
-    await assert.rejects(() => press(1, [{ kind: "open_issue", repo: "lib", title: "Another", body: "More." }]), /AutoCraft is off for lib/);
+    assert.equal((await press(1, [{ kind: "open_issue", repo: "lib", title: "Another", body: "More." }])).state, "done");
   });
 
   test("a card of the retired decision system refuses and runs nothing", async () => {

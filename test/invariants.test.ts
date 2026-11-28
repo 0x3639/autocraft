@@ -119,12 +119,11 @@ function safety({ w, f, p }: Case): Violation[] {
     need("batch", f.batch === null, "single merge of a batch member");
     need("ci", f.ci === "success", "merge with CI not green");
   }
-  // A person's approval does not reach past the repo's switch: with the repo off, no action of a started PR passes the gates but the end
-  // of an implementation attempt, which writes nothing.
+  // A person's approval stands whatever the repo's switch says: the plan and its gates are the same with the repo on and off.
   if (w.workflow) {
-    const g = factsOf({ ...w, pipelineRepo: false });
-    const passing = decidePr(g).actions.filter((a) => a.kind !== "implement" && gates(g, wantOf(a), "pipeline") === null).map(label);
-    need("person-approval", passing.length === 0, `with the repo off ${passing.join(", ")} pass the gates`);
+    const view = (v: PrRows): string => { const g = factsOf(v), q = decidePr(g); return JSON.stringify({ ...q, actions: q.actions.map((a) => [label(a), gates(g, wantOf(a), "pipeline") === null]) }); };
+    const on = view({ ...w, pipelineRepo: true }), off = view({ ...w, pipelineRepo: false });
+    need("person-approval", on === off, `with the repo on ${on}\n  with it off ${off}`);
   }
   // The leg of an approved PR waits while the defects' fix-up can be made: the plan makes it, or says what comes first. The defects
   // were found at the review's head; a head that moved past it is read first (a review, or the carry of our checked pushes).
@@ -196,11 +195,9 @@ function checkItem(f: ItemFacts): void {
   if (f.held === "backlog") assert.deepEqual(writes, [], "write for an item held by Backlog");
   // A closed item has only its close left.
   if (!f.open) assert.ok(p.actions.every((a) => a.kind === "act"), "action for a closed item other than its close");
-  // A person's command is the approval of the implementation or the close: with the repo on it needs nothing more, and with the repo off
-  // nothing passes but the end of an implementation attempt.
-  const on: ItemFacts = { ...f, repoOn: true }, off: ItemFacts = { ...f, repoOn: false };
-  for (const a of decideItem(on).actions) if (["implement", "act"].includes(a.kind) && f.pipelineOn) assert.equal(gates(on, wantOf(a), "pipeline"), null, `${label(a)} needs more than the repo's switch`);
-  for (const a of decideItem(off).actions) if (a.kind !== "implement") assert.ok(gates(off, wantOf(a), "pipeline"), `${label(a)} passes the gates with the repo off`);
+  // A person's command is the approval of the implementation or the close, whatever the repo's switch says.
+  const bare: ItemFacts = { ...f, repoOn: false };
+  for (const a of decideItem(bare).actions) if (["implement", "act"].includes(a.kind) && f.pipelineOn) assert.equal(gates(bare, wantOf(a), "pipeline"), null, `${label(a)} needs the repo's switch`);
   if (!f.pipelineOn) for (const a of p.actions) assert.ok(gates(f, wantOf(a), "pipeline"), `${label(a)} passes the gates with the pipeline off`);
   for (const a of writes) if (a.kind === "implement") assert.equal(f.kind, "issue", "implement for a PR");
   // A blocked item runs no implementation, but the end of its attempt.

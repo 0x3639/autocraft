@@ -451,22 +451,16 @@ describe("comment-time checks", () => {
     assert.equal(await started(w, 1), "review");
   });
 
-  test("in a repo that is off a command runs nothing, and each commenter gets the refusal as one reply, posted as the app", async () => {
+  test("in a repo whose automatic work is off a command runs as anywhere else and its answer is posted as the commenter", async () => {
     const w = await (await fresh(false)).pr(1);
     await w.db.run(w.db.k.insertInto("access").values({ login: "maint", role: "maintainer", github_id: 202 }));
-    await deliver(w, payload({ body: `@${SLUG} review`, comment: 5001 }));
     await deliver(w, payload({ body: `@${SLUG} review`, login: "maint", id: 202, comment: 5002 }));
     const gh = ghFake();
     await drained(w, { exec: gh.exec });
-    assert.deepEqual((await rows(w)).map((r) => [r.state, r.reply]), [["refused", "posted"], ["refused", "posted"]]);
-    assert.equal(gh.posted.length, 2);
-    for (const p of gh.posted) assert.match(p.body, /AutoCraft is off for .*app/);
-    assert.equal(await started(w, 1), null);
+    assert.deepEqual((await rows(w)).map((r) => [r.state, r.reply]), [["done", "posted"]]);
+    assert.ok(await started(w, 1), "the review started");
     const replies = await w.db.all(w.db.k.selectFrom("audit").select("login").where("action", "=", "github-command-reply"));
-    assert.deepEqual(replies.map((r) => r.login), ["github-command", "github-command"]);
-    // Nothing else of AutoCraft's was written there.
-    assert.equal((await drained(w, { exec: gh.exec })), 0);
-    assert.equal(gh.posted.length, 2);
+    assert.deepEqual(replies.map((r) => r.login), ["maint"]);
   });
 
   test("prSince sees a force push, a later commit or a later first check suite on the head; a head without a check suite is unknown", async () => {

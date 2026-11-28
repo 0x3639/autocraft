@@ -70,7 +70,7 @@ const TABLE: [string, PrFacts | ItemFacts, Want, RefusalCode | null][] = [
   ["a close by a person who is gone, which is read live", itemFacts({ standing: { merge: null, work: standing("no") }, close: { id: 1, by: "maint", weight: 5, at: "" } }), { kind: "act", bucket: "close" }, null],
   ["a fix-up request without its maker", unstarted({ may: { fixupBy: null } }), REQUEST, "request-unnamed"],
   ["a merge in a repo that is off", unstarted({ repoOn: false }), MERGE, "repo-off"],
-  ["a comment in a repo that is off", pr({ repoOn: false }), ASK, "repo-off"],
+  ["a comment on a PR nobody started in a repo that is off", unstarted({ repoOn: false }), ASK, "repo-off"],
   ["a push of a stage that stopped itself", pr({ tripped: { fixup: "broke main" } }), FIX, "breaker"],
   ["an ask of a stage that stopped itself", pr({ tripped: { fixup: "broke main" } }), ASK, null],
   // The order: what a person has to settle for the item comes before what the repo or the approval says.

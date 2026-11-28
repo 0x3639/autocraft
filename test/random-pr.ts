@@ -242,7 +242,7 @@ export function factsOf(w: PrRows): PrFacts {
   const head = headOf(w), open = w.ghState === "OPEN";
   const live = w.workflow;
   const heldBacklog = !live && w.ended === "backlog";
-  const inScope = w.pipelineRepo && (!!live || (!w.outsideHold && !(w.endedOwn && w.ended !== null && w.ended !== "done")));
+  const inScope = !!live || (w.pipelineRepo && !w.outsideHold && !(w.endedOwn && w.ended !== null && w.ended !== "done"));
   const requests = w.request ? [w.request] : [];
   const legRows = w.legs.map((l) => ({ workflow_id: l.workflow, state: l.state, from_head: l.fromHead, head: l.head }));
   const wfRow = live ? itemWorkflow(live) : null;
@@ -323,7 +323,7 @@ export function factsOf(w: PrRows): PrFacts {
   f.checksHere = w.checks.head === qh;
   f.checksOpen = f.checksHere && open && !f.draft;
   f.ci = f.checksHere ? (w.checks.approvedRuns ? "pending" : w.checks.overall) : "unknown";
-  f.runs = w.runs && { waiting: w.runs.waiting, reread: false, crossRepo: !w.ours, approvable: w.runs.approvable, blocked: !w.pipelineRepo ? "off" : w.ours ? "unsupported" : w.runs.approvable ? null : "failed" };
+  f.runs = w.runs && { waiting: w.runs.waiting, reread: false, crossRepo: !w.ours, approvable: w.runs.approvable, blocked: !(w.pipelineRepo || live) ? "off" : w.ours ? "unsupported" : w.runs.approvable ? null : "failed" };
   f.brokeByUs = w.brokeByUs && redNow;
   f.gateRed = !f.brokeByUs && !!f.reviewHold?.red && head !== qh && redNow;
   if (w.attempt && !(handed && handed.updatedAt > at("10:05"))) { f.lastMerge = w.attempt; f.runsApprovedAfterMerge = w.runsApprovedAfterMerge; }
@@ -342,7 +342,7 @@ export function factsOf(w: PrRows): PrFacts {
     }
   }
   if (f.mergeable === "CONFLICTING") {
-    const bucket = conflictBucketOf(w.patches.conflicts, { head: qh, pushable: f.pushable, gone: qh === head && !f.pushedOff, uncapped: !!w.workflow?.approvedBy }, { push: pushAllowed(f, "conflict"), comment: w.pipelineRepo && !f.quiet }, NOW);
+    const bucket = conflictBucketOf(w.patches.conflicts, { head: qh, pushable: f.pushable, gone: qh === head && !f.pushedOff, uncapped: !!w.workflow?.approvedBy }, { push: pushAllowed(f, "conflict"), comment: (w.pipelineRepo || !!w.workflow) && !f.quiet }, NOW);
     const until = bucket === "capped" ? NOW + 12 * 3600_000 : bucket === "ask-retry" ? conflictAskRetryAtOf(w.patches.conflicts, qh, NOW) : undefined;
     f.conflict = { bucket, base: "main", baseOk: w.baseOk, ...(until !== undefined ? { until } : {}) };
   }

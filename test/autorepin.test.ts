@@ -501,21 +501,21 @@ describe("autorepin", () => {
     assert.equal(await task(s), undefined);
   });
 
-  test("is refused on an issue, for a repo that is not tracked, and in a repo that is off", async () => {
+  test("is refused on an issue, for a repo that is not tracked, and on a PR nobody started in a repo whose automatic work is off", async () => {
     const s = await setup({ on: false });
     const ask = (o: Partial<Parameters<typeof requestRepin>[1]>) => requestRepin(s.w.db, { login: OPERATOR, githubId: 101, role: "operator", canWrite: true, repo: "app", number: 1, pr: true, ref: { owner: null, name: "libs", number: 12 }, ...o });
     await assert.rejects(ask({ pr: false }), /pull requests/);
     await assert.rejects(ask({ ref: { owner: null, name: "nowhere", number: 1 } }), /not a repository AutoCraft tracks/);
     await assert.rejects(ask({ ref: { owner: "someone-else", name: "libs", number: 12 } }), /not a repository AutoCraft tracks/);
     await assert.rejects(ask({ canWrite: false }), /write access/);
-    await assert.rejects(ask({}), /AutoCraft is off for/);
+    await assert.rejects(ask({}), /Automatic work is off for/);
     assert.equal((await s.w.db.get(s.w.db.k.selectFrom("autorepins").select((eb) => eb.fn.countAll<number>().as("n"))))!.n, 0);
   });
 
-  test("is refused while the repo is off, since no worker would take its task", async () => {
+  test("is refused while the repo's automatic work is off and nobody started the pull request, since no worker would take its task", async () => {
     const s = await setup();
     await s.w.db.run(s.w.db.k.updateTable("tracked_repos").set({ pipeline: 0 }).where("name", "=", "app"));
-    await assert.rejects(set(s), /AutoCraft is off for/);
+    await assert.rejects(set(s), /Automatic work is off for storytold\/app/);
     assert.equal((await s.w.db.get(s.w.db.k.selectFrom("autorepins").select((eb) => eb.fn.countAll<number>().as("n"))))!.n, 0);
   });
 

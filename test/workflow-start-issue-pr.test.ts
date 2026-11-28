@@ -8,6 +8,7 @@ import { loadPrFact } from "../src/core/facts.ts";
 import { implementStep } from "../src/core/decide-item.ts";
 import { loadItemFact } from "../src/core/issue-facts.ts";
 import { mergeVerdicts } from "../src/merge/approval.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
 import { statusDue } from "../src/prstatus/index.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
 import { parse } from "../src/workflow/parse.ts";
@@ -179,8 +180,9 @@ test("a revision runs for whoever last answered, approved or started the issue's
 });
 
 test("implementing again leaves the PR of stopped work stopped, reopened or not", async () => {
-  // The repo is on, so its own rule could merge the PR were it not stopped.
   const w = await implementing("implement");
+  // The repo's automatic work is on, so its own rule could merge the PR were it not stopped.
+  await setRepoSwitches(w.db, [{ repo: "app", on: true }], MAINT);
   await run(w, "stop", 7);
   // The work ran, was stopped and its PR closed before the next start.
   await w.db.run(w.db.k.updateTable("main.item_workflows").set({ started_at: T0 }).where("number", "=", 7));

@@ -139,7 +139,7 @@ describe("the stored row of a plan whose work is refused", () => {
 
   test("it keeps each refusal's code and waits on what ends the first", () => {
     assert.deepEqual(rowOf({}), { actions: [["merge", null]], wait: [null, null, null] });
-    assert.deepEqual(rowOf({ repoOn: false }), { actions: [["merge", "repo-off"]], wait: ["AutoCraft to be switched on for the repo", "person", "repo-off"] });
+    assert.deepEqual(rowOf({ repoOn: false }), { actions: [["merge", "repo-off"]], wait: ["a maintainer to start it, or automatic work to be switched on for the repo", "person", "repo-off"] });
     assert.deepEqual(rowOf({ tripped: { merge: "main is red" } }), { actions: [["merge", "breaker"]], wait: ["the circuit breaker of merge to be resumed", "person", "breaker"] });
   });
 

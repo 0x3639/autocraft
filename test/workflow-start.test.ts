@@ -15,9 +15,9 @@ import type { PrChecks } from "../src/review/checks.ts";
 import { T0, T1, type World } from "./world-db.ts";
 import { before, earlier, implementing, legs8, MAINT, mergesAsPerson, press, pushed, review, run, send, settle, unstarted } from "./workflow-start-world.ts";
 
-for (const pipeline of [true, false]) {
-  test(`merge on an unstarted PR of a repo without merge approval, its pipeline ${pipeline ? "on" : "off"}, merges as the sender`, async () => {
-    const w = await unstarted(pipeline);
+for (const on of [true, false]) {
+  test(`merge on an unstarted PR of a repo whose automatic work is ${on ? "on" : "off"} merges as the sender`, async () => {
+    const w = await unstarted(on);
     await run(w, "merge");
     await settle(w);
     await mergesAsPerson(w);

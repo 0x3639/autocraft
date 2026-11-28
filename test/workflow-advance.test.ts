@@ -68,7 +68,7 @@ test("jobs of an approved PR's own lane that fail before they record a try stop 
 });
 
 test("an approved PR that failed alone in a merge batch stays at its question until a yes: stopping its merge leg does not close it, and nothing goes back to the merge queue", async () => {
-  const w = await (await (await world()).repo(["merge", "push"])).acting("mira", "ann");
+  const w = await (await (await world()).repo(false)).acting("mira", "ann");
   const db = w.db, by = { login: "mira", canWrite: async () => true };
   await w.pr(1, { label: "feature" });
   await (await w.verified(1)).premerge(1, "clean");

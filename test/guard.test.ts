@@ -57,12 +57,12 @@ test("refuses when a maintainer's changes-requested review blocks the PR", async
   assert.match(why(await guard(db, ref, MERGE, OP, live())), /plan no longer has merge/);
 });
 
-test("a push needs the repo's switch at the write", async () => {
+test("a push to a PR nobody started needs the repo's switch at the write", async () => {
   const db = await takeFix();
   const push = { kind: "fixup", bucket: "fix", head: "sha1" } as const;
   assert.ok(ok(await guard(db, ref, push, OP, live())), "holds while the repo is on");
   await setRepoSwitches(db, [{ repo: "app", on: false }], "op");
-  assert.match(why(await guard(db, ref, push, OP, live())), /AutoCraft is off for app/);
+  assert.match(why(await guard(db, ref, push, OP, live())), /outside the pipeline's scope/);
 });
 
 test("the global pipeline switch gates the pipeline's writes, not an operator's", async () => {
@@ -73,11 +73,13 @@ test("the global pipeline switch gates the pipeline's writes, not an operator's"
   assert.ok(ok(await guard(db, ref, MERGE, "pipeline", live())));
 });
 
-test("gates: in a repo that is off every action kind is refused, whoever approved it; in one that is on the switch is enough", () => {
+test("gates: a PR nobody started needs the repo's switch for every write; a started PR's writes go ahead in a repo that is off", () => {
   const wants = [{ kind: "merge" }, { kind: "conflict", bucket: "merge" }, { kind: "fixup", bucket: "ask" }, { kind: "post-review" }, { kind: "approve-ci" }, { kind: "cifix", bucket: "rerun" }] as const;
-  for (const f of [prFacts({ workflow: null, repoOn: false }), prFacts({ repoOn: false })]) for (const w of wants) assert.match(gates(f, w, OP) ?? "", /AutoCraft is off for app/, w.kind);
-  for (const w of wants.slice(2)) assert.equal(gates(prFacts(), w, OP), null, w.kind);
-  assert.equal(gates(prFacts({ workflow: null }), { kind: "merge" }, OP), null);
+  for (const w of wants) {
+    assert.match(gates(prFacts({ workflow: null, repoOn: false }), w, OP) ?? "", /Automatic work is off for/, w.kind);
+    assert.equal(gates(prFacts({ workflow: null }), w, OP), null, w.kind);
+    assert.equal(gates(prFacts({ repoOn: false }), w, OP), gates(prFacts(), w, OP), w.kind);
+  }
 });
 
 test("gates: a tripped stage writes nothing, asks and other stages stay open", () => {
@@ -102,12 +104,16 @@ test("the merge command gets the reviewed head, and the built-in command refuses
   assert.deepEqual(r, { merged: false, reason: "REFUSED o/r#1: head is other00, not the reviewed sha1" });
 });
 
-test("a repo write needs the repo's switch and, for the pipeline, the global switch", async () => {
+test("the pipeline's repo writes need the repo's switch and the global switch; a person's need neither switch", async () => {
   const db = await fresh([{ n: 1 }]);
   assert.ok(ok(await guardRepo(db, "app", "comment", OP)));
   assert.match(why(await guardRepo(db, "app", "comment", "pipeline")), /pipeline is off/i);
+  await db.run(db.k.updateTable("main.settings").set({ value: "1" }).where("key", "=", "pipeline_enabled"));
+  assert.ok(ok(await guardRepo(db, "app", "comment", "pipeline")));
   await setRepoSwitches(db, [{ repo: "app", on: false }], "op");
-  assert.match(why(await guardRepo(db, "app", "comment", OP)), /AutoCraft is off for app/);
+  assert.match(why(await guardRepo(db, "app", "comment", "pipeline")), /Automatic work is off for app/);
+  assert.ok(ok(await guardRepo(db, "app", "comment", OP)), "a person asked for it");
+  assert.ok(ok(await guardRepo(db, "app", "status", "pipeline", undefined, { members: [{ ok: true }] })), "the comments of items people started");
 });
 
 test("a write function refuses a guard that was made for another repo", async () => {

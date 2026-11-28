@@ -32,8 +32,9 @@ const settle = async (w: World) => {
   for (let i = 0; i < 5; i++) { await advanceWorkflows(w.db); await advancePreapprovals(w.db); }
 };
 const tick = () => new Promise((r) => setTimeout(r, 5));
-async function fresh(): Promise<World> {
-  const w = current = await (await (await (await world()).repo(["merge", "push"])).acting(MAINT)).acting(OTHER);
+/** PR 1 ready for review; `on`: the repo's automatic work (off by default: what runs is the people's work). */
+async function fresh(on = false): Promise<World> {
+  const w = current = await (await (await (await world()).repo(on)).acting(MAINT)).acting(OTHER);
   return await (await (await w.pr(1, { label: "feature" })).verified(1)).premerge(1, "clean");
 }
 const legs = async (w: World, number = 1) => await w.rows(`SELECT state, "by", head, reason FROM preapprovals WHERE number = ${number} ORDER BY id`);
@@ -136,7 +137,7 @@ test("a fix-up that was asked for is asked for again by the resume, as the perso
 });
 
 test("hold keeps AutoCraft off a PR nobody started; resume puts it back as it was", async () => {
-  const w = await fresh();
+  const w = await fresh(true);
   await w.review(1);
   assert.ok((await w.prPlan(1)).state !== "out-of-scope");
   await run(w, "hold");
