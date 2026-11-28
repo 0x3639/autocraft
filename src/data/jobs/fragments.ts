@@ -60,6 +60,8 @@ export const itemsSumSince = (eb: kx.AnyEb, step: string, sinceRef: kx.Ex): Expr
 
 /** Error text of jobs a runner stop or restart ended without resuming them; the planner does not count them as failures. */
 export const RUNNER_STOPPED = "The runner stopped while this job ran; start it again if needed.";
+/** The summary prefix of a job that ended waiting for the GitHub write budget (src/runner/exec.ts): it says nothing about its items, so it neither counts as a failure nor ends a failure streak. */
+export const PACED_SUMMARY = "waiting: GitHub write budget";
 /** Error text of a job whose model call no Task Runner took within the queue's wait limit (src/remote/calls.ts). */
 export const CALL_WAIT_LIMIT = "no user-local helper took the call in time";
 /** Errors of AutoCraft's services that say nothing about the work: an HTTP 5xx answer, a network error. */

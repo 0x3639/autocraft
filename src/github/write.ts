@@ -27,7 +27,7 @@ import { createHash } from "node:crypto";
 import { giveaway } from "../security/rules.ts";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, addPushOutcomes, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
+import { abandonWrites, addOwnCommits, addOwnPush, addPushOutcomes, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceRooms, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
 import { openDb } from "../db/open.ts";
 import { effect } from "../db/effects.ts";
 
@@ -178,6 +178,25 @@ export async function pipelineWriteWaits(db: Db, action: string, repos: readonly
   const waits = await loadPaceWaits(db, [...new Set(owners.values())].map((owner) => ({ action, identity, owner })), now);
   return new Map(repos.map((r) => [r, waits.get(`${action}\t${identity}\t${owners.get(r)!}`) ?? 0]));
 }
+
+/**
+ * Per repo, the pacing key the pipeline's writes there count against (made as the app, or the box account while writes use it), how
+ * many writes it may start now, and when the next one past that room may start. The planner reads it so it queues no more write
+ * jobs than the budget serves.
+ */
+export async function pipelineWriteRooms(db: Db, repos: readonly string[], now: number = Date.now()): Promise<Map<string, { key: string; room: number; nextAt: number }>> {
+  if (!repos.length) return new Map();
+  const identity = await githubIdentity(db) === "box" ? "legacy" : "app";
+  const owners = new Map(repos.map((r) => [r, paceOwner(identity, r)] as const));
+  const rooms = await loadPaceRooms(db, [...new Set(owners.values())].map((owner) => ({ identity, owner })), now);
+  return new Map(repos.map((r) => {
+    const key = `${identity}\t${owners.get(r)!}`;
+    return [r, { key, ...rooms.get(key)! }] as const;
+  }));
+}
+
+/** When a paced write may be tried again, as the wait line shows it: "GitHub write budget: retry at hh:mm UTC". */
+export const pacedLine = (e: WritePacedError, now: number = Date.now()): string => `GitHub write budget: retry at ${new Date(now + e.waitMs).toISOString().slice(11, 16)} UTC`;
 
 /** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the writer lock); else how long to wait before the window frees. */
 async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {

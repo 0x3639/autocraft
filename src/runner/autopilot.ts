@@ -25,7 +25,7 @@ import { planCacheDiff, writePlanDiff } from "../core/plan-cache.ts";
 import { refreshLiveness } from "../liveness.ts";
 import { embedderId, modelName } from "../embed/model.ts";
 import { jevUsable } from "../agents/jev.ts";
-import { PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/write.ts";
+import { PACE_MAX_WAIT_MS, pipelineWriteRooms, pipelineWriteWaits } from "../github/write.ts";
 import { embedDue } from "../embed/store.ts";
 import { selectFixups } from "../fixup/select.ts";
 import { onRepos } from "../data/control/index.ts";
@@ -55,7 +55,7 @@ import { statusDiffOf } from "../core/status/pass.ts";
 import type { GateKind, GateNote, JobRef, LaneMark } from "../core/status/derive.ts";
 import { PIPELINE_DRAIN } from "../core/rules.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
-import { NO_TAKER_SKIP, UNITS_RAN } from "./leases.ts";
+import { NO_TAKER_SKIP, PACED_SKIP, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
 import { APPROVED_LANE, approvedLane, hasApprovedLane, isHeadSha, ITEM_LANE, laneOf, loadSteps, perItemLane, type Params, type StepDef } from "./steps.ts";
 import { repoInScope, repoOffText, type RepoScope, type ScopeFor } from "../core/scope.ts";
@@ -182,6 +182,8 @@ export type PlanCtx = {
   scopes?: Map<string, RepoScope>;
   /** The topic counters the pass read with the change log, so a change after them is new input to the next pass. */
   seqs?: Record<string, number>;
+  /** Items whose per-item job waits for the GitHub write budget, with the wait line ("GitHub write budget: retry at hh:mm UTC"). */
+  paced?: Map<string, string>;
   /** The planner pass's candidates of each lane, by lane name: the Next lists reuse what the pass detected. */
   detected?: Map<string, Promise<Candidate[]>>;
   /** Lanes that could not detect some repo this pass, as "lane\0repo": their queued jobs there are left as they are (obsoleteJobs). */
@@ -1369,6 +1371,17 @@ export type Detected = {
 const PROPOSALS_PER_LANE = 3;
 /** Most item jobs (one PR nobody started each) one lane proposes in a pass. */
 const ITEM_PROPOSALS_PER_LANE = 24;
+/**
+ * Per-item steps whose work is GitHub writes, with no model call before them: the planner queues no more of their jobs in a pass than
+ * the write budget of the repo's owner has room for (pipelineWriteRooms), the jobs of items a person started or approved first, and
+ * the rest wait for the budget. Each gives the writes one job makes for its PR (at most 10 are counted, so a job always fits a free minute).
+ */
+const PACED_STEPS: Record<string, (f: PrFacts | undefined) => number> = {
+  "ci-approve": (f) => Math.min(10, Math.max(1, f?.runs?.approvable ?? 1)),
+  "review-post": () => 1,
+  unassign: () => 1,
+  "premerge-followups": () => 1,
+};
 
 const nextUtcMidnight = (ms: number): number => Date.parse(dayStart(ms)) + 86_400_000;
 
@@ -1539,6 +1552,61 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     return [...out];
   };
   const holdItem = (c: Candidate, why: string | null): void => { if (why) for (const r of refsOfCandidate(c)) if (!itemHolds.has(r)) itemHolds.set(r, why); };
+  // The write budget of each pacing key (src/github/write.ts), read on the first per-item job of a PACED_STEPS step, less the writes of
+  // such jobs already queued; each proposed job takes its writes from it.
+  const rooms = new Map<string, { room: number; nextAt: number }>(), keyOf = new Map<string, string>();
+  let factsOf: Map<string, PrFacts> | null = null;
+  const writesOf = async (step: string, repo: string, number: number): Promise<number> => {
+    factsOf ??= new Map((await plansOf(db, ctx)).prs.map((p) => [`${p.facts.repo}#${p.facts.number}`, p.facts]));
+    return PACED_STEPS[step]!(factsOf.get(`${repo}#${number}`));
+  };
+  const budgetOf = async (repo: string): Promise<{ room: number; nextAt: number }> => {
+    if (!keyOf.has(repo)) {
+      const queued = live.filter((j) => j.state === "queued" && j.repo !== null && j.number !== null && PACED_STEPS[j.step] && perItemLane(j.params));
+      const fresh = [...new Set([repo, ...ctx.tracked, ...queued.map((j) => j.repo!)])].filter((r) => !keyOf.has(r));
+      for (const [r, b] of await pipelineWriteRooms(db, fresh, ms)) {
+        keyOf.set(r, b.key);
+        if (!rooms.has(b.key)) rooms.set(b.key, { room: b.room, nextAt: b.nextAt });
+      }
+      for (const j of queued) if (fresh.includes(j.repo!)) { const b = rooms.get(keyOf.get(j.repo!)!)!; b.room = Math.max(0, b.room - await writesOf(j.step, j.repo!, j.number!)); }
+    }
+    return rooms.get(keyOf.get(repo)!)!;
+  };
+  /**
+   * Takes a per-item job's writes from its repo's budget; the wait line when the budget has no room for them. A per-item job of any other
+   * step whose last job for the PR ended waiting for the budget (its PACED_SKIP key) needs room for one write, so it is not queued again
+   * only to wait once more.
+   */
+  const takeWrites = async (c: Candidate): Promise<string | null> => {
+    const n = lanePrOf(c.params), repo = c.params.repo;
+    if (n === null || typeof repo !== "string") return null;
+    if (!PACED_STEPS[c.step] && !endedPaced((await lastJobEnd(db, c.step, repo, AUTOPILOT_USER, n))?.lease_skip_keys ?? null)) return null;
+    const [b, writes] = [await budgetOf(repo), PACED_STEPS[c.step] ? await writesOf(c.step, repo, n) : 1];
+    if (b.room >= writes) { b.room -= writes; return null; }
+    ctx.wake?.push(b.nextAt);
+    note(c.step, `The GitHub write budget for ${repo} is used up until ${hhmm(b.nextAt)}`, "timer", b.nextAt);
+    const line = `GitHub write budget: retry at ${hhmm(b.nextAt)}`;
+    (ctx.paced ??= new Map()).set(`${repo}#${n}`, line);
+    return line;
+  };
+  // Whether the candidate goes on: its gates, then its writes; proposes it.
+  const propose = async (lane: Lane, c: Candidate): Promise<boolean> => {
+    if (c.gate && !await gate(c.gate.step, c.gate.params, lane, c.gate.poll, false, c.gate.refs)) { holdItem(c, held); return false; }
+    const g = await gate(c.step, c.params, lane, c.poll, false, c.refs);
+    if (!g) { holdItem(c, held); return false; }
+    const paced = await takeWrites(c);
+    if (paced) { holdItem(c, paced); return false; }
+    // A lane PR's own job works one PR: it keeps no more of the daily limit than that.
+    const limit = g.limit === undefined ? undefined : lanePrOf(c.params) !== null ? Math.min(g.limit, 1) : g.limit;
+    const params: Params = { ...c.params, ...(limit === undefined ? {} : { limit }) };
+    proposedRefs.push({ step: c.step, repo: typeof c.params.repo === "string" ? c.params.repo : null, refs: refsOfCandidate(c) });
+    const proposal = { lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs, await prSig(c.params), await refsSig(c.refs)), ...(c.gate ? { gate: (({ refs: _, ...g }) => g)(c.gate) } : {}) };
+    proposals.push(proposal);
+    if (c.refs?.length) proposalRefs.set(proposal, c.refs.map((r) => r.number));
+    return true;
+  };
+  // Item jobs of PACED_STEPS steps wait until every lane's jobs of items a person started or approved took their writes.
+  const later: { lane: Lane; c: Candidate }[] = [];
   for (const lane of orderLanes(lanes, tops)) {
     try {
       if (closed.has(lane.name)) continue;
@@ -1553,22 +1621,17 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         const scope = scopeOf(c.scope ?? lane.scope ?? "work");
         const outside = [c, c.gate].find((x) => x && typeof x.params.repo === "string" && !scope.has(x.params.repo));
         if (outside) { note(outside.step, "outside the pipeline scope", "none"); holdItem(c, "outside the pipeline scope"); continue; }
-        if (c.gate && !await gate(c.gate.step, c.gate.params, lane, c.gate.poll, false, c.gate.refs)) { holdItem(c, held); continue; }
-        const g = await gate(c.step, c.params, lane, c.poll, false, c.refs);
-        if (!g) { holdItem(c, held); continue; }
-        // A lane PR's own job works one PR: it keeps no more of the daily limit than that.
-        const limit = g.limit === undefined ? undefined : lanePrOf(c.params) !== null ? Math.min(g.limit, 1) : g.limit;
-        const params: Params = { ...c.params, ...(limit === undefined ? {} : { limit }) };
-        proposedRefs.push({ step: c.step, repo: typeof c.params.repo === "string" ? c.params.repo : null, refs: refsOfCandidate(c) });
-        const proposal = { lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs, await prSig(c.params), await refsSig(c.refs)), ...(c.gate ? { gate: (({ refs: _, ...g }) => g)(c.gate) } : {}) };
-        proposals.push(proposal);
-        if (c.refs?.length) proposalRefs.set(proposal, c.refs.map((r) => r.number));
+        if (item && PACED_STEPS[c.step]) { later.push({ lane, c }); items++; continue; }
+        if (!await propose(lane, c)) continue;
         if (item) items++;
         else if (!approvedLane(lanePr) && ++taken >= perLane) break;
       }
     } catch (e) {
       log(`autopilot: ${lane.name}: ${(e as Error).message}`);
     }
+  }
+  for (const { lane, c } of later) {
+    try { await propose(lane, c); } catch (e) { log(`autopilot: ${lane.name}: ${(e as Error).message}`); }
   }
   // The lists the Next page shows come from the same pass, so the page needs no Plans of its own.
   let laneRows: LaneRow[] = [];
@@ -1661,6 +1724,11 @@ function onlyUntaken(j: { items: number | null; acted: number | null; lease_skip
 function leaseSkipKeys(keys: string | null): string[] | null {
   if (!keys) return null;
   try { return (JSON.parse(keys) as string[]).filter((k) => !k.startsWith(NO_TAKER_SKIP) && !k.startsWith(UNITS_RAN)); } catch { return null; }
+}
+
+/** True when a job left work for the GitHub write budget (PACED_SKIP). */
+function endedPaced(keys: string | null): boolean {
+  try { return (JSON.parse(keys ?? "[]") as string[]).some((k) => k.startsWith(PACED_SKIP)); } catch { return false; }
 }
 
 /** True when a running job holds a lease on one of the keys a job skipped (a job from before the keys were recorded: on any lease). */
@@ -1932,7 +2000,7 @@ export async function laneItems(db: Db, ctx: PlanCtx, lane: Pick<Lane, "name" | 
     seen.add(ref);
     const may = mayRun({ facts: f, action: a }, "pipeline"), refused = may.ok || may.why.code === "pipeline-off" ? null : may.why;
     const outside = !scope.has(f.repo);
-    const blocked = outside ? "outside the pipeline scope" : refused?.text ?? (may.ok ? await waits(f.repo, f.number) : null);
+    const blocked = outside ? "outside the pipeline scope" : refused?.text ?? (may.ok ? await waits(f.repo, f.number) ?? ctx.paced?.get(ref) ?? null : null);
     all.push({
       repo: f.repo, number: f.number, kind: "kind" in f ? f.kind : "pr", action: a.kind, bucket: typeof a.params?.bucket === "string" ? a.params.bucket : null,
       rank: f.score, inFlight: inFlightNow(f, state), next: false, blocked, refusal: outside ? null : refused?.code ?? null,

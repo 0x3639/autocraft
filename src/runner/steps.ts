@@ -1005,7 +1005,9 @@ export const STEPS: StepDef[] = [
       const r = await approveRuns(ctx.db, repo, { gh: ghExec, exec, limit: Number(ctx.params.limit), ...onlyPr(ctx.params), log: ctx.log, by: byOfJob(ctx.job.requestedBy) });
       ctx.handled(r.approved.length + r.failed.length);
       if (r.failed.length) throw new Error(`${repo}: runs not approved on ${r.failed.join(", ")}`);
-      return `${repo}: runs approved on ${r.approved.length} PRs, ${r.skipped.length} skipped`;
+      // Nothing done before the budget ran out: the job ends waiting, like any paced job (exec.ts).
+      if (r.paced !== null && !r.approved.length && !r.skipped.length) return `waiting: ${r.paced}`;
+      return `${repo}: runs approved on ${r.approved.length} PRs, ${r.skipped.length} skipped${r.paced !== null ? `; the rest wait: ${r.paced}` : ""}`;
     },
   },
   {

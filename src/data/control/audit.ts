@@ -106,6 +106,24 @@ export function paceWait(rows: readonly { at: string; state: string | null; erro
   return wait > 0 ? Math.max(wait, 1) : 0;
 }
 
+/**
+ * How many writes of the key may start now (`room`), from the same rows and budgets as paceWait, and when the next one past the
+ * room may start (`nextAt`): the time the minute or hour window, or a secondary-limit pause, frees one more.
+ */
+export function paceRoom(rows: readonly { at: string; state: string | null; error: string | null }[], bulk: boolean, now: number): { room: number; nextAt: number } {
+  const times = rows.map((r) => Date.parse(r.at));
+  const inMinute = times.filter((t) => t > now - 60_000);
+  const share = bulk ? BULK_SHARE : 1;
+  const perMinute = Math.floor(PACE_PER_MINUTE * share), perHour = Math.floor(PACE_PER_HOUR * share);
+  const lastSecondary = rows.filter((r) => r.state === "failed" && SECONDARY_LIMIT.test(r.error ?? "")).map((r) => Date.parse(r.at)).at(-1);
+  const paused = lastSecondary !== undefined && lastSecondary + SECONDARY_PAUSE_MS > now;
+  const room = paused ? 0 : Math.max(0, Math.min(perMinute - inMinute.length, perHour - times.length));
+  // The room's writes fill the windows; the next one waits for the oldest row the windows would then still count to age out.
+  const minuteAt = inMinute.length + room >= perMinute ? (inMinute[inMinute.length + room - perMinute] ?? now) + 60_000 : now;
+  const hourAt = times.length + room >= perHour ? (times[times.length + room - perHour] ?? now) + PACE_WINDOW_MS : now;
+  return { room, nextAt: Math.max(minuteAt, hourAt, paused ? lastSecondary! + SECONDARY_PAUSE_MS : now) };
+}
+
 /** The rows of the last hour that count against the keys' budgets, oldest first. */
 async function paceRows(db: Db, keys: readonly { identity: string; owner: string }[], now: number) {
   const q = queryDb(db);
@@ -161,6 +179,19 @@ export async function loadPaceWaits(db: Db, keys: PaceKey[], now: number): Promi
     (by.get(k) ?? by.set(k, []).get(k)!).push(r);
   }
   for (const k of keys) out.set(`${k.action}\t${k.identity}\t${k.owner}`, paceWait(by.get(`${k.identity}\t${k.owner}`) ?? [], BULK_ACTIONS.has(k.action), now));
+  return out;
+}
+
+/** paceRoom of each key, keyed `identity\towner`; non-bulk writes. */
+export async function loadPaceRooms(db: Db, keys: readonly { identity: string; owner: string }[], now: number): Promise<Map<string, { room: number; nextAt: number }>> {
+  const out = new Map<string, { room: number; nextAt: number }>();
+  if (!keys.length) return out;
+  const by = new Map<string, Awaited<ReturnType<typeof paceRows>>>();
+  for (const r of await paceRows(db, keys, now)) {
+    const k = `${r.identity}\t${r.owner}`;
+    (by.get(k) ?? by.set(k, []).get(k)!).push(r);
+  }
+  for (const k of keys) out.set(`${k.identity}\t${k.owner}`, paceRoom(by.get(`${k.identity}\t${k.owner}`) ?? [], false, now));
   return out;
 }
 
