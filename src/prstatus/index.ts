@@ -14,7 +14,7 @@
 // before anyone started it has no steps, and its comment says so once nobody holds it any more.
 import { commentStatuses, type PublicStatus, type PublicStep } from "../public/status.ts";
 import { guardRepo } from "../core/guard.ts";
-import type { By } from "../core/gates.ts";
+import { personStartedWorkflow, type By } from "../core/gates.ts";
 import { ghComment, ghEditComment, WritePacedError, type Writer } from "../github/write.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { appSlug, githubIdentity, ownLoginTest, plainLogin } from "../github/identity.ts";
@@ -270,6 +270,12 @@ export async function statusDueIn(db: Db, repos: readonly string[], now: number 
 
 export const statusDue = async (db: Db, repo: string, now: number = Date.now(), approved?: ReadonlySet<string>): Promise<Due[]> => (await statusDueIn(db, [repo], now, approved)).get(repo) ?? [];
 
+/** Whether the due comment is of an item a person started or approved: under the step's daily limit these are written first. */
+export const personStarted = (d: Pick<Due, "facts">): boolean => !!d.facts.workflow && personStartedWorkflow(d.facts.workflow.wf);
+
+/** The due comments in the order a job writes them: those of items a person started or approved first, each group in its own order. */
+export const statusOrder = (due: readonly Due[]): Due[] => [...due.filter(personStarted), ...due.filter((d) => !personStarted(d))];
+
 /** The earliest end of a failure backoff of each repo's comments after `now`. */
 export async function statusRetriesAt(db: Db, repos: readonly string[], now: number = Date.now()): Promise<Map<string, number>> {
   return await loadStatusRetriesAt(db, repos, now);
@@ -351,7 +357,7 @@ export async function runPrStatus(db: Db, p: PrStatusParams): Promise<PrStatusRe
     const base = (p.base === undefined ? envVar("BASE_URL") ?? null : p.base)?.replace(/\/+$/, "") || null;
     const me = await writerLogin(db), ours = await ownLoginTest(db, p.repo), slug = shownMention(appSlug(), await mentionName(db));
     const said = await loadLatestSaid(db, [...new Set(due.flatMap((d) => (d.ping ? [d.ping.workflowId] : [])))]);
-    for (const d of due.slice(0, Math.max(0, p.limit))) {
+    for (const d of statusOrder(due).slice(0, Math.max(0, p.limit))) {
       const ref = `${p.repo}#${d.number}`, at = now().toISOString();
       const issue = d.facts.status.kind === "issue";
       const history = withStep(d.prev ? parseSteps(d.prev.steps) : [], WORDS[d.facts.status.step], at);

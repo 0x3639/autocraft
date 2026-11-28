@@ -43,6 +43,9 @@ export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): str
 export const personWork = (f: Pick<PrFacts | ItemFacts, "workflow" | "standing">): boolean =>
   !!f.workflow && (f.workflow.startedBy !== RULE_STARTER || f.workflow.approved || !!f.standing?.work);
 
+/** Whether a person started or approved the workflow: one only the automatic merge rule started and nobody approved is automatic work. */
+export const personStartedWorkflow = (wf: { startedBy: string; approvedBy: string | null }): boolean => wf.startedBy !== RULE_STARTER || wf.approvedBy !== null;
+
 /** The kind of GitHub write an action makes, or null for an action that writes nothing there. */
 export function writeOf(f: { pushable?: boolean }, a: Want): RepoWrite | null {
   switch (a.kind) {

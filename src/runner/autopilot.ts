@@ -47,7 +47,7 @@ import { defaultPerDay, lanesInOrder, limitSteps, zeroOnlySteps } from "../stage
 import { premergeCandidates } from "../premerge/review.ts";
 import { pendingDefects, personDefects, postmergeDue, stuckFilings } from "../postmerge/select.ts";
 import { mainFixClock, mainFixDueRepos } from "../mainfix/index.ts";
-import { statusDueIn, statusRetriesAt, statusRetriesDue } from "../prstatus/index.ts";
+import { personStarted, statusDueIn, statusRetriesAt, statusRetriesDue } from "../prstatus/index.ts";
 import { waitsForHaiku } from "../priority/index.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
 import { loadLivenessState, loadStoredPlans } from "../data/planner/index.ts";
@@ -986,6 +986,8 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       const [repos, approved] = await db.together(() => Promise.all([ctx.scopes ? reposFor(ctx, "cleanup") : trackedNames(db), onRepos(db, "all")]));
       const [retries, dueIn, waits] = await db.together(() => Promise.all([statusRetriesAt(db, repos, now), statusDueIn(db, repos, now, approved), pipelineWriteWaits(db, "pr-status-comment", repos, now)]));
       for (const at of retries.values()) ctx.wake?.push(at);
+      // Repos with a due comment of an item a person started or approved come first: the daily limit goes to them before the rest.
+      const first = (repo: string): number => (dueIn.get(repo)?.some(personStarted) ? 0 : 1);
       return repos.filter((repo) => {
         if (!dueIn.get(repo)?.length) return false;
         // A repo whose GitHub write budget is used up would write nothing (the writes are refused as paced): it waits for the window to move.
@@ -994,7 +996,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         ctx.wake?.push(now + wait);
         if (ctx.notes) ctx.notes["pr-status"] ??= `The GitHub write budget for ${repo} is used up until ${hhmm(now + wait)}`;
         return false;
-      }).sort().map((repo) => ({ step: "pr-status", params: { repo } }));
+      }).sort((a, b) => first(a) - first(b) || a.localeCompare(b)).map((repo) => ({ step: "pr-status", params: { repo } }));
     },
   },
   {
