@@ -1,6 +1,6 @@
 // The new Home's and Items page's mock reads: started items of several repos, so each role sees what it may act on.
 import { heldItems } from "./heldMock";
-import { browseFor } from "./browseMock";
+import { browseFor, browseRowOf } from "./browseMock";
 import type { Api } from "../client";
 import type { ItemPhase, MaintainCommandResult, MaintainHome, MaintainItemGroup, MaintainItemRow, MaintainItems, MaintainItemsQuery, MaintainRepo, MaintainRow, MaintainStats, User } from "../types";
 import { requestProject } from "../scope";
@@ -118,6 +118,8 @@ function commandFor(me: User, text: string, ticked: string[] = []): MaintainComm
   }
   const items = refs.map((ref) => {
     const [repo, n] = ref.split("#");
+    const done = browseRowOf(ref)?.state;
+    if (done === "merged" || done === "closed") return { repo: repo ?? "", number: Number(n), outcome: "refused" as const, line: `${done === "merged" ? "Merged" : "Closed"}: nothing runs on it.`, workflowId: null };
     const ok = me.runRepos.includes(repo ?? "");
     const line = ok ? (/^review and merge\b/i.test(words) ? `Reviewing, then merging when CI is green, by ${me.login} at 14:05. Reply hold to halt.` : `${words} by ${me.login} at 14:05.`) : `${me.login} has no write access to ${repo}.`;
     return { repo: repo ?? "", number: Number(n), outcome: ok ? ("run" as const) : ("refused" as const), line, workflowId: ok ? 1 : null };
