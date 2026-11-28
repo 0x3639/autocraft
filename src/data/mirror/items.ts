@@ -76,14 +76,14 @@ export async function loadPrMirror(db: Db, keys: KeySource): Promise<Map<RefKey,
         ...qualified("i", itemCols).map((c) => eb.ref(c as "i.repo").as(`i_${c.slice(2)}`)),
         eb.ref("pc.head_oid").as("c_head_oid"), eb.ref("pc.state").as("c_state"), eb.ref("pc.is_draft").as("c_is_draft"), eb.ref("pc.overall").as("c_overall"),
         eb.case().when("pc.overall", "in", ["failure", "pending"]).then(eb.ref("pc.checks")).end().as("c_checks"),
-        eb.ref("pc.mergeable").as("c_mergeable"), eb.ref("pc.maintainer_can_modify").as("c_mcm"), eb.ref("pc.fetched_at").as("c_fetched_at"),
+        eb.ref("pc.mergeable").as("c_mergeable"), eb.ref("pc.merge_state").as("c_merge_state"), eb.ref("pc.maintainer_can_modify").as("c_mcm"), eb.ref("pc.fetched_at").as("c_fetched_at"),
       ]), { label: "mirror.loadPrMirror" })));
   const out = new Map<RefKey, PrMirror>();
   for (const rows of parts) for (const r of rows as Record<string, any>[]) {
     const item = Object.fromEntries(itemCols.map((c) => [c, r[`i_${c}`]])) as unknown as ItemOf<"pr">;
     const checks = r.c_overall === null || r.c_overall === undefined ? null
       : { repo: item.repo, number: item.number, head_oid: r.c_head_oid, state: r.c_state, is_draft: r.c_is_draft, overall: r.c_overall, checks: r.c_checks ?? null,
-          mergeable: r.c_mergeable, maintainer_can_modify: r.c_mcm, fetched_at: r.c_fetched_at };
+          mergeable: r.c_mergeable, merge_state: r.c_merge_state ?? null, maintainer_can_modify: r.c_mcm, fetched_at: r.c_fetched_at };
     out.set(refKey(item.repo, item.number), { item, checks });
   }
   return out;

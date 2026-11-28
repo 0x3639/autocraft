@@ -35,9 +35,9 @@ export async function saveChecks(db: Db, rows: PrChecksRow[], at: string): Promi
     for (const part of kx.batches(last)) {
       await q.run(q.k.insertInto("pr_checks").values(part.map((r) => ({
         repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft, overall: r.overall, checks: r.checks,
-        mergeable: r.mergeable, maintainer_can_modify: r.maintainer_can_modify, fetched_at: at,
+        mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify, fetched_at: at,
       }))).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
-        ...kx.excluded(["head_oid", "state", "is_draft", "overall", "checks", "maintainer_can_modify", "fetched_at"])(eb),
+        ...kx.excluded(["head_oid", "state", "is_draft", "overall", "checks", "merge_state", "maintainer_can_modify", "fetched_at"])(eb),
         mergeable: keepKnownMergeableExpr(eb, "pr_checks"),
       }))));
     }

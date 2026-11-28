@@ -411,11 +411,12 @@ export function fixupOf(f: PrFacts): { bucket: FixupBucket; done: boolean } | nu
 const transientRetry = (f: PrFacts): boolean => f.lastMerge?.outcome === "refused" && !!f.lastMerge.reason && TRANSIENT_REFUSAL.test(f.lastMerge.reason) && (f.lastMerge.refusals ?? 1) < 2;
 
 /**
- * The merge step found the PR behind a default branch that requires up-to-date branches, and the conflict step merges the base into it:
- * the branch may be pushed to, and the default branch did not outrun BASE_UPDATES_BEFORE_BATCH updates of it in a row.
+ * GitHub reports the PR behind a default branch that requires up-to-date branches (or the merge step was refused for it), its CI is green,
+ * and the conflict step merges the base into it: the branch may be pushed to, and the default branch did not outrun BASE_UPDATES_BEFORE_BATCH
+ * updates of it in a row. Verify and the merge wait for the updated head.
  */
 export const baseUpdateDue = (f: PrFacts): boolean =>
-  f.behind && f.mergeable === "MERGEABLE" && f.baseUpdates < BASE_UPDATES_BEFORE_BATCH && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
+  f.behind && f.mergeable === "MERGEABLE" && ciAllows(f.ci) && f.baseUpdates < BASE_UPDATES_BEFORE_BATCH && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
   && !f.draft && fixAllowed(f) && conflictWanted(f);
 
 /** A PR found behind that no update of ours brings up to date in time (or at all): it merges through an integration batch, built on the default branch. */
@@ -804,7 +805,8 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
 
   // Verify: a take at the head (or a merge entry, which has no review), CI not failing, not verified yet (a stale verification does not count).
   // A PR approved for merge is verified once, at the head it merges (verifyDue).
-  const verifiable = mx ? !!f.head : !!r && r.head === f.head && r.verdict === "take" && !r.stale && verifyDue(f);
+  // A head that is updated from the base first is not verified: the updated head is (verified once, on the head that merges).
+  const verifiable = !baseUpdateDue(f) && (mx ? !!f.head : !!r && r.head === f.head && r.verdict === "take" && !r.stale && verifyDue(f));
   const again = f.verification?.retryAt !== undefined && f.verification.retryAt <= f.now;
   if (!held && !f.draft && verifiable && f.ci !== "failure" && (!f.verification || f.verification.state === "stale" || again)) {
     actions.push(act("verify", f.head, { bucket: f.verifyUnavailable ? "unavailable" : "plan" }));
@@ -876,7 +878,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
     const singleOnly = f.verification?.state === VERIFY_UNAVAILABLE || f.verifyOverride || f.mainFix;
     // A PR merges directly; one found behind that no update of ours brings up to date goes to a batch, unless it may only merge alone.
     const toBatch = batchFallback(f) && !singleOnly;
-    const mergeDue = eligible(f, e) && (!refusedAsBefore(f, e) || toBatch) && !f.mergeWaiting;
+    const mergeDue = eligible(f, e) && (!refusedAsBefore(f, e) || toBatch) && !f.mergeWaiting && !baseUpdateDue(f);
     if (mergeDue && filingFirst) filingHeld = retrying && !followUpsDue(f) && !reviewFollowUpsDue(f) ? "retry" : true;
     else if (mergeDue) actions.push(act("merge", qHead, { singleOnly, batchable: !singleOnly, path: toBatch ? "batch" : "direct" }));
   }
@@ -903,8 +905,8 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS): Plan {
       return stuckState() ?? system("mergeable-unknown", `GitHub's merge state, unknown since ${f.unknown.since.slice(11, 16)} (unknown for ${f.unknown.reads} checks reads in a row)`);
     }
     if (st === "ci-approval") return runsWait(f);
+    if (baseUpdateDue(f)) return system("base-update", "the update of its branch from the default branch, which requires up-to-date branches");
     if (st === "waiting-ci" && f.baseUpdates > 0 && f.mergeable === "MERGEABLE") return system("ci", "CI on its branch, updated from the default branch");
-    if (st === "refused" && baseUpdateDue(f)) return system("base-update", "the update of its branch from the default branch, which requires up-to-date branches");
     if ((st === "in-batch" || st === "batch-checking") && f.behind) {
       return system("batch", f.baseUpdates >= BASE_UPDATES_BEFORE_BATCH ? `its batch: the default branch moved before CI finished on the last ${f.baseUpdates} updates of its branch` : "its batch: its branch is behind the default branch and AutoCraft cannot update it");
     }

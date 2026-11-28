@@ -518,8 +518,9 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   if (last && !retried) {
     base.lastMerge = { outcome: last.outcome, reason: last.reason, ci: last.ci, mergeable: last.mergeable, refusals: last.refusals };
     base.runsApprovedAfterMerge = !!wait?.approvedAt && wait.approvedAt > last.at;
-    base.behind = last.outcome === "refused" && !!last.reason?.startsWith(BEHIND_REFUSAL);
   }
+  // GitHub reports the head behind its base, which it does where branches must be up to date (the checks read), or the merge step was refused for it.
+  base.behind = (ch?.head_oid === qh && ch.merge_state === "BEHIND") || (base.lastMerge?.outcome === "refused" && !!base.lastMerge.reason?.startsWith(BEHIND_REFUSAL));
   base.baseUpdates = baseMergesTo(patch.pushes, qh);
   const v = d.merge.verifications.get(`${ref}@${qh}`);
   // The leg went to the queue over this result: the person had seen it when they answered (src/preapproval handOver).

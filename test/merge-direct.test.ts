@@ -14,7 +14,9 @@ import { runSingles } from "../src/merge/single.ts";
 import type { MergeDeps } from "../src/merge/index.ts";
 import type { LaneDeps } from "../src/github/user-lane.ts";
 import type { Querier } from "../src/mirror.ts";
-import { gitWorld, sh } from "./journeys-world.ts";
+import { gitWorld, premergeDeps, sh } from "./journeys-world.ts";
+import { runPremerge } from "../src/premerge/review.ts";
+import { refreshChecks } from "../src/review/checks.ts";
 import { prFacts } from "./world.ts";
 import { T1, untilQuiet, world, type World } from "./world-db.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";
@@ -25,10 +27,11 @@ afterEach(() => current?.close());
 const quiet = () => {};
 
 /** Small bug fixes a maintainer approved for merge, each ready at its head and handed over to the merge queue. */
-async function ready(...ns: { n: number; head?: string }[]): Promise<World> {
+async function ready(...ns: { n: number; head?: string; unverified?: boolean }[]): Promise<World> {
   const w = current = await (await (await world()).repo()).acting("mira");
-  for (const { n, head } of ns) {
-    await (await (await (await w.pr(n, head ? { head } : {})).review(n)).verified(n)).premerge(n, "clean");
+  for (const { n, head, unverified } of ns) {
+    await (await (await w.pr(n, head ? { head } : {})).review(n)).premerge(n, "clean");
+    if (!unverified) await w.verified(n);
     await w.db.run(w.db.k.updateTable("items").set({ base_ref: "main" }).where("number", "=", n));
     await w.workflow(n, { by: "mira" });
   }
@@ -62,7 +65,7 @@ test("ready PRs merge directly one after the other while a batch of the repo is 
   assert.deepEqual(w.gh.writesOf("merge").map((x) => x.number), [1, 2]);
 });
 
-test("a PR behind a branch that must be up to date has its branch updated from the base, then merges; behind elsewhere it merges as is", async () => {
+test("a PR behind a branch that must be up to date is updated from the base before Verify, carries its reviews, is verified once and merges", async () => {
   const git = gitWorld(1);
   // The default branch gained a commit the PR's branch lacks, in a file the PR does not touch.
   const work = join(git.fork, "..", "work");
@@ -73,37 +76,45 @@ test("a PR behind a branch that must be up to date has its branch updated from t
   sh(work, "push", "-q", git.fork, "main");
   sh(work, "checkout", "-q", "fix-1");
 
-  const w = await ready({ n: 1, head: git.head });
-  const refused = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(w, new Set([1]), true));
-  assert.deepEqual(refused?.refused.map((r) => r.reason), [BEHIND_REFUSAL]);
-  assert.deepEqual(w.gh.writesOf("merge"), []);
+  // The checks read finds the approved PR behind: its branch is updated first, and nothing verifies or merges the old head.
+  const w = await ready({ n: 1, head: git.head, unverified: true });
+  w.gh.live(1, { mergeState: "BEHIND" });
+  await refreshChecks(w.db, w.gh.querier, "app", [1]);
   assert.deepEqual(await actionsOf(w, 1), ["conflict:merge:update"]);
   assert.match((await w.prPlan(1)).wait ?? "", /update of its branch/);
 
   const f = await runFixup(w.db, { repo: "app", dryRun: false, by: "pipeline" }, quiet, git.deps(w));
   assert.deepEqual(f.pushed, ["app#1"]);
   const updated = git.branchHead();
-  assert.notEqual(updated, git.head);
   assert.equal(sh(git.fork, "rev-parse", `${updated}^1`), git.head, "a merge commit on the PR's head");
   // An update of a branch that was only behind posts nothing.
   assert.deepEqual(w.gh.writesOf("comment"), []);
 
-  // CI is green on the updated head: the merge goes ahead there, with no new review, and the default branch no longer reports it behind.
+  // CI is green on the updated head. The review and the pre-merge review carry over our merge of the base with no model call.
   await w.synced(1, updated);
-  const after = (await w.prPlan(1)).actions.map((a) => a.kind);
-  assert.ok(!after.includes("review"), after.join());
-  // The review carries over the update with no model call; the pre-merge review and Verify of the new head pass.
+  assert.ok(!(await actionsOf(w, 1)).includes("review"));
   await runCarry(w.db, "app", quiet, "pipeline");
-  await (await w.premerge(1, "clean")).verified(1);
+  const pm = await runPremerge(w.db, { repo: "app", dryRun: false, by: "pipeline" }, quiet, premergeDeps);
+  assert.deepEqual([pm.carried, pm.reviewed], [1, 0]);
+  await untilQuiet(w.db, [() => advanceWorkflows(w.db), () => advancePreapprovals(w.db)], 6);
+  assert.ok((await actionsOf(w, 1)).includes("verify:plan"));
+  await w.verified(1);
   await untilQuiet(w.db, [() => advanceWorkflows(w.db), () => advancePreapprovals(w.db)], 6);
   const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(w, new Set(), true));
   assert.deepEqual(s?.merged, ["app#1"]);
+  assert.deepEqual((await w.rows("SELECT head_sha FROM verifications")).map((r) => r.head_sha), [updated], "verified once, on the head that merged");
+});
 
-  // Where the branch need not be up to date, a PR GitHub reports behind merges at once.
+test("the merge step refuses a PR it finds behind where branches must be up to date, which plans the update; elsewhere it merges as is", async () => {
+  const w = await ready({ n: 1 }, { n: 2 });
+  const strict = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(w, new Set([1]), true));
+  assert.deepEqual(strict?.refused.map((r) => [r.ref, r.reason]), [["app#1", BEHIND_REFUSAL]]);
+  assert.deepEqual(await actionsOf(w, 1), ["conflict:merge:update"]);
+  assert.deepEqual(w.gh.writesOf("merge").map((x) => x.number), [2]);
   w.close();
-  const loose = await ready({ n: 2 });
-  const direct = await runSingles(loose.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(loose, new Set([2]), false));
-  assert.deepEqual(direct?.merged, ["app#2"]);
+  const loose = await ready({ n: 3 });
+  const direct = await runSingles(loose.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(loose, new Set([3]), false));
+  assert.deepEqual(direct?.merged, ["app#3"]);
 });
 
 test("a PR the default branch keeps outrunning goes to a batch; one that may only merge alone waits", () => {
