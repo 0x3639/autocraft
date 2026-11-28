@@ -18,7 +18,8 @@ import { loadImplementFacts, type ImplementFacts } from "../data/implement/index
 import { loadIssueReviews, type IssueReviewRow } from "../data/issuereview/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadReviewRows, type PremergeRow, type ReviewRow } from "../data/review/index.ts";
-import { adoptLegs, fixupRequestsAt, listWorkflows, loadFixupRequests, moveFixupRequests, loadActions, loadGoOnAt, loadLegs, moveWorkflows, recordEvents, retryActions, saveWorkflows, type GoneOn, type Preapproval, type WorkflowPatch, type WorkflowRead } from "../data/workflow/index.ts";
+import { alertSentFor } from "../data/discord/index.ts";
+import { adoptLegs, fixupRequestsAt, loadPingedKey, listWorkflows, loadFixupRequests, moveFixupRequests, loadActions, loadGoOnAt, loadLegs, moveWorkflows, recordEvents, retryActions, saveWorkflows, type GoneOn, type Preapproval, type WorkflowPatch, type WorkflowRead } from "../data/workflow/index.ts";
 import { loadOwnPushes } from "../data/views/own-pushes.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
 import { CALL_WAIT_LIMIT, INFRA_ERROR, loadLaneRuns, RUNNER_STOPPED, saveWorkflowFailures, type LaneRun, type WorkflowFailure } from "../data/jobs/index.ts";
@@ -508,6 +509,11 @@ export async function authorAskState(db: Db, workflowId: number, ask: AuthorAsk,
  * A person's fix-up of a PR that no merge leg works (not approved for merge), queued at the head our own push moved on from (the base
  * merge that comes first on a PR that conflicts): it is made at the new head. An approved PR's merge leg moves its own.
  */
+/** Whether the question asked at `recAt` reached the people asked: a ping (or a command's reply) on the item, or a Discord alert. */
+async function questionDelivered(db: Db, repo: string, number: number, workflowId: number, recAt: string): Promise<boolean> {
+  return (await loadPingedKey(db, repo, number)) === `${workflowId}:${recAt}` || await alertSentFor(db, workflowId, recAt);
+}
+
 async function carryFixups(db: Db, repo: string, number: number, from: string, to: string): Promise<void> {
   const queued = (await loadFixupRequests(db, { open: true, refs: [{ repo, number }], anyMaker: true })).filter((r) => r.state === "queued" && r.from_head === from);
   await moveFixupRequests(db, queued.map((r) => ({ id: r.id, from, to })));
@@ -624,8 +630,8 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
     writes.closed.push({ w, line: t("The question closed without an answer: {why} {rec}", { why, rec: w.rec!.text }), at, retry: waiting.map((a) => a.id) });
     // A lane step's question is about the head its jobs failed at, which a new head is what closes it: it is recorded there.
     const c = w.rec?.cause, k = closeKey(c), keyHead = closeHead(c, head);
-    // The closed question's content and the time of its chain's last notice: the same question coming back pings nobody (quiet.ts).
-    const last = closedChain(w);
+    // The time of the chain's last delivered question: the same question coming back within a day of it pings nobody (quiet.ts).
+    const last = closedChain(w, w.recAt !== null && await questionDelivered(db, w.repo, w.number, w.id, w.recAt));
     const closedWaits = k !== null && keyHead !== null ? { head: keyHead, waits: [...new Set([...(w.closedWaits?.head === keyHead ? w.closedWaits.waits : []), k])], at: pass.at, ...(last ? { last } : {}) } : w.closedWaits;
     const on = { state: "running", rec: null, recAt: null, recHead: null, blocker: null, blockerParams: null, closedWaits } as const satisfies WorkflowPatch;
     Object.assign(base, on);

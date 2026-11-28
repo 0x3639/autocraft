@@ -39,7 +39,14 @@ export type JobRef = { id: number; step: string; state: "queued" | "running" | "
 export type LaneMark = { kind: string; why: "outside" | "refused" | "capacity"; refusal: string | null; blocked: string };
 /** Why the gate queued no job of a step this pass, as a class: `switch` is a person's (a daily limit of 0), `ci` an external wait. */
 export type GateKind = "capacity" | "timer" | "breaker" | "switch" | "ci" | "none";
-export type GateNote = { why: string; kind: GateKind; until?: number | null };
+/** `holder`: what a hold of kind `none` waits for, when it names one (a step's input to change). */
+export type GateNote = { why: string; kind: GateKind; until?: number | null; holder?: string };
+/**
+ * The key a gate hold is kept under (Executors.gates): the step's for every item, the step's in one repo, or the step's for one item.
+ * An item reads its own hold first, then its repo's, then the step's.
+ */
+export const gateKey = (step: string, repo?: string | null, number?: number | null): string =>
+  repo == null ? step : number == null ? `${step}@${repo}` : `${step}@${repo}#${number}`;
 /** A workflow as the status reads it: a live one, or the latest ended one that holds or backlogs the item. */
 export type WorkflowView = {
   state: string; startedBy: string; approvedBy: string | null; takenBy: string | null; recAt: string | null;
@@ -59,7 +66,7 @@ export type Executors = {
   leases?: ReadonlyMap<string, number>;
   /** The lanes' marks of the pass, by `repo#number`. */
   lanes?: ReadonlyMap<string, readonly LaneMark[]>;
-  /** The gate's first hold per step for not queueing it this pass. */
+  /** The gate's first hold for not queueing a step this pass, by gateKey: per step, per step and repo, or per step and item. */
   gates?: Readonly<Record<string, GateNote>>;
   /** Live workflows, and an issue's under its PR too, by `repo#number`. */
   workflows?: ReadonlyMap<string, WorkflowView>;
@@ -291,15 +298,23 @@ function dueState(i: StateInput, ex: ExecIndex, kind: ActionKind, base: Base): C
   if (mark?.why === "outside") return base.live ? core("queued", { ...base, step, on: "none", detail: mark.blocked }) : core("unpicked", { ...base, detail: mark.blocked });
   if (mark?.why === "refused" && mark.refusal) return fromClass(i, ex, classOf(mark.refusal as WaitCode, refusalWho(mark.refusal as RefusalCode), !!i.workflow?.approved), base, step, mark.refusal as WaitCode);
   if (mark?.why === "capacity") return core("queued", { ...base, step, on: "capacity", holder: "takers", detail: mark.blocked });
+  const steps = ex.stepsOfKind(kind);
+  // The item's own hold (its own backoff, its PR's batch waiting to be published) holds it also while a job of the repo goes on.
+  const own = steps.map((s) => ex.gates?.[gateKey(s, i.repo, i.number)]).find((n) => n !== undefined);
+  if (own) return gateState(base, step, steps, own);
   if (other) return core("queued", { ...base, step, on: "capacity", holder: `job:${other.id}`, detail: `${other.step} job ${other.id || "proposed"} of the repo is ${other.state}; a later one takes it` });
-  const gate = ex.stepsOfKind(kind).map((s) => ex.gates?.[s]).find((n) => n !== undefined);
-  if (gate) {
-    if (gate.kind === "switch") return core("held", { ...base, step, scope: "step", detail: gate.why });
-    if (gate.kind === "ci") return core("external", { ...base, step, external: "ci", detail: gate.why });
-    const until = gate.until ?? null;
-    return core("queued", { ...base, step, on: GATE_ON[gate.kind], holder: gate.kind === "none" ? null : until !== null ? `until:${iso(until)}` : `step:${ex.stepsOfKind(kind)[0]}`, untilMs: until, detail: gate.why });
-  }
+  const gate = steps.map((s) => ex.gates?.[gateKey(s, i.repo)] ?? ex.gates?.[s]).find((n) => n !== undefined);
+  if (gate) return gateState(base, step, steps, gate);
   return core("queued", { ...base, step, on: "none", detail: `${kind} due; no job proposed this pass` });
+}
+
+/** The state a gate hold gives the item's due step. */
+function gateState(base: Base, step: Step | null, steps: readonly string[], gate: GateNote): Core {
+  if (gate.kind === "switch") return core("held", { ...base, step, scope: "step", detail: gate.why });
+  if (gate.kind === "ci") return core("external", { ...base, step, external: "ci", detail: gate.why });
+  const until = gate.until ?? null;
+  const holder = gate.kind === "none" ? gate.holder ?? null : until !== null ? `until:${iso(until)}` : `step:${steps[0]}`;
+  return core("queued", { ...base, step, on: GATE_ON[gate.kind], holder, untilMs: until, detail: gate.why });
 }
 
 function fromClass(i: StateInput, ex: ExecIndex, c: WaitClass | null, base: Base, step: Step | null, code: WaitCode | null): Core {
@@ -315,7 +330,12 @@ function fromClass(i: StateInput, ex: ExecIndex, c: WaitClass | null, base: Base
     }
     case "unpicked": return base.live ? core("fault", { ...o, flag: { invariant: "I1", detail: `started work the plan treats as not started (${code ?? "-"})` } }) : idle(i, ex, o, "", i.wait);
     case "ended": return base.live ? asking(i, ex, o, step, code, false) : idle(i, ex, o, "", "its last workflow ended");
-    case "held": return core("held", { ...o, step, scope: c.scope });
+    case "held": {
+      // The repo's switch holds only automatic work: an item nobody started is not started, and work a person started that it holds is a fault.
+      if (code === "repo-off" && !base.live) return idle(i, ex, o, "", i.wait);
+      if (code === "repo-off" && base.started) return core("fault", { ...o, flag: { invariant: "I1", detail: "the repo's switch holds work a person started" } });
+      return core("held", { ...o, step, scope: c.scope });
+    }
     case "car": return core("running", { ...o, step: "merge", executor: "car" });
     case "running": return core("running", { ...o, step: c.step, executor: c.executor });
     case "external": return core("external", { ...o, step, external: c.kind, externalRef: c.kind === "item" && i.openPr !== null ? `${i.repo}#${i.openPr}` : null });

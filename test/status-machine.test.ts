@@ -8,7 +8,7 @@ import { decideItem } from "../src/core/decide-item.ts";
 import { decidePr } from "../src/core/decide.ts";
 import { planRows } from "../src/core/plan-cache.ts";
 import type { PlanSet } from "../src/core/plan-set.ts";
-import { deriveAll, isBackground, STEP_OF, type Executors, type JobRef, type PrevRow, type StateInput, type StatusRow, type WorkflowView } from "../src/core/status/derive.ts";
+import { deriveAll, gateKey, isBackground, STEP_OF, type Executors, type JobRef, type PrevRow, type StateInput, type StatusRow, type WorkflowView } from "../src/core/status/derive.ts";
 import { byItem } from "../src/core/status/pass.ts";
 import { allowedMove, deadlineTarget, isParked, isTerminal, LABELS, labelOf, NO_HOLDER_MS, ONS, STATE_KINDS, STATES, EXTERNAL_KINDS, type DeadlineCtx } from "../src/core/status/states.ts";
 import { diffItemStatus } from "../src/data/planner/status.ts";
@@ -124,12 +124,20 @@ test("the cases the review reproduced derive to the state that says what moves t
   assert.deepEqual([e.state, e.delivered, e.flags], ["asking", "inbox", "I6"]);
   const e2 = one({ ...review, actions: [{ kind: "review", refused: "pipeline-off" }] }, ex([job({ requestedAt: at(NOW - 2 * 3600_000) })]));
   assert.deepEqual([e2.state, e2.scope, e2.flags], ["held", "repo", null]);
+  // E3: a repo's switch holds only automatic work: an unstarted item reads Not started, and work a person started that it holds is a fault.
+  const off = { ...review, actions: [{ kind: "review" as const, refused: "repo-off" as const }] };
+  assert.equal(one(off).label, "Not started");
+  assert.equal(one({ ...off, workflow: wf() }).state, "fault");
 
   // F: a repo's running job that does not name the item holds the step; one that holds the item's work lease carries it.
   const repoJob = job({ id: 9, state: "running", number: null, startedAt: at(NOW - 9 * 3600_000), requestedAt: null });
   const f = one(review, ex([repoJob]));
   assert.deepEqual([f.state, f.on, f.holder], ["queued", "capacity", "job:9"]);
   assert.deepEqual([one(review, ex([repoJob], { leases: new Map([["r#1", 9]]) })).state], ["running"]);
+  // G: a hold of another repo's step does not hold the item; the item's own timed hold does, also beside the repo's running job.
+  const timer = { why: "x", kind: "timer" as const, until: NOW + 3600_000 };
+  assert.equal(one(review, ex([], { gates: { [gateKey("opus-review", "other")]: timer } })).on, "none");
+  assert.deepEqual([one(review, ex([repoJob], { gates: { [gateKey("opus-review", "r", 1)]: timer } })).on], ["timer"]);
 
   // H: an unstarted draft, and an unstarted PR whose CI its author must fix, are not started: nobody asked the author.
   assert.equal(one({ ...base, planState: "draft" }).label, "Not started");
@@ -175,13 +183,19 @@ test("a refused merge and a question that closed by itself are re-checked once t
   assert.ok(closedUntil(closed, cause, "h1", "2026-11-28T10:10:00.000Z") !== null, "the cause that came back does not close the question again at once");
   assert.equal(closedUntil(closed, cause, "h1", new Date(Date.parse(closed.at) + CLOSED_WAIT_MS + 1).toISOString()), null, "past the limit it closes by itself again");
 
-  // The question that comes back for that cause is the earlier one to the people asked: no new ping unless its content changed, at most once a day.
+  // The question that comes back for that cause is the earlier one to the people asked while a notice of its chain was delivered within a day.
   const rec = { text: "GitHub does not say whether it can be merged.", parts: { fix: [], drop: [] }, merges: false, cause };
   const first = { rec, recAt: "2026-11-28T09:00:00.000Z", recHead: "h1", plan: [], closedWaits: null };
-  const back = (recAt: string, text = rec.text) => ({ ...first, rec: { ...rec, text }, recAt, closedWaits: { ...closed, last: closedChain(first)! } });
+  const back = (recAt: string, text = rec.text, delivered = true) => {
+    const last = closedChain(first, delivered);
+    return { ...first, rec: { ...rec, text }, recAt, closedWaits: { ...closed, ...(last ? { last } : {}) } };
+  };
   assert.equal(questionAt(back("2026-11-28T11:05:00.000Z")), first.recAt, "unchanged: the earlier question");
   assert.equal(questionAt(back("2026-11-28T11:05:00.000Z", "Something else.")), first.recAt, "changed within a day: still no new notice");
   assert.equal(questionAt(back("2026-11-29T09:05:00.000Z", "Something else.")), "2026-11-29T09:05:00.000Z", "changed a day later: a new notice");
+  assert.equal(questionAt(back("2026-11-28T11:05:00.000Z", rec.text, false)), "2026-11-28T11:05:00.000Z", "the earlier question never reached anyone: a new notice");
+  const quiet = back("2026-11-28T11:05:00.000Z");
+  assert.deepEqual(closedChain(quiet, false), { at: first.recAt }, "a quiet question that closes again keeps the chain's delivered one");
   const wf = { id: 4, kind: "pr", entry: "review", state: "recommending", startedBy: "mira", approvedBy: null, takenBy: null } as const;
   assert.equal(pingDue({ ...wf, ...back("2026-11-28T11:05:00.000Z") } as unknown as ItemWorkflow, []), null, "no ping for the question that came back");
   assert.notEqual(pingDue({ ...wf, ...first } as unknown as ItemWorkflow, []), null, "the first question is pinged");

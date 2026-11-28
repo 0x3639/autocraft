@@ -440,6 +440,8 @@ const BASE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.comments_author_item ON comments(author, repo, number)",
   // Operators' comments and conversation turns by login without letter case: the owner-statement candidates (src/data/conversations/statements.ts).
   "CREATE INDEX IF NOT EXISTS main.comments_author_nocase ON comments(author COLLATE NOCASE)",
+  // The conversations a person wrote in, by login without letter case (src/data/chat/mine.ts loadSaidRefs: the inbox's asked items).
+  "CREATE INDEX IF NOT EXISTS main.chat_messages_author_nocase ON chat_messages(author COLLATE NOCASE, kind)",
   "CREATE INDEX IF NOT EXISTS main.conversation_turns_operator ON conversation_turns(login COLLATE NOCASE) WHERE kind = 'operator'",
   "CREATE INDEX IF NOT EXISTS main.dupe_carries_item ON dupe_carries(repo, number)",
   "CREATE INDEX IF NOT EXISTS main.classifications_alone ON classifications(at) WHERE classifier = 'haiku' AND input_hash IS NOT NULL",
