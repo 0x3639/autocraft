@@ -28,6 +28,11 @@ export type SimGithub = FakeGithub & {
   switchRepo(repo: string, on: boolean, by: string): Promise<void>;
   /** The next batch CI of the repo fails. */
   failNextBatch(repo: string): void;
+  /**
+   * While on, GitHub refuses AutoCraft's approval of the item's fork runs (the identity lacks the permission). Turned off, a
+   * person approves the runs waiting at the head on GitHub and CI runs.
+   */
+  refuseApprovals(item: ItemKey, on: boolean): Promise<void>;
   item(item: ItemKey): ItemSim;
   /** The seams the core writes through. */
   gatePush: GateDeps["push"];
@@ -49,6 +54,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
   const now = () => clock.now();
   const batches = new Map<string, BatchSim>();
   const failBatch = new Set<string>();
+  const refusing = new Set<string>();
   let batchSeq = 0;
 
   const repoOf = (name: string): RepoSim => {
@@ -84,10 +90,19 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     await send(state, { item: it.key, at: now(), key: `checks:${head}:${state.seq++}`, kind: "checks-changed", head });
   };
 
+  /** The fork's runs at `head` as the checks sync records them (ci_run_approvals): waiting, approved, or refused to AutoCraft. */
+  const writeRuns = async (it: ItemSim, head: string, o: { waiting: boolean; denied?: boolean }): Promise<void> => {
+    const run = { id: simRunId(head), name: SIM_CHECK, event: "pull_request" };
+    const row = { repo: it.key.repo, number: it.key.number, head_oid: head, cross_repo: 1, runs: JSON.stringify(o.waiting ? [run] : []), approved: JSON.stringify(o.waiting ? [] : [run.id]), reread: 0, failed: JSON.stringify(o.denied ? { denied: 1 } : {}), checked_at: now(), approved_at: o.waiting ? null : now() };
+    const { repo: _r, number: _n, ...set } = row;
+    await q.run(q.k.insertInto("main.ci_run_approvals").values(row).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(set)));
+  };
+
   /** CI starts at a new head: pending now, green after the repo's CI time unless the scenario gives a result. */
   const ciStarts = async (it: ItemSim, head: string): Promise<void> => {
     if (it.fork && it.author !== SIM_APP) {
       it.awaitingApproval.add(head);
+      await writeRuns(it, head, { waiting: true });
       await writeChecks(it, head, { state: "pending", failing: [], transient: false, awaiting: true });
       return;
     }
@@ -226,7 +241,14 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
         return { ok: true, result: null };
       case "approve-runs": {
         record({ item: e.item, kind: e.kind, as, head: e.head });
-        if (it && it.awaitingApproval.delete(e.head) && it.head === e.head) await runCi(it, e.head, repoOf(it.key.repo).ciMs);
+        if (it && refusing.has(itemId(it.key)) && it.awaitingApproval.has(e.head)) {
+          await writeRuns(it, e.head, { waiting: true, denied: true });
+          return { ok: true, result: { approved: [], denied: true } };
+        }
+        if (it && it.awaitingApproval.delete(e.head) && it.head === e.head) {
+          await writeRuns(it, e.head, { waiting: false });
+          await runCi(it, e.head, repoOf(it.key.repo).ciMs);
+        }
         return { ok: true, result: null };
       }
       case "rerun-failed": {
@@ -322,6 +344,11 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     },
   };
 
+  /** GitHub answers the permission check a surface makes before a person's request: the cached permission is fresh. */
+  const liveCheck = async (login: string, repo: string): Promise<void> => {
+    await q.run(q.k.updateTable("main.repo_permissions").set({ checked_at: now() }).where("login", "=", login).where("repo", "=", repo));
+  };
+
   const gh: SimGithub = {
     async repo(name, o = {}) {
       const r: RepoSim = { name, defaultBranch: o.defaultBranch ?? "main", ciMs: o.ciMs ?? ciMsDefault, mainHead: sha(state, `${name}:main`), mainRed: false, next: 1 };
@@ -381,11 +408,13 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       const text = body.trimStart();
       if (!text.startsWith(SIM_MENTION)) return;
       if (!state.commanded.has(itemId(k))) state.commanded.set(itemId(k), clock.ms());
-      await state.core.request(state.db, { actor: { login: author, githubId: githubId(author) }, on: k, items: [], text: text.slice(SIM_MENTION.length).trim(), via: "github", replyTo: id });
+      await liveCheck(author, k.repo);
+      await state.core.request(state.db, { actor: { login: author, githubId: githubId(author) }, on: k, items: [], text: text.slice(SIM_MENTION.length).trim(), via: "github", replyTo: id, at: now() });
     },
     async command(k, login, text, via = "dashboard") {
       if (!state.commanded.has(itemId(k))) state.commanded.set(itemId(k), clock.ms());
-      await state.core.request(state.db, { actor: { login, githubId: githubId(login) }, on: k, items: [], text, via });
+      await liveCheck(login, k.repo);
+      await state.core.request(state.db, { actor: { login, githubId: githubId(login) }, on: k, items: [], text, via, at: now() });
     },
     async mergeByHand(k, by) {
       const it = itemOf(k);
@@ -411,6 +440,15 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     },
     failNextBatch(repo) {
       failBatch.add(repo);
+    },
+    async refuseApprovals(k, on) {
+      const it = itemOf(k);
+      if (on) { refusing.add(itemId(k)); return; }
+      refusing.delete(itemId(k));
+      const head = it.head;
+      if (!head || it.state !== "open" || !it.awaitingApproval.delete(head)) return;
+      await writeRuns(it, head, { waiting: false });
+      await runCi(it, head, repoOf(k.repo).ciMs);
     },
     item: itemOf,
     writes: () => state.writes.map((w) => ({ ...w })),

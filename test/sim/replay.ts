@@ -7,9 +7,9 @@ import type { Db } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import type { Command } from "../../src/commands/contract.ts";
 import { itemId, type ItemKey, type Surface } from "../../src/item/contract.ts";
-import type { SessionReport, TaskKind } from "../../src/task/contract.ts";
+import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { Scenario, SimWorld } from "./contract.ts";
-import { sim, SIM_CHECK, SIM_MENTION } from "./world.ts";
+import { send, sim, SIM_CHECK, SIM_MENTION } from "./world.ts";
 
 export type ReplayItem = {
   old: ItemKey;
@@ -19,6 +19,8 @@ export type ReplayItem = {
   startedVia: string;
   /** How the item ended on GitHub, and whether AutoCraft's merge did it (a `merges` row). */
   ended: "merged" | "closed" | "open";
+  /** The item is a fork PR. */
+  fork: boolean;
   mergedByAutoCraft: boolean;
   commands: number;
   /** The old core's questions (blocked workflow events), for the comparison with v2's result. */
@@ -72,12 +74,29 @@ export function reviewReport(r: { verdict: string | null; reason: string | null;
   }
 }
 
-/** The report of an old pushing step from its state. */
-export function pushReport(kind: TaskKind, row: { state: string; reason: string | null; to_head: string | null }): SessionReport {
+/** An old step's failure that its layer shows was infrastructure (the workspace's pod or exec, the stream, the cluster API). */
+const INFRA_REASON = /HTTP 5\d\d|dialing backend|proxy error|connection closed|stream closed|workspace could not be started|ECONNRESET|ETIMEDOUT|socket hang up/i;
+/**
+ * Old step states that are no outcome of the step's work: the head moved under it (superseded), it was still linting when
+ * the copy was taken, or the old harness could not read its own input (no failure log). v2 runs the step again on its own
+ * terms, so these rows script nothing.
+ */
+const NO_OUTCOME = /^(superseded|linting)$/;
+
+/** The report of an old pushing step from its state; null when the row is no outcome of the work (NO_OUTCOME). */
+export function pushReport(kind: TaskKind, row: { state: string; reason: string | null; to_head: string | null }): SessionReport | InfraLayer | null {
   if (row.to_head || /^(pushed|merged|done)$/.test(row.state)) return { outcome: "pushed", summary: row.reason ?? "Pushed." };
+  if (NO_OUTCOME.test(row.state) || (row.state === "failed" && /no failure log/.test(row.reason ?? ""))) return null;
+  if (/^(failed|stuck)$/.test(row.state) && INFRA_REASON.test(row.reason ?? "")) return "workspace";
   if (/nothing|none|not-pr|unrelated|skip/.test(row.state)) return { outcome: "nothing-to-do", summary: row.reason ?? "Nothing to change.", ...(kind === "ci-fix" ? { notThePrs: true } : {}) };
   return { outcome: "failed", summary: row.reason ?? `The ${kind} step ended ${row.state}.` };
 }
+
+/** The automatic merge rule's name as the old workflow tables record it; the pipeline's own lines are not a person's either. */
+export const RULE_STARTER = "automatic merge rule";
+/** The runner that opted in for the automatic rule's work in every replayed repo. */
+export const OPTED_IN_RUNNER = "opted-in-runner";
+const NOT_PEOPLE = new Set([RULE_STARTER, "pipeline", "cli"]);
 
 /** Event kinds of the old workflow log that are a person's command or answer. */
 const COMMAND_KINDS = new Set(["started", "approved", "answered", "stopped", "resumed", "weighted", "closed", "backlog", "taken", "released", "set"]);
@@ -123,7 +142,7 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
     const missing: string[] = [];
     if (!row) { missing.push("no mirror row"); continue; }
     repos.add(k.repo);
-    people.add(f.started_by);
+    if (!NOT_PEOPLE.has(f.started_by)) people.add(f.started_by);
     const kind = row.kind === "issue" ? "issue" : "pr";
     const author = row.author ?? "ghost";
     const ownHeads = new Set(own.map((p) => p.to_oid));
@@ -155,9 +174,19 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
     let commands = 0;
     const questions: ReplayItem["questions"] = [];
     for (const e of events) {
-      if (e.kind === "blocked") { questions.push({ at: e.at, line: e.line ?? "" }); continue; }
-      if (!COMMAND_KINDS.has(e.kind)) continue;
-      const text = commandText(e.parsed ? JSON.parse(e.parsed) : null, e.kind === "stopped" ? "hold" : e.kind === "resumed" ? "resume" : e.kind === "backlog" ? "backlog" : null);
+      if (e.kind === "blocked") {
+        questions.push({ at: e.at, line: e.line ?? "" });
+        // GitHub refused the identity the approval of the fork's runs from here until a person approved them there.
+        if (/could not approve its CI runs/.test(e.line ?? "")) acts.push({ at: rel(e.at) - 60_000, act: (w, key) => sim(w).github.refuseApprovals(key, true) });
+        continue;
+      }
+      if (/CI runs wait for no approval any more/.test(e.line ?? "")) { acts.push({ at: rel(e.at), act: (w, key) => sim(w).github.refuseApprovals(key, false) }); continue; }
+      if (NOT_PEOPLE.has(e.login)) continue;
+      // A person's words the old reader could not read: v2 reads the same words.
+      const words = e.kind === "ambiguous" ? ((e.parsed ? (JSON.parse(e.parsed) as { rest?: string }).rest : null) ?? null) : undefined;
+      if (words === null) { missing.push(`no words for an ambiguous answer at ${e.at}`); continue; }
+      if (words === undefined && !COMMAND_KINDS.has(e.kind)) continue;
+      const text = words ?? commandText(e.parsed ? JSON.parse(e.parsed) : null, e.kind === "stopped" ? "hold" : e.kind === "resumed" ? "resume" : e.kind === "backlog" ? "backlog" : null);
       if (!text) { missing.push(`no command text for a ${e.kind} event at ${e.at}`); continue; }
       commands++;
       people.add(e.login);
@@ -169,12 +198,36 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
       } });
     }
 
-    const scripts: [TaskKind, SessionReport[]][] = [
-      ["review", reviews.map(reviewReport)],
-      ["fix", fixups.map((x) => pushReport("fix", x))],
-      ["ci-fix", cifixes.map((x) => pushReport("ci-fix", x))],
-      ["conflict", conflicts.map((x) => pushReport("conflict", x))],
-      ["implement", impls.map((x) => pushReport("implement", { state: x.state, reason: x.reason, to_head: x.pr_number !== null ? String(x.pr_number) : null }))],
+    // A conflict episode starts at the first old conflict merge and after each one that merged. v2's update (no model) merges
+    // cleanly where the episode's first old try merged; otherwise it fails and the conflict task gets the episode's old tries.
+    const updates: (SessionReport | InfraLayer)[] = [];
+    const conflictEnds: (SessionReport | InfraLayer)[] = [];
+    let episode = true;
+    for (const x of conflicts) {
+      const end = pushReport("conflict", x);
+      if (episode) {
+        if (kind === "pr") acts.push({ at: rel(x.created_at) - 60_000, act: async (w, key) => { if (sim(w).github.item(key).state === "open") await w.github.mergeable(key, "conflicting"); } });
+        if (end && typeof end !== "string" && end.outcome === "pushed") { updates.push(end); continue; }
+        updates.push({ outcome: "failed", summary: "The default branch does not merge cleanly." });
+        episode = false;
+      }
+      if (end) conflictEnds.push(end);
+      if (end && typeof end !== "string" && end.outcome === "pushed") episode = true;
+    }
+    // CI was red at the head when the old CI fix ran.
+    for (const x of cifixes) if (kind === "pr") acts.push({ at: rel(x.created_at) - 60_000, act: async (w, key) => {
+      const it = sim(w).github.item(key);
+      if (it.state === "open" && it.head && it.ci.get(it.head)?.state !== "red") await w.github.checks(key, { state: "red", failing: [{ id: `replay ${itemId(k)}`, check: SIM_CHECK }] });
+    } });
+    const ends = (xs: (SessionReport | InfraLayer | null)[]) => xs.filter((x): x is SessionReport | InfraLayer => x !== null);
+    const scripts: [TaskKind, (SessionReport | InfraLayer)[]][] = [
+      // A carried review is the old record of an earlier review copied to a new head, not a model run.
+      ["review", reviews.filter((r) => r.mode !== "carried").map(reviewReport)],
+      ["fix", ends(fixups.map((x) => pushReport("fix", x)))],
+      ["ci-fix", ends(cifixes.map((x) => pushReport("ci-fix", x)))],
+      ["update", updates],
+      ["conflict", conflictEnds],
+      ["implement", ends(impls.map((x) => pushReport("implement", { state: x.state, reason: x.reason, to_head: x.pr_number !== null ? String(x.pr_number) : null })))],
     ];
     const scripted: ReplayItem["scripted"] = {};
     for (const [kindOf, ends] of scripts) if (ends.length) scripted[kindOf] = ends.length;
@@ -191,12 +244,21 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
       key = kind === "pr" ? await w.github.openPr({ repo: k.repo, author, draft: row.is_draft === 1, fork }) : await w.github.openIssue({ repo: k.repo, author });
       for (const [kindOf, ends] of scripts) if (ends.length) w.runners.script(key, kindOf, ends);
     } });
+    // The automatic rule took it up: v2's own intake, with an opted-in runner ready (design 2.4).
+    if (f.started_by === RULE_STARTER && kind === "pr") acts.push({ at: rel(f.started_at), act: async (w, key) => {
+      const it = sim(w).github.item(key);
+      if (it.state === "open" && it.head) await send(sim(w).state, { item: key, at: w.clock.now(), key: `auto-eligible:${it.head}`, kind: "auto-eligible" });
+    } });
     for (const a of acts) steps.push({ atMs: Math.max(a.at, openAt), act: async (w) => { if (key) await a.act(w, key); } });
-    items.push({ old: k, kind, startedBy: f.started_by, startedAt: f.started_at, startedVia: f.started_via, ended, mergedByAutoCraft, commands, questions, scripted, missing, key: () => key });
+    items.push({ old: k, kind, startedBy: f.started_by, startedAt: f.started_at, startedVia: f.started_via, ended, fork, mergedByAutoCraft, commands, questions, scripted, missing, key: () => key });
   }
 
   const people_ = [...people];
-  const runnersUp: Scenario["steps"][number] = { atMs: 0, act: async (w) => { for (const p of people_) await w.runners.connect(p, { slots: 4 }); } };
+  // Every person's runner is up for their own work; one runner opted in for every repo takes the automatic rule's work.
+  const runnersUp: Scenario["steps"][number] = { atMs: 0, act: async (w) => {
+    for (const p of people_) await w.runners.connect(p, { slots: 4 });
+    await w.runners.connect(OPTED_IN_RUNNER, { slots: 4, optIn: { repos: "all" } });
+  } };
   return {
     start: new Date(startMs).toISOString(),
     items,
