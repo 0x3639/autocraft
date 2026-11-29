@@ -25,7 +25,7 @@ import type { Db } from "../../db/index.ts";
 import { t } from "../../i18n/index.ts";
 import { COMMANDS } from "../../commands/vocab.ts";
 import { parse } from "../../commands/parse.ts";
-import { runText } from "../../commands/read.ts";
+import { runText } from "../../commands/run-text.ts";
 import { saying } from "../../commands/said.ts";
 import { attributionLines, listText, recommendationLine, stateLine, weightLabel } from "../../workflow/status.ts";
 import { openQuestion } from "../../workflow/asked.ts";

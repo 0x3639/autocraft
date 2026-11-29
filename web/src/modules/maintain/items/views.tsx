@@ -15,7 +15,7 @@ import {
   AUTOCRAFT_STATES, COMMON_SEARCHES, DEFAULT_QUERY, itemOfValue, itemsTerm, KINDS, MAX_ITEMS, QUICK_VIEWS, VIEWER_QUERY, PRIORITIES, parseItemQuery, presetOf, type Preset, splitWords, STEPS, termValues, tokens, withTerm,
   type QueryKey, type QueryTerm, type StepValue,
 } from "../../../../../src/core/item-query.ts";
-import { itemsIn, listForm, parse } from "../../../../../src/workflow/parse.ts";
+import { itemsIn, listForm, parse } from "../../../../../src/commands/parse.ts";
 import { useApi, useQuery } from "../../../api/client";
 import { usePageProject } from "../../../api/scope";
 import type { BrowseAutocraft, BrowseRow, BrowseStepState, MaintainCommandResult } from "../../../api/types";
@@ -569,7 +569,7 @@ function activeFilters(q: string, skip: readonly string[] = []): { chips: Active
 }
 
 /** The bar pinned under the list while items are ticked: the count, Clear, the command's words, Send, the common commands, the result line and each item's reply. */
-/** The common commands, offered as quick choices that fill the command field (src/workflow/vocab.ts has them all). */
+/** The common commands, offered as quick choices that fill the command field (src/commands/vocab.ts has them all). */
 const QUICK_COMMANDS = ["review", "review and merge", "merge", "fix-up", "implement", "backlog", "hold", "close"];
 
 /** The reply to the last command: the result line, and each item's reply (empty when it named none). */

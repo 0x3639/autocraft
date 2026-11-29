@@ -7,7 +7,7 @@ import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand } from "../src/workflow/apply.ts";
 import { parse } from "../src/commands/parse.ts";
-import { runText } from "../src/commands/read.ts";
+import { runText } from "../src/commands/run-text.ts";
 import { eventsOf, liveWorkflow } from "../src/workflow/store.ts";
 import { startGuidance } from "../src/implement/start-guidance.ts";
 import { type World } from "./world-db.ts";

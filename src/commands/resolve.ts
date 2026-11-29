@@ -10,6 +10,7 @@
 // (`no-merge`). On a pull request nobody started they are made first, then it goes on as the merge queue does, with no review;
 // with review or fix-up the entry's review follows them; on an issue the implementation gets them.
 import { CONDITION, describe, GUARD } from "./parse.ts";
+import { FILLER, partsMatching } from "./parts.ts";
 import { COMMAND_TEXT_MAX, heldWork, sameQuestion, type CloseReason, type CommandPart, type Entry, type ItemKind, type ItemWorkflow, type Parsed, type PlanPart, type QuestionAnswer, type WorkflowState } from "../workflow/types.ts";
 
 /**
@@ -126,18 +127,6 @@ const run = (r: Partial<Run>): Resolved => ({
 const ENTRY_OF = { review: "review", "fix-up": "fixup", implement: "implement" } as const;
 type EntryWord = keyof typeof ENTRY_OF;
 const isEntryWord = (w: string): w is EntryWord => Object.hasOwn(ENTRY_OF, w);
-
-/** Words that say nothing about which part is meant. */
-const FILLER = new Set(["the", "a", "an", "of", "in", "on", "for", "to", "and", "part", "finding", "change", "one"]);
-
-const wordsOf = (s: string): string[] => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-
-/** The planned parts whose title holds every word of `words` as a whole word (case-insensitive; filler words ignored). */
-export function partsMatching(plan: readonly PlanPart[], words: string): PlanPart[] {
-  const ws = wordsOf(words).filter((w) => !FILLER.has(w));
-  if (!ws.length) return [];
-  return plan.filter((p) => { const title = new Set(wordsOf(p.title)); return p.state === "planned" && ws.every((w) => title.has(w)); });
-}
 
 export function resolve(parsed: Parsed, state: ItemState): Resolved {
   const wf = state.workflow;

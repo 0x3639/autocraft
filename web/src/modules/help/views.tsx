@@ -3,7 +3,7 @@ import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeftIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
-import { COMMANDS, CONTROLS, ENTRY_LABEL, HELP_COMMANDS, WEIGHT_HELP, type HelpCommand } from "../../../../src/workflow/vocab.ts";
+import { COMMANDS, CONTROLS, ENTRY_LABEL, HELP_COMMANDS, WEIGHT_HELP, type HelpCommand } from "../../../../src/commands/vocab.ts";
 import { blockerLabel, stepLabel, stepsFor, type StepName } from "../../../../src/workflow/status.ts";
 import type { Blocker } from "../../../../src/workflow/types.ts";
 import type { ViewProps } from "../../registry/types";

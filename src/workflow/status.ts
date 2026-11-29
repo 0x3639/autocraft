@@ -5,6 +5,7 @@ import { t, tk } from "../i18n/index.ts";
 import type { Ambiguity, Refusal, Resolved, Run } from "../commands/resolve.ts";
 import type { Blocker, Entry, ItemWorkflow, Recommendation } from "./types.ts";
 import { clipText } from "../prose.ts";
+import { MEANING_WORDS } from "../commands/parse.ts";
 import { asksNobody } from "./asked.ts";
 import { authorAsk, heldWork, openRecommendation, RULE_STARTER } from "./types.ts";
 import { ASK, COMMANDS, ENTRY_LABEL, weightWord } from "../commands/vocab.ts";
@@ -376,9 +377,6 @@ function proposalLine(proposed: string | readonly string[], mention?: string): s
     ? t("I read this as `{command}`. Reply `{reply}` to run it.", { command: command!, reply: reply(command!) })
     : t("I read this as `{command}` or `{other}`. Reply `{reply}` or `{otherReply}` to run one.", { command: command!, other, reply: reply(command!), otherReply: reply(other) });
 }
-
-/** Words that reverse or postpone a command: a reply holding one is never read back as that command. */
-export const MEANING_WORDS = /(?<![\w-])(?:don't|dont|do not|not|no|never|wait|hold|stop|pause|later|unless|but|if|instead|n't)(?![\w-])|n't(?![\w-])/i;
 
 /** The one start-or-approve command a leftover text names, or null when it names none, several, or is hedged. */
 function singleCommand(rest: string): string | null {
