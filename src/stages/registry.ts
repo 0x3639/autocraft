@@ -102,7 +102,11 @@ export const STAGES: StageDef[] = [
       { model: "haiku", use: "Reads a free-form answer or command where Jev is unsure" },
       { model: "jev", use: "Reads free-form answers and commands first" },
     ],
-    promptIds: ["item.session"], promptStage: "Item work",
+    promptIds: [
+      "item.session", "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.issue",
+      "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do", "task.push-check",
+    ],
+    promptStage: "Item work",
     writes: [
       { what: "Push to the PR branch, through the gate", approval: "push" },
       { what: "Branch and pull request of an implementation", approval: "fix" },

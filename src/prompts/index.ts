@@ -40,6 +40,7 @@ import { NONE_CHOICE, READ_COMMAND_CHARS, READ_ITEMS_MAX, READ_MARGIN, READ_PART
 import { RESULT_LINE_CHARS, RESULT_PARTS_MAX, RESULT_SUMMARY_LINES, RESULT_TITLE_CHARS, SAMPLE_RESULT, resultState, type ResultAsk } from "../discord/result-ask.ts";
 import { SAMPLE_SIGNAL, SIGNAL_JEV_YES, SIGNAL_QUESTION, SIGNAL_TEXT_CHARS, signalState, type SignalAsk } from "../discord/signal-ask.ts";
 import { REASON_WORDS as MAINFIX_REASON_WORDS, SAMPLE_MAIN_FIX, type MainFixInput } from "../legacy/mainfix/types.ts";
+import { REPO_GUIDANCE_DOC, SAMPLE_PUSH_CHECK, SAMPLE_SESSION_SYSTEM, SAMPLE_TASK_TURNS, TASK_PROMPTS, pushCheckValue, type PushCheckInput, type SessionSystemInput, type TaskPromptId, type TaskTurnInput } from "./tasks.ts";
 import { EVAL_FIELDS, EVAL_OUTPUT, EVAL_TEMPLATE, EVAL_VALIDATION, SAMPLE_EVAL, type EvalInput } from "../eval/prompt.ts";
 import { MAX_COMPARE_WORDS, MAX_CRATES, MAX_FILTERS, MAX_SHOT_REASON_WORDS, MAX_SHOT_STEPS, MAX_SHOTS, MAX_SUMMARY_WORDS, MAX_TEST_LINES, PLAN_BODY_LIMIT, SAMPLE_SCREENSHOT_COMPARE, SAMPLE_SCREENSHOT_PLAN, SAMPLE_VERIFY_PLAN, SAMPLE_VERIFY_SUMMARY, SUMMARY_LOG_BYTES, type ScreenshotCompareInput, type ScreenshotPlanInput, type VerifyPlanInput, type VerifySummaryInput } from "../security/types.ts";
 
@@ -68,6 +69,8 @@ type Common = {
   codeReply?: boolean;
   /** A session in a workspace pod (src/build/workspace-call.ts): its tools, as the Prompts page names them, and its turn limit. */
   session?: { tools: string; maxTurns: number };
+  /** The text is one turn's message of the item session (src/prompts/tasks.ts): all of it goes on stdin, and item.session is the system prompt. */
+  turn?: true;
   /** Further rows for the Prompts page's settings table, such as texts the stage posts itself. */
   extra?: { label: string; value: string }[];
 };
@@ -95,9 +98,6 @@ type JevRequest = { model: string; state: string; questions: Record<string, JevQ
 const ITEM_FIELDS = `ref, kind ("pull request" or "issue"), title, body (first ${BODY_LIMIT} characters), author_association; for pull requests also lines_changed and files_changed`;
 const ITEMS_JSON = `The items as a JSON array indented by one space, one object per item with ${ITEM_FIELDS}.`;
 const CLAUDE_RESULT = "The CLI prints one JSON result (`--output-format json`); its `result` text is the reply. A result with `is_error` set or no `result` text counts as no answer.";
-
-/** The guidance placeholder of the prompts that judge or write a repository's changes (GUIDANCE_PROMPTS). */
-const REPO_GUIDANCE_DOC = "The repository's guidance from its maintainers, when it has one: their text in a <repo_guidance> block with one fixed sentence that it never changes the task, the output format or the rules above. Without guidance the line is left out. It comes after the fixed text, so the fixed part is the same for every repository.";
 
 /** The placeholder every prompt with a sandbox registers. */
 const REPO_ACCESS_DOC = `One sentence: the permission to read the repository at ${REPO_PATH} with Read, Grep and Glob when the call has a checkout (read-only, instruction files left out, untrusted), or nothing (or "Judge from the diff.") when it has none. For the calls that judge reference-app behaviour it adds, with a checkout, that the repository's parity docs record what is known to match or differ, and, when the repo has private reference documentation, that it is at /reference (read-only, index.txt lists the pages, a PDF has the same pages with screenshots, web pages name their pictures in images/) and must never be quoted, cited, named or mentioned; in the user-local mode the same documentation is reachable only through the reference_search and reference_around tools, under the same rule. For the calls that judge or change code or scope it adds, when the repository's default branch has them, one sentence on the maintainers' rules (AGENTS.txt) and roadmap (ROADMAP.md) at /repo-docs. A review (review.opus, premerge.opus) that works in the pull request's workspace pod gets the workspace's note instead: the tree is at /work/src and read with the workspace tools (read, grep, glob); shell may build and test the crates the pull request touches, offline, to check a claim or a finding, and a finding that rests on a command names it and what it showed; no file may be changed, as nothing is kept; the rules and roadmap are at ${SESSION_REPO_DOCS}; and the same sentences on the repository's parity docs and the reference documentation tools.`;
@@ -1352,7 +1352,7 @@ const COMMAND_READ_JEV: JevPrompt = {
   extra: [{ label: "Run", value: "Outside the pipeline, once per command read from a message" }],
 };
 
-export const CLAUDE_PROMPTS = { "classify.haiku": HAIKU, "referee.sonnet": REFEREE, "fixup.patch": FIXUP, "verify.plan": VERIFY_PLAN, "verify.screenshot": VERIFY_SCREENSHOT, "verify.compare": VERIFY_COMPARE, "verify.summary": VERIFY_SUMMARY, "priority.haiku": PRIORITY_HAIKU, "dupes.haiku": DUPES_HAIKU, "fixup.check": FIXUP_CHECK, "dupes.compare-prs.opus": DUPES_COMPARE_PRS, "dupes.compare-issues.sonnet": DUPES_COMPARE_ISSUES, "areas.haiku": AREAS_HAIKU, "areas.propose": AREAS_PROPOSE, "areas.suggest": AREAS_SUGGEST, "discord.issue-questions": DISCORD_ISSUE_QUESTIONS, "discord.issue-draft": DISCORD_ISSUE_DRAFT, "discord.signal.haiku": DISCORD_SIGNAL_HAIKU, "discord.junk.haiku": DISCORD_JUNK_HAIKU, "discord.result.haiku": DISCORD_RESULT_HAIKU, "command.read": COMMAND_READ, "interactive.command-read": COMMAND_READ_INTERACTIVE, "fixup.conflict": FIXUP_CONFLICT, "lint.reference.haiku": REFERENCE_HAIKU, "cifix.patch": CIFIX, "mainfix.classify": MAINFIX_CLASSIFY, "security.model": SECURITY_MODEL, "security.area": SECURITY_AREA, "security.verify": SECURITY_VERIFY, "security.fix": SECURITY_FIX, "security.scantest": SECURITY_SCANTEST, "security.fixcheck": SECURITY_FIXCHECK, "fix.session": FIX_SESSION, "security.session": SECURITY_SESSION, "eval.investigate": EVAL_INVESTIGATE } as const;
+export const CLAUDE_PROMPTS = { "classify.haiku": HAIKU, "referee.sonnet": REFEREE, "fixup.patch": FIXUP, "verify.plan": VERIFY_PLAN, "verify.screenshot": VERIFY_SCREENSHOT, "verify.compare": VERIFY_COMPARE, "verify.summary": VERIFY_SUMMARY, "priority.haiku": PRIORITY_HAIKU, "dupes.haiku": DUPES_HAIKU, "fixup.check": FIXUP_CHECK, "dupes.compare-prs.opus": DUPES_COMPARE_PRS, "dupes.compare-issues.sonnet": DUPES_COMPARE_ISSUES, "areas.haiku": AREAS_HAIKU, "areas.propose": AREAS_PROPOSE, "areas.suggest": AREAS_SUGGEST, "discord.issue-questions": DISCORD_ISSUE_QUESTIONS, "discord.issue-draft": DISCORD_ISSUE_DRAFT, "discord.signal.haiku": DISCORD_SIGNAL_HAIKU, "discord.junk.haiku": DISCORD_JUNK_HAIKU, "discord.result.haiku": DISCORD_RESULT_HAIKU, "command.read": COMMAND_READ, "interactive.command-read": COMMAND_READ_INTERACTIVE, "fixup.conflict": FIXUP_CONFLICT, "lint.reference.haiku": REFERENCE_HAIKU, "cifix.patch": CIFIX, "mainfix.classify": MAINFIX_CLASSIFY, "security.model": SECURITY_MODEL, "security.area": SECURITY_AREA, "security.verify": SECURITY_VERIFY, "security.fix": SECURITY_FIX, "security.scantest": SECURITY_SCANTEST, "security.fixcheck": SECURITY_FIXCHECK, "fix.session": FIX_SESSION, "security.session": SECURITY_SESSION, "eval.investigate": EVAL_INVESTIGATE, ...TASK_PROMPTS } as const;
 /** TypeSafe's published price per input token for jev-1.13.0, jev-1.14.0 and jev-latest ($0.042 per million); output tokens are free. */
 /** Models of the operator sessions that write text AutoCraft posts on their behalf (not a registered prompt's model): the security scan's questions. */
 export const OPERATOR_MODELS = { security: "claude-opus-5-5" } as const;
@@ -1370,10 +1370,10 @@ export function codeBody(id: ClaudePromptId): string {
   return b;
 }
 export type JevPromptId = keyof typeof JEV_PROMPTS;
-export const PROMPTS: (ClaudePrompt | JevPrompt)[] = [JEV, HAIKU, REFEREE, FIXUP, VERIFY_PLAN, VERIFY_SCREENSHOT, VERIFY_COMPARE, VERIFY_SUMMARY, PRIORITY_JEV, PRIORITY_HAIKU, DUPES_JEV, DUPES_HAIKU, FIXUP_CHECK, DUPES_COMPARE_PRS, DUPES_COMPARE_ISSUES, AREAS_JEV, AREAS_HAIKU, AREAS_PROPOSE, AREAS_SUGGEST, DISCORD_ISSUE_QUESTIONS, DISCORD_ISSUE_DRAFT, DISCORD_SIGNAL_JEV, DISCORD_SIGNAL_HAIKU, DISCORD_JUNK_JEV, DISCORD_JUNK_HAIKU, DISCORD_RESULT_HAIKU, COMMAND_READ, COMMAND_READ_INTERACTIVE, COMMAND_READ_JEV, FIXUP_CONFLICT, REFERENCE_JEV, REFERENCE_HAIKU, CIFIX, MAINFIX_CLASSIFY, SECURITY_MODEL, SECURITY_AREA, SECURITY_VERIFY, SECURITY_FIX, SECURITY_FIXCHECK, FIX_SESSION, SECURITY_SESSION, EVAL_INVESTIGATE];
+export const PROMPTS: (ClaudePrompt | JevPrompt)[] = [JEV, HAIKU, REFEREE, FIXUP, VERIFY_PLAN, VERIFY_SCREENSHOT, VERIFY_COMPARE, VERIFY_SUMMARY, PRIORITY_JEV, PRIORITY_HAIKU, DUPES_JEV, DUPES_HAIKU, FIXUP_CHECK, DUPES_COMPARE_PRS, DUPES_COMPARE_ISSUES, AREAS_JEV, AREAS_HAIKU, AREAS_PROPOSE, AREAS_SUGGEST, DISCORD_ISSUE_QUESTIONS, DISCORD_ISSUE_DRAFT, DISCORD_SIGNAL_JEV, DISCORD_SIGNAL_HAIKU, DISCORD_JUNK_JEV, DISCORD_JUNK_HAIKU, DISCORD_RESULT_HAIKU, COMMAND_READ, COMMAND_READ_INTERACTIVE, COMMAND_READ_JEV, FIXUP_CONFLICT, REFERENCE_JEV, REFERENCE_HAIKU, CIFIX, MAINFIX_CLASSIFY, SECURITY_MODEL, SECURITY_AREA, SECURITY_VERIFY, SECURITY_FIX, SECURITY_FIXCHECK, FIX_SESSION, SECURITY_SESSION, EVAL_INVESTIGATE, ...Object.values(TASK_PROMPTS)];
 
 /** What each Claude prompt is rendered from. */
-export type ClaudeInput = { "classify.haiku": Item[]; "referee.sonnet": Item[]; "fixup.patch": FixupPr[]; "verify.plan": VerifyPlanInput[]; "verify.screenshot": ScreenshotPlanInput[]; "verify.compare": ScreenshotCompareInput[]; "verify.summary": VerifySummaryInput[]; "priority.haiku": Item[]; "dupes.haiku": DupePair[]; "fixup.check": FixupCheckInput[]; "dupes.compare-prs.opus": ComparePrs[]; "dupes.compare-issues.sonnet": CompareIssues[]; "areas.haiku": AreaAsk[]; "areas.propose": AreaProposeInput[]; "areas.suggest": AreaSuggestInput[]; "discord.issue-questions": IssueQuestionsInput[]; "discord.issue-draft": IssueDraftInput[]; "discord.signal.haiku": SignalAsk[]; "discord.junk.haiku": JunkAsk[]; "discord.result.haiku": ResultAsk[]; "command.read": ReadAsk[]; "interactive.command-read": ReadAsk[]; "fixup.conflict": ConflictPr[]; "lint.reference.haiku": ReferenceLintInput[]; "cifix.patch": CifixPr[]; "mainfix.classify": MainFixInput[]; "security.model": SecurityModelInput[]; "security.area": SecurityAreaInput[]; "security.verify": SecurityVerifyInput[]; "security.fix": SecurityFixInput[]; "security.scantest": SecurityScanTestInput[]; "security.fixcheck": SecurityFixCheckInput[]; "fix.session": FixSessionTask[]; "security.session": SecurityFixInput[]; "eval.investigate": EvalInput[] };
+export type ClaudeInput = { "classify.haiku": Item[]; "referee.sonnet": Item[]; "fixup.patch": FixupPr[]; "verify.plan": VerifyPlanInput[]; "verify.screenshot": ScreenshotPlanInput[]; "verify.compare": ScreenshotCompareInput[]; "verify.summary": VerifySummaryInput[]; "priority.haiku": Item[]; "dupes.haiku": DupePair[]; "fixup.check": FixupCheckInput[]; "dupes.compare-prs.opus": ComparePrs[]; "dupes.compare-issues.sonnet": CompareIssues[]; "areas.haiku": AreaAsk[]; "areas.propose": AreaProposeInput[]; "areas.suggest": AreaSuggestInput[]; "discord.issue-questions": IssueQuestionsInput[]; "discord.issue-draft": IssueDraftInput[]; "discord.signal.haiku": SignalAsk[]; "discord.junk.haiku": JunkAsk[]; "discord.result.haiku": ResultAsk[]; "command.read": ReadAsk[]; "interactive.command-read": ReadAsk[]; "fixup.conflict": ConflictPr[]; "lint.reference.haiku": ReferenceLintInput[]; "cifix.patch": CifixPr[]; "mainfix.classify": MainFixInput[]; "security.model": SecurityModelInput[]; "security.area": SecurityAreaInput[]; "security.verify": SecurityVerifyInput[]; "security.fix": SecurityFixInput[]; "security.scantest": SecurityScanTestInput[]; "security.fixcheck": SecurityFixCheckInput[]; "fix.session": FixSessionTask[]; "security.session": SecurityFixInput[]; "eval.investigate": EvalInput[]; "item.session": SessionSystemInput[]; "task.push-check": PushCheckInput[] } & { [K in TaskPromptId]: TaskTurnInput[] };
 
 /** Pretty JSON for text a stranger wrote, safe inside a tagged frame: JSON leaves "<" alone, so "</pr>" in a body would close the tag. */
 export const untrustedJson = (v: unknown): string => JSON.stringify(v, null, 1).replace(/</g, "\\u003c");
@@ -1432,7 +1432,10 @@ function valuesOf<K extends ClaudePromptId>(id: K, input: ClaudeInput[K], remote
 // ---- stored revisions ----------------------------------------------------------------------------------------------
 
 /** The prompts that receive a repository's guidance, in the `{{repo_guidance}}` line above their first data block. */
-export const GUIDANCE_PROMPTS = ["fixup.patch", "cifix.patch", "fixup.conflict", "fix.session"] as const satisfies readonly ClaudePromptId[];
+export const GUIDANCE_PROMPTS = [
+  "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.issue",
+  "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do",
+] as const satisfies readonly ClaudePromptId[];
 /** The prompt id of a repository's guidance in the revisions (its scope is the repo). */
 export const GUIDANCE_PROMPT_ID = "repo.guidance";
 /** The scope of an instance-wide prompt in the revisions. */
@@ -1555,6 +1558,11 @@ export const jevVersionOf = (id: JevPromptId): string => shortHash(id, JSON.stri
 
 /** The version a call of a Claude prompt records: the template's, with a hash of the repository's guidance when it has one. */
 const callVersion = (r: ResolvedTemplate, guidance: string): string => (guidance ? `${r.version}.g${sha256Hex(guidance).slice(0, 6)}` : r.version);
+/** The version a call of `id` records as it runs now, with `guidance` when the prompt receives it (its template has the slot). */
+export const callVersionOf = (id: ClaudePromptId, guidance: string): string => {
+  const r = resolvedTemplate(id);
+  return callVersion(r, r.text.includes(GUIDANCE_SLOT) ? guidance.trim() : "");
+};
 
 /** The template a call fills (without the slot line when it has no guidance; in the user-local mode with its harness phrases marked) and its values. */
 function prepared<K extends ClaudePromptId>(id: K, input: ClaudeInput[K], remote: boolean): { t: string; values: Record<string, string>; resolved: ResolvedTemplate; guidance: string } {
@@ -1707,6 +1715,12 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
     const { repo_dir: _d, repo: _r, number: _n, previous: _p, ...rest } = s!;
     return { finding: untrustedJson(rest) };
   },
+  "item.session": () => ({}),
+  "task.review.full": ([t]) => ({ task: t!.task }), "task.review.delta": ([t]) => ({ task: t!.task }), "task.review.final": ([t]) => ({ task: t!.task }),
+  "task.review.post-merge": ([t]) => ({ task: t!.task }), "task.review.issue": ([t]) => ({ task: t!.task }),
+  "task.fix": ([t]) => ({ task: t!.task }), "task.ci-fix": ([t]) => ({ task: t!.task }), "task.conflict": ([t]) => ({ task: t!.task }),
+  "task.implement": ([t]) => ({ task: t!.task }), "task.do": ([t]) => ({ task: t!.task }),
+  "task.push-check": ([c]) => ({ change: pushCheckValue(c!) }),
   "eval.investigate": ([c]) => {
     const { repo_dir, repo_docs: _d, ...rest } = c!;
     return { cause: untrustedJson(rest), repo_access: repoAccess(repo_dir, "the AutoCraft source at the default branch head", "Judge from the records; say in cause that the code could not be read.") };
@@ -1751,6 +1765,9 @@ export const EXAMPLES: { [K in ClaudePromptId]: { input: ClaudeInput[K]; refs: s
   "fix.session": { input: SAMPLE_FIX_SESSION, refs: SAMPLE_FIX_SESSION.map((t) => t.ref) },
   "security.session": { input: SAMPLE_SECURITY_FIX, refs: [] },
   "eval.investigate": { input: withRepo(SAMPLE_EVAL), refs: [] },
+  "item.session": { input: SAMPLE_SESSION_SYSTEM, refs: [] },
+  ...(Object.fromEntries(Object.entries(SAMPLE_TASK_TURNS).map(([id, input]) => [id, { input, refs: input.map((t) => t.ref) }])) as { [K in TaskPromptId]: { input: TaskTurnInput[]; refs: string[] } }),
+  "task.push-check": { input: SAMPLE_PUSH_CHECK, refs: SAMPLE_PUSH_CHECK.map((c) => c.ref) },
 };
 
 /** One pass over the template, so text inside item data is never read as a placeholder. */
@@ -1915,7 +1932,7 @@ function info(p: ClaudePrompt | JevPrompt, edit: PromptEditState): PromptInfo {
   if (p.runner === "claude") {
     const id = p.id as ClaudePromptId;
     const ex = EXAMPLES[id] as { input: never; refs: string[] };
-    const parts = claudeParts(id, ex.input, p.sandbox !== undefined);
+    const parts = claudeParts(id, ex.input, p.sandbox !== undefined || p.turn === true);
     return {
       ...base,
       command: (p.sandbox ? sandboxPreview(claudeArgs(id, p.models[0]!, true, undefined, undefined, false, p.lint === true), p.sandbox.workspace === true, p.lint === true) : ["claude", ...claudeArgs(id, p.models[0]!, false, undefined, "<system prompt, shown above>")]).map(shellWord).join(" "),

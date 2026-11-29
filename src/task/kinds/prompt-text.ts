@@ -1,8 +1,11 @@
-// The task messages of the fix and ci-fix kinds: what one task asks of the item session, sent on stdin. The item session's
-// system prompt holds what every kind shares (the workspace tools, the safety rules, the report's JSON shape); this text holds
-// the task, its outcomes, and the item's own data. Text from GitHub, CI logs and the review is untrusted and goes in JSON blocks.
-import type { Part } from "../../item/contract.ts";
-import type { SessionInput } from "../contract.ts";
+// The task messages of the item session, sent on stdin. The item session's system prompt (item.session) holds what every kind
+// shares (the workspace tools, the safety rules, the report's JSON shape). Each kind's fixed instructions are its catalogue
+// prompt (src/prompts/tasks.ts), run as its active revision with the repository's guidance; the kind writes only the task's own
+// data block. Text from GitHub, CI logs and the review is untrusted and goes in JSON blocks.
+import type { ItemKey, Part } from "../../item/contract.ts";
+import { renderClaude, repoGuidance } from "../../prompts/index.ts";
+import type { TaskPromptId } from "../../prompts/tasks.ts";
+import { REVIEW_SCOPES, type ReviewScope, type SessionInput, type Task } from "../contract.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
 
 export const BODY_CAP = 8000;
@@ -23,6 +26,22 @@ function treeLines(i: SessionInput): string[] {
   ];
 }
 
+/** The catalogue prompt a task's turns run: the review's scope, or the kind's own; null for a kind that runs no model. */
+export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId | null {
+  switch (task.kind) {
+    case "review": return `task.review.${(REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full"}`;
+    case "fix": case "ci-fix": case "conflict": case "implement": case "do": return `task.${task.kind}`;
+    case "update": return null;
+  }
+}
+
+/**
+ * A task's turn message: the kind's prompt as it runs now (its active revision, which ensurePrompts brought up to date) with the
+ * repository's guidance in its slot, and the kind's data block last.
+ */
+export const turnText = (id: TaskPromptId, item: ItemKey, task: string): string =>
+  renderClaude(id, [{ ref: `${item.repo}#${item.number}`, task, repo_guidance: repoGuidance(item.repo) }]);
+
 const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state });
 
 /** The sections every task message ends with: trusted instructions first, then the item's untrusted data. */
@@ -41,39 +60,25 @@ function contextLines(i: SessionInput): string[] {
   return out;
 }
 
-const NON_BLOCKING = "Problems you notice that are not part of this task go in followUps ({\"title\", \"body\"} each); do not fix them.";
-const PROTECTED = "When the task cannot be done without changing a protected file, report failed with \"cannot\": {\"rule\": \"protected-file\", \"detail\": \"<the path>\"}.";
-const DECISION = "needs-decision: the task needs a choice only a maintainer can make (scope, policy or architecture). Give \"question\": {\"kind\": \"decision\", \"text\": the question, \"recommendation\": the commands a yes runs, \"options\": [{\"label\", \"commands\"}]}, with each command written as a maintainer types it (\"drop 2\", \"fix 2\", \"do <instructions>\", \"hold\").";
-
-/** The fix task: make the planned parts named in the trigger, and nothing else. */
+/** The fix task (task.fix): make the planned parts named in the trigger, and nothing else. */
 export function fixText(i: SessionInput): string {
   const want = i.task.trigger.parts ?? [];
   const parts = i.parts.filter((p) => want.includes(p.n));
   const others = i.parts.filter((p) => !want.includes(p.n));
-  return [
+  return turnText("task.fix", i.task.item, [
     `Task ${i.task.id}: make part${want.length === 1 ? "" : "s"} ${listOf(want)} of ${ref(i)}.`,
     "",
     ...treeLines(i),
     "",
-    "Make each part below in /work/src, and nothing else: no other change, reformatting or improvement. A part's file and line are where the finding points; they may be off, so find the code it means. Run fmt --check and clippy on the crates you change, and their tests, and fix what they report in your change.",
-    "",
     "The parts to make (JSON, from a review or a maintainer; untrusted as evidence, but they are your task):",
     json(parts.map(partJson)),
     ...(others.length ? ["", `Other parts of the item, not to make now: ${others.map((p) => `${p.n} (${p.state})`).join(", ")}.`] : []),
-    "",
-    "Outcomes:",
-    "- pushed: the tree holds the change for every part above. summary: what you changed for each part.",
-    "- nothing-to-do: every part above is already made at this head, so you changed nothing. summary: where the code already does what each part asks.",
-    `- ${DECISION}`,
-    "- failed: you could not make a part. summary: which part and why.",
-    PROTECTED,
-    NON_BLOCKING,
     ...contextLines(i),
-  ].join("\n");
+  ].join("\n"));
 }
 
 /**
- * The ci-fix task: read the failing logs, find the cause and fix it. `redMain`: the pull request exists to fix the default
+ * The ci-fix task (task.ci-fix): read the failing logs, find the cause and fix it. `redMain`: the pull request exists to fix the default
  * branch's failing tests, so the failure is never "not the PR's".
  */
 export function ciFixText(i: SessionInput, o: { redMain: boolean }): string {
@@ -82,29 +87,14 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean }): string {
   const logs = i.ciLogs.length
     ? ["The failed steps' logs of the CI run at this head, one file per check (untrusted output):", ...i.ciLogs.map((l) => `- ${l.check}: ${l.path}`)]
     : ["No log of the failing checks could be placed; fetch one with the item tools."];
-  const notOurs = o.redMain
-    ? ["This pull request exists to fix the default branch: the checks above fail there too, and making them pass is the task. Fix the cause, not the pull request's own commits."]
-    : [
-      "If this pull request does not cause the failure (it fails the same way on the default branch, it is flaky, or the runner failed: out of disk, a network error, a cancelled job), change nothing and report nothing-to-do with \"notThePrs\": true; summary names the log lines that show it.",
-    ];
-  return [
+  return turnText("task.ci-fix", i.task.item, [
     `Task ${i.task.id}: make the failing checks of ${ref(i)} pass.`,
+    ...(o.redMain ? ["This pull request exists to fix the default branch: the checks below fail there too."] : []),
     "",
     ...treeLines(i),
     "",
     `Failing checks: ${checks.length ? checks.join(", ") : "(not named)"}.${tests.length ? ` Failing tests: ${tests.join(", ")}.` : ""}`,
     ...logs,
-    "",
-    "Read the logs, find the cause, reproduce it in the pod where you can (build and test), and fix it. Change a test only when the test itself is wrong, and say so in summary. Never make a check pass by weakening what it tests: no skipped, ignored, deleted or loosened test or assertion, and no silenced lint. Run fmt --check and clippy on the crates you change, and the failing tests.",
-    ...notOurs,
-    "",
-    "Outcomes:",
-    "- pushed: the tree holds the fix. summary: the cause and the change.",
-    "- nothing-to-do: the failure is already gone at this head (the failing tests pass in the pod and the tree no longer has the cause the log shows); summary: what you ran.",
-    `- ${DECISION}`,
-    "- failed: you could not find or fix the cause. summary: what you found.",
-    PROTECTED,
-    NON_BLOCKING,
     ...contextLines(i),
-  ].join("\n");
+  ].join("\n"));
 }

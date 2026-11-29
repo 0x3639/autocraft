@@ -29,7 +29,10 @@ import {
   type SessionReport, type Task, type TaskRun, type TaskState,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
-import { NotBuiltError, unbuiltSeam } from "../item/not-built.ts";
+import { NotBuiltError } from "../item/not-built.ts";
+import { ensurePrompts } from "../data/prompts/index.ts";
+import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
+import { taskPromptId } from "./kinds/prompt-text.ts";
 import { slugOf } from "../owners.ts";
 import { ciLogPath, PR_DIFF_PATH, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 
@@ -307,6 +310,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
     await w.placeInputs(db, ws, input, files);
     const quiet = task.pushes && await d.quiet(db, task.item);
+    // The kind's prompt renders its active revision and the repo's guidance from the revisions as they are now.
+    await ensurePrompts(db);
     const prompt = [kind.prompt(input), dependencyNote(ws.dependencies)].filter((x) => x !== null).join("\n\n");
     return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded });
   } catch (e) {
@@ -432,10 +437,19 @@ export function parseReport(text: string): { report: SessionReport } | { error: 
 }
 
 /**
- * The item session's registered prompt. Registering `item.session` in src/prompts/index.ts is still open (contract-requests.md,
- * T1.5): an unbuilt seam, so the core runs no task on the real session seam while it remains (src/runner/core-steps.ts).
+ * What a task's turns run with: the system text of item.session, and the id, model and effort of the task's own prompt. The
+ * version names both texts as they run now (the task prompt's with the repo's guidance, then item.session's), so an edit of
+ * either shows on the calls.
  */
-export const itemSessionPrompt: () => Promise<SessionPrompt> = unbuiltSeam("session", "the item.session prompt (src/prompts/index.ts)");
+export async function itemSessionPrompt(db: Db, task: Task): Promise<SessionPrompt> {
+  const id = taskPromptId(task);
+  if (!id) throw new HarnessFault(`task ${task.id}: a ${task.kind} task runs no model`);
+  await ensurePrompts(db);
+  const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}` }], false);
+  return {
+    id, version: `${callVersionOf(id, repoGuidance(task.item.repo))}.s${system.version}`, model: p.models[0]!, effort: p.effort, system: system.system ?? "",
+  };
+}
 
 /**
  * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's own do task
@@ -472,4 +486,4 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }) };
 }
 
-export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(), o) };
+export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task), o) };
