@@ -965,7 +965,7 @@ export function ItemsView(props: ViewProps) {
             </div>
           )}
 
-                    {data && data.unknown.length > 0 && <p className="text-sm text-warn">{t("Not applied: {terms}", { terms: data.unknown.join(" ") })}</p>}
+          {data && data.unknown.length > 0 && <p className="text-sm text-warn">{t("Not applied: {terms}", { terms: data.unknown.join(" ") })}</p>}
           <div className="flex min-h-8 items-center justify-between gap-2 text-sm text-ink/70">
             <span aria-live="polite" className="num">
               {data ? (data.total === 1 ? t("1 item") : t("{n} items", { n: num(data.total) })) : ""}

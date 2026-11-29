@@ -53,9 +53,10 @@ test("label, Discord and sort qualifiers combine, negation and paging hold, pres
     assert.deepEqual(hits.rows.map((r) => Number(r.number)), [4, 2]);
 
     const counts = await countPresets(db, scope, PRESETS.map((p) => ({ id: p.id, query: parseItemQuery(p.query) })));
-    assert.equal(counts.open, all.length);
+    assert.equal(counts.all, all.length);
+    assert.equal(counts.needs, (await numbers("is:open is:asked")).length);
+    assert.equal(counts.mine, (await numbers("is:open is:mine")).length);
     assert.equal(counts.discord, 3);
-    assert.equal(counts.outside, 1);
     const facets = await loadFacets(db, scope);
     assert.equal(facets.labels[0], "bug");
     assert.ok(facets.authors.includes("eve"));
