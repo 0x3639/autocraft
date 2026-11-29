@@ -8,6 +8,7 @@ import { isTier } from "./mode.ts";
 import { READINESS, type HarnessId, type HelperInfo, type HelperStatus, type Machine, type Readiness, type Tier, type UsageReading, type UsageWindow } from "./protocol.ts";
 import type { Db } from "../db/index.ts";
 import * as runners from "../data/runners/index.ts";
+import { readConfig, SETTINGS } from "../data/control/index.ts";
 
 /** A status this old no longer counts: one report interval and a minute of slack. */
 export const STATUS_FRESH_MS = runners.STATUS_FRESH_MS;
@@ -76,11 +77,17 @@ export function parseStatus(raw: unknown): HelperStatus {
 
 /** Keeps a helper's status as the last one of its credential, with the machine it names. Rows of deleted credentials go with the dashboard's minute maintenance (pruneRemote). */
 export async function storeStatus(db: Db, tokenId: number, login: string, s: HelperStatus, nowMs: number = Date.now()): Promise<void> {
-  const ready = async () => (await runners.hasFreshRunners(db, [login], nowMs)).has(login.toLowerCase()) && s.readiness === "ready";
-  const was = await ready();
+  // The item core re-checks the items waiting on this login's runners when one of them can take work now or no longer can
+  // (fresh and ready, not cooled off), not on every report. While the core is off nothing more is read.
+  if (!(await readConfig(db, [SETTINGS.coreV2.name])).coreV2) {
+    await runners.saveHelperStatus(db, tokenId, login, s, nowMs);
+    return;
+  }
+  const takes = async (): Promise<string> => [...((await runners.loadHelpers(db, [login], nowMs)).get(login.toLowerCase()) ?? [])]
+    .filter((h) => h.fresh && h.readiness === "ready" && h.cooledUntil === null).map((h) => h.tokenId).sort((a, b) => a - b).join(",");
+  const was = await takes();
   await runners.saveHelperStatus(db, tokenId, login, s, nowMs);
-  // The item core re-checks the items waiting on this runner when it comes online or goes offline, not on every report.
-  if (was !== (await ready())) await runnerChanged(db, login);
+  if (was !== (await takes())) await runnerChanged(db, login);
 }
 
 /** Whether the login has a Task Runner whose last status is fresh (the MCP Connector then offers the task tools). */

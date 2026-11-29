@@ -353,7 +353,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
         }
       }
       if (result.reply) {
-        it.effects.push({ item: row.item, as: null, key: `task-reply:${itemId(row.item)}:${task.id}`, kind: "comment", body: result.reply });
+        it.effects.push({ item: row.item, as: null, key: `task-reply:${itemId(row.item)}:${task.id}`, kind: "comment", body: result.reply, note: { kind: "reply", model: null } });
         const to = task.trigger.replyTo;
         if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
           it.effects.push({ item: row.item, as: null, key: `task-reply-to:${itemId(row.item)}:${task.id}`, kind: "reply", via: to.via, ref: to.ref ?? null, body: result.reply });

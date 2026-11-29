@@ -123,9 +123,10 @@ function limitOf(params: string): number | null {
  * One guarded `UPDATE ... WHERE state = 'queued' AND NOT EXISTS (...)`; false when no row changed. The block rules
  * (the same work running, the step already working `cap` repos, a running job of a mutex step) are the SQL twin of
  * `jobBlock` with `states: ["running"]`. `lane`: the job's lane param; a per-item job (`approved` or `item`) is one per PR
- * `number`, outside the repo count, and an `item` job also clashes with a job of its repo without a lane.
+ * `number`, outside the repo count, and an `item` job also clashes with a job of its repo without a lane. A core `task` job is
+ * one per `task`.
  */
-export async function claimJob(db: Db, c: { id: number; step: string; repo: string | null; number: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string }): Promise<boolean> {
+export async function claimJob(db: Db, c: { id: number; step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string }): Promise<boolean> {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
   const res = await q.run(q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
@@ -137,7 +138,10 @@ export async function claimJob(db: Db, c: { id: number; step: string; repo: stri
       const laneless = (e: kx.AnyEb) => e(e.fn.coalesce(kx.jsonText(db, "s.params", "$.lane"), e.val("")), "=", "");
       // Per-item: any job naming the same item, or (an item job) a job of the repo without a lane or item. Without a lane: naming an
       // item, a job without a lane or a per-item job of that item; naming none, any job but an approved one.
-      const lane = c.step === "security-fix" ? sameNumber
+      // A core task job (step `task`) is one per task: tasks of one item run beside each other (I10 keeps one pushing task).
+      const sameTask = (e: kx.AnyEb) => (c.task == null ? e(kx.jsonNum(db, "s.params", "$.task"), "is", null) : e(kx.jsonNum(db, "s.params", "$.task"), "=", c.task));
+      const lane = c.step === "task" ? sameTask
+        : c.step === "security-fix" ? sameNumber
         : perItem ? (e: kx.AnyEb) => e.or([sameNumber(e), ...(c.lane === "item" ? [e.and([laneless(e), e(numberOf(db, "s.params"), "is", null)])] : [])])
         : c.number !== null ? (e: kx.AnyEb) => e.or([laneless(e), e.and([perItemOf(db, e, "s.params"), sameNumber(e)])])
         : (e: kx.AnyEb) => e(e.fn.coalesce(kx.jsonText(db, "s.params", "$.lane"), e.val("")), "<>", "approved");

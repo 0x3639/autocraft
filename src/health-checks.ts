@@ -2,7 +2,7 @@
 // Every check reads rows the runner, the sync and the build workers already write; none starts work or wakes the planner.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/trace.ts";
-import { itemsListPath } from "../web/src/lib/links.ts";
+import { itemPath, itemsListPath } from "../web/src/lib/links.ts";
 import { knownOwner } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";
 import { readAppSecrets } from "./github/install-token.ts";
@@ -553,7 +553,26 @@ async function freshnessCheck({ f }: CheckCtx): Promise<Check[]> {
   }) satisfies Check);
 }
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
+/** Core faults shown this long after they happened; a deploy that fixes the code makes the next try pass. */
+const CORE_FAULT_SHOWN_MS = 24 * 3_600_000;
+
+/** AutoCraft's own faults in item core tasks of the last day (src/runner/core-health.ts), while the core is on. */
+async function coreFaultsCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const { faults } = await (await import("./runner/core-health.ts")).loadCoreHealth(db);
+  const out: Check[] = faults.filter((x) => nowMs - Date.parse(x.at) < CORE_FAULT_SHOWN_MS).map((x) => ({
+    id: `core-fault:${x.taskId}`, state: "warn", group: "steps", repo: x.item.split("#")[0], since: x.at, to: itemPath(...splitRef(x.item)),
+    text: `${x.item}: task ${x.taskId} (${x.kind}) stopped on AutoCraft's own fault: ${clip(x.error, 200)}`, brief: "A task stopped on AutoCraft's own fault",
+  }) satisfies Check);
+  return out.length ? out : [ok("core-faults", "/pipeline", { group: "steps" })];
+}
+
+const splitRef = (ref: string): [string, number] => {
+  const i = ref.lastIndexOf("#");
+  return [ref.slice(0, i), Number(ref.slice(i + 1))];
+};
+
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

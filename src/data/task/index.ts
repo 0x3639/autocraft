@@ -212,7 +212,8 @@ export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "e
 }
 
 /** Ends a live run once; false when it had ended. */
-export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; turns: number; cost: number; transcript?: string | null }): Promise<boolean> {
+/** Ends an open run; false when it had ended. `turns` and `cost` replace what the run's turns added (noteRun) only when given. */
+export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; turns?: number; cost?: number; transcript?: string | null }): Promise<boolean> {
   const q = queryDb(db);
   let error: string | null = null, endData: string | null = null;
   if (end.end === "infra") error = end.error;
@@ -223,7 +224,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
     ended_at: o.at, end_kind: end.end, outcome: end.end === "outcome" ? end.outcome : null, layer: end.end === "infra" ? end.layer : null, error, end_data: endData,
-    turns: o.turns, cost: o.cost, transcript: o.transcript ?? null,
+    ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
   }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
 }
 
@@ -255,5 +256,17 @@ export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun
   let sel = q.k.selectFrom("task_runs").select(RUN_COLS).where("ended_at", "is", null);
   if (o?.runner !== undefined) sel = sel.where("runner_login", "=", o.runner);
   return (await q.all(sel.orderBy("id"))).map((r) => runOf(r as RunDbRow));
+}
+/**
+ * The newest run of each running task when that run has ended: its end was written but the reducer has not applied it (a
+ * lost `run-ended` or `run-lost`). The task step hands each end to the reducer again; the event keys make that idempotent.
+ */
+export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): Promise<TaskRun[]> {
+  const q = queryDb(db);
+  let sel = q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(RUN_COLS.map((c) => `r.${c}` as const) as any)
+    .where("t.state", "=", "running").where("r.ended_at", "is not", null)
+    .where((eb: any) => eb.not(eb.exists(eb.selectFrom("task_runs as n").select(eb.lit(1).as("one")).whereRef("n.task_id", "=", "r.task_id").whereRef("n.id", ">", "r.id"))));
+  if (o?.taskId !== undefined) sel = sel.where("r.task_id", "=", o.taskId);
+  return (await q.all(sel.orderBy("r.id"))).map((r: unknown) => runOf(r as RunDbRow));
 }
 export * from "./sessions.ts";

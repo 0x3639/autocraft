@@ -64,6 +64,8 @@ export const SETTINGS = {
   coreV2: reg("core_v2", "bool", false, { live: true, owner: "core", shown: false }, (r) => r === "1"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
+  /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
+  coreHealth: reg<string | null>("core_health", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
 
   pipelineLogin: reg<string | null>("pipeline_login", "text", null, { owner: "github" }, (r) => r ?? null),
   githubIdentity: reg<"app" | "box">("github_identity", "text", "box", { owner: "github" }, (r) => (r === "app" ? "app" : "box")),

@@ -42,6 +42,21 @@ export async function redMainHeads(db: Db, nowMs: number = Date.now()): Promise<
   return out;
 }
 
+/**
+ * The repos whose default branch has settled: the newest head's own checks ended red or green (optional failures count as
+ * green). A head whose checks still run, or that has none yet, is left out until it settles.
+ */
+export async function settledMainHeads(db: Db, nowMs: number = Date.now()): Promise<Map<string, { sha: string; red: boolean }>> {
+  const out = new Map<string, { sha: string; red: boolean }>();
+  for (const [repo, heads] of await loadDecidingHeads(db, [])) {
+    const at = currentHead(heads, nowMs);
+    if (!at || at.d.current.sha !== at.d.settled.sha) continue;
+    const state = at.d.settled.state;
+    if (state === "red" || state === "green" || state === "optional") out.set(repo, { sha: at.d.settled.sha, red: state === "red" });
+  }
+  return out;
+}
+
 /** The repo's current head and the head its state comes from among its stored ones, and what derive() says of them; null when they name none. */
 function currentHead<H extends MainHeadSummary>(heads: readonly H[], nowMs: number): { cur: H; settled: H; d: NonNullable<ReturnType<typeof derive>> } | null {
   const d = derive(heads.map((h): HeadRow => ({ sha: h.head_sha, state: h.state as MainCiState, settledState: h.settled_state as MainCiState | null, committedAt: h.committed_at, headline: h.headline, firstSeenAt: h.first_seen_at, stateChangedAt: h.state_changed_at })), nowMs);
@@ -141,6 +156,12 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
   }
   await resumeMainCiTrips(db, rows, log);
   if (!only) await saveSyncState(db, { main_ci_polled_at: new Date().toISOString() });
+  // The item core's re-check of each default branch that settled (opens or closes its red-main PR); nothing while it is off.
+  try {
+    await (await import("./emit.ts")).emitMainCi(db);
+  } catch (e) {
+    log(`main-ci: core event: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+  }
   // A new head, or a new toolchain image of the warm producer, queues the repo's warm build.
   const warm = await warmPass(db);
   log(`main-ci: ${heads} heads of ${repos.length} repos${warm ? `; ${warm} warm build${warm === 1 ? "" : "s"} queued` : ""}`);

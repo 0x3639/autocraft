@@ -108,7 +108,7 @@ export async function untakenTest(db: Db, steps?: Map<string, StepDef>, nowMs: n
   return Object.assign(test, { load });
 }
 
-type Work = { repo: string | null; number: number | null; approved: boolean; perItem: boolean };
+type Work = { repo: string | null; number: number | null; approved: boolean; perItem: boolean; task: number | null };
 
 /**
  * Two jobs of one step do the same work: one of them is not about a single repo; or the same repo and: the same finding (security-fix),
@@ -118,19 +118,28 @@ function sameWork(step: string, a: Work, b: Work): boolean {
   if (a.repo === null || b.repo === null) return true;
   if (a.repo !== b.repo) return false;
   if (step === "security-fix") return a.number === b.number;
+  // A core task job works one task: tasks of one item run beside each other (I10 keeps one pushing task in the tasks table).
+  if (step === "task") return a.task === b.task;
   if (!a.perItem && !b.perItem) return true;
   if (a.number !== null && b.number !== null) return a.number === b.number;
   return !(a.perItem ? a : b).approved;
 }
 
 /** `perItem`: a job of a per-item lane, for the PR `number`; `approved`: of the approved lane. */
-export type Want = { step: string; repo: string | null; number?: number | null; approved?: boolean; perItem?: boolean };
+export type Want = { step: string; repo: string | null; number?: number | null; approved?: boolean; perItem?: boolean; task?: number | null };
 
 /** The Want of a job of `step` with these params. */
 export const wantOf = (step: string, params: Params | string): Want => {
   let p: Params = {};
   if (typeof params === "string") { try { p = JSON.parse(params) as Params; } catch { /* no params */ } } else p = params;
-  return { step, repo: typeof p.repo === "string" ? p.repo : null, number: typeof p.number === "number" ? p.number : null, approved: approvedLane(p), perItem: perItemLane(p) };
+  return { step, repo: typeof p.repo === "string" ? p.repo : null, number: typeof p.number === "number" ? p.number : null, approved: approvedLane(p), perItem: perItemLane(p), task: taskOf(p) };
+};
+
+const taskOf = (p: Params | string | undefined): number | null => {
+  let v: unknown = p;
+  if (typeof p === "string") { try { v = JSON.parse(p); } catch { return null; } }
+  const t = (v as { task?: unknown } | undefined)?.task;
+  return typeof t === "number" ? t : null;
 };
 
 /**
@@ -162,8 +171,8 @@ export async function jobBlockOf(db: Db, steps: Map<string, StepDef>, want: Want
   const held = [...await jobsIn(o.states), ...(o.reserved ?? [])].filter((j) => j.step === want.step);
   const same = [...held, ...(o.extra ?? []).filter((j) => j.step === want.step)];
   if (!o.precheck) {
-    const w: Work = { repo: want.repo, number: want.number ?? null, approved: !!want.approved, perItem: !!want.perItem };
-    const clash = same.find((j) => sameWork(want.step, { repo: j.repo, number: j.number, approved: isApproved(j), perItem: isPerItem(j) }, w));
+    const w: Work = { repo: want.repo, number: want.number ?? null, approved: !!want.approved, perItem: !!want.perItem, task: want.task ?? null };
+    const clash = same.find((j) => sameWork(want.step, { repo: j.repo, number: j.number, approved: isApproved(j), perItem: isPerItem(j), task: taskOf(j.params) }, w));
     if (clash) return { kind: "same", job: clash };
   }
   const cap = want.perItem ? Infinity : o.cap ?? await stepParallel(db);

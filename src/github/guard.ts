@@ -9,7 +9,7 @@ import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
-import { runsAs, TERMINAL_STATES } from "../item/contract.ts";
+import { AUTO_RULE, runsAs, TERMINAL_STATES } from "../item/contract.ts";
 import { repoOffText } from "../core/scope.ts";
 
 /** Who asks for a write: the pipeline itself, or an operator (a job they requested, or a command they ran). */
@@ -173,4 +173,33 @@ export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Prom
   const item = { scope: "item", action: { kind: "implement", bucket: "build" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
   const repo = { scope: "repo", need: "fix-issue", repo: ref.repo, as: "app" } as unknown as GuardedRepo;
   return { item, repo };
+}
+
+/**
+ * The item core's grants for an effect its reducer queued (src/effects/writers.ts): the core is on (setting core_v2) and the
+ * item has an item core row. Work a person started or approved passes in a repo that is off; the automatic rule's work needs
+ * the repo's switch and the global switch on, read now. Made as `as` (a close or a merge-related write made as the person),
+ * else the app.
+ */
+export async function guardCoreEffect(db: Db, ref: Ref, as: string | null): Promise<{ item: GuardedItem; repo: GuardedRepo } | Refused> {
+  const name = `${ref.repo}#${ref.number}`;
+  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
+  const row = ref.number === 0 ? null : await loadItemRow(db, ref);
+  if (ref.number !== 0 && !row) return { refused: `${name}: not an item the item core holds` };
+  const person = [row?.started?.login, row?.approved?.login].some((l) => !!l && l !== AUTO_RULE);
+  if (!person) {
+    const gate = await repoGate(db, ref.repo);
+    if (!gate.pipelineOn) return { refused: `${name}: the pipeline is off` };
+    if (!gate.on) return { refused: `${name}: the repo's switch is off` };
+  }
+  const id: Identity = as ? `user:${as}` : "app";
+  const item = { scope: "item", action: { kind: "act" }, repo: ref.repo, number: ref.number, as: id } as unknown as GuardedItem;
+  const repo = { scope: "repo", need: "comment", repo: ref.repo, as: id } as unknown as GuardedRepo;
+  return { item, repo };
+}
+
+/** The item core's grant for a run write of a PR at `head` (fork-run approval, a rerun of failed jobs): guardCoreEffect's rule. */
+export async function guardCoreRuns<K extends "approve-ci" | "cifix">(db: Db, ref: Ref, kind: K, head: string, as: string | null): Promise<Guarded<K> | Refused> {
+  const g = await guardCoreEffect(db, ref, as);
+  return "refused" in g ? g : make(ref, { kind } as Want<K>, head, g.item.as);
 }

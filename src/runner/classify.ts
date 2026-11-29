@@ -232,6 +232,8 @@ export async function classifyNew(ctx: StepContext): Promise<string> {
   const run = await classifyRun(ctx.db);
   if (!run) throw new Error("There is no classification run yet; start a classification pass first.");
   const r = await pass(ctx, run, "new");
+  // New verdicts can put idle PRs on the automatic merge rule (the item core; nothing while it is off).
+  if (r.jev || r.haiku || r.haikuAlone) await (await import("../item/auto-rule.ts")).emitAutoEligible(ctx.db, new Date().toISOString()).catch(() => 0);
   failIfUnanswered(r);
   if (!r.due && !r.haikuDue && !r.areas.due) return `Nothing to classify in run ${run}.`;
   return `Run ${run}: ${aloneNote(r)}Jev classified ${r.jev} of ${r.due} new or changed items${r.left ? ` (${r.left} left for the next job)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.${areaNote(r)}`;

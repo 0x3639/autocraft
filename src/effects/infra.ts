@@ -25,6 +25,9 @@ export function registerLayerProbe(layer: InfraLayer, probe: LayerProbe): void {
   probes.set(layer, probe);
 }
 
+/** The layers that have a health check. */
+export const probedLayers = (): InfraLayer[] => [...probes.keys()];
+
 /**
  * Whether a layer's health check passes now: the end of an infra wait. A layer with no probe passes: its wait ends by the
  * hourly re-check (and, for the workspace, a ready workspace), which tries the work again.

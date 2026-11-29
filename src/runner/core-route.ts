@@ -1,6 +1,7 @@
 // Which Task Runner claims a queued core task (design 3.1, "Where the model runs"): a person's own `do` task goes to their
-// own runner, outside its calls-at-once limit; any other task to the approver's or starter's runner first, then to a
-// runner whose user opted in for the repo and the task, never one that did not opt in. A runner takes a task only while it
+// own runner, outside its calls-at-once limit; any other task a person asked for to their runner first; then to the
+// approver's or starter's runner, then to a runner whose user opted in for the repo and the task, never one that did not
+// opt in. A runner takes a task only while it
 // has room under its user's calls-at-once limit. The same rules as the facts' runner route (src/item/facts.ts runnerRoute),
 // which says what the item waits for; this picks the login the run is bound to.
 import type { Db } from "../db/index.ts";
@@ -53,12 +54,14 @@ function room(v: RouteView, login: string): number {
  */
 export function pickRunner(v: RouteView, task: Task, row: ItemRow, o: { redMain: boolean }): { login: string; ownLane: boolean } | null {
   const repo = task.item.repo;
-  const own = task.kind === "do" ? task.requestedBy?.login ?? null : null;
-  if (own) return ready(v, own, repo) ? { login: own, ownLane: true } : null;
+  const own = task.requestedBy && task.requestedBy.login !== AUTO_RULE ? task.requestedBy.login : null;
+  if (own && task.kind === "do") return ready(v, own, repo) ? { login: own, ownLane: true } : null;
   const take = (login: string) => {
     v.held.set(lower(login), (v.held.get(lower(login)) ?? 0) + 1);
     return { login, ownLane: false };
   };
+  // What a person asked for runs on their own runner first: their request is their permission (owner, 11-24).
+  if (own && ready(v, own, repo) && room(v, own) > 0) return take(own);
   const first = firstLogin(row);
   if (first && ready(v, first, repo) && room(v, first) > 0) return take(first);
   const choice = TASK_CHOICE[task.kind];

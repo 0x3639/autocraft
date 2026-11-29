@@ -74,6 +74,9 @@ export type EffectWriters = { [K in EffectKind]?: (db: Db, effect: Extract<Effec
 /** Per kind: what a write already made for this row (found by its marker on GitHub), or null. A found result settles the row without a second write. */
 export type EffectLookups = { [K in EffectKind]?: (db: Db, effect: Extract<Effect, { kind: K }>, row: EffectRow) => Promise<unknown | null> };
 
+/** Whether the writers were installed in this process (the effects step installs the real ones once). */
+export const effectWritersInstalled = (): boolean => installed;
+
 let writers: EffectWriters = {};
 let lookups: EffectLookups = {};
 let installed = false;

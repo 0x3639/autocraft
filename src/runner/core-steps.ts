@@ -4,8 +4,10 @@
 import type { Db } from "../db/index.ts";
 import { sessionDeps as realSessionDeps, runTask, type SessionDeps } from "../task/session.ts";
 import { gate, gateDeps as realGateDeps, type GateDeps } from "../task/gate.ts";
-import { runOutbox, sendEffect, type EffectSender } from "../effects/outbox.ts";
-import { mergeAdapter, queueOf, type MergeAdapter, type MergeJob, type MergePass } from "../merge/adapter.ts";
+import { effectWritersInstalled, installEffectWriters, runOutbox, sendEffect, type EffectSender } from "../effects/outbox.ts";
+import { coreWriters } from "../effects/writers.ts";
+import { mergeAdapter, queueOf, type MergeAdapter, type MergeEvent, type MergeJob, type MergePass } from "../merge/adapter.ts";
+import { queueStatusEffects } from "../prstatus/write.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
@@ -16,9 +18,14 @@ import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
+import { HarnessFault } from "../task/session.ts";
+import { NotBuiltError } from "../item/not-built.ts";
+import { recordFault } from "./core-health.ts";
+import { emitAutoEligible } from "../item/auto-rule.ts";
+import { probedLayers, layerHealthy } from "../effects/infra.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { dueEffects } from "../data/effects/index.ts";
-import { endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
+import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadBatchRun } from "../data/merge/index.ts";
 import { saveSweepMark } from "../data/jobs/index.ts";
@@ -64,7 +71,24 @@ export async function itemStep(db: Db, now: string, _deps?: Partial<CoreDeps>, _
   if (mark !== null && mark >= now) return { did: 0 };
   const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
   await writeSetting(db, SETTINGS.coreDueAt.name, now);
-  return { did: out.filter((r) => r.changed).length };
+  return { did: out.filter((r) => r.changed).length + (await healthFlips(db, now)) };
+}
+
+/** Each probed layer's health as this process last saw it. */
+const layerSeen = new Map<string, boolean>();
+
+/** `health-changed` for each layer whose health check (src/effects/infra.ts) flipped since the last item step: an infra wait on it ends when it passes. */
+async function healthFlips(db: Db, now: string): Promise<number> {
+  let n = 0;
+  for (const layer of probedLayers()) {
+    const healthy = await layerHealthy(layer);
+    const was = layerSeen.get(layer);
+    layerSeen.set(layer, healthy);
+    if (was === undefined || was === healthy) continue;
+    await emit(db, { kind: "health-changed", layer, healthy, at: now, keys: [{ kind: "infra", ref: layer }] });
+    n++;
+  }
+  return n;
 }
 
 /** Whether a time-due re-check has work: a wait comes due after the last one's mark. */
@@ -121,6 +145,15 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   const work: { task: Task; run: TaskRun }[] = [];
   let lost = 0;
 
+  // A run whose end was written but not applied (the reducer's event was lost): its end goes to the reducer again.
+  for (const run of await endedRunsOfRunningTasks(db, o.taskId !== undefined ? { taskId: o.taskId } : undefined)) {
+    if (executing.has(run.id) || !run.end) continue;
+    const task = await loadTask(db, run.taskId);
+    if (!task) continue;
+    await emit(db, endEvent(task, run.id, run.end, run.endedAt ?? clock()));
+    lost++;
+  }
+
   for (const run of await liveRuns(db)) {
     if (executing.has(run.id) || (o.taskId !== undefined && run.taskId !== o.taskId)) continue;
     const task = await loadTask(db, run.taskId);
@@ -169,13 +202,18 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     const kind = deps?.kinds?.[task.kind] ?? KINDS[task.kind];
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
-    // runTask ends every failure itself, except a stop of its job (StoppedError) and a fault before it ran.
-    end = { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${e.message}` : e instanceof Error ? e.message : String(e) };
+    // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault, an
+    // unbuilt seam) and a fault before it ran. An own fault is listed on health, named as AutoCraft's in the run's error.
+    const message = e instanceof Error ? e.message : String(e);
+    const own = e instanceof HarnessFault || e instanceof NotBuiltError;
+    if (own) await recordFault(db, { at: clock(), taskId: task.id, kind: task.kind, item: task.item, error: message }).catch(() => {});
+    end = { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : own ? `AutoCraft's own fault, not the runner's: ${message}` : message };
   } finally {
     executing.delete(run.id);
   }
   const at = clock();
-  await endRun(db, run.id, end, { at, turns: 0, cost: 0 });
+  // The run's turns and cost were added turn by turn (noteRun).
+  await endRun(db, run.id, end, { at });
   log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.outcome}`);
   await emit(db, endEvent(task, run.id, end, at));
 }
@@ -183,7 +221,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
 /** A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
   const end: RunEnd = { end: "infra", layer: "runner", error: why };
-  if (!(await endRun(db, run.id, end, { at, turns: run.turns, cost: run.cost }))) return false;
+  if (!(await endRun(db, run.id, end, { at }))) return false;
   await emit(db, endEvent(task, run.id, end, at));
   return true;
 }
@@ -211,7 +249,7 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
       if (pickRunner(view, task, row, { redMain: row.redMain !== null })) out.set(task.id, task);
     }
   }
-  for (const run of await liveRuns(db)) {
+  for (const run of [...(await liveRuns(db)), ...(await endedRunsOfRunningTasks(db))]) {
     if (out.has(run.taskId)) continue;
     const task = await loadTask(db, run.taskId);
     if (task) out.set(task.id, task);
@@ -229,10 +267,16 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
 export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
   const clock = deps?.now ?? wall;
+  // The real sender's writers, installed once in the process that sends (src/effects/writers.ts).
+  if (!deps?.send && !effectWritersInstalled()) installEffectWriters(coreWriters());
   const send = deps?.send ?? sendEffect;
+  const log = o.log ?? (() => {});
   const woken = new Set<string>();
+  // The repos whose items an effect or a merge pass touched: their status comments are brought up to date after the pass.
+  const touchedRepos = new Set<string>();
   // A request-merge only wakes the repo's pass; its outcome never reports a refusal (design 3.6).
   const wrapped: EffectSender = async (d, row) => {
+    if (row.effect.kind !== "status-comment" && row.effect.item.number !== 0) touchedRepos.add(row.effect.item.repo);
     if (row.effect.kind !== "request-merge") return await send(d, row);
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
@@ -241,12 +285,20 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   let did = sent.sent + sent.failed + sent.retried;
   const merge = deps?.merge ?? mergeAdapter;
   const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
+  let applied = 0;
+  // Each merge event is applied as it happens: a merge-started is written before the merge call it names (I2).
+  const apply = async (e: MergeEvent) => {
+    applied++;
+    await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e });
+  };
   for (const repo of await queueRepos(db, woken)) {
-    const pass = await merge.run(db, await queueOf(db, repo), job);
+    touchedRepos.add(repo);
+    const pass = await merge.run(db, await queueOf(db, repo), job, apply);
     did += pass.events.length + pass.batches.length;
     await emitPass(db, pass, clock());
   }
-  return { did };
+  for (const repo of touchedRepos) await queueStatusEffects(db, repo, clock()).catch((e) => log(`status comments of ${repo}: ${e instanceof Error ? e.message : String(e)}`));
+  return { did: did + applied };
 }
 
 /** The repos a merge pass is due for: those `woken`, and those with a queue or an active batch. */
@@ -289,7 +341,13 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
     violations: r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })),
   });
   const log = o.log ?? (() => {});
+  // The automatic rule's new work: idle PRs that meet it now (a verdict, an opt-in, a switch or a tier changed since).
+  const eligible = await emitAutoEligible(db, now).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
+  // Status comments whose state line changed without an effect or a merge pass in the repo since.
+  for (const repo of [...(await loadTrackedRepos(db)).keys()].sort()) {
+    await queueStatusEffects(db, repo, now).catch((e) => log(`status comments of ${repo}: ${e instanceof Error ? e.message : String(e)}`));
+  }
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults` };
+  return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule` };
 }
