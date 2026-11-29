@@ -10,18 +10,19 @@ import { loadItems } from "../../data/mirror/index.ts";
 import { loadQuiet } from "../../data/security/index.ts";
 import type { Db } from "../../db/index.ts";
 import { t } from "../../i18n/index.ts";
+import { historyFor } from "../api/v2/common.ts";
 import type { User } from "../types.ts";
 
 const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
 
 /** A view as the data an agent reads: the fields every surface shows, with the open question and what a yes runs. */
-export function viewData(v: View): Record<string, unknown> {
+export function viewData(v: View, staff = false): Record<string, unknown> {
   return {
     item: refOf(v.item), kind: v.kind, state: v.label, line: v.line, delayed: v.delayed, goal: v.goal, fullReview: v.fullReview, weight: v.weight,
     people: v.people,
     question: v.question ? { id: v.question.id, kind: v.question.kind, text: v.question.text, yes: v.question.yesLine, options: v.question.options } : null,
     parts: v.parts, task: v.task, queue: v.queue, link: v.link ? refOf(v.link) : null,
-    history: v.history.slice(-10),
+    history: historyFor(v.history, staff).slice(-10),
   };
 }
 
@@ -33,7 +34,7 @@ export async function getItemV2(db: Db, user: User, item: ItemKey): Promise<{ he
   const staff = user.role === "operator" || user.role === "maintainer";
   if (!staff && (await loadQuiet(db, [ref])).has(ref)) return { header: `${ref}: ${v.label}`, data: { item: ref, kind: v.kind, state: v.label } };
   const ask = v.question ? ` ${t("{ref} waits for an answer. Show your user the recommendation; send \"yes\" with command only if they agree, or what they want instead.", { ref })}` : "";
-  return { header: `${ref}: ${v.line}${ask}`, data: viewData(v) };
+  return { header: `${ref}: ${v.line}${ask}`, data: viewData(v, staff) };
 }
 
 /** `my_items`: the open questions addressed to the user, and the user's own open items, newest first. */

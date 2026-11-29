@@ -14,8 +14,11 @@ export const stateFields = (v: View): StateFields => ({
 
 export const questionShape = (q: NonNullable<View["question"]>): QuestionShape => ({ id: q.id, kind: q.kind, text: q.text, yesRuns: q.yesRuns, yesLine: q.yesLine, options: q.options });
 
-const NO_CARD: ItemCardFacts = { title: "", author: null, url: null, githubState: "", draft: false, createdAt: null, updatedAt: null };
-export const factsOf = (card: ItemCardFacts | undefined): ItemFacts => card ?? NO_CARD;
+const NO_CARD: ItemCardFacts = { title: "", author: null, url: null, githubState: "", draft: false, createdAt: null, updatedAt: null, head: null };
+export const factsOf = (card: ItemCardFacts | undefined): ItemFacts => { const { head: _head, ...facts } = card ?? NO_CARD; return facts; };
+
+/** The head of the pull request the page shows, which the page sends back with a request; none for a veiled item. */
+export const headOf = (card: ItemCardFacts | undefined, quiet: boolean): string | null => (quiet ? null : card?.head ?? null);
 
 /** A quiet pull request is veiled for a reader without internals: no title, text or history, only the label. */
 export const veiled = (r: Reader, i: ItemKey): boolean => r.quiet.has(refOf(i));
@@ -26,3 +29,7 @@ export const veilState = <T extends StateFields>(s: T): T => ({ ...s, line: s.la
 export async function reader(db: Db, req: Req): Promise<Reader> {
   return readerOf(db, req);
 }
+
+/** History lines a reader without internals does not see: a lost task and a failed effect carry raw infrastructure error text. */
+export const historyFor = (history: View["history"], staff: boolean): View["history"] =>
+  staff ? history : history.filter((h) => h.kind !== "run-lost" && h.kind !== "effect-failed");

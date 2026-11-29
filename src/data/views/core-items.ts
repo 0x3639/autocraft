@@ -15,14 +15,15 @@ export const VIEW_LABELS: readonly ViewLabel[] = ["Not started", "Working", "Wai
 export const emptyCounts = (): Record<ViewLabel, number> => Object.fromEntries(VIEW_LABELS.map((l) => [l, 0])) as Record<ViewLabel, number>;
 
 /** The mirror's card for each item: title, author, url, state, draft, times. */
-export type ItemCardFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null };
+export type ItemCardFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null; /** The mirror head of a pull request; null for an issue. */ head: string | null };
 
 export async function loadCards(db: Db, items: ItemKey[]): Promise<Map<string, ItemCardFacts>> {
   const out = new Map<string, ItemCardFacts>();
   if (!items.length) return out;
-  const cards = await loadItems(db, items.map((i) => ({ repo: i.repo, number: i.number })), "card");
+  const keys = items.map((i) => ({ repo: i.repo, number: i.number }));
+  const [cards, prs] = await Promise.all([loadItems(db, keys, "card"), loadItems(db, keys, "pr")]);
   for (const c of cards.values()) {
-    out.set(`${c.repo}#${c.number}`, { title: c.title ?? "", author: c.author ?? null, url: c.url ?? null, githubState: String(c.state), draft: Number(c.is_draft) === 1, createdAt: c.created_at ?? null, updatedAt: c.updated_at ?? null });
+    out.set(`${c.repo}#${c.number}`, { head: c.kind === "pr" ? prs.get(`${c.repo}#${c.number}`)?.head_oid ?? null : null, title: c.title ?? "", author: c.author ?? null, url: c.url ?? null, githubState: String(c.state), draft: Number(c.is_draft) === 1, createdAt: c.created_at ?? null, updatedAt: c.updated_at ?? null });
   }
   return out;
 }

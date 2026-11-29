@@ -10,7 +10,7 @@ import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { mayRunRepo } from "../../repo-access.ts";
-import { factsOf, questionShape, reader, refOf, stateFields, veilFacts, veiled, veilState } from "./common.ts";
+import { factsOf, headOf, historyFor, questionShape, reader, refOf, stateFields, veilFacts, veiled, veilState } from "./common.ts";
 import type { ItemQuestionShape, ItemResponse, ItemRunShape, ItemTaskShape } from "./shapes.ts";
 
 const TASKS = 20;
@@ -56,9 +56,9 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   const facts = factsOf(cards.get(refOf(item)));
   return {
     item, kind: v.kind, ...(quiet ? veilFacts(facts) : facts), ...(quiet ? veilState(state) : state),
-    question: v.question && !quiet ? questionShape(v.question) : null,
+    question: v.question && !quiet ? questionShape(v.question) : null, head: headOf(cards.get(refOf(item)), quiet),
     parts: quiet ? [] : v.parts, link: v.link, tasks: quiet ? [] : taskShapes,
     questions: quiet ? [] : questions.map(questionOf),
-    history: quiet ? [] : v.history, canAct,
+    history: quiet ? [] : historyFor(v.history, r.staff), canAct,
   };
 }
