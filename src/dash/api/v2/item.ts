@@ -1,0 +1,60 @@
+// One item on the new core: view() plus the item's tasks, runs and questions. GET /api/v2/items/:repo/:n
+import { loadCards } from "../../../data/views/core-items.ts";
+import { questionsOf } from "../../../data/item/index.ts";
+import { runsOf, tasksOf } from "../../../data/task/index.ts";
+import { commandsText } from "../../../item/line.ts";
+import { view } from "../../../item/view.ts";
+import type { Question } from "../../../item/contract.ts";
+import { HttpError } from "../../server/util.ts";
+import type { Req } from "../../types.ts";
+import { needVisible } from "../visible.ts";
+import type { Db } from "../../../db/index.ts";
+import { mayRunRepo } from "../../repo-access.ts";
+import { factsOf, questionShape, reader, refOf, stateFields, veilFacts, veiled, veilState } from "./common.ts";
+import type { ItemQuestionShape, ItemResponse, ItemRunShape, ItemTaskShape } from "./shapes.ts";
+
+const TASKS = 20;
+
+const endText = (e: import("../../../task/contract.ts").RunEnd | null): string | null =>
+  !e ? null : e.end === "infra" ? e.error : e.outcome === "failed" ? e.why : null;
+
+function questionOf(q: Question): ItemQuestionShape {
+  return {
+    id: q.id, kind: q.kind, text: q.text, yesRuns: q.recommendation, yesLine: commandsText(q.recommendation), options: q.options, state: q.state, askedAt: q.askedAt,
+    answeredBy: q.answer?.by.login ?? null, answerText: q.answer?.text ?? null, withdrawnWhy: q.withdrawn?.why ?? null,
+  };
+}
+
+export async function get(db: Db, req: Req): Promise<ItemResponse> {
+  const repo = req.params.repo!;
+  const number = Number(req.params.n);
+  if (!Number.isInteger(number)) throw new HttpError(400, "not an item number");
+  await needVisible(db, req, repo);
+  const item = { repo, number };
+  const v = await view(db, item);
+  if (!v) throw new HttpError(404, `no item ${repo}#${number} on the core`);
+  const r = await reader(db, req);
+  const quiet = veiled(r, item);
+  const staff = r.staff && !quiet;
+  const [cards, tasks, questions, canAct] = await Promise.all([loadCards(db, [item]), tasksOf(db, item, { limit: TASKS }), questionsOf(db, item), mayRunRepo(req.user, repo)]);
+  const runs = await Promise.all(tasks.map((t) => runsOf(db, t.id)));
+  const taskShapes: ItemTaskShape[] = tasks.map((t, i) => ({
+    id: t.id, kind: t.kind, scope: t.scope, pushes: t.pushes, state: t.state, outcome: t.outcome, requestedBy: t.requestedBy?.login ?? null, createdAt: t.createdAt,
+    endedAt: t.endedAt, tries: t.tries, infraFailures: t.infraFailures, notBefore: t.notBefore,
+    summary: staff ? t.result?.summary ?? null : null, instruction: staff ? t.instruction : null,
+    runs: (runs[i] ?? []).map((run): ItemRunShape => ({
+      id: run.id, try: run.try, runner: run.runner?.login ?? null, claimedAt: run.claimedAt, endedAt: run.endedAt, end: run.end?.end ?? null,
+      outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost,
+      error: staff ? endText(run.end) : null,
+    })),
+  }));
+  const state = stateFields(v);
+  const facts = factsOf(cards.get(refOf(item)));
+  return {
+    item, kind: v.kind, ...(quiet ? veilFacts(facts) : facts), ...(quiet ? veilState(state) : state),
+    question: v.question && !quiet ? questionShape(v.question) : null,
+    parts: quiet ? [] : v.parts, link: v.link, tasks: quiet ? [] : taskShapes,
+    questions: quiet ? [] : questions.map(questionOf),
+    history: quiet ? [] : v.history, canAct,
+  };
+}
