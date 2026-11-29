@@ -126,7 +126,8 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
  * with no accepted verdict.
  */
 export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  if (outcome === "nothing-to-do") return true;
+  // A nothing-to-do that marked parts fixed (a fix that found them made) moved the item on.
+  if (outcome === "nothing-to-do") return !result?.fixedParts?.length;
   if (outcome !== "replied") return false;
   if (task.pushes) return true;
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
@@ -157,9 +158,10 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
-    if (t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], parse<TaskResult | null>(t.result as string | null, null))) e.work += 1;
+    const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], parse<TaskResult | null>(t.result as string | null, null));
+    if (stalled) e.work += 1;
     e.infra += Number(t.infra_failures);
-    if (t.state === "done") e.nothingToDo = t.outcome === "nothing-to-do";
+    if (t.state === "done") e.nothingToDo = stalled && t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
   }
   for (const r of runRows) {

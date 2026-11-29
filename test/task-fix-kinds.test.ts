@@ -39,6 +39,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
   const next = (f: Facts): Next => {
     const q = live().find((t) => t.kind === kind);
     if (q?.state === "running") return { type: "done", state: "working", why: "runs" };
+    if (kind === "fix" && !f.row.parts.some((p) => p.state === "planned")) return { type: "done", state: "working", why: "nothing planned" };
     return { type: "start-task", task: { ...spec(), ...(q && { taskId: q.id }) }, hold: { kind: "runner", ref: "login:mira", since: f.now, detail: { task: kind } }, why: "the trigger holds" };
   };
   const deps: Partial<ReduceDeps> = {
@@ -139,7 +140,7 @@ async function nothingTwice(db: Parameters<typeof runTask>[0], kind: KindModule,
   return { ends, w };
 }
 
-test("fix: a push marks the trigger's parts; nothing to do while the parts stay planned asks after the second try", async () => {
+test("fix: a push marks the trigger's parts; a fix that finds them already made marks them at this head and asks nothing", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   try {
@@ -156,11 +157,21 @@ test("fix: a push marks the trigger's parts; nothing to do while the parts stay 
     assert.equal(w.s.row.parts.find((p) => p.n === 2)!.state, "fixed");
     assert.equal(w.s.row.parts.find((p) => p.n === 1)!.state, "listed");
 
-    const { ends, w: w2 } = await nothingTwice(db, fixKind, { parts: [2] }, { outcome: "nothing-to-do", summary: "Already checked" });
-    assert.ok(ends.every((e) => e.end === "outcome" && e.outcome === "nothing-to-do"));
-    assert.equal(w2.s.asked.length, 1);
-    assert.equal(w2.s.asked[0]!.kind, "failed-twice");
-    assert.equal([...w2.s.tasks.values()].filter((x) => x.state === "queued").length, 0, "no third task starts");
+    const w2 = world("fix", { parts: [2] });
+    const quiet = sessionDeps([{ outcome: "nothing-to-do", summary: "decode_rows already returns early on an empty image" }], [], []);
+    const nothing = await runAndReduce(db, w2, fixKind, w2.add(w2.spec(), T0), 1, quiet);
+    assert.equal(nothing.end === "outcome" && nothing.outcome, "nothing-to-do");
+    const part = w2.s.row.parts.find((p) => p.n === 2)!;
+    assert.equal(part.state, "fixed");
+    assert.equal(part.fixedAt, HEAD, "marked at the head the session read");
+    assert.equal(w2.s.row.parts.find((p) => p.n === 1)!.state, "listed");
+    assert.equal(w2.s.asked.length, 0);
+    assert.equal([...w2.s.tasks.values()].filter((x) => x.state === "queued").length, 0, "no second fix starts");
+
+    // A reply in words did not do the work: the part stays planned, and the second such run asks.
+    const { w: w3 } = await nothingTwice(db, fixKind, { parts: [2] }, { outcome: "replied", summary: "Which rows?", reply: "Which rows?" });
+    assert.equal(w3.s.row.parts.find((p) => p.n === 2)!.state, "planned");
+    assert.equal(w3.s.asked[0]?.kind, "failed-twice");
   } finally {
     await t.close();
   }

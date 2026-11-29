@@ -361,9 +361,13 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       }
       break;
     }
-    case "nothing-to-do":
+    case "nothing-to-do": {
       done("nothing-to-do", result);
+      // A fix that found its parts already made at this head marks them fixed there, as a push would.
+      const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
+      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
       break;
+    }
     case "needs-decision": {
       done("needs-decision", result);
       addFindings(row, task, result);
