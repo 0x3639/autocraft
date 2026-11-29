@@ -9,20 +9,20 @@ import * as control from "../control/index.ts";
 import * as intake from "../intake/index.ts";
 import * as jobs from "../jobs/index.ts";
 import * as mirror from "../mirror/index.ts";
-import * as planner from "../planner/index.ts";
 import * as runners from "../runners/index.ts";
 import * as security from "../security/index.ts";
 import type { RunnerHealth } from "../runners/types.ts";
 import type { HealthThresholds } from "../runners/views.ts";
 import type { EndpointStatus } from "../build/types.ts";
 import type { DeadlineStop, StepRun } from "../jobs/types.ts";
-import type { Liveness } from "../planner/types.ts";
 import type { RepoErrorRow, SyncRunRow, SyncState } from "../mirror/types.ts";
 import type { TrackedRepo, TripRow } from "../control/types.ts";
 
 export type HealthEnv = { id: string; label: string; kind: string; last_seen_at: string | null; created_at: string; health: string | null; health_at: string | null };
 export type LeaderFacts = { role: string; status: { leader: { at: string; since: string } | null; standbys: number; unwatched: boolean } | null };
 export type RemovalRow = { at: string; target: string | null; details: string | null };
+/** A waiting item's wait as item_state stores it (src/data/item). */
+export type CoreWait = { repo: string; number: number; kind: string; ref: string | null; since: string; until: string | null; detail: string | null };
 export type TakerRow = { id: number; login: string; role: string; slots: string | null; readiness: string | null; until: string | null; models: string | null; reported_at: number | string | null; cooled: boolean };
 
 export type HealthFacts = {
@@ -31,10 +31,6 @@ export type HealthFacts = {
   tickFailure: { since: string; state: "warn" | "fail"; error: string } | null;
   /** The runner's job cap and its parts as JSON (src/runner/capacity.ts JobCapacity), as it stored them last. */
   jobCapacity: string | null;
-  /** Live workflows whose check keeps failing (src/workflow/advance.ts), as the runner stored them last. */
-  workflowFailures: jobs.WorkflowFailure[];
-  /** The live workflows and merge batches the stall guard found stalled (src/workflow/stall-guard.ts). */
-  stalls: jobs.StallRecord[];
   leaders: LeaderFacts[];
   endpoint: EndpointStatus | null;
   envs: HealthEnv[];
@@ -49,9 +45,8 @@ export type HealthFacts = {
   repoErrors: RepoErrorRow[];
   deadlines: DeadlineStop[];
   stepRuns: StepRun[];
-  liveness: Liveness | null;
-  /** The item states derived in shadow (planner.loadStatusHealth): faults and rows past their deadline. */
-  itemStatus: Awaited<ReturnType<typeof planner.loadStatusHealth>>;
+  /** The item core: whether it is on (setting core_v2), its last sweep, and every waiting item's wait. */
+  core: { on: boolean; sweep: jobs.SweepMark | null; waits: CoreWait[] };
   userTokens: { login: string; updated_at: string }[];
   removals: { ack: string | null; rows: RemovalRow[] };
   unboundLogins: number;
@@ -90,8 +85,8 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const q = queryDb(db);
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
-  const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns, liveness,
-    userTokens, ack, removalRows, trip, held, runner, takers, leaders, itemStatus, freshness] = await db.together(() => Promise.all([
+  const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
+    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits, freshness] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
     q.all(q.k.selectFrom("build_envs").select(["id", "label", "kind", "last_seen_at", "created_at", "health", "health_at"]).where("enabled", "=", 1).orderBy("id")),
@@ -106,7 +101,6 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     mirror.loadRepoErrors(db),
     jobs.loadDeadlineStops(db),
     jobs.loadStepRuns(db, { requestedBy: "pipeline", sinceDays: o.stepDays, window: o.stepWindow, last: o.stepLast, nowMs }),
-    planner.loadLiveness(db),
     q.all(q.k.selectFrom("user_tokens").innerJoin("access", "access.login", "user_tokens.login")
       .select(["user_tokens.login", "user_tokens.updated_at"]).where("user_tokens.status", "=", "refresh-failed")
       .where("access.role", "in", ["operator", "maintainer"]).orderBy("user_tokens.updated_at")),
@@ -117,17 +111,20 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     runners.loadRunnerHealth(db, nowMs, o.thresholds),
     o.discord ? loadTakerRows(db, nowMs) : Promise.resolve(null),
     Promise.all(LEADER_ROLES.map(async (role): Promise<LeaderFacts> => ({ role, status: await leaderStatus(db, role, o.leaderStaleMs, nowMs) }))),
-    planner.loadStatusHealth(db, new Date(nowMs).toISOString()),
+    control.readConfig(db, [control.SETTINGS.coreV2.name]),
+    q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind as kind", "wait_ref as ref", "wait_since as since", "wait_until as until", "wait_detail as detail"])
+      .where("state", "=", "waiting").where("wait_kind", "is not", null).orderBy("wait_since")),
     q.all(q.k.selectFrom("audit").select(["target", "details", "at"]).where("action", "=", "merge-freshness").where("at", ">=", new Date(nowMs - FRESHNESS_WINDOW_MS).toISOString())),
   ]));
   // Reading the unbound logins costs a scan, so it waits for an error that could make it matter.
   const unbound = syncState.author_ids_error ? new Set((await mirror.loadUnboundLoginPrs(db)).map((r) => r.login)).size : 0;
   const ackAt = ack?.at ?? null;
   return {
-    heartbeat: lanes.get("mark|heartbeat|")?.value ?? null, tickFailure: failureOf(lanes.get("mark|tick_failure|")?.value), jobCapacity: lanes.get("mark|job_capacity|")?.value ?? null, workflowFailures: jobs.workflowFailuresOf(lanes.get(`mark|${jobs.WORKFLOW_FAILURES_MARK}|`)?.value), stalls: jobs.stallsOf(lanes.get(`mark|${jobs.STALLS_MARK}|`)?.value),
+    heartbeat: lanes.get("mark|heartbeat|")?.value ?? null, tickFailure: failureOf(lanes.get("mark|tick_failure|")?.value), jobCapacity: lanes.get("mark|job_capacity|")?.value ?? null,
     leaders, endpoint, envs: envs as HealthEnv[],
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
-    syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns, liveness, itemStatus,
+    syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
+    core: { on: coreCfg.coreV2, sweep: jobs.sweepMarkOf(lanes.get(`mark|${jobs.CORE_SWEEP_MARK}|`)?.value), waits: coreWaits.map((w) => ({ ...w, number: Number(w.number) }) as CoreWait) },
     userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers, freshness,
   };
 }

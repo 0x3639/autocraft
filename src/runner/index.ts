@@ -1,7 +1,6 @@
 // autocraft-server runner serve | exec | enqueue | jobs | cancel | steps; autocraft-server pipeline on | off | status | limit
 import { readSecrets } from "../dash/server/config.ts";
-import { resumeStage, saveSettings, TripError } from "../data/control/index.ts";
-import { loadPassReport } from "../data/planner/index.ts";
+import { resumeStage, TripError } from "../data/control/index.ts";
 import { DEFAULT_WORKER_LISTEN, startWorkerServer } from "../build/worker-api.ts";
 import { startPodLauncher } from "../build/launcher.ts";
 import { acquireLock } from "../mirror.ts";
@@ -11,17 +10,14 @@ import { linkRepeatedFindings } from "../security/scan.ts";
 import { autoFixConfirmed } from "../security/actions.ts";
 import { execJob } from "./exec.ts";
 import { exitCodeOf } from "./lifecycle.ts";
-import { DEFAULT_PER_DAY, isDraining, isEnabled, LimitError, pipelineState, resetLimitCount, setEnabled, setLimit } from "./autopilot.ts";
+import { isDraining, isEnabled, LimitError, pipelineState, resetLimitCount, setEnabled, setLimit } from "./autopilot.ts";
 import { enqueue, JobError, listJobs, requestCancel } from "./jobs.ts";
-import { MIN_INTERVAL_KEY, reviewMinInterval, setReviewMinInterval } from "../review/gate.ts";
 import { PICK_MINUTES_KEY, pickMinutes, setPickMinutes } from "../remote/picks.ts";
-import { fixSessionsSetting, fixSessionsText, setFixSessions } from "../fixsession/switch.ts";
 import { ParallelError, setStepParallel, stepParallelSetting } from "./concurrency.ts";
 import { DEFAULT_MAX_JOBS, JOB_CAPACITY_MARK, Runner, runnerLockPath } from "./runner.ts";
 import { capacityOf, capacityText } from "./capacity.ts";
 import { loadLaneState } from "../data/jobs/index.ts";
 import { loadSteps } from "./steps.ts";
-import { dropPlanChanges } from "../db/sqlite-backfill.ts";
 import { dbReady, startHealthServer } from "../health.ts";
 import { envVar } from "../env.ts";
 import { startDiscord } from "../discord/index.ts";
@@ -29,11 +25,6 @@ import { closeDb, openDb, setDbRole } from "../db/open.ts";
 import { elect, LOST_LEADER_EXIT } from "../db/leader.ts";
 import { assertFence, FencedError, isFenced, setFence } from "../db/fence.ts";
 import { dropRetired } from "../db/retired.ts";
-import { holdsToItems } from "../db/holds-to-items.ts";
-import { resumeRetiredStops } from "../workflow/retired-stops.ts";
-import { releaseInfraStops } from "../data/changes/index.ts";
-import { reviewTooLargeAgain } from "../review/too-large.ts";
-import { switchOver } from "../db/switch-over.ts";
 import { inClusterApi } from "../build/kube-api.ts";
 import { workerEndpointFromEnv, WorkerEndpointPublisher } from "../build/worker-endpoint.ts";
 import { keepSnapshot } from "../itemtools/keeper.ts";
@@ -109,19 +100,9 @@ async function serve(): Promise<void> {
 
   // The switch may take a while: the probes answer meanwhile. What fails here stops the runner, and the next start completes it.
   standbyProbes ??= startHealthServer(workerListen, async () => false, state).catch((e: Error) => (console.error(`runner: startup probes not started: ${e.message}`), null));
-  stalls.step("the workflow switch-over");
-  await switchOver(db, { perDay: DEFAULT_PER_DAY, log: (l) => console.log(`runner: ${l}`) });
   stalls.step("the startup clean-ups");
   const gone = await dropRetired(db);
   if (gone.length) console.log(`runner: dropped ${gone.join(", ")}`);
-  const held = await holdsToItems(db);
-  if (held) console.log(`runner: ${held} merge holds of an earlier release became held items`);
-  const released = await releaseInfraStops(db);
-  if (released) console.log(`runner: released ${released} fix-up, conflict merge or CI fix stops on the infrastructure, to run once more`);
-  const resumed = await resumeRetiredStops(db);
-  if (resumed.length) console.log(`runner: resumed ${resumed.join(", ")}, stopped by an earlier release at a stop that no longer stops an approved merge`);
-  const large = await reviewTooLargeAgain(db);
-  if (large.length) console.log(`runner: ${large.join(", ")} reviewed again: their too-large holds were made under a smaller diff size cap`);
   const linked = await linkRepeatedFindings(db);
   if (linked) console.log(`runner: linked ${linked} security findings to the earlier findings they repeat`);
   const fixes = await autoFixConfirmed(db);
@@ -274,39 +255,14 @@ export const commands = {
       await f(args.slice(1));
     },
   },
-  "plan-log": {
-    summary: "the incremental planner's change log: status | shadow on|off (compare every incremental pass with a full load) | drop (before a rollback to a release without it)",
-    run: async (args: string[]) => await planLog(args),
-  },
 };
-
-async function planLog(args: string[]): Promise<void> {
-  const db = await openDb();
-  if (args[0] === "status") {
-    const r = await loadPassReport(db);
-    console.log(JSON.stringify({ logged: r.logged, passes: r.passes, fullCauses: r.fullCauses, shadowDiffs: r.shadowDiffs }, null, 2));
-    return;
-  }
-  if (args[0] === "shadow" && (args[1] === "on" || args[1] === "off")) {
-    await saveSettings(db, [{ key: "plan_shadow", value: args[1] }], "cli");
-    console.log(`plan shadow ${args[1]}`);
-    return;
-  }
-  if (args[0] === "drop") {
-    console.log(`dropped ${await dropPlanChanges(db)} triggers and the change log; the next connect migrates the schema`);
-    return;
-  }
-  die("usage: autocraft-server plan-log status | shadow on|off | drop");
-}
 
 const PIPELINE_USAGE = `usage: autocraft-server pipeline on [--if-draining] | off | drain | status
        autocraft-server pipeline limit <step> --per-day <N|none>
        autocraft-server pipeline limit reset <step>|--all
        autocraft-server pipeline parallel [<N|none>]
-       autocraft-server pipeline review-interval [<minutes>]
        autocraft-server pipeline pick-minutes [<minutes>]
-       autocraft-server pipeline fix-sessions [<step,...>|none] [--repos <repo,...>|all]
-       autocraft-server pipeline resume <fixup|cifix|implement|merge>[:<repo>] | outside-surge`;
+       autocraft-server pipeline resume <stage>[:<repo>] | outside-surge`;
 
 // Recorded as `cli`: only someone with a shell on the host can run this.
 async function pipeline(args: string[]): Promise<void> {
@@ -333,15 +289,6 @@ async function pipeline(args: string[]): Promise<void> {
     }
     console.log(`step_parallel ${await stepParallelSetting(db)}`);
     return;
-  } else if (sub === "review-interval") {
-    if (rest.length > 1) die(PIPELINE_USAGE);
-    try {
-      if (rest[0] !== undefined) await setReviewMinInterval(db, rest[0], "cli");
-    } catch (e) {
-      die((e as Error).message);
-    }
-    console.log(`${MIN_INTERVAL_KEY} ${await reviewMinInterval(db)}`);
-    return;
   } else if (sub === "pick-minutes") {
     if (rest.length > 1) die(PIPELINE_USAGE);
     try {
@@ -350,23 +297,6 @@ async function pipeline(args: string[]): Promise<void> {
       die((e as Error).message);
     }
     console.log(`${PICK_MINUTES_KEY} ${await pickMinutes(db)}`);
-    return;
-  } else if (sub === "fix-sessions") {
-    const at = rest.indexOf("--repos");
-    const stepsArg = at === 0 ? undefined : rest[0];
-    const reposArg = at >= 0 ? rest[at + 1] : undefined;
-    if (rest.length > (stepsArg === undefined ? 0 : 1) + (at >= 0 ? 2 : 0) || (at >= 0 && !reposArg)) die(PIPELINE_USAGE);
-    try {
-      let s = await fixSessionsSetting(db);
-      if (stepsArg !== undefined || reposArg !== undefined) {
-        const steps = stepsArg === undefined ? s.steps : stepsArg === "none" ? [] : stepsArg.split(",").map((x) => x.trim()).filter(Boolean);
-        const repos = reposArg === undefined ? s.repos : reposArg === "all" ? null : reposArg.split(",").map((x) => x.trim()).filter(Boolean);
-        s = await setFixSessions(db, { steps, repos }, "cli");
-      }
-      console.log(fixSessionsText(s));
-    } catch (e) {
-      die((e as Error).message);
-    }
     return;
   } else if (sub === "resume") {
     if (rest.length !== 1) die(PIPELINE_USAGE);

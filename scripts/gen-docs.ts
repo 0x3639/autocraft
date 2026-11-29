@@ -1,9 +1,10 @@
 // Renders the blocks of docs/pipeline.md and README.md that come from the stage registry
-// (src/stages/registry.ts). `node scripts/gen-docs.ts` writes them; `--check` exits 1 when a
+// (src/stages/registry.ts) and the item core's wait table (src/item/contract.ts). `node scripts/gen-docs.ts` writes them; `--check` exits 1 when a
 // committed block differs. Each block sits between `<!-- stages:begin NAME ... -->` and
 // `<!-- stages:end NAME -->`.
 import { readFileSync, writeFileSync } from "node:fs";
-import { GLOBAL_WAITS, stagesInOrder, type StageDef } from "../src/stages/registry.ts";
+import { stagesInOrder, type StageDef } from "../src/stages/registry.ts";
+import { WAIT_KINDS, WAIT_TABLE, type WaitBound } from "../src/item/contract.ts";
 
 export type Target = { file: string; blocks: Record<string, () => string> };
 
@@ -41,9 +42,21 @@ function limitsTable(): string {
   return table(["Step", "Default limit (new database)", "Step", "Default limit (new database)"], rows);
 }
 
+/** A wait kind's bound before the row reads Delayed, in words. */
+function bound(b: WaitBound): string {
+  if (b === null) return "none";
+  if (b === "ci-median-x2") return "2 × the repo's median CI time";
+  if (b === "follows-item") return "that item's bound";
+  if (b === "until") return "its time";
+  if (b === 0) return "at once";
+  return b % 3_600_000 === 0 ? `${b / 3_600_000} h` : `${b / 60_000} min`;
+}
+
 function waits(): string {
-  const all = [...stagesInOrder().flatMap((s) => s.waits), ...GLOBAL_WAITS];
-  return table(["Wait", "Why", "How long", "Shows as"], all.map((w) => [w.name, w.why, w.howLong, w.showsAs]));
+  return table(["Wait", "The item waits for", "Ends on", "Re-checked on", "Delayed after"], WAIT_KINDS.map((k) => {
+    const w = WAIT_TABLE[k];
+    return [`\`${k}\``, w.waitsFor, w.endsOn, w.recheck, bound(w.delayedAfter)];
+  }));
 }
 
 function stageTable(): string {

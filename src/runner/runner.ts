@@ -4,9 +4,6 @@
 // stops jobs whose cancel was requested, runs the autopilot (queues jobs while the
 // pipeline switch is on) and puts jobs that a stop or an earlier runner left
 // unfinished back in the queue to resume (src/runner/resuming.ts).
-import { recheckDelayMs } from "../core/backoff.ts";
-import { advanceWorkflows, type FailedCheck } from "../workflow/advance.ts";
-import { endGoneCloses } from "../act/gone.ts";
 import { copyLogs, JobLogCopy, pruneJobLogs } from "./job-log.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, statSync, closeSync, mkdirSync, openSync, readFileSync, utimesSync } from "node:fs";
@@ -14,20 +11,17 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dbEnv, dbLockName, dbTarget } from "../db/open.ts";
-import { advancePreapprovals, preapprovalInputs } from "../preapproval/index.ts";
 import { scheduleCore } from "./core-schedule.ts";
-import { applyProposals, AUTOPILOT_USER, isEnabled, KEY_ENABLED, loadPlanDue, planDue, type Detected } from "./autopilot.ts";
-import { guardPass, type GuardState } from "../workflow/stall-guard.ts";
+import { applyProposals, AUTOPILOT_USER, failureDelayMs, isEnabled, KEY_ENABLED, loadPlanDue, planDue, type Detected } from "./autopilot.ts";
 import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
 import { loadStaleTasks } from "../data/build/index.ts";
 import { freshConfig } from "../data/control/index.ts";
 import { pruneBench } from "../nightly/index.ts";
-import { prunePlanHistory } from "../core/plan-cache.ts";
 import { drainCommands, pruneCommands } from "../github/commands.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
-import { JOB_KEEP_MS, now, pruneJobs, scrub } from "./jobs.ts";
+import { now, pruneJobs, scrub } from "./jobs.ts";
 import { endJob, recoverJobs } from "./lifecycle.ts";
 import { advanceSecurityFixes, autoFixConfirmed, loadSecurityFixWork } from "../security/actions.ts";
 import { advanceScanTests, loadScanTestWork } from "../security/scantest.ts";
@@ -39,16 +33,13 @@ import { queueRoomPass } from "../agents/call.ts";
 import { TRY_STEP } from "../build/workspace-session.ts";
 import { pruneWorkspaceImages } from "../build/workspace-relay.ts";
 import { noTakerFor } from "../remote/takers.ts";
-import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, SESSION_VARIANT_STEPS, stepDeadlineMin, stepNoProgressMin, type StepVariant } from "./deadlines.ts";
-import { fixSessionsOn } from "../fixsession/switch.ts";
+import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin } from "./deadlines.ts";
 import { envVar } from "../env.ts";
-import { anyRepinDue } from "../repin/due.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
 import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } from "./capacity.ts";
 import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
-import { hasCommandWork, linkWorkflows } from "../data/workflow/index.ts";
 import { exclusive } from "../async-seq.ts";
 import { refreshReadIdentity } from "../github/read.ts";
 import type { Db } from "../db/index.ts";
@@ -68,8 +59,6 @@ export const TICK_FAILURE_MARK = "tick_failure";
 export const WEBHOOK_DRAIN_MS = 5_000;
 /** How often the runner checks for a repo due for its daily reconcile. */
 export const RECONCILE_CHECK_MS = 5 * 60_000;
-/** How often the runner sweeps GitHub questions whose answer was lost. */
-const ASKED_SWEEP_MS = 60_000;
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 
 /**
@@ -98,9 +87,9 @@ export type RunnerOptions = {
   /** The planner's detection pass (default: a worker thread on its own connection to `dbTarget`). Tests pass a fake. */
   detect?: (nowMs: number) => Promise<Detected>;
   /** Longest run of a job of a step in minutes, given the job's `limit` param (default: stepDeadlineMin). Tests pass a short one. */
-  maxMin?: (step: string, items?: number, variant?: StepVariant) => number;
+  maxMin?: (step: string, items?: number) => number;
   /** Minutes a job may show no progress, by step (default: stepNoProgressMin). */
-  noProgressMin?: (step: string, variant?: StepVariant) => number;
+  noProgressMin?: (step: string) => number;
   /** How long past its deadline a job may finish its current item before the runner stops its process (default 10 minutes). */
   graceMs?: number;
 };
@@ -161,12 +150,8 @@ export class Runner {
   private stopping = false;
   private webhookAt = 0;
   private webhooking: Promise<void> | null = null;
-  /** The autorepin drain (src/repin), apart from the webhook pass so its git work never delays re-reads and comment commands. */
-  private repinning: Promise<void> | null = null;
   private webhookClient: import("../mirror.ts").Client | null = null;
   private reconcileAt = 0;
-  private askedSweepAt = 0;
-  private askedSweeping: Promise<void> | null = null;
   private reconciling: Promise<void> | null = null;
   private reconcileClient: import("../mirror.ts").Client | null = null;
   private planning: Promise<void> | null = null;
@@ -179,22 +164,14 @@ export class Runner {
   /** The job cap startJobs keeps (src/runner/capacity.ts), when it was read, and the text last stored in the mark. */
   private capacity: { at: number; c: JobCapacity } | null = null;
   private storedCapacity = "";
-  /** What the last pre-approval pass read (preapprovalInputs) and the earliest time its answer changes with the clock alone. */
-  private preapprovalMark: { sig: string; wakeAt: number } | null = null;
-  /** The workflows whose check failed when it last ran, kept between the passes of advanceWorkflows. */
-  private readonly failedWorkflows = new Map<number, FailedCheck>();
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
-  /** The stall guard's entries between planner passes (src/workflow/stall-guard.ts); undefined until its first pass. */
-  private stallGuard: GuardState | undefined;
-  /** The stall guard wrote a re-plan: the planner passes again at once. */
-  private replanDue = false;
   private readonly planThread: OffThread;
   private readonly o: Required<Omit<RunnerOptions, "db" | "lockFile" | "detect" | "maxMin" | "graceMs" | "noProgressMin">> & { lockFile: string | null };
   private readonly detect: (nowMs: number) => Promise<Detected>;
-  private readonly maxMin: (step: string, items?: number, variant?: StepVariant) => number;
+  private readonly maxMin: (step: string, items?: number) => number;
   private readonly graceMs: number;
-  private readonly noProgressMin: (step: string, variant?: StepVariant) => number;
+  private readonly noProgressMin: (step: string) => number;
 
   constructor(opts: RunnerOptions) {
     this.db = opts.db;
@@ -286,13 +263,12 @@ export class Runner {
     } catch (e) { this.fault("build tasks", e); }
     try {
       const hooks = wave ? wave.webhooks : read.webhooksDue ? await this.webhookWork() : null;
-      if (hooks) {
+      if (hooks !== null) {
         this.passed("webhooks");
-        this.webhookTick(...hooks);
+        this.webhookTick(hooks);
       }
     } catch (e) { this.fault("webhooks", e); }
     this.reconcileTick();
-    this.askedSweepTick();
     await this.pruneTick();
     this.workerUpdateTick();
     await this.autopilot(read);
@@ -351,9 +327,9 @@ export class Runner {
     }
   }
 
-  /** Commands in comments, autorepins whose pull request was merged or closed or whose lockfile task ended (src/repin), webhook re-reads. */
-  private async webhookWork(): Promise<[boolean, boolean, boolean]> {
-    return await Promise.all([hasCommandWork(this.db), anyRepinDue(this.db), hasSyncRequests(this.db)]);
+  /** Webhook re-reads are due. */
+  private async webhookWork(): Promise<boolean> {
+    return await hasSyncRequests(this.db);
   }
 
   /** What startJobs reads: the jobs, the switch and the cap, and (when jobs waited at the last tick, so some likely wait now) the model queue's room. */
@@ -365,31 +341,23 @@ export class Runner {
     return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room };
   }
 
-  /** Reads the items GitHub App webhooks named again from GitHub, off the tick, while no sync run holds its lock. The poll covers any that fail. */
-  private webhookTick(commands: boolean, repinDue: boolean, requests: boolean): void {
-    const repins = !this.repinning && repinDue;
-    if (!commands && !repins && !requests) return;
+  /**
+   * Reads the items GitHub App webhooks named again from GitHub, then carries out the commands in comments (each drain reads its
+   * own rows and stops at once when none wait), off the tick, while no sync run holds its lock. The poll covers any that fail.
+   */
+  private webhookTick(requests: boolean): void {
     this.webhooking = (async () => {
       const { lockHeld, lockPath, fullLockPath, Client, SYNC_RESERVE } = await import("../mirror.ts");
       if (lockHeld(lockPath()) || lockHeld(fullLockPath())) return;
       const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
-      const { drainSyncRequests } = await import("../github/webhooks.ts");
-      const n = await drainSyncRequests(this.db, c, { limit: 10, log: this.o.log });
-      if (n) this.o.log(`webhooks: read ${n} items again`);
-      // Commands in comments (`@<app> merge queue`) after the re-reads, so the item is read at its current head.
-      if (commands) {
-        const k = await drainCommands(this.db, { querier: c, log: this.o.log });
-        if (k) this.o.log(`webhooks: carried out ${k} commands from comments`);
+      if (requests) {
+        const { drainSyncRequests } = await import("../github/webhooks.ts");
+        const n = await drainSyncRequests(this.db, c, { limit: 10, log: this.o.log });
+        if (n) this.o.log(`webhooks: read ${n} items again`);
       }
-      // Started after the commands, so an autorepin set on a pull request that is already merged starts in this pass, and not
-      // waited for: the next pass's re-reads and commands do not wait on its git work.
-      if ((repins || commands) && !this.repinning) {
-        this.repinning = (async () => {
-          const { drainRepins } = await import("../repin/index.ts");
-          const k = await drainRepins(this.db, { querier: c, log: this.o.log });
-          if (k) this.o.log(`autorepin: ${k} ended`);
-        })().catch((e) => this.o.log(`autorepin: ${(e as Error).message}`)).finally(() => (this.repinning = null));
-      }
+      // Commands in comments after the re-reads, so the item is read at its current head.
+      const k = await drainCommands(this.db, { querier: c, log: this.o.log });
+      if (k) this.o.log(`webhooks: carried out ${k} commands from comments`);
     })().catch((e) => this.o.log(`webhooks: ${(e as Error).message}`)).finally(() => (this.webhooking = null));
   }
 
@@ -409,21 +377,6 @@ export class Runner {
       c.resetAt = null;
     }
     return c;
-  }
-
-  /**
-   * GitHub questions whose turn ended LOST_ANSWER_MS ago without their answer settled get the pointer (src/conversations/ask.ts),
-   * off the tick, at most once a minute. An `asked` command is no command work, so this does not wait for the comment drain; the rows
-   * it settles are, and the drain posts them.
-   */
-  private askedSweepTick(): void {
-    if (this.askedSweeping || Date.now() - this.askedSweepAt < ASKED_SWEEP_MS) return;
-    this.askedSweepAt = Date.now();
-    this.askedSweeping = (async () => {
-      const { sweepAskedCommands } = await import("../conversations/ask.ts");
-      const k = await sweepAskedCommands(this.db);
-      if (k) this.o.log(`github commands: ${k} questions whose answer was lost get the pointer to the item's chat`);
-    })().catch((e) => this.o.log(`github commands: asked sweep: ${(e as Error).message}`)).finally(() => (this.askedSweeping = null));
   }
 
   /**
@@ -455,7 +408,7 @@ export class Runner {
       try {
         // Detection read the database a moment ago; the switch may have been turned off since.
         if (await isEnabled(this.db)) {
-          await applyProposals(this.db, found.proposals, { log: this.o.log, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}), ...(found.obsolete ? { obsolete: found.obsolete } : {}), ...(found.inline ? { inline: found.inline } : {}) });
+          await applyProposals(this.db, found.proposals, { log: this.o.log, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}) });
           // A private fix that a switch-off cancelled is queued again once the pipeline is on.
           const fixes = await autoFixConfirmed(this.db);
           if (fixes) this.o.log(`autopilot: started the private fix of ${fixes} confirmed security findings`);
@@ -463,16 +416,6 @@ export class Runner {
         this.planRetry = null;
         this.passed("autopilot");
       } catch (e) { this.planFault("autopilot", e); }
-      // With the switch off nothing is expected to move, so nothing counts as stalled.
-      if (found.stalls) {
-        try {
-          const on = await isEnabled(this.db);
-          const g = await guardPass(this.db, this.stallGuard, on ? found.stalls : { at: found.stalls.at, idle: [] }, this.o.log);
-          this.stallGuard = g.state;
-          if (g.replan) this.replanDue = true;
-          this.passed("stall guard");
-        } catch (e) { this.fault("stall guard", e); }
-      }
     }
     // What a part reads while nothing wrote since the wave.
     const wave = (): TickReads["wave"] => (read.stale ? null : read.wave);
@@ -493,14 +436,11 @@ export class Runner {
       }
       this.passed("security scan tests");
     } catch (e) { this.fault("security scan tests", e); }
-    // Pre-approved merges move on rows other steps wrote; they are read here, not on a timer of their own.
-    try { await this.preapprovals(read); } catch (e) { this.fault("preapprovals", e); }
     if (this.planning) return;
     try {
       const due = await planDue(this.db, read.at, wave()?.plan ?? undefined);
       this.passed("planner reads");
-      if (!due && !this.replanDue && (!this.planRetry || read.at < this.planRetry.at)) return;
-      this.replanDue = false;
+      if (!due && (!this.planRetry || read.at < this.planRetry.at)) return;
     } catch (e) {
       this.fault("planner reads", e);
       return;
@@ -514,54 +454,8 @@ export class Runner {
   private planFault(part: "planner" | "autopilot", e: unknown): void {
     this.fault(part, e);
     const times = (this.planRetry?.times ?? 0) + 1;
-    this.planRetry = { times, at: Date.now() + recheckDelayMs(times) };
-  }
-
-  /**
-   * The pre-approval pass, when what it reads changed since the last one (read before it runs, so its own moves make the next tick run it
-   * again) or a time it was told about has come, also one told after the pass ended (a permission read's answer). A pass that failed in any
-   * part runs again on the next tick; a workflow whose check keeps failing is checked again after a backoff.
-   */
-  private async preapprovals(read: TickReads): Promise<void> {
-    const t = Date.now();
-    const sig = preapprovalInputs(read.stale || !read.wave ? await this.db.seqs() : read.wave.seqs);
-    const m = this.preapprovalMark;
-    if (m && m.sig === sig && t < m.wakeAt) return this.passed("preapprovals");
-    this.preapprovalMark = null;
-    read.stale = true;
-    const next = { sig, wakeAt: Infinity };
-    const wake = (at: number): void => { if (at < next.wakeAt) next.wakeAt = at; };
-    try {
-      await linkWorkflows(this.db);
-      this.passed("links");
-    } catch (e) {
-      this.fault("links", e);
-      wake(t);
-    }
-    // The maintainer workflow's blockers and recommendations come first: a blocker stops its merge leg before the leg moves on,
-    // so legs wait while their blockers could not be checked.
-    let checked = false;
-    try {
-      await advanceWorkflows(this.db, this.o.log, wake, this.failedWorkflows);
-      checked = true;
-      // A workflow whose own check fails is shown on its item and as its own health check (advance.ts FAILING_SHOWN), not as the runner's.
-      this.passed("workflows");
-    } catch (e) {
-      this.fault("workflows", e);
-      wake(t);
-    }
-    try {
-      await endGoneCloses(this.db);
-      this.passed("closes");
-    } catch (e) {
-      this.fault("closes", e);
-      wake(t);
-    }
-    if (checked) {
-      await advancePreapprovals(this.db, this.o.log, {}, wake, this.failedWorkflows);
-      this.passed("preapprovals");
-    }
-    this.preapprovalMark = next;
+    // None after the first failure, then 1 minute, then 2.
+    this.planRetry = { times, at: Date.now() + (times < 2 ? 0 : Math.min(2 * 60_000, failureDelayMs(times - 1))) };
   }
 
   private updateAt = 0;
@@ -593,11 +487,6 @@ export class Runner {
         await pruneJobLogs(this.db, t);
       } catch (e) {
         this.o.log(`prune job logs: ${(e as Error).message}`);
-      }
-      try {
-        await prunePlanHistory(this.db, JOB_KEEP_MS, t);
-      } catch (e) {
-        this.o.log(`prune plan history: ${(e as Error).message}`);
       }
       try {
         await pruneTasks(this.db, t);
@@ -782,29 +671,12 @@ export class Runner {
     return this.capacity.c.max;
   }
 
-  /**
-   * The job's variant: fix-session when its step works in fix sessions on its repo now (the job reads the same setting when it
-   * starts). A setting that cannot be read leaves the step's own bound.
-   */
-  private async variantOf(q: QueuedJob): Promise<StepVariant | undefined> {
-    const step = SESSION_VARIANT_STEPS[q.step];
-    if (!step) return undefined;
-    try {
-      const repo = (JSON.parse(q.params) as { repo?: unknown }).repo;
-      return typeof repo === "string" && await fixSessionsOn(this.db, step, repo) ? "fix-session" : undefined;
-    } catch (e) {
-      this.o.log(`runner: job ${q.id}: the fix_sessions setting was not read (${(e as Error).message}); the step's own deadline applies`);
-      return undefined;
-    }
-  }
-
   /** The job's claim, then its process; null when another job holds the step or the claim failed. */
   private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, cursor: LogCursor | undefined): Promise<{ pid: number | null } | null> {
     const id = q.id, stepName = step.name;
     const logPath = join(this.o.logs, `job-${id}.log`);
     const logCopy = JobLogCopy.open(id, logPath, cursor);
-    const variant = await this.variantOf(q);
-    const deadlineMin = this.maxMin(stepName, q.limit ?? undefined, variant);
+    const deadlineMin = this.maxMin(stepName, q.limit ?? undefined);
     const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
     // One guarded statement: a command-line run cannot take the step in between.
     const claimed = await claimJob(this.db, { id, step: stepName, repo: q.repo, number: numberOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
@@ -838,7 +710,7 @@ export class Runner {
           });
       });
     });
-    this.running.set(id, { child, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, variant), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
+    this.running.set(id, { child, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
     this.o.log(`job ${id}: started (pid ${child.pid})`);
     return { pid: child.pid ?? null };
   }

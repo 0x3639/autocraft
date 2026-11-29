@@ -14,7 +14,7 @@ await openAppKeys(db).catch((e: Error) => console.error(`planner: GitHub App key
 
 parentPort!.on("message", async (m: WorkerTask) => {
   try {
-    const result = await detectAutopilot(db, { incremental: true, ...(m.nowMs === undefined ? {} : { nowMs: m.nowMs }) });
+    const result = await detectAutopilot(db, m.nowMs === undefined ? {} : { nowMs: m.nowMs });
     parentPort!.postMessage({ id: m.id, ok: true, result } satisfies WorkerReply);
   } catch (e) {
     parentPort!.postMessage({ id: m.id, ok: false, error: (e as Error).stack ?? String(e) } satisfies WorkerReply);

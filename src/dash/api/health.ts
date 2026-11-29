@@ -41,7 +41,7 @@ export function tripTarget(trip: Pick<TripRow, "stage" | "evidence">, hidden: Hi
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 const areaOf = (id: string): HealthProblem["area"] =>
-  id === "runner" ? "runner" : id.startsWith("deadline:") ? "deadline" : id === "liveness" || id === "item-status" ? "liveness" : id.startsWith("worker:") || id === "build-queue" ? "workers" : id === "user-tokens" ? "account" : "sync";
+  id === "runner" ? "runner" : id.startsWith("deadline:") ? "deadline" : id === "core" ? "liveness" : id.startsWith("worker:") || id === "build-queue" ? "workers" : id === "user-tokens" ? "account" : "sync";
 
 /** Facts several problem lists read, so the Jev outage and the red main branches are read once per request. */
 export type ProblemFacts = { hidden: HiddenRepos; staff: boolean; nowMs: number; facts: Pick<AttentionFacts, "health" | "failedJobs">; ci: MainCiRepoRow[] };
@@ -60,8 +60,7 @@ export async function healthProblems(db: Db, o: ProblemFacts): Promise<{ state: 
   if (!state.enabled) out.push({ id: "pipeline", area: "pipeline", tone: "warn", text: `Pipeline is ${state.draining ? "draining" : "off"}${state.changedBy ? `, switched ${state.draining ? "to drain" : "off"} by ${state.changedBy}` : ""}`, to: "/pipeline", since: state.changedAt });
   for (const c of checks) {
     if (c.state === "ok" || (c.repo !== undefined && isHiddenRepo(hidden, c.repo))) continue;
-    // `is:stuck` and `is:stale` are staff's filters: a viewer's liveness warning opens the plain list.
-    out.push({ id: c.id, area: areaOf(c.id), tone: c.state === "fail" ? "bad" : "warn", text: staff ? c.text : c.brief, to: staff || c.id !== "liveness" ? c.to : "/items", since: c.since, ...(c.ackStep ? { ackStep: c.ackStep } : {}), ...(c.ack ? { ack: c.ack } : {}) });
+    out.push({ id: c.id, area: areaOf(c.id), tone: c.state === "fail" ? "bad" : "warn", text: staff ? c.text : c.brief, to: c.to, since: c.since, ...(c.ackStep ? { ackStep: c.ackStep } : {}), ...(c.ack ? { ack: c.ack } : {}) });
   }
   if (outage) out.push({ id: "jev", area: "jev", tone: "warn", text: `Jev is unavailable: ${clip(outage.reason, 100)}`, to: "/admin/inference", since: outage.since });
   for (const r of ci.filter((x) => x.state === "red" && on.has(x.repo))) {

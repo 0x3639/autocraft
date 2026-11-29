@@ -1,11 +1,8 @@
 // Health checks computed from the database: one list read by the dashboard's warnings menu and by GET /healthz/checks.
 // Every check reads rows the runner, the sync and the build workers already write; none starts work or wakes the planner.
-import { standingInfraStops } from "./data/changes/index.ts";
-import { loadItems } from "./data/mirror/index.ts";
-import { itemPath } from "../web/src/lib/links.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/trace.ts";
-import { itemsListPath, itemsPath } from "../web/src/lib/links.ts";
+import { itemsListPath } from "../web/src/lib/links.ts";
 import { knownOwner } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";
 import { readAppSecrets } from "./github/install-token.ts";
@@ -21,7 +18,10 @@ import { BEAT_MS } from "./db/leader.ts";
 import { RUNNER_FAILING_MS } from "./runner/deadlines.ts";
 import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
-import { loadHealthFacts, loadTakerRows, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
+import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
+import { delayed } from "./item/line.ts";
+import type { Wait } from "./item/contract.ts";
+import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 
 /** Thresholds, in one place. */
 export const THRESHOLDS = {
@@ -248,30 +248,46 @@ async function deadlineChecks({ f }: CheckCtx): Promise<Check[]> {
   }));
 }
 
-/** One warning per live workflow whose check, or the write of what it found, failed several passes in a row: the item stands still meanwhile. */
-async function workflowChecks({ f }: CheckCtx): Promise<Check[]> {
-  if (!f.workflowFailures.length) return [ok("workflows", "/pipeline", { group: "workflows" })];
-  return f.workflowFailures.map((w) => ({
-    id: `workflow:${w.ref}`, state: "warn", group: "workflows", repo: w.ref.slice(0, w.ref.lastIndexOf("#")), since: w.since,
-    to: itemsListPath([{ repo: w.ref.slice(0, w.ref.lastIndexOf("#")), number: Number(w.ref.slice(w.ref.lastIndexOf("#") + 1)) }]),
-    text: `The workflow of ${w.ref} cannot be checked: ${clip(w.error, 200)}`, brief: "An item's workflow cannot be checked",
-  }) satisfies Check);
+/** A wait as the item core reads it, from its stored columns. */
+function waitOf(w: CoreWait): Wait {
+  let detail: unknown = {};
+  try { detail = w.detail ? JSON.parse(w.detail) : {}; } catch { /* an unreadable detail is none */ }
+  return { kind: w.kind, ref: w.ref, since: w.since, detail, ...(w.until === null ? {} : { until: w.until }) } as Wait;
 }
 
+/** "a 2, b 1": counts by key, largest first. */
+const countsText = (keys: string[]): string => {
+  const n = new Map<string, number>();
+  for (const k of keys) n.set(k, (n.get(k) ?? 0) + 1);
+  return [...n].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k, c]) => `${k} ${c}`).join(", ");
+};
+
 /**
- * One check for the stall guard (src/workflow/stall-guard.ts): the live workflows and merge batches that no job, call or build moves and
- * that wait for nothing known, also after a fresh re-plan. Each is a bug: it fails, with the count and the oldest.
+ * The item core (design 2.6, 10.6): the last sweep's corrections (each a missed event, by the wait kind the item had) and broken
+ * invariants, the waits past their kind's bound (Delayed) by kind, and the items waiting on an unhealthy layer of AutoCraft by
+ * layer. A broken invariant, or no sweep for three of its periods while the core is on, fails; the others warn.
  */
-async function stallCheck({ f }: CheckCtx): Promise<Check[]> {
-  const list = f.stalls.filter((s) => s.stalledAt !== null);
-  if (!list.length) return [ok("stalls", "/pipeline", { count: 0 })];
-  const oldest = [...list].sort((a, b) => a.since.localeCompare(b.since))[0]!;
-  const name = oldest.kind === "batch" ? `merge batch #${oldest.batchId} of ${oldest.repo}` : `${oldest.repo}#${oldest.number}`;
-  const to = oldest.kind === "item" && oldest.number !== null ? itemsListPath([{ repo: oldest.repo, number: oldest.number }]) : "/pipeline";
+async function coreCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const { on, sweep, waits } = f.core;
+  const now = new Date(nowMs).toISOString();
+  const delayedKinds = waits.filter((w) => w.kind !== "infra" && delayed(waitOf(w), now, null)).map((w) => w.kind);
+  const infraLayers = waits.filter((w) => w.kind === "infra").map((w) => w.ref ?? "unknown");
+  const corrected = sweep?.corrected ?? [], broken = sweep?.violations ?? [];
+  const stale = on && (!sweep || nowMs - Date.parse(sweep.at) > 3 * SWEEP_EVERY_MS);
+  const parts = [
+    stale ? (sweep ? `no sweep since ${sweep.at.slice(11, 16)} UTC` : "no sweep has run") : null,
+    broken.length ? `${broken.length} broken invariant${broken.length === 1 ? "" : "s"} (${countsText(broken.map((v) => v.invariant))}; ${broken[0]!.ref}: ${clip(broken[0]!.detail, 120)})` : null,
+    corrected.length ? `${corrected.length} sweep correction${corrected.length === 1 ? "" : "s"}, each a missed event (${countsText(corrected.map((c) => c.waitKind ?? "no wait"))})` : null,
+    delayedKinds.length ? `${delayedKinds.length} delayed wait${delayedKinds.length === 1 ? "" : "s"} (${countsText(delayedKinds)})` : null,
+    infraLayers.length ? `${infraLayers.length} item${infraLayers.length === 1 ? "" : "s"} waiting on the infrastructure (${countsText(infraLayers)})` : null,
+  ].filter((x): x is string => x !== null);
+  const count = broken.length + corrected.length + delayedKinds.length + infraLayers.length;
+  if (!parts.length) return [ok("core", "/items", { count: 0, of: waits.length })];
+  const oldest = waits.find((w) => w.kind === "infra" || delayed(waitOf(w), now, null));
   return [{
-    id: "stalls", state: "fail", count: list.length, since: oldest.since, to,
-    text: `${list.length} stalled (no step can run and nothing they wait for is known); the oldest is ${name}, since ${oldest.since.slice(11, 16)} UTC`,
-    brief: "Some items are stalled",
+    id: "core", state: broken.length || stale ? "fail" : "warn", count, of: waits.length, since: oldest?.since ?? sweep?.at ?? null,
+    to: oldest ? itemsListPath([{ repo: oldest.repo, number: oldest.number }]) : "/items",
+    text: `Item core: ${parts.join("; ")}`, brief: broken.length || stale ? "The item core is not keeping its items right" : "Some items wait longer than they should",
   }];
 }
 
@@ -326,37 +342,6 @@ async function stepStalledChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
     });
   }
   return out;
-}
-
-/**
- * The item states the planner derives in shadow: items that derive to no state (Stalled), items with an invariant flag beside their
- * state, Working items past their state's or their step's deadline (Delayed), open tracked items with no row, and state changes the
- * table does not allow. A warning while nothing decides on the states; `autocraft-server status faults` lists them.
- */
-async function itemStatusCheck({ f }: CheckCtx): Promise<Check[]> {
-  const s = f.itemStatus;
-  const n = s.stalled + s.flagged + s.delayed + s.missing + s.disallowed;
-  if (n === 0) return [ok("item-status", "/items", { of: s.rows })];
-  const count = (k: number, one: string, many: string) => (k ? `${k} ${k === 1 ? one : many}` : null);
-  const parts = [
-    count(s.stalled, "item is stalled", "items are stalled"), count(s.flagged, "item breaks an invariant", "items break an invariant"),
-    count(s.delayed, "item is delayed", "items are delayed"), count(s.missing, "open item has no state", "open items have no state"),
-    count(s.disallowed, "state change is not in the table", "state changes are not in the table"),
-  ].filter(Boolean);
-  return [{ id: "item-status", state: "warn", text: `Item states (shadow): ${parts.join("; ")}`, brief: "Some items have no known way forward", since: s.oldest, count: n, of: s.rows, to: "/items" }];
-}
-
-/** Open items that nothing will move and nobody is asked about (fail), or that have not changed for days (warn). Read from the result the runner stores after planner passes. */
-async function livenessCheck({ f }: CheckCtx): Promise<Check[]> {
-  const l = f.liveness;
-  if (!l || (l.stuck === 0 && l.long === 0)) return [ok("liveness", itemsPath("is:stuck"), { of: l?.open })];
-  const oldest = (v: string) => l.items.filter((i) => i.verdict === v).map((i) => i.since).sort()[0] ?? null;
-  if (l.stuck > 0) {
-    const text = `${l.stuck} open item${l.stuck === 1 ? " is" : "s are"} stuck: nothing is due and nobody is asked${l.long ? `; ${l.long} more unchanged for days` : ""}`;
-    return [{ id: "liveness", state: "fail", text, brief: "Some items are stuck", since: oldest("stuck"), count: l.stuck, of: l.open, to: itemsPath("is:stuck") }];
-  }
-  const text = `${l.long} open item${l.long === 1 ? " has" : "s have"} not changed for days`;
-  return [{ id: "liveness", state: "warn", text, brief: "Some items have not moved for days", since: oldest("long"), count: l.long, of: l.open, to: itemsPath("is:stale") }];
 }
 
 /** Under the GitHub App identity: the app's keys must be readable (fail), and every tracked repo should be in its installation (warn). Nothing is listed under the box account. */
@@ -568,20 +553,7 @@ async function freshnessCheck({ f }: CheckCtx): Promise<Check[]> {
   }) satisfies Check);
 }
 
-/** Fix-ups, conflict merges and CI fixes stopped at their item's head because the infrastructure kept failing there (INFRA_STOP): they ask no maintainer, so operators see them here. */
-async function infraStopsCheck({ db }: CheckCtx): Promise<Check[]> {
-  const stops = await standingInfraStops(db);
-  const heads = stops.length ? await loadItems(db, stops.map((s) => ({ repo: s.repo, number: s.number })), "pr") : new Map();
-  const now = stops.filter((s) => (heads.get(`${s.repo}#${s.number}`) as { head_oid?: string | null } | undefined)?.head_oid === s.head);
-  if (!now.length) return [ok("infra-stops", "/pipeline", { group: "steps" })];
-  return now.map((s) => ({
-    id: `infra-stop:${s.repo}#${s.number}`, state: "warn", group: "steps", repo: s.repo, since: s.at, to: itemPath(s.repo, s.number),
-    text: `${shownSlug(s.repo)}#${s.number}: AutoCraft stopped its work at this head: ${clip(s.reason, 200)}. A deploy or a person's go-on command runs it once more`,
-    brief: "An item's work stopped because the infrastructure kept failing",
-  }) satisfies Check);
-}
-
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, infraStopsCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

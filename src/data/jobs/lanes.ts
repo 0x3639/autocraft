@@ -239,3 +239,22 @@ export async function dropItemFps(db: Db, items: readonly { repo: string; number
     eb.or([...i.numbers.map((n) => kx.like(db, eb.ref("step"), eb.val(`%:pr:${n}`))), ...(i.steps.length ? [kx.inList(db, "step", [...i.steps])] : [])]),
   ])))))).changes;
 }
+
+/** The lane_state mark of the item core's last sweep (src/runner/core-steps.ts sweepStep): what it corrected and the invariants it found broken. */
+export const CORE_SWEEP_MARK = "core_sweep";
+
+/** The last sweep: when it ran, the items it checked, each correction (a missed event) with the wait kind the item had, and each broken invariant. */
+export type SweepMark = { at: string; checked: number; corrected: { ref: string; waitKind: string | null }[]; violations: { ref: string; invariant: string; detail: string }[] };
+
+/** Parses the stored mark; an empty or unreadable one is none. */
+export function sweepMarkOf(value: string | null | undefined): SweepMark | null {
+  if (!value) return null;
+  try {
+    const v = JSON.parse(value) as SweepMark;
+    return v && typeof v.at === "string" && Array.isArray(v.corrected) && Array.isArray(v.violations) ? v : null;
+  } catch { return null; }
+}
+
+export async function saveSweepMark(db: Db, mark: SweepMark): Promise<void> {
+  await saveLaneState(db, [{ kind: "mark", step: CORE_SWEEP_MARK, value: JSON.stringify(mark) }]);
+}

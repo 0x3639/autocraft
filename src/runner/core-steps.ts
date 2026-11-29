@@ -21,6 +21,7 @@ import { dueEffects } from "../data/effects/index.ts";
 import { endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadBatchRun } from "../data/merge/index.ts";
+import { saveSweepMark } from "../data/jobs/index.ts";
 import { loadRouteView, pickRunner } from "./core-route.ts";
 
 export type StepReport = { did: number; note?: string };
@@ -275,10 +276,18 @@ export async function effectsWork(db: Db, now: string): Promise<{ due: boolean; 
 
 // ---- sweep --------------------------------------------------------------------------------------------------------------
 
-/** The 10-minute sweep (src/item/sweep.ts): a state it changes is a missed event, logged with its wait kind. */
+/**
+ * The 10-minute sweep (src/item/sweep.ts): a state it changes is a missed event, logged with its wait kind and stored with its
+ * broken invariants for the `core` health check.
+ */
 export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
   const r = await sweep(db, now);
+  await saveSweepMark(db, {
+    at: now, checked: r.checked,
+    corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
+    violations: r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })),
+  });
   const log = o.log ?? (() => {});
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
