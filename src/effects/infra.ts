@@ -1,4 +1,7 @@
 // Infra classes by layer (design 3.5): the layer that raised a failure says what it is, never the message text. T1.7.
+// Each layer with a health check has a probe here; the item step runs them and stores what they find
+// (src/runner/core-health.ts), and an infra wait reads the stored result, so every job sees the same health.
+import type { Db } from "../db/index.ts";
 import type { InfraLayer } from "../task/contract.ts";
 
 /** An error raised by one of AutoCraft's layers, carrying that layer. Layers throw it; nothing parses messages. */
@@ -16,11 +19,56 @@ export function infraLayerOf(error: unknown): InfraLayer | null {
   return error instanceof InfraError ? error.layer : null;
 }
 
-/** A layer's health check: true when the layer works now. */
-export type LayerProbe = () => Promise<boolean>;
-const probes = new Map<InfraLayer, LayerProbe>();
+/** A layer's health check: true when the layer works now. A throw, or no answer within PROBE_TIMEOUT_MS, counts as failing. */
+export type LayerProbe = (db: Db) => Promise<boolean>;
 
-/** Installed at start-up by the code that can check a layer (the database, the cluster API, GitHub). */
+/** Longest a health check may take. */
+export const PROBE_TIMEOUT_MS = 15_000;
+
+// The checks load their layer's code when they run: the modules that raise InfraError sit below this one.
+
+/** The environment item sessions run in resolves (exactly one) and its own health check does not fail. */
+async function sessionEnvUsable(db: Db): Promise<boolean> {
+  const [{ sessionEnv }, { loadEnvs }] = await Promise.all([import("../task/workspace.ts"), import("../data/build/index.ts")]);
+  const id = await sessionEnv(db);
+  const env = (await loadEnvs(db, { enabled: true })).find((e) => e.id === id);
+  return !!env && env.health?.state !== "fail";
+}
+
+/**
+ * The layers the design names that have a check of their own: the database answers; the cluster API lists the pods of the
+ * cluster environment; GitHub answers an authenticated rate read; the workspace and pod layers have a usable session
+ * environment. `runner`, `call`, `lint` and `network` have none: a failure there belongs to one Task Runner, call or log, and
+ * its infra wait ends at the hourly re-check (INFRA_RECHECK_MS), which tries the work again.
+ */
+const probes = new Map<InfraLayer, LayerProbe>([
+  ["database", async (db) => {
+    const { freshConfig, SETTINGS } = await import("../data/control/index.ts");
+    await freshConfig(db, [SETTINGS.coreV2.name]);
+    return true;
+  }],
+  ["cluster", async (db) => {
+    const [{ inClusterApi }, { loadEnvs }, { envSettings }, { workspaceEnvSelector }] = await Promise.all([
+      import("../build/kube-api.ts"), import("../data/build/index.ts"), import("../build/envs.ts"), import("../build/workspace-pods.ts"),
+    ]);
+    const api = inClusterApi();
+    if (!api) return false;
+    const env = (await loadEnvs(db, { enabled: true })).find((e) => e.kind === "kubernetes");
+    // No cluster environment: nothing to reach (the workspace layer names that).
+    if (!env) return true;
+    await api.listPods(envSettings(env).namespace, workspaceEnvSelector(env.id));
+    return true;
+  }],
+  ["github", async (db) => {
+    const [{ loadTrackedRepos }, { coreRate }] = await Promise.all([import("../data/control/index.ts"), import("../task/review/diff.ts")]);
+    const owner = [...(await loadTrackedRepos(db)).keys()].find((r) => r.includes("/"))?.split("/")[0];
+    return owner === undefined || (await coreRate(owner)) !== null;
+  }],
+  ["workspace", sessionEnvUsable],
+  ["pod", sessionEnvUsable],
+]);
+
+/** Replaces a layer's health check (tests and the simulator). */
 export function registerLayerProbe(layer: InfraLayer, probe: LayerProbe): void {
   probes.set(layer, probe);
 }
@@ -28,16 +76,27 @@ export function registerLayerProbe(layer: InfraLayer, probe: LayerProbe): void {
 /** The layers that have a health check. */
 export const probedLayers = (): InfraLayer[] => [...probes.keys()];
 
+/** Runs the health checks of those `layers` that have one, beside each other. */
+export async function probeLayers(db: Db, layers: readonly InfraLayer[]): Promise<Map<InfraLayer, boolean>> {
+  const checked = [...new Set(layers)].filter((l) => probes.has(l));
+  const results = await Promise.all(checked.map(async (l) => {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), PROBE_TIMEOUT_MS); });
+    try {
+      return await Promise.race([probes.get(l)!(db).catch(() => false), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }));
+  return new Map(checked.map((l, i) => [l, results[i]!]));
+}
+
 /**
- * Whether a layer's health check passes now: the end of an infra wait. A layer with no probe passes: its wait ends by the
+ * Whether a layer is healthy, for the end of an infra wait: `harness` while no fault of AutoCraft's own stands; any other
+ * layer by what its health check found when the item step last ran it. A layer never checked passes: its wait ends by the
  * hourly re-check (and, for the workspace, a ready workspace), which tries the work again.
  */
-export async function layerHealthy(layer: InfraLayer): Promise<boolean> {
-  const probe = probes.get(layer);
-  if (!probe) return true;
-  try {
-    return await probe();
-  } catch {
-    return false;
-  }
+export async function layerHealthy(layer: InfraLayer, db: Db): Promise<boolean> {
+  const { harnessHealthy, storedLayerHealthy } = await import("../runner/core-health.ts");
+  return layer === "harness" ? await harnessHealthy(db) : await storedLayerHealthy(db, layer);
 }

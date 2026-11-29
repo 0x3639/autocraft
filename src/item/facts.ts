@@ -26,7 +26,6 @@ import { redMainHead, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
 import { layerHealthy } from "../effects/infra.ts";
-import { harnessHealthy } from "../runner/core-health.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { knownOwner } from "../owners.ts";
@@ -50,7 +49,7 @@ export type FactsDeps = {
 
 let realFreshness: FreshnessRead | null = null;
 let installed: Partial<FactsDeps> = {};
-const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => (layer === "harness" ? harnessHealthy(db) : layerHealthy(layer));
+const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
 const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, ...installed });
 
 /**

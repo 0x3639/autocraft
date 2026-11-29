@@ -1,12 +1,13 @@
 // The item core's schedule (core v2): the runner queues the core's jobs from its tick, while the core_v2 setting is on and
 // whatever the pipeline switch says (the switches gate only automatic work, which the facts read). One `item` job when a
-// wait comes due by time, one `effects` job when writes are due or a merge queue or batch is waiting (at most once a
-// minute for the queues alone: their CI and mergeable state move outside AutoCraft), a `sweep` job every SWEEP_EVERY_MS,
-// and one `task` job per task a Task Runner may take now or whose run is open.
+// wait comes due by time, new code is to release faults or a layer's health check is due; one `effects` job when writes
+// are due or a merge queue or batch is waiting (at most once a minute for the queues alone: their CI and mergeable state
+// move outside AutoCraft); a `sweep` job every SWEEP_EVERY_MS; and one `task` job per task a Task Runner may take now or
+// whose run is open.
 import type { Db } from "../db/index.ts";
 import { enqueueJobs, loadLastJobPerStep, loadLiveJobs, type NewJob } from "../data/jobs/index.ts";
 import { SWEEP_EVERY_MS } from "../item/sweep.ts";
-import { coreOn, effectsWork, itemWork, taskWork, unbuiltCoreSeams } from "./core-steps.ts";
+import { coreOn, effectsWork, itemWork, taskWork } from "./core-steps.ts";
 import { APPROVED_LANE } from "./steps.ts";
 
 /** Who the core's jobs are requested by: not the autopilot, so they run while the pipeline switch is off. */
@@ -14,9 +15,9 @@ export const CORE_USER = "core";
 /** Least time between two effects jobs that only poll the merge queues. */
 export const QUEUE_POLL_MS = 60_000;
 
-/** Queues the core's due jobs; returns how many were queued. None while a real seam of the core is not built (the `core` health check names it). */
+/** Queues the core's due jobs; returns how many were queued. */
 export async function scheduleCore(db: Db, nowMs: number = Date.now()): Promise<number> {
-  if (!(await coreOn(db)) || unbuiltCoreSeams().length) return 0;
+  if (!(await coreOn(db))) return 0;
   const now = new Date(nowMs).toISOString();
   const live = await loadLiveJobs(db);
   const has = (step: string) => live.some((j) => j.step === step);

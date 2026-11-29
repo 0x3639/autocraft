@@ -29,7 +29,6 @@ import {
   type SessionReport, type Task, type TaskRun, type TaskState,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
-import { NotBuiltError } from "../item/not-built.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
 import { taskPromptId } from "./kinds/prompt-text.ts";
@@ -258,7 +257,7 @@ export class TaskStoppedError extends StoppedError {
 
 /**
  * AutoCraft's own fault during a try: an error no layer classed and that is not the session's work (a seed that names no commit,
- * a session row ended under it, an unbuilt seam, a bug in a kind). It is no try and asks no person: the caller stops the task
+ * a session row ended under it, a bug in a kind). It is no try and asks no person: the caller stops the task
  * with this error named and lists it on health. (contract-requests.md, T1.5 fix: a RunEnd for it.)
  */
 export class HarnessFault extends Error {}
@@ -276,10 +275,10 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
  * inputs placed, then turns until the session reports. A report the kind ends as `pushed` is checked by the harness: the change is
  * read from the pod and passed through the gate; a refusal at steps 2–5 goes back to the same session, at most
  * GATE_REFUSALS_MAX times, and a third ends the try as failed (with `cannot` when a protected path is still named). A refused
- * lease or push ends the try as nothing-to-do (`superseded`). An error a layer raised (InfraError) ends the run as infra; a
- * seam that is not built (NotBuiltError) is rethrown, never a try. Before every turn and every push the task is read again:
- * one no longer `running` throws TaskStoppedError. Any other error throws HarnessFault. A read-only session ends with its
- * task. A harness kind (`update`) runs no model: the seed commit is the change, pushed through `mergeGate`.
+ * lease or push ends the try as nothing-to-do (`superseded`). An error a layer raised (InfraError) ends the run as infra.
+ * Before every turn and every push the task is read again: one no longer `running` throws TaskStoppedError. Any other error
+ * throws HarnessFault. A read-only session ends with its task. A harness kind (`update`) runs no model: the seed commit is the
+ * change, pushed through `mergeGate`.
  */
 export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule, deps: SessionDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
@@ -315,7 +314,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const prompt = [kind.prompt(input), dependencyNote(ws.dependencies)].filter((x) => x !== null).join("\n\n");
     return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded });
   } catch (e) {
-    if (e instanceof StoppedError || e instanceof HarnessFault || e instanceof NotBuiltError) throw e;
+    if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
     const layer = infraLayerOf(e);
     if (layer) return { end: "infra", layer, error: (e as Error).message };
     // An error raced by a stop (the session ended because the task was cancelled) is the stop, not a fault.
