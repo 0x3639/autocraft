@@ -20,8 +20,7 @@ import { addFilingRepo, filingReposWithMode, FilingRepoError, offerState, remove
 import { forgetLink } from "./links.ts";
 import { Search } from "./search.ts";
 import { installAccountCommands } from "./commands.ts";
-import { Alerts, installAlertCommands, noticeSenderOf } from "./alerts.ts";
-import { installNoticeSender } from "../effects/notice.ts";
+import { Alerts, installAlertCommands } from "./alerts.ts";
 import { installSearchCommands } from "./search-commands.ts";
 import { dropIssueTexts, installIssueNew } from "./issue-new.ts";
 import { installPanel, postPanel } from "./panel.ts";
@@ -108,7 +107,6 @@ function installAlerts(db: Db, keys: DiscordKeys, rest: RestClient, interactions
   if (config && appKeys) bindSecrets(config.secrets, appKeys);
   const alerts = new Alerts({ db, keys, rest, log, baseUrl: config?.baseUrl ?? envVar("BASE_URL") ?? null });
   installAlertCommands(interactions, alerts);
-  installNoticeSender(noticeSenderOf(keys, rest));
   alerts.start(signal);
 }
 

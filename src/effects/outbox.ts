@@ -1,7 +1,8 @@
 // The outbox worker (design 3.6): sends due effects through src/github/write.ts, idempotently, retried by the infra rule. T1.7.
 import type { Db } from "../db/index.ts";
 import { claimEffect, dueEffects, hasEarlierPending, insertEffects, recordEffectFailed, settleEffect } from "../data/effects/index.ts";
-import { loadItemRow, writeItemRow } from "../data/item/index.ts";
+import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
+import { itemId, type ItemKey } from "../item/contract.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { onRegression } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
@@ -47,11 +48,17 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
     } catch (e) {
       outcome = { ok: false, error: e instanceof Error ? e.message : String(e), retry: true };
     }
-    if (outcome.ok) {
-      if (await settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result: outcome.result ?? null })) {
-        out.sent++;
-        if (row.effect.kind === "open-issue") await afterIssueFiled(db, row.effect, outcome.result, now);
+    // What a filed issue starts is done before the row settles: a send that stops in between is sent again, finds the issue
+    // by its marker, and repeats this, which is safe to repeat.
+    if (outcome.ok && row.effect.kind === "open-issue") {
+      try {
+        outcome = { ok: true, result: await afterIssueFiled(db, row.effect, outcome.result, now) };
+      } catch (e) {
+        outcome = { ok: false, error: `the issue was filed; recording it failed: ${e instanceof Error ? e.message : String(e)}`, retry: true };
       }
+    }
+    if (outcome.ok) {
+      if (await settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result: outcome.result ?? null })) out.sent++;
       continue;
     }
     const tries = row.tries + 1;
@@ -70,19 +77,28 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
   return out;
 }
 
-/** A filed follow-up: the part it was filed for records the issue number; a regression starts the automatic fix. Safe to repeat. */
-async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-issue" }>, result: unknown, now: string): Promise<void> {
+/**
+ * A filed follow-up: the part it was filed for records the issue number, and a regression starts its automatic fix
+ * (src/effects/followups.ts). Safe to repeat. Returns the write's result with what happened to the fix.
+ */
+async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-issue" }>, result: unknown, now: string): Promise<unknown> {
   const number = (result as { number?: unknown } | null)?.number;
-  if (typeof number !== "number") return;
-  if (effect.part !== undefined) {
-    for (let i = 0; i < 3; i++) {
-      const row = await loadItemRow(db, effect.item);
-      if (!row || row.parts.every((p) => p.n !== effect.part || p.filedAs === number)) break;
-      const next = { ...row, parts: row.parts.map((p) => (p.n === effect.part ? { ...p, filedAs: number } : p)) };
-      if (await writeItemRow(db, next, row.version)) break;
-    }
+  if (typeof number !== "number") return result;
+  if (effect.part !== undefined) await markFiled(db, effect.item, effect.part, number);
+  if (!effect.regression) return result;
+  return { ...(result as object), fix: await onRegression(db, effect.item, number, now) };
+}
+
+async function markFiled(db: Db, item: ItemKey, part: number, issue: number): Promise<void> {
+  for (let i = 0; i < 3; i++) {
+    const done = await db.write(async () => {
+      const row = await lockItemRow(db, item);
+      if (!row || row.parts.every((p) => p.n !== part || p.filedAs === issue)) return true;
+      return await writeItemRow(db, { ...row, parts: row.parts.map((p) => (p.n === part ? { ...p, filedAs: issue } : p)) }, row.version);
+    });
+    if (done) return;
   }
-  if (effect.regression) await onRegression(db, effect.item, number, now);
+  throw new Error(`${itemId(item)}: part ${part} could not record issue #${issue}`);
 }
 
 /**
@@ -90,18 +106,14 @@ async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-iss
  * runs as) is installed once at start-up by the code that owns those. A kind with no writer is a failure that no retry helps.
  */
 export type EffectWriters = { [K in EffectKind]?: (db: Db, effect: Extract<Effect, { kind: K }>, row: EffectRow) => Promise<unknown> };
-/** Per kind: what a write already made for this row (found by its marker on GitHub), or null. A found result settles the row without a second write. */
-export type EffectLookups = { [K in EffectKind]?: (db: Db, effect: Extract<Effect, { kind: K }>, row: EffectRow) => Promise<unknown | null> };
 
 /** Whether the writers were installed in this process (the effects step installs the real ones once). */
 export const effectWritersInstalled = (): boolean => installed;
 
 let writers: EffectWriters = {};
-let lookups: EffectLookups = {};
 let installed = false;
-export function installEffectWriters(w: EffectWriters, l: EffectLookups = {}): void {
+export function installEffectWriters(w: EffectWriters): void {
   writers = w;
-  lookups = l;
   installed = true;
 }
 
@@ -116,7 +128,13 @@ export function effectMarker(row: EffectRow): string {
   return `<!-- autocraft-effect:${row.effect.key ?? `id-${row.id}`} -->`;
 }
 
-/** Kinds that create something on GitHub; their text carries the marker. */
+/**
+ * Whether an earlier send of the row may have reached GitHub: it was tried and failed, or it was claimed before and its lease
+ * ran out (a claim moves next_at off the time the row was added). Only then does a writer look for its marker first.
+ */
+export const mayHaveSent = (row: EffectRow): boolean => row.tries > 0 || row.nextAt !== row.createdAt;
+
+/** Kinds that create something on GitHub; their text carries the marker (a red-main PR is also found by its branch, which names its head). */
 const MARKED: readonly EffectKind[] = ["comment", "reply", "open-issue", "open-red-main-pr", "ask-author"];
 
 /** The one sender: each effect kind through its writer, as the person it runs as. A missing writer before start-up wiring is retried. */
@@ -124,11 +142,6 @@ export const sendEffect: EffectSender = async (db, row) => {
   const kind = row.effect.kind;
   const write = writers[kind] as ((db: Db, e: Effect, row: EffectRow) => Promise<unknown>) | undefined;
   if (!write) return { ok: false, error: installed ? `no writer for ${kind}` : "effect writers are not installed yet", retry: !installed };
-  const find = lookups[kind] as ((db: Db, e: Effect, row: EffectRow) => Promise<unknown | null>) | undefined;
-  if (find) {
-    const found = await find(db, row.effect, row);
-    if (found !== null && found !== undefined) return { ok: true, result: found };
-  }
   let effect = row.effect;
   if (MARKED.includes(kind) && "body" in effect) effect = { ...effect, body: `${effect.body}\n\n${effectMarker(row)}` } as Effect;
   return { ok: true, result: (await write(db, effect, row)) ?? null };

@@ -2,7 +2,7 @@
 // a regression on the original approver's runner. Follow-ups never hold a merge: they are effects of a merged item, and
 // nothing in next() reads them. T2.12.
 import { loadMainFixApprovals, readConfig, SETTINGS } from "../data/control/index.ts";
-import { ensureItemRow, loadItemRow } from "../data/item/index.ts";
+import { effectsOf, ensureItemRow, eventApplied, loadItemRow } from "../data/item/index.ts";
 import { tasksOf } from "../data/task/index.ts";
 import type { Db } from "../db/index.ts";
 import { emit } from "../item/events.ts";
@@ -76,24 +76,35 @@ export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string
   return tasks.some((t) => t.pushes && t.kind !== "update" && t.kind !== "conflict" && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
 }
 
+/** What happened to a regression's automatic fix: started, or why not. Stored in the filing effect's result, which the cap counts. */
+export type RegressionFix = { started: true } | { started: false; why: string };
+
 /**
  * A regression the post-merge review found: its follow-up issue gets `implement and merge` as the original approver's work,
- * so their Task Runner runs it. Where the merge was automatic, the person who approved Fix red main on the repo stands in;
- * with neither, or with the setting `postmerge_followup_implement` off, nothing starts. An issue that already has a goal is
- * left to the people working on it.
+ * so their Task Runner runs it. Where the merge was automatic, the person who approved Fix red main on the repo stands in.
+ * Nothing starts with neither, with the setting `postmerge_followup_implement` off, once the merged item has had
+ * `postmerge_followup_implement_max` automatic fixes, or when the issue already has a goal (the people working on it
+ * have it). Over the cap the issue stays filed for a person to start.
  */
-export async function onRegression(db: Db, merged: ItemKey, issue: number, at: string): Promise<void> {
-  if (!(await readConfig(db, [SETTINGS.postmergeFollowupImplement.name])).postmergeFollowupImplement) return;
+export async function onRegression(db: Db, merged: ItemKey, issue: number, at: string): Promise<RegressionFix> {
+  const cfg = await readConfig(db, [SETTINGS.postmergeFollowupImplement.name, SETTINGS.postmergeFollowupImplementMax.name]);
+  if (!cfg.postmergeFollowupImplement) return { started: false, why: "automatic regression fixes are switched off" };
   const row = await loadItemRow(db, merged);
   let login = row?.approved && row.approved.login !== AUTO_RULE ? row.approved.login : null;
   if (!login) login = (await loadMainFixApprovals(db, [merged.repo])).get(merged.repo)?.by ?? null;
-  if (!login) return;
+  if (!login) return { started: false, why: "nobody approved the merge or Fix red main to run it as" };
   const target = { repo: merged.repo, number: issue };
+  const key = `regression-fix:${itemId(merged)}:${issue}`;
+  if (await eventApplied(db, target, key)) return { started: true };
+  const started = (await effectsOf(db, merged)).filter((r) => r.effect.kind === "open-issue" && r.effect.regression && r.state === "done"
+    && (r.result as { number?: number; fix?: RegressionFix } | null)?.fix?.started === true && (r.result as { number?: number }).number !== issue).length;
+  if (started >= cfg.postmergeFollowupImplementMax) return { started: false, why: `${itemId(merged)} has had ${started} automatic regression fixes, the most allowed` };
   const issueRow = await ensureItemRow(db, target, "issue", at);
-  if (issueRow.goal !== null || issueRow.started !== null) return;
+  if (issueRow.goal !== null || issueRow.started !== null) return { started: false, why: "the issue already has work started" };
   await emit(db, {
-    item: target, at, key: `regression-fix:${itemId(merged)}:${issue}`, kind: "command",
+    item: target, at, key, kind: "command",
     by: { login, at, via: "auto" }, commands: [{ word: "implement", thenMerge: true }],
     text: `Fix of the regression found after the merge of ${itemId(merged)}.`,
   });
+  return { started: true };
 }
