@@ -20,7 +20,7 @@ import { Client, GithubError, type Querier } from "../mirror.ts";
 import { prInfo } from "../merge/index.ts";
 import { postSourcesOf, type PostSource } from "./post-source.ts";
 import { loadPosts, saveReviewPosts } from "../data/review/index.ts";
-import { reviewBody, recommendation } from "./post-template.ts";
+import { reviewBody, recommendation } from "../task/review/post-format.ts";
 import { jobItem } from "../runner/job-items.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";

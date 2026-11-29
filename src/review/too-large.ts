@@ -5,7 +5,7 @@
 // it finds nothing.
 import type { Db } from "../db/index.ts";
 import { dropTooLargeHolds, loadTooLargeHolds } from "../data/review/index.ts";
-import { MAX_DIFF_CHARS } from "./diff.ts";
+import { MAX_DIFF_CHARS } from "../task/review/diff.ts";
 
 /** The cap of the holds stored before each hold recorded its own. */
 const CAP_BEFORE_STAMPS = 120_000;

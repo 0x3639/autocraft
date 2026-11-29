@@ -37,7 +37,7 @@ import type { CiFailure } from "../cifix/types.ts";
 import { mainCiRepos, POLL_EVERY_MS } from "../mainci/index.ts";
 import { ghExec, type Gh } from "../merge/safe-merge.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
-import { cleanLine } from "../review/post-template.ts";
+import { cleanLine } from "../task/review/post-format.ts";
 import { scrub } from "../runner/scrub.ts";
 import { mainFixRepos } from "./approval.ts";
 import { repeatAfter } from "../core/rules.ts";

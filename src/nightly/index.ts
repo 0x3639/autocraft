@@ -15,7 +15,7 @@ import { byUs, issueMade, type GhRead } from "../github/made.ts";
 import { createIssue, IssueError, PACE_MAX_WAIT_MS, unclearWrite } from "../github/write.ts";
 import { ghExec } from "../merge/safe-merge.ts";
 import { exec } from "../fixup/git.ts";
-import { cleanLine } from "../review/post-template.ts";
+import { cleanLine } from "../task/review/post-format.ts";
 import { scrub } from "../runner/scrub.ts";
 import { outcomeOf } from "../verify/results.ts";
 import { checkOf, NIGHTLY_CHECKS, type CheckOpts, type NightlyCheck } from "./checks.ts";

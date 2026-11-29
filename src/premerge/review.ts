@@ -22,7 +22,7 @@ import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { referenceDir } from "../reference.ts";
 import { defaultSemanticDeps, type SemanticDeps } from "../reference-lint.ts";
 import { defaultOpusDeps, prepareOpusInput, type OpusDeps } from "../review/opus.ts";
-import { REREADS_PER_HOUR, coreRate, pauseRereads, rereadDiff, takeRereadSlot } from "../review/diff.ts";
+import { REREADS_PER_HOUR, coreRate, pauseRereads, rereadDiff, takeRereadSlot } from "../task/review/diff.ts";
 import { SYNC_RESERVE } from "../mirror.ts";
 import { ownerOf } from "../owners.ts";
 import { recordLiveBase } from "../merge/base.ts";

@@ -1,12 +1,13 @@
-// The Markdown review the review-post step posts on a pull request. Fixed layout:
-// the variable parts are the verdict wording (with the fix-up's head after a carried take-fix review), the review's own text
-// (cleaned: it is untrusted model output) and the short head commit. No Node imports:
-// the Prompts page lists the template through src/act/templates.ts.
+// The post format of reviews on GitHub: model names, cleaned lines and links, and the Markdown review the review-post step
+// posts (fixed layout: the verdict wording, the review's own text, cleaned because it is untrusted model output, and the short
+// head commit). No Node imports: the Prompts page lists the template through src/act/templates.ts.
 
 import { dropMarkup, outsideCode, scrubMarkdown, type ScrubOptions } from "./public-text.ts";
-import type { MergePath } from "../core/plan.ts";
 
 export { outsideCode };
+
+/** Who approved the merge path of a queued PR, as the queue records it. */
+export type MergePath = "rule" | "operator" | "maintainer" | null;
 
 export const REVIEW_BODY_MAX = 6000;
 const ITEM_MAX = 600;

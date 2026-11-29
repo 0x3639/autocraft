@@ -20,7 +20,7 @@ import { fixSessionsOn } from "../fixsession/switch.ts";
 import { checkLine, parseCheck } from "../patchcheck/index.ts";
 import { CHECK_DIFF_CAP, CHECK_PATCH_CAP } from "../patchcheck/types.ts";
 import { untrustedJson } from "../prompts/index.ts";
-import { changedLines } from "../review/own-diff.ts";
+import { changedLines } from "../task/review/own-diff.ts";
 import type { Db } from "../db/index.ts";
 import type { BatchGit } from "./batch-git.ts";
 

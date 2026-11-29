@@ -3,8 +3,8 @@
 // the Prompts page lists these through src/prompts.
 import type { CommentTemplate } from "../../web/src/api/types.ts";
 import { withNote } from "../github/note.ts";
-import { recommendation, reviewBody } from "../review/post-template.ts";
-import { scrubMarkdown } from "../review/public-text.ts";
+import { recommendation, reviewBody } from "../task/review/post-format.ts";
+import { scrubMarkdown } from "../task/review/public-text.ts";
 import { slugOf } from "../owners.ts";
 
 export const REASON_MAX = 200;

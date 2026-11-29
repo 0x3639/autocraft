@@ -1,7 +1,7 @@
 // The issue the postmerge-file step opens for a defect. Fixed layout; the variable parts are the PR number, the finding's
 // own text (untrusted model output, cleaned) and the model name (shown in the note line). No Node imports: the Prompts page lists the template.
-import { cleanLine, outsideCode } from "../review/post-template.ts";
-import { dropMarkup, scrubMarkdown, settle } from "../review/public-text.ts";
+import { cleanLine, outsideCode } from "../task/review/post-format.ts";
+import { dropMarkup, scrubMarkdown, settle } from "../task/review/public-text.ts";
 
 export const ISSUE_TITLE_MAX = 120;
 export const ISSUE_BODY_MAX = 6000;

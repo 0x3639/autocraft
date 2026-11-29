@@ -9,7 +9,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { listSnapshotRepos } from "../data/external/index.ts";
-import { diffCacheDir } from "../review/diff.ts";
+import { diffCacheDir } from "../task/review/diff.ts";
 import { buildSnapshot, errorLine, errorReport, SNAPSHOT_FAILED, snapshotFile } from "./snapshot.ts";
 import { openDb, TOOLS } from "./server/tools.ts";
 import { handle } from "./server/mcp.ts";

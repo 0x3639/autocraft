@@ -25,7 +25,7 @@ import { scrub } from "../runner/scrub.ts";
 import { rustPlan } from "../worker/rust.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../core/guard.ts";
-import { otherLinesChanged } from "../review/own-diff.ts";
+import { otherLinesChanged } from "../task/review/own-diff.ts";
 import { claimForWork } from "../github/claim.ts";
 import { ghClosePr, ghOpenPr, ghRerunMainFailed, mergeViaCommand, pushOwnBranch, type Writer } from "../github/write.ts";
 import { readFailure } from "../cifix/logs.ts";

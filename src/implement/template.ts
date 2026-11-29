@@ -1,8 +1,8 @@
 // Texts the Implement stage writes on GitHub: the PR title, body and commit message, the branch name and the one issue
 // comment. Model text in them (the session's summary, the plan) is untrusted: it is cleaned of links, references, mentions
 // and tags here; its reply lint ran in the call that wrote it. No Node imports: the Prompts page shows the templates.
-import { dropMarkup, settle } from "../review/public-text.ts";
-import { modelLabel, stripLinks } from "../review/post-template.ts";
+import { dropMarkup, settle } from "../task/review/public-text.ts";
+import { modelLabel, stripLinks } from "../task/review/post-format.ts";
 import type { PlanReply } from "./types.ts";
 
 export const IMPLEMENT_COMMENT_TEMPLATE = "A PR for this is open: {{url}}.";

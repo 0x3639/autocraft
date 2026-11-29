@@ -8,7 +8,7 @@ import { POSTMERGE_OPUS } from "../agents/steps.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { referenceDir } from "../reference.ts";
 import { defaultSemanticDeps, type SemanticDeps } from "../reference-lint.ts";
-import { codeDiff, ghMerged, type MergedFetcher } from "../review/diff.ts";
+import { codeDiff, ghMerged, type MergedFetcher } from "../task/review/diff.ts";
 import { MAX_DIFF_CHARS } from "../review/opus.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForCommit, checkoutForPr } from "../sandbox/index.ts";

@@ -1,6 +1,6 @@
 // The PR diff a fix-up or CI fix model reads when it has a sandbox checkout. The model reads every file there, so a diff over the
 // cap is no reason to hold the PR: it gets the sections of the files it is to edit, as many other sections as fit, and the rest by path.
-import { splitDiff, type FileDiff } from "../review/diff.ts";
+import { splitDiff, type FileDiff } from "../task/review/diff.ts";
 
 const LIST_HEAD = "Changed files not shown whole in this diff (read them in the checkout):\n";
 

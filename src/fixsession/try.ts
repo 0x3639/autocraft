@@ -23,7 +23,7 @@ import { statOf, type Pod } from "../implement/checks.ts";
 import { ownFailure } from "../mainci/no-new.ts";
 import { ghExec } from "../merge/safe-merge.ts";
 import { ownerOf } from "../owners.ts";
-import { cachedDiff, ghDiff } from "../review/diff.ts";
+import { cachedDiff, ghDiff } from "../task/review/diff.ts";
 import type { TryStep } from "./cli.ts";
 import { prPackages, type StepGate } from "./gates.ts";
 import type { StepTurn } from "./messages.ts";

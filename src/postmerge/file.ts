@@ -12,7 +12,7 @@ import { audit } from "../dash/audit.ts";
 import { exec, type Exec } from "../fixup/git.ts";
 import { createIssue, IssueError, type Writer } from "../github/write.ts";
 import { pipelineLogin } from "../review/discussion.ts";
-import { ghFileExists, type FileChecker } from "../review/diff.ts";
+import { ghFileExists, type FileChecker } from "../task/review/diff.ts";
 import { issueBody, issueTitle, refusal } from "./template.ts";
 import { claimFollowups, followupKey, saveFollowups, settleFilings } from "../data/review/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";

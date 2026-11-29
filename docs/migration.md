@@ -63,7 +63,7 @@ Steps marked **admin** need a person with access to the secrets or to DNS and th
    | `artifacts/` (task output) | **Optional.** Rows in `build_artifacts` point to these files. A missing file makes the artifact download answer 404 ("the artifact file is gone"). Tasks older than 30 days lose their artifacts anyway. Copy it only to keep recent downloads. | `src/dash/api/build.ts:77-82`, `src/build/tasks.ts:23` |
    | `backups/` | **Optional.** Keep the old files off the box as history; the container writes new ones to `/data/backups`. | `deploy/backup.sh` |
    | `<root>/cache/autocraft/jobs/` (job logs) | **Carry over.** `jobs.log_path` stores the absolute old path, and the job page shows the log from it. Copy the files and rewrite the paths (below). | `src/runner/cli-job.ts:78-80`, `src/runner/jobs.ts:182-214` |
-   | Rest of `<root>/cache/` (embedding model, diffs, checkouts, fixup git cache, usage readings) | **Drop.** The model (34 MB) downloads on first use, a missing diff is read from GitHub again, checkouts and the fixup cache are cloned again (they regrow to several GB), usage readings are written again. | `src/review/diff.ts:36-45`, `src/embed/model.ts:48` |
+   | Rest of `<root>/cache/` (embedding model, diffs, checkouts, fixup git cache, usage readings) | **Drop.** The model (34 MB) downloads on first use, a missing diff is read from GitHub again, checkouts and the fixup cache are cloned again (they regrow to several GB), usage readings are written again. | `src/task/review/diff.ts:36-45`, `src/embed/model.ts:48` |
 
    Stream the reference pages per repository (the import checks the files, needs the repository to be tracked, which the restored database provides, and records `reference-import` in the audit log):
 

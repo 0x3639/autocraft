@@ -7,7 +7,8 @@ import type { PostmergeReviewRow, RelatedItem } from "../postmerge/parse.ts";
 import type { LintProblem } from "../replylint.ts";
 import { safePath } from "../task/protected.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
-import { dropMarkup } from "./public-text.ts";
+import { dropMarkup } from "../task/review/public-text.ts";
+import type { OwnerStatement } from "../memory/prompt.ts";
 import { BLOCKING_CLASSES, BLOCKING_WHY_CHARS, blockingOf, notBlocking, type Blocking } from "../premerge/types.ts";
 import type { ReviewRecommendation } from "../data/review/types.ts";
 
@@ -17,12 +18,10 @@ export type EarlierOpus = { head: string; verdict: string; sure: boolean; reason
 export type UnappliedFix = { head: string; file: string; change: string };
 
 /** Something an owner said earlier about related work (table owner_statements), as the review prompt shows it. */
-export type OwnerStatement = { id: number; where: string; kind: string; title: string; at: string; text: string };
 /** A statement a review says the PR goes against, with a one-line reason. */
 export type StatementConflict = { id: number; reason: string };
 
 export const CONFLICT_REASON_CHARS = 300;
-export const STATEMENT_PROMPT_CHARS = 800;
 
 /** The `conflicts` of a reply: entries naming one of `known` (others are dropped), one per id, with a reason of text. Anything else gives an empty list. */
 export function parseStatementConflicts(v: unknown, known: readonly { id: number }[] = []): StatementConflict[] {
@@ -39,13 +38,6 @@ export function parseStatementConflicts(v: unknown, known: readonly { id: number
   return out;
 }
 
-/**
- * The statements as the prompt shows them: a JSON array with `<` escaped, since the item title is written by the item's
- * author and an operator's text can quote anyone, so neither can close the block or pose as prompt text.
- */
-export const statementsList = (d: readonly OwnerStatement[] | undefined): string => (d?.length
-  ? JSON.stringify(d.map((x) => ({ id: x.id, where: x.where, kind: x.kind, item_title: x.title, date: x.at.slice(0, 10), text: x.text.replace(/\s+/g, " ").trim().slice(0, STATEMENT_PROMPT_CHARS) })), null, 1).replace(/</g, "\\u003c")
-  : "(none)");
 
 /** One PR as the Opus prompt shows it. Every string field is untrusted or derived from untrusted text. */
 export type OpusPr = {

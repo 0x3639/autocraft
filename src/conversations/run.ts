@@ -164,7 +164,7 @@ const ownFirst = (shared: PoolRoom, own: (i: number) => boolean, busy: (i: numbe
 
 /** PR diffs from the diff cache or GitHub; null when unavailable. */
 export const githubDiff = (db: Db): DiffSource => async (repo, n, head) => {
-  const { cachedDiff, ghDiff } = await import("../review/diff.ts");
+  const { cachedDiff, ghDiff } = await import("../task/review/diff.ts");
   const r = await cachedDiff(db, repo, n, head, ghDiff);
   return r.ok ? r.text : null;
 };

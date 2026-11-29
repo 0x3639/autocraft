@@ -20,7 +20,7 @@ import { ITEM_SERVER } from "../itemtools/index.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { cachedDiff, gh, ghDiff } from "../review/diff.ts";
+import { cachedDiff, gh, ghDiff } from "./review/diff.ts";
 import { exec, fixupDir, Git } from "../fixup/git.ts";
 import {
   GATE_REFUSALS_MAX, HARNESS_KINDS, OUTCOMES,

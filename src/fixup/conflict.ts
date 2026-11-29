@@ -15,10 +15,10 @@ import { ghAskComment, ghComment, ghEditComment, pushBranch, type Writer } from 
 import { MAX_PATCH_BYTES } from "../build/tasks.ts";
 import { foldFormat, queueLintFor, readLint } from "../prepush/index.ts";
 import { findingsWord, lintVerdict, testsNoteOf } from "../prepush/tests.ts";
-import { cachedDiff } from "../review/diff.ts";
+import { cachedDiff } from "../task/review/diff.ts";
 import { mergeInAllowed } from "../merge/base.ts";
 import { MAX_DIFF_CHARS } from "../review/opus.ts";
-import { changedHunks, changedLines, sameAfterCleanMerge } from "../review/own-diff.ts";
+import { changedHunks, changedLines, sameAfterCleanMerge } from "../task/review/own-diff.ts";
 import { checkLine, parseCheck, recordCheck } from "../patchcheck/index.ts";
 import { CHECK_DIFF_CAP, CHECK_PATCH_CAP, type FixupCheckInput } from "../patchcheck/types.ts";
 import { CLAUDE_PROMPTS, untrustedJson } from "../prompts/index.ts";

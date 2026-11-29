@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runPremergeFollowups } from "../src/premerge/followups.ts";
-import { recommendation, reviewBody } from "../src/review/post-template.ts";
+import { recommendation, reviewBody } from "../src/task/review/post-format.ts";
 import { runCarry } from "../src/review/carry-step.ts";
 import { appLane } from "./acting.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";

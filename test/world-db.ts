@@ -11,7 +11,7 @@ import { acting } from "./acting.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";
 import { PREMERGE_FIX_ROUNDS } from "../src/core/rules.ts";
 import { loadPlanSet, type PlanSet } from "../src/core/plan-set.ts";
-import { diffCacheDir, recordDiffFacts } from "../src/review/diff.ts";
+import { diffCacheDir, recordDiffFacts } from "../src/task/review/diff.ts";
 import { savePermissions } from "../src/data/access/index.ts";
 import type { ActDeps } from "../src/act/index.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";

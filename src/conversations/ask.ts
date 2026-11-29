@@ -27,7 +27,7 @@ import { tierOfModel } from "../remote/mode.ts";
 import { ownTaker } from "../remote/takers.ts";
 import { isEnabled, pauseReason } from "../runner/autopilot.ts";
 import { ownerOf } from "../owners.ts";
-import { stripLinks } from "../review/post-template.ts";
+import { stripLinks } from "../task/review/post-format.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { addMessage, type StoreDeps } from "./store.ts";
 

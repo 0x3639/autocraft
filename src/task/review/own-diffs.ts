@@ -1,10 +1,10 @@
-// The PR's own diff at two of its heads, for the review round of the author's new commits (src/review/opus.ts): each head diffed against
+// The PR's own diff at two of its heads, for a review of the commits after an accepted head (src/task/kinds/review.ts, src/review/opus.ts): each head diffed against
 // its merge base with the base branch, as GitHub shows a PR's diff. Read from git in the shared repository cache, GitHub's compare when git
 // cannot say; never from a cache that a new runner process lacks.
-import { BASE_NAME } from "../core/rules.ts";
-import { exec, fixupDir, Git } from "../fixup/git.ts";
-import { ownerOf, slugOf } from "../owners.ts";
-import { SHARED_NAME } from "../sandbox/command.ts";
+import { BASE_NAME } from "../../core/rules.ts";
+import { exec, fixupDir, Git } from "../../fixup/git.ts";
+import { ownerOf, slugOf } from "../../owners.ts";
+import { SHARED_NAME } from "../../sandbox/command.ts";
 import { gh, type DiffResult } from "./diff.ts";
 
 /** `before`: the PR's own diff at the earlier head; `after`: at the later one. */

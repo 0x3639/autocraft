@@ -11,7 +11,7 @@ import { runTiered } from "../agents/step.ts";
 import { AREAS } from "../agents/steps.ts";
 import { loadSyncState } from "../data/mirror/index.ts";
 import { loadAreaDue, loadAreaDueLists, loadAreaLists, saveItemAreas, type AreaDue, type AskedList, type ItemAreaPut } from "../data/triage/index.ts";
-import { cachedDiff, ghDiff, splitDiff } from "../review/diff.ts";
+import { cachedDiff, ghDiff, splitDiff } from "../task/review/diff.ts";
 import { settles, type AreaAnswer } from "./parse.ts";
 import { AREA_PATHS_MAX, type AreaItem } from "./types.ts";
 import type { Db } from "../db/index.ts";

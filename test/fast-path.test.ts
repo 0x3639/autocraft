@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { decidePr } from "../src/core/decide.ts";
-import { sameAfterCleanMerge } from "../src/review/own-diff.ts";
+import { sameAfterCleanMerge } from "../src/task/review/own-diff.ts";
 import { HEAD, prFacts } from "./world.ts";
 
 const kinds = (f: Parameters<typeof decidePr>[0]): string[] => decidePr(f).actions.map((a) => a.kind);

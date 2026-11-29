@@ -2,7 +2,7 @@
 // Planning reads only the cache; the jobs that push refresh a missing or old entry first.
 import { PIPELINE_LOGIN_KEY } from "../core/rules.ts";
 import { slugOf } from "../owners.ts";
-import { gh } from "../review/diff.ts";
+import { gh } from "../task/review/diff.ts";
 import { sameRepo } from "./pushable.ts";
 import { setting } from "../data/control/index.ts";
 import { loadAuthorPermissions, loadItems, saveAuthorPermissions } from "../data/mirror/index.ts";

@@ -1,7 +1,7 @@
 // The Markdown the issue review step posts on an issue: the review, and a needs-info question to the reporter. The model's
 // texts are untrusted: each line is cleaned as the pull request review post cleans them (no mentions, no links outside the
 // repo's owner, no raw HTML). The note line that names the model is added by src/github/write.ts. No Node imports.
-import { cleanLine, stripLinks } from "../review/post-template.ts";
+import { cleanLine, stripLinks } from "../task/review/post-format.ts";
 import type { IssueReview } from "./prompt.ts";
 
 const HOLDS: Record<IssueReview["holds"], string> = { yes: "yes", partly: "partly", no: "no", unclear: "unclear: the issue does not say enough" };

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "./world-db.ts";
 import { carriedReviews } from "../src/review/carry.ts";
 import type { Db } from "../src/db/index.ts";
-import { changedHunks, changedLines, ownDiffKey } from "../src/review/own-diff.ts";
+import { changedHunks, changedLines, ownDiffKey } from "../src/task/review/own-diff.ts";
 import { prepareOpusInput, type OpusDeps } from "../src/review/opus.ts";
 import { conflictBucket } from "../src/fixup/conflict-state.ts";
 import { startWorkflows } from "../src/data/workflow/index.ts";

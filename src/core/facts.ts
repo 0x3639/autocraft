@@ -19,7 +19,7 @@ import { tierKey, tiersOf, type AuthorRef } from "../whitelist.ts";
 import { findingsOf } from "../premerge/store.ts";
 import { defectFix, followUpDefects, NO_FILE, stoppingDefects } from "../premerge/types.ts";
 import { parsePublic, storedDoubts } from "../review/opus-parse.ts";
-import { rereadPaceAt } from "../review/diff.ts";
+import { rereadPaceAt } from "../task/review/diff.ts";
 import { EXTRAS_PENDING_REASON } from "./sensitive.ts";
 import { CARRIED } from "../review/carry.ts";
 import { staleFrom } from "../review/discussion.ts";
@@ -489,7 +489,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   }
   base.pushChain = chain;
   if (state === "OPEN" && (chain.length > 1 || (!!head && !!push?.pushed.has(head)))) base.inFlight = true;
-  // The facts of the queue head's cached diff (src/review/diff.ts writes them with the cache); null when it is not cached.
+  // The facts of the queue head's cached diff (src/task/review/diff.ts writes them with the cache); null when it is not cached.
   const diffFacts = diffFactsOf(d.diff.get(`${ref}@${qh}`));
   // While the extras are pending the reasons are the conservative ones, and the wait itself keeps the PR off the rule.
   base.sensitive = diffFacts ? (diffFacts.pending ? [...diffFacts.reasons, EXTRAS_PENDING_REASON] : diffFacts.reasons) : null;

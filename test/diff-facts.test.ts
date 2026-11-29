@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { loadPrFacts } from "../src/core/facts.ts";
 import { EXTRAS_PENDING_REASON } from "../src/core/sensitive.ts";
-import { DIFF_FACTS_KEY, EXTRAS_TRIES, buildDiffFacts, cachedDiff, diffFactsOfCache, dropCachedDiff, noteReread, type DiffFetcher } from "../src/review/diff.ts";
+import { DIFF_FACTS_KEY, EXTRAS_TRIES, buildDiffFacts, cachedDiff, diffFactsOfCache, dropCachedDiff, noteReread, type DiffFetcher } from "../src/task/review/diff.ts";
 import { tmpdir, world, type World } from "./world-db.ts";
 
 // Other test files write the same fixture heads into the shared scratch cache.

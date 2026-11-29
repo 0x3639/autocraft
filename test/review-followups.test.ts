@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { backfillAuthorIds } from "../src/author-ids.ts";
-import { stripLinks } from "../src/review/post-template.ts";
+import { stripLinks } from "../src/task/review/post-format.ts";
 import { tierKey, tiersOf } from "../src/whitelist.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
