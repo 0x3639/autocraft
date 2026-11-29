@@ -122,13 +122,24 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
 }
 
 /**
+ * Whether a task's end leaves what started it in place: a nothing-to-do, a pushing kind that only replied, or a delta review
+ * with no accepted verdict.
+ */
+export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
+  if (outcome === "nothing-to-do") return true;
+  if (outcome !== "replied") return false;
+  if (task.pushes) return true;
+  return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
+}
+
+/**
  * Retry counts at a head, from the item's tasks created at or after `since` (`ItemRow.triesSince`; null counts every task
  * at the head), keyed by `triesKey`: by kind, and each do task on its own (design 3.5).
  */
 export async function triesAt(db: Db, item: ItemKey, head: string | null, since: string | null): Promise<Partial<Record<TriesKey, Tries>>> {
   const q = queryDb(db);
   const atHead = <T extends { where: (...a: any[]) => T }>(sel: T, t: string): T => (head === null ? sel.where(`${t}.head_at_start`, "is", null) : sel.where(`${t}.head_at_start`, "=", head));
-  let tasks = q.k.selectFrom("tasks as t").select(["t.id", "t.kind", "t.state", "t.outcome", "t.tries", "t.infra_failures", "t.ended_at"])
+  let tasks = q.k.selectFrom("tasks as t").select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.tries", "t.infra_failures", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number);
   tasks = atHead(tasks, "t");
   if (since !== null) tasks = tasks.where("t.created_at", ">=", since);
@@ -144,6 +155,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     keyOfTask.set(Number(t.id), key);
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
     e.work += Number(t.tries);
+    // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
+    if (t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], parse<TaskResult | null>(t.result as string | null, null))) e.work += 1;
     e.infra += Number(t.infra_failures);
     if (t.state === "done") e.nothingToDo = t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
