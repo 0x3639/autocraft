@@ -11,7 +11,7 @@ import { crashed, failedTargets, summaryTests, testLocations } from "../core/fai
 import type { CiState } from "../merge/ci-state.ts";
 import { CIFIX_UNREAD_DELAYS_MS, passesNote, repeatAfter } from "../core/rules.ts";
 import { optionalChecks } from "../optional-checks.ts";
-import { failureIds, failureKey, loadMainFailures, loadOwnIntegration, loadVsMain, loadVsMainAt, saveMainFailures, saveVsMain, type CheckFailures, type VsMainRow } from "../data/merge/index.ts";
+import { failureIds, failureKey, loadMainFailures, loadOwnIntegration, loadPrHeadFailures, loadVsMain, loadVsMainAt, saveMainFailures, savePrHeadFailures, saveVsMain, type CheckFailures, type VsMainRow } from "../data/merge/index.ts";
 import { loadLatestMainHeads, loadMainCiAt } from "../data/mirror/index.ts";
 import { redMainHeads } from "./index.ts";
 import type { PrChecks } from "../github/pr-checks.ts";
@@ -340,7 +340,8 @@ function entriesOf(c: CheckFailures | undefined): FailingTest[] | null {
  * default branch at the CI's base, or at its current head; `unknown` while a log is unread (read again when the run settles), and
  * new once it has stayed unread past UNREAD_BOUND_MS. Check names play no part in the comparison: a failing entry the mirror
  * names by check alone (`check:<name>`, src/item/facts.ts ciSummary) is turned into the tests and locations the head's failed
- * log names (`read`, kept in process per head). A check whose log cannot be read yet makes the answer unknown, one GitHub no
+ * log names (`read`, kept in process per head). A check whose log cannot be read yet makes the answer unknown, and new once the
+ * head's logs have stayed unread past UNREAD_BOUND_MS since the first unread read (stored in pr_head_failures); one GitHub no
  * longer serves, one that names nothing or one over the comparison's limit makes it new. `targets` are a red-main PR's target
  * failures (design 4.4): they count as red, never as not new.
  */
@@ -353,12 +354,19 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
     let pr = headReads.get(key);
     if (!pr) {
       const r = await read(db, repo, at.head);
+      const stamp = new Date(now).toISOString();
       if (r.kind === "failure") {
         pr = headFailures(r.failure);
         if (headReads.size >= HEAD_READS_MAX) headReads.delete(headReads.keys().next().value!);
         headReads.set(key, pr);
-      } else if (r.kind === "unread" && !r.permanent) return "unknown";
-      else return false;
+        await savePrHeadFailures(db, { repo, headSha: at.head, state: "read", keys: pr, reason: null, readAt: stamp });
+      } else if (r.kind === "unread" && !r.permanent) {
+        // The first unread read of the head is stored, so the bound holds across restarts; a read in between starts it again.
+        const stored = await loadPrHeadFailures(db, repo, at.head);
+        if (stored?.state !== "unread") await savePrHeadFailures(db, { repo, headSha: at.head, state: "unread", keys: {}, reason: oneLine(r.why), readAt: stamp });
+        else if (now - Date.parse(stored.readAt) >= UNREAD_BOUND_MS) return false;
+        return "unknown";
+      } else return false;
     }
     const out: FailingTest[] = [];
     for (const f of failingIn) {

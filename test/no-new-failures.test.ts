@@ -32,6 +32,19 @@ test("an unread main log is unknown, then new after the bound", async () => {
   assert.equal(await noNewFailures(db, "app", { head: "p", base: main }, [{ id: "a::t1" }], null, t + 25 * 3600_000), false);
 });
 
+test("a PR head whose log stays unread is unknown, then new a day after its first unread read, also across restarts", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: main, branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
+  const unread = async () => ({ kind: "unread" as const, why: "not yet", failure: { head: "p9", checks: [] }, permanent: false });
+  const byCheck = [{ id: "check:win / unit", check: "win / unit" }];
+  const t = Date.parse(at);
+  // Each call reads the log afresh, as after a restart: the bound comes from the stored first unread read.
+  assert.equal(await noNewFailures(db, "app", { head: "p9", base: null }, byCheck, null, t + 1000, unread), "unknown");
+  assert.equal(await noNewFailures(db, "app", { head: "p9", base: null }, byCheck, null, t + 23 * 3600_000, unread), "unknown");
+  assert.equal(await noNewFailures(db, "app", { head: "p9", base: null }, byCheck, null, t + 25 * 3600_000, unread), false);
+});
+
 test("a red PR whose failing check is named by the mirror passes when its log's failures are main's, whatever the check names", async () => {
   const { ciFacts } = await import("../src/item/facts.ts");
   const { saveChecks } = await import("../src/github/pr-checks.ts");

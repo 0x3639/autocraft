@@ -1,5 +1,6 @@
 // PR heads' failing checks compared with the red default branch's (`ci_vs_main`), and the failing tests and locations of the
-// default branch's red heads they are compared with (`main_ci_failures`). The rule is src/mainci/no-new.ts.
+// default branch's red heads they are compared with (`main_ci_failures`), and a PR head's own failures (`pr_head_failures`).
+// The rule is src/mainci/no-new.ts.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
@@ -69,6 +70,26 @@ export async function saveMainFailures(db: Db, f: MainFailures): Promise<void> {
       .onConflict((oc) => oc.columns(["repo", "head_sha"]).doUpdateSet((eb) => ({ state: eb.ref("excluded.state"), keys: eb.ref("excluded.keys"), reason: eb.ref("excluded.reason"), read_at: eb.ref("excluded.read_at") }))));
     await q.run(q.k.deleteFrom("main_ci_failures").where("repo", "=", f.repo)
       .where((eb) => eb.not(eb.exists(eb.selectFrom("main_ci as m").select(eb.lit(1).as("one")).where("m.repo", "=", f.repo).whereRef("m.head_sha", "=", "main_ci_failures.head_sha")))));
+  });
+}
+
+/** A PR head's failures from its logs (`pr_head_failures`), in the shape of a default-branch head's; an unread row keeps its first read time. */
+export type PrHeadFailures = Omit<MainFailures, "state"> & { state: "read" | "unread" };
+
+/** The stored failures of a PR head, or null when none were stored. */
+export async function loadPrHeadFailures(db: Db, repo: string, headSha: string): Promise<PrHeadFailures | null> {
+  const q = queryDb(db);
+  const r = (await q.all(q.k.selectFrom("pr_head_failures as f").select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"])
+    .where("f.repo", "=", repo).where("f.head_sha", "=", headSha)))[0];
+  return r ? { repo: r.repo, headSha: r.head_sha, state: r.state as PrHeadFailures["state"], keys: parse<Record<string, CheckFailures>>(r.keys, {}), reason: r.reason, readAt: r.read_at } : null;
+}
+
+/** Stores the failures of a PR head, replacing the row there. */
+export async function savePrHeadFailures(db: Db, f: PrHeadFailures): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.insertInto("pr_head_failures").values({ repo: f.repo, head_sha: f.headSha, state: f.state, keys: JSON.stringify(f.keys), reason: f.reason, read_at: f.readAt })
+      .onConflict((oc) => oc.columns(["repo", "head_sha"]).doUpdateSet((eb) => ({ state: eb.ref("excluded.state"), keys: eb.ref("excluded.keys"), reason: eb.ref("excluded.reason"), read_at: eb.ref("excluded.read_at") }))));
   });
 }
 
