@@ -56,7 +56,8 @@ test("a runner whose claims name too little login room gets no core task until a
   const claim = async (requestId: string, room?: number) => await claimCall(db, { tokenId, login: "olga", role: "operator" },
     { requestId, protocol: PROTOCOL_VERSION, helperVersion: "1.4.2", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, ...(room !== undefined && { maxTimeoutSeconds: room }) }, async () => true);
 
-  assert.equal(await route(), "olga", "a ready runner with no known login limit takes the approver's task");
+  await claim("first-claim");
+  assert.equal(await route(), "olga", "a ready, claiming runner with no known login limit takes the approver's task");
   await claim("short-room", 600);
   assert.equal(await route(), null, "with no long call queued, the short room alone keeps the task off the runner");
   assert.equal(ownRunner(await loadRouteView(db, Date.now()), "olga", "photocraft", "review").why, "login-refresh", "the item says it waits for the login");
