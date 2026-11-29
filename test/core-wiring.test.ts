@@ -9,8 +9,20 @@ import { SMOKE_EXPECT, smokeScenario } from "./sim/smoke.ts";
 import { simWorld } from "./sim/world.ts";
 import { itemId } from "../src/item/contract.ts";
 import { coreSimDeps } from "./core-sim.ts";
+import type { Db } from "../src/db/index.ts";
+import type { ItemKey } from "../src/item/contract.ts";
+import type { Exec } from "../src/fixup/git.ts";
+import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
+import { effectsOf, ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { endRun, insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
+import { enqueue, installEffectWriters } from "../src/effects/outbox.ts";
+import { coreWriters } from "../src/effects/writers.ts";
+import { reloadRepoOwners } from "../src/repos.ts";
+import { TEST_OWNER } from "./helpers/repos.ts";
+import { effectsStep, taskStep } from "../src/runner/core-steps.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
+const HEAD = "a".repeat(40);
 
 test("the smoke scenario runs on the real core steps", async () => {
   const t = await testDatabase("", "sqlite");
@@ -33,6 +45,63 @@ test("the smoke scenario runs on the real core steps", async () => {
       assert.equal(item.state, want.state, `${want.name}: ${got[i]}${detail}`);
       if (want.wait) assert.equal(item.wait?.kind, want.wait, `${want.name}: ${got[i]}${detail}`);
     }
+  } finally {
+    await t.close();
+  }
+});
+
+/** A database with the core on and one tracked repo holding PR #1, which a person started for review. */
+async function startedPr(t: Awaited<ReturnType<typeof testDatabase>>): Promise<{ db: Db; item: ItemKey }> {
+  const db = await t.open({ app: true });
+  const { queryDb } = await import("../src/db/query-db.ts");
+  const q = queryDb(db);
+  await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: START, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
+  await reloadRepoOwners(db);
+  await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 1, kind: "pr", state: "OPEN", title: "Fix a thing", author: "someone", additions: 5, deletions: 0, head_oid: HEAD, head_ref: "fix", head_repo: "someone/app", base_ref: "main", created_at: START, updated_at: START }));
+  const item = { repo: "app", number: 1 };
+  const row = await ensureItemRow(db, item, "pr", START);
+  const by = { login: "maint", at: START, via: "github" as const };
+  assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "review", started: by }, row.version));
+  return { db, item };
+}
+
+test("an effect the reducer queued reaches GitHub through the core's writers", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const calls: { args: string[]; input?: string }[] = [];
+    const exec: Exec = async (_cmd, args, opts) => {
+      calls.push({ args, ...(opts?.input !== undefined && { input: opts.input }) });
+      return args.includes("comment") ? { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/pull/1#issuecomment-77\n`, stderr: "" } : { code: 0, stdout: "[]", stderr: "" };
+    };
+    installEffectWriters(coreWriters({ exec }));
+    await enqueue(db, [{ item, as: null, key: "reply:1", kind: "comment", body: "The fix is in.", note: { kind: "reply", model: null } }], START);
+    await effectsStep(db, START);
+    const post = calls.find((c) => c.args.includes("comment") && c.args.includes("1"));
+    assert.ok(post, `no comment was posted: ${JSON.stringify(calls.map((c) => c.args))} ${JSON.stringify(await effectsOf(db, item))}`);
+    assert.match(post.input ?? "", /The fix is in\./);
+    assert.match(post.input ?? "", /autocraft-effect:reply:1/);
+    assert.deepEqual((await effectsOf(db, item)).filter((e) => e.effect.key === "reply:1").map((e) => e.state), ["done"]);
+  } finally {
+    installEffectWriters({});
+    await t.close();
+  }
+});
+
+test("a run whose end was written but whose event was lost still ends its task", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    // The run's end is written; the job dies before the reducer gets the event.
+    assert.ok(await endRun(db, run.id, { end: "outcome", outcome: "nothing-to-do", result: { summary: "nothing to change" } }, { at: START }));
+    assert.equal((await loadTask(db, task.id))?.state, "running");
+    await taskStep(db, START, {}, { taskId: task.id });
+    assert.notEqual((await loadTask(db, task.id))?.state, "running");
   } finally {
     await t.close();
   }
