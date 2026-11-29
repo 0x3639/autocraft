@@ -60,16 +60,21 @@ test("a clean update or a hand-merged item starts no post-merge review and files
   await tdb.close();
 });
 
-test("a post-merge review's blocking finding files an issue and hands it to the automatic fix", async () => {
+test("a post-merge review's regression finding files an issue and hands it to the automatic fix", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
   await approvedRow(db);
+  // A blocking finding neither Jev nor Haiku could class pauses the repo's merges instead (src/task/review/classify.ts).
   const effects = await postMergeEffects(db, ITEM, 5, {
-    summary: "s", findings: [{ title: "Drops the last row", detail: "The loop stops one early.", blocking: true }, { title: "Rename it", detail: "Naming.", blocking: false }],
+    summary: "s", findings: [
+      { title: "Drops the last row", detail: "The loop stops one early.", blocking: true, class: "regression" },
+      { title: "Rename it", detail: "Naming.", blocking: false },
+      { title: "Odd lock order", detail: "Unclear.", blocking: true },
+    ],
   });
-  assert.equal(effects.length, 2);
-  assert.equal(effects.filter((e) => e.kind === "open-issue" && e.regression).length, 1);
+  assert.equal(effects.length, 3);
+  assert.deepEqual(effects.map((e) => e.kind === "open-issue" && e.regression === true), [true, false, false], "only a classed regression goes to the automatic fix");
   await enqueue(db, effects, AT);
   await runOutbox(db, AT, { send: async () => ({ ok: true, result: { number: 42, url: "u" } }) });
   // onRegression got past its gates (setting on, an approver to run as) and took the filed issue: its row exists. The implement
@@ -85,7 +90,7 @@ test("one merged item starts at most the set number of automatic regression fixe
   await writeSetting(db, "postmerge_followup_implement_max", "1");
   await approvedRow(db);
   const effects = await postMergeEffects(db, ITEM, 5, {
-    summary: "s", findings: [{ title: "Drops the last row", detail: "Stops early.", blocking: true }, { title: "Loses the cache", detail: "Never kept.", blocking: true }],
+    summary: "s", findings: [{ title: "Drops the last row", detail: "Stops early.", blocking: true, class: "regression" }, { title: "Loses the cache", detail: "Never kept.", blocking: true, class: "regression" }],
   });
   await enqueue(db, effects, AT);
   let n = 40;

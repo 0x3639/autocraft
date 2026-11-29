@@ -10,7 +10,7 @@ import { t } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
 import { reviewPrompt } from "../review/prompts.ts";
-import { reviewBeforeRun, reviewContext } from "../review/context.ts";
+import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
 import { lintReview, stripReview } from "../review/lint.ts";
 import { classifyPostMerge } from "../review/classify.ts";
 import { runTask } from "../session.ts";
@@ -214,7 +214,7 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   prompt: (input) => reviewPrompt(scopeOf(input.task), input, input.context?.text ?? null),
   scopeSentence: () => null,
   end: reviewEnd,
-  beforeRun: reviewBeforeRun,
+  beforeRun: (db, task, inputs) => reviewBeforeRun(db, task, { ...reviewContextDeps, prDiff: inputs.prDiff }),
   context: reviewContext,
   lint: (db, task, report, o) => lintReview(db, task, report, o),
   strip: stripReview,

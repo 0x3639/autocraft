@@ -32,7 +32,7 @@ import { ITEM_SERVER } from "../itemtools/index.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { cachedDiff, gh, ghDiff } from "./review/diff.ts";
+import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import {
   GATE_REFUSALS_MAX, HARNESS_KINDS, OUTCOMES,
@@ -87,7 +87,8 @@ export type InputDeps = {
   question(db: Db, item: ItemKey): Promise<Question | null>;
   /** Whether the item is a pull request, as the mirror has it: only a PR has a diff to place. */
   isPr(db: Db, item: ItemKey): Promise<boolean>;
-  prDiff(db: Db, task: Task): Promise<string | null>;
+  /** The PR's diff at the task's head (the cached read), null when the task names no head. The session gets its text; a review's size check reads it before the seed. */
+  prDiff(db: Db, task: Task): Promise<DiffResult | null>;
   /** The failing checks' logs at the task's head, one text per check. */
   ciLogs(db: Db, task: Task): Promise<{ check: string; text: string }[]>;
   ownerStatements(db: Db, item: ItemKey): Promise<string[]>;
@@ -232,15 +233,7 @@ export const inputDeps: InputDeps = {
   parts: async (db, item) => (await loadItemRow(db, item))?.parts ?? [],
   question: (db, item) => openQuestion(db, item),
   isPr: async (db, item) => (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number))?.kind === "pr",
-  async prDiff(_db, task) {
-    if (!task.headAtStart) return null;
-    const r = await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff);
-    // A diff GitHub does not serve is not placed: the session has the tree, and a review of a change too large to review
-    // automatically ended before the seed (src/task/review/context.ts reviewBeforeRun).
-    if (!r.ok && r.tooLarge) return null;
-    if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
-    return r.text;
-  },
+  prDiff: async (_db, task) => task.headAtStart ? await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff) : null,
   async ciLogs(db, task) {
     // A repo with no CI: the failure is AutoCraft's build and test, whose log the build task holds.
     if (task.trigger.buildTask !== undefined) {
@@ -285,6 +278,17 @@ async function earlierNote(db: Db, task: Task, session: ItemSession, run: TaskRu
   return lines.length ? lines.join("\n") : null;
 }
 
+/**
+ * The PR diff text the session gets. A diff GitHub does not serve is not placed: the session has the tree, and a review of a
+ * change too large to review automatically ended before the seed (src/task/review/context.ts reviewBeforeRun).
+ */
+async function placedDiff(db: Db, task: Task, d: InputDeps): Promise<string | null> {
+  const r = await d.prDiff(db, task);
+  if (!r || (!r.ok && r.tooLarge)) return null;
+  if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
+  return r.text;
+}
+
 /** The inputs the harness places for a task (design 3.1), with the files written into the pod: CI logs and the PR diff. */
 export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule }): Promise<{ input: SessionInput; files: InputFile[] }> {
   const d: InputDeps = { ...inputDeps, ...o.inputs };
@@ -295,7 +299,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && task.scope !== "issue" && await d.isPr(db, task.item);
   const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs] = await Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
-    ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? d.prDiff(db, task) : Promise.resolve(null),
+    ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d) : Promise.resolve(null),
     d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo),
   ]);
@@ -434,7 +438,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   let session: ItemSession | null = null, ws: WorkspaceRef | null = null;
   try {
     if (kind.beforeRun) {
-      const p = await kind.beforeRun(db, task);
+      const p = await kind.beforeRun(db, task, d);
       if ("end" in p) return p.end;
       task = p.task;
     }
