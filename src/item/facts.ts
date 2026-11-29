@@ -258,7 +258,7 @@ const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done"
  * new review (owner, 11-26). `reviewDone`: goal review, a full review done since the goal started gave its recommendation.
  * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (check 8 waits for the mirror).
  */
-export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts & { aheadOfMirror: boolean } {
+export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts {
   const since = row.started?.at ?? null;
   const reviews = tasks.filter((t) => readCode(t) && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
   const full = reviews.filter((t) => t.scope === "full");

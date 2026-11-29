@@ -3,7 +3,7 @@
 import {
   AUTO_RULE, INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
   type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
-  type PausedWait, type PrFacts, type Question, type ReviewFacts, type Tries, type Wait, type WaitKind,
+  type PausedWait, type PrFacts, type Question, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
   HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
@@ -63,8 +63,7 @@ function liveDecision(f: Facts): Next | null {
   return oldest ? liveTask(f, oldest, false) : null;
 }
 
-/** ReviewFacts.aheadOfMirror (src/item/facts.ts reviewFacts): the accepted head is our push the mirror has not seen yet. */
-const aheadOfMirror = (f: PrFacts): boolean => (f.review as ReviewFacts & { aheadOfMirror?: boolean }).aheadOfMirror === true;
+const aheadOfMirror = (f: PrFacts): boolean => f.review.aheadOfMirror === true;
 
 const isChat = (task: Task): boolean => task.kind === "do" && !task.pushes;
 

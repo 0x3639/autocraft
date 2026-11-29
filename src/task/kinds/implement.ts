@@ -5,7 +5,7 @@
 import type { Db } from "../../db/index.ts";
 import { AUTO_RULE, itemId, WEIGHT_DEFAULT, type By, type ItemKey, type ItemRow } from "../../item/contract.ts";
 import type { Command } from "../../commands/contract.ts";
-import { SCOPE_SENTENCES, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult } from "../contract.ts";
+import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult } from "../contract.ts";
 import { loadItemRow } from "../../data/item/index.ts";
 import { runsOf } from "../../data/task/index.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
@@ -79,15 +79,13 @@ export const implementKind: KindModule = {
 
 // ---- a retry after the push ------------------------------------------------------------------------------------------------
 
-/** A gate record as the session writes it: with the commit the pass judged (contract-requests.md, E: `GateRecord.commit`). */
-type JudgedRecord = GateRecord & { commit?: string };
 
 /**
  * The commit of this task's last gate pass when it got through steps 1–5 (passed, or failed in the github layer at the push) and
  * no later pass refused it: the change a later try can push without a model call.
  */
 export async function pushableCommit(db: Db, taskId: number): Promise<string | null> {
-  const last = (await runsOf(db, taskId)).flatMap((r) => r.gate as JudgedRecord[]).at(-1);
+  const last = (await runsOf(db, taskId)).flatMap((r) => r.gate).at(-1);
   if (!last?.commit) return null;
   const r = last.result;
   return r.pass || (r.step === "push" && r.infra) ? last.commit : null;
