@@ -145,8 +145,8 @@ export function hiddenWaitText(w: Pick<RunnerWait, "hold" | "role">): string {
 
 /**
  * The person whose Task Runner a call waits for while its harness login renews, and when it renews: every runner that may take
- * the call now (a taker, or for started work a runner of its people) left calls at its latest claim for want of room on that login
- * (RunnerRow.loginRenewsAt, src/remote/calls.ts LOGIN_CUT_MIN_MS); the earliest renewal. Null when some runner may take it
+ * the call now (a taker, or for started work a runner of its people) claims with too little room on that login for a longer call
+ * (RunnerRow.loginRenewsAt, src/remote/calls.ts noteLoginRoom); the earliest renewal. Null when some runner may take it
  * without that wait, or none may.
  */
 export function loginWaitIn(v: RemoteView, c: TakerCall): { login: string; at: number } | null {
@@ -159,8 +159,8 @@ export function loginWaitIn(v: RemoteView, c: TakerCall): { login: string; at: n
 
 /**
  * When `login`'s harness login renews, while every Task Runner of theirs that reported lately waits for that renewal to take a call:
- * it reported `login-refresh` (no call fits before the refresh), or its latest claim left calls for want of the login's room
- * (RunnerRow.loginRenewsAt). The earliest renewal; null when one of their runners has no such wait, or none reported lately.
+ * it reported `login-refresh` (no call fits before the refresh), or its claims name too little of the login's room for a longer
+ * call (RunnerRow.loginRenewsAt). The earliest renewal; null when one of their runners has no such wait, or none reported lately.
  */
 export function loginRenewalOf(v: RemoteView, login: string): number | null {
   const key = login.toLowerCase(), nowMs = v.now;

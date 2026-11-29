@@ -57,7 +57,7 @@ export type RunnerRow = {
   canAgent: boolean; canAnswer: boolean; readiness: Readiness | null; until: string | null; reason: string | null; harness: string | null;
   models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; reportedAt: number | null; slots: number | null; busy: number | null;
   lastError: string | null; idleClaimAt: number | null; idleTiers: Tier[] | null; idleRepos: string[] | null;
-  /** When the runner's harness login renews, while its claims leave calls for want of that login's room (remote_helpers.login_renews_at). */
+  /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
   loginRenewsAt?: number | null;
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
