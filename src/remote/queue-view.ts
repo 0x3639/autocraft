@@ -6,7 +6,7 @@ import { t } from "../i18n/index.ts";
 import { gating } from "./claim-class.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { heldFor, startedOf } from "./started.ts";
-import { hhmm, loginWaitIn, runnerWaitText, waitingOnIn, type RunnerWait } from "./takers.ts";
+import { hhmm, loginRenewalOf, loginWaitIn, runnerWaitText, waitingOnIn, type RunnerWait } from "./takers.ts";
 import { runnerTakes } from "./rules.ts";
 import { skipsIn, taskOfStep, TASK_CHOICES } from "./my-tasks.ts";
 import { itemsFit, type ItemFilter } from "./task-items.ts";
@@ -34,7 +34,9 @@ export type WhyCall = { tier: Tier; promptId: string; step: string; repos: reado
   /** The one person whose runner it waits for (waitOf); `shown` as for `bound`. */
   waits?: ({ kind: "owner-off" } & RunnerWait | { kind: "owner"; login: string } | { kind: "login"; login: string; renewsAt: number }) & { shown: boolean } | null;
   /** The lowercase login whose runners skip it after their give-back or failed try, until when (cands.ts releaseSkip); `shown` as for `bound`. */
-  released?: { login: string; until: number; shown: boolean } | null };
+  released?: { login: string; until: number; shown: boolean } | null;
+  /** A follow-up or bound call whose only runners wait for their harness login to renew (takers.ts loginRenewalOf): whose, and when. */
+  renews?: { login: string; at: number; shown: boolean } | null };
 
 const skippedBy = (r: NonNullable<WhyCall["released"]>, login = r.login): string =>
   r.shown ? t("Skipped by {login}'s Task Runner until {time} UTC after its last try", { login, time: hhmm(r.until) }) : t("Waiting for a Task Runner");
@@ -51,6 +53,7 @@ const skippedBy = (r: NonNullable<WhyCall["released"]>, login = r.login): string
  */
 export function whyWaiting(c: WhyCall, runners: readonly ReadyRunner[], ahead: number, canWrite: (login: string, repo: string) => boolean): { code: ModelQueueWhyCode; text: string } {
   if (c.picked) return { code: "picked", text: c.picked.login ? `Picked by ${c.picked.login}` : "Picked by a user" };
+  if (c.renews && (c.followUp || c.bound)) return { code: c.followUp ? "session" : "bound", text: runnerWaitText({ login: c.renews.login, renewsAt: c.renews.at }, c.renews.shown) };
   if (c.followUp) return { code: "session", text: "Waiting for the Task Runner that holds its session" };
   if (c.bound) {
     const whose = c.bound.shown ? `${c.bound.login}'s Task Runner` : "the asker's own Task Runner";
@@ -128,7 +131,9 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     const asked = !about || r.refs.some((x) => about.has(`${x.repo}#${x.number}`));
     const waits = !asked || followUp || picked !== null || r.forLogin !== null ? null : waitOf(v, started, r, nowMs, showPicker);
     const released = releaseSkip(r, nowMs);
-    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits }, runners, n, canWrite);
+    const own = followUp ? r.sticky_login : r.forLogin;
+    const renewsAt = asked && picked === null && own ? loginRenewalOf(v, own) : null;
+    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits }, runners, n, canWrite);
     // A call of repos or a task no ready runner takes is passed over, so it is no call ahead of the next; nor is one bound to a user.
     if (!followUp && picked === null && r.forLogin === null && why.code !== "task-off" && why.code !== "items-off" && why.code !== "no-repo-access") ahead.set(r.tier, n + 1);
     if (!asked) continue;

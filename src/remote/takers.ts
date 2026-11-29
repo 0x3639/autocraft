@@ -158,6 +158,22 @@ export function loginWaitIn(v: RemoteView, c: TakerCall): { login: string; at: n
 }
 
 /**
+ * When `login`'s harness login renews, while every Task Runner of theirs that reported lately waits for that renewal to take a call:
+ * it reported `login-refresh` (no call fits before the refresh), or its latest claim left calls for want of the login's room
+ * (RunnerRow.loginRenewsAt). The earliest renewal; null when one of their runners has no such wait, or none reported lately.
+ */
+export function loginRenewalOf(v: RemoteView, login: string): number | null {
+  const key = login.toLowerCase(), nowMs = v.now;
+  const fresh = v.snapshot.runners.filter((r) => r.login.toLowerCase() === key && r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS);
+  const at = fresh.map((r) => {
+    if (r.readiness === "login-refresh" && r.until !== null && Date.parse(r.until) > nowMs) return Date.parse(r.until);
+    if (r.readiness === "ready" && (r.loginRenewsAt ?? 0) > nowMs) return r.loginRenewsAt!;
+    return null;
+  });
+  return at.length && at.every((x) => x !== null) ? Math.min(...(at as number[])) : null;
+}
+
+/**
  * Whether a taker other than the runner token `exceptToken` (null: any) may take `c` on `c.tier` now: where a call that a
  * model's safety filter declined can run once more (calls.ts submitCall). A bound call counts only its user's runners; an unbound
  * call also the runners of the people whose started work it is (StartedCalls.ownersFor).
