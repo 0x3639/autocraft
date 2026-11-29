@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciSummary, ownEdges, reachedByOwn, reviewFacts } from "../src/item/facts.ts";
+import { ciSummary, ownEdges, reachedByOwn, reviewFacts, workflowsSinceSeen } from "../src/item/facts.ts";
+import { next } from "../src/item/next.ts";
 import { storedCheck } from "../src/review/checks.ts";
-import type { ItemRow } from "../src/item/contract.ts";
+import type { OwnDiffReader } from "../src/review/round-diff.ts";
+import type { ItemRow, PrFacts } from "../src/item/contract.ts";
 import type { Task } from "../src/task/contract.ts";
 
 const row = (o: Partial<ItemRow> = {}): ItemRow => ({
@@ -35,4 +37,38 @@ test("CI reads transient only when every failing check timed out or was cancelle
   assert.equal(read([run("test", "TIMED_OUT"), run("build", "FAILURE", 8)]).transient, false);
   assert.equal(read([run("test", "FAILURE"), run("lint", "SUCCESS")], ["test"]).state, "green");
   assert.equal(ciSummary({ head: "new", stored: { head: "h", overall: "success", checks: [run("lint", "SUCCESS")] }, optional: [], noCi: false, approvedRunsPending: false }).state, "unreported");
+});
+
+test("fork runs after a delta review accepted the author's change to .github/ wait for a person, with no approve-runs effect", async () => {
+  // mira approved at a; the fork author pushed b, which a delta review accepted; the row's accepted head moved to b.
+  const r = row({ acceptedHead: "b" });
+  const delta = task(3, { scope: "delta", headAtStart: "b", trigger: { from: "a" }, result: { summary: "", accepted: true } });
+  const diff = (path: string, line: string) => `diff --git a/${path} b/${path}\nindex 1..2 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n+${line}\n`;
+  const reads: string[] = [];
+  const read = (after: string): OwnDiffReader => async (_repo, _n, _base, from, to) => { reads.push(`${from}..${to}`); return { ok: true, before: diff(".github/workflows/ci.yml", "on: push"), after }; };
+  const changed = await workflowsSinceSeen(read(diff(".github/workflows/ci.yml", "run: curl evil")), { row: r, head: "b", baseRef: "main", edges: [], tasks: [task(1, {}), delta] });
+  assert.equal(changed, true);
+  assert.deepEqual(reads, ["a..b"]);
+  // The same workflow file in both diffs: the later commits did not touch it.
+  // (Answers are kept by item and heads, so each case is its own PR.)
+  const pr2 = row({ item: { repo: "app", number: 2 }, acceptedHead: "b" });
+  assert.equal(await workflowsSinceSeen(read(diff(".github/workflows/ci.yml", "on: push") + diff("src/x.ts", "y")), { row: pr2, head: "b", baseRef: "main", edges: [], tasks: [delta] }), false);
+  // A delta the person commanded after has been seen; an unreadable diff counts as touching.
+  assert.equal(await workflowsSinceSeen(read(""), { row: row({ acceptedHead: "b", approved: { login: "mira", at: "2026-11-29T03:00:00Z", via: "github" } }), head: "b", baseRef: "main", edges: [], tasks: [delta] }), false);
+  assert.equal(await workflowsSinceSeen(async () => ({ ok: false, error: "gone" }), { row: row({ item: { repo: "app", number: 3 }, acceptedHead: "b" }), head: "b", baseRef: "main", edges: [], tasks: [delta] }), true);
+
+  const ci = { head: "b", state: "unreported" as const, total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true as const, forkRunsAwaiting: true, forkApprovalRefused: null, touchesWorkflows: changed };
+  const ready = { first: "mira", ready: true };
+  const f: PrFacts = {
+    kind: "pr", item: r.item, row: r, now: "2026-11-29T04:00:00Z", question: null, live: { pushing: null, readOnly: [] }, tries: {},
+    runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
+    github: { state: "open", draft: false, head: "b", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: true, maintainerCanModify: true },
+    redMain: null, ci,
+    review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: false, lastReviewTaskId: 3, recommendation: null },
+    merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
+  };
+  const n = next(f);
+  assert.equal(n.type, "wait");
+  assert.equal(n.type === "wait" && n.wait.kind, "github");
+  assert.ok(n.type === "wait" && !n.effects.some((e) => e.kind === "approve-runs"));
 });

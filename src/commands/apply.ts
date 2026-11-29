@@ -281,6 +281,8 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
       case "take":
         if (r.started?.login !== AUTO_RULE) break;
         r.started = by;
+        // The taker's work is a person's: an approval the automatic rule gave becomes theirs, so no switch pauses it.
+        if (r.approved?.login === AUTO_RULE) r.approved = by;
         lines.push(t("Taken over by {login}.", who));
         break;
       case "release":

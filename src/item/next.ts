@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
+  AUTO_RULE, INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
   type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type Next, type Pause,
   type PausedWait, type PrFacts, type Question, type ReviewFacts, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -223,9 +223,10 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const id = "id" in task ? task.id : task.taskId;
   const key = triesKey({ kind: task.kind, id });
   const tries: Tries | undefined = key ? f.tries[key] : undefined;
-  // paused
+  // paused: the switches and the surge breaker pause only automatic work, never a task a person asked for (owner, 11-28).
   const pause = f.paused[task.kind];
-  if (pause) return pausedWait(f, pause);
+  const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
+  if (pause && !(asked && (pause.by === "switch" || pause.by === "surge"))) return pausedWait(f, pause);
   // infra
   const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
   if (failures >= INFRA_FAILURES_MAX) {

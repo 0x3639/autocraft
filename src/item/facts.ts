@@ -20,6 +20,7 @@ import { optionalChecksOf } from "../optional-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
+import { roundOwnDiffs, type OwnDiffReader } from "../review/round-diff.ts";
 import { noNewFailures } from "../mainci/no-new.ts";
 import { redMainHead } from "./red-main.ts";
 import { layerHealthy } from "../effects/infra.ts";
@@ -37,11 +38,13 @@ import type { StoredCheck } from "../review/checks.ts";
 export type FactsDeps = {
   freshness: FreshnessRead;
   layerHealthy: (layer: InfraLayer) => Promise<boolean>;
+  /** The PR's own diffs at two heads, for the workflow files of commits a person has not seen. */
+  ownDiffs: OwnDiffReader;
 };
 
 let realFreshness: FreshnessRead | null = null;
 let installed: Partial<FactsDeps> = {};
-const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy, ...installed });
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy, ownDiffs: roundOwnDiffs, ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -50,6 +53,9 @@ const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness(
 export function installFactsDeps(d: Partial<FactsDeps>): void {
   installed = d;
 }
+
+/** Whether the workflow files changed between two heads, by `<repo>#<n>@<from>@<to>`: both are commits, so the answer holds. */
+const workflowCache = new Map<string, boolean>();
 
 /** Freshness answers by `<repo>#<n>@<head>@<default head>`: the rule reads git, and its answer holds while both heads stay. */
 const freshCache = new Map<string, boolean>();
@@ -80,6 +86,68 @@ export function ownEdges(made: readonly { from: string; to: string }[], tasks: r
   for (const m of made) out.set(`${m.from} ${m.to}`, { from: m.from, to: m.to });
   for (const t of tasks) if (t.outcome === "pushed" && t.headAtStart && t.pushedHead) out.set(`${t.headAtStart} ${t.pushedHead}`, { from: t.headAtStart, to: t.pushedHead });
   return [...out.values()];
+}
+
+/**
+ * The head a person last saw under `head`, when delta reviews accepted author commits since: walking back from `head`
+ * through our own pushes and the delta acceptances that ended after the person's last command (`ItemRow.started`,
+ * `approved`, a task they asked for), the `from` of the deepest such acceptance. `none`: no unseen acceptance lies under
+ * `head`, so its commits are the person's head and our pushes. `unknown`: the chain forks or an acceptance names no `from`.
+ */
+export function unseenBase(row: ItemRow, head: string, edges: readonly OwnEdge[], tasks: readonly Task[]): { base: string } | "none" | "unknown" {
+  const person = (b: { login: string } | null | undefined): boolean => !!b && b.login !== AUTO_RULE;
+  const seenAt = maxIso(
+    person(row.started) ? row.started!.at : null, person(row.approved) ? row.approved!.at : null,
+    ...tasks.filter((t) => person(t.requestedBy)).map((t) => t.createdAt),
+  );
+  const deltas = tasks.filter((t) => t.kind === "review" && t.scope === "delta" && t.state === "done" && t.result?.accepted === true
+    && t.headAtStart !== null && (seenAt === null || (t.endedAt ?? t.createdAt) > seenAt));
+  const reached = new Set([head]);
+  const froms = new Set<string>();
+  let unnamed = false;
+  for (const h of reached) {
+    for (const e of edges) if (e.to === h && e.from !== h) reached.add(e.from);
+    for (const t of deltas) {
+      if (t.headAtStart !== h) continue;
+      const from = t.trigger.from;
+      if (!from) { unnamed = true; continue; }
+      froms.add(from);
+      reached.add(from);
+    }
+  }
+  if (unnamed) return "unknown";
+  if (!froms.size) return "none";
+  // The deepest acceptance's `from`: no other acceptance lies under it.
+  const deepest = [...froms].filter((f) => ![...froms].some((g) => g !== f && reachedByOwnOrDelta(edges, deltas, g, f)));
+  return deepest.length === 1 ? { base: deepest[0]! } : "unknown";
+}
+
+/** Whether `base` lies under `head` through our own pushes and the given delta acceptances. */
+function reachedByOwnOrDelta(edges: readonly OwnEdge[], deltas: readonly Task[], base: string, head: string): boolean {
+  const reached = new Set([head]);
+  for (const h of reached) {
+    if (h === base) return true;
+    for (const e of edges) if (e.to === h && e.from !== h) reached.add(e.from);
+    for (const t of deltas) if (t.headAtStart === h && t.trigger.from) reached.add(t.trigger.from);
+  }
+  return false;
+}
+
+/** Whether the PR's own diff of any `.github/` file differs between two own diffs (`git diff` text), index lines aside. */
+export function workflowDiffChanged(before: string, after: string): boolean {
+  const chunks = (text: string): Map<string, string> => {
+    const out = new Map<string, string>();
+    for (const part of text.split(/^(?=diff --git )/m)) {
+      const m = /^diff --git a\/(\S+) b\/(\S+)/.exec(part);
+      if (!m) continue;
+      const body = part.replace(/^index .*$/m, "");
+      for (const path of new Set([m[1]!, m[2]!])) if (path.startsWith(".github/")) out.set(path, body);
+    }
+    return out;
+  };
+  const [a, b] = [chunks(before), chunks(after)];
+  for (const path of new Set([...a.keys(), ...b.keys()])) if (a.get(path) !== b.get(path)) return true;
+  return false;
 }
 
 // ---- pure: review cover -----------------------------------------------------------------------------------------------------
@@ -256,7 +324,7 @@ export function runnerRoute(s: RunnerSnapshot, o: { row: ItemRow; repo: string; 
 /**
  * The pause covering each step (design 5.1 paused). The global pipeline switch, the repo's switch and the outside-surge
  * breaker pause only automatic work; a step's breaker (per repo or for every repo) and the merge's daily limit pause any.
- * The global switch's ref is `switch:*`.
+ * A task a person asked for passes the switch and surge pauses of its kind (queuedHold). The global switch's ref is `switch:*`.
  */
 export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
   const out: Partial<Record<TaskKind | "merge", Pause>> = {};
@@ -412,6 +480,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const { reruns, refused: refusedRun } = ciEffects(effects, head);
     const fork = forkRuns(approval, head);
     const accepted = reachedByOwn(edges, row.acceptedHead, head);
+    // Check 14 reads it only for fork runs awaiting approval at an accepted head; elsewhere it is not read from git.
+    const touchesWorkflows = !accepted || !fork.awaiting ? !accepted && (files.get(key) ?? []).some((f) => f.path.startsWith(".github/"))
+      : await workflowsSinceSeen(deps.ownDiffs, { row, head, baseRef: it.base_ref ?? defaultBranch, edges, tasks });
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
@@ -419,8 +490,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       fresh: "unknown",
       forkRunsAwaiting: fork.awaiting,
       forkApprovalRefused: refusedRun ?? fork.denied,
-      // pr_files holds the PR's whole diff at its head, not each commit's: past the accepted head, a workflow file anywhere counts.
-      touchesWorkflows: !accepted && (files.get(key) ?? []).some((f) => f.path.startsWith(".github/")),
+      touchesWorkflows,
     };
     // Freshness reads git: only where the merge rule can use it.
     if (row.goal === "merge" && defaultBranch && (ci.state === "green" || (ci.state === "red" && ci.noNewFailures === true)))
@@ -475,6 +545,27 @@ async function freshAt(read: FreshnessRead, k: ItemKey, head: string, branch: st
     freshCache.set(key, r.fresh);
   }
   return r.fresh;
+}
+
+/**
+ * Whether commits a person has not seen change `.github/`: those between the head they saw and `head`, when delta reviews
+ * accepted author commits since (the owner approved fork runs only at the head a person saw). Diffs that cannot be read count
+ * as touching.
+ */
+export async function workflowsSinceSeen(read: OwnDiffReader, o: { row: ItemRow; head: string; baseRef: string; edges: readonly OwnEdge[]; tasks: readonly Task[] }): Promise<boolean> {
+  const { head, baseRef } = o, k = o.row.item;
+  const seen = unseenBase(o.row, head, o.edges, o.tasks);
+  if (seen === "none") return false;
+  if (seen === "unknown" || !baseRef) return true;
+  const key = `${keyOf(k)}@${seen.base}@${head}`;
+  const known = workflowCache.get(key);
+  if (known !== undefined) return known;
+  const r = await read(k.repo, k.number, baseRef, seen.base, head).catch(() => null);
+  if (!r?.ok) return true;
+  const changed = workflowDiffChanged(r.before, r.after);
+  if (workflowCache.size >= FRESH_CACHE_MAX) { const oldest = workflowCache.keys().next().value; if (oldest !== undefined) workflowCache.delete(oldest); }
+  workflowCache.set(key, changed);
+  return changed;
 }
 
 /** Whether `head` is the accepted head or reached from it by AutoCraft's own pushes (I8). */
