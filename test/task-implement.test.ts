@@ -6,6 +6,7 @@ import type { Db } from "../src/db/index.ts";
 import type { By, Facts, ItemKey, ItemRow } from "../src/item/contract.ts";
 import { ensureItemRow, eventLines, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { handOver } from "../src/task/kinds/implement.ts";
+import { reviewFacts } from "../src/item/facts.ts";
 import type { ReduceDeps } from "../src/item/reduce.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -21,7 +22,7 @@ const ola: By = { login: "ola", at: "2026-11-29T10:30:00.000Z", via: "discord" }
 const reduce: Partial<ReduceDeps> = {
   loadFacts: async (db, item) => {
     const row = await loadItemRow(db, item);
-    return row && ({ kind: "pr", item, row, github: { head: "c".repeat(40), author: "autocraft" }, question: null, live: { pushing: null, readOnly: [] }, redMain: null, merge: { inFlight: null } } as unknown as Facts);
+    return row && ({ kind: "pr", item, row, github: { head: "c".repeat(40), author: "autocraft" }, question: null, live: { pushing: null, readOnly: [] }, redMain: null, review: reviewFacts(row, "c".repeat(40), [], []), merge: { inFlight: null } } as unknown as Facts);
   },
   next: (f) => (f.row.goal === null
     ? { type: "done", state: "idle", why: "no goal" }
