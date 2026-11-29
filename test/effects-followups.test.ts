@@ -8,6 +8,13 @@ import type { ItemRow } from "../src/item/contract.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
+import { coreWriters } from "../src/effects/writers.ts";
+import { effectsOf } from "../src/data/item/index.ts";
+import type { EffectRow } from "../src/effects/contract.ts";
+import type { Exec } from "../src/github/git.ts";
+import { queryDb } from "../src/db/query-db.ts";
+import { reloadRepoOwners } from "../src/repos.ts";
+import { TEST_OWNER } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
 
 const AT = "2026-11-29T10:00:00.000Z";
@@ -68,5 +75,48 @@ test("a post-merge review's blocking finding files an issue and hands it to the 
   // onRegression got past its gates (setting on, an approver to run as) and took the filed issue: its row exists. The implement
   // command itself is applied by the reducer once the mirror has the issue.
   assert.ok(await loadItemRow(db, { repo: ITEM.repo, number: 42 }), "the regression issue is taken up for the automatic fix");
+  await tdb.close();
+});
+
+test("one merged item starts at most the set number of automatic regression fixes", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await writeSetting(db, "postmerge_followup_implement_max", "1");
+  await approvedRow(db);
+  const effects = await postMergeEffects(db, ITEM, 5, {
+    summary: "s", findings: [{ title: "Drops the last row", detail: "Stops early.", blocking: true }, { title: "Loses the cache", detail: "Never kept.", blocking: true }],
+  });
+  await enqueue(db, effects, AT);
+  let n = 40;
+  await runOutbox(db, AT, { send: async () => ({ ok: true, result: { number: ++n, url: "u" } }) });
+  const fixes = (await effectsOf(db, ITEM)).map((r) => (r.result as { fix?: { started: boolean } }).fix?.started);
+  assert.deepEqual(fixes, [true, false]);
+  assert.equal(await loadItemRow(db, { repo: ITEM.repo, number: 42 }), null, "the issue over the cap is left for a person");
+  await tdb.close();
+});
+
+test("a comment effect sent again after its lease ran out finds the comment its first send posted", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
+  await reloadRepoOwners(db);
+  const item = { repo: "app", number: 1 };
+  const r = await ensureItemRow(db, item, "issue", AT);
+  assert.ok(await writeItemRow(db, { ...r, state: "working", goal: "review", started: MIRA }, r.version));
+  const posts: string[][] = [];
+  const exec: Exec = async (_cmd, args) => {
+    if (args[0] === "api") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/1#issuecomment-9\n`, stderr: "" };
+    posts.push(args);
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const effect = { item, as: null, key: "reply:1", kind: "comment" as const, body: "The fix is in." };
+  const row: EffectRow = { id: 3, effect, state: "pending", tries: 0, nextAt: "2026-11-29T10:10:00.000Z", createdAt: AT, doneAt: null, error: null, result: null };
+  const got = await coreWriters({ exec }).comment!(db, effect, row);
+  assert.deepEqual(got, { url: `https://github.com/${TEST_OWNER}/app/issues/1#issuecomment-9` });
+  assert.deepEqual(posts, [], "nothing was posted a second time");
   await tdb.close();
 });

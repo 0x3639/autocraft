@@ -94,6 +94,8 @@ export const SETTINGS = {
   postmergeUnscopedSince: reg("postmerge_unscoped_since", "text", "9999", { owner: "review" }, (r) => r ?? "9999"),
   /** Whether AutoCraft starts implementing the follow-up issues of regressions and off-purpose defects (src/postmerge/fix-followups.ts): anything but "off" is on. */
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
+  /** The most automatic regression fixes one merged item starts (src/effects/followups.ts onRegression); 0 starts none. */
+  postmergeFollowupImplementMax: reg("postmerge_followup_implement_max", "int", 3, { owner: "review" }, (r) => intIn(r, 0, 50, 3)),
   discordIssueDailyUsd: reg("discord_issue_daily_usd", "float", 2, { owner: "discord" }, (r) => { const v = Number(r); return Number.isFinite(v) && v >= 0 ? v : 2; }),
   discordSignalDailyUsd: reg("discord_signal_daily_usd", "float", 1, { owner: "discord" }, (r) => { const v = Number(r); return Number.isFinite(v) && v >= 0 ? v : 1; }),
   /** The raw reaction emoji; the Discord module checks it and applies its default. */

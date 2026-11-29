@@ -2,20 +2,21 @@
 // item (src/github/guard.ts guardCoreEffect) and as the person `as` names, else the app. Installed once by the effects step
 // (src/runner/core-steps.ts) with installEffectWriters. A write GitHub refuses for good (4xx other than a rate limit) is an
 // Error; anything else an InfraError on the github layer; the outbox retries both on its series and lists the last failure.
+// A writer that creates a comment or an issue first looks on GitHub for the row's marker when an earlier send may have made
+// it (mayHaveSent), and returns what it finds instead of writing again.
 import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow } from "./contract.ts";
-import type { EffectWriters } from "./outbox.ts";
+import { effectMarker, mayHaveSent, type EffectWriters } from "./outbox.ts";
 import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
-import { onRegression } from "./followups.ts";
-import { noticeSender } from "./notice.ts";
+import type { NoticeSender } from "./notice.ts";
 import { guardCoreEffect, guardCoreRuns } from "../github/guard.ts";
 import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, httpStatus, type CloseHow } from "../github/write.ts";
 import type { Note } from "../github/note.ts";
 import { writeStatusComment } from "../prstatus/write.ts";
 import { readLive } from "../github/live.ts";
-import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
+import { loadItemRow } from "../data/item/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadRunApprovals, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
 import type { WaitingRun } from "../data/merge/types.ts";
@@ -23,14 +24,19 @@ import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { slugOf } from "../owners.ts";
 import { envVar } from "../env.ts";
-import { readTokenFile } from "../discord/keys.ts";
+import { readKeyFile, readTokenFile } from "../discord/keys.ts";
+import { noticeSenderOf } from "../discord/alerts.ts";
 import { RestClient, type DiscordRest } from "../discord/rest.ts";
 import { discordReplyWriter } from "../discord/reply-v2.ts";
 
 /** The audit login of the core's writes. */
 export const ACTOR = "core";
 
-export type WriterDeps = { exec: Exec; querier: () => Querier; discord: () => Pick<DiscordRest, "createMessage"> | null };
+export type WriterDeps = {
+  exec: Exec; querier: () => Querier; discord: () => Pick<DiscordRest, "createMessage"> | null;
+  /** The channel of `notify` effects; null when this instance has no Discord bot. */
+  notice: () => NoticeSender | null;
+};
 
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 
@@ -59,8 +65,31 @@ async function isPr(db: Db, item: ItemKey): Promise<boolean> {
   return (await loadItems(db, [item], "ref")).get(itemId(item))?.kind === "pr";
 }
 
+/** Looking on GitHub starts a little before the row was added, for the clocks of GitHub and this host. */
+const LOOKUP_SKEW_MS = 10 * 60_000;
+const lookupSince = (row: EffectRow): string => new Date(Date.parse(row.createdAt) - LOOKUP_SKEW_MS).toISOString();
+
+/** The lines `gh api --paginate --jq` printed for the items (comments or issues) whose body holds the row's marker. */
+async function marked(d: WriterDeps, item: ItemKey, path: string, select: string, row: EffectRow): Promise<string[]> {
+  const jq = `.[] | select(${select}((.body // "") | contains(${JSON.stringify(effectMarker(row))}))) | "\\(.number // "") \\(.html_url)"`;
+  const r = await d.exec("gh", ["api", "--paginate", `repos/${slugOf(item.repo)}/${path}${path.includes("?") ? "&" : "?"}since=${lookupSince(row)}&per_page=100`, "--jq", jq]);
+  if (r.code !== 0) throw failed(`${itemId(item)}: GitHub could not be read for an earlier send of effect ${row.id}`, r);
+  return r.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+}
+
+/** The comment an earlier send of the row posted on the item, found by its marker. */
+async function postedComment(d: WriterDeps, item: ItemKey, row: EffectRow): Promise<{ url: string | null } | null> {
+  const line = (await marked(d, item, `issues/${item.number}/comments`, "", row))[0];
+  return line === undefined ? null : { url: line.split(" ").pop() ?? null };
+}
+
+/** Posts `body` on the item; `body` carries the row's marker (effectMarker), by which a resend finds the comment instead. */
 async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Note, action: string, row: EffectRow): Promise<{ url: string | null }> {
   const g = await grants(db, e);
+  if (mayHaveSent(row)) {
+    const found = await postedComment(d, e.item, row);
+    if (found) return found;
+  }
   const r = await ghComment({ db, login: ACTOR }, g.item, d.exec, action, { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item) }, note, body, { effect: row.id });
   if (r.code !== 0) throw failed(`${itemId(e.item)}: the comment was not posted`, r);
   return { url: r.stdout.trim().split("\n").pop() ?? null };
@@ -120,7 +149,7 @@ async function close(db: Db, d: WriterDeps, e: Of<"close">, row: EffectRow): Pro
   const live = await readLive(q, e.item.repo, e.item.number);
   if (!live) throw new InfraError("github", `${itemId(e.item)}: GitHub returned no such item`);
   if (live.state !== "OPEN") return { skipped: `already ${live.state.toLowerCase()}` };
-  if (e.comment) await comment(db, d, e, e.comment, { by: "fixed-operator" }, "core-close-comment", row);
+  if (e.comment) await comment(db, d, e, `${e.comment}\n\n${effectMarker(row)}`, { by: "fixed-operator" }, "core-close-comment", row);
   let how: CloseHow = e.reason === "completed" ? "COMPLETED" : "NOT_PLANNED";
   if (e.reason === "duplicate" && e.duplicateOf) {
     const kept = await readLive(q, e.duplicateOf.repo, e.duplicateOf.number);
@@ -139,25 +168,19 @@ async function deleteBranch(db: Db, d: WriterDeps, e: Of<"delete-branch">, row: 
   return { deleted: r.stdout === "gone" ? "gone already" : e.branch };
 }
 
-/** Files a follow-up issue; a listed part records the issue as `filedAs`, and a regression starts its fix (src/effects/followups.ts). */
-async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<unknown> {
+/**
+ * Files a follow-up issue; `body` carries the row's marker, by which a resend finds the issue instead. What the filed issue
+ * starts (the part's `filedAs`, a regression's fix) is the outbox's, after the write (src/effects/outbox.ts afterIssueFiled).
+ */
+async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<{ number: number; url: string }> {
   const g = await grants(db, e);
-  const made = await createIssue({ db, login: ACTOR }, g.repo, d.exec, { repo: e.item.repo, target: itemId(e.item), title: e.title, body: e.body, action: "core-followup" },
-    { by: "model", kind: "follow-up", model: null }, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
-  if (e.part !== undefined) await markFiled(db, e.item, e.part, made.number);
-  if (e.regression) await onRegression(db, e.item, made.number, new Date().toISOString());
-  return made;
-}
-
-async function markFiled(db: Db, item: ItemKey, part: number, issue: number): Promise<void> {
-  for (let i = 0; i < 3; i++) {
-    const done = await db.write(async () => {
-      const row = await lockItemRow(db, item);
-      if (!row || row.parts.every((p) => p.n !== part || p.filedAs === issue)) return true;
-      return await writeItemRow(db, { ...row, parts: row.parts.map((p) => (p.n === part ? { ...p, filedAs: issue } : p)) }, row.version);
-    });
-    if (done) return;
+  if (mayHaveSent(row)) {
+    const line = (await marked(d, e.item, "issues?state=all", ".pull_request == null and ", row))[0];
+    const [n, url] = line?.split(" ") ?? [];
+    if (n && url && Number.isInteger(Number(n))) return { number: Number(n), url };
   }
+  return await createIssue({ db, login: ACTOR }, g.repo, d.exec, { repo: e.item.repo, target: itemId(e.item), title: e.title, body: e.body, action: "core-followup" },
+    { by: "model", kind: "follow-up", model: null }, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
 }
 
 /**
@@ -186,12 +209,12 @@ async function editComment(db: Db, d: WriterDeps, e: Of<"comment-edit">, row: Ef
 }
 
 /**
- * A notice to a person through the installed channel (src/effects/notice.ts). A person the channel cannot reach is recorded
- * in the result, since no retry reaches them; a process without the channel fails the effect, and the outbox retries it.
+ * A notice to a person by Discord direct message (src/effects/notice.ts). A person the channel cannot reach, and an instance
+ * with no Discord bot, are recorded in the result, since no retry reaches them.
  */
-async function notify(db: Db, e: Of<"notify">): Promise<unknown> {
-  const send = noticeSender();
-  if (!send) throw new Error("no notice channel: Discord is not running in this process");
+async function notify(db: Db, d: WriterDeps, e: Of<"notify">): Promise<unknown> {
+  const send = d.notice();
+  if (!send) return { notified: null, why: "no Discord bot is configured" };
   const r = await send(db, e.login, e.text);
   return r.sent ? { notified: e.login } : { notified: null, why: r.why };
 }
@@ -200,12 +223,21 @@ async function notify(db: Db, e: Of<"notify">): Promise<unknown> {
 export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   let client: Querier | undefined;
   let rest: RestClient | undefined;
+  let notice: NoticeSender | undefined;
+  // The bot from the configured files, read in the process that sends (the effects step runs in a runner job's child).
+  const bot = (): RestClient | null => {
+    const file = envVar("DISCORD_TOKEN_FILE");
+    return file ? (rest ??= new RestClient({ token: readTokenFile(file) })) : null;
+  };
   const d: WriterDeps = {
     exec: deps?.exec ?? realExec,
     querier: deps?.querier ?? (() => (client ??= new Client(1000))),
-    discord: deps?.discord ?? (() => {
-      const file = envVar("DISCORD_TOKEN_FILE");
-      return file ? (rest ??= new RestClient({ token: readTokenFile(file) })) : null;
+    discord: deps?.discord ?? bot,
+    notice: deps?.notice ?? (() => {
+      if (notice) return notice;
+      const keyFile = envVar("DISCORD_KEY_FILE");
+      const b = keyFile ? bot() : null;
+      return b && keyFile ? (notice = noticeSenderOf(readKeyFile(keyFile), b)) : null;
     }),
   };
   return {
@@ -219,7 +251,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     "delete-branch": (db, e, row) => deleteBranch(db, d, e, row),
     "open-issue": (db, e, row) => openIssue(db, d, e, row),
     "ask-author": (db, e, row) => askAuthor(db, d, e, row),
-    notify: (db, e) => notify(db, e),
+    notify: (db, e) => notify(db, d, e),
     ...redMainWriters(),
   };
 }
