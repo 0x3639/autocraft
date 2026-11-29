@@ -6,6 +6,7 @@ import type { EffectSender } from "../../src/effects/outbox.ts";
 import { AUTO_RULE, itemId, refs, type FailingTest, type ItemId, type ItemKey } from "../../src/item/contract.ts";
 import type { MergeAdapter, MergeEvent, MergePass, MergeQueue } from "../../src/merge/adapter.ts";
 import type { GateDeps } from "../../src/task/gate.ts";
+import { writeRedMainOpen, type RedMainGithub } from "../../src/item/red-main-pr.ts";
 import type { Surface } from "../../src/item/contract.ts";
 import { setRepoSwitches } from "../../src/data/control/repos.ts";
 import { setMainFixApproval } from "../../src/data/control/mainfix-approval.ts";
@@ -200,17 +201,15 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     if (wasRed && merged.some((m) => m.redMain)) {
       fixMain(r);
       r.mainRed = false;
-      await writeMainCi(r, false, []);
-      await send(state, { kind: "main-ci", at: now(), repo: r.name, head: r.mainHead, red: false, failing: [], keys: [] });
+      await mainSettles(r, false, []);
       return;
     }
     const red = redWith(r.landed);
     if (red && !wasRed) {
       r.mainRed = true;
-      await writeMainCi(r, true, red.failing);
       if (ours) for (const m of merged) state.classEvents.push({ kind: "landing", at: now(), item: m.key, why: red.why });
-      await send(state, { kind: "main-ci", at: now(), repo: r.name, head: r.mainHead, red: true, failing: red.failing, keys: [] });
-    } else await writeMainCi(r, r.mainRed, []);
+      await mainSettles(r, true, red.failing);
+    } else await mainSettles(r, r.mainRed, []);
     for (const other of state.items.values()) {
       if (other.key.repo !== r.name || other.state !== "open" || other.kind !== "pr") continue;
       if (merged.some((m) => state.textual.has(pairKey(itemId(m.key), itemId(other.key))))) await conflictByRead(other);
@@ -230,7 +229,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       const r = repoOf(it.key.repo);
       // A batch PR's members land with it (mergeBatch); the batch PR itself adds nothing of its own.
       if (it.batchOf === null) await landOnMain(r, [it], ours);
-      else { r.mainHead = sha(state, `${r.name}:main`); await writeMainCi(r, r.mainRed, []); }
+      else { r.mainHead = sha(state, `${r.name}:main`); await mainSettles(r, r.mainRed, []); }
       await send(state, { item: it.key, at: now(), key: `merged:${mergeSha}`, kind: "merged", by, sha: mergeSha });
       const issue = it.closes ? state.items.get(itemId(it.closes)) : undefined;
       if (issue?.state === "open") await ended(issue, "closed", by, null);
@@ -241,9 +240,15 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
 
   const writeMainCi = async (r: RepoSim, red: boolean, failing: FailingTest[]): Promise<void> => {
     const st = red ? "failure" : "success";
-    const row = { repo: r.name, head_sha: r.mainHead, branch: r.defaultBranch, state: st, failing: JSON.stringify(red ? [{ name: SIM_CHECK, url: null }] : []), checks: JSON.stringify([{ name: SIM_CHECK, state: st, url: null, ...(failing.length ? { tests: failing } : {}) }]), committed_at: now(), headline: "sim", first_seen_at: now(), state_changed_at: now(), updated_at: now() };
+    // The head's state as the CI poll classifies it (src/mainci/classify.ts); each check keeps GitHub's word.
+    const row = { repo: r.name, head_sha: r.mainHead, branch: r.defaultBranch, state: red ? "red" : "green", failing: JSON.stringify(red ? [{ name: SIM_CHECK, url: null }] : []), checks: JSON.stringify([{ name: SIM_CHECK, state: st, url: null, ...(failing.length ? { tests: failing } : {}) }]), committed_at: now(), headline: "sim", first_seen_at: now(), state_changed_at: now(), updated_at: now() };
     const { repo: _r, head_sha: _h, ...set } = row;
     await q.run(q.k.insertInto("main.main_ci").values(row).onConflict((oc) => oc.columns(["repo", "head_sha"]).doUpdateSet(set)));
+  };
+  /** The default branch's CI settles at its head, and the CI poll sends `main-ci`, as src/mainci/emit.ts does for every settled head. */
+  const mainSettles = async (r: RepoSim, red: boolean, failing: FailingTest[]): Promise<void> => {
+    await writeMainCi(r, red, failing);
+    await send(state, { kind: "main-ci", at: now(), repo: r.name, head: r.mainHead, red, failing, keys: [] });
   };
 
   const newItem = async (o: { repo: string; author: string; kind: "pr" | "issue"; draft?: boolean; fork?: boolean; branch?: string; title?: string; body?: string; closes?: ItemKey; redMain?: boolean; batchOf?: number; head?: string; failing?: FailingTest[] | null }): Promise<ItemSim> => {
@@ -326,6 +331,17 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     return { ok: true, head: input.commit };
   };
 
+  const redMainGithub: RedMainGithub = {
+    async open(_db, e) {
+      const open = [...state.items.values()].find((x) => x.key.repo === e.item.repo && x.branch === e.branch && x.state === "open");
+      const pr = open ?? await newItem({ repo: e.item.repo, author: SIM_APP, kind: "pr", branch: e.branch, title: e.title, body: e.body, redMain: true });
+      return { number: pr.key.number, url: `https://github.com/sim/${pr.key.repo}/pull/${pr.key.number}` };
+    },
+    // newItem writes the mirror row before it returns.
+    mirror: async (_db, pr) => state.items.has(itemId(pr)),
+    close: async () => "closed",
+  };
+
   const sendEffect: EffectSender = async (_db, row: EffectRow): Promise<EffectOutcome> => {
     const e = row.effect;
     const it = state.items.get(itemId(e.item));
@@ -377,10 +393,11 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
         record({ item: issue.key, kind: e.kind, as, detail: itemId(e.item) });
         return { ok: true, result: { number: issue.key.number } };
       }
+      // The real writer: it opens the PR (adopting one an earlier try opened), finds it in the mirror and applies its intent.
       case "open-red-main-pr": {
-        const pr = await newItem({ repo: e.item.repo, author: SIM_APP, kind: "pr", branch: e.branch, title: e.title, body: e.body, redMain: true });
-        record({ item: pr.key, kind: e.kind, as });
-        return { ok: true, result: { number: pr.key.number } };
+        const out = await writeRedMainOpen(state.db, e, row, { github: redMainGithub, now: () => new Date(clock.ms()) });
+        if ("number" in out) record({ item: { repo: e.item.repo, number: out.number }, kind: e.kind, as });
+        return { ok: true, result: out };
       }
       case "close-red-main-pr": {
         record({ item: e.item, kind: e.kind, as });
@@ -510,8 +527,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       r.mainHead = sha(state, `${repo}:main`);
       r.mainRed = o.red;
       if (!o.red) fixMain(r);
-      await writeMainCi(r, o.red, o.failing ?? []);
-      await send(state, { kind: "main-ci", at: now(), repo, head: r.mainHead, red: o.red, failing: o.failing ?? [], keys: [] });
+      await mainSettles(r, o.red, o.failing ?? []);
     },
     async comment(k, author, body) {
       const it = itemOf(k);
@@ -567,8 +583,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     async mainMoves(repo) {
       const r = repoOf(repo);
       r.mainHead = sha(state, `${r.name}:main`);
-      await writeMainCi(r, r.mainRed, []);
-      await send(state, { kind: "main-ci", at: now(), repo: r.name, head: r.mainHead, red: r.mainRed, failing: [], keys: [] });
+      await mainSettles(r, r.mainRed, []);
     },
     async landOver(k) {
       await gh.mainMoves(k.repo);
