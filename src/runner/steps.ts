@@ -12,8 +12,6 @@ import { envVar } from "../env.ts";
 import { stageOfStep } from "../stages/registry.ts";
 import { byOfJob } from "../github/guard.ts";
 import { stepDeadlineMin } from "./deadlines.ts";
-import { CLAUDE_PROMPTS } from "../prompts/index.ts";
-import { mapSeq } from "../async-seq.ts";
 import { jobRunId } from "./resuming.ts";
 import { findingKey, loadFindings, loadScans } from "../data/security/index.ts";
 import type { Db } from "../db/index.ts";

@@ -34,15 +34,15 @@ function seedPrompts(): Map<string, Rev[]> {
   const rev = (rev: number, kind: Rev["kind"], body: string, author: string, min: number, note: string, follows = false, fromRev: number | null = null): Rev =>
     ({ rev, kind, body, follows, author, at: ago(min), note, fromRev, active: false, version: versionOf(stripLocks(body)) });
   const m = new Map<string, Rev[]>();
-  const opus = codeBody("review.opus");
-  m.set("review.opus", [
-    rev(3, "edit", variant("review.opus", "edit"), "kiri-n", 95, "Ask for the reference section checked"),
-    rev(2, "edit", variant("review.opus", "edit").replace("name the reference page section you checked.", "keep it short."), "ochre-fox", 2900, "Prefer small fixes"),
-    rev(1, "release", opus, "release", 2900, "Release default", true),
+  const session = codeBody("fix.session");
+  m.set("fix.session", [
+    rev(3, "edit", variant("fix.session", "edit"), "kiri-n", 95, "Ask for the reference section checked"),
+    rev(2, "edit", variant("fix.session", "edit").replace("name the reference page section you checked.", "keep it short."), "ochre-fox", 2900, "Prefer small fixes"),
+    rev(1, "release", session, "release", 2900, "Release default", true),
   ]);
-  m.set("premerge.opus", [
-    rev(2, "edit", variant("premerge.opus", "edit"), "ochre-fox", 4300, "Prefer small fixes before merge"),
-    rev(1, "release", variant("premerge.opus", "older"), "release", 4300, "Release default", true),
+  m.set("fixup.check", [
+    rev(2, "edit", variant("fixup.check", "edit"), "ochre-fox", 4300, "Prefer small fixes before merge"),
+    rev(1, "release", variant("fixup.check", "older"), "release", 4300, "Release default", true),
   ]);
   m.set("fixup.patch", [
     rev(2, "edit", variant("fixup.patch", "relock"), "kiri-n", 7200, "Keep diffs minimal"),
