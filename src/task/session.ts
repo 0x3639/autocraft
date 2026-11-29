@@ -26,7 +26,7 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import {
   GATE_REFUSALS_MAX, HARNESS_KINDS, OUTCOMES,
   type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type KindModule, type RunEnd, type SessionForm, type SessionInput,
-  type SessionReport, type Task, type TaskKind, type TaskRun, type TaskState,
+  type SessionReport, type Task, type TaskRun, type TaskState,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { NotBuiltError } from "../item/not-built.ts";
