@@ -1,42 +1,124 @@
 // Reads and writes of tasks and task_runs (design 8.1), on SQLite and Postgres. T1.2. Sessions: ./sessions.ts (T1.5).
 import type { Db } from "../../db/index.ts";
-import type { ItemKey, Tries, TriesKey } from "../../item/contract.ts";
-import type { RunEnd, Task, TaskKind, TaskResult, TaskRun, TaskSpec, TaskState, GateRecord } from "../../task/contract.ts";
-import { notBuilt } from "../../item/not-built.ts";
+import * as kx from "../../db/kx.ts";
+import { queryDb } from "../../db/query-db.ts";
+import { triesKey, type By, type ItemKey, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
+import type { CannotBlock, GateRecord, InfraLayer, RunEnd, Task, TaskKind, TaskResult, TaskRun, TaskSpec, TaskState, TaskTrigger } from "../../task/contract.ts";
+
+const parse = <T>(text: string | null | undefined, fallback: T): T => {
+  if (text === null || text === undefined) return fallback;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return fallback;
+  }
+};
+const json = (v: unknown): string => JSON.stringify(v);
+const keyOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
+
+// ---- tasks
+
+type TaskDbRow = {
+  id: number | string; repo: string; number: number | string; kind: string; scope: string | null; pushes: number | string; instruction: string | null;
+  trigger: string | null; requested_by: string | null; requested_via: string | null; head_at_start: string | null; state: string; outcome: string | null;
+  result: string | null; pushed_head: string | null; tries: number | string; infra_failures: number | string; not_before: string | null;
+  session_id: number | string | null; created_at: string; ended_at: string | null;
+};
+const TASK_COLS = kx.cols("tasks");
+
+/** `requestedBy.at` is the task's creation time: the table keeps no separate request time. */
+const taskOf = (r: TaskDbRow): Task => ({
+  id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, kind: r.kind as TaskKind, scope: r.scope as Task["scope"], pushes: Number(r.pushes) === 1,
+  instruction: r.instruction, trigger: parse<TaskTrigger>(r.trigger, {}),
+  requestedBy: r.requested_by === null ? null : ({ login: r.requested_by, at: r.created_at, via: (r.requested_via ?? "github") as Via } satisfies By),
+  headAtStart: r.head_at_start, state: r.state as TaskState, outcome: r.outcome as Task["outcome"], result: parse<TaskResult | null>(r.result, null),
+  pushedHead: r.pushed_head, tries: Number(r.tries), infraFailures: Number(r.infra_failures), notBefore: r.not_before,
+  sessionId: r.session_id === null ? null : Number(r.session_id), createdAt: r.created_at, endedAt: r.ended_at,
+});
 
 /**
- * Inserts a queued task; the unique index refuses a second live pushing task for the item (I10). Callers never rely on the
- * refusal: a person's pushing task behind a live one waits on the row (`ItemRow.requests`, src/commands/apply.ts).
+ * Inserts a queued task; the unique index refuses a second live pushing task for the item (I10): the insert throws. Callers never
+ * rely on the refusal: a person's pushing task behind a live one waits on the row (`ItemRow.requests`, src/commands/apply.ts).
  */
 export async function insertTask(db: Db, spec: TaskSpec, at: string): Promise<Task> {
-  return notBuilt("insertTask");
+  const q = queryDb(db);
+  return db.write(async () => {
+    const r = await q.get(q.k.insertInto("tasks").values({
+      repo: spec.item.repo, number: spec.item.number, kind: spec.kind, scope: spec.scope, pushes: spec.pushes ? 1 : 0, instruction: spec.instruction,
+      trigger: json(spec.trigger), requested_by: spec.requestedBy?.login ?? null, requested_via: spec.requestedBy?.via ?? null,
+      head_at_start: spec.headAtStart, state: "queued", created_at: at,
+    }).returning(TASK_COLS));
+    return taskOf(r as TaskDbRow);
+  });
 }
 
 export async function loadTask(db: Db, id: number): Promise<Task | null> {
-  return notBuilt("loadTask");
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("tasks").select(TASK_COLS).where("id", "=", id));
+  return r ? taskOf(r as TaskDbRow) : null;
 }
 
 /** The item's live tasks (queued or running), oldest first. */
 export async function liveTasks(db: Db, item: ItemKey): Promise<Task[]> {
-  return notBuilt("liveTasks");
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("state", "in", ["queued", "running"]).orderBy("id"));
+  return rows.map((r) => taskOf(r as TaskDbRow));
 }
 
 export async function liveTasksMany(db: Db, items: ItemKey[]): Promise<Map<string, Task[]>> {
-  return notBuilt("liveTasksMany");
+  const out = new Map<string, Task[]>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", part)).where("state", "in", ["queued", "running"]).orderBy("id"));
+    for (const r of rows) {
+      const t = taskOf(r as TaskDbRow);
+      const list = out.get(keyOf(t.item));
+      if (list) list.push(t);
+      else out.set(keyOf(t.item), [t]);
+    }
+  }
+  return out;
 }
 
-/** Queued tasks across items, for the task worker and the runners' pick, oldest first. */
+/** Queued tasks across items, for the task worker and the runners' pick, oldest first. `notBefore` is the caller's to check. */
 export async function queuedTasks(db: Db, o?: { repo?: string; kinds?: TaskKind[]; limit?: number }): Promise<Task[]> {
-  return notBuilt("queuedTasks");
+  if (o?.kinds && !o.kinds.length) return [];
+  const q = queryDb(db);
+  let sel = q.k.selectFrom("tasks").select(TASK_COLS).where("state", "=", "queued");
+  if (o?.repo !== undefined) sel = sel.where("repo", "=", o.repo);
+  if (o?.kinds) sel = sel.where(kx.inList(db, "kind", o.kinds));
+  sel = sel.orderBy("created_at").orderBy("id");
+  if (o?.limit !== undefined) sel = sel.limit(o.limit);
+  return (await q.all(sel)).map((r) => taskOf(r as TaskDbRow));
 }
 
+/** The item's tasks, oldest first; with `limit`, the latest that many. */
 export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number }): Promise<Task[]> {
-  return notBuilt("tasksOf");
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
+  const rows = await q.all(o?.limit === undefined ? sel.orderBy("id") : sel.orderBy("id", "desc").limit(o.limit));
+  if (o?.limit !== undefined) rows.reverse();
+  return rows.map((r) => taskOf(r as TaskDbRow));
 }
 
-/** Moves a task's state; false when it was not in `from`. */
+/**
+ * Moves a task's state; false when it was not in `from`. A move to done or cancelled sets `ended_at` to `at`; a field left out of
+ * the patch is not changed.
+ */
 export async function moveTask(db: Db, id: number, from: TaskState[], patch: { state: TaskState; at: string; outcome?: Task["outcome"]; result?: TaskResult | null; pushedHead?: string | null; tries?: number; infraFailures?: number; notBefore?: string | null; sessionId?: number | null }): Promise<boolean> {
-  return notBuilt("moveTask");
+  if (!from.length) return false;
+  const q = queryDb(db);
+  const set: Record<string, unknown> = { state: patch.state, ended_at: patch.state === "done" || patch.state === "cancelled" ? patch.at : null };
+  if (patch.outcome !== undefined) set.outcome = patch.outcome;
+  if (patch.result !== undefined) set.result = patch.result === null ? null : json(patch.result);
+  if (patch.pushedHead !== undefined) set.pushed_head = patch.pushedHead;
+  if (patch.tries !== undefined) set.tries = patch.tries;
+  if (patch.infraFailures !== undefined) set.infra_failures = patch.infraFailures;
+  if (patch.notBefore !== undefined) set.not_before = patch.notBefore;
+  if (patch.sessionId !== undefined) set.session_id = patch.sessionId;
+  return db.write(async () => (await q.run(q.k.updateTable("tasks").set(set as never).where("id", "=", id).where("state", "in", from))).changes === 1);
 }
 
 /**
@@ -44,33 +126,115 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
  * at the head), keyed by `triesKey`: by kind, and each do task on its own (design 3.5).
  */
 export async function triesAt(db: Db, item: ItemKey, head: string | null, since: string | null): Promise<Partial<Record<TriesKey, Tries>>> {
-  return notBuilt("triesAt");
+  const q = queryDb(db);
+  const atHead = <T extends { where: (...a: any[]) => T }>(sel: T, t: string): T => (head === null ? sel.where(`${t}.head_at_start`, "is", null) : sel.where(`${t}.head_at_start`, "=", head));
+  let tasks = q.k.selectFrom("tasks as t").select(["t.id", "t.kind", "t.state", "t.outcome", "t.tries", "t.infra_failures", "t.ended_at"])
+    .where("t.repo", "=", item.repo).where("t.number", "=", item.number);
+  tasks = atHead(tasks, "t");
+  if (since !== null) tasks = tasks.where("t.created_at", ">=", since);
+  let runs = q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.task_id", "r.end_kind", "r.layer", "r.ended_at"])
+    .where("t.repo", "=", item.repo).where("t.number", "=", item.number).where("r.ended_at", "is not", null);
+  runs = atHead(runs, "t");
+  if (since !== null) runs = runs.where("t.created_at", ">=", since);
+  const [taskRows, runRows] = await Promise.all([q.all(tasks.orderBy("t.id")), q.all(runs.orderBy("r.id"))]);
+  const out: Partial<Record<TriesKey, Tries>> = {};
+  const keyOfTask = new Map<number, TriesKey>();
+  for (const t of taskRows) {
+    const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id) }) as TriesKey;
+    keyOfTask.set(Number(t.id), key);
+    const e = (out[key] ??= { head, since, work: 0, infra: 0 });
+    e.work += Number(t.tries);
+    e.infra += Number(t.infra_failures);
+    if (t.state === "done") e.nothingToDo = t.outcome === "nothing-to-do";
+  }
+  for (const r of runRows) {
+    const e = out[keyOfTask.get(Number(r.task_id)) as TriesKey];
+    if (!e) continue;
+    if (e.lastEndedAt === undefined || (r.ended_at as string) >= e.lastEndedAt) {
+      e.lastEndedAt = r.ended_at as string;
+      if (r.end_kind === "infra") e.lastLayer = r.layer as InfraLayer;
+      else delete e.lastLayer;
+    }
+  }
+  return out;
 }
 
 // ---- task_runs
 
+type RunDbRow = {
+  id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
+  workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
+  error: string | null; gate: string | null; turns: number | string; cost: number | string; transcript: string | null;
+};
+const RUN_COLS = kx.cols("task_runs");
+
+/** What the `error` column holds for an outcome end: the parts of a RunEnd the table has no column for. */
+type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
+
+function endOf(r: RunDbRow): RunEnd | null {
+  if (r.end_kind === null) return null;
+  if (r.end_kind === "infra") return { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
+  const d = parse<OutcomeData>(r.error, {});
+  if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}) };
+  return { end: "outcome", outcome: r.outcome as "pushed", result: d.result ?? { summary: "" }, ...(d.pushedHead ? { pushedHead: d.pushedHead } : {}) };
+}
+
+const runOf = (r: RunDbRow): TaskRun => ({
+  id: Number(r.id), taskId: Number(r.task_id), try: Number(r.try),
+  runner: r.runner_login === null ? null : { login: r.runner_login, helper: r.runner_helper }, callId: r.call_id, workspaceId: r.workspace_id,
+  claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost), transcript: r.transcript,
+});
+
 export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
-  return notBuilt("insertRun");
+  const q = queryDb(db);
+  return db.write(async () => {
+    const r = await q.get(q.k.insertInto("task_runs").values({
+      task_id: run.taskId, try: run.try, runner_login: run.runner?.login ?? null, runner_helper: run.runner?.helper ?? null, call_id: run.callId,
+      workspace_id: run.workspaceId, claimed_at: run.claimedAt,
+    }).returning(RUN_COLS));
+    return runOf(r as RunDbRow);
+  });
 }
 
 /** Ends a live run once; false when it had ended. */
 export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; turns: number; cost: number; transcript?: string | null }): Promise<boolean> {
-  return notBuilt("endRun");
+  const q = queryDb(db);
+  let error: string | null;
+  if (end.end === "infra") error = end.error;
+  else if (end.outcome === "failed") error = json({ why: end.why, ...(end.result ? { result: end.result } : {}), ...(end.cannot ? { cannot: end.cannot } : {}) } satisfies OutcomeData);
+  else error = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
+  return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
+    ended_at: o.at, end_kind: end.end, outcome: end.end === "outcome" ? end.outcome : null, layer: end.end === "infra" ? end.layer : null, error,
+    turns: o.turns, cost: o.cost, transcript: o.transcript ?? null,
+  }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
 }
 
 export async function addGateRecord(db: Db, runId: number, record: GateRecord): Promise<void> {
-  return notBuilt("addGateRecord");
+  const q = queryDb(db);
+  await db.write(async () => {
+    const r = await q.get(q.k.selectFrom("task_runs").select("gate").where("id", "=", runId));
+    if (!r) return;
+    const gate = parse<GateRecord[]>(r.gate, []);
+    gate.push(record);
+    await q.run(q.k.updateTable("task_runs").set({ gate: json(gate) }).where("id", "=", runId));
+  });
 }
 
 export async function loadRun(db: Db, id: number): Promise<TaskRun | null> {
-  return notBuilt("loadRun");
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("task_runs").select(RUN_COLS).where("id", "=", id));
+  return r ? runOf(r as RunDbRow) : null;
 }
 
 export async function runsOf(db: Db, taskId: number): Promise<TaskRun[]> {
-  return notBuilt("runsOf");
+  const q = queryDb(db);
+  return (await q.all(q.k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id"))).map((r) => runOf(r as RunDbRow));
 }
 
 /** Runs claimed and not ended, for the sweep and the runner lease checks. */
 export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun[]> {
-  return notBuilt("liveRuns");
+  const q = queryDb(db);
+  let sel = q.k.selectFrom("task_runs").select(RUN_COLS).where("ended_at", "is", null);
+  if (o?.runner !== undefined) sel = sel.where("runner_login", "=", o.runner);
+  return (await q.all(sel.orderBy("id"))).map((r) => runOf(r as RunDbRow));
 }

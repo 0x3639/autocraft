@@ -1,43 +1,186 @@
 // Reads and writes of the core's item tables (design 8.1): item_state, questions, item_events and effects, on SQLite and
 // Postgres. Rows come back as the contract's types; JSON columns are parsed here and nowhere else. T1.2.
+import { sql } from "kysely";
 import type { Db } from "../../db/index.ts";
-import type { By, EventLine, ItemKey, ItemRow, Question, RecheckKey, State } from "../../item/contract.ts";
+import * as kx from "../../db/kx.ts";
+import { queryDb } from "../../db/query-db.ts";
+import {
+  INFRA_RECHECK_MS, type By, type Cause, type EventKind, type EventLine, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  type MergeRefused, type MergeStarted, type Parked, type Part, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
+  type State, type Via, type Wait,
+} from "../../item/contract.ts";
 import type { Effect, EffectRow } from "../../effects/contract.ts";
 import type { Command } from "../../commands/contract.ts";
-import { notBuilt } from "../../item/not-built.ts";
+import type { TaskSpec } from "../../task/contract.ts";
+
+const parse = <T>(text: string | null | undefined, fallback: T): T => {
+  if (text === null || text === undefined) return fallback;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return fallback;
+  }
+};
+const json = (v: unknown): string => JSON.stringify(v);
+const jsonOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : JSON.stringify(v));
+const keyOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
 
 // ---- item_state
 
+type StateDbRow = {
+  repo: string; number: number | string; kind: string; state: string; goal: string | null; full_review: number | string;
+  started_by: string | null; started_at: string | null; started_via: string | null;
+  approved_by: string | null; approved_at: string | null; approved_via: string | null;
+  accepted_head: string | null; weight: number | string; parts: string;
+  author_ask_by: string | null; author_ask_at: string | null; author_ask_via: string | null; author_ask_text: string | null;
+  requests: string; merge_head: string | null; merge_mode: string | null; merge_queued_at: string | null;
+  merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null;
+  tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
+  wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
+  pr_number: number | string | null; version: number | string; updated_at: string;
+};
+
+const by = (login: string | null, at: string | null, via: string | null): By | null =>
+  login === null || at === null ? null : { login, at, via: (via ?? "github") as Via };
+
+function itemRowOf(r: StateDbRow): ItemRow {
+  const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, mode: r.merge_mode as MergeQueued["mode"], at: r.merge_queued_at as string };
+  const started: MergeStarted | null = r.merge_started_head === null ? null
+    : { head: r.merge_started_head, at: r.merge_started_at as string, call: parse(r.merge_started_call, null as never) };
+  const wait = r.wait_kind === null ? null : ({
+    kind: r.wait_kind, ref: r.wait_ref, since: r.wait_since, detail: parse(r.wait_detail, {}), ...(r.wait_until === null ? {} : { until: r.wait_until }),
+  } as Wait);
+  const parked: Parked | null = r.parked_kind === null ? null : { kind: r.parked_kind as Parked["kind"], by: r.parked_by as string, at: r.parked_at as string };
+  const askBy = by(r.author_ask_by, r.author_ask_at, r.author_ask_via);
+  return {
+    item: { repo: r.repo, number: Number(r.number) },
+    kind: r.kind as ItemKind,
+    state: r.state as State,
+    goal: r.goal as ItemRow["goal"],
+    fullReview: Number(r.full_review) === 1,
+    started: by(r.started_by, r.started_at, r.started_via),
+    approved: by(r.approved_by, r.approved_at, r.approved_via),
+    acceptedHead: r.accepted_head,
+    weight: Number(r.weight),
+    parts: parse<Part[]>(r.parts, []),
+    authorAsk: askBy === null ? null : { by: askBy, at: r.author_ask_at as string, ...(r.author_ask_text === null ? {} : { text: r.author_ask_text }) },
+    requests: parse<TaskSpec[]>(r.requests, []),
+    mergeQueued: queued,
+    mergeStarted: started,
+    mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
+    triesSince: r.tries_since,
+    wait,
+    parked,
+    prNumber: r.pr_number === null ? null : Number(r.pr_number),
+    version: Number(r.version),
+    updatedAt: r.updated_at,
+  };
+}
+
+/** The columns of a row, as written (version excluded: the writer sets it). */
+function stateCols(row: ItemRow) {
+  const w = row.wait as (Wait & { until?: string }) | null;
+  return {
+    kind: row.kind, state: row.state, goal: row.goal, full_review: row.fullReview ? 1 : 0,
+    started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null,
+    approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null,
+    accepted_head: row.acceptedHead, weight: row.weight, parts: json(row.parts),
+    author_ask_by: row.authorAsk?.by.login ?? null, author_ask_at: row.authorAsk?.at ?? null, author_ask_via: row.authorAsk?.by.via ?? null,
+    author_ask_text: row.authorAsk?.text ?? null,
+    requests: json(row.requests),
+    merge_head: row.mergeQueued?.head ?? null, merge_mode: row.mergeQueued?.mode ?? null, merge_queued_at: row.mergeQueued?.at ?? null,
+    merge_started_head: row.mergeStarted?.head ?? null, merge_started_at: row.mergeStarted?.at ?? null,
+    merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
+    merge_refused: jsonOrNull(row.mergeRefused),
+    tries_since: row.triesSince,
+    wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
+    wait_detail: w ? json(w.detail) : null,
+    parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
+    pr_number: row.prNumber, updated_at: row.updatedAt,
+  };
+}
+
+const STATE_COLS = kx.cols("item_state");
+
 export async function loadItemRow(db: Db, item: ItemKey): Promise<ItemRow | null> {
-  return notBuilt("loadItemRow");
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", item.repo).where("number", "=", item.number));
+  return r ? itemRowOf(r as StateDbRow) : null;
 }
 
 export async function loadItemRows(db: Db, items: ItemKey[]): Promise<Map<string, ItemRow>> {
-  return notBuilt("loadItemRows");
+  const out = new Map<string, ItemRow>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where(kx.refIn(db, "item_state", part)));
+    for (const r of rows) {
+      const row = itemRowOf(r as StateDbRow);
+      out.set(keyOf(row.item), row);
+    }
+  }
+  return out;
 }
 
 /** Takes the row's lock for the rest of the write transaction (Postgres: SELECT … FOR UPDATE; SQLite: the writer lock). */
 export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null> {
-  return notBuilt("lockItemRow");
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
+  const r = await q.get(db.dialect === "postgres" ? sel.forUpdate() : sel);
+  return r ? itemRowOf(r as StateDbRow) : null;
 }
 
 /** Creates the row of an item the mirror sees for the first time (state idle); an existing row is left as it is. */
 export async function ensureItemRow(db: Db, item: ItemKey, kind: ItemRow["kind"], at: string): Promise<ItemRow> {
-  return notBuilt("ensureItemRow");
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.insertInto("item_state").values({ repo: item.repo, number: item.number, kind, state: "idle", updated_at: at }).onConflict((oc) => oc.doNothing()));
+  });
+  return (await loadItemRow(db, item)) as ItemRow;
 }
 
 /** Writes the row when its version is still `version`, bumping it; false when another write came first. */
 export async function writeItemRow(db: Db, row: ItemRow, version: number): Promise<boolean> {
-  return notBuilt("writeItemRow");
+  const q = queryDb(db);
+  return db.write(async () => {
+    const r = await q.run(q.k.updateTable("item_state").set({ ...stateCols(row), version: version + 1 })
+      .where("repo", "=", row.item.repo).where("number", "=", row.item.number).where("version", "=", version));
+    return r.changes === 1;
+  });
 }
 
 /** The items waiting on any of the keys (index item_state_wait). */
 export async function itemsWaitingOn(db: Db, keys: RecheckKey[]): Promise<ItemKey[]> {
-  return notBuilt("itemsWaitingOn");
+  if (!keys.length) return [];
+  const q = queryDb(db);
+  const seen = new Set<string>();
+  const out: ItemKey[] = [];
+  const distinct = [...new Map(keys.map((k) => [`${k.kind}\u0000${k.ref}`, [k.kind, k.ref] as const])).values()];
+  for (const part of kx.chunks(distinct)) {
+    const rows = await q.all(q.k.selectFrom("item_state").select(["repo", "number"]).where("state", "=", "waiting")
+      .where(kx.tupleIn(db, ["wait_kind", "wait_ref"], part, ["text", "text"])).orderBy("repo").orderBy("number"));
+    for (const r of rows) {
+      const item = { repo: r.repo, number: Number(r.number) };
+      if (!seen.has(keyOf(item))) {
+        seen.add(keyOf(item));
+        out.push(item);
+      }
+    }
+  }
+  return out;
 }
 
+/** Items in any of the states, ordered by repo and number; `after` continues a page after that item. */
 export async function itemsInStates(db: Db, states: readonly State[], o?: { repo?: string; after?: ItemKey; limit?: number }): Promise<ItemKey[]> {
-  return notBuilt("itemsInStates");
+  if (!states.length) return [];
+  const q = queryDb(db);
+  let sel = q.k.selectFrom("item_state").select(["repo", "number"]).where(kx.inList(db, "state", states));
+  if (o?.repo !== undefined) sel = sel.where("repo", "=", o.repo);
+  const after = o?.after;
+  if (after) sel = sel.where((eb) => eb.or([eb("repo", ">", after.repo), eb.and([eb("repo", "=", after.repo), eb("number", ">", after.number)])]));
+  sel = sel.orderBy("repo").orderBy("number");
+  if (o?.limit !== undefined) sel = sel.limit(o.limit);
+  return (await q.all(sel)).map((r) => ({ repo: r.repo, number: Number(r.number) }));
 }
 
 /**
@@ -46,72 +189,178 @@ export async function itemsInStates(db: Db, states: readonly State[], o?: { repo
  * `now` are returned.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
-  return notBuilt("waitsDue");
+  const q = queryDb(db);
+  const after = o?.after;
+  let timed = q.k.selectFrom("item_state").select(["repo", "number"]).where("state", "=", "waiting").where("wait_until", "is not", null).where("wait_until", "<=", now);
+  if (after !== undefined) timed = timed.where("wait_until", ">", after);
+  const out: ItemKey[] = (await q.all(timed.orderBy("wait_until").orderBy("repo").orderBy("number"))).map((r) => ({ repo: r.repo, number: Number(r.number) }));
+  if (after !== undefined) {
+    const infra = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since"]).where("state", "=", "waiting").where("wait_kind", "=", "infra"));
+    const nowMs = Date.parse(now);
+    const afterMs = Date.parse(after);
+    for (const r of infra) {
+      const since = Date.parse(r.wait_since as string);
+      // A mark falls in (after, now] when the count of whole periods since `since` is higher at `now` than at `after`.
+      const marks = (t: number): number => Math.max(0, Math.floor((t - since) / INFRA_RECHECK_MS));
+      if (marks(nowMs) > marks(afterMs)) out.push({ repo: r.repo, number: Number(r.number) });
+    }
+  }
+  return o?.limit === undefined ? out : out.slice(0, o.limit);
 }
 
 // ---- questions
 
+type QuestionDbRow = {
+  id: number | string; repo: string; number: number | string; kind: string; text: string; recommendation: string; options: string; cause: string;
+  task_id: number | string | null; asked_at: string; inbox: string; state: string;
+  answered_by: string | null; answered_at: string | null; answered_via: string | null; answer_text: string | null; answer_commands: string | null;
+  withdrawn_at: string | null; withdrawn_why: string | null;
+};
+const QUESTION_COLS = kx.cols("questions");
+
+function questionOf(r: QuestionDbRow): Question {
+  const q: Question = {
+    id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, kind: r.kind as QuestionKind, text: r.text,
+    recommendation: parse<Command[]>(r.recommendation, []), options: parse<QuestionOption[]>(r.options, []), cause: parse<Cause>(r.cause, null as never),
+    taskId: r.task_id === null ? null : Number(r.task_id), askedAt: r.asked_at, inbox: parse<string[]>(r.inbox, []), state: r.state as Question["state"],
+  };
+  const answeredBy = by(r.answered_by, r.answered_at, r.answered_via);
+  if (answeredBy) q.answer = { by: answeredBy, text: r.answer_text ?? "", commands: parse<Command[]>(r.answer_commands, []) };
+  if (r.withdrawn_at !== null) q.withdrawn = { at: r.withdrawn_at, why: r.withdrawn_why ?? "" };
+  return q;
+}
+
 export async function openQuestion(db: Db, item: ItemKey): Promise<Question | null> {
-  return notBuilt("openQuestion");
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("questions").select(QUESTION_COLS).where("repo", "=", item.repo).where("number", "=", item.number).where("state", "=", "open"));
+  return r ? questionOf(r as QuestionDbRow) : null;
 }
 
 export async function loadQuestion(db: Db, id: number): Promise<Question | null> {
-  return notBuilt("loadQuestion");
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("questions").select(QUESTION_COLS).where("id", "=", id));
+  return r ? questionOf(r as QuestionDbRow) : null;
 }
 
-/** Inserts an open question; the unique index refuses a second open one for the item. */
-export async function insertQuestion(db: Db, q: Omit<Question, "id" | "state" | "answer" | "withdrawn">): Promise<Question> {
-  return notBuilt("insertQuestion");
+/** Inserts an open question; the unique index refuses a second open one for the item (the insert throws). */
+export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" | "answer" | "withdrawn">): Promise<Question> {
+  const q = queryDb(db);
+  return db.write(async () => {
+    const r = await q.get(q.k.insertInto("questions").values({
+      repo: q0.item.repo, number: q0.item.number, kind: q0.kind, text: q0.text, recommendation: json(q0.recommendation), options: json(q0.options),
+      cause: json(q0.cause), task_id: q0.taskId, asked_at: q0.askedAt, inbox: json(q0.inbox), state: "open",
+    }).returning("id"));
+    return { ...q0, id: Number(r?.id), state: "open" } satisfies Question;
+  });
 }
 
 /** Marks an open question answered; false when it was not open. */
-export async function answerQuestion(db: Db, id: number, by: By, text: string, commands: Command[]): Promise<boolean> {
-  return notBuilt("answerQuestion");
+export async function answerQuestion(db: Db, id: number, who: By, text: string, commands: Command[]): Promise<boolean> {
+  const q = queryDb(db);
+  return db.write(async () => (await q.run(q.k.updateTable("questions").set({
+    state: "answered", answered_by: who.login, answered_at: who.at, answered_via: who.via, answer_text: text, answer_commands: json(commands),
+  }).where("id", "=", id).where("state", "=", "open"))).changes === 1);
 }
 
 export async function withdrawQuestion(db: Db, id: number, why: string, at: string): Promise<boolean> {
-  return notBuilt("withdrawQuestion");
+  const q = queryDb(db);
+  return db.write(async () => (await q.run(q.k.updateTable("questions").set({ state: "withdrawn", withdrawn_at: at, withdrawn_why: why })
+    .where("id", "=", id).where("state", "=", "open"))).changes === 1);
 }
 
+/** Open questions whose inbox names the login, oldest first. */
 export async function openQuestionsFor(db: Db, login: string): Promise<Question[]> {
-  return notBuilt("openQuestionsFor");
+  const q = queryDb(db);
+  const needle = `%${kx.likeEscape(JSON.stringify(login))}%`;
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where(kx.like(db, "inbox", sql<string>`${needle}`, "\\")).orderBy("id"));
+  return rows.map((r) => questionOf(r as QuestionDbRow)).filter((x) => x.inbox.includes(login));
 }
 
 export async function questionsOf(db: Db, item: ItemKey): Promise<Question[]> {
-  return notBuilt("questionsOf");
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));
+  return rows.map((r) => questionOf(r as QuestionDbRow));
 }
 
 // ---- item_events
 
+type EventDbRow = { id: number | string; repo: string; number: number | string; at: string; kind: string; actor: string | null; via: string | null; data: string | null; state_before: string | null; state_after: string; line: string };
+const EVENT_COLS = kx.cols("item_events");
+
 /** Appends one event line; null when a line with the same event key exists for the item (the event was applied). */
 export async function insertEventLine(db: Db, line: Omit<EventLine, "id">, eventKey: string | null): Promise<number | null> {
-  return notBuilt("insertEventLine");
+  const q = queryDb(db);
+  return db.write(async () => {
+    const r = await q.get(q.k.insertInto("item_events").values({
+      repo: line.item.repo, number: line.item.number, at: line.at, kind: line.kind, event_key: eventKey, actor: line.actor, via: line.via,
+      data: jsonOrNull(line.data), state_before: line.before, state_after: line.after, line: line.line,
+    }).onConflict((oc) => oc.doNothing()).returning("id"));
+    return r ? Number(r.id) : null;
+  });
 }
 
 export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Promise<boolean> {
-  return notBuilt("eventApplied");
+  const q = queryDb(db);
+  return !!(await q.get(q.k.selectFrom("item_events").select("id").where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey)));
 }
 
-/** The item's history, oldest first. */
+/** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */
 export async function eventLines(db: Db, item: ItemKey, o?: { limit?: number; before?: number }): Promise<EventLine[]> {
-  return notBuilt("eventLines");
+  const q = queryDb(db);
+  let sel = q.k.selectFrom("item_events").select(EVENT_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
+  if (o?.before !== undefined) sel = sel.where("id", "<", o.before);
+  const rows = (await q.all(o?.limit === undefined ? sel.orderBy("id") : sel.orderBy("id", "desc").limit(o.limit))) as EventDbRow[];
+  if (o?.limit !== undefined) rows.reverse();
+  return rows.map((r) => ({
+    id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, at: r.at, kind: r.kind as EventKind, actor: r.actor, via: r.via as Via | null,
+    data: parse<unknown>(r.data, null), before: r.state_before as State | null, after: r.state_after as State, line: r.line,
+  }));
 }
 
 // ---- effects
 
+type EffectDbRow = { id: number | string; payload: string; state: string; tries: number | string; next_at: string; created_at: string; done_at: string | null; error: string | null; result: string | null };
+const EFFECT_COLS = ["id", "payload", "state", "tries", "next_at", "created_at", "done_at", "error", "result"] as const;
+const effectRowOf = (r: EffectDbRow): EffectRow => ({
+  id: Number(r.id), effect: parse<Effect>(r.payload, null as never), state: r.state as EffectRow["state"], tries: Number(r.tries), nextAt: r.next_at,
+  createdAt: r.created_at, doneAt: r.done_at, error: r.error, result: parse<unknown>(r.result, null),
+});
+
 /** Adds effects; one whose key exists is skipped. Returns the new ids. */
 export async function insertEffects(db: Db, effects: Effect[], at: string): Promise<number[]> {
-  return notBuilt("insertEffects");
+  if (!effects.length) return [];
+  const q = queryDb(db);
+  const ids: number[] = [];
+  await db.write(async () => {
+    for (const part of kx.batches(effects)) {
+      const rows = await q.all(q.k.insertInto("effects").values(part.map((e) => ({
+        repo: e.item.repo, number: e.item.number, kind: e.kind, effect_key: e.key, payload: json(e), by_login: e.as, state: "pending", next_at: at, created_at: at,
+      }))).onConflict((oc) => oc.doNothing()).returning("id"));
+      for (const r of rows) ids.push(Number(r.id));
+    }
+  });
+  return ids;
 }
 
 export async function dueEffects(db: Db, now: string, limit: number): Promise<EffectRow[]> {
-  return notBuilt("dueEffects");
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where("state", "=", "pending").where("next_at", "<=", now).orderBy("next_at").orderBy("id").limit(limit));
+  return rows.map((r) => effectRowOf(r as EffectDbRow));
 }
 
+/** Ends one send: done or failed for good, or pending again at `nextAt`. Every call counts one try. */
 export async function finishEffect(db: Db, id: number, o: { state: "done" | "failed" | "pending"; at: string; nextAt?: string; error?: string; result?: unknown }): Promise<void> {
-  return notBuilt("finishEffect");
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.updateTable("effects").set((eb) => ({
+      state: o.state, tries: eb("tries", "+", 1), next_at: o.state === "pending" ? (o.nextAt ?? o.at) : eb.ref("next_at"),
+      done_at: o.state === "done" ? o.at : null, error: o.error ?? null, result: o.result === undefined ? null : json(o.result),
+    })).where("id", "=", id));
+  });
 }
 
 export async function effectsOf(db: Db, item: ItemKey): Promise<EffectRow[]> {
-  return notBuilt("effectsOf");
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));
+  return rows.map((r) => effectRowOf(r as EffectDbRow));
 }
