@@ -4,7 +4,7 @@
 import type { Db } from "../db/index.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { runsAs, type FailingTest, type ItemKey, type MergeStarted } from "../item/contract.ts";
-import { guardQueuedBatch, guardQueuedMerge } from "../core/guard.ts";
+import { guardQueuedBatch, guardQueuedMerge } from "../github/guard.ts";
 import { sizeOf } from "../core/rules.ts";
 import type { Identity } from "../github/identity.ts";
 import { loadJobs } from "../data/jobs/index.ts";

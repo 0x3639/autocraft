@@ -5,7 +5,7 @@ import type { Embedder } from "./model.ts";
 import { fillEmbedHashes } from "../itemhash.ts";
 import { itemText } from "./text.ts";
 import { mayRun } from "../core/authority.ts";
-import { CLI_BY, type By } from "../core/gates.ts";
+import { CLI_BY, type By } from "../github/guard.ts";
 import { plannedItems } from "../core/select-items.ts";
 import type { PlanSet } from "../core/plan-set.ts";
 import { embedStatements, statementsDue } from "../memory/statements.ts";

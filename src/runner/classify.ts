@@ -18,7 +18,7 @@ import type { ClassifyExtras } from "../prompts/index.ts";
 import { AREAS, PRIORITY } from "../agents/steps.ts";
 import { keepJevAnswers } from "../agents/step.ts";
 import { fillClassHashes } from "../itemhash.ts";
-import { byOfJob, CLI_BY, type By } from "../core/gates.ts";
+import { byOfJob, CLI_BY, type By } from "../github/guard.ts";
 import { itemPlans, itemsOf, plannedItems, type ItemPlans, type PlannedItem } from "../core/select-items.ts";
 import { countItems } from "../data/mirror/index.ts";
 import { keepEarlierUsage } from "../data/inference/index.ts";

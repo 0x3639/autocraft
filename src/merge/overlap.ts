@@ -8,7 +8,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { isHalt } from "../agents/call.ts";
-import type { By } from "../core/gates.ts";
+import type { By } from "../github/guard.ts";
 import { conflictShown, checkSections, generatedCheckFile } from "../fixup/conflict.ts";
 import { conflictSeed, sessionResolution, splicedShown } from "../fixup/conflict-session.ts";
 import type { FixupDeps } from "../fixup/index.ts";

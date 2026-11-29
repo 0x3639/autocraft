@@ -3,8 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { workflowOf } from "./rows.ts";
-import type { ItemWorkflow, RefKey, StatusRow } from "./types.ts";
+import type { RefKey, StatusRow } from "./types.ts";
 
 const T = "main.pr_status_comments";
 /** The line of a comment on a closed item; it is final until the item is open again. */
@@ -18,18 +17,6 @@ export async function loadStatusComments(db: Db, repos: readonly string[]): Prom
     .where((eb) => eb.not(eb.and([eb("c.line", "=", CLOSED_LINE), eb.exists(kx.schemaEb(eb).selectFrom("main.items as ci").select(eb.lit(1).as("one"))
       .where("ci.repo", "=", kx.ref<string>("c.repo")).where("ci.number", "=", kx.ref<number>("c.number")).where("ci.state", "=", "CLOSED"))])))
     .orderBy("c.repo").orderBy("c.number")) as StatusRow[];
-}
-
-/** Each started item's latest workflow in the repos, with whether the item is open; none where the automatic merge rule took the PR back from it. */
-export async function loadLatestWorkflows(db: Db, repos: readonly string[]): Promise<Map<RefKey, { wf: ItemWorkflow; open: boolean }>> {
-  if (!repos.length) return new Map();
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_workflows as w").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "w.repo").onRef("i.number", "=", "w.number"))
-    .selectAll("w").select("i.state as item_state").where(kx.inList(db, "w.repo", [...repos]))
-    .where("w.id", "=", (eb) => kx.schemaEb(eb).selectFrom("main.item_workflows as m").select((e) => e.fn.max("m.id").as("id")).where("m.repo", "=", kx.ref<string>("w.repo")).where("m.number", "=", kx.ref<number>("w.number")))
-    .where("w.state", "<>", "superseded")
-    .orderBy("w.id"));
-  return new Map(rows.map((r) => [`${r.repo}#${r.number}`, { wf: workflowOf(r), open: r.item_state === "OPEN" }]));
 }
 
 /** Batched upsert of whole rows, one per item (the last given wins). */

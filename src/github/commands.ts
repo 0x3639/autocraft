@@ -1,13 +1,9 @@
 // Commands to the GitHub App in a GitHub comment. A comment line that starts with `@<app-slug>` is an answer: the text after the
-// mention is read by the workflow parser (src/commands/parse.ts parseComment) and run by the command core (src/workflow/apply.ts
-// runCommand, via github), the same words as on every other surface (`@<app-slug> fix-up and merge`, `@<app-slug> yes`,
+// mention is read by the parser (src/commands/parse.ts parseComment) and the comment's text goes to request() (src/commands/request.ts,
+// via commands-request.ts), the same words as on every other surface (`@<app-slug> fix-up and merge`, `@<app-slug> yes`,
 // `@<app-slug> drop 2`, `@<app-slug> autorepin <pull request>`). `merge queue` is read as `merge`. A comment acts on the item it is
 // written on: a list naming another item, or several, runs nothing. The app answers in the thread with the confirmation line, or
 // with what it understood when the text was not clear. A comment without the mention runs nothing.
-//
-// `@<app-slug> ask <question>` (and a comment a model reads as only a question) is no command: the question goes to Opus as the
-// commenter's message on the item (src/conversations/ask.ts), from an operator or a maintainer with write access, and the command waits
-// (state `asked`) until the answer settles it; the drain then posts the answer as the reply.
 //
 // The webhook keeps only the fields of github_commands (the parsed result, never the comment's text), and nothing of it reaches a
 // prompt. The runner carries the command out: the commenter must have an AutoCraft login with the GitHub id bound to it, the
@@ -18,12 +14,9 @@
 import { actorOf, type AccessRow } from "../data/access/index.ts";
 import { requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { setting, SETTINGS } from "../data/control/index.ts";
 import { sendRequest } from "./commands-request.ts";
-import {
-  loadCommandWork, loadNudges, markQuestionShown, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState,
-} from "../data/workflow/index.ts";
-import { guardRepo } from "../core/guard.ts";
+import { loadCommandWork, loadNudges, markQuestionShown, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
+import { guardRepo } from "./guard.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "../fixup/git.ts";
 import type { Querier } from "../mirror.ts";
@@ -37,14 +30,9 @@ import { installationToken } from "./install-token.ts";
 import { ghComment, WritePacedError, type Writer } from "./write.ts";
 import { envVar } from "../env.ts";
 import { t } from "../i18n/index.ts";
-import { runCommand, type Actor, type CommandResult } from "../workflow/apply.ts";
-import { namesOption, runText } from "../commands/run-text.ts";
-import { READ_BACKGROUND_WAIT_MS, type ReadDeps } from "../commands/read.ts";
 import { commentLines } from "./comment-lines.ts";
-import { commentCondition, commentQuestion, parseComment, withoutMention } from "../commands/parse.ts";
-import { linkAskTurn, linkingComment, recordSaid } from "../commands/said.ts";
-import { askQuestion } from "../conversations/ask.ts";
-import type { ItemRef, Parsed } from "../workflow/types.ts";
+import { parseComment } from "../commands/parse.ts";
+import type { ItemRef, Parsed } from "../commands/parsed.ts";
 import type { Db } from "../db/index.ts";
 
 /** A command not carried out before this long has passed is dropped (the runner was down, or GitHub could not be read). */
@@ -82,9 +70,6 @@ export async function queueCommand(db: Db, repo: string, event: string, payload:
   if (now.getTime() - created > STALE_MS) return false;
   const parsed = parseComment(comment.body, await commentNames(db, slug), { repo });
   if (!parsed) return false;
-  const url = typeof comment.html_url === "string" && comment.html_url.startsWith("https://") ? comment.html_url : undefined;
-  // Under the new core request() records what was said, as an event of the item.
-  if (!await coreV2(db)) await recordSaid(db, { login, via: "github", text: typeof comment.body === "string" ? comment.body.slice(0, 65_536) : "", items: [{ repo, number }], by: null, githubCommentId: commentId, ...(url ? { payload: { url } } : {}) });
   return await queueCommands(db, [{
     comment_id: commentId, repo, number, pr: issue.pull_request ? 1 : 0, login, github_id: githubId,
     created_at: new Date(created).toISOString(), requested_at: now.toISOString(), parsed: JSON.stringify(parsed),
@@ -92,9 +77,6 @@ export async function queueCommand(db: Db, repo: string, event: string, payload:
 }
 
 type Row = CommandRow;
-
-/** Whether comments are carried out by request() (the core_v2 setting) rather than the old command core. */
-const coreV2 = async (db: Db): Promise<boolean> => SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name));
 
 /** The comment as GitHub has it now: `gone` when it was deleted. */
 export type CommentNow = { kind: "ok"; authorId: number | null; body: string } | { kind: "gone" };
@@ -120,8 +102,6 @@ export type CommandDeps = {
   now?: () => Date;
   log?: (l: string) => void;
   limit?: number;
-  /** Replaces the model reading's calls (tests); null turns the reading off. */
-  read?: ReadDeps | null;
 };
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300).replace(/[.\s]+$/, "");
@@ -129,7 +109,7 @@ const refOf = (r: { repo: string; number: number }): string => `${r.repo}#${r.nu
 
 type OpenPrsClosing = (db: Db, repo: string, issue: number) => Promise<number[]>;
 /** One drain: where each settled row went (its state, result and whether an answer is to post), and the closing-PR reader. */
-type Drain = { settled: Map<number, Row>; closing: OpenPrsClosing; v2: boolean };
+type Drain = { settled: Map<number, Row>; closing: OpenPrsClosing };
 
 /** Write access from the app's answer; "transient" when GitHub could not answer or the app cannot ask (the command is tried again until it expires). */
 async function liveWrite(db: Db, r: Row, deps: CommandDeps): Promise<"ok" | "no" | "transient"> {
@@ -227,18 +207,7 @@ async function expire(db: Db, d: Drain, r: Row, now: Date): Promise<void> {
   await settle(db, d, r, "expired", answer ? NO_ACCESS_READ : null, now, { reply: answer });
 }
 
-/** The refusal of a question from someone the act rule refuses on the repo. */
-const ASK_NOT_ALLOWED = t("Only operators, and maintainers with write access to the repository, ask Opus.");
-
-/** Puts the comment's question to Opus as the commenter's message on its item, and links the comment's stored message to that turn. */
-async function putQuestion(db: Db, r: Row, operator: boolean, question: string): Promise<{ turnId: number } | { refusal: string }> {
-  return await askQuestion(db, { login: r.login, operator }, r.repo, r.number, question, {
-    limit: true, linked: async (turnId) => await linkAskTurn(db, { repo: r.repo, number: r.number, login: r.login, via: "github", turnId, commentId: Number(r.comment_id) }),
-  });
-}
-
-/** `reading`: a model reads the comment in the background (readInBackground), which settles and answers it. */
-type Outcome = "settled" | "retry" | "wait" | "reading";
+type Outcome = "settled" | "retry" | "wait";
 
 /** The least time between two "link your account" answers to one login. */
 export const NUDGE_EVERY_MS = 7 * 86400_000;
@@ -314,7 +283,6 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   }
   const slug = deps.slug === undefined ? appSlug() : deps.slug;
   const names = await commentNames(db, slug);
-  const mentionName = names[0];
   const again = c.kind === "ok" && c.authorId === Number(r.github_id) ? parseComment(c.body, names, { repo: r.repo }) : null;
   if (!again || commandKey(again) !== commandKey(parsed)) {
     await settle(db, d, r, "ignored", c.kind === "gone" ? "the comment was deleted" : "the comment no longer holds the command", clock());
@@ -337,58 +305,22 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   const access = await knownCommenter(db, d, r, now);
   if (!access) return "settled";
   if (head !== undefined && await waitsForRead(db, r, now)) return "wait";
-  const actor: Actor = { login: r.login, canWrite: async (repo) => repo === r.repo && perm === "ok", githubId: Number(r.github_id) };
+  const actor = { login: r.login, canWrite: async (repo: string) => repo === r.repo && perm === "ok", githubId: Number(r.github_id) };
   // An answer from someone the act rule refuses is answered under the repo's comment approval, as the queue rule's refusals are.
   const allowed = !await actRefusal(db, actor, r.repo);
   const reply = !await quietFor(db, d, r);
   const ref = refOf(r);
-  if (d.v2) {
-    // request() reads the text itself: a question is an `ask`, free-form work a `do`. A comment acts on its own item only, and an
-    // answer that may run work on a PR is pinned to the head it was written at.
-    const listed = again.kind !== "ambiguous" ? again.items ?? [] : [];
-    const text = c.kind === "ok" ? addressedText(c.body, names) : "";
-    const line = listed.some((i) => !isOwnItem(i, r.repo, r.number))
-      ? t("On GitHub a command acts on the item it is written on. Send it there, or from the dashboard, Discord or your agent.")
-      : head === null ? t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` }) : null;
-    if (line !== null) { await settle(db, d, r, "refused", line, now, { reply, allowed }); return "settled"; }
-    try {
-      const out = await sendRequest(db, { repo: r.repo, number: r.number, login: r.login, githubId: Number(r.github_id), commentId: Number(r.comment_id), text, names, canWrite: perm === "ok", ...(head ? { head } : {}), now: () => clock().toISOString() });
-      await settle(db, d, r, out.ok ? "done" : "refused", out.line, now, { reply, allowed });
-    } catch (e) {
-      deps.log?.(`github command ${ref}: ${oneLine(String((e as Error)?.message ?? e))}`);
-      await settle(db, d, r, "refused", NOT_RUN, now, { reply, allowed });
-    }
-    return "settled";
-  }
-  const question = c.kind === "ok" ? commentQuestion(c.body, names) : null;
-  if (question !== null) {
-    // A question on a quiet pull request is not answered there (only an operator gets this far).
-    const a = !allowed ? { refusal: ASK_NOT_ALLOWED } : !reply ? { refusal: "" } : await putQuestion(db, r, access.role === "operator", question);
-    if ("turnId" in a) await settle(db, d, r, "asked", null, now);
-    else await settle(db, d, r, "refused", a.refusal || null, now, { reply: reply && !!a.refusal, allowed });
-    return "settled";
-  }
-  const items = again.kind !== "ambiguous" ? again.items ?? [] : [];
-  if (items.length === 1 && !isOwnItem(items[0]!, r.repo, r.number)) {
-    await settle(db, d, r, "refused", t("On GitHub a command acts on the item it is written on. Send it there, or from the dashboard, Discord or your agent."), now, { reply, allowed });
-    return "settled";
-  }
-  if (head === null) {
-    await settle(db, d, r, "refused", t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` }), now, { reply, allowed });
-    return "settled";
-  }
-  // An option of the open question named on its own runs as typed, pinned to the head like any typed command: no model reading.
-  if (again.kind === "ambiguous" && allowed && deps.read !== null && !await namesOption(db, [{ repo: r.repo, number: r.number }], again)) {
-    const body = c.kind === "ok" ? c.body : "";
-    readInBackground(db, d, r, deps, { actor, again, names, text: addressedText(body, names), condition: commentCondition(body, names) !== null, mention: mentionName, reply, allowed, operator: access.role === "operator" });
-    return "reading";
-  }
+  // request() reads the text itself: a question is an `ask`, free-form work a `do`. A comment acts on its own item only, and an
+  // answer that may run work on a PR is pinned to the head it was written at.
+  const listed = again.kind !== "ambiguous" ? again.items ?? [] : [];
+  const text = c.kind === "ok" ? addressedText(c.body, names) : "";
+  const line = listed.some((i) => !isOwnItem(i, r.repo, r.number))
+    ? t("On GitHub a command acts on the item it is written on. Send it there, or from the dashboard, Discord or your agent.")
+    : head === null ? t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` }) : null;
+  if (line !== null) { await settle(db, d, r, "refused", line, now, { reply, allowed }); return "settled"; }
   try {
-    const own: Parsed = again.kind === "ambiguous" || items.length !== 1 ? again : { ...again, items: [] };
-    const res = await linkingComment(db, Number(r.comment_id), r.login, () => runCommand(db, actor, "github", { parsed: own, items: [{ repo: r.repo, number: r.number }], ...(head ? { head } : {}), ...(mentionName ? { mention: mentionName } : {}), at: now.toISOString(), asked: () => r.created_at }));
-    const o = res.items[0];
-    if (o?.question && reply) await markQuestionShown(db, r.repo, r.number, `${o.question.workflowId}:${o.question.recAt}`, now.toISOString());
-    await settle(db, d, r, o?.outcome === "run" ? "done" : "refused", o?.line ?? (res.lines.join(" ") || NOT_RUN), now, { reply, allowed });
+    const out = await sendRequest(db, { repo: r.repo, number: r.number, login: r.login, githubId: Number(r.github_id), commentId: Number(r.comment_id), text, names, canWrite: perm === "ok", ...(head ? { head } : {}), now: () => clock().toISOString() });
+    await settle(db, d, r, out.ok ? "done" : "refused", out.line, now, { reply, allowed });
   } catch (e) {
     deps.log?.(`github command ${ref}: ${oneLine(String((e as Error)?.message ?? e))}`);
     await settle(db, d, r, "refused", NOT_RUN, now, { reply, allowed });
@@ -396,91 +328,11 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   return "settled";
 }
 
-/** The comment was deleted, or no longer holds the command, by the time a reading's command would run. */
-class CommentChanged extends Error {}
-/** GitHub could not give the comment again just before a reading's command would run. */
-class CommentUnread extends Error {}
-
-/** Comments a model is reading or has read in this process, with when it started: the drain leaves them to readInBackground. */
-const reading = new Map<number, number>();
-/** The background readings still running, for tests to wait on. */
-const readings = new Set<Promise<void>>();
-export const readingsDone = async (): Promise<void> => { await Promise.all([...readings]); };
-
-/** The comment from its first line addressed to the app on, without quoted, fenced or hidden lines: what the model reads. */
+, without quoted, fenced or hidden lines: what the model reads. */
 function addressedText(body: string, names: readonly string[]): string {
   const lines = commentLines(body.slice(0, 65_536));
   const at = lines.findIndex((l) => names.some((n) => l.toLowerCase().startsWith(`@${n.toLowerCase()}`)));
   return lines.slice(Math.max(at, 0)).join("\n").trim();
-}
-
-/**
- * Reads an answer the parser could not read with a model (src/commands/run-text.ts runText), off the drain, which would otherwise wait for the
- * call; then settles the command and posts its answer. Just before a command the reading runs, the comment is read again, as a typed one
- * is: deleted or changed meanwhile, the command ends unanswered; when GitHub cannot give it, the command stays queued and is tried again. It is pinned to the PR's head at the comment, as a typed one is. The row
- * stays queued meanwhile, and the drain passes over it (`reading`); after a restart the drain reads it again.
- */
-function readInBackground(db: Db, d: Drain, r: Row, deps: CommandDeps, o: { actor: Actor; again: Parsed; names: readonly string[]; text: string; condition: boolean; mention: string | undefined; reply: boolean; allowed: boolean; operator: boolean }): void {
-  const id = Number(r.comment_id);
-  const clock = deps.now ?? (() => new Date());
-  const nowMs = Date.now();
-  for (const [k, at] of reading) if (nowMs - at >= EXPIRE_MS) reading.delete(k);
-  reading.set(id, nowMs);
-  const pin = async (p: Parsed): Promise<{ head?: string } | string> => {
-    const c = await (deps.comment ?? restComment)(r.repo, r.comment_id).catch(() => null);
-    if (!c) throw new CommentUnread();
-    const now = c.kind === "ok" && c.authorId === Number(r.github_id) ? parseComment(c.body, o.names, { repo: r.repo }) : null;
-    if (!now || commandKey(now) !== commandKey(o.again)) throw new CommentChanged(c.kind === "gone" ? "the comment was deleted" : "the comment no longer holds the command");
-    if (!pinsHead({ pr: r.pr, parsed: JSON.stringify(p) })) return {};
-    const p2 = await (deps.pr ?? prSince)(deps.querier, r.repo, r.number, r.created_at).catch(() => undefined);
-    return p2 && !p2.changed ? { head: p2.head } : t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` });
-  };
-  // A reading of the comment as only a question puts it to Opus; the command then waits for the answer.
-  let asked = false;
-  const ask = async (question: string): Promise<CommandResult> => {
-    // The model read the addressed text, which starts with the mention.
-    const own = withoutMention(question, o.names).trim();
-    // The comment is read again first, as before any command the reading runs: changed or deleted meanwhile, nothing is asked.
-    if (o.reply) await pin(o.again);
-    const a = o.reply ? await putQuestion(db, r, o.operator, own || question) : { refusal: t("Nothing is said on a quiet pull request.") };
-    if ("turnId" in a) asked = true;
-    const line = "turnId" in a ? "" : a.refusal;
-    return { items: [{ repo: r.repo, number: r.number, outcome: "turnId" in a ? "run" : "refused", line, workflowId: null }], lines: line ? [line] : [] };
-  };
-  const job = (async () => {
-    let state: CommandState = "refused", line = NOT_RUN;
-    try {
-      const res = await linkingComment(db, id, r.login, () => runText(db, o.actor, "github", { parsed: o.again, items: [{ repo: r.repo, number: r.number }], ...(o.mention ? { mention: o.mention } : {}), at: clock().toISOString(), asked: () => r.created_at },
-        { text: o.text, own: [{ repo: r.repo, number: r.number }], named: false, condition: o.condition, waitMs: READ_BACKGROUND_WAIT_MS, parse: { repo: r.repo }, pin, ask, ...(deps.read ? { deps: deps.read } : {}) }));
-      // The drain posts the answer once the turn has settled it; it passes over rows still being read.
-      if (asked) { await settle(db, d, r, "asked", null, clock()); reading.delete(id); return; }
-      const out = res.items[0];
-      if (out?.question && o.reply) await markQuestionShown(db, r.repo, r.number, `${out.question.workflowId}:${out.question.recAt}`, clock().toISOString());
-      state = out?.outcome === "run" ? "done" : "refused";
-      line = out?.line ?? (res.lines.join(" ") || NOT_RUN);
-    } catch (e) {
-      if (e instanceof CommentChanged) {
-        await settle(db, d, r, "ignored", e.message, clock());
-        return;
-      }
-      if (e instanceof CommentUnread) {
-        // Tried again after RETRY_MS, as a typed command whose comment GitHub could not give; the expiry still counts from requested_at.
-        await saveCommandProgress(db, [{ commentId: id, triedAt: clock().toISOString(), retryInc: true }]);
-        reading.delete(id);
-        return;
-      }
-      deps.log?.(`github command ${refOf(r)}: ${oneLine(String((e as Error)?.message ?? e))}`);
-    }
-    await settle(db, d, r, state, line, clock(), { reply: o.reply, allowed: o.allowed });
-    const row = d.settled.get(id)!;
-    // A paced answer is left to the next drain, which posts settled rows.
-    if (row.reply === null && (await answer(db, d, row, deps)) === "paced") reading.delete(id);
-  })().catch((e) => {
-    deps.log?.(`github command ${refOf(r)}: ${oneLine(String((e as Error)?.message ?? e))}`);
-    reading.delete(id);
-  });
-  readings.add(job);
-  void job.finally(() => readings.delete(job));
 }
 
 /**
@@ -523,7 +375,7 @@ async function answer(db: Db, d: Drain, r: Row, deps: CommandDeps): Promise<"pos
     reply = "failed";
   } else {
     try {
-      const out = await ghComment({ db, login: stranger ? AUDIT_LOGIN : r.login, mint: deps.mint }, g, deps.exec ?? defaultExec, "github-command-reply", { repo: r.repo, number: r.number, pr: r.pr === 1 }, r.model ? { by: "model", kind: "answer", model: r.model } : { by: "fixed-operator" }, answerText(d.v2 ? { ...r, command: "answer" } : r), { comment: Number(r.comment_id), command: r.command });
+      const out = await ghComment({ db, login: stranger ? AUDIT_LOGIN : r.login, mint: deps.mint }, g, deps.exec ?? defaultExec, "github-command-reply", { repo: r.repo, number: r.number, pr: r.pr === 1 }, r.model ? { by: "model", kind: "answer", model: r.model } : { by: "fixed-operator" }, answerText({ ...r, command: "answer" }), { comment: Number(r.comment_id), command: r.command });
       reply = out.code === 0 ? "posted" : "failed";
       if (out.code !== 0) deps.log?.(`github command ${refOf(r)}: the answer failed: ${oneLine(out.stderr || out.stdout)}`);
     } catch (e) {
@@ -548,11 +400,10 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
   // retries cannot fill the limit drain after drain either.
   const rows = await loadCommandWork(db, { limit: DRAIN_ROWS, retryBefore: new Date(t0.getTime() - RETRY_MS).toISOString() });
   const { openPrsClosing } = await import("../dash/api/queue-page.ts");
-  const d: Drain = { settled: new Map(), closing: openPrsClosing, v2: await coreV2(db) };
+  const d: Drain = { settled: new Map(), closing: openPrsClosing };
   let settled = 0, calls = 0;
   for (const r0 of rows) {
     if (calls >= (deps.limit ?? 10)) break;
-    if (reading.has(Number(r0.comment_id))) continue;
     const now = clock();
     let r = r0;
     if (r.state === "queued") {
@@ -562,7 +413,7 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
       else {
         calls++;
         const out = await carryOutAnswer(db, d, r, deps, now);
-        if (out === "wait" || out === "reading") continue;
+        if (out === "wait") continue;
         if (out === "retry") {
           // GitHub could not be read: retried after RETRY_MS; the expiry still counts from requested_at.
           await saveCommandProgress(db, [{ commentId: Number(r.comment_id), triedAt: clock().toISOString(), retryInc: true }]);

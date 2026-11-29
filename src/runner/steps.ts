@@ -7,7 +7,7 @@
 // nothing a person types can reach a model's prompt or a shell.
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { byOfJob } from "../core/gates.ts";
+import { byOfJob } from "../github/guard.ts";
 import { featureOn } from "../build/features.ts";
 import { envVar } from "../env.ts";
 import { stageOfStep } from "../stages/registry.ts";

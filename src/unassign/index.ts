@@ -1,10 +1,10 @@
 // The unassign step: carries out the `unassign` actions of the Plans (src/core/assignment.ts holds the rule). Each item's assignees
 // are read from GitHub just before the write, so an assignment made by a person meanwhile is never touched.
-import { guardRepo } from "../core/guard.ts";
+import { guardRepo } from "../github/guard.ts";
 import { planned } from "../core/select.ts";
 import { plannedItems } from "../core/select-items.ts";
 import type { PlanSet } from "../core/plan-set.ts";
-import type { By } from "../core/gates.ts";
+import type { By } from "../github/guard.ts";
 import { issueInfo, pullRequestInfo, releaseItem } from "../github/claim.ts";
 import type { Writer } from "../github/write.ts";
 import { pipelineMe, setPipelineLogin } from "../github/pipeline-account.ts";

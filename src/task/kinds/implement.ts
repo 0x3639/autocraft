@@ -9,7 +9,7 @@ import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type Ses
 import { loadItemRow } from "../../data/item/index.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
-import { guardImplementTask } from "../../core/guard.ts";
+import { guardImplementTask } from "../../github/guard.ts";
 import { ownPrSelect } from "../../github/adopt.ts";
 import { branchOf, forkOf } from "../../github/fork.ts";
 import { githubIdentity } from "../../github/identity.ts";

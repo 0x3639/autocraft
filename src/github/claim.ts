@@ -1,7 +1,7 @@
 // Assigning an item to the pipeline's account while a stage works on it, and taking the assignment back when the stage
 // gives up. The audit rows written by src/github/write.ts are the record of what we did: we unassign only what we assigned.
 import type { Querier } from "../mirror.ts";
-import type { Grant } from "../core/guard.ts";
+import type { Grant } from "./guard.ts";
 import { assignTo, unassignFrom, type Writer } from "./write.ts";
 import { ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";

@@ -3,7 +3,7 @@ import { githubIdentity, identityFor } from "./identity.ts";
 import { ghApi } from "../verify/crates.ts";
 import { ghFork, type Writer } from "./write.ts";
 import type { Exec } from "../fixup/git.ts";
-import type { GuardedRepo } from "../core/guard.ts";
+import type { GuardedRepo } from "./guard.ts";
 import { slugOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";

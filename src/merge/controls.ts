@@ -1,7 +1,7 @@
 // Ends integration batches for the merge controls: take one PR out of its batch, or end a batch. Holding the PRs is the workflow's
 // (src/workflow/batch.ts). Both close the batch's integration PR through src/github/write.ts (audited, on the GitHub activity page);
 // the exec that runs `gh` is injectable.
-import { guardRepo } from "../core/guard.ts";
+import { guardRepo } from "../github/guard.ts";
 import { repoInScope } from "../core/scope.ts";
 import { type Exec, exec as defaultExec } from "../fixup/git.ts";
 import { ghClosePr } from "../github/write.ts";

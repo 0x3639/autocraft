@@ -9,7 +9,7 @@ import { pool } from "../classify/run.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForCommit } from "../sandbox/index.ts";
-import type { By } from "../core/gates.ts";
+import type { By } from "../github/guard.ts";
 import type { Db } from "../db/index.ts";
 import { loadEvalCauses, loadEvalFacts, saveEvalCauses, type EvalCause } from "../data/eval/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";

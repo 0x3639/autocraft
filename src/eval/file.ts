@@ -6,8 +6,8 @@
 // A cause is `filing` before the create and `filed` after it. A create that sent nothing puts it back; one whose outcome is
 // unknown stays `filing` until its audit row settles it (settleStuck).
 import { HELD_STUCK_MS } from "../conversations/held.ts";
-import type { By } from "../core/gates.ts";
-import { guardRepo, type GuardedRepo } from "../core/guard.ts";
+import type { By } from "../github/guard.ts";
+import { guardRepo, type GuardedRepo } from "../github/guard.ts";
 import { exec as realExec, type Exec } from "../fixup/git.ts";
 import { createIssue, ensureLabel, ghComment, IssueError, unclearWrite, type Writer } from "../github/write.ts";
 import type { Db } from "../db/index.ts";

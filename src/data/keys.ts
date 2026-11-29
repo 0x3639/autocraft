@@ -2,7 +2,7 @@
 // named descriptor owned by a module. Descriptors are plain data, so feature code can hold and pass them; only
 // `resolveKeys`, inside src/data, turns one into the subquery a statement embeds.
 import type { AliasedExpression, SelectQueryBuilder } from "kysely";
-import type { Ref } from "../core/guard.ts";
+import type { Ref } from "../github/guard.ts";
 import type { Db } from "../db/index.ts";
 import * as kx from "../db/kx.ts";
 

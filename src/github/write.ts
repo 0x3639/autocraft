@@ -4,7 +4,7 @@
 // `Guarded` value that only core/guard.ts makes, so the compiler enforces that the
 // guard ran right before. Transports (querier, exec, git, merge command) stay
 // injected so tests fake them and assert the rows.
-import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedRepo } from "../core/guard.ts";
+import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedRepo } from "./guard.ts";
 import { auditIdentity, githubIdentity, identityFor, isOwnLogin, type WriteKind } from "./identity.ts";
 
 /** The PR steps that push to a contributor's branch or ask on the PR where it is closed to us (`lint`: the collect step of a stored patch). */

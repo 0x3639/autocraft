@@ -8,7 +8,7 @@
 import { apart } from "../apart.ts";
 import * as access from "../data/access/index.ts";
 import * as control from "../data/control/index.ts";
-import type { Grant, Guarded, GuardedFiling } from "../core/guard.ts";
+import type { Grant, Guarded, GuardedFiling } from "./guard.ts";
 import { knownOwner, ownerOf } from "../owners.ts";
 import { knownSlugs, rememberSlug } from "./slugs.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";

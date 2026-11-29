@@ -5,7 +5,7 @@
 //   autocraft-server dupes [--limit N] [--dry-run]
 import { localEmbedder, modelName } from "../embed/model.ts";
 import { VectorIndex } from "../embed/vectors.ts";
-import { CLI_BY, type By } from "../core/gates.ts";
+import { CLI_BY, type By } from "../github/guard.ts";
 import { plannedItems, type PlannedItem } from "../core/select-items.ts";
 import { queueRoomPass } from "../agents/call.ts";
 import { checkPairs, defaultCheckDeps, type CheckDeps, type PairKey } from "./check.ts";

@@ -48,7 +48,8 @@ import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } fr
 import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } from "./capacity.ts";
 import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
-import { hasCommandWork, linkWorkflows } from "../data/workflow/index.ts";
+import { linkWorkflows } from "../data/workflow/index.ts";
+import { hasCommandWork } from "../data/github/index.ts";
 import { exclusive } from "../async-seq.ts";
 import { refreshReadIdentity } from "../github/read.ts";
 import type { Db } from "../db/index.ts";

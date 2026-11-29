@@ -13,7 +13,7 @@
 // says why it stopped and what AutoCraft would do. A quiet PR's comment carries no parts, recommendation or blocker reason. Items nobody started keep the line above; one that was held
 // before anyone started it has no steps, and its comment says so once nobody holds it any more.
 import { commentStatuses, type PublicStatus, type PublicStep } from "../public/status.ts";
-import { guardRepo } from "../core/guard.ts";
+import { guardRepo } from "../github/guard.ts";
 import { personStartedWorkflow, type By } from "../core/gates.ts";
 import { ghComment, ghEditComment, WritePacedError, type Writer } from "../github/write.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
@@ -28,7 +28,8 @@ import { jobItem } from "../runner/job-items.ts";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { freshConfig } from "../data/control/index.ts";
-import { countStatusRetriesDue, loadLatestSaid, loadStatusRetriesAt, saveStatusComments, workflowActors, type StatusRow } from "../data/workflow/index.ts";
+import { loadLatestSaid, workflowActors } from "../data/workflow/index.ts";
+import { countStatusRetriesDue, loadStatusRetriesAt, saveStatusComments, type StatusRow } from "../data/github/index.ts";
 import { loadStatusExtras, loadStatusInputs } from "../data/views/prStatus.ts";
 import { attributionLines, currentStep, listText, queueLine, recommendationLine, stateLine, stepLines, workflowSteps, type Progress } from "../workflow/status.ts";
 import { openQuestion } from "../workflow/asked.ts";
