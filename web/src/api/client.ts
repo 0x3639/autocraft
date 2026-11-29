@@ -12,8 +12,6 @@ import type {
   InferenceTier,
   MySettings,
   MySettingsChange,
-  ModelQueue,
-  ModelQueueFilter,
   LoginScopes,
   PendingRunnerLogin,
   RunnersReply,
@@ -22,21 +20,13 @@ import type {
   DiscordSetup,
   Health,
   MaintainRepo,
-  ItemPeek,
   AuthorStats,
-  LiveBoard,
   AccessOverview,
   McpTokenCreated,
   McpTokens,
   GithubAppStatus,
   GithubSetupLink,
-  AgentRunDetail,
-  AgentRunFilter,
-  RefusalBreakdown,
-  RefusalWindow,
-  AgentRunPage,
   JevStatus,
-  Rates,
   AuditFilter,
   AuditPage,
   HeldAuthor,
@@ -44,12 +34,6 @@ import type {
   Contributor,
   ContributorFilter,
   ContributorList,
-  ClassifierReport,
-  CostReport,
-  DownloadsReport,
-  DownloadsRange,
-  DisagreementFilter,
-  DisagreementList,
   OverrideInput,
   MainCi,
   Progress,
@@ -75,7 +59,6 @@ import type {
   JobDetail,
   JobFilter,
   JobList,
-  JobParams,
   PipelineOverview,
   PipelineState,
   StageLimit,
@@ -106,8 +89,6 @@ export interface Api {
   repoOwners(): Promise<Record<string, string>>;
   /** What needs attention on the instance. */
   health(): Promise<Health>;
-  /** Running and queued work and what ended lately, on one time axis with estimates (the Live board on Home). */
-  live(): Promise<LiveBoard>;
   /** Top bar: jumps by number, logins, words in titles and bodies. */
   search(q: string): Promise<SearchHit[]>;
   progress(): Promise<Progress>;
@@ -126,8 +107,6 @@ export interface Api {
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
     request(body: RequestBody): Promise<RequestReply>;
   };
-  /** The item in brief, for the hover card on its number. */
-  itemPeek(repo: RepoName, number: number): Promise<ItemPeek>;
   /** An author's item counts in the repos the reader may see, for their page and the hover card on their name. */
   authorStats(login: string): Promise<AuthorStats>;
   /** CI on the default branch of every synced repo the viewer may see. */
@@ -139,7 +118,6 @@ export interface Api {
     setRule(rule: WhitelistRule): Promise<WhitelistRule>;
     override(login: string, input: OverrideInput): Promise<Contributor>;
   };
-  /** A tracked repo's one switch; everyone reads it, operators and maintainers with write access flip it. */
   /** The Repos page's list and the count of open questions addressed to the reader. */
   maintain: {
     /** Repos: every tracked repo the reader may see with its counts, switch and paused steps. */
@@ -194,13 +172,6 @@ export interface Api {
     /** Renames one of the user's runners (operators: anyone's); 1 to 64 characters. */
     rename(id: number, label: string): Promise<unknown>;
   };
-  /** The queued model calls of the user-local inference mode; maintainers and operators pick calls for their own Task Runners. */
-  modelQueue: {
-    get(filter?: ModelQueueFilter): Promise<ModelQueue>;
-    pick(id: number): Promise<unknown>;
-    /** The user's own pick; operators clear anyone's. */
-    unpick(id: number): Promise<unknown>;
-  };
   /** Operator only. */
   access: {
     overview(): Promise<AccessOverview>;
@@ -247,23 +218,13 @@ export interface Api {
     unlinkOwn(): Promise<DiscordAccount>;
     linkCode(): Promise<DiscordLinkCode>;
   };
-  classifiers: {
-    /** `run`, `a` and `b` default to the latest run and its first pair. */
-    report(sel: { run?: string; a?: string; b?: string }): Promise<ClassifierReport>;
-    disagreements(filter: DisagreementFilter): Promise<DisagreementList>;
-  };
-  /** Token use and spend for one run, or all runs when `run` is empty. */
-  cost(run?: string): Promise<CostReport>;
-  /** Release downloads, issues, PRs and stars over a range; `app` is a repo name or "all". */
-  downloads(range: DownloadsRange, app: string): Promise<DownloadsReport>;
   /** The name to type to address the app in a GitHub comment; null when no app is registered. */
   mention(): Promise<{ mention: string | null }>;
-  /** Steps, jobs, the on/off switch and the stage limits: everyone reads; run, cancel, switch and limits are for operators. */
+  /** Steps, jobs, the on/off switch and the stage limits: everyone reads; cancel, switch and limits are for operators. */
   pipeline: {
     overview(): Promise<PipelineOverview>;
     jobs(filter: JobFilter): Promise<JobList>;
     job(id: number): Promise<JobDetail>;
-    run(step: string, params: JobParams): Promise<Job>;
     cancel(id: number): Promise<Job>;
     state(): Promise<PipelineState>;
     setEnabled(enabled: boolean): Promise<PipelineState>;
@@ -279,15 +240,10 @@ export interface Api {
     setOutsideLimits(input: Partial<Pick<OutsideState, "prsPerDay" | "issuesPerDay" | "surgePerHour">>): Promise<Pick<OutsideState, "prsPerDay" | "issuesPerDay" | "surgePerHour">>;
     /** Operator only: clears the warning about jobs of a step the runner stopped for running past their limit. */
     ackDeadline(step: string): Promise<{ ok: true }>;
-    /** Operator only: the two blocker thresholds (changed lines). */
   };
 
-  /** Agent runs (one model call each): keyset-paged, filtered on the server. */
+  /** Agent runs (one model call each). */
   agents: {
-    list(filter: AgentRunFilter): Promise<AgentRunPage>;
-    get(id: number): Promise<AgentRunDetail>;
-    /** Operators and maintainers. */
-    refusals(window: RefusalWindow): Promise<RefusalBreakdown>;
     /** One full transcript of a run; operators and maintainers only. */
     transcript(runId: number, id: number): Promise<TranscriptView>;
   };
@@ -328,8 +284,6 @@ export interface Api {
     /** Where the first image of a call is served. */
     imageUrl(id: number, call: number): string;
   };
-  /** Items moved per stage and account use over time. */
-  rates(window: "24h" | "7d"): Promise<Rates>;
   /** Every registered model prompt, with the server's commit. */
   prompts(): Promise<PromptsReport>;
   /** One base prompt's revisions. Reading is for everyone; writes are for operators and maintainers who write a tracked repo. A save on a revision other than `baseRev`'s fails with status 409; a refused text replies ok false with its problems and stores nothing. */
