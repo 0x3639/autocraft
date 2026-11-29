@@ -2,7 +2,6 @@
 import { test } from "node:test";
 import type { Db, Dialect } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
-import type { PlanRow } from "../../src/data/planner/index.ts";
 import { TEST_PG_URL, testDatabase, type TestDatabase } from "../test-db.ts";
 
 export type Opened = { t: TestDatabase; db: Db };
@@ -31,7 +30,9 @@ export async function seedPrs(db: Db, repos: string[], perRepo: number): Promise
 
 export const AT = "2026-01-01T00:00:00.000Z";
 
-/** A plan row with the view's status, as `planRows` builds it. */
+/** A row of the frozen `item_plans` table with the view's status. */
+type PlanRow = { repo: string; number: number; kind: string; head: string | null; state: string; item_state: string | null; actions: string; wait: string | null; reasons: string; note: string | null; view: string };
+
 export function planRow(repo: string, number: number, o: { state?: string; wait?: string | null; phase?: string; since?: string } = {}): PlanRow {
   const wait = o.wait ?? null;
   return {

@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { githubWide } from "../src/act/index.ts";
-import type { Guarded, GuardedItem, GuardedRepo } from "../src/core/guard.ts";
+import type { Guarded, GuardedItem, GuardedRepo } from "../src/github/guard.ts";
 import { issueMade } from "../src/github/made.ts";
 import { commentOn, createIssue, ghAskComment, ghComment, IssueError, UnsettledError } from "../src/github/write.ts";
 import { Client, Transient } from "../src/mirror.ts";
