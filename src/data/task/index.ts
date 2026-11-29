@@ -123,11 +123,12 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
 
 /**
  * Retry counts at a head, from the item's tasks created at or after `since` (`ItemRow.triesSince`; null counts every task
- * at the head), keyed by `triesKey`: by kind, and each do task on its own (design 3.5).
+ * at the head), keyed by `triesKey`: by kind, and each do task on its own (design 3.5). A null head counts the tasks at
+ * every head: an issue's tries are per issue, while its tasks start at the default branch's head of the time.
  */
 export async function triesAt(db: Db, item: ItemKey, head: string | null, since: string | null): Promise<Partial<Record<TriesKey, Tries>>> {
   const q = queryDb(db);
-  const atHead = <T extends { where: (...a: any[]) => T }>(sel: T, t: string): T => (head === null ? sel.where(`${t}.head_at_start`, "is", null) : sel.where(`${t}.head_at_start`, "=", head));
+  const atHead = <T extends { where: (...a: any[]) => T }>(sel: T, t: string): T => (head === null ? sel : sel.where(`${t}.head_at_start`, "=", head));
   let tasks = q.k.selectFrom("tasks as t").select(["t.id", "t.kind", "t.state", "t.outcome", "t.tries", "t.infra_failures", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number);
   tasks = atHead(tasks, "t");
