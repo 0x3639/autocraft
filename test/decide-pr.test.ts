@@ -168,7 +168,7 @@ const rows: Row[] = [
   { name: "outside the scope", facts: { inScope: false }, expect: { state: "out-of-scope", actions: [] } },
   { name: "integration PR with runs to read", facts: { integration: true, runs: runs({ reread: true }) }, expect: { state: "integration", actions: ["approve-ci"] } },
   { name: "integration PR of a repo out of scope", facts: { integration: true, inScope: false, runs: runs({ reread: true }) }, expect: { state: "out-of-scope", actions: [] } },
-  { name: "runs wait at the reviewed head but the PR moved on: not approved", facts: { head: "h2", runs: runs() }, expect: { actions: ["review"] } },
+  { name: "runs wait at the reviewed head but the PR moved on: not approved", facts: { ...UNSTARTED, head: "h2", runs: runs() }, expect: { actions: ["review"] } },
   { name: "integration PR without runs", facts: { integration: true }, expect: { state: "integration", actions: [] } },
 
   // ---- other actions
@@ -180,6 +180,8 @@ const rows: Row[] = [
   { name: "runs that failed twice are left to a person", facts: { runs: runs({ approvable: 0, blocked: "failed" }) }, expect: { state: "ci-approval", actions: [], code: "ci-approval-failed", who: "person" } },
   { name: "runs of a same-repo PR are not approved", facts: { runs: runs({ crossRepo: false, blocked: "unsupported" }) }, expect: { state: "ci-approval", actions: [], code: "ci-approval-failed", who: "person" } },
   { name: "runs of a PR a person started are approved in a repo that is off", facts: { runs: runs({ waiting: 2 }), repoOn: false }, expect: { state: "ci-approval", actions: ["approve-ci"] } },
+  { name: "runs of a started PR are approved before its review", facts: { review: null, runs: runs({ waiting: 2 }) }, expect: { actions: ["approve-ci", "review"] } },
+  { name: "runs of an unstarted PR are not approved before its review", facts: { ...UNSTARTED, review: null, runs: runs({ waiting: 2 }) }, expect: { actions: ["review"] } },
   { name: "runs of a PR nobody started wait for the repo to be switched on", facts: { ...UNSTARTED, runs: runs({ blocked: "off" }), repoOn: false }, expect: { state: "ci-approval", code: "repo-off", who: "person" } },
   { name: "checks of another head: nothing to approve", facts: { runs: runs(), checksHere: false, ci: "unknown" }, expect: { state: "ci-approval", actions: [] } },
   { name: "failing CI is not verified", facts: { ci: "failure", verification: null }, expect: { state: "ci-failed", actions: [] } },

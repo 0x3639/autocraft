@@ -987,7 +987,7 @@ export const STEPS: StepDef[] = [
   {
     name: "ci-approve",
     title: "Approve waiting CI runs",
-    description: "Approves the Actions runs that GitHub holds for a maintainer's approval on outside contributors' pull requests, once the PR's current head has a final take or take-fix review. Skips a PR that is closed, a draft or at another head. Calls no model.",
+    description: "Approves the Actions runs that GitHub holds for a maintainer's approval on outside contributors' pull requests: at once for a PR a person started, approved or commanded, and for other PRs once the current head has a final take or take-fix review. Skips a PR that is closed, a draft or at another head. Calls no model.",
     stage: runStage("ci-approve"),
     requires: "operator",
     params: [

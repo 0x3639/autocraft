@@ -29,7 +29,7 @@ import { NOT_RUST_REASON, PRIVATE_REASON, cachedRust } from "../verify/candidate
 import { BASE_NAME, BEHIND_REFUSAL, STALE_CI_REFUSAL, FILING_LEASE_MS, FIXUP_MAX_ATTEMPTS, MAX_FAILURES, OFF_DEFAULT_REASON, PIPELINE_LOGIN_KEY, RULE_SIZES, pipelineWrites, sizeOf, unsentAsk, verifyRetryAt } from "./rules.ts";
 import { workScore } from "./work-score.ts";
 import { tripsOfRepo } from "./push-outcome.ts";
-import { pushAllowed } from "./gates.ts";
+import { personWork, pushAllowed } from "./gates.ts";
 import { landedOpen, REFUSED_RECHECK_MS, writesOn } from "./decide.ts";
 import { ciAt, landedWhy, neededReview, type CiState } from "./evidence.ts";
 import { standingFor } from "./standing.ts";
@@ -379,6 +379,12 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     base.runs = runsOf(tipRuns, base.repoOn || inScope);
     return base;
   }
+  // The runs a person's PR waits on are read at its head, reviewed or not: a person started or approved the work, and the runs use GitHub's runners.
+  if (state === "OPEN" && head && !base.draft && personWork(base)) {
+    base.checksHere = ch?.head_oid === head;
+    base.checksOpen = base.checksHere && ch!.state === "OPEN" && !ch!.is_draft;
+    base.runs = runsOf(d.merge.runs.get(`${ref}@${head}`), true);
+  }
   base.postmerge = landed;
   if (!inScope) {
     const v = head ? d.merge.verifications.get(`${ref}@${head}`) : undefined;
@@ -522,12 +528,16 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
 
   const wait = d.merge.runs.get(`${ref}@${qh}`);
   const checksHere = ch?.head_oid === qh;
-  base.checksHere = checksHere;
-  base.checksOpen = checksHere && ch!.state === "OPEN" && !ch!.is_draft;
+  // A person's PR keeps the facts read at its head above when the review is of another head.
+  const atHead = !personWork(base) || qh === head;
+  if (atHead) {
+    base.checksHere = checksHere;
+    base.checksOpen = checksHere && ch!.state === "OPEN" && !ch!.is_draft;
+  }
   const vs = ciVs(qh);
   base.ci = vs.ci;
   base.vsMain = vs.vs;
-  base.runs = runsOf(wait, writesOn(base));
+  if (atHead) base.runs = runsOf(wait, writesOn(base));
   // Our push to this head turned its required checks red: the CI fix works on it now, without waiting for a review of the new head.
   // A head that our own push or the review's CI gate (red CI at a new head, reviewed earlier) left red is repaired against that head.
   base.brokeByUs = push?.brokeHead === head && redNow;
