@@ -31,7 +31,8 @@ import {
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { NotBuiltError } from "../item/not-built.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
-import { claudeParts, claudePromptOf } from "../prompts/index.ts";
+import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
+import { taskPromptId } from "./kinds/prompt-text.ts";
 import { slugOf } from "../owners.ts";
 import { ciLogPath, PR_DIFF_PATH, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 
@@ -309,6 +310,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
     await w.placeInputs(db, ws, input, files);
     const quiet = task.pushes && await d.quiet(db, task.item);
+    // The kind's prompt renders its active revision and the repo's guidance from the revisions as they are now.
+    await ensurePrompts(db);
     const prompt = [kind.prompt(input), dependencyNote(ws.dependencies)].filter((x) => x !== null).join("\n\n");
     return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded });
   } catch (e) {
@@ -434,24 +437,19 @@ export function parseReport(text: string): { report: SessionReport } | { error: 
 }
 
 /**
- * The model and effort of each kind's session: Opus for the kinds that judge or write new work (reviews, implementations, a
- * maintainer's own instructions), Sonnet for fixes, CI fixes and conflicts, as their earlier fix sessions ran; high effort for all.
+ * What a task's turns run with: the system text of item.session, and the id, model and effort of the task's own prompt. The
+ * version names both texts as they run now (the task prompt's with the repo's guidance, then item.session's), so an edit of
+ * either shows on the calls.
  */
-export const SESSION_MODELS: Record<TaskKind, { model: string; effort: SessionPrompt["effort"] }> = {
-  review: { model: "opus", effort: "high" }, implement: { model: "opus", effort: "high" }, do: { model: "opus", effort: "high" },
-  fix: { model: "sonnet", effort: "high" }, "ci-fix": { model: "sonnet", effort: "high" }, conflict: { model: "sonnet", effort: "high" },
-  update: { model: "sonnet", effort: "high" },
-};
-
-/** The item session's registered prompt (item.session) as it runs now: its fixed text is the system part; the kind's task message is stdin. */
-export async function itemSessionPrompt(db: Db, kind: TaskKind): Promise<SessionPrompt> {
+export async function itemSessionPrompt(db: Db, task: Task): Promise<SessionPrompt> {
+  const id = taskPromptId(task);
+  if (!id) throw new HarnessFault(`task ${task.id}: a ${task.kind} task runs no model`);
   await ensurePrompts(db);
-  const parts = claudeParts(ITEM_SESSION_ID, [{ ref: "", task: "" }], false);
-  const { model, effort } = SESSION_MODELS[kind];
-  if (!claudePromptOf(ITEM_SESSION_ID).models.includes(model)) throw new Error(`${ITEM_SESSION_ID} is not registered for ${model}`);
-  return { id: ITEM_SESSION_ID, version: parts.version, model, effort, system: parts.system ?? "" };
+  const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}` }], false);
+  return {
+    id, version: `${callVersionOf(id, repoGuidance(task.item.repo))}.s${system.version}`, model: p.models[0]!, effort: p.effort, system: system.system ?? "",
+  };
 }
-const ITEM_SESSION_ID = "item.session";
 
 /**
  * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's own do task
@@ -488,4 +486,4 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }) };
 }
 
-export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task.kind), o) };
+export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task), o) };

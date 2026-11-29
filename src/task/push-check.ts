@@ -1,11 +1,13 @@
-// The gate's push check (design 3.2 step 5): one read-only model call, prompt push.check, judges the change against the task's
-// scope sentence and answers pass or names what is outside the scope or blocking. It runs on the Task Runner that runs the
+// The gate's push check (design 3.2 step 5): one read-only model call, prompt task.push-check, judges the change against the
+// task's scope sentence and passes or names what is outside the scope or blocking. It runs on the Task Runner that runs the
 // task's session (the run's runner, which the item core's routing chose), in a call of its own with no tools.
 import type { Db } from "../db/index.ts";
 import type { GateInput, GateProblem } from "./contract.ts";
+import type { PushCheckInput } from "../prompts/tasks.ts";
 import { runsOf } from "../data/task/index.ts";
+import { loadItems, refKey } from "../data/mirror/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
-import { claudeArgs, claudeParts, claudePromptOf, PUSH_CHECK_DIFF_CAP, PUSH_CHECK_MAX_PROBLEMS, withoutTaskBudget, type PushCheckInput } from "../prompts/index.ts";
+import { claudeArgs, claudeParts, claudePromptOf, withoutTaskBudget } from "../prompts/index.ts";
 import { awaitCall, enqueueCall } from "../remote/calls.ts";
 import { callLevel } from "../remote/level.ts";
 import { tierOfModel } from "../remote/mode.ts";
@@ -14,38 +16,38 @@ import { NoTakerError, WaitLimitError } from "../agents/call.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError } from "../effects/infra.ts";
 
-export const PUSH_CHECK_ID = "push.check";
+export const PUSH_CHECK_ID = "task.push-check";
 /** The most a push check waits in the call queue for its Task Runner. */
 export const PUSH_CHECK_QUEUE_WAIT_MS = 30 * 60_000;
+const DETAIL_CHARS = 1000;
 
-/** The change as the prompt gets it: the diff up to the cap, the files past it by path. */
-export function pushCheckInput(input: GateInput): PushCheckInput {
-  let diff = "";
-  const past: string[] = [];
-  for (const f of input.diff) {
-    if (!past.length && diff.length + f.patch.length <= PUSH_CHECK_DIFF_CAP) diff += f.patch;
-    else past.push(f.path);
-  }
-  if (past.length) diff += `\n[the diff is cut at ${PUSH_CHECK_DIFF_CAP} characters; these files also change: ${past.join(", ")}]\n`;
-  return { ref: `${input.task.item.repo}#${input.task.item.number}`, kind: input.task.kind, scope: input.scopeSentence, files: input.diff.map((f) => f.path), diff };
+/** The push check's input for a gate pass: the scope sentence, the changed files and their diff. */
+export function pushCheckInput(g: GateInput, title: string): PushCheckInput {
+  return {
+    ref: `${g.task.item.repo}#${g.task.item.number}`, kind: g.task.kind, scope: g.scopeSentence, title,
+    files: g.diff.map((f) => ({ path: f.path, status: f.status })),
+    diff: g.diff.map((f) => f.patch).join(""),
+  };
 }
 
-/** Reads the reply: a pass, or the problems of a refusal; null when it is not the verdict. */
-export function parsePushCheck(text: string): GateProblem[] | null {
-  const v = wholeReplyJson(text) as { verdict?: unknown; problems?: unknown } | null;
-  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
-  if (v.verdict === "pass") return [];
-  if (v.verdict !== "refuse" || !Array.isArray(v.problems)) return null;
-  const out: GateProblem[] = [];
-  for (const p of v.problems.slice(0, PUSH_CHECK_MAX_PROBLEMS) as Record<string, unknown>[]) {
-    if (!p || typeof p !== "object" || typeof p.detail !== "string" || !p.detail.trim()) continue;
-    const code = p.code === "blocking" ? "blocking" : "out-of-scope";
-    out.push({
-      step: "push-check", code, detail: p.detail.trim().slice(0, 1000),
-      ...(typeof p.path === "string" && p.path && { path: p.path }), ...(typeof p.line === "number" && Number.isInteger(p.line) && p.line > 0 && { line: p.line }),
-    });
-  }
-  return out.length ? out : null;
+/**
+ * The problems a push check's reply names: [] for a pass, null when the reply is no answer (not one object, a pass that is not
+ * a boolean, or a refusal that names no problem with a known code and a detail).
+ */
+export function readPushCheck(text: string): GateProblem[] | null {
+  const v = wholeReplyJson(text) as { pass?: unknown; problems?: unknown } | null;
+  if (!v || typeof v !== "object" || Array.isArray(v) || typeof v.pass !== "boolean") return null;
+  if (v.pass) return [];
+  const problems = (Array.isArray(v.problems) ? v.problems : []).flatMap((x): GateProblem[] => {
+    const o = x as Record<string, unknown> | null;
+    if (!o || typeof o !== "object" || (o.code !== "out-of-scope" && o.code !== "blocking")) return [];
+    const detail = typeof o.detail === "string" ? o.detail.replace(/\s+/g, " ").trim().slice(0, DETAIL_CHARS) : "";
+    if (!detail) return [];
+    const path = typeof o.path === "string" && o.path.trim() ? o.path.trim() : undefined;
+    const line = path && typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
+    return [{ step: "push-check", code: o.code, detail, ...(path && { path }), ...(line && { line }) }];
+  });
+  return problems.length ? problems : null;
 }
 
 /**
@@ -61,9 +63,10 @@ export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]
   await ensurePrompts(db);
   const p = claudePromptOf(PUSH_CHECK_ID);
   const model = p.models[0]!;
-  const parts = claudeParts(PUSH_CHECK_ID, [pushCheckInput(input)], false);
-  const tier = tierOfModel(model);
   const items = [{ repo: task.item.repo, number: task.item.number }];
+  const title = (await loadItems(db, items, "text")).get(refKey(task.item.repo, task.item.number))?.title ?? "";
+  const parts = claudeParts(PUSH_CHECK_ID, [pushCheckInput(input, title)], false);
+  const tier = tierOfModel(model);
   const own = task.kind === "do" && task.requestedBy?.login === login;
   const args = claudeArgs(PUSH_CHECK_ID, model, false, undefined, parts.system);
   let out: Awaited<ReturnType<typeof awaitCall>>, id: number;
@@ -85,7 +88,7 @@ export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]
   await finishCallRun(db, out);
   if (out.state === "unclaimed") throw new InfraError("runner", `push check call ${id} was not taken by the task's Task Runner`);
   if (out.state === "failed") throw new InfraError("call", `push check call ${id} failed: ${out.error.slice(0, 300)}`);
-  const problems = parsePushCheck(out.text);
+  const problems = readPushCheck(out.text);
   if (problems === null) throw new InfraError("call", `push check call ${id} replied with no verdict`);
   return problems;
 }

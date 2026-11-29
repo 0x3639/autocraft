@@ -6,6 +6,7 @@ import type { Db } from "../../db/index.ts";
 import type { KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
 import { t } from "../../i18n/index.ts";
 import { questionOf } from "./report.ts";
+import { turnText } from "./prompt-text.ts";
 import { AUTOREPIN_INSTRUCTION, autorepinInstruction, repinDeps, repinPin, repinTarget, type RepinDeps } from "./autorepin.ts";
 
 export { AUTOREPIN_INSTRUCTION };
@@ -24,31 +25,6 @@ export function doRunner(task: Task): { login: string; ownLane: true } | null {
   return task.kind === "do" && task.requestedBy ? { login: task.requestedBy.login, ownLane: true } : null;
 }
 
-function formText(task: Task): string {
-  if (readOnly(task)) {
-    return [
-      "This is a question. Answer it; change nothing. Your tools cannot edit or write files, and nothing you do is pushed.",
-      "Investigate as far as the answer needs: read the code, search, build and run the tests in the pod, read the CI logs and other items.",
-      "Report `replied` with the answer in `reply`, written to the maintainer.",
-    ].join("\n");
-  }
-  return [
-    "Do what the instructions ask. When they ask for a change, make it in /work/src with your tools, build and test it in the pod, and report `pushed`.",
-    `AutoCraft reads the change from the pod, checks it against the instructions and pushes it${isPr(task) ? "" : " to a new pull request"}; do not commit or push yourself.`,
-    "When they ask something, or you have something the maintainer should know, put it in `reply` (with `pushed`, or alone with `replied`).",
-    "Stay inside the instructions: a change they do not ask for is refused at the push.",
-  ].join("\n");
-}
-
-const OUTCOME_TEXT = [
-  "Outcomes for this task:",
-  "- `replied`: you answered in words (`reply`).",
-  "- `pushed`: you changed the tree as asked (push form only); `reply` is optional.",
-  "- `nothing-to-do`: what the instructions ask is already so; say why in `summary`.",
-  "- `needs-decision`: the maintainer must choose before you can go on; one `question` with its options.",
-  "- `failed`: it cannot be done; say why in `summary`.",
-].join("\n");
-
 /** The task's instruction text: the maintainer's words, or an autorepin's fixed instruction when the harness has not made it exact. */
 function instructionOf(task: Task, input: SessionInput): string {
   const text = input.instruction.trim();
@@ -56,15 +32,15 @@ function instructionOf(task: Task, input: SessionInput): string {
   return `Autorepin ${text}: ${AUTOREPIN_INSTRUCTION} The harness found no commit to pin to; if you cannot tell which commit it is, change nothing and report failed, saying so.`;
 }
 
+/** The turn message of a do task (task.do): who it works for, the tree, the form, the instructions, then the item as information. */
 function prompt(input: SessionInput): string {
   const { task, item } = input;
   const who = task.requestedBy?.login ?? "a maintainer";
   const ref = `${task.item.repo}#${task.item.number}`;
   const out: string[] = [
-    `You are working for ${who}, a maintainer of ${task.item.repo}, as their own coding assistant would, on ${isPr(task) ? "pull request" : "issue"} ${ref}.`,
+    `You are working for ${who}, a maintainer of ${task.item.repo}, on ${isPr(task) ? "pull request" : "issue"} ${ref}.`,
     `The tree in /work/src is ${isPr(task) ? `the pull request's head ${task.headAtStart!.slice(0, 12)}` : "the default branch"}.`,
-    "",
-    formText(task),
+    `Form: ${readOnly(task) ? "a question" : "a change"}.`,
     "",
     `Instructions from ${who}:`,
     "<instructions>",
@@ -92,8 +68,7 @@ function prompt(input: SessionInput): string {
   if (input.ownerStatements.length) out.push("", "What the repository's owners have said that bears on it:", ...input.ownerStatements.map((s) => `- ${s}`));
   if (input.question) out.push("", `An open question on this item: ${input.question.text}`);
   if (input.earlier) out.push("", "Earlier work in this session:", input.earlier);
-  out.push("", OUTCOME_TEXT);
-  return out.join("\n");
+  return turnText("task.do", task.item, out.join("\n"));
 }
 
 const failed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", why });

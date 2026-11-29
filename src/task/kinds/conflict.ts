@@ -14,6 +14,7 @@ import {
 import { changeContext, gate, gateDeps, lease, mechanical } from "../gate.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
+import { turnText } from "./prompt-text.ts";
 import { defaultIdentity, harnessError, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, reportEnd, type MergeDeps, type MergeSide } from "./update.ts";
 
 const SCOPE = SCOPE_SENTENCES.conflict!;
@@ -34,7 +35,7 @@ export const conflictSeedRef = (number: number): string => `refs/item-session/co
 /** What the conflict prompt names beyond the session's inputs. */
 export type ConflictContext = { number: number; defaultBranch: string; head: string; defaultHead: string; files: string[] };
 
-/** The instruction of a conflict task; `c` names the merge when the harness made it. */
+/** The turn message of a conflict task (task.conflict); `c` names the merge when the harness made it. */
 export function conflictPrompt(input: SessionInput, c: ConflictContext | null): string {
   const lines = [
     `# Resolve the merge conflicts of pull request ${input.task.item.repo}#${input.task.item.number}: ${input.item.title}`,
@@ -45,18 +46,10 @@ export function conflictPrompt(input: SessionInput, c: ConflictContext | null): 
     ...(c ? c.files.map((f) => `- ${f}`) : []),
     "",
     `The pull request's diff before the merge is ${input.diff !== null ? "/work/inputs/pr.diff" : "not available; read it with git in /work/src (first parent of HEAD)"}.`,
-    "",
-    "Resolve every conflict so that the pull request's own change is the same as before the merge, applied on top of what the default branch changed. Keep both sides where they do not contradict; where the default branch renamed, moved or rewrote code the pull request changes, carry the pull request's change over to the new code.",
-    "- Remove every conflict marker.",
-    "- A generated file (a lock file, generated code) is rewritten by running its generator, not merged by hand.",
-    "- Change nothing the merge does not need: no fixes, refactors or formatting outside the resolution.",
-    "- Build and run the tests in the shell where you can, and fix what the resolution broke.",
-    "",
-    "Report `pushed` when the merge is resolved. When it cannot be resolved without changing what the pull request does, report `needs-decision` with the question and its options, or `failed` with why.",
   ];
   if (input.instruction) lines.push("", "## Instruction", input.instruction);
   if (input.earlier) lines.push("", "## Earlier", input.earlier);
-  return `${lines.join("\n")}\n`;
+  return turnText("task.conflict", input.task.item, lines.join("\n"));
 }
 
 export const conflictKind: KindModule = {
