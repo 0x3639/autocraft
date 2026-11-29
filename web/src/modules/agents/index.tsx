@@ -1,9 +1,9 @@
 import type { FeatureModule } from "../../registry/types";
 import { lazyView } from "../../registry/lazyView";
 
-const AgentsView = lazyView(() => import("./views"), "AgentsView");
-const DetailPanel = lazyView(() => import("./views"), "DetailPanel");
-const PhoneAgents = lazyView(() => import("./views"), "PhoneAgents");
+const AgentsView = lazyView(() => import("../maintain/core/gate"), "AgentsGate");
+const DetailPanel = lazyView(() => import("../maintain/core/gate"), "RunDetailGate");
+const PhoneAgents = lazyView(() => import("../maintain/core/gate"), "PhoneAgentsGate");
 const TranscriptPage = lazyView(() => import("./transcript"), "TranscriptPage");
 
 export const agentsModule: FeatureModule = {

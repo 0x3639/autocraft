@@ -14,7 +14,8 @@ export function resultLine(r: RequestResult): string {
   return r.line;
 }
 
-export function RequestBox({ items, placeholder, label, onDone }: { items: ItemKey[]; placeholder?: string; label?: string; onDone?: (view: ItemResponse | null) => void }) {
+/** `head` is the pull request head the page showed and `questionId` the question it showed; the server refuses an answer to a question that has moved on. */
+export function RequestBox({ items, placeholder, label, head, questionId, onDone }: { items: ItemKey[]; placeholder?: string; label?: string; head?: string | null; questionId?: number; onDone?: (view: ItemResponse | null) => void }) {
   const api = useApi();
   const id = useId();
   const [text, setText] = useState("");
@@ -27,7 +28,7 @@ export function RequestBox({ items, placeholder, label, onDone }: { items: ItemK
     if (!body || busy || items.length === 0) return;
     setBusy(true);
     try {
-      const r = await api.v2.request({ items, text: body });
+      const r = await api.v2.request({ items, text: body, ...(head ? { head } : {}), ...(questionId !== undefined ? { questionId } : {}) });
       const ok = r.result.kind === "applied" && r.result.items.every((i) => i.ok);
       setReply({ line: resultLine(r.result), ok });
       if (ok) setText("");

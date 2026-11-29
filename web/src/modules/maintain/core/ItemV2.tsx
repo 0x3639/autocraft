@@ -29,7 +29,7 @@ export function ItemV2View({ params }: ViewProps) {
         <StateLine s={d} />
         {d.link && <p className="text-sm text-ink/70">{d.kind === "issue" ? t("Implementation") : t("Fixes")}: <Link className="underline" to={itemPath(d.link.repo, d.link.number)}>{d.link.repo}#{d.link.number}</Link></p>}
       </header>
-      {d.question && <QuestionBox item={d.item} q={d.question} canAct={d.canAct} onDone={refetch} />}
+      {d.question && <QuestionBox item={d.item} q={d.question} canAct={d.canAct} head={d.head} onDone={refetch} />}
       {d.parts.length > 0 && (
         <section aria-labelledby="parts-h">
           <h2 id="parts-h" className="mb-1 text-sm font-semibold">{t("Parts")}</h2>
@@ -41,7 +41,7 @@ export function ItemV2View({ params }: ViewProps) {
       {d.canAct && (
         <section aria-labelledby="chat-h">
           <h2 id="chat-h" className="mb-1 text-sm font-semibold">{t("Tell AutoCraft")}</h2>
-          <RequestBox items={[d.item]} onDone={refetch} />
+          <RequestBox items={[d.item]} head={d.head} onDone={refetch} />
         </section>
       )}
       <section aria-labelledby="hist-h">

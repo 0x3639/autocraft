@@ -4,7 +4,7 @@ import type { FeatureModule } from "../../../registry/types";
 import { lazyView } from "../../../registry/lazyView";
 import { t } from "../../../../../src/i18n/index.ts";
 
-const QueueView = lazyView(() => import("./views"), "QueueView");
+const QueueView = lazyView(() => import("../core/gate"), "QueueGate");
 
 export const maintainQueueModule: FeatureModule = {
   id: "maintain-queue",
