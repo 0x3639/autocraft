@@ -28,35 +28,53 @@ import { readEnvFor } from "../github/read.ts";
 import { addAudit } from "../data/control/index.ts";
 import { loadRunApprovals, recordAttempts } from "../data/merge/index.ts";
 import type { AttemptInput } from "../data/merge/types.ts";
+import type { FailingTest } from "../item/contract.ts";
 import type { Db } from "../db/index.ts";
 
 /** Name of the built-in guarded merge (`autocraft-server safe-merge`); any other `$AUTOCRAFT_MERGE_CMD` is run as an external command that must accept `--head <sha>` and refuse when the PR head differs. */
 export const DEFAULT_MERGE_COMMAND = "safe-merge";
 
 /**
- * `--allow-failed` for each optional check of the repo and each check of PR `at` that fails only where the red default branch fails
- * (src/mainci/no-new.ts), and `--allow-pending` for each optional check, only for the built-in command (another command may not know the flags).
+ * A PR head whose CI is judged against the red default branch: a batch PR's with `base`, main at its root; `targets`, a red-main PR's
+ * (or a car holding one) target failures, which count as red (design 4.4 step 3).
  */
-export async function allowFailedArgs(db: Db, repo: string, cmd: string, at: { number: number; head: string; base?: string }): Promise<string[]> {
+export type MergeAt = { number: number; head: string; base?: string; targets?: readonly FailingTest[] | null };
+
+/**
+ * The checks of `checks` (each failing where the red main fails) that may still be excused for a red-main PR: none named by its targets.
+ * A target known only by its test id may fail in any check, so then none is excused; so too for a red-main PR with no target known.
+ */
+export function excusable(checks: readonly string[], targets: readonly FailingTest[] | null | undefined): string[] {
+  if (!targets) return [...checks];
+  if (!targets.length || targets.some((t) => !t.check)) return [];
+  return checks.filter((c) => !targets.some((t) => t.check === c));
+}
+
+/**
+ * `--allow-failed` for each optional check of the repo and each check of PR `at` that fails only where the red default branch fails
+ * (src/mainci/no-new.ts) and is no target of a red-main PR, and `--allow-pending` for each optional check, only for the built-in command
+ * (another command may not know the flags).
+ */
+export async function allowFailedArgs(db: Db, repo: string, cmd: string, at: MergeAt): Promise<string[]> {
   if (cmd !== DEFAULT_MERGE_COMMAND) return [];
-  const [failed, optional] = await db.together(() => Promise.all([allowedFailures(db, repo, at.number, at.head, at.base), optionalChecks(db, repo)]));
+  const [failed, optional] = await db.together(() => Promise.all([allowedFailures(db, repo, at), optionalChecks(db, repo)]));
   return [...failed.flatMap((n) => ["--allow-failed", n]), ...optional.flatMap((n) => ["--allow-pending", n])];
 }
 
 /** What a refusal adds when the merge command takes no `--allow-failed` but checks of the PR fail only where the red main fails. */
-export async function commandNote(db: Db, repo: string, cmd: string, at: { number: number; head: string; base?: string }): Promise<string> {
+export async function commandNote(db: Db, repo: string, cmd: string, at: MergeAt): Promise<string> {
   if (cmd === DEFAULT_MERGE_COMMAND) return "";
-  const mains = await mainsFailuresAt(db, repo, at.number, at.head, at.base);
+  const mains = excusable(await mainsFailuresAt(db, repo, at.number, at.head, at.base), at.targets);
   return mains.length ? ` (${mains.join(", ")} fail${mains.length === 1 ? "s" : ""} only where main fails, but this merge command cannot be told to accept that)` : "";
 }
 
 /**
- * The checks whose failure does not stop PR `number` at `head`: the repo's optional checks and those that fail only where the red main
- * fails (a batch PR's: main at its `base`).
+ * The checks whose failure does not stop PR `at.number` at `at.head`: the repo's optional checks and those that fail only where the red
+ * main fails (a batch PR's: main at its `base`), without a red-main PR's targets.
  */
-async function allowedFailures(db: Db, repo: string, number: number, head: string, base?: string): Promise<string[]> {
-  const [optional, mains] = await db.together(() => Promise.all([optionalChecks(db, repo), mainsFailuresAt(db, repo, number, head, base)]));
-  return [...new Set([...optional, ...mains])];
+async function allowedFailures(db: Db, repo: string, at: MergeAt): Promise<string[]> {
+  const [optional, mains] = await db.together(() => Promise.all([optionalChecks(db, repo), mainsFailuresAt(db, repo, at.number, at.head, at.base)]));
+  return [...new Set([...optional, ...excusable(mains, at.targets)])];
 }
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 const ACTOR = "merge";
@@ -89,9 +107,9 @@ export type MergeParams = {
   onMerged?: (merged: number) => void;
   /** Who asked; default: an operator at the command line. */
   by?: By;
-  /** Told what happened to each PR tried (the item core's merge events). */
-  report?: (e: MergeEvent) => void;
-  /** What a merge call made in this run is checked live by; with it each call is reported started before it is made. */
+  /** Told what happened to each PR tried (the item core's merge events), awaited before the run goes on. */
+  report?: (e: MergeEvent) => void | Promise<void>;
+  /** What a merge call made in this run is checked live by; with it each call is reported started (and the report awaited) before it is made. */
   call?: MergeCall;
 };
 
@@ -170,10 +188,10 @@ export const methodOf = (info: PrInfo): "squash" | "merge" => (info.authors > 1 
 
 /**
  * CI of a PR whose checks were just read, by the planner's rule (ciAt): without the repo's optional checks and the checks that fail only
- * where the red main fails (a batch PR's: main at its `base`), and pending while runs we approved are unfinished.
+ * where the red main fails (a batch PR's: main at its `base`) and are no red-main `targets`, and pending while runs we approved are unfinished.
  */
-export async function ciNow(db: Db, repo: string, ch: PrChecks, base?: string): Promise<CiState> {
-  const [optional, runs] = await db.together(() => Promise.all([allowedFailures(db, repo, ch.number, ch.head_oid, base), loadRunApprovals(db, [{ repo, number: ch.number }])]));
+export async function ciNow(db: Db, repo: string, ch: PrChecks, base?: string, targets?: readonly FailingTest[] | null): Promise<CiState> {
+  const [optional, runs] = await db.together(() => Promise.all([allowedFailures(db, repo, { number: ch.number, head: ch.head_oid, base, targets }), loadRunApprovals(db, [{ repo, number: ch.number }])]));
   return ciAt(ch, ch.head_oid, { optional, approvedRuns: runs.get(`${repo}#${ch.number}@${ch.head_oid}`)?.approved.length ?? 0 });
 }
 
@@ -218,19 +236,22 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     // A refusal for `action_required` also marks the head for a read of its workflow runs.
     await recordAttempts(db, [attempt(e, method, "refused", reason)]);
     summary.refused.push({ ref: refOf(key(e)), reason });
-    report({ kind: "refused", item: key(e), head: e.head, reason, canClear: o.canClear ?? true, ...(o.missingToken ? { missingToken: true } : {}) });
+    await report({ kind: "refused", item: key(e), head: e.head, reason, canClear: o.canClear ?? true, ...(o.missingToken ? { missingToken: true } : {}) });
     log(`  ${refOf(key(e))}: refused: ${reason}`);
   };
-  /** Not merged now and nothing recorded: the PR is tried again on a later pass. A source that is told reads it as a refusal that can clear. */
-  const notNow = (e: MergePick, why: string, o: { canClear?: boolean; missingToken?: boolean } = {}) => {
-    report({ kind: "refused", item: key(e), head: e.head, reason: why, canClear: o.canClear ?? true, ...(o.missingToken ? { missingToken: true } : {}) });
+  /**
+   * Not merged now and nothing recorded: the PR is tried again on a later pass. A source that is told reads it as a refusal that can
+   * clear, so no queued PR is left without an event: its wait names the reason and ends on the next change to it.
+   */
+  const notNow = async (e: MergePick, why: string, o: { canClear?: boolean; missingToken?: boolean } = {}) => {
+    await report({ kind: "refused", item: key(e), head: e.head, reason: why, canClear: o.canClear ?? true, ...(o.missingToken ? { missingToken: true } : {}) });
     log(`  ${refOf(key(e))}: ${why}`);
   };
 
   for (const e of picks) {
     // Asked again now: a repo switch turned off or an approval that ended since the source listed the PR leaves it alone.
     const may = (await source.verdicts([{ number: e.number, head: e.head }])).get(e.number);
-    if (!may?.ok) { notNow(e, `not merged: ${may?.why ?? "not in the queue"}`); continue; }
+    if (!may?.ok) { await notNow(e, `not merged: ${may?.why ?? "not in the queue"}`); continue; }
     // A merge a person approved is made as that person, with their token, in a repo on the app's identity.
     let lane: Lane | null = null;
     if (may.as !== "app") {
@@ -239,8 +260,8 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
       if (lr && !("lane" in lr)) {
         if (!("transient" in lr)) {
           await source.laneState?.(e, approver, lr.state, lr.reason);
-          notNow(e, `waiting: ${lr.reason}`, { canClear: false, missingToken: lr.state === "waiting-token" });
-        } else log(`  ${refOf(key(e))}: not merged yet: ${lr.transient}`);
+          await notNow(e, `waiting: ${lr.reason}`, { canClear: false, missingToken: lr.state === "waiting-token" });
+        } else await notNow(e, `not merged yet: ${lr.transient}`);
         continue;
       }
       if (lr) { lane = lr.lane; await source.laneState?.(e, approver, "pending", null); }
@@ -249,14 +270,15 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     seen = null;
     const [ch] = await refreshChecks(db, d.querier, repo, [e.number]);
     // GitHub often has no mergeable state yet right after a merge: the PR is left for the next round without a refusal on record.
-    if (summary.merged.length && ch?.state === "OPEN" && ch.mergeable === "UNKNOWN") { log(`  ${refOf(key(e))}: GitHub has not computed its mergeable state yet; left for the next round`); summary.attempted.pop(); continue; }
+    if (summary.merged.length && ch?.state === "OPEN" && ch.mergeable === "UNKNOWN") { summary.attempted.pop(); await notNow(e, "GitHub has not computed its mergeable state yet after a merge; left for the next round"); continue; }
     if (!ch) { await refuse(e, null, "GitHub returned no such PR"); continue; }
-    const ci = await ciNow(db, repo, ch);
+    const targets = source.redMain?.(e.number) ?? null;
+    const ci = await ciNow(db, repo, ch, undefined, targets);
     seen = { ci, mergeable: ch.mergeable ?? "UNKNOWN" };
     if (ch.state !== "OPEN") { await refuse(e, null, `no longer open on GitHub (${ch.state.toLowerCase()})`); continue; }
     if (ch.head_oid !== e.head) { await refuse(e, null, `head moved from ${short(e.head)} to ${short(ch.head_oid)} since the review`); continue; }
     // Not a refusal: the PR goes on once it is marked ready for review.
-    if (ch.is_draft) { notNow(e, "a draft; not merged until it is marked ready for review"); continue; }
+    if (ch.is_draft) { await notNow(e, "a draft; not merged until it is marked ready for review"); continue; }
     const own = await source.atMerge?.(e);
     if (own) { await refuse(e, null, own); continue; }
     if (!ciAllows(ci) || ch.mergeable !== "MERGEABLE") {
@@ -269,10 +291,10 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     const baseWhy = await baseRefusal(db, repo, e.head, e.number, info.baseRef);
     // A retargeted PR is not a refusal either: the mirror takes the live base. A review that read another one is stale then and made again;
     // off the default branch the PR waits for a person.
-    if (baseWhy) { await recordLiveBase(db, repo, e.number, e.head, info.baseRef); notNow(e, `${baseWhy}; not merged`, { canClear: false }); continue; }
+    if (baseWhy) { await recordLiveBase(db, repo, e.number, e.head, info.baseRef); await notNow(e, `${baseWhy}; not merged`, { canClear: false }); continue; }
     const upToDate = info.mergeState === "BEHIND" || summary.merged.length ? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef) : null;
     // Where the branch must be up to date, a merge of this run left the others behind, though GitHub may not report it yet: the next round reads them again.
-    if (summary.merged.length && upToDate === true) { log(`  ${refOf(key(e))}: the default branch requires up-to-date branches and just moved; left for the next round`); summary.attempted.pop(); continue; }
+    if (summary.merged.length && upToDate === true) { summary.attempted.pop(); await notNow(e, "the default branch requires up-to-date branches and a merge of this pass just moved it; left for the next round"); continue; }
     // GitHub reports BEHIND where the branch must be up to date: the refusal plans the update of the branch.
     if (info.mergeState === "BEHIND" && upToDate !== false) { await refuse(e, null, BEHIND_REFUSAL); continue; }
     // CI that ran on an older default branch, which changed since in what the PR touches, is not trusted: the refusal plans the update of
@@ -290,8 +312,8 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     }
     // The same read checks for a maintainer's changes-requested review, whatever merge command runs next.
     const gate = await liveGateChecked(db, d.querier, repo, e.number, e.head, log);
-    if (gate === null) continue;
-    if (gate.blocked) { notNow(e, `${gate.blocked}; not merged`); continue; }
+    if (gate === null) { await notNow(e, "its reviews could not be read from GitHub; left for the next round"); continue; }
+    if (gate.blocked) { await notNow(e, `${gate.blocked}; not merged`); continue; }
     // Not a refusal: no merges row, so the queue keeps the PR and takes it up again once it is reviewed again.
     if (gate.moved && source.discussionHolds) {
       await addAudit(db, [{ login: ACTOR, action: "merge-held-for-discussion", target: refOf(key(e)), details: { run: runId, head: e.head, path: e.path } }]);
@@ -306,12 +328,13 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     if ("refused" in g) {
       // Not recorded as a merge attempt: the PR is tried again once the reason is gone.
       summary.refused.push({ ref: refOf(key(e)), reason: g.refused });
-      notNow(e, `not merged: ${g.refused}`);
+      await notNow(e, `not merged: ${g.refused}`);
       continue;
     }
-    if (params.call) report({ kind: "merge-started", item: key(e), head: e.head, call: params.call });
+    // Applied before the call: while it runs the item is working on it, and a lost call can be told from a live one (I2).
+    if (params.call) await report({ kind: "merge-started", item: key(e), head: e.head, call: params.call });
     // The merge's own audit row is written by mergeViaCommand.
-    const r = await mergeViaCommand(w, d.run, d.mergeCommand, g, { method, extra: await allowFailedArgs(db, repo, d.mergeCommand, { number: e.number, head: e.head }) }, { run: runId, head: e.head, path: e.path }, undefined, lane?.env);
+    const r = await mergeViaCommand(w, d.run, d.mergeCommand, g, { method, extra: await allowFailedArgs(db, repo, d.mergeCommand, { number: e.number, head: e.head, targets }) }, { run: runId, head: e.head, path: e.path }, undefined, lane?.env);
     if (r.code !== 0) {
       const why = oneLine(r.stderr) || oneLine(r.stdout) || `exit code ${r.code}`;
       const denied = lane ? authFailure(new Error(why)) : null;
@@ -320,12 +343,12 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
         if (denied !== "transient" && lane) {
           const reason = denied === "waiting-token" ? SIGN_IN_REASON : noWriteReason(repo);
           await source.laneState?.(e, lane.login, denied, reason);
-          notNow(e, `waiting: ${why}`, { canClear: false, missingToken: denied === "waiting-token" });
-        } else notNow(e, `not merged yet: ${why}`);
+          await notNow(e, `waiting: ${why}`, { canClear: false, missingToken: denied === "waiting-token" });
+        } else await notNow(e, `not merged yet: ${why}`);
         summary.attempted.pop();
         continue;
       }
-      if (why.includes(DRAFT_REFUSAL)) { notNow(e, "turned into a draft; not merged"); continue; }
+      if (why.includes(DRAFT_REFUSAL)) { await notNow(e, "turned into a draft; not merged"); continue; }
       // The merge state read before the merge may have been stale (the default branch had just moved): read again, a refusal that only
       // reports that state is recorded as such and asks nobody.
       const now = await prInfo(d.querier, repo, e.number).catch(() => null);
@@ -333,7 +356,7 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
       if (now?.mergeState === "BEHIND" || UP_TO_DATE_REFUSAL.test(why)) {
         if ((upToDate ?? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef)) !== false) { await refuse(e, method, BEHIND_REFUSAL); continue; }
       }
-      await refuse(e, method, `${d.mergeCommand}: ${why}${await commandNote(db, repo, d.mergeCommand, { number: e.number, head: e.head })}`);
+      await refuse(e, method, `${d.mergeCommand}: ${why}${await commandNote(db, repo, d.mergeCommand, { number: e.number, head: e.head, targets })}`);
       continue;
     }
     // The attempt row, the mirror's merged state and the `merged` stage row are written together. The merge already happened on
@@ -346,7 +369,7 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     if (lane) await source.laneState?.(e, lane.login, "done", null);
     await jobItem(db, repo, e.number, `merged by ${method} at ${short(e.head)}`, log);
     summary.merged.push(refOf(key(e)));
-    report({ kind: "merged", item: key(e), head: e.head, sha: MERGED_SHA.exec(r.stdout)?.[1] ?? "", by: may.as === "app" ? null : may.as.slice("user:".length) });
+    await report({ kind: "merged", item: key(e), head: e.head, sha: MERGED_SHA.exec(r.stdout)?.[1] ?? "", by: may.as === "app" ? null : may.as.slice("user:".length) });
     params.onMerged?.(summary.merged.length);
     log(`  ${refOf(key(e))}: merged (${method})`);
   }

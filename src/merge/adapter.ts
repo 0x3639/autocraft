@@ -10,7 +10,9 @@ import type { Identity } from "../github/identity.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { mergeQueueRows } from "../data/item/index.ts";
 import { getBatch, loadBatchRun, loadBatches } from "../data/merge/index.ts";
-import { ACTIVE_BATCH, type BatchView } from "../data/merge/types.ts";
+import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, type BatchView } from "../data/merge/types.ts";
+import type { ItemRow } from "../item/contract.ts";
+import { release, take } from "../runner/leases.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { mergeDirect, type MergeDeps } from "./index.ts";
 import { runTrain, type BatchDeps } from "./batch.ts";
@@ -65,42 +67,66 @@ export type BatchChange = "formed" | "ci-started" | "landed" | "dissolved";
 /** One pass: what happened to each item, and each batch that moved. */
 export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: number; change: BatchChange }[] };
 
+/** Applies one merge event through the reducer (`merge-event`) and resolves once it is written. */
+export type ApplyMergeEvent = (e: MergeEvent) => Promise<void>;
+
 export interface MergeAdapter {
-  /** Hands the repo's current queue to the merge mechanics, in the runner job `job`; returns what they did in this pass. */
-  run(db: Db, queue: MergeQueue, job: MergeJob): Promise<MergePass>;
+  /**
+   * Hands the repo's current queue to the merge mechanics, in the runner job `job`; returns what they did in this pass. With `apply`
+   * each event is applied through it as it happens, and awaited before the mechanics go on (a merge call's `merge-started` before the
+   * call), and `events` comes back empty; without it the events come back in `events`.
+   */
+  run(db: Db, queue: MergeQueue, job: MergeJob, apply?: ApplyMergeEvent): Promise<MergePass>;
 }
 
-/** The seams of one pass: the merge and batch mechanics' own dependencies (GitHub, git, the merge command, the clock) and the log. */
-export type PassDeps = { merge?: MergeDeps; batch?: BatchDeps; log?: (line: string) => void };
+/**
+ * The seams of one pass: the merge and batch mechanics' own dependencies (GitHub, git, the merge command, the clock), the log, and
+ * `apply` (as `MergeAdapter.run`'s).
+ */
+export type PassDeps = { merge?: MergeDeps; batch?: BatchDeps; log?: (line: string) => void; apply?: ApplyMergeEvent };
 
 /** The adapter over src/merge: the queue's fresh PRs merge directly, the stale ones go to the repo's train. */
 export const mergeAdapter: MergeAdapter = {
-  run: (db, queue, job) => runQueue(db, queue, job),
+  run: (db, queue, job, apply) => runQueue(db, queue, job, apply ? { apply } : {}),
 };
 
 const refOf = (repo: string, n: number) => `${repo}#${n}`;
 const asOf = (approver: string | null): Identity => (approver === null ? "app" : `user:${approver}`);
 const pathOf = (e: MergeQueueEntry): "rule" | "maintainer" => (e.approver === null ? "rule" : "maintainer");
 
+/** Batch endings that hold their members until a person answers or the member's head moves: a person closed the batch PR, or requested changes on it. */
+const HELD_ENDS: readonly string[] = [CLOSED_BY_PERSON, BLOCKED_BY_REVIEW];
+const heldEnd = (b: BatchView): boolean => b.state === "failed" && HELD_ENDS.includes(b.summary ?? "");
+
 /**
  * The merge source over the item core's queue (src/merge/source.ts). The queue holds only items next() found ready, so every verdict
- * is the queue's: in it at the same head, made as its approver. The write grants read item_state again at the write.
+ * is the queue's: in it at the same head, made as its approver. The write grants read item_state again at the write. `active`: the
+ * repo's active batches at the start of the pass.
  */
-export function queueSource(db: Db, queue: MergeQueue, batched: ReadonlySet<number>): MergeSource {
+export function queueSource(db: Db, queue: MergeQueue, active: readonly BatchView[]): MergeSource {
   const { repo } = queue;
   const at = new Map(queue.entries.map((e) => [e.item.number, e]));
+  const batched = membership(active);
   const queuedAt = (number: number, head: string): MergeQueueEntry | null => {
     const e = at.get(number);
     return e && e.head === head ? e : null;
   };
+  /** Members a batch of this pass ended as held (HELD_ENDS), at the head it batched: no new car takes them in the same pass. */
+  const heldNow = async (): Promise<Set<number>> => {
+    if (!active.length) return new Set();
+    const ended = await loadBatches(db, active.map((b) => b.id));
+    return new Set([...ended.values()].filter(heldEnd).flatMap((b) => b.members.filter((m) => queuedAt(m.number, m.head_oid)).map((m) => m.number)));
+  };
   return {
     discussionHolds: false,
     batchBuilds: true,
-    // A PR already in a car stays there: it lands with its car.
+    // A PR already in a car stays there: it lands with its car. A red-main PR goes first (design 4.2), whatever order the queue came in.
     direct: async () => queue.entries.filter((e) => e.fresh && !batched.has(e.item.number))
+      .sort((a, b) => Number(b.redMain !== null) - Number(a.redMain !== null))
       .map((e) => ({ number: e.item.number, head: e.head, path: pathOf(e), staleOk: false, ci: "", mergeable: "" })),
     async batchable(taken) {
-      const stale = queue.entries.filter((e) => !e.fresh && !taken.has(e.item.number));
+      const held = await heldNow();
+      const stale = queue.entries.filter((e) => !e.fresh && !taken.has(e.item.number) && !held.has(e.item.number));
       if (!stale.length) return [];
       const items = await loadItems(db, stale.map((e) => e.item), "pr");
       return stale.map((e): BatchCand => {
@@ -124,8 +150,10 @@ export function queueSource(db: Db, queue: MergeQueue, batched: ReadonlySet<numb
       return out;
     },
     outside: async () => [],
-    // The approval carries through AutoCraft's own pushes, a batch's combination of overlapping members included.
-    notFixable: async (number, head) => (queuedAt(number, head) ? null : at.has(number) ? "its head moved" : "not in the merge queue"),
+    // A batch never changes a member's lines (design 4.2, bisect without a model): a PR that conflicts with the members before it waits
+    // for the next car, and once they land its conflict with the default branch starts a `conflict` task through the gate (2.7 check 13).
+    notFixable: async () => "conflicts with the members before it: resolved by a conflict task once they land, not in the batch",
+    redMain: (number) => at.get(number)?.redMain ?? null,
     grant: (ref, live) => guardQueuedMerge(db, { repo, number: ref.number }, ref.head, live),
     batchGrant: (batch, members, live) => guardQueuedBatch(db, { repo, number: batch.number, head: batch.head }, members, live),
   };
@@ -135,10 +163,23 @@ export function queueSource(db: Db, queue: MergeQueue, batched: ReadonlySet<numb
 const membership = (active: readonly BatchView[]): Map<number, { batch: BatchView; head: string }> =>
   new Map(active.flatMap((b) => b.members.map((m) => [m.number, { batch: b, head: m.head_oid }] as const)));
 
+/** Repos with a pass running in this process: a second pass of the same job would hold the lease too. */
+const passing = new Set<string>();
+/** The lease of a repo's queue: one pass at a time merges or batches into its default branch (owner, 11-26). */
+const queueLease = (repo: string) => `merge-queue:${repo}`;
+/** A queue row as one entry of it: its head and when next() queued it, so a row queued again at the same head reads as new. */
+const markOf = (r: ItemRow): string => `${r.item.number}@${r.mergeQueued!.head}@${r.mergeQueued!.at}`;
+/** Rounds of one pass before it leaves the rest to the next request; only a loop bug reaches it (each round needs new rows). */
+const MAX_ROUNDS = 20;
+
 /**
  * One merge pass over the repo's queue, in the runner job `job`: fresh PRs merge directly, then the train advances and takes the stale
- * ones (all of them in one car, up to the batch size, built on the car ahead). What happened comes back as merge events: each direct
- * merge's start and result as the mechanics report them, and batch membership read from the batch tables before and after the pass.
+ * ones (all of them in one car, up to the batch size, built on the car ahead). What happened comes back as merge events (through
+ * `deps.apply` when given): each direct merge's start and result as the mechanics report them, a landing batch's start before its
+ * merge call, and batch membership read from the batch tables before and after the pass.
+ *
+ * Only one pass runs per repo (a lease, and a lock in this process). A pass that finds the repo's pass running returns at once: the
+ * running pass reads the queue again once it is done and runs another round for any row queued meanwhile, so no request is lost.
  */
 export async function runQueue(db: Db, queue: MergeQueue, job: MergeJob, deps: PassDeps = {}): Promise<MergePass> {
   const { repo } = queue;
@@ -146,41 +187,88 @@ export async function runQueue(db: Db, queue: MergeQueue, job: MergeJob, deps: P
   // Until the cut-over the planner merges; the item core's queue acts only once it is switched on.
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) { log(`merge ${repo}: the item core is off; its queue is not merged`); return { events: [], batches: [] }; }
   const events: MergeEvent[] = [];
+  const apply: ApplyMergeEvent = deps.apply ?? (async (e) => { events.push(e); });
+  const batches: MergePass["batches"] = [];
+  const busy = () => log(`merge ${repo}: another pass is merging this repo's queue; it takes up what was queued meanwhile`);
+  if (passing.has(repo)) { busy(); return { events, batches }; }
+  passing.add(repo);
+  try {
+    let given: MergeQueue | null = queue;
+    for (let round = 1; ; round++) {
+      if (!await take(db, queueLease(repo), job.id, "merge")) { busy(); break; }
+      let seen: Set<string>;
+      try {
+        // The rows read under the lease: what this round covers, so a row queued after it is a new round's.
+        const rows = await mergeQueueRows(db, repo);
+        const q = given ?? rankQueue(repo, rows);
+        const covered = new Map(q.entries.map((e) => [e.item.number, e.head]));
+        seen = new Set(rows.filter((r) => covered.get(r.item.number) === r.mergeQueued!.head).map(markOf));
+        batches.push(...await onePass(db, q, job, apply, deps, log));
+      } finally {
+        await release(db, queueLease(repo), job.id);
+      }
+      given = null;
+      if (!(await mergeQueueRows(db, repo)).some((r) => !seen.has(markOf(r)))) break;
+      if (round >= MAX_ROUNDS) { log(`merge ${repo}: the queue still changed after ${round} rounds; the rest waits for the next pass`); break; }
+    }
+  } finally {
+    passing.delete(repo);
+  }
+  return { events, batches };
+}
+
+/** One round of a pass, under the repo's lease: direct merges, then the train; returns each batch that moved. */
+async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMergeEvent, deps: PassDeps, log: (line: string) => void): Promise<MergePass["batches"]> {
+  const { repo } = queue;
   const batches: MergePass["batches"] = [];
   const key = (number: number): ItemKey => ({ repo, number });
-  const approver = new Map(queue.entries.map((e) => [e.item.number, e.approver]));
   const before = (await loadBatchRun(db, repo)).active;
   const was = membership(before);
-  const source = queueSource(db, queue, new Set(was.keys()));
-  await mergeDirect(db, source, { repo, dryRun: false, by: "pipeline", report: (e) => events.push(e), call: { by: "job", job } }, log, deps.merge);
-  const train = await runTrain(db, source, { repo, by: "pipeline" }, log, deps.batch);
+  const source = queueSource(db, queue, before);
+  await mergeDirect(db, source, { repo, dryRun: false, by: "pipeline", report: apply, call: { by: "job", job } }, log, deps.merge);
+  // A landing batch's members are working from right before its merge call until the batch ends.
+  const onLanding = async (b: BatchView, members: readonly { number: number; head_oid: string }[]) => {
+    for (const m of members) await apply({ kind: "merge-started", item: key(m.number), head: m.head_oid, call: { by: "batch", batch: b.id } });
+  };
+  const train = await runTrain(db, source, { repo, by: "pipeline", onLanding }, log, deps.batch);
   const after = (await loadBatchRun(db, repo)).active;
   const now = membership(after);
   const ended = await loadBatches(db, before.filter((b) => !after.some((a) => a.id === b.id)).map((b) => b.id));
   const why = (b: BatchView) => b.summary ?? `the batch ended (${b.state})`;
   const alone = new Map(train.alone.map((a) => [`${a.batch}:${a.number}`, a.failing]));
 
-  // Members of a batch that ended: landed, failed alone, or back in the queue (unless a rebuild took them, below).
+  // Members of a batch that ended: landed, failed alone, held by a person, or back in the queue (unless a rebuild took them, below).
   for (const [number, m] of was) {
     const end = ended.get(m.batch.id);
     if (!end) continue;
     if (end.state === "merged") {
-      if (train.landing.includes(end.id)) events.push({ kind: "merge-started", item: key(number), head: m.head, call: { by: "batch", batch: end.id } });
-      events.push({ kind: "merged", item: key(number), head: m.head, sha: end.merge_sha ?? "", by: approver.get(number) ?? null });
+      // The batch PR merges as the app (guardQueuedBatch makes the grant with no `as`), whoever approved its members.
+      await apply({ kind: "merged", item: key(number), head: m.head, sha: end.merge_sha ?? "", by: null });
       continue;
     }
     const failing = alone.get(`${end.id}:${number}`);
-    if (failing) events.push({ kind: "failed-alone", item: key(number), batch: end.id, failing: failing.map((c) => ({ id: c, check: c })) });
-    else events.push({ kind: "left-batch", item: key(number), batch: end.id, reason: why(end) });
+    if (failing) { await apply({ kind: "failed-alone", item: key(number), batch: end.id, failing }); continue; }
+    // A person closed the batch PR or requested changes on it: only a person clears that, so the member asks instead of joining the next car.
+    if (heldEnd(end)) {
+      const pr = end.pr_number ? `#${end.pr_number}` : end.branch;
+      const reason = end.summary === CLOSED_BY_PERSON ? `a person closed the batch PR ${pr}` : `a maintainer requested changes on the batch PR ${pr}`;
+      await apply({ kind: "refused", item: key(number), head: m.head, reason, canClear: false });
+      continue;
+    }
+    await apply({ kind: "left-batch", item: key(number), batch: end.id, reason: why(end) });
+  }
+  // A landing whose merge call did not merge leaves its batch active: its members are no longer in flight, and the car tries again.
+  for (const b of after.filter((x) => train.landing.includes(x.id))) {
+    for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason: `the batch PR did not merge: ${why(b)}`, canClear: true });
   }
   // Members now in a car they were not in before: joined, and behind the car ahead while that one is in flight.
   for (const [number, m] of now) {
     const prev = was.get(number);
     if (prev?.batch.id === m.batch.id) continue;
-    if (prev && !ended.has(prev.batch.id)) events.push({ kind: "left-batch", item: key(number), batch: prev.batch.id, reason: "moved to another car" });
-    events.push({ kind: "joined-batch", item: key(number), batch: m.batch.id, ref: m.batch.branch });
+    if (prev && !ended.has(prev.batch.id)) await apply({ kind: "left-batch", item: key(number), batch: prev.batch.id, reason: "moved to another car" });
+    await apply({ kind: "joined-batch", item: key(number), batch: m.batch.id, ref: m.batch.branch });
     const ahead = m.batch.below_id ?? null;
-    if (ahead !== null && after.some((b) => b.id === ahead)) events.push({ kind: "behind-car", item: key(number), batch: m.batch.id, ahead });
+    if (ahead !== null && after.some((b) => b.id === ahead)) await apply({ kind: "behind-car", item: key(number), batch: m.batch.id, ahead });
   }
   // Each batch that moved: formed, its CI started (its PR opened), landed or dissolved.
   for (const b of after) {
@@ -189,7 +277,7 @@ export async function runQueue(db: Db, queue: MergeQueue, job: MergeJob, deps: P
     else if (prev.state === "checking" && b.state === "open") batches.push({ repo, batch: b.id, change: "ci-started" });
   }
   for (const b of ended.values()) batches.push({ repo, batch: b.id, change: b.state === "merged" ? "landed" : "dissolved" });
-  return { events, batches };
+  return batches;
 }
 
 /**
@@ -213,7 +301,11 @@ export async function mergeCallLive(db: Db, started: MergeStarted): Promise<bool
  * (higher first), then start order. A projection of next()'s results; it judges no readiness of its own (design 4.1 lives in next() only).
  */
 export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
-  const rows = await mergeQueueRows(db, repo);
+  return rankQueue(repo, await mergeQueueRows(db, repo));
+}
+
+/** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says. */
+function rankQueue(repo: string, rows: readonly ItemRow[]): MergeQueue {
   if (!rows.length) return { repo, entries: [] };
   const entries = rows.map((r): MergeQueueEntry => ({
     item: r.item, head: r.mergeQueued!.head,
