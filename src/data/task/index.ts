@@ -134,41 +134,58 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
 }
 
 /**
- * Retry counts at a head, from the item's tasks created at or after `since` (`ItemRow.triesSince`; null counts every task
- * at the head), keyed by `triesKey`: by kind, and each do task on its own (design 3.5). A null head counts the tasks at
- * every head: an issue's tries are per issue, while its tasks start at the default branch's head of the time.
+ * Retry counts at a head (design 3.5), keyed by `triesKey`: by kind, and each do task on its own. Work tries come from the
+ * item's tasks at `head` created at or after `since` (`ItemRow.triesSince`; null counts every task at the head). Infra
+ * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
+ * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. Not counted:
+ * AutoCraft's own faults (layer `harness`) and the newest run of a running task, whose end the reducer is applying now.
+ * A null head counts the tasks at every head: an issue's tries are per issue, while its tasks start at the default
+ * branch's head of the time.
  */
 export async function triesAt(db: Db, item: ItemKey, head: string | null, since: string | null): Promise<Partial<Record<TriesKey, Tries>>> {
   const q = queryDb(db);
-  const atHead = <T extends { where: (...a: any[]) => T }>(sel: T, t: string): T => (head === null ? sel : sel.where(`${t}.head_at_start`, "=", head));
-  let tasks = q.k.selectFrom("tasks as t").select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.tries", "t.infra_failures", "t.ended_at"])
-    .where("t.repo", "=", item.repo).where("t.number", "=", item.number);
-  tasks = atHead(tasks, "t");
-  if (since !== null) tasks = tasks.where("t.created_at", ">=", since);
-  let runs = q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.task_id", "r.end_kind", "r.layer", "r.ended_at"])
-    .where("t.repo", "=", item.repo).where("t.number", "=", item.number).where("r.ended_at", "is not", null);
-  runs = atHead(runs, "t");
-  if (since !== null) runs = runs.where("t.created_at", ">=", since);
+  const counted = (t: { head_at_start: string | null; created_at: string }) => (head === null || t.head_at_start === head) && (since === null || t.created_at >= since);
+  const scoped = <T extends { where: (...a: any[]) => T }>(sel: T): T => {
+    if (head === null && since === null) return sel;
+    return sel.where((eb: any) => eb.or([
+      eb.and([...(head === null ? [] : [eb("t.head_at_start", "=", head)]), ...(since === null ? [] : [eb("t.created_at", ">=", since)])]),
+      eb("t.state", "in", ["queued", "running"]),
+    ]));
+  };
+  const tasks = scoped(q.k.selectFrom("tasks as t")
+    .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.tries", "t.head_at_start", "t.created_at"])
+    .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
+  const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.layer", "r.ended_at"])
+    .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const [taskRows, runRows] = await Promise.all([q.all(tasks.orderBy("t.id")), q.all(runs.orderBy("r.id"))]);
   const out: Partial<Record<TriesKey, Tries>> = {};
   const keyOfTask = new Map<number, TriesKey>();
+  const running = new Set<number>();
   for (const t of taskRows) {
     const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id) }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
+    if (t.state === "running") running.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
+    if (!counted(t as { head_at_start: string | null; created_at: string })) continue;
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
     const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], parse<TaskResult | null>(t.result as string | null, null));
     if (stalled) e.work += 1;
-    e.infra += Number(t.infra_failures);
     if (t.state === "done") e.nothingToDo = stalled && t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
   }
+  const newest = new Map<number, number>();
+  for (const r of runRows) newest.set(Number(r.task_id), Number(r.id));
   for (const r of runRows) {
-    const e = out[keyOfTask.get(Number(r.task_id)) as TriesKey];
+    if (r.ended_at === null) continue;
+    const taskId = Number(r.task_id);
+    const e = out[keyOfTask.get(taskId) as TriesKey];
     if (!e) continue;
-    if (e.lastEndedAt === undefined || (r.ended_at as string) >= e.lastEndedAt) {
-      e.lastEndedAt = r.ended_at as string;
+    const ended = r.ended_at as string;
+    const applying = running.has(taskId) && newest.get(taskId) === Number(r.id);
+    if (r.end_kind === "infra" && r.layer !== "harness" && (since === null || ended >= since) && !applying) e.infra += 1;
+    if (e.lastEndedAt === undefined || ended >= e.lastEndedAt) {
+      e.lastEndedAt = ended;
       if (r.end_kind === "infra") e.lastLayer = r.layer as InfraLayer;
       else delete e.lastLayer;
     }
