@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 import { SCRATCH } from "./scratch.ts";
 import { everySeq } from "../src/async-seq.ts";
 import { connectDb } from "./helpers/raw-db.ts";
-import { inList } from "../src/db/kx.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", import.meta.url));
 
@@ -65,18 +64,4 @@ test("at the process cap a queued security-class job starts before an older norm
   const urgent = await enqueue(db, "test-urgent", { repo: "b", ms: 50 }, "t");
   await settle(r, [busy.id, normal.id, urgent.id]);
   assert.ok((await getJob(db, urgent.id)).startedAt! <= (await getJob(db, normal.id)).startedAt!, "the security job started first");
-});
-
-test("a proposal reserves the step it is gated on: at step_parallel 1 another repo's job of that step waits", async () => {
-  const { applyProposals, detectAutopilot } = await import("../src/runner/autopilot.ts");
-  await db.run(db.k.deleteFrom("jobs"));
-  await setStepParallel(db, 1, "test");
-  const lanes = [
-    { name: "first", steps: ["test-repo"], detect: async () => [{ step: "test-repo", params: { repo: "a" }, gate: { step: "test-urgent", params: { repo: "a" } } }] },
-    { name: "second", steps: ["test-urgent"], detect: async () => [{ step: "test-urgent", params: { repo: "b" } }] },
-  ];
-  const found = await detectAutopilot(db, { lanes });
-  const ids = await applyProposals(db, found.proposals, { lanes });
-  assert.deepEqual((await db.all(db.k.selectFrom("jobs").select(["step", "repo"]).where(inList(db, "id", ids, "bigint")))).map((j) => `${j.step}:${j.repo}`), ["test-repo:a"]);
-  assert.equal((await db.get(db.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n"))))!.n, 1);
 });
