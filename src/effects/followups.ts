@@ -9,6 +9,7 @@ import { emit } from "../item/events.ts";
 import { AUTO_RULE, itemId, type ItemKey, type ItemRow } from "../item/contract.ts";
 import { pipelineLogin } from "../review/discussion.ts";
 import { issueBody, issueTitle, refusal } from "../postmerge/template.ts";
+import type { TaskResult } from "../task/contract.ts";
 import type { Effect } from "./contract.ts";
 
 /**
@@ -21,21 +22,42 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string): Promis
   if (!row) return [];
   const login = await pipelineLogin(db);
   const out: Effect[] = [];
-  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, part?: number): void => {
+  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, part?: number, regression?: boolean): void => {
     const t = issueTitle(title);
     const body = issueBody({ number: item.number, body: bodyText, file, line });
     if (!t || refusal([title, bodyText, t, body], login)) return;
-    out.push({ item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }) });
+    out.push({ item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }), ...(regression ? { regression: true } : {}) });
   };
-  for (const p of row.parts) {
-    if (p.state !== "listed" || p.filedAs !== undefined) continue;
-    add(`followup:${itemId(item)}:part:${p.n}`, p.title, p.detail ?? p.title, p.file ?? null, p.line ?? null, p.n);
+  // Listed parts are filed only for items a person approved (design 2.1); a goal review's PR merged by hand files none.
+  if (row.approved) {
+    for (const p of row.parts) {
+      if (p.state !== "listed" || p.filedAs !== undefined) continue;
+      add(`followup:${itemId(item)}:part:${p.n}`, p.title, p.detail ?? p.title, p.file ?? null, p.line ?? null, p.n);
+    }
   }
   for (const t of await tasksOf(db, item)) {
     if (t.state !== "done") continue;
     (t.result?.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:task:${t.id}:${i}`, f.title, f.body, null, null));
   }
   void at;
+  return out;
+}
+
+/**
+ * The issues a post-merge review's result files (design 4.5): every finding, blocking ones as regressions, and its follow-ups.
+ * They are not parts of the merged row. Keys come from the task, so a second run-ended event adds nothing.
+ */
+export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, result: TaskResult): Promise<Effect[]> {
+  const login = await pipelineLogin(db);
+  const out: Effect[] = [];
+  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, regression: boolean): void => {
+    const t = issueTitle(title);
+    const body = issueBody({ number: item.number, body: bodyText, file, line });
+    if (!t || refusal([title, bodyText, t, body], login)) return;
+    out.push({ item, as: null, key, kind: "open-issue", title: t, body, ...(regression ? { regression: true } : {}) });
+  };
+  (result.findings ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:finding:${i}`, f.title, f.detail, f.file ?? null, f.line ?? null, f.blocking));
+  (result.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:followup:${i}`, f.title, f.body, null, null, false));
   return out;
 }
 
@@ -50,7 +72,8 @@ export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return false;
   if (row.approved.login === AUTO_RULE) return true;
   const since = Date.parse(row.approved.at);
-  return tasks.some((t) => t.pushes && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
+  // An `update` (a merge of the default branch) and a `conflict` merge change nothing of the PR's own diff: the gate refuses a conflict push whose own change differs (task/contract.ts scope sentence).
+  return tasks.some((t) => t.pushes && t.kind !== "update" && t.kind !== "conflict" && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
 }
 
 /**
