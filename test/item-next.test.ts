@@ -4,10 +4,11 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { next } from "../src/item/next.ts";
-import { pausesOf, podsOf, reviewFacts } from "../src/item/facts.ts";
+import { pausesOf, podsOf, pushesBetween, reviewFacts } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
+import type { Command } from "../src/commands/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
 const REPO = "acme/widget";
@@ -287,14 +288,49 @@ describe("next() on a pull request", () => {
     const requested = decide({ ...at(c0), row: { ...r, requests: [{ item: r.item, kind: "fix", scope: null, pushes: true, instruction: "tidy", trigger: {}, requestedBy: MIRA, headAtStart: c0 }] } });
     assert.ok(requested.type === "wait" && requested.wait.kind === "github", "a person's request does not start at the head under our push");
 
+    const queued = task("fix", { id: 52, headAtStart: c0, requestedBy: MIRA });
+    const seededUnder = decide({ ...at(c0), live: { pushing: { task: queued, claimed: false }, readOnly: [] } });
+    assert.ok(seededUnder.type === "wait" && seededUnder.wait.kind === "github", "a queued task does not start at the head under our push");
+    const running = decide({ ...at(c0), live: { pushing: { task: queued, claimed: true }, readOnly: [] } });
+    assert.ok(running.type === "done" && running.state === "working", "running work goes on");
+    const command = (commands: Command[]) => applyIntent(r, { item: r.item, at: NOW, kind: "command", by: MIRA, commands, text: "", head: c0 }, { facts: at(c0) });
+    assert.equal(command([{ word: "merge", fullReview: false }]).row.acceptedHead, c1, "a command keeps our push as the accepted head");
+    const asked = command([{ word: "do", instructions: "tidy", form: "push" }]).tasks;
+    assert.ok(asked.length === 1 && asked[0]!.headAtStart === c1, "a command's task is seeded with our push");
+
     const pending = decide(at(c1, { state: "pending" }));
     assert.ok(pending.type === "wait" && pending.wait.kind === "ci");
     assert.equal(decide(at(c1)).type, "merge");
   });
 
+  test("a branch forced back under our push is accepted at the old head and plans again what the push fixed", () => {
+    const [c0, c1, c2] = ["c000000", "c111111", "c222222"];
+    const edges = [{ from: c0, to: c1 }, { from: c1, to: c2 }];
+    assert.deepEqual(pushesBetween(edges, c0, c2)?.sort(), [c1, c2]);
+    assert.equal(pushesBetween(edges, c2, c0), null);
+    const final = task("review", { id: 50, scope: "final", state: "done", outcome: "replied", headAtStart: c0, endedAt: NOW });
+    const parts = [
+      { n: 1, title: "a", source: "review" as const, blocking: false, state: "fixed" as const, fixedAt: c2 },
+      { n: 2, title: "b", source: "review" as const, blocking: false, state: "fixed" as const, fixedAt: "c999999" },
+    ];
+    const r = approved({ acceptedHead: c2, parts });
+    const back = pr({ row: r, review: reviewFacts(r, c0, [final], edges), github: { ...pr().github, head: c0 }, ci: { ...pr().ci, head: c0 } });
+    assert.ok(decide(back).type === "wait", "before the event the mirror lag reads as a wait");
+
+    const moved = applyIntent(r, { item: r.item, at: NOW, kind: "head-moved", head: c0, own: false, pusher: "lee" }, { facts: back, dropped: pushesBetween(edges, c0, c2) });
+    assert.equal(moved.row.acceptedHead, c0);
+    assert.deepEqual(moved.row.parts.map((p) => p.state), ["planned", "fixed"], "only the dropped push's part is planned again");
+    const after = pr({ ...back, row: moved.row, review: reviewFacts(moved.row, c0, [final], edges) });
+    const n = decide(after);
+    assert.ok(!(n.type === "wait" && n.wait.kind === "github"), "no mirror wait once the branch went back");
+    assert.ok(n.type === "start-task" && n.task.kind === "fix", "the dropped fix is made again");
+  });
+
   test("goal merge asks for the base before any model call, and a full pod pool is a pod wait", () => {
     const base = decide(pr({ row: approved(), github: { ...pr().github, base: "staging-base" } }));
     assert.ok(base.type === "ask" && base.ask.kind === "cannot" && base.ask.cause.kind === "cannot" && base.ask.cause.rule === "base-not-default");
+    const later = decide(pr({ row: approved(), review: { ...pr().review, headAccepted: false }, github: { ...pr().github, base: "staging-base" } }));
+    assert.ok(later.type === "ask" && later.ask.kind === "cannot", "no delta review of later commits first");
 
     const env = { id: "k", kind: "kubernetes", enabled: true, confidential: false, health: null, settings: { workspaceSlots: 2 } } as unknown as EnvRecord;
     const full = decide(pr({ row: approved(), pods: podsOf([env], { active: 2 }) }));
