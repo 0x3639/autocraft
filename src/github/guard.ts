@@ -157,6 +157,18 @@ export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, me
 }
 
 /**
+ * The item core's grant to approve the fork runs GitHub holds on a batch PR at its tip: every member passes guardQueuedMerge at its
+ * batched head, where it was reviewed, and the batch branch is still at its tip. Made as the app.
+ */
+export async function guardBatchRuns(db: Db, batch: Ref & { head: string }, members: { number: number; head: string }[], live: Live): Promise<Guarded<"approve-ci"> | Refused> {
+  for (const m of members) {
+    const r = await guardQueuedMerge(db, { repo: batch.repo, number: m.number }, m.head, live);
+    if ("refused" in r) return r;
+  }
+  return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "approve-ci" }, batch.head);
+}
+
+/**
  * The item core's grants for an implement task to open its PR (src/task/kinds/implement.ts): the core is on (setting core_v2),
  * the task is the issue's running implement task, and the issue still holds goal implement (or merge, which on an issue reads
  * as implement and merge), not parked. The item grant pushes the implementation's own branch and opens its PR; the repo grant

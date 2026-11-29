@@ -1,7 +1,7 @@
 // The pipeline's stages in one place: runner steps, lanes, limits, models and prompts. Plain data with type-only imports,
 // so the dashboard bundle and the runner both load it. No Node imports, no prompt texts. What an item waits for is the
 // item core's (src/item/contract.ts WAIT_TABLE); the support steps here retry on the runner's own failure backoff.
-import { INFRA_RECHECK_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
+import { CI_REPORT_MIN_MS, INFRA_RECHECK_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 
 /** Why a frozen feature's steps and commands refuse: the item core replaced the machinery they ran on. */
@@ -219,5 +219,6 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Sweep", why: "The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices", everyMs: 10 * 60_000, showsAs: "Health check `core`" },
   { name: "Infra re-check", why: "A task waiting on an unhealthy layer is checked again after each period at the layer's health check", everyMs: INFRA_RECHECK_MS, showsAs: "The item's `infra` wait" },
   { name: "Upstream poll", why: "An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period", everyMs: UPSTREAM_POLL_MS, showsAs: "The item's `github` wait (upstream)" },
+  { name: "CI report bound", why: "No check reported at a PR's head: at twice the repo's median CI time (at least 30 minutes) after the head was seen the item step restarts the head's workflow runs once, and at the same bound after the restart it waits `github` (CI never started), which health lists", everyMs: CI_REPORT_MIN_MS, showsAs: "The item's `ci` wait; then its `github` wait (ci-silent)" },
   { name: "Effect retry series", why: "A write that failed is retried after each period in turn; the next failure after the last is final and health lists it", everyMs: INFRA_BACKOFF_MS, showsAs: "History line; health check `core`" },
 ];

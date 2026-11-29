@@ -119,9 +119,13 @@ function waitText(wait: Wait): string {
           ? d.total === 0
             ? t("Waiting for CI on batch {batch} to report; ends when the checks settle.", { batch: d.batch })
             : t("Waiting for CI on batch {batch} ({running} of {total} checks running); ends when the checks settle.", { batch: d.batch, running: d.running, total: d.total })
-          : d.total === 0
-            ? t("Waiting for CI on {head} to report; ends when the checks settle or the head changes.", { head: short(d.head) })
-            : t("Waiting for CI on {head} ({running} of {total} checks running); ends when the checks settle or the head changes.", { head: short(d.head), running: d.running, total: d.total });
+          : d.build
+            ? t("Waiting for AutoCraft's build and test of {head} (the repo has no CI); ends when it finishes or the head changes.", { head: short(d.head) })
+            : d.total === 0 && d.restart
+              ? t("Waiting for CI on {head} to report after AutoCraft restarted its runs; ends when a check reports or the head changes.", { head: short(d.head) })
+              : d.total === 0
+                ? t("Waiting for CI on {head} to report; ends when the checks settle or the head changes.", { head: short(d.head) })
+                : t("Waiting for CI on {head} ({running} of {total} checks running); ends when the checks settle or the head changes.", { head: short(d.head), running: d.running, total: d.total });
       return d.reruns ? `${subject} ${t("Rerun {n}.", { n: d.reruns })}` : subject;
     }
     case "runner": {
@@ -170,6 +174,10 @@ function waitText(wait: Wait): string {
         case "log": return t("Waiting for GitHub to provide the CI log; ends when it is readable.");
         case "changes-requested": return t("{reviewer} requested changes; ends when they approve or dismiss the review.", { reviewer: d.reviewer ?? t("A reviewer") });
         case "mirror": return t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives.");
+        case "ci-silent": {
+          const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
+          return t("CI never started at {head}{reason}; ends when a check reports or the head changes.", { head: d.head ? short(d.head) : t("the head"), reason });
+        }
         case "upstream": {
           const other = d.item ? itemName(d.item) : refTail(wait.ref);
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
@@ -230,6 +238,7 @@ function cannotWhy(rule: string | null): string {
     case "too-large": return t("Too large to review automatically: a person reviews it");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
+    case "cannot-push": return t("AutoCraft cannot push to the PR's branch");
     default: return t("Only a person can do the next step");
   }
 }

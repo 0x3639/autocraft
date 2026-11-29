@@ -1,5 +1,6 @@
 // The gate (design 3.2): one for every push. Head lease, mechanical checks, dependency rule, lint on a fresh build pod,
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
+import { slugOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type TaskKind } from "./contract.ts";
@@ -13,7 +14,8 @@ import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/ru
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { rustAttrChange, TEST_PATH } from "./test-guard.ts";
-import { licencesOnPod, lintOnPod } from "./build-check.ts";
+import { buildTestOnPod, licencesOnPod, lintOnPod } from "./build-check.ts";
+import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
 import { guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
@@ -25,7 +27,10 @@ import { openImplementationPr } from "./kinds/implement.ts";
 export type GateDeps = {
   /** AutoCraft's clone of the repository, which holds the base and the session's commit (src/task/workspace.ts commitOf). */
   tree(input: GateInput): Promise<TreeReader>;
-  /** rustfmt and clippy on the change, on a fresh build pod; the gate waits for the build task's end event. */
+  /**
+   * rustfmt and clippy on the change, on a fresh build pod, and in a repo with no CI also the build and test of the changed tree
+   * (design Q5); the gate waits for the build tasks' end events.
+   */
   lint(input: GateInput, db: Db): Promise<GateProblem[]>;
   /** One read-only model call judging the diff against the scope sentence. */
   pushCheck(input: GateInput, db: Db): Promise<GateProblem[]>;
@@ -33,7 +38,8 @@ export type GateDeps = {
    * The push with the head lease, recorded in own_pushes. A refusal that says the branch moved or cannot take the push is
    * `ok: false`; GitHub or the network failing for a moment throws InfraError("github").
    */
-  push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string }>;
+  /** `denied`: GitHub refuses the push for good (no access to the branch, a workflow file); only a person can change that. */
+  push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string; denied?: true }>;
   /**
    * The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none.
    * `failed`: Cargo could not resolve the change's dependencies.
@@ -48,13 +54,17 @@ const cloneOf = async (input: GateInput): Promise<Git> => {
 };
 
 /**
- * The real seam. Lint and the licence lookup are build tasks on a fresh build pod (src/task/build-check.ts), the push check a
+ * The real seam. Lint, the build and test of a repo with no CI, and the licence lookup are build tasks on a fresh build pod (src/task/build-check.ts), the push check a
  * call on the task's Task Runner (src/task/push-check.ts). An implement task's push opens its own PR (`openImplementationPr`);
  * every other push goes to the PR's branch (`pushPrHead`).
  */
 export const gateDeps: GateDeps = {
   tree: cloneOf,
-  lint: async (input, db) => await lintOnPod(db, input, await cloneOf(input)),
+  lint: async (input, db) => {
+    const tree = await cloneOf(input);
+    const [lint, built] = await Promise.all([lintOnPod(db, input, tree), (await repoHasNoCi(db, input.repo)) ? buildTestOnPod(db, input, tree) : []]);
+    return [...lint, ...built];
+  },
   pushCheck: async (input, db) => await pushCheck(input, db),
   push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
   licences: async (input, crates, db) => await licencesOnPod(db, input, crates, await cloneOf(input), licenceAllowed),
@@ -72,7 +82,7 @@ const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().
  * for good (no access to the fork, a workflow file, a protected branch), pushes nothing and says why; a failure that passes is
  * infra on the github layer.
  */
-export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<{ ok: true; head: string } | { ok: false; detail: string }> {
+export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<{ ok: true; head: string } | { ok: false; detail: string; denied?: true }> {
   const { repo, number } = input.task.item;
   const action = TASK_PUSH_ACTION[input.task.kind];
   if (!action) return { ok: false, detail: `a ${input.task.kind} task pushes no pull request branch` };
@@ -89,6 +99,10 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   if (r.code === 0) return { ok: true, head: input.commit };
   const f = pushFailure(r.stderr, "GitHub refused the push to the pull request's branch");
   if (f.kind === "retry" && f.infra) throw new InfraError("github", oneLine(f.reason));
+  if (f.kind === "denied" || f.kind === "workflows") {
+    const noEdits = row.head_repo.toLowerCase() !== slugOf(repo).toLowerCase() && !row.maintainer_can_modify;
+    return { ok: false, denied: true, detail: oneLine(`${f.reason}${noEdits ? ": the branch is on the author's fork, which does not allow edits by maintainers" : ""}`) };
+  }
   return { ok: false, detail: oneLine(f.reason) };
 }
 
@@ -125,7 +139,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     if (late.length) return { pass: false, step, problems: late };
     step = "push";
     const pushed = await deps.push(input, db);
-    if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };
+    if (!pushed.ok) return { pass: false, step, problems: [problem(step, pushed.denied ? "push-denied" : "push-refused", pushed.detail)] };
     return { pass: true, head: pushed.head, ...(pushed.pr !== undefined && { pr: pushed.pr }), steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
   } catch (e) {
     const layer = infraLayerOf(e);
@@ -147,7 +161,7 @@ export async function mergeGate(db: Db, input: GateInput, deps: Pick<GateDeps, "
     if (refused.length) return { pass: false, step, problems: refused };
     step = "push";
     const pushed = await deps.push(input, db);
-    if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };
+    if (!pushed.ok) return { pass: false, step, problems: [problem(step, pushed.denied ? "push-denied" : "push-refused", pushed.detail)] };
     return { pass: true, head: pushed.head, steps: [{ step: "lease", ok: true }, { step: "push", ok: true }] };
   } catch (e) {
     const layer = infraLayerOf(e);

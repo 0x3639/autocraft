@@ -4,7 +4,7 @@
 // sends a refusal back as a follow-up turn, at most twice. A try a restart cut off goes on where it was: it takes the reply of the
 // model call it had queued, in the same session and tree (cutOff).
 import type { Db } from "../db/index.ts";
-import type { ItemKey, Part, Question } from "../item/contract.ts";
+import { BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
 import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -25,6 +25,7 @@ import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { giveBackCheck } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
+import { buildTestLog } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
@@ -240,7 +241,12 @@ export const inputDeps: InputDeps = {
     if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
     return r.text;
   },
-  async ciLogs(_db, task) {
+  async ciLogs(db, task) {
+    // A repo with no CI: the failure is AutoCraft's build and test, whose log the build task holds.
+    if (task.trigger.buildTask !== undefined) {
+      const log = await buildTestLog(db, task.trigger.buildTask, CI_LOG_CAP);
+      return log ? [{ check: BUILD_CHECK_NAME, text: `==> ${log.step}\n${log.text || "(no output)"}\n` }] : [];
+    }
     const want = task.trigger.failingChecks ?? [];
     const at = task.trigger.ciAt ?? task.headAtStart;
     // A batch commit's failure with no check named (the history no longer holds its tests, or the log named none): every
@@ -358,10 +364,19 @@ function withModel(end: RunEnd, model: string | undefined): RunEnd {
  * failure of the work, so it is not `failed`: nothing was pushed, and the work is done again at the new head, whose head-moved
  * event resets the tries. A refusal at an unchanged head makes the trigger still hold, so the reducer counts it as a try.
  */
-const superseded = (g: Extract<GateResult, { pass: false }>): RunEnd => ({
+const superseded = (g: Extract<GateResult, { pass: false }>): RunEnd => g.problems.some((p) => p.code === "push-denied") ? pushDenied(g) : ({
   end: "outcome", outcome: "nothing-to-do",
   result: { summary: `Nothing was pushed: the gate refused the push at ${g.step}: ${g.problems.map((p) => p.detail).join("; ") || "no reason given"}.` },
 });
+
+/**
+ * A push GitHub refuses for good (no access to the branch, a workflow file): another try would be refused the same way, so the
+ * try ends with `cannot-push`, which asks a person at once (the author allows edits, or a person pushes) instead of a retry.
+ */
+const pushDenied = (g: Extract<GateResult, { pass: false }>): RunEnd => {
+  const detail = g.problems.filter((p) => p.code === "push-denied").map((p) => p.detail).join("; ");
+  return failed(`Nothing was pushed: ${detail}`, { rule: "cannot-push", detail });
+};
 
 /**
  * The task stopped being `running` while its try ran: cancelled (hold, backlog, close, a reopen, a person's request that replaced

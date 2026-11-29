@@ -556,6 +556,7 @@ An item waits only for one of the ten kinds below, and its state line names the 
 | Sweep | The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices | 10 min | Health check `core` |
 | Infra re-check | A task waiting on an unhealthy layer is checked again after each period at the layer's health check | 1 h | The item's `infra` wait |
 | Upstream poll | An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period | 5 min | The item's `github` wait (upstream) |
+| CI report bound | No check reported at a PR's head: at twice the repo's median CI time (at least 30 minutes) after the head was seen the item step restarts the head's workflow runs once, and at the same bound after the restart it waits `github` (CI never started), which health lists | 30 min | The item's `ci` wait; then its `github` wait (ci-silent) |
 | Effect retry series | A write that failed is retried after each period in turn; the next failure after the last is final and health lists it | 1 min, 5 min, 15 min | History line; health check `core` |
 <!-- stages:end waits -->
 

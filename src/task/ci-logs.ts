@@ -10,6 +10,8 @@ export type FailedCheck = {
   name: string; conclusion: string; runId: number | null; /** When the check run started and completed (ISO), if GitHub said. */ startedAt?: string | null; completedAt?: string | null; steps: FailedStep[];
   /** A comparison's reading only (CompareRead): the steps reached its cap, or another check run of the head has the same name. */
   cut?: boolean; duplicate?: boolean;
+  /** A PR head's comparison reading only: the check's workflow run (src/mainci/no-new.ts readHead). */
+  run?: { attempt: number; createdAt: string } | null;
 };
 /** What the failed required checks of a head said. */
 export type CiFailure = { head: string; checks: FailedCheck[] };

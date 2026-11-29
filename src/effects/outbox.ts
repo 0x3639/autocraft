@@ -20,7 +20,7 @@ export const EFFECT_LEASE_MS = 10 * 60_000;
 /** Kinds that must not be sent while an older one of the item is backing off (a stale state line must not overwrite a newer one). */
 const ORDERED_KINDS: readonly EffectKind[] = ["status-comment", "comment-edit"];
 /** Kinds that no longer make sense once the item is waiting on a person or parked. */
-const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed"];
+const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed", "restart-ci", "build-check"];
 
 /**
  * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. A thrown error is retried

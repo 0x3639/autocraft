@@ -272,8 +272,9 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
 
 /**
  * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, infra waits at each
- * INFRA_RECHECK_MS mark after their `wait_since`, and `github` waits on an autorepin's upstream at their start and each
- * UPSTREAM_POLL_MS mark after it. `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
+ * INFRA_RECHECK_MS mark after their `wait_since`, `github` waits on an autorepin's upstream at their start and each
+ * UPSTREAM_POLL_MS mark after it, and `ci` waits at their report bound (`reportBy`, CORE_TIMERS "CI report bound"). `after` is
+ * the previous call's `now`; without it only `until` waits due by `now` are returned.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
   const q = queryDb(db);
@@ -298,6 +299,13 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
       // The start counts as a mark, so the first reading comes at the next call after the wait began.
       const marks = (t: number): number => (t < since ? 0 : Math.floor((t - since) / UPSTREAM_POLL_MS) + 1);
       if (marks(nowMs) > marks(afterMs)) out.push({ repo: r.repo, number: Number(r.number) });
+    }
+    const ci = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "ci"));
+    for (const r of ci) {
+      const by = parse<{ reportBy?: unknown }>(r.wait_detail as string | null, {}).reportBy;
+      if (typeof by !== "string") continue;
+      const at = Date.parse(by);
+      if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
     }
   }
   return o?.limit === undefined ? out : out.slice(0, o.limit);

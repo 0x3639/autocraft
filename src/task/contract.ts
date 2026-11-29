@@ -58,6 +58,8 @@ export type TaskTrigger = {
   questionId?: number;
   /** `ci-fix`: the earlier red default-branch head whose failures are these (`CiFacts.fromDefault`); its failed-twice question says so. */
   fromDefault?: string;
+  /** `ci-fix` in a repo with no CI: the build task of AutoCraft's build and test whose log is the failure (CiFacts.build). */
+  buildTask?: number;
   /** `ci-fix` on the repo's red-main PR: the failure is its task, so it never ends "not the PR's". */
   redMain?: true;
   /** A preset of `do` (autorepin). */
@@ -230,7 +232,7 @@ export type GateStep = (typeof GATE_STEPS)[number];
 
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
-  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "out-of-scope" | "blocking" | "push-refused"
+  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "build-test" | "out-of-scope" | "blocking" | "push-refused" | "push-denied"
   | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
 

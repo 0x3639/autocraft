@@ -5,20 +5,22 @@
 // A writer that creates a comment or an issue first looks on GitHub for the row's marker when an earlier send may have made
 // it (mayHaveSent), and returns what it finds instead of writing again.
 import type { Db } from "../db/index.ts";
-import type { Effect, EffectRow } from "./contract.ts";
+import type { Effect, EffectRow, RestartResult } from "./contract.ts";
 import { effectMarker, mayHaveSent, type EffectWriters } from "./outbox.ts";
 import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreEffect, guardCoreRuns } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, httpStatus, type CloseHow } from "../github/write.ts";
+import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
 import { writeStatusComment } from "../prstatus/write.ts";
 import { readLive } from "../github/live.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadRunApprovals, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
+import { NOT_WAITING, NO_PERMISSION } from "../merge/ci-approval.ts";
 import type { WaitingRun } from "../data/merge/types.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -41,10 +43,6 @@ export type WriterDeps = {
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
-/** GitHub's answer for a run that waits for no approval any more. */
-const NOT_WAITING = /not waiting for approval/i;
-/** GitHub's answer when the identity may not approve runs: asking again changes nothing until the permission is granted. */
-const NO_PERMISSION = /Resource not accessible by integration|Must have admin rights/i;
 
 function failed(what: string, r: ExecResult): Error {
   const why = `${what}: ${oneLine(r.stderr || r.stdout) || `exit code ${r.code}`}`;
@@ -141,6 +139,16 @@ async function rerunFailed(db: Db, d: WriterDeps, e: Of<"rerun-failed">, row: Ef
     rerun.push(id);
   }
   return { rerun };
+}
+
+/** Restarts the head's workflow runs that never reported; a run still being cancelled is a failure the retry series sends again. */
+async function restartCi(db: Db, d: WriterDeps, e: Of<"restart-ci">, row: EffectRow): Promise<RestartResult> {
+  const g = await guardCoreRuns(db, e.item, "cifix", e.head, e.as);
+  if ("refused" in g) throw new Error(g.refused);
+  const r = await ghRestartRuns({ db, login: ACTOR }, d.exec, g, { effect: row.id });
+  if ("off" in r) throw failed(`${itemId(e.item)}: the CI runs at ${e.head.slice(0, 8)} were not restarted`, r.off);
+  if (r.waiting.length) throw new InfraError("github", `${itemId(e.item)}: run ${r.waiting.join(", ")} is still being cancelled; it is rerun on the next send`);
+  return { runs: r.runs, cancelled: r.cancelled, rerun: r.rerun };
 }
 
 async function close(db: Db, d: WriterDeps, e: Of<"close">, row: EffectRow): Promise<unknown> {
@@ -247,6 +255,8 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     reply: (db, e, row) => reply(db, d, e, row),
     "approve-runs": (db, e, row) => approveRuns(db, d, e, row),
     "rerun-failed": (db, e, row) => rerunFailed(db, d, e, row),
+    "restart-ci": (db, e, row) => restartCi(db, d, e, row),
+    "build-check": async (db, e) => ({ task: await queueBuildCheck(db, e.item, e.head) }),
     close: (db, e, row) => close(db, d, e, row),
     "delete-branch": (db, e, row) => deleteBranch(db, d, e, row),
     "open-issue": (db, e, row) => openIssue(db, d, e, row),

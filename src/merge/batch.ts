@@ -35,6 +35,7 @@ import type { Identity } from "../github/identity.ts";
 import { branchOf, forkOf, mainHeadOf } from "../github/fork.ts";
 import type { Querier } from "../mirror.ts";
 import { refreshChecks } from "../github/pr-checks.ts";
+import { approveBatchRuns } from "./ci-approval.ts";
 import { freshAfterMerge, freshnessAt } from "./fresh.ts";
 import { BatchGit } from "./batch-git.ts";
 import { readUpToDate } from "./up-to-date.ts";
@@ -992,8 +993,14 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     // CI still running (neither red nor green): the PRs that became eligible since it started may join, once.
     if (ci !== "success" && await topUp(b)) return;
     if (ci !== "success" || ch.mergeable !== "MERGEABLE") {
-      // A fork's runs wait for a maintainer's approval; the ci-approve step does it where the repo allows, and the note says so until the runs started.
-      const waiting = (await loadRunApprovals(db, [{ repo, number: b.pr_number! }])).get(`${repo}#${b.pr_number}@${b.commit_sha}`);
+      // A fork's runs wait for approval: AutoCraft approves them (its members were reviewed at their batched heads), and the note
+      // says so until they started; one GitHub refuses AutoCraft waits for a person, or for the installation's permissions to change.
+      const runsAt = async () => (await loadRunApprovals(db, [{ repo, number: b.pr_number! }])).get(`${repo}#${b.pr_number}@${b.commit_sha}`);
+      let waiting = await runsAt();
+      if (waiting && (waiting.runs.length || waiting.reread)) {
+        log(`  ${b.branch}: fork runs: ${await approveBatchRuns(db, { w, exec: d.exec, live: liveRead }, { repo, number: b.pr_number!, head: b.commit_sha }, members.map((m) => ({ number: m.number, head: m.head_oid })))}`);
+        waiting = await runsAt();
+      }
       // A car the default branch outran MOVED_REBUILDS times in a row says that the repo's direct merges wait for it (directHold).
       const outrun = !await belowOf(b) && await rebuildsInRow(db, b, MOVED_REBUILT) >= MOVED_REBUILDS;
       const note = waiting && (waiting.runs.length || waiting.reread) ? RUNS_WAIT_NOTE : outrun ? MOVED_HOLD_NOTE : null;

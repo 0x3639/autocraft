@@ -4,12 +4,12 @@
 // in src/runner/core-route.ts. T1.4.
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, itemId, refs, runsAs, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type Wait,
 } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
-import { effectsOf, eventApplied, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { ciMedianMsOf, effectsOf, eventApplied, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
@@ -17,7 +17,9 @@ import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_S
 import { mergeBreakerKey } from "./merge-breaker.ts";
 import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
-import { loadEnvs, loadWorkspaces, POD_STATES, type EnvRecord, type WorkspaceStateName } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
+import { readBuildTest, type BuildTestRead } from "../task/build-check.ts";
+import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
@@ -29,7 +31,8 @@ import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
-import { headReadKey, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
+import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
+import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
 import type { Reading } from "../task/ci-logs.ts";
 import { redMainHead, redMainIntentKey, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
@@ -481,6 +484,79 @@ function ciEffects(effects: readonly EffectRow[], head: string, checksFetchedAt:
   return { reruns, rerunInFlight, refused };
 }
 
+/** The `restart-ci` effects at a head (design 5.1): how many were sent, and the newest one the outbox did not skip. */
+function restartAt(effects: readonly EffectRow[], head: string): NonNullable<CiFacts["restart"]> | null {
+  const sent = effects.filter((e) => e.effect.kind === "restart-ci" && e.effect.head === head).sort((a, b) => a.id - b.id);
+  if (!sent.length) return null;
+  const skipped = (e: EffectRow): boolean => e.state === "done" && typeof (e.result as { skipped?: unknown } | null)?.skipped === "string";
+  const last = [...sent].reverse().find((e) => !skipped(e));
+  if (!last) return { sent: sent.length, last: null };
+  const r = last.result as { runs?: unknown; rerun?: unknown } | null;
+  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length : null, error: last.error } };
+}
+
+/**
+ * When a PR head was first seen: the mirror's first sight of its commit, else AutoCraft's own push that made it, else the start
+ * of the item's ci wait on it. Undefined when none says.
+ */
+function headSeenAt(head: string, commits: readonly { oid: string; first_seen_at: string | null }[], made: readonly MadePush[], row: ItemRow): string | undefined {
+  const w = row.wait;
+  return commits.find((c) => c.oid === head)?.first_seen_at ?? made.find((m) => m.to === head)?.at
+    ?? (w && w.kind === "ci" && w.ref === refs.head(head) ? w.since : undefined);
+}
+
+/**
+ * The gate's build and test of AutoCraft's own push that made `head` (design Q5): the newest one the push's task ran on the push's
+ * base, ended before the push. The gate pushes only after it passed, so a push it ran for reads as passed.
+ */
+function gatedBuild(head: string, builds: readonly TaskRecord[], made: readonly MadePush[], tasks: readonly Task[]): TaskRecord | null {
+  const push = made.find((m) => m.to === head);
+  if (!push) return null;
+  const by = tasks.find((t) => t.pushes && t.createdAt <= push.at && (t.endedAt === null || t.endedAt >= push.at));
+  if (!by) return null;
+  return builds.find((b) => b.hasPatch && b.headSha === push.from && b.state === "done" && b.queuedAt >= by.createdAt && (b.endedAt ?? "") <= push.at) ?? null;
+}
+
+/**
+ * AutoCraft's build and test of a head in a repo with no CI (design Q5), from its requests (`build-check` effects) and the build
+ * tasks of the item (`builds`, newest first): a request in flight or a task queued or running is `running`; the newest task at
+ * the head decides once it ended; a task that could not run, or a request that failed for good, is a loss. Without a task at the
+ * head, the gate's build of the push that made it counts.
+ */
+export async function buildCheckOf(db: Db, o: { head: string; builds: readonly TaskRecord[]; effects: readonly EffectRow[]; made: readonly MadePush[]; tasks: readonly Task[] }): Promise<BuildCheck> {
+  const reqs = o.effects.filter((e) => e.effect.kind === "build-check" && e.effect.head === o.head);
+  const own = o.builds.filter((b) => b.headSha === o.head && !b.hasPatch);
+  const reads = new Map<number, BuildTestRead>();
+  for (const b of own) reads.set(b.id, await readBuildTest(db, b));
+  let lost = 0, lostAt: string | null = null, error: string | null = null;
+  const loss = (at: string, why: string | null): void => {
+    lost++;
+    if (lostAt === null || at > lostAt) { lostAt = at; error = why; }
+  };
+  for (const b of own) { const r = reads.get(b.id)!; if (r.kind === "lost") loss(b.endedAt ?? b.queuedAt, r.reason); }
+  for (const e of reqs) if (e.state === "failed") loss(e.doneAt ?? e.createdAt, e.error);
+  const newest = own[0];
+  const base = { tries: reqs.length, lost, lostAt, error, taskId: newest?.id ?? null };
+  if (reqs.some((e) => e.state === "pending")) return { ...base, state: "running" };
+  const r = newest ? reads.get(newest.id)! : null;
+  if (r?.kind === "pending") return { ...base, state: "running" };
+  if (r?.kind === "passed") return { ...base, state: "passed" };
+  if (r?.kind === "failed") return { ...base, state: "failed", step: r.step };
+  if (!newest) {
+    const gated = gatedBuild(o.head, o.builds, o.made, o.tasks);
+    if (gated) return { ...base, taskId: gated.id, state: "passed" };
+  }
+  return { ...base, state: "none" };
+}
+
+/** The CI summary a build check gives: one check, AutoCraft's build and test, read in place of GitHub's (design Q5). */
+export function buildSummary(head: string, b: BuildCheck): Pick<CiFacts, "head" | "state" | "total" | "running" | "failing" | "failingChecks" | "failingRunIds" | "transient"> {
+  const none = { head, total: 1, failingRunIds: [], transient: false };
+  if (b.state === "passed") return { ...none, state: "green", running: 0, failing: [], failingChecks: [] };
+  if (b.state === "failed") return { ...none, state: "red", running: 0, failing: [{ id: `check:${BUILD_CHECK_NAME}`, check: BUILD_CHECK_NAME }], failingChecks: [BUILD_CHECK_NAME] };
+  return { ...none, state: "pending", running: b.state === "running" ? 1 : 0, failing: [], failingChecks: [] };
+}
+
 /** CI with a rerun in flight reads as pending: the red the mirror still shows is the run already rerun (design 2.6). */
 function withRerun<T extends { state: CiFacts["state"] }>(sum: T, rerunInFlight: boolean): T {
   return sum.state === "red" && rerunInFlight ? { ...sum, state: "pending" } : sum;
@@ -595,6 +671,20 @@ async function noNew(db: Db, repo: string, head: string, failing: FailingTest[],
     if (failingChecks.some((c) => targetChecks.has(c))) return false;
   }
   return await noNewFailures(db, repo, { head, base: null }, failing, null, Date.now(), read, inTx);
+}
+
+/**
+ * The log triage of a red head whose checks all ended (src/task/ci-triage.ts), from the head's read the no-new-failures reading
+ * made: a network or runner error with no error in the code makes it transient, and failed tests nothing ties to the PR's changed
+ * files (`prFiles`) are flaky. Nothing while no read of the head exists yet: the reading after it comes back here.
+ */
+async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[]): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests">>> {
+  if (sum.state !== "red" || sum.running > 0 || sum.transient) return {};
+  const read = await knownHeadRead(db, repo, sum.head);
+  if (!read) return {};
+  if (infraOnly(read, sum.failingChecks)) return { transient: true };
+  const flaky = unrelatedTests(read, sum.failingChecks, prFiles);
+  return flaky.length ? { flakyTests: flaky } : {};
 }
 
 // ---- pure: live tasks ---------------------------------------------------------------------------------------------------------
@@ -923,6 +1013,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     batchPrs.length ? loadChecks(db, batchPrs) : Promise.resolve(new Map<string, never>()),
   ]));
 
+  // A repo with no CI: AutoCraft's build and test is the check of a merge-goal PR head that has no GitHub check (design Q5).
+  const noCiKeys = prKeys.filter((k) => noCi.has(k.repo) && rowOf(k).goal === "merge");
+  const builds = noCiKeys.length ? await loadStepTasks(db, BUILD_CHECK_STEP, noCiKeys) : new Map<string, TaskRecord[]>();
+  const medians = new Map<string, Promise<number | null>>();
+  const medianOf = (repo: string): Promise<number | null> => medians.get(repo) ?? medians.set(repo, ciMedianMsOf(db, repo)).get(repo)!;
+
   const mainHeads = new Map<string, Promise<MainHeadSummary[]>>();
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
@@ -982,7 +1078,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const atHead = stored?.head_oid === head ? stored : undefined;
     const approval = approvals.get(headOf(k.repo, k.number, head));
     const { reruns, rerunInFlight, refused: refusedRun } = ciEffects(effects, head, atHead?.fetched_at ?? null);
-    const sum = withRerun(ciSummary({
+    const madeHere = made.get(key) ?? [];
+    const build = noCi.has(k.repo) && row.goal === "merge" && !parseStoredChecks(atHead?.checks).length
+      ? await buildCheckOf(db, { head, builds: builds.get(key) ?? [], effects, made: madeHere, tasks }) : undefined;
+    const sum = build ? buildSummary(head, build) : withRerun(ciSummary({
       head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending: !!approval?.approved.length,
       stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
     }), rerunInFlight);
@@ -997,17 +1096,24 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
-      noNewFailures: sum.state !== "red" ? true : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
+      // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
+      // A repo with no CI has no default-branch failures to compare with: a failed build and test is new.
+      noNewFailures: sum.state !== "red" ? true : build ? false : sum.running > 0 ? "unknown" : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
         given: deps.headRead,
         missed: () => deps.readLater!(`logs:${headReadKey(k.repo, head)}`, () => noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead)),
       } : {}),
+      ...(build ? {} : await triageAt(db, k.repo, sum, (files.get(key) ?? []).map((f) => f.path))),
       fresh: "unknown",
       forkRunsAwaiting: fork.awaiting,
       forkApprovalRefused: refusedRun ?? fork.denied,
       touchesWorkflows,
+      seenAt: headSeenAt(head, commits.get(key) ?? [], madeHere, row),
+      medianMs: sum.total === 0 && (sum.state === "pending" || sum.state === "unreported") ? await medianOf(k.repo) : null,
+      restart: restartAt(effects, head),
+      ...(build ? { build } : {}),
     };
     // A red head with new failures may have taken them in with the default branch: only where the merge rule can use it.
-    if (row.goal === "merge" && !redMain && ci.state === "red" && ci.noNewFailures === false) {
+    if (row.goal === "merge" && !redMain && !build && ci.state === "red" && ci.noNewFailures === false) {
       const from = await fromDefault(db, mainHeads, k, head, sum.failing, latestMain.get(k.repo)?.head_sha ?? null, nowMs, deps,
         deferred ? (read) => deps.readLater!(`tested:${keyOf(k)}@${head}`, read) : undefined);
       if (from) ci.fromDefault = from;
@@ -1154,7 +1260,7 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
   const fork = forkRuns(approval, head);
   return {
     ...sum, rerunsAtHead: reruns,
-    noNewFailures: sum.state !== "red" ? true : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain, read),
+    noNewFailures: sum.state !== "red" ? true : sum.running > 0 ? "unknown" : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain, read),
     fresh: "unknown", forkRunsAwaiting: fork.awaiting, forkApprovalRefused: refused ?? fork.denied, touchesWorkflows: false,
   };
 }

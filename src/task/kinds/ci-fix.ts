@@ -57,12 +57,14 @@ export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fi
 /**
  * The merge a failing pull_request run tested, as a commit in AutoCraft's clone: the head merged with the default-branch commit
  * GitHub names for the run when the fetched default branch holds it, else with the default branch head. Null when the head is
- * the tree CI tested (no failing pull_request run, a batch commit's failure, the head already holds that commit) or the merge
+ * the tree CI tested (no failing pull_request run, a batch commit's failure, AutoCraft's build and test in a repo with no CI,
+ * the head already holds that commit) or the merge
  * does not apply cleanly (next() check 13 sends a conflict to `update` and `conflict`).
  */
 export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">): Promise<{ commit: string; branch: string; sha: string } | null> {
   const head = task.headAtStart;
-  if (!head || task.trigger.ciAt !== undefined) return null;
+  // AutoCraft's build and test (a repo with no CI) tested the bare head.
+  if (!head || task.trigger.ciAt !== undefined || task.trigger.buildTask !== undefined) return null;
   const tested = await (deps.tested ?? readTested)(task.item.repo, task.item.number, head);
   if (!tested.merge) return null;
   const side = await (deps.source ?? mergeSource)(db, task);

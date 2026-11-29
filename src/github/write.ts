@@ -836,6 +836,47 @@ export async function ghRerunMainFailed(w: Writer, g: GuardedRepo, exec: Exec, o
     ["run", "rerun", String(o.runId), "--failed", "--repo", `${slugOf(o.repo)}`], undefined, run);
 }
 
+/** Workflow run states GitHub gives a run that has not ended. */
+const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
+
+/**
+ * Restarts CI at a PR's head commit that never reported a check (design 5.1): each first-attempt workflow run still open is
+ * cancelled, and each first-attempt run that ended cancelled is rerun in full, once (the rerun is attempt 2, which a later call
+ * leaves alone). A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs waiting for a
+ * maintainer's approval are left to the fork-run approval.
+ */
+export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, details: Details = {}): Promise<{ runs: number; cancelled: number[]; rerun: number[]; waiting: number[] } | { off: ExecResult }> {
+  exec = await laneExec(w, g, exec);
+  const identity = await idOf(w, g);
+  const read = async (): Promise<{ id: number; status: string; conclusion: string | null; attempt: number }[] | { off: ExecResult }> => {
+    const r = await exec("gh", ["api", `repos/${slugOf(g.repo)}/actions/runs?head_sha=${g.head}&per_page=100`], identity === "legacy" ? { inherit: true } : undefined);
+    if (r.code !== 0) return { off: r };
+    type Reply = { workflow_runs?: { id: number; head_sha?: string; status?: string | null; conclusion?: string | null; run_attempt?: number }[] };
+    return ((JSON.parse(r.stdout) as Reply).workflow_runs ?? []).filter((x) => x.head_sha === g.head && x.status !== "action_required")
+      .map((x) => ({ id: x.id, status: x.status ?? "", conclusion: x.conclusion ?? null, attempt: typeof x.run_attempt === "number" ? x.run_attempt : 1 }));
+  };
+  const before = await read();
+  if ("off" in before) return before;
+  const first = before.filter((x) => x.attempt === 1);
+  const cancelled: number[] = [], rerun: number[] = [], waiting: number[] = [];
+  for (const run of first.filter((x) => RUN_OPEN.has(x.status))) {
+    const r = await viaGh(w, identity, exec, "ci-cancel", refOf(g.repo, g.number), { ...details, run: run.id, head: g.head },
+      ["api", "-X", "POST", `repos/${slugOf(g.repo)}/actions/runs/${run.id}/cancel`], undefined, onceKey("cancel", run.id));
+    if (r.code !== 0) return { off: r };
+    cancelled.push(run.id);
+  }
+  const after = cancelled.length ? await read() : before;
+  if ("off" in after) return after;
+  for (const run of after.filter((x) => x.attempt === 1 && (x.status === "completed" ? x.conclusion === "cancelled" : RUN_OPEN.has(x.status)))) {
+    if (run.status !== "completed") { waiting.push(run.id); continue; }
+    const r = await viaGh(w, identity, exec, "ci-restart", refOf(g.repo, g.number), { ...details, run: run.id, head: g.head },
+      ["api", "-X", "POST", `repos/${slugOf(g.repo)}/actions/runs/${run.id}/rerun`], undefined, onceKey("restart", run.id));
+    if (r.code !== 0) return { off: r };
+    rerun.push(run.id);
+  }
+  return { runs: before.length, cancelled, rerun, waiting };
+}
+
 // ---- git pushes ---------------------------------------------------------------
 
 /** Pushes `sha` to a PR's branch `branch` of `remote` (owner/name); refused by git when the branch is no longer at the guarded head. */

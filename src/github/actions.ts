@@ -37,6 +37,8 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "fork-create": "Forked",
   "ci-run-approve": "Approved CI run",
   "ci-rerun": "Reran failed CI jobs",
+  "ci-cancel": "Cancelled a CI run",
+  "ci-restart": "Reran a CI run",
   "cifix-push": "Pushed",
   "cifix-comment": "Commented",
   "autorepin-push": "Pushed",

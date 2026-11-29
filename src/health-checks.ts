@@ -291,6 +291,25 @@ async function coreCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   }];
 }
 
+/**
+ * PR heads where CI never started (design 5.1): no check reported within the bound after AutoCraft restarted the head's
+ * workflow runs once, or the head had no run to restart. Each warns until a check reports or the head changes.
+ */
+async function ciSilentChecks({ f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const out: Check[] = f.core.waits.flatMap((w) => {
+    if (w.kind !== "github") return [];
+    const d = waitOf(w).detail as { what?: string; head?: string; reason?: string };
+    if (d.what !== "ci-silent") return [];
+    return [{
+      id: `ci-silent:${w.repo}#${w.number}`, state: "warn", group: "steps", repo: w.repo, since: w.since, to: itemPath(w.repo, w.number),
+      text: `${w.repo}#${w.number}: CI never started at ${(d.head ?? "").slice(0, 7) || "its head"}${d.reason ? `: ${clip(d.reason, 200)}` : ""}`,
+      brief: "CI never started at a PR's head",
+    } satisfies Check];
+  });
+  return out.length ? out : [ok("ci-silent", "/items", { group: "steps" })];
+}
+
 /** Rows read per pass: the jobs table is large, so only the newest ids are looked at. */
 const STEP_WINDOW = 20_000;
 const STEP_DAYS = 7;
@@ -584,7 +603,7 @@ const splitRef = (ref: string): [string, number] => {
   return [ref.slice(0, i), Number(ref.slice(i + 1))];
 };
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, ciSilentChecks, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({
