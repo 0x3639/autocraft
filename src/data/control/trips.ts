@@ -43,12 +43,6 @@ export async function loadTrip(db: Db, key: string): Promise<TripRow | undefined
   return (await rows(db, { keys: [key] })).get(key);
 }
 
-/** `cleared_at` per key (empty text when never cleared); every key asked for is present. */
-export async function loadBreakerSince(db: Db, keys: string[]): Promise<Map<string, string>> {
-  const found = await rows(db, { keys });
-  return new Map(keys.map((k) => [k, found.get(k)?.clearedAt ?? ""]));
-}
-
 /** Joins the reasons of one trip: a trip that gained a cause while active lists every cause. */
 export const TRIP_REASON_SEPARATOR = "; ";
 
@@ -212,16 +206,4 @@ export async function mayResumeTrip(_db: Db, user: { role?: string; canWrite(rep
   const k = parseTripKey(key);
   if ((user.role !== undefined && user.role !== "maintainer") || !k) return false;
   return await user.canWrite(k.repo).catch(() => false);
-}
-
-/**
- * Trips `merge:<repo>` for rows merged after the key's `cleared_at`: one read of the cleared times, one `tripStage` call. A
- * breaker that is active already keeps each new cause with its evidence (a post-merge defect while a red main holds it). The
- * caller loads `mergedAt` with `merge.loadMergedInfo`.
- */
-export async function tripMergeBreakers(db: Db, rowsIn: { repo: string; number: number; mergedAt: string; reason: string; evidence: string[] }[], at: string = new Date().toISOString()): Promise<string[]> {
-  if (!rowsIn.length) return [];
-  const since = await loadBreakerSince(db, [...new Set(rowsIn.map((r) => tripKey("merge", r.repo)))]);
-  const due = rowsIn.filter((r) => r.mergedAt > since.get(tripKey("merge", r.repo))!);
-  return await tripStage(db, due.map((r) => ({ key: tripKey("merge", r.repo), reason: r.reason, evidence: r.evidence, at })), { append: true });
 }

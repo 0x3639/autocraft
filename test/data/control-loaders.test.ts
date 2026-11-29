@@ -6,9 +6,9 @@ import type { Db, Dialect } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import {
   addAudit, addOwnCommits, addPushOutcomes, addTrackedRepo, countPushOutcomes, evaluatePushBreakers, listAudit, listAuditPage, listPushOutcomes, loadActBlocked,
-  loadAssignments, loadAuditActions, loadAuditMax, loadBreakerSince, loadOwnCommits, loadPaceWaits, loadPushFacts, loadPushOutcomeEdges, loadRepoGuards,
+  loadAssignments, loadAuditActions, loadAuditMax, loadOwnCommits, loadPaceWaits, loadPushFacts, loadPushOutcomeEdges, loadRepoGuards,
   loadMainFixApprovals, loadRepoSwitches, loadStageLimits, loadTrips, loadWriteLog, onRepos, pushesUnsettled, resetLimitCounts, resolvePushes, resumeTrips, setMainFixApproval,
-  setRepoSwitches, setStageLimit, tripMergeBreakers, tripStage,
+  setRepoSwitches, setStageLimit, tripStage,
 } from "../../src/data/control/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { TEST_PG_URL, testDatabase } from "../test-db.ts";
@@ -78,8 +78,8 @@ bothFlat("settling pushes and evaluating breakers use a fixed number of statemen
 
 bothFlat("breakers load and trip in a fixed number of statements", async (db, n) => { await tripStage(db, [{ key: "fixup", reason: "r", evidence: [], at: "2026-01-01T00:00:00Z" }]); await resumeTrips(db, ["fixup"], "op"); },
   async (db, n) => {
-    await db.together(() => Promise.all([loadTrips(db), loadTrips(db, { keys: repos(n).map((r) => `merge:${r}`) }), loadBreakerSince(db, repos(n).map((r) => `merge:${r}`))]));
-    await tripMergeBreakers(db, refs(n).map((r) => ({ ...r, mergedAt: "2026-02-01T00:00:00Z", reason: "red", evidence: [] })));
+    await db.together(() => Promise.all([loadTrips(db), loadTrips(db, { keys: repos(n).map((r) => `merge:${r}`) })]));
+    await tripStage(db, repos(n).map((r) => ({ key: `merge:${r}`, reason: "red", evidence: [], at: "2026-02-01T00:00:00Z" })), { append: true });
     await resumeTrips(db, repos(n).map((r) => `merge:${r}`), "op");
   });
 
@@ -117,7 +117,6 @@ both("a trip is set once: a second trip of an active breaker changes nothing and
   assert.equal((await listAudit(db, { actions: ["stage-trip"] })).length, 1);
   await resumeTrips(db, ["fixup:app"], "op");
   assert.deepEqual(await tripStage(db, [{ key: "fixup:app", reason: "third", evidence: [], at }]), ["fixup:app"]);
-  assert.equal((await loadBreakerSince(db, ["fixup:app", "none"])).get("none"), "");
 });
 
 both("a push is recorded once per head and action, and two breaking repos trip the stage", async (db) => {
