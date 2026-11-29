@@ -156,15 +156,34 @@ export const fixable = (rec: Recommendation, f: PrFacts, o: Asked): Recommendati
  * Waits of an approved PR that the facts alone say, whatever its merge leg does. Asking stops the leg (block.ts), so the plan read afterwards
  * no longer shows a wait that the leg's hand-over, hold or pre-merge review made: a question of one of those stands until it is answered.
  */
-const LEG_FREE_WAITS: ReadonlySet<string> = new Set<WaitCode>(["conflict-person", "mergeable-unknown"]);
+export const STEP_WAITS: ReadonlySet<string> = new Set<WaitCode>([
+  // A conflict our step could not resolve, red CI the CI fix could not repair or had nothing to fix, a comment that failed, a merge batch it
+  // failed alone in, a merge state GitHub does not compute: each stands only while the step facts say so (tries superseded, a push of ours,
+  // green CI, a grant), so the question is re-derived from them on every pass.
+  "conflict-person", "mergeable-unknown", "ci-fix-failed", "ci-own-breakage", "ci-nothing-to-fix", "ask-failed", "batch-failed",
+]);
 
 /** Whether a question kept with only the wait `wait` that asked it may close once the plan no longer stops there (causeWent). */
-export const waitCloses = (wait: string, approved: boolean): boolean => !approved || LEG_FREE_WAITS.has(wait);
+export const waitCloses = (wait: string, approved: boolean): boolean => !approved || STEP_WAITS.has(wait);
+
+/** Causes a step wait's own re-derivation covers: it closes the question whenever they would, and also when the step can run again. */
+const COVERED: ReadonlySet<string> = new Set(["conflict", "red-ci"]);
 
 /** The question of the plan's wait `code`. Its cause is its own where one says more, else the wait itself where that may close (waitCloses). */
 function recFor(code: WaitCode, f: PrFacts, wait: string | null, o: Asked): Recommendation {
   const rec = waitRec(code, f, wait, o);
-  return rec.cause || !waitCloses(code, o.approved) ? rec : { ...rec, cause: { code: "wait", wait: code } };
+  const own = rec.cause && !(STEP_WAITS.has(code) && COVERED.has(rec.cause.code));
+  return own || !waitCloses(code, o.approved) ? rec : { ...rec, cause: { code: "wait", wait: code } };
+}
+
+/**
+ * The wait a stored blocked question stands for when it came from the step facts (its `blockerParams.code`), where its own cause does not
+ * re-derive it already: the pass re-checks that wait as for a `wait` cause (advance.ts). Null for stops only a person ends.
+ */
+export function stepStop(blockerParams: Record<string, unknown> | null | undefined, cause: Recommendation["cause"]): Extract<NonNullable<Recommendation["cause"]>, { code: "wait" }> | null {
+  const code = blockerParams?.code;
+  if (typeof code !== "string" || !STEP_WAITS.has(code) || cause?.code === "wait") return null;
+  return { code: "wait", wait: code };
 }
 
 function waitRec(code: WaitCode, f: PrFacts, wait: string | null, o: Asked): Recommendation {

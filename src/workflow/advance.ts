@@ -47,7 +47,7 @@ import { loadBlockerReads, openFrom, type BlockerReads } from "../review/blocker
 import { nextUtcMidnight } from "../review/discussion.ts";
 import { authorUnaskable } from "./unaskable.ts";
 import { actBlocked } from "../data/control/index.ts";
-import { causeWent, fixable, itemQuestion, legStop, questionFor, type CauseNow, type Question } from "./ask.ts";
+import { causeWent, fixable, itemQuestion, legStop, questionFor, stepStop, type CauseNow, type Question } from "./ask.ts";
 import { asksNobody } from "./asked.ts";
 import { headKey, premergeOf, recheckRuleRow, startAutoStops } from "./auto-stop.ts";
 import { blockWorkflow } from "./block.ts";
@@ -56,6 +56,7 @@ import { again as fixAgain, authorAskFor, EffectError, queueAuthorAsk, type Inst
 import { premergeParts } from "./premerge.ts";
 import { afterPush, atBlocker, conflictOf, droppedOf, onConflict, planOf, textFor, withoutAuthor, type ReviewView } from "./recommend.ts";
 import { askedBy, isOpenQuestion, openQuestionOf, viewOf } from "./question.ts";
+import { addAudit } from "../data/control/index.ts";
 import { issueRecommendation, recommendsImplement } from "./issue-review.ts";
 import { listText, ROUND_STEP, stepsFor, type StepName } from "./status.ts";
 import { closeHead, closedChain, closeKey } from "./quiet.ts";
@@ -130,7 +131,7 @@ type Pass = {
 type Writes = {
   workflows: { id: number; patch: WorkflowPatch; at: string; was: WorkflowRead }[]; adopt: { id: number; workflowId: number }[]; stored: Set<number>;
   /** The questions that close without an answer, by workflow: why, and the merges of an approver who can act again, which are tried again. */
-  closed: { w: ItemWorkflow; line: string; at: string; retry: number[] }[];
+  closed: { w: ItemWorkflow; line: string; at: string; retry: number[]; why: string }[];
   /** The comments to PR authors that the review's recommendation asked for, queued once the workflow waits for them. */
   asks: { w: ItemWorkflow; pr: { repo: string; number: number }; ask: AuthorAsk }[];
   /** The person's fix-ups queued at a head our own push moved on from, carried to the new head with the workflow's write (carryFixups). */
@@ -459,6 +460,8 @@ async function storeWrites(db: Db, writes: Writes, due: ItemWorkflow[], log: (li
     const closed = o.closed.filter((c) => ids.has(c.w.id));
     await recordEvents(db, closed.map((c) => ({ workflowId: c.w.id, repo: c.w.repo, number: c.w.number, login: ACTOR, via: "cli" as const, kind: "set" as const, line: c.line, at: c.at })));
     await retryActions(db, { ids: closed.flatMap((c) => c.retry) });
+    // The question was withdrawn: what it asked about went by itself.
+    await addAudit(db, closed.map((c) => ({ login: ACTOR, action: "decision-withdrawn", target: `${c.w.repo}#${c.w.number}`, at: c.at, details: { workflow: c.w.id, why: c.why, blocker: c.w.blocker, code: c.w.blockerParams?.code ?? null, recHead: c.w.recHead } })));
     const asks = o.asks.filter((a) => ids.has(a.w.id));
     for (const a of asks) await queueAuthorAsk(db, a.w.id, a.pr, a.ask);
     await recordEvents(db, asks.map((a) => ({ workflowId: a.w.id, repo: a.w.repo, number: a.w.number, login: ACTOR, via: "cli" as const, kind: "set" as const, line: t("The review asks the author: {line}", { line: a.ask.line }), at: a.ask.at })));
@@ -646,13 +649,13 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
   /** The approver's merge, refused before for their access, is tried again with this pass's write. */
   let retried = false;
   /** Closes the question whose cause went: the item goes on with the plan and the approval it had. */
-  const closeQuestion = async (why: string, head: string | null = null): Promise<void> => {
+  const closeQuestion = async (why: string, head: string | null = null, cause: Recommendation["cause"] = w.rec?.cause): Promise<void> => {
     const gone = w.rec?.cause?.code === "actor-gone" && w.approvedBy !== null && target !== null;
     const waiting = gone ? [...(await loadActions(db, { workflowIds: [w.id], kinds: ["merge"], states: ["waiting-permission"] })).values()].flat().filter((a) => a.by.toLowerCase() === w.approvedBy!.toLowerCase()) : [];
     retried = waiting.length > 0;
-    writes.closed.push({ w, line: t("The question closed without an answer: {why} {rec}", { why, rec: w.rec!.text }), at, retry: waiting.map((a) => a.id) });
+    writes.closed.push({ w, line: t("The question closed without an answer: {why} {rec}", { why, rec: w.rec!.text }), at, retry: waiting.map((a) => a.id), why });
     // A lane step's question is about the head its jobs failed at, which a new head is what closes it: it is recorded there.
-    const c = w.rec?.cause, k = closeKey(c), keyHead = closeHead(c, head);
+    const c = cause, k = closeKey(c), keyHead = closeHead(c, head);
     // The time of the chain's last delivered question: the same question coming back within a day of it pings nobody (quiet.ts).
     const last = closedChain(w, w.recAt !== null && await questionDelivered(db, w.repo, w.number, w.id, w.recAt));
     const closedWaits = k !== null && keyHead !== null ? { head: keyHead, waits: [...new Set([...(w.closedWaits?.head === keyHead ? w.closedWaits.waits : []), k])], at: pass.at, ...(last ? { last } : {}) } : w.closedWaits;
@@ -759,13 +762,21 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
     };
     const closedTill = closedUntil(w.closedWaits, w.rec?.cause, head, pass.at);
     if (closedTill !== null) pass.wake(closedTill);
-    const went = head && w.recHead !== null && now?.head === head ? (closedTill === null ? causeWent(w.rec?.cause, now, approved, causeNow) : null) ?? recounted(pass, w, ref, head, now) : null;
+    // A stop of an approved item that the step facts made is re-derived from them on every pass, whatever cause its question was stored with:
+    // once the step can run again (its tries superseded, a push of ours, green CI, a grant), the question goes and the parked leg resumes.
+    const derived = w.state === "blocked" ? stepStop(w.blockerParams, w.rec?.cause) : null;
+    const derivedTill = derived ? closedUntil(w.closedWaits, derived, head, pass.at) : null;
+    if (derivedTill !== null) pass.wake(derivedTill);
+    const derivedWent = (): string | null => (derived && derivedTill === null && now ? causeWent(derived, now, approved, causeNow) : null);
+    const ownWent = closedTill === null && now ? causeWent(w.rec?.cause, now, approved, causeNow) : null;
+    const byStep = ownWent === null ? derivedWent() : null;
+    const went = head && w.recHead !== null && now?.head === head ? ownWent ?? byStep ?? recounted(pass, w, ref, head, now) : null;
     if (went === null) return settle(base);
     const cause = w.rec?.cause?.code;
     legWent = cause === "fix-unmade" || cause === "leg" ? fixUnmade
       : cause === "merge-refused" ? (l) => codeOf(l) === "merge-refused"
         : cause === "blocked-by" || cause === "too-large" ? (l) => codeOf(l) === "review-hold" : null;
-    await closeQuestion(went, head);
+    await closeQuestion(went, head, byStep !== null ? derived! : w.rec?.cause);
     repushed = false;
     // The items the review held it for went: the facts read its review as stale then (review/discussion.ts staleFrom), so it is reviewed
     // again once, within the review cap and interval, and an approved item goes on once that review is made.

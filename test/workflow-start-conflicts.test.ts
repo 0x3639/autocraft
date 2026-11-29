@@ -199,3 +199,34 @@ test("a yes to fix a major finding on a conflicting PR is not asked again when t
   assert.deepEqual((await w.rows("SELECT from_head, state FROM operator_fixups")).map((r) => [r.from_head, r.state]), [["sha1b", "queued"]]);
   assert.deepEqual(await acts(w, 1), ["fixup:fix"]);
 });
+
+test("an approved PR stopped at a conflict for a person goes on with the same merge leg once its conflict tries are superseded, and its question is withdrawn", async () => {
+  const w = await conflicting({ verdict: "take" });
+  try {
+    await run(w, "merge");
+    await settle(w);
+    for (let i = 0; i < 2; i++) await conflictRow(w, "sha1", "failed");
+    // The stop as an earlier pass stored it: a person to resolve the conflict, its leg parked.
+    const wf = (await liveWorkflow(w.db, "app", 1))!;
+    await updateWorkflow(w.db, wf.id, {
+      state: "blocked", blocker: "other", blockerParams: { code: "conflict-person", reason: "a person to resolve the conflict" }, recAt: new Date().toISOString(), recHead: "sha1",
+      rec: { text: "It conflicts with its base branch. Resolve it on the pull request's branch.", parts: { fix: [], drop: [] }, merges: true, goes: "look", cause: { code: "conflict" } },
+    });
+    await w.db.run(w.db.k.updateTable("main.preapprovals").set({ state: "parked" }).where("number", "=", 1));
+    const parked = await w.rows("SELECT id FROM preapprovals WHERE number = 1");
+    await settle(w);
+    assert.deepEqual((await liveWorkflow(w.db, "app", 1))!.state, "blocked", "the stop holds while the tries stand");
+
+    // The tries are superseded (as after a lifted refusal): the conflict step may run again, so the stop no longer holds.
+    await w.db.run(w.db.k.updateTable("main.conflict_merges").set({ state: "superseded" }).where("number", "=", 1).where("state", "=", "failed"));
+    await settle(w);
+    const on = (await liveWorkflow(w.db, "app", 1))!;
+    assert.deepEqual([on.state, on.rec], ["running", null]);
+    assert.ok((await acts(w, 1)).includes("conflict:merge"), String(await acts(w, 1)));
+    const legs = await w.rows("SELECT id, state FROM preapprovals WHERE number = 1 ORDER BY id");
+    assert.deepEqual([legs.length, legs[0]!.id, ["parked", "cancelled"].includes(String(legs[0]!.state))], [1, parked[0]!.id, false], "the same leg goes on");
+    assert.equal((await w.rows("SELECT 1 FROM audit WHERE action = 'decision-withdrawn'")).length, 1);
+    await settle(w);
+    assert.equal((await w.rows("SELECT 1 FROM audit WHERE action = 'decision-withdrawn'")).length, 1, "later passes withdraw nothing again");
+  } finally { w.close(); }
+});
