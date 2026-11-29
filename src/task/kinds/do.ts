@@ -5,6 +5,7 @@
 import type { Db } from "../../db/index.ts";
 import type { KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
 import { t } from "../../i18n/index.ts";
+import { questionOf } from "./report.ts";
 import { AUTOREPIN_INSTRUCTION, autorepinInstruction, repinDeps, repinPin, repinTarget, type RepinDeps } from "./autorepin.ts";
 
 export { AUTOREPIN_INSTRUCTION };
@@ -109,8 +110,12 @@ function end(task: Task, r: SessionReport): RunEnd {
     case "nothing-to-do":
       return { end: "outcome", outcome: "nothing-to-do", result: base };
     case "needs-decision":
-      if (!r.question?.text || !r.question.options?.length) return failed("the session asked for a decision without a question and its options");
-      return { end: "outcome", outcome: "needs-decision", result: { ...base, question: r.question } };
+    {
+      // The report is the model's JSON: the question's commands must read as commands, so a later yes runs what it says.
+      const question = questionOf(r, task.item.repo);
+      if (!question?.options.length) return failed("the session asked for a decision without a readable question and its options");
+      return { end: "outcome", outcome: "needs-decision", result: { ...base, question } };
+    }
     case "failed":
       return { end: "outcome", outcome: "failed", why: r.summary, result: base, ...(r.cannot && { cannot: r.cannot }) };
   }
