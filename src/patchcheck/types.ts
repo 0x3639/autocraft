@@ -35,7 +35,9 @@ export type FixupCheckInput = {
   /** For a CI fix (`fixes` is empty): the failing checks and the tails of their failed steps' logs (untrusted text from the PR's CI run). `patch` is meant only to make them pass. */
   ci_failure?: { checks: string[]; log: string };
   /** For a merge of the default branch into the PR (`patch` is empty): each conflict section with the lines around it, both sides and our resolution. `ours` is the PR's side; `line` is where it starts in the PR head's file; sides and resolved keep their newlines, so no lines and one blank line differ. */
-  conflict?: { base: string; files: { path: string; sections: { id: number; line: number | null; before: string; ours: string; theirs: string; resolved: string; after: string }[] }[] };
+  conflict?: { base: string; files: { path: string; sections: { id: number; line: number | null; before: string; ours: string; theirs: string; resolved: string; after: string }[];
+    /** Generated output its generator rewrote (`sections` is empty): the command its default-branch header names, and its change from the PR's version as a unified diff. */
+    generated?: { command: string | null; diff: string } }[] };
 };
 
 export const SAMPLE_FIXUP_CHECK: FixupCheckInput[] = [{

@@ -40,8 +40,8 @@ const insert = async (db: Db, table: Table, values: Record<string, unknown>): Pr
  * Marks a patch as pushing, before the push, so a crash between the push and its record leaves the commit in the push chain.
  * A stored patch's row (`storedId`) is updated; a CI fix updates the newest open row at its head (formatting, pushing or linting)
  * and inserts when none changed; a fix-up or conflict merge without a stored row inserts a row of its own, so an earlier
- * `pushing` row left by a crash keeps its commit in the chain. A conflict merge clears the stored resolution; the others keep the
- * patch (the pushed fix-up's patch is read for its size).
+ * `pushing` row left by a crash keeps its commit in the chain. The stored patch stays (the pushed fix-up's patch is read for its
+ * size, and a push tried again later pushes it again, retryPatch); a conflict merge's outcome clears its resolution (finishPatch).
  */
 export async function recordPushing(db: Db, p: { kind: PatchKind; repo: string; number: number; head: string; commit: string; files: string[]; attempt: number; source?: FixupSource; operatorFix?: number | null; storedId?: number; ciKind?: string; baseSha?: string | null; at?: string }): Promise<void> {
   const files = json(p.files);
@@ -56,7 +56,7 @@ export async function recordPushing(db: Db, p: { kind: PatchKind; repo: string; 
         : await updateNewestOpen(db, "ci_fixes", { repo: p.repo, number: p.number, head: p.head }, ["formatting", "pushing", "linting"], set);
       if (changed === 0) await insert(db, "ci_fixes", { repo: p.repo, number: p.number, head: p.head, to_head: p.commit, kind: p.ciKind ?? "code", state: "pushing", reason: null, files, attempt: p.attempt, created_at: at });
     } else {
-      if (p.storedId !== undefined) { await updateById(db, "conflict_merges", p.storedId, { state: "pushing", to_head: p.commit, patch: null }); return; }
+      if (p.storedId !== undefined) { await updateById(db, "conflict_merges", p.storedId, { state: "pushing", to_head: p.commit }); return; }
       await insert(db, "conflict_merges", { repo: p.repo, number: p.number, from_head: p.head, to_head: p.commit, base_sha: p.baseSha ?? null, state: "pushing", reason: null, files, attempt: p.attempt, created_at: at });
     }
   });
@@ -125,6 +125,33 @@ export async function finishPatch(db: Db, o: Key & { kind: PatchKind; head: stri
       // Bookkeeping: a failed insert must not fail the outcome, and `attempt` keeps the open transaction usable.
       try { await queryDb(db).attempt(() => addJobItems(db, [{ job_id, repo: o.repo, number: o.number, outcome, at }])); } catch { /* not recorded */ }
     }
+  });
+}
+
+/**
+ * Records a fix-up's or conflict merge's failure that is tried again later (state `retry`, no try), with its stage event, in one
+ * transaction. The retry is a row of its own, created now, which its backoff counts from. A stored patch (`storedId`) stays stored
+ * (`keep`): it goes back to `linting`, its lint task run again first when `relint`, so the next run pushes it without a model call;
+ * without `keep` it is superseded. Without a stored patch, the open `pushing` row of the try becomes the retry.
+ */
+export async function retryPatch(db: Db, o: Key & { kind: "fixup" | "conflict"; head: string; reason: string; files: string[]; storedId?: number; keep: boolean; relint?: boolean; attempt?: number; source?: FixupSource; operatorFix?: number | null; baseSha?: string | null; at: string; note: StageEventRow | null }): Promise<void> {
+  const table = TABLE[o.kind];
+  const files = json(o.files);
+  const row: Record<string, unknown> = o.kind === "fixup"
+    ? { repo: o.repo, number: o.number, from_head: o.head, to_head: null, state: "retry", reason: o.reason, files, attempt: o.attempt ?? 1, created_at: o.at, source: sourceCol(o.source), operator_fix: o.operatorFix ?? null }
+    : { repo: o.repo, number: o.number, from_head: o.head, to_head: null, base_sha: o.baseSha ?? null, state: "retry", reason: o.reason, files, attempt: o.attempt ?? 1, created_at: o.at };
+  await db.write(async () => {
+    if (o.storedId !== undefined) {
+      const back = o.keep ? { state: "linting", to_head: null, ...(o.relint && o.kind === "fixup" ? { lint_state: "pending" } : {}) } : { state: "superseded", reason: o.reason, patch: null };
+      await updateById(db, table, o.storedId, back);
+      await insert(db, table, row);
+    } else {
+      const set = { state: "retry", reason: o.reason, files, to_head: null };
+      const changed = o.kind === "fixup" ? await updateOpenFixup(db, o, o.source === undefined || o.source === "review" ? "review" : o.source, set)
+        : await updateNewestOpen(db, "conflict_merges", { repo: o.repo, number: o.number, from_head: o.head }, ["pushing"], set);
+      if (changed === 0) await insert(db, table, row);
+    }
+    if (o.note) await addStageEvents(db, [o.note]);
   });
 }
 

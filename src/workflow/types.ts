@@ -205,6 +205,8 @@ export type ItemWorkflow = {
   takenBy: string | null;
   /** The plan waits whose questions closed by themselves at `head`: one that comes back there does not close by itself again for a while (src/workflow/advance.ts closedUntil). */
   closedWaits: ClosedWaits | null;
+  /** A PR's: the head a person last started, approved, answered or commanded it at; a review that accepts an author's commits does not move it. Null for a row only the automatic merge rule started, and for rows written before it was kept (`baseHead` stands in for a person's). */
+  personHead: string | null;
   blocker: Blocker | null;
   blockerParams: Record<string, unknown> | null;
   rec: Recommendation | null;

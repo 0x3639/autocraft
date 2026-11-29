@@ -2597,7 +2597,8 @@ CREATE TABLE IF NOT EXISTS item_workflows (
   accepted_head TEXT,                 -- the PR head a person accepted; NULL: base_head and the merge legs say it (src/core/evidence.ts acceptedHeads)
   review_asked_at TEXT,               -- a merge entry: a person asked for a model review of the head, newer than this; null when it merges without one
   taken_by TEXT,                      -- a row the automatic merge rule started: the person whose answer last ran on it, who its questions go to (src/workflow/asked.ts)
-  closed_waits TEXT                   -- JSON {head, waits, at}: the plan waits whose questions closed by themselves at that head; each closes so again there only after CLOSED_WAIT_MS (src/workflow/advance.ts)
+  closed_waits TEXT,                  -- JSON {head, waits, at}: the plan waits whose questions closed by themselves at that head; each closes so again there only after CLOSED_WAIT_MS (src/workflow/advance.ts)
+  person_head TEXT                    -- a PR's: the head a person last started, approved, answered or commanded it at; a review's acceptance does not move it (src/core/decide.ts CI approval)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS item_workflows_live ON item_workflows(repo, number) WHERE state IN ('running', 'waiting', 'blocked', 'recommending');
 CREATE INDEX IF NOT EXISTS item_workflows_item ON item_workflows(repo, number, id);

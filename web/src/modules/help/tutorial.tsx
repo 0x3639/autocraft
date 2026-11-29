@@ -43,7 +43,7 @@ function confirmation(text: string, kind: ItemKind = "pr"): string {
 function statusLines(): { head: string; rest: string[] } {
   const wf: ItemWorkflow = {
     id: 1, repo: REPO, number: ITEMS[0]!.number, kind: "pr", entry: "review", weight: 5, state: "running",
-    startedBy: WHO, startedAt: AT, startedVia: "github", baseHead: null, acceptedHead: null,
+    startedBy: WHO, startedAt: AT, startedVia: "github", baseHead: null, acceptedHead: null, personHead: null,
     approvedBy: WHO, approvedAt: AT, approvedVia: "github", stoppedBy: null, stoppedAt: null, takenBy: null,
     blocker: null, blockerParams: null, rec: null, recAt: null, recHead: null, closedWaits: null,
     plan: [], step: "review",

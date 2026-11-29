@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { conflictBucketOf, conflictStopOf } from "../src/data/changes/index.ts";
+import { conflictBucketOf, conflictStopOf, retriesSpent } from "../src/data/changes/index.ts";
 import type { ConflictRow } from "../src/data/changes/types.ts";
-import { pushFailure } from "../src/fixup/push-error.ts";
+import { pushFailure, transientError } from "../src/fixup/push-error.ts";
 
 const HEAD = "a".repeat(40);
 const T0 = Date.parse("2026-11-28T21:20:00Z");
@@ -14,7 +14,7 @@ const STUCK = ["ask", "ask-retry", "asked", "held"];
 const bucket = (rows: ConflictRow[], now: number) => conflictBucketOf(rows, { head: HEAD, pushable: true, uncapped: true }, { push: true, comment: true }, now);
 
 test("a conflict merge stops for a person only after two failures of the merge itself; failures of AutoCraft's own or GitHub's wait out a backoff", () => {
-  // Two rejected pushes a minute apart (craft-libs#3410) are no tries: the merge waits, then runs again, however often it happens.
+  // Two rejected pushes a minute apart (craft-libs#3410) are no tries: the merge waits, then runs again.
   const pushes = [row("retry", "GitHub rejected the push: the branch on GitHub moved since it was read", T0), row("retry", "GitHub rejected the push: the branch on GitHub moved since it was read", T0 + 60_000)];
   assert.equal(bucket(pushes, T0 + 90_000), "retry");
   assert.match(conflictStopOf(pushes, { head: HEAD, pushable: true }, T0 + 90_000) ?? "", /branch on GitHub moved/);
@@ -39,4 +39,22 @@ test("a push GitHub refuses for its workflow files is held with that cause, and 
   assert.equal(pushFailure(" ! [rejected] HEAD -> fix/x (fetch first)\nerror: failed to push some refs", "x").kind, "retry");
   assert.equal(pushFailure(" ! [rejected] HEAD -> fix/x (stale info)", "x").kind, "superseded");
   assert.equal(pushFailure("remote: Permission to someone/repo.git denied to app.\nfatal: unable to access: The requested URL returned error: 403", "x").kind, "denied");
+});
+
+test("retries at one head end in a failed try, after three or two hours; a refusal that stays or a code error is a failed try at once", () => {
+  const moved = "GitHub rejected the push: the branch on GitHub moved since it was read";
+  const two = [row("retry", moved, T0), row("retry", moved, T0 + 2 * 60_000)];
+  assert.equal(retriesSpent(two, HEAD, T0 + 15 * 60_000), null);
+  // A stored resolution waiting between the retries keeps the series going; a third retry spends it.
+  const three = [row("linting", "", T0 - 60_000), ...two, row("retry", moved, T0 + 15 * 60_000)];
+  assert.ok(retriesSpent(three, HEAD, T0 + 50 * 60_000));
+  // One retry long ago is spent too; a real failure after it starts the count again.
+  assert.ok(retriesSpent([row("retry", moved, T0)], HEAD, T0 + 3 * 3600_000));
+  assert.equal(retriesSpent([row("retry", moved, T0), row("failed", "the push failed", T0 + 3600_000)], HEAD, T0 + 3 * 3600_000), null);
+
+  assert.equal(pushFailure("remote: Repository not found.\nfatal: repository 'https://github.com/gone/repo.git/' not found", "x").kind, "failed");
+  assert.equal(pushFailure("error: RPC failed; HTTP 413 curl 22 The requested URL returned error: 413\nfatal: the remote end hung up unexpectedly", "x").kind, "failed");
+  assert.equal(pushFailure("remote: Internal Server Error\nfatal: unable to access: The requested URL returned error: 502", "x").kind, "retry");
+  assert.equal(transientError(new TypeError("Cannot read properties of undefined (reading 'head')")), false);
+  assert.equal(transientError(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })), true);
 });

@@ -438,8 +438,9 @@ export function fixupOf(f: PrFacts): { bucket: FixupBucket; done: boolean } | nu
   const ask = (held: boolean): { bucket: FixupBucket; done: boolean } => (owned ? toPerson : f.quiet ? { bucket: "cannot-push", done: true } : commenting ? { bucket: x.unsent ? "ask-retry" : "ask", done: false } : { bucket: "cannot-push", done: held });
   if (has("asked") && !f.pushable) return owned ? toPerson : { bucket: "asked", done: true };
   if (has("comment-failed") || x.unsent === "final") return { bucket: "cannot-push", done: true };
-  // A stored patch waits for its lint task: no new try, no ask.
-  if (has("pushed") || has("push-denied") || has("linting")) return { bucket: "hold", done: true };
+  // A stored patch waits for its lint task, or for the backoff of a push or check tried again later: no new try, no ask.
+  if (has("pushed") || has("push-denied")) return { bucket: "hold", done: true };
+  if (has("linting")) return x.retry ? { bucket: "retry", done: false } : { bucket: "hold", done: true };
   if (has("cannot-push") && !f.pushable) return ask(true);
   // A fix-up we cannot make (too large, or the tries are used) goes to the contributor as the review's fix list, once per head.
   const askOnce = (held: boolean): { bucket: FixupBucket; done: boolean } => (has("asked") && !owned ? { bucket: "asked", done: true } : ask(held));
@@ -1030,8 +1031,12 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold,
     actions.push(act("verify", f.head, { bucket: f.verifyCarry ? "carry" : f.verifyUnavailable ? "unavailable" : "plan" }));
   }
 
-  // Approve the CI runs GitHub holds for a fork PR's reviewed head (a merge entry's head); on a PR a person started, approved or commanded, at its head, reviewed or not.
-  const approveHead = mx || (r && takeReview && r.head === f.head) ? qHead : personWork(f) ? f.head : null;
+  // Approve the CI runs GitHub holds for a fork PR's reviewed head; on a PR a person started, approved or commanded (a merge entry among
+  // them), reviewed or not, at the head they did so at or our own pushes on top of it. A fork's runs use its own workflow files, so an
+  // author's commits after that head (which may change .github/) are approved only once a take review reads them; our own pushes write
+  // no CI files (trustPath), and a merge of the default branch brings only its own.
+  const seen = personWork(f) && (!!f.personSawHead || !!ownImplementation(f));
+  const approveHead = (r && takeReview && r.head === f.head) || seen ? f.head : null;
   if (!held && approveHead && f.checksHere && f.checksOpen && f.runs
     && (f.runs.reread || (f.runs.crossRepo && f.runs.approvable > 0))) actions.push(act("approve-ci", approveHead));
 
@@ -1086,7 +1091,9 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold,
     const approved = f.pushable ? pushAllowed(f, l.step, l.source === "operator") && (l.source === "operator" || fixAllowed(f)) : l.step === "cifix" && writesOn(f) && !f.quiet;
     // A CI fix patch whose comment did not reach GitHub is posted again once the backoff ends, and not after the last one.
     const unsentHeld = l.step === "cifix" && !!f.cifix?.unsent;
-    if (basic && reviewed && approved && !unsentHeld) actions.push(act("lint", f.head, { bucket: l.step, source: l.source }));
+    // A stored patch whose push or check is tried again later waits out the backoff (fixRetry, conflictRetry).
+    const backoff = l.step === "conflict" ? f.conflict?.bucket === "retry" : l.step === "fixup" && l.source === "review" && !!f.fixup?.retry;
+    if (basic && reviewed && approved && !unsentHeld && !backoff) actions.push(act("lint", f.head, { bucket: l.step, source: l.source }));
   }
 
   let filingHeld: boolean | "retry" = false;

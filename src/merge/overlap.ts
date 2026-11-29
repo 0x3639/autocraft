@@ -11,7 +11,7 @@ import { isHalt } from "../agents/call.ts";
 import type { By } from "../core/gates.ts";
 import { fixAllowed } from "../core/decide.ts";
 import { loadPrFact } from "../core/facts.ts";
-import { conflictShown, checkSections } from "../fixup/conflict.ts";
+import { conflictShown, checkSections, generatedCheckFile } from "../fixup/conflict.ts";
 import { conflictSeed, sessionResolution, splicedShown } from "../fixup/conflict-session.ts";
 import type { FixupDeps } from "../fixup/index.ts";
 import { answerText, buildScriptsAt } from "../fixup/patch.ts";
@@ -72,10 +72,11 @@ export async function combineOverlap(db: Db, git: BatchGit, t: CombineTask, deps
   let tree = merge.tree;
   let ownLines = 0, checked = false;
   if (!merge.clean) {
-    const views = await conflictShown(git, merge.tree, t.head, t.onto, files, scripts);
+    // The batch's tip carries other members' changes: a file is generated output only when the PR's fork point on the default branch says so.
+    const mb = (await git.must(["merge-base", t.head, t.onto])).trim();
+    const views = await conflictShown(git, merge.tree, t.head, t.onto, files, scripts, mb);
     if (!views.ok) return { kind: "failed", reason: views.reason, count: views.hold ? 2 : 1 };
     const shown = views.shown;
-    const mb = (await git.must(["merge-base", t.head, t.onto])).trim();
     const prDiff = await git.diffText(mb, t.head);
     const seed = await conflictSeed(git, merge.tree, t.head, t.onto, t.repo, t.number);
     const byName = t.by === "pipeline" ? "pipeline" : t.by.operator;
@@ -127,9 +128,7 @@ export async function combineOverlap(db: Db, git: BatchGit, t: CombineTask, deps
     // is read by the patch check first, file by file, as the conflict step's resolutions are.
     if (ownLines > 0) {
       for (const s of shown) {
-        if (s.generated) continue;
-        const got = answers.get(s.view.path)!;
-        const sections = checkSections([s.view], (sec) => answerText(got.get(sec.id)!));
+        const sections = s.generated ? [await generatedCheckFile(git, t.head, tree, s)] : checkSections([s.view], (sec) => answerText(answers.get(s.view.path)!.get(sec.id)!));
         if (untrustedJson({ files: sections }).length > CHECK_PATCH_CAP) return { kind: "failed", reason: `the resolved sections of ${s.view.path} are over the ${CHECK_PATCH_CAP} character limit for the check`, count: 2 };
         const reply = await deps.check(db, [{ ref, title: t.title, review_reason: "", fixes: [], diff: prDiff.slice(0, CHECK_DIFF_CAP), patch: "", conflict: { base: t.base, files: sections } }]);
         if (reply === null) return { kind: "wait", reason: `the patch check of ${s.view.path} gave no answer` };
