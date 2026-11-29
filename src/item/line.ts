@@ -205,6 +205,9 @@ function waitText(wait: Wait): string {
         return wait.ref === "switch:*"
           ? t("Automatic work is switched off everywhere; ends when an operator switches it on.")
           : t("Automatic work is switched off for {repo}; ends when a maintainer switches it on.", { repo: refTail(wait.ref) });
+      if (wait.detail.by === "breaker" && wait.ref.startsWith("breaker:merge:")) {
+        return t("Merges of {repo} are paused by a post-merge finding; ends when its follow-up issue is fixed, the pull request is reverted, or a maintainer resumes the merges.", { repo: wait.ref.slice("breaker:merge:".length) });
+      }
       if (wait.detail.by === "breaker") return t("The {step} breaker is open; ends when a maintainer resumes it.", { step: refTail(wait.ref) });
       return t("The outside-surge breaker is open; ends when an operator resumes it.");
     }

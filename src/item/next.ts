@@ -10,6 +10,7 @@ import {
   type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
 import type { Command } from "../commands/contract.ts";
+import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
@@ -133,7 +134,7 @@ export function nextPr(f: PrFacts): Next {
   if (fullDue && !f.review.fullCovered && !f.redMain) return start(f, "review", "full", {}, "No full review covers an accepted head");
   // 10. Asked only once no part is planned: an answer such as `fix 1` keeps goal review, and its parts are made first (12).
   const planned = f.row.parts.filter((p) => p.state === "planned").map((p) => p.n);
-  if (goal === "review" && f.review.reviewDone && !planned.length) return { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
+  if (goal === "review" && f.review.reviewDone && !planned.length) return authorRoute(f) ?? { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
   // 11
   if (goal === "merge" && !f.row.fullReview && !f.review.finalCovered && !f.redMain) {
     return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
@@ -434,6 +435,29 @@ function recommendationCause(head: string | null, taskId: number | null, pr?: nu
  * Goal review's one recommendation. Once a fix pushed the head, the review's own text describes code that changed, so the
  * question is asked from the parts' state: the fixed parts, the listed ones, and a fix of the blocking listed parts or a merge.
  */
+/**
+ * A review that finds the PR incomplete or wrong, so that only its author can finish it, recommends `ask author`: AutoCraft
+ * asks the author at once with the review's words, and the item waits for their push (owner, 11-28, AUTO-162), which check 8
+ * reviews. A reply from the author instead sends the recommendation to the maintainers as the question. Only for a review a
+ * person started: the automatic rule's reviews, and a PR whose author is a bot, come to the maintainers as the question.
+ */
+function authorRoute(f: PrFacts): Next | null {
+  const rec = f.review.recommendation;
+  const c = rec?.commands.length === 1 ? rec.commands[0]! : null;
+  if (!rec || c?.word !== "ask-author" || !f.row.started || f.row.started.login === AUTO_RULE) return null;
+  const author = f.github.author;
+  if (!author || isBotLogin(author)) return null;
+  const ref = refs.login(author);
+  const at = since(f, "author", ref);
+  if (f.github.authorActiveAt && f.github.authorActiveAt > at) return null;
+  const words = c.words?.trim() || rec.text;
+  const effect: Effect = {
+    item: f.item, as: null, key: `ask-author:${itemId(f.item)}:review:${f.review.lastReviewTaskId ?? "none"}`, kind: "ask-author", author,
+    body: `${words}\n\nAutoCraft reviews the pull request again after your next push.`,
+  };
+  return wait({ kind: "author", ref, since: at, detail: { what: "push", asked: words } }, [effect], "The review found the PR incomplete: its author was asked");
+}
+
 function recommendationAsk(f: PrFacts): Ask {
   const cause = recommendationCause(f.github.head, f.review.lastReviewTaskId);
   const parts = f.row.parts;
