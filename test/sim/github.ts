@@ -3,13 +3,15 @@
 // through three seams: the gate's push, the effect sender and the merge adapter.
 import type { EffectOutcome, EffectRow } from "../../src/effects/contract.ts";
 import type { EffectSender } from "../../src/effects/outbox.ts";
-import { AUTO_RULE, itemId, refs, type FailingTest, type ItemKey } from "../../src/item/contract.ts";
+import { AUTO_RULE, itemId, refs, type FailingTest, type ItemId, type ItemKey } from "../../src/item/contract.ts";
 import type { MergeAdapter, MergeEvent, MergePass, MergeQueue } from "../../src/merge/adapter.ts";
 import type { GateDeps } from "../../src/task/gate.ts";
 import type { Surface } from "../../src/item/contract.ts";
 import { setRepoSwitches } from "../../src/data/control/repos.ts";
+import { setMainFixApproval } from "../../src/data/control/mainfix-approval.ts";
 import type { FakeGithub } from "./contract.ts";
-import { send, sha, SIM_APP, SIM_CHECK, SIM_MENTION, simRunId, type ItemSim, type RepoSim, type SimState, type Write } from "./world.ts";
+import { atSimTime } from "./clock.ts";
+import { pairKey, send, sha, SIM_APP, SIM_CHECK, SIM_MENTION, simRunId, type ItemSim, type RepoSim, type SimState, type Write } from "./world.ts";
 
 export type SimGithub = FakeGithub & {
   /** Adds a tracked repo with a green default branch. */
@@ -32,6 +34,29 @@ export type SimGithub = FakeGithub & {
   switchRepo(repo: string, on: boolean, by: string): Promise<void>;
   /** The next batch CI of the repo fails. */
   failNextBatch(repo: string): void;
+  /**
+   * The default branch moved in what the PR touches, so the PR now fails merged with it (G11, G12): its green CI at the current
+   * head is stale, its next pull_request runs are red, and its head alone still passes.
+   */
+  failsWithMain(item: ItemKey, failing: FailingTest[]): void;
+  /** Someone else's commit lands on the default branch; its CI stays as it was. */
+  mainMoves(repo: string): Promise<void>;
+  /** A commit by someone else lands on the default branch on lines the PR touches; GitHub's CI read is the first to show the conflict (G1). */
+  landOver(item: ItemKey): Promise<void>;
+  /** Two PRs whose combination fails CI though each passes alone (G9), or that touch the same lines (G1). */
+  pair(a: ItemKey, b: ItemKey, kind: "semantic" | "textual"): void;
+  /** What fails on a commit holding these PRs (as `redWith`), or null when its CI passes. */
+  redOf(repo: string, ids: ReadonlySet<ItemId>): FailingTest[] | null;
+  /** A PR AutoCraft's merge mechanics opened at `head` (a batch PR): its CI fails `failing`, or passes. */
+  openOwnPr(o: { repo: string; branch: string; head: string; title: string; failing: FailingTest[] | null }): Promise<ItemKey>;
+  /** Reruns the PR's CI at its head: the same result after the repo's CI time, a transient failure passing. */
+  rerun(item: ItemKey): Promise<void>;
+  /** Merges the PR at `head` as AutoCraft (the merge command), made as `by` (null: the app). */
+  mergeAs(item: ItemKey, head: string, by: string | null): Promise<string>;
+  /** A maintainer approves Fix red main for the repo. */
+  approveMainFix(repo: string, by: string): Promise<void>;
+  /** Merges as AutoCraft through the merge mechanics: what a batch PR's merge lands on the default branch. */
+  landBatch(batchPr: ItemKey, members: { item: ItemKey; head: string }[], by: string | null): Promise<string>;
   /**
    * While on, GitHub refuses AutoCraft's approval of the item's fork runs (the identity lacks the permission). Turned off, a
    * person approves the runs waiting at the head on GitHub and CI runs.
@@ -91,7 +116,29 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     const { repo: _r, number: _n, ...set } = row;
     await q.run(q.k.insertInto("main.pr_checks").values(row).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(set)));
     await q.run(q.k.updateTable("main.items").set({ ci_state: overall.toUpperCase(), updated_at: now() }).where("repo", "=", it.key.repo).where("number", "=", it.key.number));
-    await send(state, { item: it.key, at: now(), key: `checks:${head}:${state.seq++}`, kind: "checks-changed", head });
+    await readChecks(row);
+  };
+
+  /** The CI read hands its reading to the core through the checks store, which keys the event by what it read. */
+  const readChecks = async (row: { repo: string; number: number; head_oid: string; overall: string; checks: string }): Promise<void> => {
+    state.emitted++;
+    await atSimTime(clock, () => state.core.checks(state.db, [row]));
+  };
+
+  /**
+   * GitHub turns the PR conflicting (G1: another PR landed on lines it touches) and the CI read is the first to see it: the
+   * reading has the same head and checks and only `mergeable` changed.
+   */
+  const conflictByRead = async (it: ItemSim): Promise<void> => {
+    if (it.state !== "open" || !it.head || it.mergeable === "conflicting") return;
+    it.mergeable = "conflicting";
+    await q.run(q.k.updateTable("main.items").set({ mergeable: "CONFLICTING", updated_at: now() }).where("repo", "=", it.key.repo).where("number", "=", it.key.number));
+    const row = await q.get(q.k.selectFrom("main.pr_checks").select(["head_oid", "overall", "checks"]).where("repo", "=", it.key.repo).where("number", "=", it.key.number));
+    if (!row || row.head_oid !== it.head) return;
+    await q.run(q.k.updateTable("main.pr_checks").set({ mergeable: "CONFLICTING", fetched_at: now() }).where("repo", "=", it.key.repo).where("number", "=", it.key.number));
+    const last = await q.get(q.k.selectFrom("main.item_events").select((eb) => eb.fn.max("id").as("id")).where("repo", "=", it.key.repo).where("number", "=", it.key.number));
+    state.classEvents.push({ kind: "mergeable", at: now(), item: it.key, lastLine: Number(last?.id ?? 0) });
+    await readChecks({ repo: it.key.repo, number: it.key.number, head_oid: row.head_oid, overall: row.overall, checks: row.checks });
   };
 
   /** The fork's runs at `head` as the checks sync records them (ci_run_approvals): waiting, approved, or refused to AutoCraft. */
@@ -116,7 +163,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
   const runCi = async (it: ItemSim, head: string, ms: number): Promise<void> => {
     await writeChecks(it, head, { state: "pending", failing: [], transient: false });
     clock.at(clock.ms() + ms, async () => {
-      if (!it.scripted.has(head) && it.head === head) await writeChecks(it, head, { state: "green", failing: [], transient: false });
+      // A pull_request run tests the PR merged with the default branch: a failure only that merge has shows here.
+      if (!it.scripted.has(head) && it.head === head) await writeChecks(it, head, it.mergeOnly ? { state: "red", failing: it.mergeOnly, transient: false } : { state: "green", failing: [], transient: false });
     });
   };
 
@@ -129,13 +177,57 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     await ciStarts(it, head);
   };
 
-  const ended = async (it: ItemSim, how: "merged" | "closed", by: string | null, mergeSha: string | null): Promise<void> => {
+  /** Why the default branch's CI fails with these PRs merged into it, or null: a pair that fails together, or a PR that fails merged with it. */
+  const redWith = (landed: ReadonlyMap<ItemId, number>): { why: string; failing: FailingTest[] } | null => {
+    const ids = [...landed.keys()];
+    for (const a of ids) for (const b of ids) if (a < b && state.semantic.has(pairKey(a, b))) return { why: `${a} and ${b} fail together`, failing: [{ id: `test sim::${a}+${b}`, check: SIM_CHECK }] };
+    for (const id of ids) { const x = state.items.get(id); if (x?.mergeOnly) return { why: `${id} fails merged with the default branch`, failing: x.mergeOnly }; }
+    return null;
+  };
+
+  /**
+   * The default branch gains the merged PRs (`ours`: AutoCraft merged them). Its CI turns red when what landed fails together;
+   * a PR that touched the same lines as one that landed turns conflicting.
+   */
+  const landOnMain = async (r: RepoSim, merged: ItemSim[], ours: boolean): Promise<void> => {
+    const wasRed = r.mainRed;
+    for (const m of merged) r.landed.set(itemId(m.key), clock.ms());
+    r.mainHead = sha(state, `${r.name}:main`);
+    // A red-main PR's fix makes the default branch green again.
+    if (wasRed && merged.some((m) => m.redMain)) {
+      fixMain(r);
+      r.mainRed = false;
+      await writeMainCi(r, false, []);
+      await send(state, { kind: "main-ci", at: now(), repo: r.name, head: r.mainHead, red: false, failing: [], keys: [] });
+      return;
+    }
+    const red = redWith(r.landed);
+    if (red && !wasRed) {
+      r.mainRed = true;
+      await writeMainCi(r, true, red.failing);
+      if (ours) for (const m of merged) state.classEvents.push({ kind: "landing", at: now(), item: m.key, why: red.why });
+      await send(state, { kind: "main-ci", at: now(), repo: r.name, head: r.mainHead, red: true, failing: red.failing, keys: [] });
+    } else await writeMainCi(r, r.mainRed, []);
+    for (const other of state.items.values()) {
+      if (other.key.repo !== r.name || other.state !== "open" || other.kind !== "pr") continue;
+      if (merged.some((m) => state.textual.has(pairKey(itemId(m.key), itemId(other.key))))) await conflictByRead(other);
+    }
+  };
+
+  /** A commit on the default branch fixes what failed there: what landed no longer fails together. */
+  const fixMain = (r: RepoSim): void => {
+    for (const id of r.landed.keys()) { const x = state.items.get(id); if (x) x.mergeOnly = null; }
+    for (const k of [...state.semantic]) { const [a, b] = k.split("|") as [ItemId, ItemId]; if (r.landed.has(a) && r.landed.has(b)) state.semantic.delete(k); }
+  };
+
+  const ended = async (it: ItemSim, how: "merged" | "closed", by: string | null, mergeSha: string | null, ours = false): Promise<void> => {
     it.state = how;
     await q.run(q.k.updateTable("main.items").set(how === "merged" ? { state: "MERGED", merged_at: now(), merged_by: by, closed_at: now(), updated_at: now() } : { state: "CLOSED", closed_at: now(), updated_at: now() }).where("repo", "=", it.key.repo).where("number", "=", it.key.number));
     if (how === "merged") {
       const r = repoOf(it.key.repo);
-      r.mainHead = sha(state, `${r.name}:main`);
-      await writeMainCi(r, r.mainRed, []);
+      // A batch PR's members land with it (mergeBatch); the batch PR itself adds nothing of its own.
+      if (it.batchOf === null) await landOnMain(r, [it], ours);
+      else { r.mainHead = sha(state, `${r.name}:main`); await writeMainCi(r, r.mainRed, []); }
       await send(state, { item: it.key, at: now(), key: `merged:${mergeSha}`, kind: "merged", by, sha: mergeSha });
       const issue = it.closes ? state.items.get(itemId(it.closes)) : undefined;
       if (issue?.state === "open") await ended(issue, "closed", by, null);
@@ -151,14 +243,15 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     await q.run(q.k.insertInto("main.main_ci").values(row).onConflict((oc) => oc.columns(["repo", "head_sha"]).doUpdateSet(set)));
   };
 
-  const newItem = async (o: { repo: string; author: string; kind: "pr" | "issue"; draft?: boolean; fork?: boolean; branch?: string; title?: string; body?: string; closes?: ItemKey }): Promise<ItemSim> => {
+  const newItem = async (o: { repo: string; author: string; kind: "pr" | "issue"; draft?: boolean; fork?: boolean; branch?: string; title?: string; body?: string; closes?: ItemKey; redMain?: boolean; batchOf?: number; head?: string; failing?: FailingTest[] | null }): Promise<ItemSim> => {
     const r = repoOf(o.repo);
     const key = { repo: o.repo, number: r.next++ };
-    const head = o.kind === "pr" ? sha(state, `${itemId(key)}:open`) : null;
+    const head = o.kind === "pr" ? o.head ?? sha(state, `${itemId(key)}:open`) : null;
     const it: ItemSim = {
       key, kind: o.kind, author: o.author, state: "open", head, heads: head ? [{ sha: head, by: o.author, at: now() }] : [],
       branch: o.kind === "pr" ? o.branch ?? `change-${key.number}` : null, fork: o.fork ?? false, draft: o.draft ?? false,
       mergeable: "mergeable", closes: o.closes ?? null, scripted: new Set(), awaitingApproval: new Set(), ci: new Map(),
+      redMain: o.redMain ?? false, mergeOnly: o.failing ?? null, batchOf: o.batchOf ?? null,
     };
     state.items.set(itemId(key), it);
     await q.run(q.k.insertInto("main.items").values({
@@ -200,7 +293,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     state.writes.push(w);
     const mergeSha = sha(state, `${itemId(k)}:merge`);
     await q.run(q.k.insertInto("main.merges").values({ repo: k.repo, number: k.number, head_oid: head, run_id: `sim-${state.seq++}`, at: now(), path: by ? "operator" : "rule", method: "squash", outcome: "merged", ci: "SUCCESS", mergeable: "MERGEABLE" }));
-    await ended(itemOf(k), "merged", by, mergeSha);
+    await ended(itemOf(k), "merged", by, mergeSha, true);
     return mergeSha;
   };
 
@@ -282,7 +375,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
         return { ok: true, result: { number: issue.key.number } };
       }
       case "open-red-main-pr": {
-        const pr = await newItem({ repo: e.item.repo, author: SIM_APP, kind: "pr", branch: e.branch, title: e.title, body: e.body });
+        const pr = await newItem({ repo: e.item.repo, author: SIM_APP, kind: "pr", branch: e.branch, title: e.title, body: e.body, redMain: true });
         record({ item: pr.key, kind: e.kind, as });
         return { ok: true, result: { number: pr.key.number } };
       }
@@ -358,7 +451,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
 
   const gh: SimGithub = {
     async repo(name, o = {}) {
-      const r: RepoSim = { name, defaultBranch: o.defaultBranch ?? "main", ciMs: o.ciMs ?? ciMsDefault, mainHead: sha(state, `${name}:main`), mainRed: false, next: 1 };
+      const r: RepoSim = { name, defaultBranch: o.defaultBranch ?? "main", ciMs: o.ciMs ?? ciMsDefault, mainHead: sha(state, `${name}:main`), mainRed: false, next: 1, landed: new Map() };
       state.repos.set(name, r);
       const row = { name, owner: "sim", visibility: "public", default_branch: r.defaultBranch, synced_at: now() };
       const { name: _n, ...set } = row;
@@ -406,6 +499,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       const r = repoOf(repo);
       r.mainHead = sha(state, `${repo}:main`);
       r.mainRed = o.red;
+      if (!o.red) fixMain(r);
       await writeMainCi(r, o.red, o.failing ?? []);
       await send(state, { kind: "main-ci", at: now(), repo, head: r.mainHead, red: o.red, failing: o.failing ?? [], keys: [] });
     },
@@ -459,6 +553,58 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     },
     failNextBatch(repo) {
       failBatch.add(repo);
+    },
+    async mainMoves(repo) {
+      const r = repoOf(repo);
+      r.mainHead = sha(state, `${r.name}:main`);
+      await writeMainCi(r, r.mainRed, []);
+      await send(state, { kind: "main-ci", at: now(), repo: r.name, head: r.mainHead, red: r.mainRed, failing: [], keys: [] });
+    },
+    async landOver(k) {
+      await gh.mainMoves(k.repo);
+      await conflictByRead(itemOf(k));
+    },
+    failsWithMain(k, failing) {
+      itemOf(k).mergeOnly = failing;
+    },
+    pair(a, b, kind) {
+      (kind === "semantic" ? state.semantic : state.textual).add(pairKey(itemId(a), itemId(b)));
+    },
+    redOf(_repo, ids) {
+      const landed = new Map([...ids].map((id) => [id, 0]));
+      return redWith(landed)?.failing ?? null;
+    },
+    async openOwnPr(o) {
+      const it = await newItem({ repo: o.repo, author: SIM_APP, kind: "pr", branch: o.branch, title: o.title, head: o.head, batchOf: 0, failing: o.failing });
+      return it.key;
+    },
+    async rerun(k) {
+      const it = itemOf(k);
+      if (it.state === "open" && it.head) await runCi(it, it.head, repoOf(k.repo).ciMs);
+    },
+    async mergeAs(k, head, by) {
+      return await mergeItem(k, head, by);
+    },
+    async approveMainFix(repo, by) {
+      await setMainFixApproval(state.db, by, repo, true);
+    },
+    async landBatch(batchPr, members, by) {
+      const r = repoOf(batchPr.repo);
+      const mergeSha = sha(state, `${itemId(batchPr)}:merge`);
+      const its = members.map((m) => itemOf(m.item));
+      for (const m of members) {
+        const w: Write = { at: now(), item: m.item, kind: "merge", as: by, head: m.head };
+        await checkI8(w, m.item, m.head, true);
+        state.writes.push(w);
+      }
+      await landOnMain(r, its, true);
+      for (const it of its) {
+        it.state = "merged";
+        await q.run(q.k.updateTable("main.items").set({ state: "MERGED", merged_at: now(), merged_by: by, closed_at: now(), updated_at: now() }).where("repo", "=", it.key.repo).where("number", "=", it.key.number));
+        await send(state, { item: it.key, at: now(), key: `merged:${mergeSha}`, kind: "merged", by, sha: mergeSha });
+      }
+      await ended(itemOf(batchPr), "merged", by, mergeSha);
+      return mergeSha;
     },
     async refuseApprovals(k, on) {
       const it = itemOf(k);

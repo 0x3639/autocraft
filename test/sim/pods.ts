@@ -3,7 +3,7 @@
 import { itemId, refs, type ItemKey, type RecheckKey } from "../../src/item/contract.ts";
 import { InfraError } from "../../src/effects/infra.ts";
 import type { GateDeps } from "../../src/task/gate.ts";
-import type { WorkspaceDeps } from "../../src/task/workspace.ts";
+import type { Seed, WorkspaceDeps } from "../../src/task/workspace.ts";
 import type { InfraLayer } from "../../src/task/contract.ts";
 import type { FakePods } from "./contract.ts";
 import { send, sha, type SimState } from "./world.ts";
@@ -17,6 +17,8 @@ export type SimPods = FakePods & {
   change(item: ItemKey): void;
   /** Pod starts, by pool. */
   starts(): Record<Pool, number>;
+  /** The seed of the item's last workspace. */
+  seedOf(item: ItemKey): Seed | undefined;
 };
 
 export function fakePods(state: SimState): SimPods {
@@ -24,6 +26,7 @@ export function fakePods(state: SimState): SimPods {
   const failures: Record<Pool, InfraLayer[]> = { workspace: [], build: [] };
   const changes = new Set<string>();
   const owners = new Map<string, ItemKey>();
+  const seeds = new Map<string, Seed>();
   const started: Record<Pool, number> = { workspace: 0, build: 0 };
   const poolKey = (pool: Pool, repo: string) => `${pool}:${repo}`;
 
@@ -40,6 +43,7 @@ export function fakePods(state: SimState): SimPods {
       const head = state.items.get(itemId(session.item))?.head ?? seed.ref ?? "";
       const id = `sim-ws-${state.seq++}`;
       owners.set(id, session.item);
+      seeds.set(itemId(session.item), seed);
       return { id, repo: session.item.repo, head };
     },
     async placeInputs() {},
@@ -94,5 +98,6 @@ export function fakePods(state: SimState): SimPods {
       changes.add(itemId(item));
     },
     starts: () => ({ ...started }),
+    seedOf: (item) => seeds.get(itemId(item)),
   };
 }

@@ -12,6 +12,7 @@ import { applyMove, ENDS, HISTORY_MAINTAINERS, HISTORY_REPO, MOVE_KINDS, randomH
 import { realSteps, runScenario } from "./run.ts";
 import type { CoreSteps, SimWorld } from "./contract.ts";
 import { sim, simWorld } from "./world.ts";
+import { classFindings } from "./check.ts";
 import { fileURLToPath } from "node:url";
 
 const START = "2026-12-01T08:00:00.000Z";
@@ -22,7 +23,10 @@ const PROBE_MS = 2 * HOUR;
 
 export type Finding = {
   seed: number;
-  /** I1–I7, I10, "exit" (a state no generator move ends), "wait-exit" (a wait kind or ref no generator move can end), "reducer" (an event not applied), "run". */
+  /**
+   * I1–I7, I10, "exit" (a state no generator move ends), "wait-exit" (a wait kind or ref no generator move can end), "reducer" (an
+   * event not applied), "run", and the failure classes G1, G4, G9-G12 (check.ts `classFindings`).
+   */
   check: string;
   item?: string;
   detail: string;
@@ -153,7 +157,7 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
     raw.exec(TRIGGER_SQL);
     const rdb = raw;
     const world = simWorld(db, START);
-    await coreSimDeps(world);
+    const real = await coreSimDeps(world, { realMerge: true });
     const s = sim(world);
     const now = () => s.clock.now();
     const add = (f: Omit<Finding, "seed" | "at" | "lastMoves" | "lastLines">): void => {
@@ -350,6 +354,9 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
       if (q) add({ check: "I4", item: id, detail: `${w.kind} at ${w.at} while a question asked at ${q.asked_at} was open` });
     }
     for (const e of errors) if (e.startsWith("core:")) add({ check: "reducer", detail: e.slice(0, 400) });
+    for (const [what, n] of real?.unknown ?? []) notes.push(`the merge mechanics called ${what} ${n} times, which the simulator does not answer`);
+    // The failure classes staging found (G1, G4, G9-G12).
+    for (const c of await classFindings(s.state)) add({ check: c.check, item: itemId(c.item), detail: c.detail });
     if (report) {
       // I8 is outside this test's criteria (I1–I7): the simulator's reading of it is kept as a note for the report.
       for (const w of report.outsideI8) notes.push(`I8: ${w.kind} on ${w.item ? itemId(w.item) : "-"} at ${w.at}${w.head ? ` (${w.head.slice(0, 7)})` : ""}: ${w.why}`);

@@ -14,12 +14,13 @@ import { effectsStep, itemStep, sweepStep, taskStep, taskWork } from "../../src/
 import { SWEEP_EVERY_MS } from "../../src/item/sweep.ts";
 import { emit } from "../../src/item/events.ts";
 import { request } from "../../src/commands/request.ts";
+import { emitChecks } from "../../src/mirror-events.ts";
 import { itemId, type Event, type ItemId, type ItemKey } from "../../src/item/contract.ts";
 import type { FreshnessRead } from "../../src/merge/fresh.ts";
 import type { Scenario } from "./contract.ts";
 import { coreSimDeps } from "../core-sim.ts";
 import { settle } from "./clock.ts";
-import { report, type SimReportFull } from "./check.ts";
+import { classFindings, report, type ClassFinding, type SimReportFull } from "./check.ts";
 import { dayScenario, type DayOptions } from "./generate.ts";
 import { simWorld, type Sim, type SimCore } from "./world.ts";
 
@@ -90,7 +91,7 @@ export type DayMetrics = {
   podStarts: Record<string, number>;
 };
 
-export type DayResult = { report: SimReportFull; metrics: DayMetrics; world: Sim };
+export type DayResult = { report: SimReportFull; metrics: DayMetrics; world: Sim; classes: ClassFinding[]; unknownCalls: Map<string, number> };
 
 /** Round-trip time from a cluster pod to the PlanetScale primary, measured 11-21. */
 export const PS_RTT_MS = 20;
@@ -164,6 +165,10 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
     },
     // A person's request happens at the simulated time, not the wall clock.
     request: async (d, req) => await measure(d, requests, () => request(d, { ...req, at: req.at ?? simNow() })),
+    checks: async (d, rows) => {
+      for (const r of rows) watch({ item: { repo: r.repo, number: r.number }, at: simNow(), kind: "checks-changed", head: r.head_oid });
+      await measure(d, emits, () => emitChecks(d, rows));
+    },
   };
 
   // The freshness rule of src/merge/fresh.ts without git: a PR's green CI is stale once a commit the default branch gained
@@ -184,19 +189,14 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
 
   world = simWorld(db, start, { core: timedCore });
   const w = world;
-  await coreSimDeps(w, { freshness });
+  const real = await coreSimDeps(w, { freshness, realMerge: true });
   // Pods take time to start.
   const ws = w.deps.session.workspace ?? w.pods.workspace;
   const lint = w.deps.gate.lint;
   const merge = w.deps.merge;
   w.deps = {
     ...w.deps,
-    // The merge mechanics' passes: which merges were direct and which landed with a batch.
-    merge: { ...merge, run: async (...a) => {
-      const pass = await merge.run(...a);
-      for (const e of pass.events) if (e.kind === "merge-started") direct.set(itemId(e.item), e.call.by === "job");
-      return pass;
-    } },
+    merge,
     session: { ...w.deps.session, workspace: { ...ws, workspaceFor: async (d, s, seed) => { await w.clock.sleep(o.workspaceMs ?? 45_000); return await ws.workspaceFor(d, s, seed); } } },
     gate: { ...w.deps.gate, lint: async (...a) => { await w.clock.sleep(o.buildMs ?? 90_000); return await lint(...a); } },
   };
@@ -339,6 +339,8 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
   const ends = await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "ended_at"]).where("ended_at", "is not", null));
   const taskEnds = new Map<ItemId, number[]>();
   for (const t of ends) { const id = itemId(t); taskEnds.set(id, [...(taskEnds.get(id) ?? []), Date.parse(t.ended_at!)]); }
+  // The merge mechanics' calls: which merges were direct and which landed with a batch.
+  for (const [id, by] of real?.calls ?? []) direct.set(id, by === "job");
   const directMin: { item: string; min: number }[] = [];
   let batchMerges = 0;
   for (const m of mergeWrites) {
@@ -384,7 +386,7 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
     turns: w.runners.turns() as Record<string, number>,
     podStarts: w.pods.starts(),
   };
-  return { report: r, metrics, world: w };
+  return { report: r, metrics, world: w, classes: await classFindings(w.state), unknownCalls: real?.unknown ?? new Map() };
 }
 
 /** The last `n` event lines of an item, oldest first: what a failure report shows. */
