@@ -82,7 +82,7 @@ export async function loadLatestIssueReview(db: Db, repo: string, number: number
   return r ? rowOf(r) : null;
 }
 
-/** The newest row of each issue of `keys` whose workflow is live. */
+/** The newest row of each issue of `keys` whose workflow is live. Serves the old core's history: it reads the frozen item_workflows. */
 export async function loadIssueReviewFacts(db: Db, keys: KeySource): Promise<Map<string, IssueReviewFact>> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.issue_reviews as r")

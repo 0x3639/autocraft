@@ -9,6 +9,8 @@ const UNTITLED = tk("Conversation");
 import { ENTRY_LABEL } from "../../commands/vocab.ts";
 import type { ChatKind, ChatMessageRow, ChatVia, ConversationRow, NewChatMessage, Ref } from "./types.ts";
 
+const GOAL_LABEL = { review: ENTRY_LABEL.review, merge: ENTRY_LABEL.merge, implement: ENTRY_LABEL.implement } as const;
+
 const keyOf = (repo: string, number: number): Ref => `${repo}#${number}`;
 
 const parse = (text: string | null): unknown => {
@@ -38,10 +40,10 @@ const messageOf = (r: MessageDbRow): ChatMessageRow => ({
   workflowEventId: num(r.workflow_event_id), turnId: num(r.turn_id), workflowId: num(r.workflow_id), githubCommentId: num(r.github_comment_id), at: r.at,
 });
 
-/** The title a new main conversation takes: the entry of the item's first workflow, or UNTITLED before it has one. */
+/** The title a new main conversation takes: the label of the item's goal, or UNTITLED while it has none. */
 const titleOf = (q: ReturnType<typeof queryDb>, repo: string, number: number) => {
-  const first = q.k.selectFrom("main.item_workflows as w").select(kx.caseOf("w.entry", Object.entries(ENTRY_LABEL)).as("title"))
-    .where("w.repo", "=", repo).where("w.number", "=", number).orderBy("w.id").limit(1);
+  const first = q.k.selectFrom("main.item_state as s").select(kx.caseOf("s.goal", Object.entries(GOAL_LABEL)).as("title"))
+    .where("s.repo", "=", repo).where("s.number", "=", number).limit(1);
   return q.k.fn.coalesce(first, kx.literal(UNTITLED));
 };
 

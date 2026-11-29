@@ -23,7 +23,7 @@ export async function loadRanks(db: Db, keys: KeySource): Promise<Map<RefKey, Ra
   return out;
 }
 
-/** Scores only; the weight from `item_workflows` is added by the caller. The `repos` form reads every ranked item of the repos and is `alone`. */
+/** Scores only; the weight from `item_state` is added by the caller. The `repos` form reads every ranked item of the repos and is `alone`. */
 export async function loadRankScores(db: Db, k: KeySource | { repos: string[] }): Promise<Map<RefKey, number>> {
   const out = new Map<RefKey, number>();
   const q = queryDb(db);

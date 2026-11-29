@@ -1,5 +1,5 @@
 // Item loaders (M01 mirror-a).
-// reads: workflow.item_workflows (listItems `inScope`, through the workflow fragment), control.tracked_repos (through control fragments)
+// reads: control.tracked_repos (through control fragments)
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";

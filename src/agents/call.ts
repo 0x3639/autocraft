@@ -239,9 +239,9 @@ export type PoolRoom = {
 /**
  * The change topics whose writes move the room: calls entering or leaving the queue, leases starting and ending, picks, Task Runners
  * appearing, leaving or changing readiness, slots or idle claims (src/data/runners/triggers.ts); runner users' settings, cool-offs,
- * credentials, roles and write permissions (remote-room); and the work people started or approved, for which a Manual only runner is room.
+ * credentials, roles and write permissions (remote-room); and the work people started or approved (the core's tables), for which a Manual only runner is room.
  */
-const ROOM_TOPICS = ["remote-queue", "remote-helpers", "remote-room", "workflows", "preapprovals"];
+const ROOM_TOPICS = ["remote-queue", "remote-helpers", "remote-room", "core"];
 /** The longest a waiting pool goes without reading the room again, should a change escape ROOM_TOPICS and roomRisesAt. */
 export const ROOM_REFRESH_MS = SEEN_EVERY_MS;
 
