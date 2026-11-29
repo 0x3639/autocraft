@@ -6,12 +6,12 @@
 // when it is the same, the scope sentence holds by construction and the push check runs no model; otherwise the push check
 // judges the resolution with the PR's changed hunks in front of it.
 import type { Db } from "../../db/index.ts";
-import { changedHunks, sameOwnDiff } from "../../review/own-diff.ts";
+import { changedHunks, sameOwnDiff } from "../review/own-diff.ts";
 import {
   SCOPE_SENTENCES,
   type GateInput, type GateProblem, type GateResult, type KindModule, type RunEnd, type SessionInput, type Task, type TaskRun,
 } from "../contract.ts";
-import { gate, gateDeps, headLease, mechanical } from "../gate.ts";
+import { changeContext, gate, gateDeps, lease, mechanical } from "../gate.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { defaultIdentity, harnessError, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, reportEnd, type MergeDeps, type MergeSide } from "./update.ts";
@@ -66,6 +66,7 @@ export const conflictKind: KindModule = {
   prompt: (input) => conflictPrompt(input, null),
   scopeSentence: () => SCOPE,
   end: (_task, report) => reportEnd(report),
+  run: (db, task, run, deps) => runConflict(db, task, run, { session: deps.session, gate: deps.gate }),
 };
 
 /** What a conflict task needs: the item session's seams, and the harness merge's (gate seams, source, identity). */
@@ -115,7 +116,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     // The session's change against the seed, made into the merge commit: the resolved tree with parents head and default head.
     async readChange(d, ws, base, message) {
       const change = await w.readChange(d, ws, base, message);
-      if (!change) return null;
+      if (!change || "unusable" in change) return change;
       const tree = (await s.git.must(["rev-parse", `${change.commit}^{tree}`])).trim();
       const commit = await s.git.commitMerge(tree, [s.head, s.defaultHead], `${mergeTitle(s)}\n\n${message.trim()}\n`, await identity(d, task.item.repo));
       return { commit, diff: change.diff };
@@ -125,8 +126,9 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   const gateOf = async (d: Db, input: GateInput): Promise<GateResult> => {
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
-      const lease = await headLease(d, input);
-      return { pass: false, step: lease.length ? "lease" : "mechanical", problems: [...lease, ...mechanical(input), ...markers] };
+      const held = await lease(d, input);
+      const ctx = await changeContext(await gd.tree(input), input);
+      return { pass: false, step: held.length ? "lease" : "mechanical", problems: [...held, ...mechanical(input, ctx), ...markers] };
     }
     const after = await s.git.diffText(s.defaultHead, input.commit);
     if (sameOwnDiff(before, after)) {

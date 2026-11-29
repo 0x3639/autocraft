@@ -111,6 +111,7 @@ export const updateKind: KindModule = {
   prompt: () => { throw new Error("an update task runs no model"); },
   scopeSentence: () => null,
   end: (_task, report) => reportEnd(report),
+  run: (db, task, run, deps) => runUpdate(db, task, run, { gate: deps.gate }),
 };
 
 /**

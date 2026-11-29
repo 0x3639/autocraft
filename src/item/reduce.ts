@@ -11,7 +11,7 @@ import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { headAccepted, loadFacts } from "./facts.ts";
 import { next } from "./next.ts";
-import { applyCommands, seenHeadOf } from "../commands/apply.ts";
+import { applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -219,14 +219,14 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       break;
     }
     case "command": {
-      const applied = fns.applyCommands(row, event.commands, event.by, { question: f?.question ?? null, head: headOf(f), seenHead: f?.kind === "pr" ? seenHeadOf(event) : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
+      const applied = fns.applyCommands(row, event.commands, event.by, { question: f?.question ?? null, head: headOf(f), seenHead: f?.kind === "pr" ? event.head ?? null : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
       return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`);
     }
     case "answer": {
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)` };
-      const applied = fns.applyCommands(row, event.commands, event.by, { question: q, head: headOf(f), seenHead: f?.kind === "pr" ? seenHeadOf(event) : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
+      const applied = fns.applyCommands(row, event.commands, event.by, { question: q, head: headOf(f), seenHead: f?.kind === "pr" ? event.head ?? null : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
       return commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`);
     }
     case "run-ended": {

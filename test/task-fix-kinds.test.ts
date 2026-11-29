@@ -23,7 +23,7 @@ const PARTS: Part[] = [
 /** The reducer over an in-memory item: next() starts `kind` with `trigger` at HEAD for as long as the test says the trigger holds. */
 function world(kind: Task["kind"], trigger: TaskTrigger) {
   const row: ItemRow = {
-    item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: null, acceptedHead: HEAD, weight: 5,
+    item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: null, acceptedHead: HEAD, seenHead: null, weight: 5,
     parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null,
     wait: null, parked: null, prNumber: null, redMain: null, version: 0, updatedAt: T0,
   };

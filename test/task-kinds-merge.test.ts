@@ -12,6 +12,7 @@ import type { GateInput, SessionReport, Task, TaskRun } from "../src/task/contra
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { runConflict } from "../src/task/kinds/conflict.ts";
+import type { TreeReader } from "../src/task/protected.ts";
 import { runUpdate, type MergeSide } from "../src/task/kinds/update.ts";
 import { testDatabase } from "./test-db.ts";
 
@@ -43,8 +44,9 @@ const run: TaskRun = {
   endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null,
 };
 
-function gateSeams(checked: GateInput[], pushed: GateInput[]): GateDeps {
+function gateSeams(checked: GateInput[], pushed: GateInput[], tree: TreeReader): GateDeps {
   return {
+    tree: async () => tree,
     lint: async () => [],
     pushCheck: async (i) => { checked.push(i); return []; },
     push: async (i) => { pushed.push(i); return { ok: true, head: i.commit }; },
@@ -60,7 +62,7 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     const r = await repo(root);
     await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(r.clean);
     const checked: GateInput[] = [], pushed: GateInput[] = [];
-    const deps = { gate: gateSeams(checked, pushed), recordGate: async () => {}, identity: async () => who };
+    const deps = { gate: gateSeams(checked, pushed, r.git), recordGate: async () => {}, identity: async () => who };
 
     const end = await runUpdate(db, task("update", r.clean), run, { ...deps, source: async () => r.side(r.clean) });
     assert.equal(end.end === "outcome" && end.outcome, "pushed");
@@ -111,7 +113,7 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
     };
     const checked: GateInput[] = [], pushed: GateInput[] = [];
     const end = await runConflict(db, task("conflict", r.conflicting), run, {
-      session, gate: gateSeams(checked, pushed), identity: async () => who, source: async () => r.side(r.conflicting),
+      session, gate: gateSeams(checked, pushed, r.git), identity: async () => who, source: async () => r.side(r.conflicting),
     });
 
     assert.equal(seeds[0]!.at, "merge-commit");

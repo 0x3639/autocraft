@@ -11,7 +11,7 @@ import { InfraError } from "../../effects/infra.ts";
 import { exec, fixupDir, Git } from "../../fixup/git.ts";
 import { t } from "../../i18n/index.ts";
 import { ownedBy, ownerOf, slugOf } from "../../owners.ts";
-import { gh } from "../../review/diff.ts";
+import { gh } from "../review/diff.ts";
 import { parseBranch, parsePrRef, type PrRef } from "./repin-manifest.ts";
 
 /** The preset's fixed instruction (design 7.1); the harness adds the commit it found. */

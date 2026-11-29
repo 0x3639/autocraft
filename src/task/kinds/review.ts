@@ -2,7 +2,7 @@
 // blocking ones of an item approved for merge are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { REVIEW_SCOPES, type FailedEnd, type Finding, type KindModule, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult } from "../contract.ts";
+import { REVIEW_SCOPES, type FailedEnd, type Finding, type KindModule, type ReviewScope, type RunEnd, type SessionReport, type Task, type TaskResult } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
@@ -10,7 +10,7 @@ import { t } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
 import { reviewPrompt } from "../review/prompts.ts";
-import { reviewContext, type KindContext } from "../review/context.ts";
+import { reviewContext } from "../review/context.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
@@ -159,13 +159,10 @@ export function reviewEnd(task: Task, report: SessionReport): RunEnd {
   return { end: "outcome", outcome: "replied", result };
 }
 
-/** The input as the session gives it with the kind's own context (contract request T2.3: `SessionInput.context`). */
-type ReviewInput = SessionInput & { context?: KindContext | null };
-
 export const reviewKind: KindModule & { context: typeof reviewContext } = {
   kind: "review",
   seed: (task) => (scopeOf(task) === "issue" ? { at: "default-head", ref: null } : { at: "head", ref: task.headAtStart }),
-  prompt: (input: ReviewInput) => reviewPrompt(scopeOf(input.task), input, input.context?.text ?? null),
+  prompt: (input) => reviewPrompt(scopeOf(input.task), input, input.context?.text ?? null),
   scopeSentence: () => null,
   end: reviewEnd,
   context: reviewContext,

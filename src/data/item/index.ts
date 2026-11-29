@@ -30,7 +30,7 @@ type StateDbRow = {
   repo: string; number: number | string; kind: string; state: string; goal: string | null; full_review: number | string;
   started_by: string | null; started_at: string | null; started_via: string | null;
   approved_by: string | null; approved_at: string | null; approved_via: string | null;
-  accepted_head: string | null; weight: number | string; parts: string;
+  accepted_head: string | null; seen_head: string | null; weight: number | string; parts: string;
   author_ask_by: string | null; author_ask_at: string | null; author_ask_via: string | null; author_ask_text: string | null;
   requests: string; merge_head: string | null; merge_mode: string | null; merge_queued_at: string | null;
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null;
@@ -60,6 +60,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     started: by(r.started_by, r.started_at, r.started_via),
     approved: by(r.approved_by, r.approved_at, r.approved_via),
     acceptedHead: r.accepted_head,
+    seenHead: r.seen_head,
     weight: Number(r.weight),
     parts: parse<Part[]>(r.parts, []),
     authorAsk: askBy === null ? null : { by: askBy, at: r.author_ask_at as string, ...(r.author_ask_text === null ? {} : { text: r.author_ask_text }) },
@@ -84,7 +85,7 @@ function stateCols(row: ItemRow) {
     kind: row.kind, state: row.state, goal: row.goal, full_review: row.fullReview ? 1 : 0,
     started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null,
     approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null,
-    accepted_head: row.acceptedHead, weight: row.weight, parts: json(row.parts),
+    accepted_head: row.acceptedHead, seen_head: row.seenHead, weight: row.weight, parts: json(row.parts),
     author_ask_by: row.authorAsk?.by.login ?? null, author_ask_at: row.authorAsk?.at ?? null, author_ask_via: row.authorAsk?.by.via ?? null,
     author_ask_text: row.authorAsk?.text ?? null,
     requests: json(row.requests),

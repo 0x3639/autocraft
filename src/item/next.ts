@@ -3,7 +3,7 @@
 import {
   AUTO_RULE, INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
   type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause,
-  type PausedWait, type PrFacts, type Question, type ReviewFacts, type Tries, type Wait, type WaitKind,
+  type PausedWait, type PrFacts, type Question, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
   HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
@@ -141,7 +141,7 @@ export function nextPr(f: PrFacts): Next {
       // Whether the failures are new is unknown while a log is unread (design 4.3).
       if (ci.noNewFailures === "unknown" && !targetsFail) return githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet");
       // 18
-      return start(f, "ci-fix", null, { failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id) }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
+      return start(f, "ci-fix", null, { failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id), ...(f.redMain ? { redMain: true as const } : {}) }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
     }
   }
   // CI is green, or red with no new failures. A rule only a person can satisfy refuses a batched merge as well as a direct
@@ -203,7 +203,7 @@ export function nextIssue(f: IssueFacts): Next {
   // The PR merged and GitHub left the issue open: close it, and wait for the mirror to say so. Once the close failed for
   // good the item waits on GitHub with the reason and sends nothing again; it ends when the issue is closed.
   if (pr.state === "merged") {
-    const refused = closeRefusedOf(f);
+    const refused = f.closeRefused;
     if (refused) return githubWait(f, { what: "refused", reason: refused.reason }, `GitHub refused to close the issue after #${pr.number} merged`);
     const close: Effect = { item: f.item, as: runsAs(f.row), key: implementedCloseKey(f.item, pr.number), kind: "close", reason: "completed", comment: `Implemented in #${pr.number}.` };
     return wait(githubHold(f, { what: "mirror", reason: `Closing after #${pr.number} merged` }), [close], `Implementation PR #${pr.number} merged`);
@@ -228,11 +228,6 @@ export function implementedCloseKey(item: ItemKey, pr: number): string {
   return `close:${itemId(item)}:implemented:${pr}`;
 }
 
-/** The close effect after the implementation PR merged failed past its last retry (contract-requests.md: `IssueFacts.closeRefused`). */
-export type CloseRefused = { at: string; reason: string };
-function closeRefusedOf(f: IssueFacts): CloseRefused | null {
-  return (f as IssueFacts & { closeRefused?: CloseRefused | null }).closeRefused ?? null;
-}
 
 // ---- holds ---------------------------------------------------------------------------------------------------------------
 

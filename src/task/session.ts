@@ -169,18 +169,23 @@ async function earlierNote(db: Db, task: Task, session: ItemSession, run: TaskRu
 }
 
 /** The inputs the harness places for a task (design 3.1), with the files written into the pod: CI logs and the PR diff. */
-export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps> }): Promise<{ input: SessionInput; files: InputFile[] }> {
+export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule }): Promise<{ input: SessionInput; files: InputFile[] }> {
   const d: InputDeps = { ...inputDeps, ...o.inputs };
   const isPr = task.headAtStart !== null && task.kind !== "implement";
+  // The kind's own diff (a delta's, what a merge landed) takes the place of the PR's diff when it gives one.
+  const context = o.kind?.context ? await o.kind.context(db, task) : null;
+  const ownDiff = context !== null && context.diff !== undefined;
   const [item, parts, question, diff, logs, ownerStatements, earlier] = await Promise.all([
-    d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item), isPr ? d.prDiff(db, task) : Promise.resolve(null),
+    d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
+    ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? d.prDiff(db, task) : Promise.resolve(null),
     d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run),
   ]);
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
+  if (context) files.push(...context.files);
   const input: SessionInput = {
     task, item, diff, ciLogs: logs.map((l, i) => ({ check: l.check, path: files[i]!.path })), instruction: task.instruction ?? "",
-    parts, ownerStatements, earlier, question,
+    parts, ownerStatements, earlier, question, context,
   };
   return { input, files };
 }
@@ -283,13 +288,18 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   const form: SessionForm = task.pushes ? "push" : "read-only";
   let session: ItemSession | null = null, ws: WorkspaceRef | null = null;
   try {
+    if (kind.prepare) {
+      const p = await kind.prepare(db, task);
+      if ("end" in p) return p.end;
+      task = p.task;
+    }
     const seed = await seedOf(db, task, kind, d);
     if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed, mergeOf, record, now, stopIfEnded });
     session = await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
     ws = await w.workspaceFor(db, session, seed);
     await noteRun(db, run.id, { workspaceId: ws.id });
-    const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs });
+    const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
     await w.placeInputs(db, ws, input, files);
     const quiet = task.pushes && await d.quiet(db, task.item);
     const prompt = [kind.prompt(input), dependencyNote(ws.dependencies)].filter((x) => x !== null).join("\n\n");
@@ -357,7 +367,8 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     await c.stopIfEnded();
     const g = await c.gateOf(db, input);
     await c.record(db, run.id, { at: c.now(), turn: n, result: g });
-    if (g.pass) return { ...end, pushedHead: g.head };
+    // A push that opened a PR (an implementation's own branch) names it on the result, so the issue moves to it.
+    if (g.pass) return { ...end, pushedHead: g.head, ...(g.pr !== undefined && end.end === "outcome" && { result: { ...end.result, openedPr: g.pr } }) };
     if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
     if (g.step === "lease" || g.step === "push") {
       await c.stopIfEnded();

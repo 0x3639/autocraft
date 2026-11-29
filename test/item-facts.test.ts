@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import { ciSummary, ownEdges, reachedByOwn, reviewFacts, workflowsSinceSeen } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
 import { storedCheck } from "../src/review/checks.ts";
-import type { OwnDiffReader } from "../src/review/round-diff.ts";
+import type { OwnDiffReader } from "../src/task/review/own-diffs.ts";
 import type { ItemRow, PrFacts } from "../src/item/contract.ts";
 import type { Task } from "../src/task/contract.ts";
 
 const row = (o: Partial<ItemRow> = {}): ItemRow => ({
   item: { repo: "app", number: 1 }, kind: "pr", state: "waiting", goal: "merge", fullReview: true, started: { login: "mira", at: "2026-11-29T01:00:00Z", via: "github" },
-  approved: { login: "mira", at: "2026-11-29T01:00:00Z", via: "github" }, acceptedHead: "a", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null,
+  approved: { login: "mira", at: "2026-11-29T01:00:00Z", via: "github" }, acceptedHead: "a", seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null,
   mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: "2026-11-29T01:00:00Z", ...o,
 });
 const task = (id: number, o: Partial<Task>): Task => ({

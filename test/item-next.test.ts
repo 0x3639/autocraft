@@ -13,7 +13,7 @@ const MIRA = { login: "mira", at: "2026-11-29T09:00:00.000Z", via: "github" as c
 function row(over: Partial<ItemRow> = {}): ItemRow {
   return {
     item: { repo: REPO, number: 7 }, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null,
-    acceptedHead: "aaa1111", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
+    acceptedHead: "aaa1111", seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
     mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: NOW, ...over,
   };
 }
@@ -40,7 +40,7 @@ function issue(over: Partial<IssueFacts> = {}): IssueFacts {
     question: null, live: { pushing: null, readOnly: [] }, tries: {}, runner: { review: ready, implement: ready }, ownRunners: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "fff0000" },
-    reviewDone: false, review: null, implementationPr: null,
+    reviewDone: false, review: null, implementationPr: null, closeRefused: null,
   };
   return { ...base, ...over };
 }

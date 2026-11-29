@@ -123,6 +123,7 @@ export const doKind: KindModule = {
   // The push check judges a do push against the maintainer's instructions (design 3.3).
   scopeSentence: (task) => (readOnly(task) ? null : task.instruction),
   end,
+  prepare: (db, task) => prepareDo(db, task),
 };
 
 /** What a do task needs before its run: the task to run (an autorepin's instruction made exact), or the run's end. */

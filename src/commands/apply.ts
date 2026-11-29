@@ -37,10 +37,7 @@ export type ApplyContext = {
   author?: string | null;
 };
 
-/**
- * The head the person saw, which a request and its command or answer event carry as `head` (contract request T1.8: `Request.head`,
- * `CommandEvent.head`, `AnswerEvent.head`). Null when the surface did not give one.
- */
+/** The head the person saw (`head` of a request, a command or an answer event); null when the surface did not give one. */
 export function seenHeadOf(x: object): string | null {
   const head = (x as { head?: unknown }).head;
   return typeof head === "string" && head ? head : null;
@@ -140,6 +137,9 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   const who = { login: by.login };
 
   const list = expandAnswer(commands, o.question);
+  // The head a person's start, answer or `do` was written at; check 14 approves fork runs only there.
+  const seen = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
+  if (seen && ((o.question && answersQuestion(commands)) || list.some((c) => c.word === "do"))) r.seenHead = seen;
   if (o.question && answersQuestion(commands)) lines.push(t("Answered by {login}.", who));
   if (!o.question && row.parked && commands.some((c) => c.word === "yes")) list.unshift({ word: "resume" });
 
@@ -154,6 +154,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
     r.parked = null;
     const accepted = o.seenHead ?? o.head;
     if (accepted) r.acceptedHead = accepted;
+    if (seen) r.seenHead = seen;
   };
   let pushingPlaced = false;
   const placePushing = (spec: TaskSpec, what: string): void => {

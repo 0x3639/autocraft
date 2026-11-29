@@ -6,7 +6,7 @@ import { ciFixText } from "./prompt-text.ts";
 import { pushingEnd } from "./report.ts";
 
 /** Whether the task fixes the default branch's failures on its red-main PR (the trigger's `redMain`, set by next() 18). */
-const onRedMain = (task: Task): boolean => (task.trigger as { redMain?: boolean }).redMain === true;
+const onRedMain = (task: Task): boolean => task.trigger.redMain === true;
 
 export const ciFixKind: KindModule = {
   kind: "ci-fix",

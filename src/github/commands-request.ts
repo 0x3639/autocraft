@@ -16,6 +16,8 @@ export type CommentRequest = {
   names: readonly string[];
   /** The commenter's write access to the repo, read from GitHub through the app just now. */
   canWrite: boolean;
+  /** The pull request's head the comment was written at. */
+  head?: string;
   now?: () => string;
 };
 
@@ -28,6 +30,7 @@ export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: bool
     text: o.text,
     via: "github",
     replyTo: `comment:${o.commentId}`,
+    ...(o.head ? { head: o.head } : {}),
   }, { canWrite: async (repo) => repo === o.repo && o.canWrite, slug: o.names, ...(o.now ? { now: o.now } : {}) });
   switch (res.kind) {
     case "applied": return { ok: res.items.some((i) => i.ok), line: res.items.map((i) => i.line).join(" ") };

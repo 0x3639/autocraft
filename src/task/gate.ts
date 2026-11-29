@@ -23,7 +23,7 @@ export type GateDeps = {
   /** One read-only model call judging the diff against the scope sentence. */
   pushCheck(input: GateInput): Promise<GateProblem[]>;
   /** The push with the head lease, recorded in own_pushes. */
-  push(input: GateInput): Promise<{ ok: true; head: string } | { ok: false; detail: string }>;
+  push(input: GateInput): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string }>;
   /** The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none. */
   licences(input: GateInput, crates: string[]): Promise<Map<string, string | null>>;
 };
@@ -78,7 +78,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     step = "push";
     const pushed = await deps.push(input);
     if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };
-    return { pass: true, head: pushed.head, steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
+    return { pass: true, head: pushed.head, ...(pushed.pr !== undefined && { pr: pushed.pr }), steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
   } catch (e) {
     const layer = infraLayerOf(e);
     if (layer === null) throw e;
@@ -129,9 +129,8 @@ export async function headLease(db: Db, input: GateInput): Promise<GateProblem[]
   return [];
 }
 
-/** The item conditions a push needs. contract-requests.md (T1.6) adds these codes to GateProblemCode. */
-type ItemLeaseCode = "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
-const leaseCode = (c: ItemLeaseCode): GateProblemCode => c as string as GateProblemCode;
+/** The item conditions a push needs. */
+type ItemLeaseCode = Extract<GateProblemCode, "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted">;
 
 /**
  * The item: the task is still running (a hold, a reopen or a replacing command cancels it), the item is neither parked nor
@@ -144,7 +143,7 @@ export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]
   const { task } = input;
   const ref = `${task.item.repo}#${task.item.number}`;
   const out: GateProblem[] = [];
-  const add = (code: ItemLeaseCode, detail: string) => out.push(problem("lease", leaseCode(code), detail));
+  const add = (code: ItemLeaseCode, detail: string) => out.push(problem("lease", code, detail));
   const now = await loadTask(db, task.id);
   if (now?.state !== "running") add("task-ended", now ? `task ${task.id} is ${now.state}` : `task ${task.id} is gone`);
   const row = await loadItemRow(db, task.item);

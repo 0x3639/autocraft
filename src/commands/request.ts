@@ -19,7 +19,7 @@ import { reduceItem } from "../item/reduce.ts";
 import { view } from "../item/view.ts";
 import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type Part, type Question, type Reduced, type View } from "../item/contract.ts";
 import type { CommandPart, ItemRef, Parsed } from "./parsed.ts";
-import { answersQuestion, applicable, applyCommands, seenHeadOf } from "./apply.ts";
+import { answersQuestion, applicable, applyCommands } from "./apply.ts";
 import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { askedQuestion, parse, withoutMention } from "./parse.ts";
 import { readCommandWith, readingRuns, READ_BACKGROUND_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
@@ -262,7 +262,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   if (!await s.enabled(db)) return refused("core-off", t("AutoCraft's new core is not switched on yet."));
   const login = req.actor.login;
   if (!login) return refused("not-signed-in", t("Sign in to AutoCraft to send commands."));
-  const now = o.now?.() ?? new Date().toISOString();
+  const now = req.at ?? o.now?.() ?? new Date().toISOString();
   const by: By = { login, at: now, via: req.via };
 
   // The items: a list in the text, else the selected rows, else the item the text was written on.
@@ -306,7 +306,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
     const question = facts.question?.state === "open" ? facts.question : null;
     const head = facts.kind === "pr" ? facts.github.head : null;
     // The head the person saw is the one a start accepts; without the surface's, the head when the request arrived.
-    const seen = facts.kind === "pr" ? seenHeadOf(req) ?? head : null;
+    const seen = facts.kind === "pr" ? req.head ?? head : null;
     const applied = applyCommands(row, reading.commands, by, { question, head, seenHead: seen, live: facts.live, author: facts.github.author });
     const base = { item: key, at: now, ...(eventKey ? { key: eventKey } : {}), ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands };
     await s.reduce(db, question && answersQuestion(reading.commands) ? { ...base, kind: "answer", questionId: question.id } : { ...base, kind: "command" });

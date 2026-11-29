@@ -2,7 +2,7 @@
 // gained and lost since the accepted head, so a merge of the default branch shows only where it touched the PR's own lines;
 // for a post-merge review, what the merge landed in place of the PR's diff at a head.
 import type { Db } from "../../db/index.ts";
-import type { Task } from "../contract.ts";
+import type { KindContext, Task } from "../contract.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { ghMerged, splitDiff, type MergedFetcher } from "./diff.ts";
@@ -10,11 +10,7 @@ import { changedHunks } from "./own-diff.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
 import { DELTA_PATH } from "./prompts.ts";
 
-/**
- * A kind's own inputs: `text` for its prompt, `files` placed below /work/inputs, and `diff`, when set, in place of the PR's diff
- * at the task's head (null: no diff).
- */
-export type KindContext = { text: string | null; files: { path: string; text: string }[]; diff?: string | null };
+export type { KindContext } from "../contract.ts";
 
 export type ReviewContextDeps = {
   ownDiffs: OwnDiffReader;

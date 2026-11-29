@@ -165,7 +165,8 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
   try {
     const g = deps?.gate ?? realGateDeps;
     const session: SessionDeps = { gate: (d, input) => gate(d, input, g), ...(deps?.session ?? realSessionDeps), now: deps?.session?.now ?? clock };
-    end = await runTask(db, task, run, deps?.kinds?.[task.kind] ?? KINDS[task.kind], session);
+    const kind = deps?.kinds?.[task.kind] ?? KINDS[task.kind];
+    end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
     // runTask ends every failure itself, except a stop of its job (StoppedError) and a fault before it ran.
     end = { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${e.message}` : e instanceof Error ? e.message : String(e) };
