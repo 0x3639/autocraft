@@ -8,16 +8,16 @@ import { joinSegments, segments } from "../src/prompts/locks.ts";
 import { editedBody } from "../web/src/lib/prompt-segments.ts";
 
 test("an edit of editable text saves; a draft or a change of a locked block is refused", () => {
-  const segs = segments(codeBody("review.opus"))!;
+  const segs = segments(codeBody("fixup.patch"))!;
   const editable = segs.findIndex((s) => !s.locked && s.text.trim());
   const lockedAt = segs.findIndex((s) => s.locked);
   assert.ok(editable >= 0 && lockedAt >= 0);
 
   const body = editedBody(segs, { [editable]: `${segs[editable]!.text}\nPrefer small, focused fixes.\n` });
   assert.ok(body);
-  assert.deepEqual(checkEdit("review.opus", BASE_SCOPE, body, "prefer small fixes", null), []);
+  assert.deepEqual(checkEdit("fixup.patch", BASE_SCOPE, body, "prefer small fixes", null), []);
 
   assert.equal(editedBody(segs, { [lockedAt]: "anything" }), null);
   const altered = joinSegments(segs.map((s, i) => (i === lockedAt ? { ...s, text: `${s.text} ` } : s)));
-  assert.ok(checkEdit("review.opus", BASE_SCOPE, altered, "a change", null).some((p) => p.where.startsWith("locked block")));
+  assert.ok(checkEdit("fixup.patch", BASE_SCOPE, altered, "a change", null).some((p) => p.where.startsWith("locked block")));
 });

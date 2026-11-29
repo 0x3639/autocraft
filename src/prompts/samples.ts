@@ -3,7 +3,6 @@ import type { Item } from "../classify/parse.ts";
 import type { ConflictPr, FixupPr } from "../legacy/fixup/patch.ts";
 import type { CompareIssues, ComparePrs } from "../dupes/group.ts";
 import type { DupePair } from "../dupes/pair.ts";
-import type { OpusPr } from "../review/opus-parse.ts";
 
 export const SAMPLE_ITEMS: Item[] = [
   {
@@ -49,14 +48,6 @@ export const SAMPLE_DUPE_PAIRS: DupePair[] = [{
   b: { number: 1301, kind: "issue", state: "OPEN", title: "App quits on a 16-bit PNG that has transparency", body: "Any 16-bit RGBA PNG makes the app quit right after the file dialog." },
 }];
 
-export const SAMPLE_OPUS_PRS: OpusPr[] = [{
-  ref: "photocraft#1287", repo_dir: "/repo", title: SAMPLE_ITEMS[0]!.title, body: SAMPLE_ITEMS[0]!.body,
-  author_association: "CONTRIBUTOR", size: "S", lines_changed: 46, ci: "success", mergeable: "MERGEABLE",
-  files: ["crates/codecs/src/png.rs"], tests_omitted: ["crates/codecs/tests/png16.rs", "crates/codecs/tests/data/rgba16.png"], lockfiles_omitted: [],
-  mode: "full", earlier_opus: null,
-  diff: PNG_DIFF,
-}];
-
 export const SAMPLE_COMPARE_PRS: ComparePrs[] = [{
   ref: "photocraft#1287+1296+1301",
   prs: [
@@ -75,5 +66,3 @@ export const SAMPLE_COMPARE_ISSUES: CompareIssues[] = [{
   ],
 }];
 
-/** The review.opus sample as the independent pre-merge review gets it: full diff, no earlier review, no discussion. */
-export const SAMPLE_PREMERGE_PRS: OpusPr[] = SAMPLE_OPUS_PRS.map(({ discussion: _d, unapplied_fixes: _u, ...p }) => ({ ...p, mode: "full" as const, earlier_opus: null }));

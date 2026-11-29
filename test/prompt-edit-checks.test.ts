@@ -37,7 +37,7 @@ const rows = async () => await db.all(db.k.selectFrom("prompt_revisions").select
 const audits = async () => (await db.all(db.k.selectFrom("audit").select(["action", "target"]).where("action", "like", "prompt-%"))).length;
 
 test("saves are checked, rolled back and switched to the release, with their audit rows", async () => {
-  const id = "review.opus";
+  const id = "fixup.patch";
   const code = codeBody(id);
   const by = "maintainer";
   const add = (text: string, at = 0): string => `${code.slice(0, at)}${text}${code.slice(at)}`;

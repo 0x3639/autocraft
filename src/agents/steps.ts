@@ -10,21 +10,14 @@ import { renderAreaJev, renderClassifyJev, renderReferenceJev, type ClassifyExtr
 import type { ReferenceLintInput } from "../replylint.ts";
 import type { ClaudeStep, JevStep, TieredStep } from "./step.ts";
 import { parseRefereeReply, type Referee } from "../classify/parse.ts";
-import { lintOpusReply, parseOpusReply, publicTexts as opusTexts, rawReason, type OpusPr, type OpusReview } from "../review/opus-parse.ts";
-import { lintPremerge, parsePremerge, premergeTexts, type PremergeReview } from "../premerge/parse.ts";
-import { lintReply, parseFindings, publicTexts as postmergeTexts, type Finding, type PostmergePr } from "../postmerge/parse.ts";
 import { lintEvalReply, parseEvalReply, type EvalFinding, type EvalInput } from "../eval/prompt.ts";
-import { lintIssueReview, parseIssueReview, type IssueReview, type IssueReviewInput } from "../issuereview/prompt.ts";
-import { commentTexts, parseReply, type Parsed as ConversationReply } from "../conversations/cards.ts";
-import type { ConversationInput } from "../conversations/types.ts";
 import { parseCompareReply, parsePlanReply, parseScreenshotReply, type CompareParsed, type Parsed as PlanReply, type ScreenshotParsed } from "../security/plan.ts";
 import type { ScreenshotConfigBody } from "../security/screenshot-config.ts";
 import type { Crate } from "../security/types.ts";
 import type { ScreenshotCompareInput, ScreenshotPlanInput, VerifyPlanInput } from "../security/types.ts";
-import { referenceProblems, statementProblems, type SemanticDeps } from "../reference-lint.ts";
+import { referenceProblems, type SemanticDeps } from "../reference-lint.ts";
 import { dropTexts } from "../replylint.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
-import type { Db } from "../db/index.ts";
 
 /** The part of `xs` whose key is in `missing`, or undefined when none is: the `rest` of a batch parse. */
 export function leftOf<T>(xs: T[], key: (x: T) => string, missing: string[]): T[] | undefined {
@@ -183,49 +176,6 @@ export const REFERENCE_HAIKU: ClaudeStep<ReferenceLintInput[], boolean> = {
 /** What the reference lint of a public-text reply needs: the repo's reference folder (absent: no check) and the semantic check. */
 export type ReferenceCtx = { dir: string | undefined; semantic: SemanticDeps | undefined };
 
-// A reply that is not valid is lint-free: it keeps the whole-call retry. Problems of a valid one go back to the model as one fix turn.
-// Whatever the lint still finds after it is left out (reference text) or cut to its first sentence (long summary or why); the call is never repeated for it.
-export type OpusValue = { review: OpusReview; text: string };
-export const REVIEW_OPUS: ClaudeStep<OpusPr, OpusValue, ReferenceCtx> = {
-  provider: "claude", id: "review.opus",
-  toPrompt: (x) => [x], size: () => 1,
-  lint: { fields: ["summary", "why", "public texts", "claims", "fixes", "doubts", "decision"], make: (x, c) => async (text, stage) => {
-    const own = lintOpusReply(text, x.ref, x.unapplied_fixes, x.body, x.workflow === true);
-    if (own === null) return null;
-    // The review's public text and fixes reach GitHub without a person reading them: they may not carry the owner statements it was shown.
-    const texts = opusTexts(text), stated = statementProblems(texts, x.statements);
-    return [...own, ...stated, ...await referenceProblems(texts, c.dir, c.semantic, { stage, otherProblems: own.length + stated.length })];
-  } },
-  parse: async (text, x, ctx) => {
-    const review = parseOpusReply(text, x.ref, true, dropTexts(ctx.problems), false, x.statements, x.body, x.files);
-    return review === null ? null : { value: { review, text } };
-  },
-};
-export { rawReason };
-
-export const PREMERGE_OPUS: ClaudeStep<OpusPr & { ref: string }, PremergeReview, ReferenceCtx> = {
-  provider: "claude", id: "premerge.opus",
-  toPrompt: (x) => [x], size: () => 1,
-  lint: { fields: ["findings", "claims", "doubts", "decision"], make: (x, c) => async (text, stage) => {
-    const own = lintPremerge(text, x.ref, x.body);
-    if (own === null) return null;
-    // Findings and their fixes become fix-up fixes and claims, which reach GitHub: no owner statement it was shown may be in them.
-    const texts = premergeTexts(text, x.ref), stated = statementProblems(texts, x.statements);
-    return [...own, ...stated, ...await referenceProblems(texts, c.dir, c.semantic, { stage, otherProblems: own.length + stated.length })];
-  } },
-  parse: async (text, x, ctx) => { const r = parsePremerge(text, x.ref, dropTexts(ctx.problems), x.statements, x.body, x.files); return r === null ? null : { value: r }; },
-};
-
-export const POSTMERGE_OPUS: ClaudeStep<PostmergePr, Finding[], ReferenceCtx> = {
-  provider: "claude", id: "postmerge.opus",
-  toPrompt: (x) => [x], size: () => 1,
-  lint: { fields: ["findings", "claims"], make: (_x, c) => async (text, stage) => {
-    const own = lintReply(text);
-    return own === null ? null : [...own, ...await referenceProblems(postmergeTexts(text), c.dir, c.semantic, { stage, otherProblems: own.length })];
-  } },
-  parse: async (text, _x, ctx) => { const r = parseFindings(text, dropTexts(ctx.problems)); return r === null ? null : { value: r }; },
-};
-
 /** The self-evaluation's investigation of one candidate group: evidence without path:line goes back as one fix turn. */
 export const EVAL_INVESTIGATE: ClaudeStep<EvalInput, EvalFinding> = {
   provider: "claude", id: "eval.investigate",
@@ -233,25 +183,6 @@ export const EVAL_INVESTIGATE: ClaudeStep<EvalInput, EvalFinding> = {
   lint: { fields: ["evidence"], make: () => (text) => lintEvalReply(text) },
   parse: async (text) => { const r = parseEvalReply(text); return r === null ? null : { value: r }; },
 };
-
-/** The review of one issue a maintainer started: a claim without path:line goes back as one fix turn. */
-export const ISSUE_REVIEW: ClaudeStep<IssueReviewInput, IssueReview> = {
-  provider: "claude", id: "review.issue",
-  toPrompt: (x) => [x], size: () => 1,
-  lint: { fields: ["claims"], make: () => (text) => lintIssueReview(text) },
-  parse: async (text) => { const r = parseIssueReview(text); return r === null ? null : { value: r }; },
-};
-
-/** Comment cards are public text: a reference mention or quote goes back to the model as one fix turn. A reply without text is not linted and keeps the whole-call retry. */
-export type ConversationCtx = ReferenceCtx & { db: Db; repo: string; n: number };
-export const CONVERSATION: ClaudeStep<ConversationInput, ConversationReply, ConversationCtx> = {
-  provider: "claude", id: "conversation.turn",
-  toPrompt: (x) => [x], size: () => 1,
-  lint: { fields: ["cards[].text", "cards[].steps[].body", "cards[].steps[].title"], make: (_x, c) => async (text, stage) => (await parseReply(c.db, c.repo, c.n, text) ? referenceProblems(commentTexts(text), c.dir, c.semantic, { stage }) : null) },
-  parse: async (text, _x, ctx, c) => { const r = await parseReply(c.db, c.repo, c.n, text, dropTexts(ctx.problems)); return r === null ? null : { value: r }; },
-};
-/** The same step for a question asked on Discord: its call runs in Interactive slots (src/remote/interactive-slots.ts). */
-export const CONVERSATION_INTERACTIVE: ClaudeStep<ConversationInput, ConversationReply, ConversationCtx> = { ...CONVERSATION, id: "interactive.conversation-turn" };
 
 /** The plan reply as parsed, valid or not: an invalid plan is asked for again (the last reading stands after the last attempt). */
 export type PlanCtx = { ref: string; crates: Crate[]; label: string | null; ci: boolean };

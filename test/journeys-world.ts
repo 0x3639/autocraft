@@ -6,7 +6,6 @@ import { afterEach } from "node:test";
 import { exec, type Exec, type ExecResult } from "../src/github/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
-import { type PremergeDeps } from "../src/premerge/review.ts";
 import { appLane } from "./acting.ts";
 import { CHECK, T1, tmpdir, world, type World } from "./world-db.ts";
 
@@ -20,8 +19,6 @@ export const fresh = async (): Promise<World> => keep(await (await world()).repo
 afterEach(() => current?.close());
 
 export const DIFF = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-let a = 1;\n+let a = 2;\n";
-export const premergeDeps: PremergeDeps = { fetchDiff: async () => ({ ok: true, text: DIFF }), model: "opus", maxChars: 120_000 };
-export const premergeReply = (n: number) => JSON.stringify({ ref: `app#${n}`, findings: [], searched: "callers", decision: null, doubts: [] });
 export const merged = async (w: World) => await w.db.all(w.db.k.selectFrom("merges").select(["number", "head_oid", "outcome"]).orderBy("number"));
 
 /** The sandbox finished a lint task: the formatter's diff (if it changed anything) and clippy's JSON lines come back as artifacts. */

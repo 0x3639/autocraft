@@ -13,14 +13,27 @@ import {
   createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, LIVE_STATES, parkWorkspace, reseedWorkspace, RESUME_TRIES,
   resumeWorkspace, type WorkspaceStateName,
 } from "../../build/workspaces.ts";
-import { implementEnv, WorkspaceUnavailable } from "../../implement/workspace.ts";
 import { countFixStartFailures, loadFixWorkspaceWaits } from "../../data/fixsession/index.ts";
 import { endIdle, ensureSession, updateSession, type EndedFixSession, type FixSession, type FixSessionKind } from "./store.ts";
 import { fetchIfNeeded, type DependencyFetch } from "../../task/workspace.ts";
 
 export { fetchIfNeeded, type DependencyFetch };
 
-export { WorkspaceUnavailable };
+/** The workspace did not get ready. `startFailure` is false for a cancel: that is a person's doing, not a failed start. */
+export class WorkspaceUnavailable extends Error {
+  readonly startFailure: boolean;
+  constructor(message: string, startFailure = true) {
+    super(message);
+    this.startFailure = startFailure;
+  }
+}
+
+/** The one enabled Kubernetes environment that is neither a warm producer nor confidential (contributor code never runs where private security fixes do). */
+export async function implementEnv(db: Db): Promise<string> {
+  const k = (await listEnvs(db)).filter((e) => e.kind === "kubernetes" && e.enabled && !e.confidential && !e.settings?.warmWriter);
+  if (k.length !== 1) throw new WorkspaceUnavailable(k.length ? `${k.length} kubernetes environments are enabled; implementations need exactly one` : "no kubernetes environment is enabled");
+  return k[0]!.id;
+}
 
 /** The registry wait (GLOBAL_WAITS) a step is in while its session's workspace is not ready. */
 export const FIX_WORKSPACE_WAIT = "Fix session workspace";

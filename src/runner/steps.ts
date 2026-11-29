@@ -301,7 +301,7 @@ export const STEPS: StepDef[] = [
     description: "An operator's test of a model session in a workspace pod: creates the workspace (or takes a live one), waits for it to be ready, runs one session with the implementation model through the workspace tools, and logs the outcome, cost, tool calls, shell time and the diff stat. Started only with `workspace try` on the command line; nothing goes to GitHub.",
     stage: runStage("workspace-try"),
     requires: "operator",
-    models: [CLAUDE_PROMPTS["implement.session"].models[0]],
+    models: ["opus"],
     params: [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "session", label: "Session", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the session row `workspace try` created" },
