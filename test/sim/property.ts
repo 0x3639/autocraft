@@ -198,10 +198,19 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
       }
     };
 
+    // The task step runs beside the acts and the other steps. An act or step that is mid-await may be between an emitter's
+    // commit and the reducer's (GitHub closed an item the mirror has not read yet, events.ts emit), so the task step's end is
+    // checked only when none is; the act or step checks once it ends.
+    let busy = 0;
     const wrap = (k: keyof CoreSteps): CoreSteps[typeof k] => async (...a: Parameters<CoreSteps["item"]>) => {
-      const r = await (realSteps[k] as CoreSteps["item"])(...a);
-      crossCheck();
-      return r;
+      if (k !== "task") busy++;
+      try {
+        const r = await (realSteps[k] as CoreSteps["item"])(...a);
+        if (k !== "task" || busy === 0) crossCheck();
+        return r;
+      } finally {
+        if (k !== "task") busy--;
+      }
     };
     const steps: CoreSteps = { item: wrap("item"), task: wrap("task"), effects: wrap("effects"), sweep: wrap("sweep") as CoreSteps["sweep"] };
 
@@ -303,6 +312,7 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
 
     let report: Awaited<ReturnType<typeof runScenario>> | null = null;
     try {
+      for (const st of sc.steps) { const act = st.act; st.act = async (w) => { busy++; try { await act(w); } finally { busy--; } }; }
       report = await runScenario(world, sc, steps);
     } catch (e) {
       add({ check: "run", detail: e instanceof Error ? e.message : String(e) });
