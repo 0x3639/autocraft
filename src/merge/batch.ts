@@ -53,10 +53,9 @@ import { leaseItem } from "../runner/leases.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { addAudit } from "../data/control/index.ts";
 import { loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTrains, loadVsMainAt, MAX_TRAIN_DEPTH, openBatch, recordLanded as saveLanded, saveTrainDepth, saveTrainNote, updateBatches, type VsMainRow } from "../data/merge/index.ts";
-import type { BatchRow, StageRow } from "../data/merge/types.ts";
+import type { BatchRow } from "../data/merge/types.ts";
 import { loadChecks, loadItems, loadMainCiAt } from "../data/mirror/index.ts";
 import { BEHIND_REBUILDS, BEHIND_REBUILT, sizeOf } from "../core/rules.ts";
-import { addStageEvents } from "../data/stages/index.ts";
 import { loadItemAreas } from "../data/triage/index.ts";
 import { loadRepoScopes } from "../data/control/index.ts";
 import { afterBatch } from "./controls.ts";
@@ -238,7 +237,6 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
   const activeCount = async (): Promise<number> => (await loadBatchRun(db, repo)).active.length;
   mkdirSync(d.root, { recursive: true });
   const git = new BatchGit(d.exec, d.root, repo);
-  const stageRow = (number: number, stage: StageRow["stage"], note: string): StageRow => ({ repo, number, stage, at: at(), actor: ACTOR, note });
   const audit = async (action: string, target: string, details: Record<string, unknown>): Promise<void> => await addAudit(db, [{ login: ACTOR, action, target, details }]);
   let landed = 0;
   /** PRs this run may still start or land under the stage's daily limit. */
@@ -579,10 +577,9 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     if (members.length === 1) {
       const m = members[0]!;
       const summary = why;
-      // The batch row, the repo's smaller batch size, the hold stage row and the audit row in one write.
+      // The batch row, the repo's smaller batch size and the audit row in one write.
       await db.write(async () => {
         await updateBatches(db, [{ id: b.id, at: at(), set: { state: "failed", summary: oneLine(summary, 400) }, size: "shrink" }]);
-        await addStageEvents(db, [stageRow(m.number, "hold", `batch failed at ${short(m.head_oid)}: ${oneLine(summary, 200)}`)]);
         await audit("batch-hold", refOf(m.number), { run: runId, batch: b.branch, summary: oneLine(summary, 200) });
       });
       s.failed.push(m.number);
@@ -888,7 +885,6 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       // Our own closes mark the batch first, so a closed active batch was closed by a person: hold its PRs for their current heads.
       await db.write(async () => {
         await updateBatch(db, b.id, at(), { state: "failed", summary: CLOSED_BY_PERSON });
-        await addStageEvents(db, members.map((m) => stageRow(m.number, "hold", `the batch PR ${b.branch} was closed; held at ${short(m.head_oid)}`)));
       });
       s.failed.push(...members.map((m) => m.number));
       log(`  ${b.branch}: the batch PR was closed; its PRs are held until they change`);
@@ -953,7 +949,6 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       // Rebuilding would only open a new PR around the review: the batch fails and its PRs wait for a new head.
       await db.write(async () => {
         await updateBatch(db, b.id, at(), { state: "failed", summary: BLOCKED_BY_REVIEW });
-        await addStageEvents(db, members.map((m) => stageRow(m.number, "hold", `the batch PR ${b.branch} has changes requested; held at ${short(m.head_oid)}`)));
       });
       await closePr(b, `Closing: ${own.blocked}. The PRs in it are held until they change.`);
       s.failed.push(...members.map((m) => m.number));

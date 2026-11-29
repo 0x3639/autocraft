@@ -13,7 +13,7 @@
 // A person who took the work onto their Task Runner (StartedWork taken_by) is one of its people too, while no Task Runner of its
 // starter or approver is ready with room (readyWithRoom): the starter's runner comes first, the taker's takes the work while it cannot.
 // The item core records no takes and reviews after a merge as a task of its own, so both lists are empty today.
-// An item workflow's work bound to a person (the implement step's calls, takeableBound) goes the same way: a taker's runner takes it
+// An item's work bound to a person (the calls of the prompts takeableBound names) goes the same way: a taker's runner takes it
 // while no runner of that person is ready with room (boundTakers; the lease's condition is boundTakeAllows in cross.ts).
 // A repo's Fix red main approval (src/mainfix/approval.ts) makes the main-fix step's calls in that repo, which name no item, the work
 // of the person who gave it, until it is revoked (approvedFix; the lease's condition is the MAINFIX_STEP branch of startedWorkAllows).

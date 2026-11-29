@@ -30,10 +30,8 @@ import { workflowsRefusalsSqlite } from "./db/workflows-refusals.ts";
 import { unsureRereviewSqlite } from "./db/unsure-rereview.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
-import { holdsToItemsSqlite } from "./db/holds-to-items.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
-import { chatBackfillSqlite } from "./db/chat-backfill.ts";
 import { ACTIVE_LEG_INDEX, ACTIVE_LEG_STATES, builtAfterCopy, copyStateSqlite, oneActiveLegSqlite } from "./db/state-copy.ts";
 
 export const DEFAULT_DB = join(homedir(), ".local/share/autocraft/mirror.db");
@@ -625,10 +623,8 @@ function backfill(db: DatabaseSync): void {
   splitRunnerTokens(db);
   retireFixAttemptsSqlite(db);
   featuresRepoOnlySqlite(db);
-  holdsToItemsSqlite(db);
   backfillRefusalsSqlite(db);
   backfillRunTokensSqlite(db);
-  chatBackfillSqlite(db);
   pingsSettledSqlite(db);
   fixupDiffHeldSqlite(db);
   sonarOptionalSqlite(db);

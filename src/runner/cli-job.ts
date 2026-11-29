@@ -19,13 +19,8 @@ import type { Db } from "../db/index.ts";
 export type CliStep = { step: string; when: "apply" | "dry-run" | "always" };
 
 export const CLI_STEPS: Record<string, CliStep> = {
-  act: { step: "act", when: "apply" }, merge: { step: "merge", when: "apply" }, premerge: { step: "premerge", when: "apply" },
-  "review-post": { step: "review-post", when: "apply" }, cifix: { step: "cifix", when: "apply" }, "cifix-rerun": { step: "cifix-rerun", when: "apply" },
-  "main-fix": { step: "main-fix", when: "apply" },
-  fixup: { step: "fixup", when: "apply" },
-  verify: { step: "verify", when: "dry-run" }, "verify-collect": { step: "verify-collect", when: "dry-run" }, "opus-review": { step: "opus-review", when: "dry-run" },
   dupes: { step: "dupes", when: "dry-run" }, "dupe-compare": { step: "dupes-compare", when: "dry-run" },
-  prioritize: { step: "prioritize", when: "always" }, rank: { step: "rank", when: "always" }, checks: { step: "checks", when: "always" },
+  prioritize: { step: "prioritize", when: "always" }, rank: { step: "rank", when: "always" },
 };
 
 export type CliRequest = { step: string; params: Record<string, string | number> };

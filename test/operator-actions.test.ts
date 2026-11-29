@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { connectDb } from "./helpers/raw-db.ts";
-import { actionsOf, batchAgain, verifyAgain } from "../src/operator-actions.ts";
+import { actionsOf, batchAgain } from "../src/operator-actions.ts";
 import { optionalChecks, optionalChecksOf, seenChecks, setOptionalCheck } from "../src/optional-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
 
@@ -18,15 +18,11 @@ async function world() {
   return db;
 }
 
-test("a failed verification is released once, for the item's current head", async () => {
+test("a failed verification shows as a release for the item's current head only", async () => {
   const db = await world();
   await db.run(db.k.insertInto("verifications").values({ repo: "app", number: 1, head_sha: "h1", kind: "k", reason: "r", state: "failed", summary: "red", created_at: t }));
   assert.deepEqual(await actionsOf(db, "app", 1), { verifyAgain: true, batchAgain: false });
   assert.deepEqual(await actionsOf(db, "app", 2), { verifyAgain: false, batchAgain: false });
-
-  await verifyAgain(db, "op", "app", 1);
-  assert.equal((await db.get(db.k.selectFrom("verifications").select("state").where("repo", "=", "app")))!.state, "stale");
-  assert.deepEqual(await actionsOf(db, "app", 1), { verifyAgain: false, batchAgain: false });
 });
 
 test("optional checks are kept per repo, only for tracked repos, and listed from recent check results", async () => {
