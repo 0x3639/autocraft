@@ -44,7 +44,7 @@ const isWeightWord = (w: string): w is WeightWord => Object.hasOwn(WEIGHT_WORDS,
 const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
 
 /** A close's reason as a command writes it: `as not planned`, `as duplicate of photocraft#12`. */
-export const closeText = (r: CloseReason): string =>
+const closeText = (r: CloseReason): string =>
   r.as === "duplicate" ? `as duplicate of ${r.of.repo ?? ""}#${r.of.number}` : r.as === "not-planned" ? "as not planned" : "as completed";
 
 const CLOSE_RE = /^close\s+(?:as\s+)?(?:(completed)|(not[-\s]planned)|(?:a\s+)?duplicate\s+of\s+(\S+))$/i;
@@ -75,14 +75,6 @@ export function describe(parts: readonly CommandPart[], items: readonly ItemRef[
 
 /** The list form: the command, a colon, then the items. A colon that starts `://` belongs to a URL. */
 const LIST_FORM = /^([^:\n]+?):(?!\/\/)([\s\S]*)$/;
-
-/** Text in the list form whose items all read (a bare number takes `repo`): the command words before the colon and the items; else null. */
-export function listForm(text: string, repo?: string): { words: string; items: ItemRef[] } | null {
-  const m = LIST_FORM.exec(text.trim());
-  if (!m) return null;
-  const read = readItems(m[2]!, repo);
-  return read.items.length && !read.bad.length ? { words: m[1]!.trim(), items: read.items } : null;
-}
 
 /** Reads text written to AutoCraft. */
 export function parse(text: string, opts: ParseOptions = {}): Parsed {
@@ -189,7 +181,7 @@ export const withoutMention = (text: string, slug: string | readonly string[]): 
 };
 
 /** The longest question `ask` takes (the chat's message limit). */
-export const QUESTION_MAX = COMMAND_TEXT_MAX;
+const QUESTION_MAX = COMMAND_TEXT_MAX;
 const ASK_RE = /^(?:(?:please|pls)\s+)?ask(?![\w-])[\s,:]*/i;
 /** `ask author`, `ask the author`: the ask-author command, never a question. */
 const AUTHOR_NEXT = /^(?:the\s+)?author(?![\w-])/i;
@@ -209,30 +201,11 @@ export function askedQuestion(text: string, opts: Pick<ParseOptions, "slug"> = {
   return /[\p{L}\p{N}]/u.test(q) && !AUTHOR_NEXT.test(q) ? q.slice(0, QUESTION_MAX) : null;
 }
 
-/**
- * The question of a GitHub comment whose first line addressed to the app is `@<slug> ask <question>`: that line's text and every visible
- * line after it (commentLines), so a question may run over several lines. Null for any other comment.
- */
-export function commentQuestion(body: unknown, slug: string | readonly string[]): string | null {
-  const names = [slug].flat().filter(Boolean);
-  if (typeof body !== "string" || !names.length) return null;
-  const lines = commentLines(body.slice(0, BODY_MAX));
-  const mention = mentionRe(names);
-  const at = lines.findIndex((l) => mention.test(l));
-  return at < 0 ? null : askedQuestion([lines[at]!.replace(mention, ""), ...lines.slice(at + 1)].join("\n"));
-}
-
 /** The conditions that do not stand beside what they need: a merge, and for the review, a start that reviews. */
 function unmetConditions(conditions: readonly Condition[], parts: readonly CommandPart[]): string[] {
   const has = (w: string) => parts.some((p) => p.word === w);
   return conditions.filter((c) => !has("merge") || (c.needs === "entry" && !["review", "fix-up", "implement"].some(has))).map((c) => c.text);
 }
-
-/** The condition a GitHub comment sets after its addressed lines ("but wait for CI", "after CI"), or null. */
-export const commentCondition = (body: unknown, slug: string | readonly string[]): string | null => {
-  const a = addressed(body, slug);
-  return a ? a.condition ?? a.accepted[0]?.text ?? null : null;
-};
 
 /** The addressed texts of a comment and the first condition after them; null when no line is addressed to the app. */
 function addressed(body: unknown, slug: string | readonly string[]): { texts: string[]; condition: string | null; accepted: Condition[] } | null {
@@ -871,15 +844,6 @@ function pullItems(text: string, repo: string | undefined, mark = false): { text
     return `${pre} ${MARK}${marks.length - 1}${MARK} `;
   });
   return { text: out, items, last, marks };
-}
-
-/**
- * The items a pasted text names, each once and in order: `[owner/]repo#n` and GitHub issue and pull request links anywhere, and `#n`
- * after one of them or, with `repo`, on its own, also in `<…>` or backticks. A lone number names nothing.
- */
-export function itemsIn(text: string, repo?: string): ItemRef[] {
-  // Discord wraps links in <…> to stop previews, and Markdown puts refs in backticks.
-  return pullItems(text.replace(/[<>`]/g, " "), repo).items;
 }
 
 /** Items in a list: `owner/name#12`, `name#12`, a GitHub URL, or a bare `#12`/`12` taking the repo before it. */

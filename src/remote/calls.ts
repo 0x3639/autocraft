@@ -276,7 +276,7 @@ export const leasedBy = async (db: Db, login: string): Promise<number> => leased
 export const leaseTurnover = async (db: Db, login: string): Promise<string> => (await runners.loadLeaseTurnover(db, [login])).get(login.toLowerCase()) ?? "0:";
 
 /** Whether the queued call is for work the caller started or approved (started.ts): never a call bound to a user. */
-const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && s.owners(r.refs, r.step, r.tier, r.repos).has(login.toLowerCase());
+const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && s.owners(r.refs).has(login.toLowerCase());
 
 /** What the claim order reads of the caller: Manual only, skipped tasks, item filter; whose calls are whose; whose picks count. */
 type OrderReads = { manual: boolean; skip: ReadonlySet<string>; items: ItemFilter; started: StartedCalls; pickers: ReadonlySet<string> };
@@ -291,9 +291,8 @@ const orderReadsOf = (v: RemoteView, login: string): OrderReads => {
  * picks (picks.ts) oldest first, then the model queue's order without other users' live picks or the started calls of other
  * users who can take them, filtered by tiers and repos (every repo a call names must be in the set; picks do not go by it);
  * the queue's order also by the user's tasks (my-tasks.ts) and items (task-items.ts), which picks, started calls and
- * follow-ups do not go by. Calls bound to the caller (NewCall.forLogin) come after its follow-ups, like picks; then calls bound to
- * another user for an item workflow's work the caller took while that user's runners cannot run them (started.ts boundTakers);
- * other calls bound to another user are not offered. `bound` says where the caller's bound calls and their follow-ups go: an own-lane claim
+ * follow-ups do not go by. Calls bound to the caller (NewCall.forLogin) come after its follow-ups, like picks; calls bound to
+ * another user are not offered. `bound` says where the caller's bound calls and their follow-ups go: an own-lane claim
  * (Claim.ownLane) gets only them ("only"), the slots of a Task Runner that has an own lane (Claim.withOwnLane) none of them
  * ("without"), and other Task Runners' slots take them with the rest ("with"). Bound calls that run in a slot
  * (NewCall.boundSlot) and their follow-ups go with the slots' calls. A fast-lane claim gets only what fastLaneFits. A Manual
@@ -322,9 +321,6 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   if (bound === "only") return [...allFollowUps.filter((r) => r.forLogin === login && !r.boundSlot), ...own.filter((r) => !r.boundSlot)];
   const followUps = bound === "without" ? allFollowUps.filter((r) => r.forLogin === null || r.boundSlot) : allFollowUps;
   const ownHere = bound === "with" ? own : own.filter((r) => r.boundSlot);
-  // Bound work of a workflow the caller took, in the same lanes as the caller's own bound calls.
-  const took = q.ordered.filter((r) => r.forLogin !== null && r.forLogin !== login && (bound === "with" || r.boundSlot) && live(r) && !released(r) && tiers.has(r.tier) && fast(r)
-    && started.boundTakers({ prompt_id: r.prompt_id, refs: r.refs, forLogin: r.forLogin, tier: r.tier, refusedToken: r.refusedToken }).has(login));
   // The caller's own picks count for it; other pickers' while they can take them.
   const counts = (r: Cand): boolean => pickCounts(r, nowMs, (who) => who === login || pickers.has(who));
   // Calls for work the caller started or approved come next, in queue order (started.ts): like picks, they go by no repo, task,
@@ -337,10 +333,10 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
     else if (live(r) && tiers.has(r.tier) && fast(r)) mine.push(r);
   }
   mine.sort((a, b) => a.pickedAt! - b.pickedAt! || a.id - b.id);
-  if (manual) return [...followUps, ...ownHere, ...took, ...startedHere, ...mine];
+  if (manual) return [...followUps, ...ownHere, ...startedHere, ...mine];
   // The queue's order leaves out the caller's started calls (above) and other users' while one of theirs can take them.
   const held = (r: Cand): boolean => startedBy(started, r, login) || heldForOwner(started, r, login, nowMs);
-  return [...followUps, ...ownHere, ...took, ...startedHere, ...mine, ...q.ordered.filter((r) => r.forLogin === null && fits(r) && !held(r) && !skip.has(taskOfStep(r.step)) && itemsFit(items, r) && !(r.pickedBy !== null && counts(r)) && fast(r))];
+  return [...followUps, ...ownHere, ...startedHere, ...mine, ...q.ordered.filter((r) => r.forLogin === null && fits(r) && !held(r) && !skip.has(taskOfStep(r.step)) && itemsFit(items, r) && !(r.pickedBy !== null && counts(r)) && fast(r))];
 }
 
 /** The logins (lowercase) whose picks count now. */

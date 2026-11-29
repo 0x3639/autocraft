@@ -1,105 +1,36 @@
-// reads: item.item_state, mirror.items, access.mcp_tokens, access.access, control.tracked_repos, control.repo_step_approvals
+// reads: item.item_state, mirror.items, access.mcp_tokens, access.access
 // The conditions that must hold at the instant of the lease, under the login's lock, so they cannot be loaded beforehand.
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { ciEq, indexedBy, jsonEach, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
+import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
-import { MAINFIX_APPROVAL_STEP, NOT_STARTED_STATES } from "../control/index.ts";
+import { NOT_STARTED_STATES } from "../control/index.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
-import { FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, IDLE_FRESH_MS, INTERACTIVE_PROMPTS, TAKEABLE_BOUND_PROMPTS, LIVE_LEASE_MS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
+import { INTERACTIVE_PROMPTS, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
 import type { LiveLease, Tier } from "./types.ts";
 import { expireLeases } from "./calls-expiry.ts";
 import { unlease } from "./calls-unlease.ts";
 
-/** The step of the post-merge review: its calls run on merged PRs, so their items never count as gone (itemsGoneExpr). */
-export const POSTMERGE_STEP = "postmerge";
-
-/** The step of Fix red main: its calls name no item and are the work of who approved Fix red main on the call's repo (repo_step_approvals, step `mainfix`), whether or not the repo's automatic work is on. */
-export const MAINFIX_STEP = "main-fix";
-
-/**
- * Some Task Runner of a login the row `alias` names in `cols` could run the call now: a live runner
- * credential of a maintainer or operator, one of `tierTokens` (the credentials whose reported model serves the call's tier, read by the
- * caller: src/remote/started.ts tierTokens), whose helper reported `ready` within STATUS_FRESH_MS, is active (a lease heartbeat within
- * LIVE_LEASE_MS, or an empty claim within IDLE_FRESH_MS) and has a free slot (its slots, less the fast lane when it has two or more,
- * less its leases outside the own lane), its login not cooling off and under its Max calls at once. The Task Runner snapshot's side is
- * readyWithRoom in src/remote/started.ts. `exceptTokenRef`: a column whose credential (when set) does not count.
- */
-export function readyWithRoomExpr(db: Db, eb: Eb, alias: string, cols: readonly string[], now: number, tierTokens: readonly number[], exceptTokenRef?: string): Expression<SqlBool> {
-  const w = schemaEb(eb) as any;
-  if (!tierTokens.length) return w.lit(false);
-  const one = w.lit(1).as("one");
-  const login = ref<string>("rh.login");
-  const slots = w.fn.coalesce("rh.slots", w.lit(1));
-  const free = w(slots, "-", w.case().when(slots, ">=", 2).then(1).else(0).end());
-  const leased = schemaEb(w).selectFrom("main.remote_calls as rl").select((e: any) => e.fn.countAll().as("n"))
-    .where("rl.state", "=", literal("leased")).where("rl.token_id", "=", ref<number>("rh.token_id")).where("rl.own_lane", "<>", 1);
-  const max = w.cast(w.case().when("rs.key", "=", MAX_CALLS_KEY).then(w.ref("rs.value")).end(), "bigint");
-  return w.exists(schemaEb(w).selectFrom("main.remote_helpers as rh").innerJoin("main.mcp_tokens as rt", "rt.id", "rh.token_id").innerJoin("main.access as ra", "ra.login", "rt.login").select(one)
-    .where("rt.kind", "=", "runner").where("rt.expires_at", ">", new Date(now).toISOString()).where("ra.role", "in", ["maintainer", "operator"])
-    .where((x: any) => x.or(cols.map((c) => ciEq(db, login, ref<string>(`${alias}.${c}`)))))
-    .where("rh.token_id", "in", [...tierTokens]).$if(exceptTokenRef !== undefined, (b: any) => b.where((x: any) => x.or([x(exceptTokenRef!, "is", null), x("rh.token_id", "<>", ref<number>(exceptTokenRef!))]))).where("rh.readiness", "=", "ready").where("rh.reported_at", ">=", now - STATUS_FRESH_MS)
-    .where((x: any) => x.or([
-      x.exists(schemaEb(x).selectFrom("main.remote_calls as rb").select(one).where("rb.state", "=", literal("leased")).where("rb.token_id", "=", ref<number>("rh.token_id")).where("rb.heartbeat_at", ">=", now - LIVE_LEASE_MS)),
-      x("rh.idle_claim_at", ">=", now - IDLE_FRESH_MS),
-    ]))
-    .where((x: any) => x(free, ">", leased))
-    .where((x: any) => x.not(x.exists(schemaEb(x).selectFrom("main.remote_cooloffs as rc").select(one).where(ciEq(db, "rc.login", login)).where("rc.until", ">", now))))
-    .where((x: any) => x.not(x.exists(schemaEb(x).selectFrom("main.user_settings as rs").select(one).where(ciEq(db, "rs.login", login)).where("rs.key", "=", MAX_CALLS_KEY)
-      .where(x.between(max, 1, MAX_CALLS_MAX)).where(x(leasedCountExpr(db, x, login), ">=", max))))));
-}
-
 /**
  * The started-work condition inside the lease update: the call names at least one item (`remote_call_items`) and every one holds
  * started work (an item core row with a goal, not parked, merged or closed) started or approved by `login`, or is the implementation PR of an
- * issue that does. With `stepRef` and `repoRef` (the call's `step` and `repo` columns), a call of the main-fix step (MAINFIX_STEP) that
- * names no item may instead be on a repo whose Fix red main approval `login` gave (StartedCalls.owners in src/remote/started.ts), or one
- * `login` opted in to fix (fixRedMainAllows).
+ * issue that does.
  */
-export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: string, o: { stepRef?: string; repoRef?: string; now?: number; tierTokens?: readonly number[] } = {}): Expression<SqlBool> {
+export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: string): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
   const one = w.lit(1).as("one");
-  const now = o.now ?? Date.now();
   const owns = (e: any, item: string) => e.exists(schemaEb(e).selectFrom("main.item_state as os").select(one)
     .where("os.repo", "=", ref<string>(`${item}.repo`)).where("os.goal", "is not", null).where("os.state", "not in", [...NOT_STARTED_STATES])
     .where((x: any) => x.or([ciEq(db, "os.started_by", x.val(login)), ciEq(db, "os.approved_by", x.val(login))]))
     .where((x: any) => x.or([x("os.number", "=", ref<number>(`${item}.number`)), x.and([x("os.kind", "=", "issue"), x("os.pr_number", "=", ref<number>(`${item}.number`))])])));
   const items = () => schemaEb(w).selectFrom("main.remote_call_items as ci").select(one).where("ci.call_id", "=", ref<number>(callIdRef));
-  const itemsOwned = w.and([w.exists(items()), w.not(w.exists(items().where((e: any) => e.not(owns(e, "ci")))))]);
-  if (o.stepRef === undefined || o.repoRef === undefined) return itemsOwned;
-  const fixApproved = w.and([
-    w(o.stepRef, "=", MAINFIX_STEP),
-    w.not(w.exists(items())),
-    w.exists(schemaEb(w).selectFrom("main.repo_step_approvals as fa").select(one).where("fa.repo", "=", ref<string>(o.repoRef)).where("fa.step", "=", MAINFIX_APPROVAL_STEP).where(ciEq(db, "fa.by", w.val(login)))),
-  ]);
-  return w.or([itemsOwned, fixApproved, fixRedMainAllows(db, w, login, { stepRef: o.stepRef, repoRef: o.repoRef, callIdRef, now, tierTokens: o.tierTokens ?? [] })]);
-}
-
-/**
- * A main-fix call (MAINFIX_STEP) that names no item, on a repo with Fix red main approved, that `login` opted in to take (user_settings
- * FIX_RED_MAIN_KEY "1", and FIX_RED_MAIN_REPOS_KEY absent or listing the repo) while no Task Runner of the approver could run it now
- * (readyWithRoomExpr over `tierTokens`). The Task Runner snapshot's side is approvedFix in src/remote/started.ts.
- */
-export function fixRedMainAllows(db: Db, eb: Eb, login: string, o: { stepRef: string; repoRef: string; callIdRef: string; now: number; tierTokens: readonly number[] }): Expression<SqlBool> {
-  const w = schemaEb(eb) as any;
-  const one = w.lit(1).as("one");
-  const setting = (alias: "fo" | "fr", key: string) => schemaEb(w).selectFrom(`main.user_settings as ${alias}`).select(one).where(ciEq(db, `${alias}.login`, w.val(login))).where(`${alias}.key`, "=", key);
-  return w.and([
-    w(o.stepRef, "=", MAINFIX_STEP),
-    w.not(w.exists(schemaEb(w).selectFrom("main.remote_call_items as fi").select(one).where("fi.call_id", "=", ref<number>(o.callIdRef)))),
-    w.exists(setting("fo", FIX_RED_MAIN_KEY).where("fo.value", "=", "1")),
-    w.not(w.exists(setting("fr", FIX_RED_MAIN_REPOS_KEY)
-      .where((x: any) => x.not(x.exists(schemaEb(x).selectFrom(jsonEach(db, "fr.value", "fe")).select(one).where("fe.value", "=", ref<string>(o.repoRef))))))),
-    w.exists(schemaEb(w).selectFrom("main.repo_step_approvals as fx").select(one).where("fx.repo", "=", ref<string>(o.repoRef)).where("fx.step", "=", MAINFIX_APPROVAL_STEP)
-      .where((x: any) => x.not(readyWithRoomExpr(db, x, "fx", ["by"], o.now, o.tierTokens)))),
-  ]);
+  return w.and([w.exists(items()), w.not(w.exists(items().where((e: any) => e.not(owns(e, "ci")))))]);
 }
 
 /**
  * A call bound to another person (`for_login`) for an item's work (TAKEABLE_BOUND_PROMPTS) that `login` may lease: a follow-up on the
- * session `login`'s Task Runner holds (`sticky_login`). A first call goes to a person who took the work onto their Task Runner, which
- * the item core does not record, so none does. The Task Runner snapshot's side is StartedCalls.boundTakers in src/remote/started.ts.
+ * session `login`'s Task Runner holds (`sticky_login`).
  */
 export function boundTakeAllows(db: Db, eb: Eb, login: string): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
@@ -113,17 +44,16 @@ export function boundTakeAllows(db: Db, eb: Eb, login: string): Expression<SqlBo
 
 /**
  * The call's items all left the pipeline: it names at least one, and every one is merged or closed in the mirror. Calls a person waits for
- * or that are bound to one (Discord and interactive prompts, a maintainer's conversation turn) and the post-merge review step's calls, which
- * run on merged PRs, never count. The lease never takes such a call; sync withdraws it (withdrawClosedItemCalls).
+ * or that are bound to one (Discord and interactive prompts, every core task's call, which includes the post-merge review of a merged PR)
+ * never count. The lease never takes such a call; sync withdraws it (withdrawClosedItemCalls).
  */
-export function itemsGoneExpr(eb: Eb, callIdRef: string, cols: { promptId: string; forLogin: string; step: string }): Expression<SqlBool> {
+export function itemsGoneExpr(eb: Eb, callIdRef: string, cols: { promptId: string; forLogin: string }): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
   const one = w.lit(1).as("one");
   const items = () => schemaEb(w).selectFrom("main.remote_call_items as gi").where("gi.call_id", "=", ref<number>(callIdRef));
   const closed = (x: any) => x.exists(schemaEb(x).selectFrom("main.items as gm").select(one).where("gm.repo", "=", ref<string>("gi.repo")).where("gm.number", "=", ref<number>("gi.number")).where("gm.state", "in", ["MERGED", "CLOSED"]));
   return w.and([
     w(cols.forLogin, "is", null),
-    w(cols.step, "<>", POSTMERGE_STEP),
     ...INTERACTIVE_PROMPTS.map((p) => w.not(w(cols.promptId, "like", `${p}%`))),
     w.exists(items().select(one)),
     w.not(w.exists(items().select(one).where((x: any) => x.not(closed(x))))),

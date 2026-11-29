@@ -64,16 +64,9 @@ export type RunnerRow = {
 };
 /** Rows of the workflow module's started-work load: live workflows and the PR each implement workflow works on. */
 export type StartedWork = {
-  /**
-   * Items with started work (src/data/control/started.ts loadStartedWork): the goal and state of their item core row. `taken_by`: the
-   * lowercase logins whose Task Runners took the work, which the item core does not record (always empty from it).
-   */
-  live: { repo: string; number: number; goal: string; state: string; started_by: string; approved_by: string | null; taken_by?: string[] }[];
-  prs: { repo: string; prNumber: number; started_by: string; approved_by: string | null; taken_by?: string[] }[];
-  /** Merged PRs whose post-merge review calls are their people's work (src/remote/started.ts); the item core reviews after a merge as a task, so none from it. */
-  merged: { repo: string; prNumber: number; started_by: string; approved_by: string | null }[];
-  /** Repos approved for Fix red main and who approved each: the main-fix step's calls in the repo are that person's work (src/remote/started.ts). */
-  mainfix: { repo: string; by: string }[];
+  /** Items with started work (src/data/control/started.ts loadStartedWork): the goal and state of their item core row. */
+  live: { repo: string; number: number; goal: string; state: string; started_by: string; approved_by: string | null }[];
+  prs: { repo: string; prNumber: number; started_by: string; approved_by: string | null }[];
 };
 export type RunnerSnapshot = {
   at: number; runners: RunnerRow[]; settings: Map<LowerLogin, UserSettings>; cooled: Map<LowerLogin, { until: string; reason: string }>;
@@ -111,7 +104,7 @@ export type LeaseRequest = {
   caps: { perLogin: number | null; interactive: number | null };
   /** The call is for work the caller started or approved: checked in the lease statement; else the Manual only rules apply. */
   started: boolean;
-  /** With `started`, or for a call bound to another person: the runner credentials whose reported model serves the call's tier, for the taker rule (cross.ts readyWithRoomExpr). */
+  /** With `started`, or for a call bound to another person: the runner credentials whose reported model serves the call's tier. */
   tierTokens?: readonly number[];
   clearIdle: boolean; source: LeaseSource;
   /** The lease's time limit when it is shorter than the call's own (the room left on the claim's harness login); null or absent: the call's own. */

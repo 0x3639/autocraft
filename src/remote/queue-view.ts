@@ -13,7 +13,7 @@ import { itemsFit, type ItemFilter } from "./task-items.ts";
 import type { Tier } from "./protocol.ts";
 import { CALLER_STALE_MS } from "./room.ts";
 import type { Db } from "../db/index.ts";
-import { loadQueue, MAINFIX_STEP, pickerLoginsOf, readyRunnersOf, type QueueSnapshot } from "../data/runners/index.ts";
+import { loadQueue, pickerLoginsOf, readyRunnersOf, type QueueSnapshot } from "../data/runners/index.ts";
 import { canWriteOf as roomCanWrite, itemFilterIn, loadView, tiersOf, type RemoteView } from "./view.ts";
 
 /** A fresh, ready Task Runner of a user who is not cooled off. `free`: slots without the fast lane its token does not use, within the user's Max calls at once. */
@@ -29,11 +29,8 @@ export const readyIn = (v: RemoteView): ReadyRunner[] =>
 
 /** What whyWaiting reads of a queued call. `picked`: its live pick (login null when the viewer may not see it). */
 export type WhyCall = { tier: Tier; promptId: string; step: string; repos: readonly string[]; refs?: readonly ItemRef[]; followUp: boolean; picked: { login: string | null } | null;
-  /**
-   * The user whose own runners take it; `shown`: the viewer may see the logins. `took`: for an item workflow's bound work, the lowercase
-   * logins that took it onto their Task Runner and may run it now, since none of the user's runners is ready with room (started.ts boundTakers).
-   */
-  bound?: { login: string; shown: boolean; took?: readonly string[] } | null;
+  /** The user whose own runners take it; `shown`: the viewer may see the logins. */
+  bound?: { login: string; shown: boolean } | null;
   /** The one person whose runner it waits for (waitOf); `shown` as for `bound`. */
   waits?: ({ kind: "owner-off" } & RunnerWait | { kind: "owner"; login: string } | { kind: "login"; login: string; renewsAt: number }) & { shown: boolean } | null;
   /** The lowercase login whose runners skip it after their give-back or failed try, until when (cands.ts releaseSkip); `shown` as for `bound`. */
@@ -58,13 +55,7 @@ export function whyWaiting(c: WhyCall, runners: readonly ReadyRunner[], ahead: n
   if (c.bound) {
     const whose = c.bound.shown ? `${c.bound.login}'s Task Runner` : "the asker's own Task Runner";
     const own = runners.filter((r) => r.login.toLowerCase() === c.bound!.login.toLowerCase() && r.tiers.has(c.tier));
-    const took = runners.filter((r) => c.bound!.took?.includes(r.login.toLowerCase()) && r.tiers.has(c.tier));
-    if (took.length) {
-      const taker = took.find((r) => r.free > 0) ?? took[0]!;
-      const theirs = c.bound.shown ? t("{login}'s Task Runner", { login: taker.login }) : t("the Task Runner of a person who took the work");
-      return { code: "bound", text: taker.free > 0 ? t("Next on {theirs}, which took the work while {whose} is not ready", { theirs, whose }) : t("Waiting for {theirs}, which took the work while {whose} is not ready: it is busy", { theirs, whose }) };
-    }
-    if (!own.length) return { code: "bound-off", text: c.bound.took?.length ? t("Runs on {whose}, or on a Task Runner that took the work; none is ready", { whose }) : `Runs only on ${whose}, which is not ready` };
+    if (!own.length) return { code: "bound-off", text: `Runs only on ${whose}, which is not ready` };
     if (c.released?.login === c.bound.login.toLowerCase()) return { code: "bound", text: skippedBy(c.released, c.bound.login) };
     return { code: "bound", text: own.some((r) => r.free > 0) ? `Next on ${whose}` : `Waiting for ${whose}: it is busy` };
   }
@@ -82,20 +73,8 @@ export function whyWaiting(c: WhyCall, runners: readonly ReadyRunner[], ahead: n
   return mine.code === "behind" || mine.code === "busy" ? { code: "login", text: skippedBy(rel, theirs[0]!.login) } : rest;
 }
 
-/** The codes of takerWhy that say no ready runner takes the call as automatic work. */
-const NO_AUTO: ReadonlySet<ModelQueueWhyCode> = new Set(["manual-only", "no-repo-access", "task-off", "items-off"]);
-
-/**
- * whyWaiting past the call's pick, session, binding and people: what the ready runners' tiers, modes, rules, tasks, items and room say. A
- * main-fix call that names no item and that no ready runner takes as automatic work waits for a runner with Fix red main on for its repo
- * (fix-red-main.ts).
- */
+/** whyWaiting past the call's pick, session, binding and people: what the ready runners' tiers, modes, rules, tasks, items and room say. */
 function takerWhy(c: WhyCall, runners: readonly ReadyRunner[], ahead: number, canWrite: (login: string, repo: string) => boolean): { code: ModelQueueWhyCode; text: string } {
-  const why = autoWhy(c, runners, ahead, canWrite);
-  return c.step === MAINFIX_STEP && !c.refs?.length && NO_AUTO.has(why.code) ? { code: why.code, text: t("No ready Task Runner has Fix red main on for its repo") } : why;
-}
-
-function autoWhy(c: WhyCall, runners: readonly ReadyRunner[], ahead: number, canWrite: (login: string, repo: string) => boolean): { code: ModelQueueWhyCode; text: string } {
   const forTier = runners.filter((r) => r.tiers.has(c.tier));
   if (!forTier.length) return { code: "no-runner", text: `No Task Runner is ready for the ${c.tier} tier` };
   const auto = forTier.filter((r) => !r.manual);
@@ -149,7 +128,7 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     const asked = !about || r.refs.some((x) => about.has(`${x.repo}#${x.number}`));
     const waits = !asked || followUp || picked !== null || r.forLogin !== null ? null : waitOf(v, started, r, nowMs, showPicker);
     const released = releaseSkip(r, nowMs);
-    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker, took: [...started.boundTakers({ prompt_id: r.prompt_id, refs: r.refs, forLogin: r.forLogin, tier: r.tier, refusedToken: r.refusedToken })] }, waits }, runners, n, canWrite);
+    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits }, runners, n, canWrite);
     // A call of repos or a task no ready runner takes is passed over, so it is no call ahead of the next; nor is one bound to a user.
     if (!followUp && picked === null && r.forLogin === null && why.code !== "task-off" && why.code !== "items-off" && why.code !== "no-repo-access") ahead.set(r.tier, n + 1);
     if (!asked) continue;

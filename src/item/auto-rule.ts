@@ -1,7 +1,8 @@
 // The automatic merge rule's intake (design 2.4): an idle PR that nobody started and that meets the rule (a small or medium
 // bug fix or infra change by a whitelisted contributor, labelled without an unsure referee or a needs-decision flag, no
-// duplicate, the repo's switch and the global switch on) gets `auto-eligible` while a Task Runner that opted in for the repo
-// can review it. The classify step sends it after new verdicts; the sweep sends it again, which covers a runner opting in, a
+// duplicate, the repo's switch and the global switch on, and a head that changes none of the content a person looks at first:
+// README, brand files, CI and build configuration, third-party links, src/core/sensitive.ts) gets `auto-eligible` while a
+// Task Runner that opted in for the repo can review it. The classify step sends it after new verdicts; the sweep sends it again, which covers a runner opting in, a
 // switch going on and a tier changing. The event is keyed by the head, so one head is taken up once.
 import type { Db } from "../db/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS } from "../data/control/index.ts";
@@ -10,6 +11,7 @@ import { loadItems } from "../data/mirror/index.ts";
 import { classifyRun, loadDupeState, loadSettled, prDuplicates } from "../data/triage/index.ts";
 import { tierKey, tiersOf } from "../whitelist.ts";
 import { autoEligible, sizeOf } from "../core/rules.ts";
+import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
 import { itemId, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
@@ -56,17 +58,23 @@ export async function autoRuleCandidates(db: Db, o: { repos?: string[] } = {}): 
   return out;
 }
 
+const readSensitive = sensitiveReader();
+
 /**
- * Sends `auto-eligible` for each candidate a ready opted-in Task Runner can review now (the reducer takes up nothing else, and
- * a sent key is not sent again). Nothing while the core is off. Returns how many were sent.
+ * Sends `auto-eligible` for each candidate a ready opted-in Task Runner can review now and whose head has no sensitive-content
+ * reason (the reducer takes up nothing else, and a sent key is not sent again). A head GitHub could not be read for waits for the
+ * next sweep. Nothing while the core is off. Returns how many were sent.
  */
-export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[] } = {}): Promise<number> {
+export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[]; sensitive?: SensitiveRead } = {}): Promise<number> {
   if (!(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return 0;
   const candidates = await autoRuleCandidates(db, o);
   if (!candidates.length) return 0;
   const facts = await loadFactsMany(db, candidates.map((c) => c.item), now);
-  const events = candidates.filter((c) => facts.get(itemId(c.item))?.runner.review?.ready === true)
-    .map((c) => ({ item: c.item, at: now, key: `auto-eligible:${c.head}`, kind: "auto-eligible" as const }));
+  const ready = candidates.filter((c) => facts.get(itemId(c.item))?.runner.review?.ready === true);
+  const read = o.sensitive ?? readSensitive;
+  const clean: typeof ready = [];
+  for (const c of ready) if ((await read(c.item.repo, c.item.number, c.head))?.length === 0) clean.push(c);
+  const events = clean.map((c) => ({ item: c.item, at: now, key: `auto-eligible:${c.head}`, kind: "auto-eligible" as const }));
   if (events.length) await emit(db, ...events);
   return events.length;
 }

@@ -67,8 +67,8 @@ const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().
 
 /**
  * The push of a task's commit to its PR's branch (design 3.2 step 6), under the item core's grant (guardTaskPush, which reads the
- * PR on GitHub at the task's starting head) and with git's lease on that head, through write.ts, which records it in own_pushes
- * and push_outcomes. The commit is in AutoCraft's clone, where the harness made it. A branch that moved, or a push GitHub refuses
+ * PR on GitHub at the task's starting head) and with git's lease on that head, through write.ts, which records it in own_pushes.
+ * The commit is in AutoCraft's clone, where the harness made it. A branch that moved, or a push GitHub refuses
  * for good (no access to the fork, a workflow file, a protected branch), pushes nothing and says why; a failure that passes is
  * infra on the github layer.
  */
