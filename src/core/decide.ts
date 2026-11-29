@@ -1029,8 +1029,12 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold,
     actions.push(act("verify", f.head, { bucket: f.verifyCarry ? "carry" : f.verifyUnavailable ? "unavailable" : "plan" }));
   }
 
-  // Approve the CI runs GitHub holds for a fork PR's reviewed head (a merge entry's head); on a PR a person started, approved or commanded, at its head, reviewed or not.
-  const approveHead = mx || (r && takeReview && r.head === f.head) ? qHead : personWork(f) ? f.head : null;
+  // Approve the CI runs GitHub holds for a fork PR's reviewed head; on a PR a person started, approved or commanded (a merge entry among
+  // them), reviewed or not, at the head they did so at or our own pushes on top of it. A fork's runs use its own workflow files, so an
+  // author's commits after that head (which may change .github/) are approved only once a take review reads them; our own pushes write
+  // no CI files (trustPath), and a merge of the default branch brings only its own.
+  const seen = personWork(f) && (!!f.personSawHead || !!ownImplementation(f));
+  const approveHead = (r && takeReview && r.head === f.head) || seen ? f.head : null;
   if (!held && approveHead && f.checksHere && f.checksOpen && f.runs
     && (f.runs.reread || (f.runs.crossRepo && f.runs.approvable > 0))) actions.push(act("approve-ci", approveHead));
 

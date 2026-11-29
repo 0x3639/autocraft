@@ -37,7 +37,7 @@ export type WorkflowRow = {
   base_head: string | null; approved_by: string | null; approved_at: string | null; approved_via: string | null; stopped_by: string | null; stopped_at: string | null;
   blocker: string | null; blocker_params: string | null; rec: string | null; rec_at: string | null; rec_head: string | null; plan: string; legacy_preapproval_id: number | null;
   updated_at: string; step: string | null; pr_number: number | string | null; version: number; accepted_head: string | null; review_asked_at: string | null; taken_by: string | null;
-  closed_waits: string | null;
+  closed_waits: string | null; person_head: string | null;
 };
 
 /** Blockers earlier releases wrote that no longer exist; a row stopped at one reads as `other` until src/workflow/retired-stops.ts resumes it. */
@@ -72,7 +72,7 @@ export function workflowOf(r: WorkflowRow): ItemWorkflow {
     startedBy: r.started_by, startedAt: r.started_at, startedVia: r.started_via as Surface, baseHead: r.base_head, acceptedHead: r.accepted_head,
     approvedBy: r.approved_by, approvedAt: r.approved_at, approvedVia: r.approved_via as Surface | null,
     stoppedBy: r.stopped_by, stoppedAt: r.stopped_at, takenBy: r.taken_by ?? null,
-    closedWaits: parse<ClosedWaits | null>(r.closed_waits, null),
+    closedWaits: parse<ClosedWaits | null>(r.closed_waits, null), personHead: r.person_head ?? null,
     blocker: (r.blocker !== null && RETIRED_BLOCKERS.includes(r.blocker) ? "other" : r.blocker) as Blocker | null, blockerParams: heldParams(parse<Record<string, unknown> | null>(r.blocker_params, null)),
     rec: parse<Recommendation | null>(r.rec, null), recAt: r.rec_at, recHead: r.rec_head,
     plan: parse<PlanPart[]>(r.plan, []), step: r.step, prNumber: r.pr_number === null ? null : Number(r.pr_number), reviewAskedAt: r.review_asked_at, legacyPreapprovalId: r.legacy_preapproval_id === null ? null : Number(r.legacy_preapproval_id), version: Number(r.version), updatedAt: r.updated_at,
@@ -88,6 +88,7 @@ const factOf = (w: ItemWorkflow, own: boolean, goOn: string | null): WorkflowFac
   return {
     id: w.id, entry: w.entry, approved: w.approvedBy !== null, approvedBy: w.approvedBy, startedBy: w.startedBy, startedAt: w.startedAt, weight: w.weight, state: w.state, own,
     since: goOn !== null && goOn > w.startedAt ? goOn : w.startedAt, reviewAskedAt: w.reviewAskedAt, baseHead: w.baseHead,
+    personHead: w.personHead ?? (w.startedBy !== RULE_STARTER || w.approvedBy !== null || w.takenBy !== null ? w.baseHead : null),
     ...(dropped.length ? { dropped } : {}), ...(droppedFindings.length ? { droppedFindings } : {}), ...(ask ? { authorAsk: ask.auto ? "auto" as const : "person" as const } : {}),
   };
 };
@@ -401,7 +402,7 @@ export async function startWorkflows(db: Db, rows: NewWorkflow[]): Promise<Map<R
         const at = w.at ?? now;
         return {
           repo: w.repo, number: w.number, kind: w.kind, entry: w.entry, weight: w.weight, state: "running", started_by: w.startedBy, started_at: at, started_via: w.startedVia,
-          base_head: w.baseHead ?? null, accepted_head: w.kind === "pr" ? w.baseHead ?? null : null, approved_by: w.approvedBy ?? null, approved_at: w.approvedBy ? at : null, approved_via: w.approvedBy ? w.approvedVia ?? null : null,
+          base_head: w.baseHead ?? null, accepted_head: w.kind === "pr" ? w.baseHead ?? null : null, person_head: w.kind === "pr" && w.startedBy !== RULE_STARTER ? w.baseHead ?? null : null, approved_by: w.approvedBy ?? null, approved_at: w.approvedBy ? at : null, approved_via: w.approvedBy ? w.approvedVia ?? null : null,
           plan: JSON.stringify(w.plan ?? []), step: w.step ?? null, updated_at: at,
         };
       })).onConflict((oc: any) => oc.doNothing()).returning(["id", "repo", "number"])) as { id: number; repo: string; number: number }[];
@@ -421,7 +422,7 @@ const PATCH_COLUMNS: { [K in keyof WorkflowPatch]-?: (v: never) => [string, Cell
   stoppedBy: (v) => ["stopped_by", v], stoppedAt: (v) => ["stopped_at", v], takenBy: (v) => ["taken_by", v], blocker: (v) => ["blocker", v],
   blockerParams: (v) => ["blocker_params", v ? JSON.stringify(v) : null], rec: (v) => ["rec", v ? JSON.stringify(v) : null], recAt: (v) => ["rec_at", v],
   recHead: (v) => ["rec_head", v], plan: (v) => ["plan", JSON.stringify(v ?? [])], step: (v) => ["step", v], reviewAskedAt: (v) => ["review_asked_at", v],
-  closedWaits: (v) => ["closed_waits", v ? JSON.stringify(v) : null], legacyPreapprovalId: (v) => ["legacy_preapproval_id", v],
+  closedWaits: (v) => ["closed_waits", v ? JSON.stringify(v) : null], personHead: (v) => ["person_head", v], legacyPreapprovalId: (v) => ["legacy_preapproval_id", v],
 };
 
 /** The rows to write per distinct column set; patches of the same id merge in order. Every row sets `updated_at` (the live topic `workflows`). */

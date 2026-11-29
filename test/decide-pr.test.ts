@@ -181,6 +181,7 @@ const rows: Row[] = [
   { name: "runs of a same-repo PR are not approved", facts: { runs: runs({ crossRepo: false, blocked: "unsupported" }) }, expect: { state: "ci-approval", actions: [], code: "ci-approval-failed", who: "person" } },
   { name: "runs of a PR a person started are approved in a repo that is off", facts: { runs: runs({ waiting: 2 }), repoOn: false }, expect: { state: "ci-approval", actions: ["approve-ci"] } },
   { name: "runs of a started PR are approved before its review", facts: { review: null, runs: runs({ waiting: 2 }) }, expect: { actions: ["approve-ci", "review"] } },
+  { name: "runs at an author's head no person saw wait for a review of the new commits", facts: { review: null, personSawHead: false, runs: runs({ waiting: 2 }) }, expect: { actions: ["review"] } },
   { name: "runs of an unstarted PR are not approved before its review", facts: { ...UNSTARTED, review: null, runs: runs({ waiting: 2 }) }, expect: { actions: ["review"] } },
   { name: "runs of a PR nobody started wait for the repo to be switched on", facts: { ...UNSTARTED, runs: runs({ blocked: "off" }), repoOn: false }, expect: { state: "ci-approval", code: "repo-off", who: "person" } },
   { name: "checks of another head: nothing to approve", facts: { runs: runs(), checksHere: false, ci: "unknown" }, expect: { state: "ci-approval", actions: [] } },

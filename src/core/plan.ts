@@ -274,6 +274,8 @@ export type PrFacts = {
     /** Why the pipeline does not approve them: the repo is Off, GitHub refused AutoCraft the permission, approving failed twice, or they are not runs it approves (not a fork's pull_request); null when it will. */
     blocked: "off" | "denied" | "failed" | "unsupported" | null;
   } | null;
+  /** The head is the one a person last started, approved, answered or commanded the workflow at, or our own pushes on top of it (src/data/workflow/types.ts WorkflowFact.personHead). */
+  personSawHead?: boolean;
 
   /** The latest merge attempt at the reviewed head. */
   lastMerge: { outcome: string; reason: string | null; ci: string | null; mergeable: string | null; /** Refused tries at this head. */ refusals?: number; /** When the last try was made. */ at?: string } | null;

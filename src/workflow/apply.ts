@@ -637,6 +637,8 @@ async function carryOut(c: fx.Ctx, r: Run, wf: ItemWorkflow | null, actor: Actor
     const pr = live.kind === "issue" && !r.pick ? await issuePr(live) : null;
     if (pr?.head) patch.acceptedHead = pr.head;
   }
+  // The head the person's command is about: fork CI runs are approved there and at our own pushes on top of it (src/core/decide.ts).
+  if (runs && live.kind === "pr" && item.head) patch.personHead = item.head;
   // A PR that merges without a review is reviewed once a person asks for it. The word merge approves the author's commits without that (resolve.ts);
   // commits the review round has read keep its review, whose fixes still count.
   if (live.entry === "merge" && r.again === "review") patch.reviewAskedAt = (r.answers ? live.recAt : null) ?? at;

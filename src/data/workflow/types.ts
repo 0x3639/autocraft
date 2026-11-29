@@ -16,6 +16,8 @@ export type WorkflowFact = {
   reviewAskedAt: string | null;
   /** The PR head the workflow last accepted (`base_head`); for an issue, the implementation head its files were shown at. */
   baseHead: string | null;
+  /** A PR's head a person last started, approved, answered or commanded the workflow at (`person_head`; `baseHead` on rows written before it was kept); null when no person did. */
+  personHead: string | null;
   /** The lower-case titles of the parts a person dropped from its plan, but the pre-merge review's findings; absent when none. */
   dropped?: string[];
   /** The pre-merge findings a person dropped from the plan of a workflow approved for merge: lower-case title and the head they were dropped at; absent when none. */

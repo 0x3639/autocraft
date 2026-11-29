@@ -384,6 +384,8 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     base.checksHere = ch?.head_oid === head;
     base.checksOpen = base.checksHere && ch!.state === "OPEN" && !ch!.is_draft;
     base.runs = runsOf(d.merge.runs.get(`${ref}@${head}`), true);
+    const seen = wfFact?.personHead;
+    if (seen && pushChainOf(patch.pushes, head).includes(seen)) base.personSawHead = true;
   }
   base.postmerge = landed;
   if (!inScope) {
