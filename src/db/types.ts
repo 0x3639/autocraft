@@ -1400,6 +1400,7 @@ export interface ItemState {
   approved_at: string | null;
   approved_via: string | null;
   accepted_head: string | null;
+  seen_head: string | null;
   weight: Generated<number>;
   parts: Generated<string>;
   author_ask_by: string | null;
@@ -2152,6 +2153,15 @@ export interface PrFiles {
   additions: number;
   deletions: number;
   change_type: string;
+}
+
+export interface PrHeadFailures {
+  repo: string;
+  head_sha: string;
+  state: string;
+  keys: string;
+  reason: string | null;
+  read_at: string;
 }
 
 export interface PrStatusComments {
@@ -3246,6 +3256,7 @@ export interface DB {
   pr_checks: PrChecks;
   pr_commits: PrCommits;
   pr_files: PrFiles;
+  pr_head_failures: PrHeadFailures;
   pr_status_comments: PrStatusComments;
   preapprovals: Preapprovals;
   premerge_followups: PremergeFollowups;
@@ -3483,6 +3494,7 @@ export interface DB {
   "main.pr_checks": PrChecks;
   "main.pr_commits": PrCommits;
   "main.pr_files": PrFiles;
+  "main.pr_head_failures": PrHeadFailures;
   "main.pr_status_comments": PrStatusComments;
   "main.preapprovals": Preapprovals;
   "main.premerge_followups": PremergeFollowups;
@@ -3668,7 +3680,7 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -3724,6 +3736,7 @@ export const COLUMNS = {
   pr_checks: ["repo", "number", "head_oid", "state", "is_draft", "overall", "checks", "mergeable", "maintainer_can_modify", "fetched_at", "merge_state"],
   pr_commits: ["repo", "number", "oid", "committed_at", "author", "first_seen_at", "co_authors", "message"],
   pr_files: ["repo", "number", "head", "path", "additions", "deletions", "change_type"],
+  pr_head_failures: ["repo", "head_sha", "state", "keys", "reason", "read_at"],
   pr_status_comments: ["repo", "number", "comment_id", "author", "line", "steps", "final", "failures", "retry_at", "updated_at", "pinged", "ping_failures"],
   preapprovals: ["id", "repo", "number", "by", "at", "instructions", "state", "from_head", "head", "reason", "updated_at", "fix_id", "workflow_id", "reason_code", "reason_params"],
   premerge_followups: ["repo", "number", "head_oid", "issue_number", "url", "state", "at", "note"],

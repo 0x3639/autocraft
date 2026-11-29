@@ -271,6 +271,11 @@ export type ItemRow = {
   /** The merge approval. On an issue: `implement and merge`. */
   approved: By | null;
   acceptedHead: string | null;
+  /**
+   * The head of a person's last command or answer on the item (a start, a yes, a `do`); delta reviews and our own pushes
+   * never move it. Check 14 approves fork runs only at this head (design 2.7).
+   */
+  seenHead: string | null;
   weight: number;
   parts: Part[];
   /** Set by an `ask author`; cleared by the reducer when the author pushes or comments after it. */
@@ -298,7 +303,9 @@ export type ItemRow = {
   /**
    * Set by the reducer from MergeEvent `refused`; cleared when the head moves or a later merge starts or merges. A refusal
    * that can clear is also cleared by the next mirror event on the item (head-moved, checks-changed, mergeable-changed,
-   * review-submitted), so next() offers the merge again once GitHub's data changed.
+   * review-submitted), so next() offers the merge again once GitHub's data changed. A refusal that cannot clear by itself
+   * (a required human review) is cleared by an approving `review-submitted` and by `mergeable-changed`, so next() offers the
+   * merge again and the mechanics refuse once more if the rule still holds (design 6.2).
    */
   mergeRefused: MergeRefused | null;
   /**
@@ -397,7 +404,7 @@ export type CiFacts = {
    * ref `item:<repo>#<n>`, the reason) instead of approving again; it ends when the runs start or the head moves. Never a question.
    */
   forkApprovalRefused: { at: string; reason: string } | null;
-  /** Commits after the accepted head touch `.github/` (fork runs are then never approved). */
+  /** Commits after the head a person saw touch `.github/` (fork runs are then never approved). */
   touchesWorkflows: boolean;
 };
 
@@ -495,7 +502,14 @@ export type IssueFacts = FactsBase & {
   /** The newest issue review task and its recommendation; null when there is none. */
   review: { taskId: number; recommendation: Recommendation | null } | null;
   implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;
+  /**
+   * The close effect next() sends after the implementation PR merged failed past its last retry. next() then waits `github`
+   * (what `refused`, ref `item:<repo>#<n>`, the reason) and sends nothing; it ends when the issue is closed.
+   */
+  closeRefused: CloseRefused | null;
 };
+
+export type CloseRefused = { at: string; reason: string };
 
 export type Facts = PrFacts | IssueFacts;
 
@@ -524,8 +538,9 @@ export type Next =
 // ---- events (2.4, 2.6) ----------------------------------------------------------------------------------------------------
 
 /** What a person sent, as applied: the reader's commands, already authorised (src/commands). */
-export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string };
-export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null };
+/** `head`: the head the person saw; a start accepts it. */
+export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null };
+export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null };
 
 /**
  * Everything that can change an item (closed set). Item events carry the item; resource events carry re-check keys and

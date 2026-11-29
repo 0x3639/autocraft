@@ -59,6 +59,10 @@ export type Request = {
   replyTo?: string;
   /** The question the text answers, when the surface knows it. */
   questionId?: number;
+  /** The pull request's head the person saw: the head the comment was written at, or the head of the dashboard's view. */
+  head?: string;
+  /** When the person sent the text (a comment's created_at, a Discord interaction); request() stamps its events with it, else the wall clock. */
+  at?: string;
 };
 
 export type RefusedCode = "not-signed-in" | "no-write-access" | "not-tracked" | "not-found" | "already-answered" | "not-applicable" | "core-off";

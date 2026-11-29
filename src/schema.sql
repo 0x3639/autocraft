@@ -2116,6 +2116,19 @@ CREATE TABLE IF NOT EXISTS main_ci_failures (
   PRIMARY KEY (repo, head_sha)
 );
 
+-- The failing tests and locations of a red PR head, per failed check, from its failure logs (src/mainci/no-new.ts), in the
+-- shape of main_ci_failures. Kept so a restart does not read a head's logs again and an unread head keeps its first read time
+-- (a day unread counts as new); not pruned against main_ci.
+CREATE TABLE IF NOT EXISTS pr_head_failures (
+  repo TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  state TEXT NOT NULL,
+  keys TEXT NOT NULL,
+  reason TEXT,                        -- one line: why it is unread
+  read_at TEXT NOT NULL,
+  PRIMARY KEY (repo, head_sha)
+);
+
 -- A PR head's failing required checks compared with the default branch's at its red settled head (main_head), src/mainci/no-new.ts.
 -- One row per PR head; a later main head, or a failing check outside `failing`, replaces it. state: not-new (every failing check fails
 -- on main in the same steps with no failing test or location main's does not have: CI counts as passing) | new (some failure is not
@@ -3411,6 +3424,7 @@ CREATE TABLE IF NOT EXISTS item_state (
   started_by TEXT, started_at TEXT, started_via TEXT,
   approved_by TEXT, approved_at TEXT, approved_via TEXT, -- the merge approval; it carries through AutoCraft's own pushes
   accepted_head TEXT,                 -- the last head a person accepted, moved by our own pushes and accepted author commits
+  seen_head TEXT,                     -- the head of a person's last command or answer; never moved by delta reviews or our own pushes
   weight INTEGER NOT NULL DEFAULT 5 CHECK (weight BETWEEN 1 AND 10),
   parts TEXT NOT NULL DEFAULT '[]',   -- JSON Part[]
   author_ask_by TEXT, author_ask_at TEXT, author_ask_via TEXT, -- a pending `ask author`: wait author until their push or comment after it

@@ -17,7 +17,8 @@ export type EffectKind = (typeof EFFECT_KINDS)[number];
  * `key` makes it the same write: a second effect with the key is not added (effects.effect_key).
  */
 export type Effect = { item: ItemKey; as: string | null; key: string | null } & (
-  | { kind: "comment"; body: string }
+  /** `note`: a task reply's kind and model, which the writer passes to src/github/write.ts as the model note line. */
+  | { kind: "comment"; body: string; note?: { kind: string; model: string | null } }
   | { kind: "comment-edit"; commentId: string; body: string }
   /** The one status comment per started item, edited when the state line changes. */
   | { kind: "status-comment"; line: string; body: string }

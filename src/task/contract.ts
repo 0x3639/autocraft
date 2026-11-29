@@ -2,6 +2,9 @@
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
 import type { By, CannotRule, ItemKey, Part, Question } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
+import type { Db } from "../db/index.ts";
+import type { GateDeps } from "./gate.ts";
+import type { SessionDeps } from "./session.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
@@ -49,6 +52,8 @@ export type TaskTrigger = {
   /** The review task whose findings a fix makes, or the question an answer came from. */
   taskId?: number;
   questionId?: number;
+  /** `ci-fix` on the repo's red-main PR: the failure is its task, so it never ends "not the PR's". */
+  redMain?: true;
   /** A preset of `do` (autorepin). */
   preset?: "autorepin";
   /** The surface and message a `do` reply goes back to. */
@@ -106,6 +111,8 @@ export type TaskResult = {
   fixedParts?: number[];
   /** `implement`: the PR it opened. */
   openedPr?: number;
+  /** The model the session ran on (`SessionPrompt.model`), for the note line of a reply posted on GitHub. */
+  model?: string;
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
   /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
@@ -198,12 +205,14 @@ export type GateStep = (typeof GATE_STEPS)[number];
 
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
-  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "out-of-scope" | "blocking" | "push-refused";
+  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "out-of-scope" | "blocking" | "push-refused"
+  | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
 
 /** One gate pass. A refusal names every problem found up to the step that refused. */
 export type GateResult =
-  | { pass: true; head: string; steps: { step: GateStep; ok: true }[] }
+  /** `pr`: the pull request the push opened (an `implement` task's own branch). */
+  | { pass: true; head: string; pr?: number; steps: { step: GateStep; ok: true }[] }
   | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string } };
 
 /** A gate pass as kept on its run (task_runs.gate). */
@@ -263,7 +272,15 @@ export type SessionInput = {
   earlier: string | null;
   /** An open question the task should know of. */
   question?: Question | null;
+  /** The kind's own context (`KindModule.context`); null when the kind has none. */
+  context: KindContext | null;
 };
+
+/**
+ * What a kind reads for its prompt beyond the item: text for the prompt, files placed under `/work/inputs`, and a diff that
+ * takes the place of the PR's own diff when present (a delta review's, a post-merge review's).
+ */
+export type KindContext = { text: string | null; files: { path: string; text: string }[]; diff?: string | null };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */
 export type KindModule = {
@@ -275,6 +292,12 @@ export type KindModule = {
   scopeSentence(task: Task): string | null;
   /** The run's end from the session's report and the harness's own reading of the pod. */
   end(task: Task, report: SessionReport): RunEnd;
+  /** Reads what the prompt needs before the seed (runTask calls it first): a `task` replaces the one run, an `end` is the run's end. */
+  prepare?(db: Db, task: Task): Promise<{ task: Task } | { end: RunEnd }>;
+  /** The kind's context for its prompt (sessionInput calls it). */
+  context?(db: Db, task: Task): Promise<KindContext>;
+  /** The kind's own run when it is more than a seed and a prompt (`update`, `conflict`); the task step dispatches `run ?? runTask`. */
+  run?(db: Db, task: Task, run: TaskRun, deps: { session: SessionDeps; gate: GateDeps }): Promise<RunEnd>;
 };
 
 /** The report a session returns (design 3.1). */
