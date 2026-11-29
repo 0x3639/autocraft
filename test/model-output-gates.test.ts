@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { parseCheck } from "../src/legacy/patchcheck/index.ts";
 import { parsePlanReply } from "../src/security/plan.ts";
 import { wholeReplyJson } from "../src/core/reply-json.ts";
-import { checkFormat } from "../src/task/lint/index.ts";
+import { checkFormat } from "../src/security/format-fold.ts";
 
 test("a verdict is read from one JSON value only", () => {
   const ok = '{"verdict":"reject","reasons":"adds a dependency","problems":[]}';

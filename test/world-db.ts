@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { acting } from "./acting.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";
 import { PREMERGE_FIX_ROUNDS } from "../src/core/rules.ts";
-import { diffCacheDir, recordDiffFacts } from "../src/task/review/diff.ts";
+import { diffCacheDir } from "../src/task/review/diff.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import type { BatchDeps } from "../src/merge/batch.ts";
 import type { CommandResult, MergeDeps } from "../src/merge/index.ts";
@@ -259,10 +259,9 @@ export async function world() {
     async premerge(n: number, kind: "clean" | "defect", fixable = true, title = "off by one", blocking?: PremergeFinding["blocking"]) {
       const findings: PremergeFinding[] = kind === "clean" ? [] : [{ severity: "defect", file: "src/lib.rs", line: 3, title, scenario: "an empty list panics", ...(fixable ? { fix: { file: "src/lib.rs", change: "check the bound" } } : {}), ...(blocking ? { blocking } : {}) }];
       await db.prepare("INSERT INTO premerge_reviews (repo, number, head_oid, at, run_id, model, findings, searched) VALUES ('app', ?, ?, ?, 'pm', 'test', ?, '')").run(n, await headOf(n), T0, JSON.stringify(findings));
-      // The real pre-merge review caches the diff it read; the merge rule reads it from there.
+      // The real pre-merge review caches the diff it read.
       mkdirSync(join(diffCacheDir(), "app"), { recursive: true });
       writeFileSync(join(diffCacheDir(), "app", `${n}-${await headOf(n)}.diff`), "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-x\n+y\n");
-      await recordDiffFacts(db, "app", n, await headOf(n));
       return w;
     },
     /** The PR's automatic pre-merge fix-up rounds are used up (PREMERGE_FIX_ROUNDS failed rows). */

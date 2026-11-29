@@ -1,13 +1,20 @@
 // The item session (design 3.1) driven by a stubbed runner: a pushing try whose first change the gate refuses goes back to the
 // same harness session as a follow-up and is pushed on the second; the next pushing task resumes that session and reseeds its
 // workspace at the new head; a read-only review runs in a session and workspace of its own that end with it, and one that reports a
-// push never reaches the change or the gate; a task cancelled between turns stops before its next turn.
+// push never reaches the change or the gate; a task cancelled between turns stops before its next turn. An issue's task gets no
+// PR diff; a delta review of commits that leave the PR's own diff as it was ends accepted before any model turn; a lint step the
+// change made fail goes back to the model as a finding, and only a lint task that ran no step is infra.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createEnv, hello } from "../src/build/envs.ts";
+import { appendLog, claim, createTask, finishTask } from "../src/build/tasks.ts";
 import { sessionsOf } from "../src/data/task/sessions.ts";
 import type { GateInput, GateResult, KindModule, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
-import { runTask, TaskStoppedError, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
+import { lintPlan, readLint } from "../src/task/lint/index.ts";
+import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
+import { runTask, sessionInput, sessionFor, TaskStoppedError, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import type { InputFile, Seed, WorkspaceDeps } from "../src/task/workspace.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
 
 const item = { repo: "demo", number: 7 };
@@ -136,5 +143,62 @@ test("a stubbed runner drives a pushing turn through a gate refusal, a resumed t
   assert.equal(turns.length, turnsBefore + 1, "no further turn is sent");
   assert.equal(gates.length, 3, "a cancelled task never reaches the gate");
 
+  await t.close();
+});
+
+test("an issue's task gets no PR diff, and a delta review of an unchanged own diff ends accepted before any turn", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const inputs = {
+    item: async () => ({ title: "Crash", body: "", comments: [] }), parts: async () => [], question: async () => null,
+    ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false, isPr: async () => false,
+    prDiff: async (): Promise<string> => { throw new Error("an issue has no PR diff"); },
+  };
+  const session = await sessionFor(db, item, "read-only", "2026-01-01T00:00:00Z");
+  // An issue review and a do task on an issue both start at the default branch head.
+  for (const o of [{ kind: "review", scope: "issue", pushes: false }, { kind: "do", scope: "read-only", pushes: false }] as const) {
+    const { input, files } = await sessionInput(db, task(10, { ...o, trigger: {} }), session, { run: run(10, 10), inputs });
+    assert.equal(input.diff, null);
+    assert.equal(files.length, 0);
+  }
+
+  const diff = (line: string) => `diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-x\n+${line}\n`;
+  let after = diff("y");
+  const deps: ReviewContextDeps = {
+    ownDiffs: async () => ({ ok: true, before: diff("y").replace("@@ -1 +1 @@", "@@ -4 +4 @@"), after }),
+    merged: async () => ({ ok: false, tooLarge: false, error: "unused" }),
+    baseRef: async () => "main",
+  };
+  const delta = task(11, { kind: "review", scope: "delta", pushes: false, headAtStart: HEAD2, trigger: { from: HEAD1 } });
+  const same = await reviewBeforeRun(db, delta, deps);
+  assert.ok("end" in same && same.end.end === "outcome" && same.end.outcome === "replied" && same.end.result?.accepted === true, "a merge of main that moved the PR's lines is accepted without a turn");
+  after = diff("z");
+  assert.ok("task" in await reviewBeforeRun(db, delta, deps), "a changed own diff goes to the model");
+  await t.close();
+});
+
+test("a lint step the change made fail is a finding for the model; a lint task that ran no step is infra", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await db.run(db.k.insertInto("tracked_repos").values([{ name: "demo", pipeline: 1 }]));
+  await putRepos(db, [{ name: "demo", visibility: "public" }]);
+  const env = "lint-env";
+  await createEnv(db, { id: env, label: env, kind: "local-sandbox", slots: 2 }, "op");
+  await hello(db, env, { version: "1.0", capabilities: { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["rust-stable"] }, slots: 8 });
+  const lintTask = async () => {
+    const id = await createTask(db, { step: "gate-lint", repo: "demo", number: 7, headSha: HEAD1, baseSha: HEAD2, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
+    await claim(db, env, 1);
+    return id;
+  };
+  const stale = await lintTask();
+  await appendLog(db, env, stale, "fetch deps", "error: the lock file needs to be updated but --locked was passed\n");
+  await finishTask(db, env, stale, { results: [{ step: "fetch deps", exitCode: 101, durationMs: 5, timedOut: false }], summary: "fetch deps failed" });
+  const r = await readLint(db, stale);
+  assert.equal(r.kind, "result");
+  assert.ok(r.kind === "result" && r.findings.some((f) => /lock file needs to be updated/.test(f.rendered)), "the step's output reaches the model");
+
+  const lost = await lintTask();
+  await finishTask(db, env, lost, { results: [], summary: "the pod was evicted", failed: true });
+  assert.equal((await readLint(db, lost)).kind, "infra-failed");
   await t.close();
 });
