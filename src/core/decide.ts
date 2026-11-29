@@ -2,7 +2,7 @@
 import {
   BATCHABLE, OFF_DEFAULT_REASON, passesNote, autoEligible, PREMERGE_DEFECT_REASON, PREMERGE_UNSURE_REASON, PREMERGE_FAILED_REASON, PREMERGE_MAX_TRIES, premergeRetryAt, RETRY_AFTER_MS,
   RULE_LABELS, RULE_SIZES, RULE_TIERS, UNSURE_REASON, VERIFY_UNAVAILABLE, ciAllows, conflictNote, verifyAllows, verifyOk,
-  FIXUP_MAX_ATTEMPTS, CIFIX_FINAL_STATES, CIFIX_MAX_PUSHES_PER_PR, CIFIX_MAX_TRIES, CIFIX_MAX_TRIES_PER_PR, RUNS_PERMISSION, STATE_REFUSAL, TRANSIENT_REFUSAL, BASE_UPDATES_BEFORE_BATCH,
+  FIXUP_MAX_ATTEMPTS, CIFIX_FINAL_STATES, CIFIX_MAX_PUSHES_PER_PR, CIFIX_MAX_TRIES, CIFIX_MAX_TRIES_PER_PR, RUNS_PERMISSION, STATE_REFUSAL, TRANSIENT_REFUSAL, BASE_UPDATES_BEFORE_BATCH, grantFixes,
 } from "./rules.ts";
 import { IMPLEMENT_RETRIES } from "./backoff.ts";
 import { UNCHECKED_REASON } from "./sensitive.ts";
@@ -302,6 +302,8 @@ const RED_CI = person("ci-fix-failed", "a person to look at the red CI");
 /** What a push that may not be made waits on: the repo's switch for a PR nobody started, or the maintainer's answer the started review ends with. */
 const pushOff = (f: Pick<PrFacts, "repoOn" | "workflow" | "standing">): Wait => (writesOn(f) ? ANSWER : REPO_OFF);
 const RESOLVE = person("conflict-person", "a person to resolve the conflict");
+/** GitHub refused our push for a permission the GitHub App lacks (grantFixes): the installation webhook of the grant lets the step run again. */
+const PUSH_PERMISSION = system("push-permission", "the GitHub App's Workflows permission: GitHub refused AutoCraft's push because it changes CI workflow files, and the push runs again once the permission is granted");
 const hhmm = (ms: number | undefined): string => (ms === undefined ? "" : ` after ${new Date(ms).toISOString().slice(11, 16)} UTC`);
 /** Our merge of the base failed for a reason of AutoCraft's own or GitHub's: it runs again after its backoff (PATCH_RETRY_DELAYS_MS). */
 const conflictRetry = (c: NonNullable<PrFacts["conflict"]>): Wait =>
@@ -419,7 +421,7 @@ export function reviseOf(f: PrFacts): { review: boolean; ci: boolean } | null {
 
 /** ask-retry: the ask comment never reached GitHub and is due again after a backoff (fixup.unsent). */
 /** retry: the last try failed for a reason of AutoCraft's own or GitHub's and runs again after its backoff (fixup.retry). */
-export type FixupBucket = "fix" | "unapproved" | "cannot-push" | "ask" | "ask-retry" | "asked" | "hold" | "retry";
+export type FixupBucket = "fix" | "unapproved" | "cannot-push" | "ask" | "ask-retry" | "asked" | "hold" | "retry" | "permission";
 const notHeld = (f: PrFacts): boolean => f.inScope && !f.integration && !f.heldBacklog;
 
 /** Where a take-fix review at the current head stands with the fix-up: the bucket and whether the step has recorded a final row for the head. */
@@ -439,6 +441,8 @@ export function fixupOf(f: PrFacts): { bucket: FixupBucket; done: boolean } | nu
   if (has("asked") && !f.pushable) return owned ? toPerson : { bucket: "asked", done: true };
   if (has("comment-failed") || x.unsent === "final") return { bucket: "cannot-push", done: true };
   // A stored patch waits for its lint task, or for the backoff of a push or check tried again later: no new try, no ask.
+  // A push refusal that a permission grant ends holds the head until the grant, asking nobody.
+  if (!has("pushed") && has("push-denied") && grantFixes(x.held)) return { bucket: "permission", done: false };
   if (has("pushed") || has("push-denied")) return { bucket: "hold", done: true };
   if (has("linting")) return x.retry ? { bucket: "retry", done: false } : { bucket: "hold", done: true };
   if (has("cannot-push") && !f.pushable) return ask(true);
@@ -646,7 +650,7 @@ export function settlesConflict({ conflict: c, pushable }: Pick<PrFacts, "confli
     case "merge": case "unapproved": case "done": return "merge";
     case "linting": return pushable ? "merge" : "person";
     // The daily cap holds only PRs whose merge nobody approved; an approved merge lifts it.
-    case "capped": case "retry": return "merge";
+    case "capped": case "retry": case "permission": return "merge";
     case "ask": case "ask-retry": case "asked": return "contributor";
     default: return "person";
   }
@@ -660,6 +664,7 @@ const stuckWait = (f: PrFacts): Wait | null => {
   if (unapprovedStop(f)) return ANSWER;
   if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "capped") return system("conflict-cap", "conflict merge cap for today reached; next merge tomorrow");
   if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "retry") return conflictRetry(f.conflict);
+  if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "permission") return PUSH_PERMISSION;
   if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "ask-retry") return unsentWait("the comment asking the contributor to resolve the conflict", f.conflict.until);
   if (f.mergeable === "CONFLICTING" && f.conflict && ["ask", "asked", "held"].includes(f.conflict.bucket)) {
     // The person who approved the merge settles a conflict our step could not, whether or not the contributor was asked too.
@@ -738,9 +743,9 @@ function unassignOf(f: PrFacts, state: PlanState, actions: Action[]): Action[] {
   const waitingToReview = (f.reviewHold?.kind === "ci" && !f.reviewHold.red) || f.reviewHold?.kind === "interval";
   const working = actions.some(worksOn) || inBatch || flying;
   // A conflicting PR whose conflict step has nothing to do (asked, held, not approved, done) waits on its author, whatever the queue state says.
-  const conflictStuck = f.mergeable === "CONFLICTING" && !!f.conflict && !["merge", "linting", "capped", "ask-retry", "retry"].includes(f.conflict.bucket);
+  const conflictStuck = f.mergeable === "CONFLICTING" && !!f.conflict && !["merge", "linting", "capped", "ask-retry", "retry", "permission"].includes(f.conflict.bucket);
   // A comment that did not reach GitHub is posted again by the pipeline after its backoff: the PR stays ours meanwhile.
-  const retrying = (f.mergeable === "CONFLICTING" && (f.conflict?.bucket === "ask-retry" || f.conflict?.bucket === "retry")) || fx?.bucket === "ask-retry" || fx?.bucket === "retry" || cf === "comment-wait";
+  const retrying = (f.mergeable === "CONFLICTING" && (f.conflict?.bucket === "ask-retry" || f.conflict?.bucket === "retry" || f.conflict?.bucket === "permission")) || fx?.bucket === "ask-retry" || fx?.bucket === "retry" || fx?.bucket === "permission" || cf === "comment-wait";
   const gaveUp = state === "opus-close" || state === "verify-failed" || state === "verify-error" || state === "batch-failed" || conflictStuck
     || (!!fx && (fx.bucket === "cannot-push" || fx.bucket === "asked" || (fx.bucket === "hold" && !fx.done))) || cf === "failed" || cf === "capped" || cf === "cannot-push" || cf === "done"
     || (state === "ci-approval" && !writesOn(f)) || ownImplementation(f)?.state === "stuck";
@@ -755,11 +760,13 @@ function fixupWait(f: PrFacts, fx: { bucket: FixupBucket; done: boolean } | null
   if (f.mergeable === "CONFLICTING") return f.conflict?.bucket === "unapproved" ? pushOff(f)
     : f.conflict?.bucket === "ask-retry" ? unsentWait("the comment asking the contributor to resolve the conflict", f.conflict.until)
     : f.conflict?.bucket === "retry" ? conflictRetry(f.conflict)
+    : f.conflict?.bucket === "permission" ? PUSH_PERMISSION
     : contributor("conflict-contributor", "the contributor's merge of the base branch");
   switch (fx?.bucket) {
     case "asked": return AUTHOR_FIXES;
     case "ask-retry": return unsentWait("the comment asking the contributor for the fixes", unsentUntil(f.fixup?.unsent));
     case "retry": return fixRetry(f.fixup?.retry);
+    case "permission": return PUSH_PERMISSION;
     case "cannot-push": return f.fixup?.recorded.includes("comment-failed") || f.fixup?.unsent === "final" ? person("ask-failed", "a person: the ask comment failed") : f.quiet ? ANSWER : writesOn(f) ? AUTHOR_FIXES : REPO_OFF;
     // On a PR approved for merge, fixes our fix-up cannot make go back to its approver (fixupOf).
     case "hold": return fx.done ? system("fix-running", "the new review of our pushed fix-up") : mergeOwned(f) ? ANSWER : REPO_OFF;

@@ -26,7 +26,7 @@ import { CALL_WAIT_LIMIT, INFRA_ERROR, loadLaneRuns, RUNNER_STOPPED, saveWorkflo
 import { isFenced } from "../db/fence.ts";
 import type { Db } from "../db/index.ts";
 import { recheckDelayMs } from "../core/backoff.ts";
-import { AUTHOR_ROUNDS_PER_DAY, CIFIX_NO_LOG_REASON } from "../core/rules.ts";
+import { AUTHOR_ROUNDS_PER_DAY, CIFIX_NO_LOG_REASON, grantFixes } from "../core/rules.ts";
 import type { StopCode } from "../core/codes.ts";
 import { decidePr, premergeStopLifts } from "../core/decide.ts";
 import { loadPrFacts } from "../core/facts.ts";
@@ -160,7 +160,7 @@ function failures(pass: Pass, ref: string, since: string, head: string, facts: P
   const p = pass.patches.get(ref), f = facts?.head === head ? facts : undefined;
   // A CI fix row of older code that found no failure log to read was no try.
   const count = (rows: { state: string; createdAt: string; reason?: string | null }[]): number =>
-    rows.filter((r) => FAILED_TRY.includes(r.state) && r.createdAt > since && !(r.state === "failed" && r.reason === CIFIX_NO_LOG_REASON)).length;
+    rows.filter((r) => FAILED_TRY.includes(r.state) && r.createdAt > since && !(r.state === "failed" && r.reason === CIFIX_NO_LOG_REASON) && !(r.state === "push-denied" && grantFixes(r.reason))).length;
   const asked = (rows: { state: string; createdAt: string; at: string }[]): boolean => rows.some((r) => r.state === "asked" && r.createdAt > since && r.at !== head);
   const of = (step: string, rows: { state: string; createdAt: string; at: string }[], theirs: boolean) => ({ step, count: theirs && !asked(rows) ? 0 : count(rows) });
   return [

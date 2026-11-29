@@ -155,6 +155,13 @@ export const passesNote = (checks: readonly string[]): string => `CI fails only 
 export const BATCHABLE = ["ready", "decision-answered-merge", "refused", "waiting-ci"];
 
 /** The queue's note for a conflicted PR, or null when nothing acts on it. */
+/** Pushes GitHub refuses because they touch `.github/workflows` without the workflows permission (GitHub App) or scope (OAuth token). */
+export const WORKFLOWS_REFUSAL = /refusing to allow an? (GitHub App|OAuth App|Personal Access Token|integration)[^\n]*workflow/i;
+/** The reason a fix-up or conflict merge records when GitHub refuses its push for changing CI workflow files (src/fixup/push-error.ts); webhooks match it to try again once the GitHub App's permissions change. */
+export const WORKFLOWS_REASON = "GitHub refused the push: it changes CI workflow files (.github/workflows), and AutoCraft's GitHub identity has no permission to write workflows. Grant the GitHub App the Workflows permission (read and write), or merge the base branch into the pull request on GitHub";
+/** A push refusal that a permission grant ends: the step holds until the GitHub App's permissions change, and asks nobody. */
+export const grantFixes = (reason: string | null | undefined): boolean => !!reason?.startsWith(WORKFLOWS_REASON);
+
 export function conflictNote(bucket: string, base: string): string | null {
   switch (bucket) {
     case "merge": case "linting": return `conflict: merging ${base}`;
@@ -163,6 +170,7 @@ export function conflictNote(bucket: string, base: string): string | null {
     case "held": return "conflict: held";
     case "capped": return "conflict: merge cap for today reached";
     case "retry": return `conflict: merging ${base} again`;
+    case "permission": return "conflict: the push waits for the Workflows permission";
     default: return null;
   }
 }

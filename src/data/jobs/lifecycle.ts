@@ -28,14 +28,22 @@ export async function markCancelQueued(db: Db, where: { ids?: number[]; pipeline
  * Ends queued jobs that never started (`resumes` 0), each with its reason as the summary; a job that started or resumed meanwhile is
  * untouched. One statement per 500 rows.
  */
-export async function markEndedUnstarted(db: Db, rows: { id: number; reason: string }[], by: string): Promise<{ id: number; step: string }[]> {
+export const markEndedUnstarted = (db: Db, rows: { id: number; reason: string }[], by: string): Promise<{ id: number; step: string }[]> => endQueued(db, rows, by, true);
+
+/**
+ * Ends queued jobs whatever their `resumes`, like markEndedUnstarted; a job that started meanwhile is untouched. The caller drops the
+ * remote calls an earlier run of a resumed one left (runner/lifecycle.ts dropJobCalls).
+ */
+export const markEndedQueued = (db: Db, rows: { id: number; reason: string }[], by: string): Promise<{ id: number; step: string }[]> => endQueued(db, rows, by, false);
+
+async function endQueued(db: Db, rows: { id: number; reason: string }[], by: string, unstarted: boolean): Promise<{ id: number; step: string }[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
   const t = nowIso();
   const out: { id: number; step: string }[] = [];
   for (const part of kx.batches(rows)) {
     out.push(...await q.all(q.k.updateTable("jobs").set({ state: "cancelled", ended_at: t, cancel_requested_at: t, cancel_requested_by: by, summary: kx.caseOf("id", part.map((r) => [r.id, r.reason] as const)) })
-      .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued").where("resumes", "=", 0)
+      .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued").$if(unstarted, (b) => b.where("resumes", "=", 0))
       .returning(["id", "step"])));
   }
   return out;
