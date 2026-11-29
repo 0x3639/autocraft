@@ -285,7 +285,7 @@ export const PRESETS: readonly Preset[] = [
   { id: "author", label: "Waiting for the author", query: "is:open autocraft:author" },
   { id: "outside", label: "Outside contributors waiting", query: "is:open is:outside no:response sort:created-asc" },
   { id: "duplicates", label: "Duplicates", query: "is:open is:duplicate" },
-  { id: "mine", label: "Mine", query: "is:mine" },
+  { id: "mine", label: "Mine", query: "is:open is:mine" },
 ];
 export const DEFAULT_QUERY = PRESETS[0]!.query;
 

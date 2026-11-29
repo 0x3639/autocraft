@@ -207,13 +207,16 @@ function SelectAll({ refs, whole, total, everything, picked, onPick, boxRef }: {
 /** A row's facts, each one element, so the desktop line and the phone strip place the same pieces. `compact`: narrower badges. */
 function factsOf(r: BrowseRow, compact = false) {
   const pad = compact ? "px-1.5" : undefined;
-  const word = AUTOCRAFT_WORD[r.autocraft];
+  // A finished item says what happened to it; "Done" stays for an open item AutoCraft has finished with.
+  const word = r.autocraft === "done" && r.state === "merged" ? { label: "Merged", tone: "ok" as Tone }
+    : r.autocraft === "done" && r.state === "closed" ? { label: "Closed", tone: "neutral" as Tone }
+    : AUTOCRAFT_WORD[r.autocraft];
   const size = r.size ? t("Size {s}", { s: r.size }) : "";
   return {
-    asks: r.asksYou ? <Badge tone="accent">{t("Asks you")}</Badge> : r.waitsForRunner && <Badge tone="warn">{t("No Task Runner")}</Badge>,
+    asks: r.asksYou ? <Badge tone="accent" className={pad}>{t("Asks you")}</Badge> : r.waitsForRunner && <Badge tone="warn">{t("No Task Runner")}</Badge>,
     // A workflow that waits for its author's push says so, whatever step it stands at.
     state: (short: boolean) => r.step && r.autocraft !== "author" ? <StepBadge r={r} step={r.step} short={short} className={pad} /> : word && (
-      <span title={t(AUTOCRAFT_TITLE[r.autocraft])} className="relative z-10">
+      <span title={t(r.autocraft === "done" && r.state !== "open" ? word.label : AUTOCRAFT_TITLE[r.autocraft])} className="relative z-10">
         <Badge tone={word.tone} className={pad}>
           {short && r.autocraft === "stopped" ? (
             <>
@@ -321,12 +324,13 @@ function PhoneFacts({ r, byCreated }: { r: BrowseRow; byCreated: boolean }) {
   const f = factsOf(r, true);
   const slot = (node: ReactNode, width: string) => node && <span className={cn("flex shrink-0 items-center", width)}>{node}</span>;
   // The markers take a label's place, so line 3 keeps to what fits.
-  const shownLabels = Math.max(0, PHONE_LABELS - (r.asksYou || r.waitsForRunner ? 1 : 0) - (r.duplicate ? 1 : 0));
+  const shownLabels = Math.max(0, PHONE_LABELS - (r.waitsForRunner && !r.asksYou ? 1 : 0) - (r.duplicate ? 1 : 0));
   const more = r.labels.length - shownLabels;
   return (
     <div className={cn("mt-1 flex flex-col gap-1.5 text-xs text-ink/70", UNDER_TITLE)}>
       {/* Slot widths hold the widest value of each (a step's short name with its icon, "Implement", P0, XL, two-digit counts, a five-digit number). */}
       <div className="flex h-5 flex-nowrap items-center gap-1 overflow-hidden">
+        {slot(r.asksYou && f.asks, "w-[3.9rem]")}
         {slot(f.state(true), "w-[5.45rem]")}
         {slot(f.priority, "w-[1.75rem]")}
         {slot(f.size, "w-[1.4rem]")}
@@ -337,7 +341,7 @@ function PhoneFacts({ r, byCreated }: { r: BrowseRow; byCreated: boolean }) {
       </div>
       <div className="flex min-h-5 items-center gap-1.5">
         <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-          {f.asks}
+          {!r.asksYou && f.asks}
           {f.duplicate}
           {r.labels.slice(0, shownLabels).map((l) => (
             <LabelPill key={l} name={l} className="min-w-[2.75rem] max-w-[7rem] shrink" />
