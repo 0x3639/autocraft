@@ -22,7 +22,7 @@ import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
-import { redMainHead } from "./red-main.ts";
+import { redMainHead, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
@@ -397,6 +397,24 @@ const isFork = (repo: string, headRepo: string | null): boolean => {
   return owner === null || headRepo.toLowerCase() !== `${owner}/${repo}`.toLowerCase();
 };
 
+/**
+ * The red-main PRs among `prs`, by `<repo>#<n>`, with the default-branch head each was cut from. A PR is one only when the
+ * repo's done open-red-main-pr effect names it (`opened`, from redMainState), its branch is a red-main branch, and its head
+ * lives in the repo itself or in the pipeline account's fork: anyone can open a fork PR from a branch with that name.
+ */
+export function redMainPrs(prs: { item: ItemKey; headRef: string | null; headRepo: string | null }[], opened: ReadonlyMap<string, ItemKey | null>, pipelineLogin: string | null): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const p of prs) {
+    if (opened.get(p.item.repo)?.number !== p.item.number) continue;
+    const head = p.headRef ? redMainHead(p.headRef) : null;
+    if (!head || !p.headRepo) continue;
+    const headOwner = p.headRepo.split("/")[0]!.toLowerCase();
+    const own = !isFork(p.item.repo, p.headRepo) || (!!pipelineLogin && headOwner === pipelineLogin.toLowerCase());
+    if (own) out.set(keyOf(p.item), head);
+  }
+  return out;
+}
+
 /** The facts of one item; null when the item is not in the mirror, its repo is not tracked, or it has no item_state row. */
 export async function loadFacts(db: Db, item: ItemKey, now: string, deps?: Partial<FactsDeps>): Promise<Facts | null> {
   return (await loadFactsMany(db, [item], now, deps)).get(keyOf(item)) ?? null;
@@ -414,7 +432,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Wave 1: the rows and what every item reads.
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db), loadTrips(db, { active: true }), loadStageLimits(db), readConfig(db, ["pipeline_enabled"]),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db), loadTrips(db, { active: true }), loadStageLimits(db), readConfig(db, ["pipeline_enabled", "pipeline_login"]),
   ]));
   const present = uniq.filter((k) => rows.has(keyOf(k)) && tracked.has(k.repo));
   if (!present.length) return out;
@@ -447,8 +465,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   for (const k of issueKeys) { const a = issues.get(keyOf(k))?.author; if (a) authorOf.set(keyOf(k), a); }
   const byAuthor = new Map<string, ItemKey[]>();
   for (const k of present) { const a = authorOf.get(keyOf(k)); if (a) (byAuthor.get(a) ?? byAuthor.set(a, []).get(a)!).push(k); }
-  const redHeads = new Map<string, string>();
-  for (const k of prKeys) { const ref = prs.get(keyOf(k))?.item.head_ref; const h = ref ? redMainHead(ref) : null; if (h) redHeads.set(keyOf(k), h); }
+  // Only repos with a PR on a red-main branch name read their red-main state; the branch name alone proves nothing.
+  const redRepos = [...new Set(prKeys.filter((k) => redMainHead(prs.get(keyOf(k))?.item.head_ref ?? "")).map((k) => k.repo))];
+  const redStates = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, (await redMainState(db, r)).pr] as const))));
+  const redHeads = redMainPrs(prKeys.flatMap((k) => { const it = prs.get(keyOf(k))?.item; return it ? [{ item: k, headRef: it.head_ref, headRepo: it.head_repo }] : []; }),
+    redStates, cfg.pipelineLogin);
   const headOfItem = (k: ItemKey): string | null => (rowOf(k).kind === "pr" ? prs.get(keyOf(k))?.item.head_oid ?? null : null);
   const [commentStats, batchRows, mainFails, tries] = await db.together(() => Promise.all([
     Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
