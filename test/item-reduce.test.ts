@@ -19,7 +19,7 @@ function rowOf(n: number, patch: Partial<ItemRow> = {}): ItemRow {
   return {
     item: key(n), kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, weight: 5,
     parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
-    parked: null, prNumber: null, version: 0, updatedAt: T0, ...patch,
+    parked: null, prNumber: null, redMain: null, version: 0, updatedAt: T0, ...patch,
   };
 }
 

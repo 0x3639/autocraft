@@ -96,6 +96,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
+    recommendation: reviews[0]?.result?.recommendation ?? null,
   };
 }
 
@@ -103,6 +104,12 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
 export function issueReviewDone(row: ItemRow, tasks: readonly Task[]): boolean {
   const since = row.started?.at ?? null;
   return row.goal === "review" && tasks.some((t) => readCode(t) && t.scope === "issue" && t.outcome === "replied" && (since === null || t.createdAt >= since));
+}
+
+/** The newest issue review task and its recommendation. */
+export function issueReview(tasks: readonly Task[]): IssueFacts["review"] {
+  const t = tasks.filter((x) => readCode(x) && x.scope === "issue").sort((a, b) => b.id - a.id)[0];
+  return t ? { taskId: t.id, recommendation: t.result?.recommendation ?? null } : null;
 }
 
 // ---- pure: CI -----------------------------------------------------------------------------------------------------------------
@@ -373,6 +380,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         ...base, kind: "issue",
         github: { state: it.state === "OPEN" ? "open" : "closed", author: it.author ?? "", authorActiveAt: commented, defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null },
         reviewDone: issueReviewDone(row, tasks),
+        review: issueReview(tasks),
         implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
       };
       out.set(key, facts);

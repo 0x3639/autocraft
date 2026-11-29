@@ -8,7 +8,7 @@ import type { Task } from "../src/task/contract.ts";
 const row = (o: Partial<ItemRow> = {}): ItemRow => ({
   item: { repo: "app", number: 1 }, kind: "pr", state: "waiting", goal: "merge", fullReview: true, started: { login: "mira", at: "2026-11-29T01:00:00Z", via: "github" },
   approved: { login: "mira", at: "2026-11-29T01:00:00Z", via: "github" }, acceptedHead: "a", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null,
-  mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, version: 1, updatedAt: "2026-11-29T01:00:00Z", ...o,
+  mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: "2026-11-29T01:00:00Z", ...o,
 });
 const task = (id: number, o: Partial<Task>): Task => ({
   id, item: { repo: "app", number: 1 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a", state: "done",

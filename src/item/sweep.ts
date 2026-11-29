@@ -14,7 +14,7 @@ import { recheckItem, stateOf } from "./reduce.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
 
-export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I10"; detail: string };
+export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10"; detail: string };
 export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[] };
 
 const PAGE = 200;

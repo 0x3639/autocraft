@@ -3,7 +3,7 @@ import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Question, View, ViewLabel } from "./contract.ts";
 import { itemId } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
-import { loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
+import { issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
 import { liveTasks, runsOf } from "../data/task/index.ts";
 import { queueOf } from "../merge/adapter.ts";
 import { commandsText, delayed, stateLine } from "./line.ts";
@@ -38,7 +38,7 @@ async function assemble(db: Db, row: ItemRow, o: { ciMedianMs?: number | null; n
     task,
     runner: await runnerOf(db, task),
     queue,
-    link: row.kind === "issue" && row.prNumber !== null ? { repo: row.item.repo, number: row.prNumber } : null,
+    link: row.kind === "issue" ? (row.prNumber !== null ? { repo: row.item.repo, number: row.prNumber } : null) : await issueOfPr(db, row.item),
     history,
     now: o.now ?? new Date().toISOString(),
     ciMedianMs: o.ciMedianMs ?? null,

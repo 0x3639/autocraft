@@ -14,7 +14,7 @@ function rowOf(o: Partial<ItemRow> = {}): ItemRow {
   return {
     item: ITEM, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, weight: 5,
     parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
-    parked: null, prNumber: null, version: 1, updatedAt: AT, ...o,
+    parked: null, prNumber: null, redMain: null, version: 1, updatedAt: AT, ...o,
   };
 }
 

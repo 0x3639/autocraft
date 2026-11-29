@@ -286,11 +286,10 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   switch (c.kind) {
     case "recommendation": {
       if (!f.row.goal) return false;
-      const rc = c as RecommendationCause;
-      if (rc.pr !== undefined) return f.kind === "issue" && f.implementationPr?.number === rc.pr && f.implementationPr.state === "closed";
+      if (c.pr !== undefined) return f.kind === "issue" && f.implementationPr?.number === c.pr && f.implementationPr.state === "closed";
       // A newer review replaces the recommendation it asked.
-      const latest = f.kind === "pr" ? f.review.lastReviewTaskId : issueReview(f)?.taskId ?? null;
-      return latest === null || rc.taskId === null || latest <= rc.taskId;
+      const latest = f.kind === "pr" ? f.review.lastReviewTaskId : f.review?.taskId ?? null;
+      return latest === null || c.taskId === null || latest <= c.taskId;
     }
     case "decision":
       return true;
@@ -325,29 +324,12 @@ function triggerHolds(f: Facts, kind: TaskKind): boolean {
 
 // ---- builders ------------------------------------------------------------------------------------------------------------
 
-/**
- * The fields of core-v2/contract-requests.md entry T1.1 (the review result a recommendation asks, a recommendation cause
- * with no task, the task a failed-twice question names), read in their requested shape and absent until the facts carry them.
- */
-type Recommendation = { text: string; commands: Command[] };
-type IssueReview = { taskId: number; recommendation: Recommendation | null };
-type RecommendationCause = Omit<Extract<Cause, { kind: "recommendation" }>, "taskId"> & { taskId: number | null; pr?: number };
-
-function prRecommendation(f: PrFacts): Recommendation | null {
-  return (f.review as ReviewFacts & { recommendation?: Recommendation | null }).recommendation ?? null;
-}
-
-function issueReview(f: IssueFacts): IssueReview | null {
-  return (f as IssueFacts & { review?: IssueReview | null }).review ?? null;
-}
-
 function recommendationCause(head: string | null, taskId: number | null, pr?: number): Cause {
-  const cause: RecommendationCause = pr === undefined ? { kind: "recommendation", head, taskId } : { kind: "recommendation", head, taskId, pr };
-  return cause as Cause;
+  return pr === undefined ? { kind: "recommendation", head, taskId } : { kind: "recommendation", head, taskId, pr };
 }
 
 function recommendationAsk(f: PrFacts): Ask {
-  const rec = prRecommendation(f);
+  const rec = f.review.recommendation;
   return {
     kind: "recommendation",
     text: rec?.text ?? "The review is done and the planned work is made. Merge?",
@@ -357,7 +339,7 @@ function recommendationAsk(f: PrFacts): Ask {
 }
 
 function issueRecommendationAsk(f: IssueFacts): Ask {
-  const review = issueReview(f);
+  const review = f.review;
   const implement: Command = { word: "implement", thenMerge: false };
   return {
     kind: "recommendation",
@@ -391,7 +373,7 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
   const key = triesKey({ kind });
   const t = key ? f.tries[key] : undefined;
   if (t && workTries(t) >= WORK_TRIES_MAX) {
-    const taskId = (t as Tries & { lastTaskId?: number }).lastTaskId ?? 0;
+    const taskId = t.lastTaskId ?? 0;
     return {
       type: "ask",
       ask: {

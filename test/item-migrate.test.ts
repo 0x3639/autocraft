@@ -106,7 +106,7 @@ async function world(): Promise<Db> {
 function fakeCore(db: Db): MigrateDeps {
   const rowOf = (item: ItemKey, kind: ItemRow["kind"]): ItemRow => ({
     item, kind, state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, weight: 5, parts: [], authorAsk: null, requests: [],
-    mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, version: 0, updatedAt: T,
+    mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 0, updatedAt: T,
   });
   return {
     ...migrateDeps,

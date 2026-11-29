@@ -76,6 +76,9 @@ export function fakePods(state: SimState): SimPods {
       async pushCheck() {
         return [];
       },
+      async licences(_input, crates) {
+        return new Map(crates.map((c) => [c, "MIT"]));
+      },
     },
     change(item) {
       changes.add(itemId(item));

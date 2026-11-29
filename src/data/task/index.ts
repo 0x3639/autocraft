@@ -146,6 +146,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     e.work += Number(t.tries);
     e.infra += Number(t.infra_failures);
     if (t.state === "done") e.nothingToDo = t.outcome === "nothing-to-do";
+    if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
   }
   for (const r of runRows) {
     const e = out[keyOfTask.get(Number(r.task_id)) as TriesKey];
@@ -164,18 +165,18 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
 type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
   workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
-  error: string | null; gate: string | null; turns: number | string; cost: number | string; transcript: string | null;
+  error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; transcript: string | null;
 };
 const RUN_COLS = kx.cols("task_runs");
 
-/** What the `error` column holds for an outcome end: the parts of a RunEnd the table has no column for. */
+/** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
 
 function endOf(r: RunDbRow): RunEnd | null {
   if (r.end_kind === null) return null;
   if (r.end_kind === "infra") return { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
-  const d = parse<OutcomeData>(r.error, {});
-  if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}) };
+  const d = parse<OutcomeData>(r.end_data, {});
+  if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? r.error ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}) };
   return { end: "outcome", outcome: r.outcome as "pushed", result: d.result ?? { summary: "" }, ...(d.pushedHead ? { pushedHead: d.pushedHead } : {}) };
 }
 
@@ -199,12 +200,15 @@ export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "e
 /** Ends a live run once; false when it had ended. */
 export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; turns: number; cost: number; transcript?: string | null }): Promise<boolean> {
   const q = queryDb(db);
-  let error: string | null;
+  let error: string | null = null, endData: string | null = null;
   if (end.end === "infra") error = end.error;
-  else if (end.outcome === "failed") error = json({ why: end.why, ...(end.result ? { result: end.result } : {}), ...(end.cannot ? { cannot: end.cannot } : {}) } satisfies OutcomeData);
-  else error = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
+  else if (end.outcome === "failed") {
+    error = end.why;
+    endData = json({ why: end.why, ...(end.result ? { result: end.result } : {}), ...(end.cannot ? { cannot: end.cannot } : {}) } satisfies OutcomeData);
+  }
+  else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
-    ended_at: o.at, end_kind: end.end, outcome: end.end === "outcome" ? end.outcome : null, layer: end.end === "infra" ? end.layer : null, error,
+    ended_at: o.at, end_kind: end.end, outcome: end.end === "outcome" ? end.outcome : null, layer: end.end === "infra" ? end.layer : null, error, end_data: endData,
     turns: o.turns, cost: o.cost, transcript: o.transcript ?? null,
   }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
 }

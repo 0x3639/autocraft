@@ -14,7 +14,7 @@ function row(over: Partial<ItemRow> = {}): ItemRow {
   return {
     item: { repo: REPO, number: 7 }, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null,
     acceptedHead: "aaa1111", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, version: 1, updatedAt: NOW, ...over,
+    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: NOW, ...over,
   };
 }
 
@@ -28,7 +28,7 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     github: { state: "open", draft: false, head: "aaa1111", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     redMain: null,
     ci: { head: "aaa1111", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
-    review: { headAccepted: true, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null },
+    review: { headAccepted: true, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null, recommendation: null },
     merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
   };
   return { ...base, ...over };
@@ -40,7 +40,7 @@ function issue(over: Partial<IssueFacts> = {}): IssueFacts {
     question: null, live: { pushing: null, readOnly: [] }, tries: {}, runner: { review: ready, implement: ready }, ownRunners: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "fff0000" },
-    reviewDone: false, implementationPr: null,
+    reviewDone: false, review: null, implementationPr: null,
   };
   return { ...base, ...over };
 }
@@ -86,7 +86,7 @@ describe("next() on a pull request", () => {
 
     // A blocking finding planned as part 1 starts a fix of exactly that part.
     const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const }];
-    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40 };
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null };
     const fix = decide(pr({ row: approved({ parts }), review: covered }));
     assert.ok(fix.type === "start-task" && fix.task.kind === "fix" && fix.task.pushes);
     assert.deepEqual(fix.task.trigger.parts, [1]);
@@ -161,7 +161,7 @@ describe("next() on a pull request", () => {
     assert.ok(gone.type === "start-task" && gone.task.scope === "delta");
 
     // Goal review comes back with one recommendation and never reaches the merge checks.
-    const recommend = decide(pr({ row: row({ goal: "review", started: MIRA }), review: { ...covered, fullCovered: true, reviewDone: true, lastReviewTaskId: 40 } }));
+    const recommend = decide(pr({ row: row({ goal: "review", started: MIRA }), review: { ...covered, fullCovered: true, reviewDone: true, lastReviewTaskId: 40, recommendation: null } }));
     assert.ok(recommend.type === "ask" && recommend.ask.kind === "recommendation");
 
     const parked = decide(pr({ row: approved({ parked: { kind: "hold", by: "mira", at: NOW } }) }));
@@ -220,7 +220,7 @@ describe("next() is total", () => {
       const on = (i: number) => (bits & (1 << i)) !== 0;
       const f = pr({
         row: row({ goal, approved: goal === "merge" ? MIRA : null, fullReview: on(0), parts: on(1) ? [{ n: 1, title: "x", source: "review", blocking: true, state: "planned" }] : [] }),
-        review: { headAccepted: !on(2), fullCovered: on(3), finalCovered: on(3), reviewDone: on(4), lastReviewTaskId: 1 },
+        review: { headAccepted: !on(2), fullCovered: on(3), finalCovered: on(3), reviewDone: on(4), lastReviewTaskId: 1, recommendation: null },
         ci: { ...pr().ci, state: ci, transient: on(5), failingRunIds: ["r"], noNewFailures: on(6) ? "unknown" : on(7), fresh: on(8) ? "unknown" : false },
         merge: { ...pr().merge, mergeable: on(5) ? "conflicting" : "mergeable", approverToken: !on(7) },
         pods: { workspace: !on(6), build: true },

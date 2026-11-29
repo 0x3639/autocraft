@@ -5,7 +5,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import {
-  INFRA_RECHECK_MS, type By, type Cause, type EventKind, type EventLine, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  INFRA_RECHECK_MS, type By, type Cause, type EventKind, type EventLine, type FailingTest, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -37,7 +37,7 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; version: number | string; updated_at: string;
 };
 
 const by = (login: string | null, at: string | null, via: string | null): By | null =>
@@ -72,6 +72,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     wait,
     parked,
     prNumber: r.pr_number === null ? null : Number(r.pr_number),
+    redMain: parse<FailingTest[] | null>(r.red_main, null),
     version: Number(r.version),
     updatedAt: r.updated_at,
   };
@@ -96,7 +97,7 @@ function stateCols(row: ItemRow) {
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), updated_at: row.updatedAt,
   };
 }
 
@@ -106,6 +107,13 @@ export async function loadItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", item.repo).where("number", "=", item.number));
   return r ? itemRowOf(r as StateDbRow) : null;
+}
+
+/** The issue whose implementation PR is `pr` (the item_state row with that pr_number), or null. */
+export async function issueOfPr(db: Db, pr: ItemKey): Promise<ItemKey | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_state").select(["repo", "number"]).where("repo", "=", pr.repo).where("pr_number", "=", pr.number).where("kind", "=", "issue").limit(1));
+  return r ? { repo: r.repo as string, number: Number(r.number) } : null;
 }
 
 export async function loadItemRows(db: Db, items: ItemKey[]): Promise<Map<string, ItemRow>> {

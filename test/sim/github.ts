@@ -313,10 +313,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
         batches.set(repo, b);
         for (const m of b.members) events.push({ kind: "joined-batch", item: m.item, batch: b.id, ref: `sim-batch-${b.id}` });
         moved.push({ repo, batch: b.id, change: "formed" }, { repo, batch: b.id, change: "ci-started" });
-        clock.at(b.ciDoneAt, async () => {
-          const change = b.red ? "red" : "green";
-          await send(state, { kind: "batch-changed", at: now(), repo, batch: b.id, change, keys: [{ kind: "ci", ref: refs.batch(b.id) }, { kind: "item", ref: refs.batch(b.id) }] });
-        });
+        // The batch's CI ends here: the clock stops so the steps run the merge pass that lands or dissolves it.
+        clock.at(b.ciDoneAt, async () => {});
       }
       return { events, batches: moved };
     },
