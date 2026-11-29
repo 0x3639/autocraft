@@ -20,7 +20,7 @@ afterEach(() => { current?.close(); installFactsDeps({}); });
 async function setup(numbers: number[], o: { on?: boolean; fresh?: number[] } = {}) {
   const w = (current = await (await world()).repo());
   const fresh = new Set(o.fresh ?? []);
-  installFactsDeps({ freshness: async (_repo, n) => (fresh.has(n) ? { fresh: true } : { fresh: false, why: "main moved" }) });
+  installFactsDeps({ freshness: async (_repo, n) => (fresh.has(n) ? { fresh: true } : { fresh: false, why: "main moved" }), sensitive: async () => [] });
   for (const n of numbers) {
     await w.pr(n);
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);

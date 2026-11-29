@@ -41,7 +41,7 @@ async function appWorld() {
 
 test("under the app identity a batch is built and opened as the app's bot, with no user account", async () => {
   const w = await appWorld();
-  installFactsDeps({ freshness: async () => ({ fresh: false, why: "main moved" }) });
+  installFactsDeps({ freshness: async () => ({ fresh: false, why: "main moved" }), sensitive: async () => [] });
   for (const n of [2, 3]) {
     await w.pr(n);
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);

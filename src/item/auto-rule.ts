@@ -3,7 +3,8 @@
 // duplicate, the repo's switch and the global switch on, and a head that changes none of the content a person looks at first:
 // README, brand files, CI and build configuration, third-party links, src/core/sensitive.ts) gets `auto-eligible` while a
 // Task Runner that opted in for the repo can review it. The classify step sends it after new verdicts; the sweep sends it again, which covers a runner opting in, a
-// switch going on and a tier changing. The event is keyed by the head, so one head is taken up once.
+// switch going on and a tier changing. The event is keyed by the head, so one head is taken up once. Every later head of a PR
+// the rule approved is checked again before its merge (PrFacts.sensitive, next()).
 import type { Db } from "../db/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS } from "../data/control/index.ts";
 import { itemsInStates, loadItemRows } from "../data/item/index.ts";

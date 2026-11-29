@@ -19,7 +19,7 @@ afterEach(() => { current?.close(); installFactsDeps({}); });
 async function setup(n: number, o: { noMain?: boolean } = {}) {
   const w = (current = await (await world()).repo());
   const reads = { n: 0 };
-  installFactsDeps({ freshness: async () => { effect("process"); reads.n++; return { fresh: true }; } });
+  installFactsDeps({ freshness: async () => { effect("process"); reads.n++; return { fresh: true }; }, sensitive: async () => [] });
   await w.pr(n);
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
   await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, updated_at)

@@ -2,7 +2,7 @@
 // result is one of the five variants, and a wait always names its kind, ref and start.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
+import { AUTO_RULE, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { next } from "../src/item/next.ts";
 import { pausesOf, podsOf, reviewFacts } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
@@ -301,6 +301,29 @@ describe("next() on a pull request", () => {
     assert.ok(full.type === "start-task" && full.hold !== "harness" && full.hold.kind === "pod");
     const holds = decide(pr({ row: approved(), pods: podsOf([env], { active: 2, holds: true }) }));
     assert.ok(holds.type === "start-task" && holds.hold !== "harness" && holds.hold.kind === "runner", "its own ready workspace is reused");
+  });
+
+  test("a rule-approved PR whose later head is sensitive goes to a write-maintainer before any model call or merge", () => {
+    const rule = { login: AUTO_RULE, at: NOW, via: "auto" as const };
+    const ruled = (over: Partial<PrFacts> = {}) => pr({ row: approved({ approved: rule, started: rule }), review: { ...pr().review, finalCovered: true }, ...over });
+    // The head the rule took up merges.
+    const clean = decide(ruled({ sensitive: [] }));
+    assert.ok(clean.type === "merge" && clean.mode === "direct");
+
+    // The author pushed a README change: a decision question names it, and nothing reviews or merges meanwhile.
+    const later = { github: { ...pr().github, head: "ccc3333" }, ci: { ...pr().ci, head: "ccc3333" }, review: { ...pr().review, headAccepted: false } };
+    const asks = decide(ruled({ ...later, sensitive: ["changes the README"] }));
+    assert.ok(asks.type === "ask" && asks.ask.kind === "decision" && asks.ask.cause.head === "ccc3333");
+    assert.match(asks.ask.text, /changes the README/);
+    assert.deepEqual(asks.ask.recommendation, [{ word: "merge", fullReview: false }]);
+    assert.ok(asks.ask.options?.some((o) => o.commands.some((c) => c.word === "release")));
+    const question = { id: 3, item: pr().item, kind: "decision", text: asks.ask.text, recommendation: asks.ask.recommendation, options: [], cause: asks.ask.cause, taskId: null, askedAt: NOW, inbox: [], state: "open" } as Question;
+    const asking = decide(ruled({ ...later, sensitive: ["changes the README"], question }));
+    assert.ok(asking.type === "done" && asking.state === "asking");
+
+    // A head GitHub could not be read for waits on GitHub; it never merges unread.
+    const unread = decide(ruled({ ...later, sensitive: "unread" }));
+    assert.ok(unread.type === "wait" && unread.wait.kind === "github");
   });
 
   test("re-running next() on its own wait changes nothing", () => {

@@ -101,6 +101,10 @@ export function nextPr(f: PrFacts): Next {
     const ref = refs.login(gh.author);
     return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "ready" } }, [], "Draft: waits until marked ready");
   }
+  // The automatic rule merges no head that changes what a person looks at first (README, brand files, CI and build
+  // configuration, third-party links): its intake checks the head it takes up, this every later one, before any model call.
+  if (f.sensitive === "unread") return githubWait(f, { what: "mirror", reason: `The sensitive-content check could not read ${short(head)} yet` }, "The rule-approved head's sensitive-content check is not read yet");
+  if (f.sensitive?.length) return { type: "ask", ask: sensitiveAsk(f, f.sensitive), why: `The automatic rule does not merge this head: ${f.sensitive.join("; ")}` };
   // 8
   if (!f.review.headAccepted) {
     return start(f, "review", "delta", { from: f.row.acceptedHead ?? undefined }, `Commits after the accepted head ${short(f.row.acceptedHead)}`);
@@ -437,6 +441,18 @@ function issueRecommendationAsk(f: IssueFacts): Ask {
     recommendation: review?.recommendation?.commands ?? [implement],
     options: [{ label: "Implement", commands: [implement] }, { label: "Ask the reporter", commands: [{ word: "ask-author" }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
     cause: recommendationCause(null, review?.taskId ?? null),
+  };
+}
+
+/** A write-maintainer decides a rule-approved PR whose head the rule may not merge: merge it in their name, release or close it. */
+function sensitiveAsk(f: PrFacts, reasons: string[]): Ask {
+  const merge: Command = { word: "merge", fullReview: false };
+  return {
+    kind: "decision",
+    text: `The automatic merge rule approved this pull request, but it does not merge its head ${short(f.github.head)}: ${reasons.join("; ")}. Merge it?`,
+    recommendation: [merge],
+    options: [{ label: "Merge", commands: [merge] }, { label: "Release", commands: [{ word: "release" }] }, { label: "Close", commands: [{ word: "close" }] }],
+    cause: { kind: "decision", head: f.github.head, taskId: null },
   };
 }
 

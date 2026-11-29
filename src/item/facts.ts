@@ -22,6 +22,7 @@ import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
+import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
@@ -53,6 +54,8 @@ export type FactsDeps = {
    * or null once it can run. An autorepin with none keeps the reading its wait holds.
    */
   pins: ReadonlyMap<string, string | null>;
+  /** The sensitive-content reasons of a PR head from GitHub (`prefetchSensitive` calls it, outside any transaction). */
+  sensitive: SensitiveRead;
   /**
    * Called for each freshness answer the merge rule wanted inside a transaction and the cache did not hold: the reducer
    * reads it after the commit (`fetchFreshness`) and re-checks the item once it lands.
@@ -70,9 +73,10 @@ export type FactsDeps = {
 export type FreshWant = { item: ItemKey; head: string; branch: string; mainHead: string | null; fresh?: boolean };
 
 let realFreshness: FreshnessRead | null = null;
+let realSensitive: SensitiveRead | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, pins: new Map(), ...installed });
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -126,6 +130,35 @@ export async function prefetchFreshness(db: Db, item: ItemKey, o: { mayMerge?: b
   if (mainHead && freshCache.has(freshKey(w))) return [w];
   const fresh = await readFresh({ ...realDeps(), ...o.deps }.freshness, w);
   return [fresh === "unknown" || mainHead ? w : { ...w, fresh }];
+}
+
+/**
+ * Sensitive-content reasons by `<repo>#<n>@<head>`: a head's diff does not change, so its reasons hold. GitHub is never read
+ * inside a transaction: `prefetchSensitive` fills this before the reducer's, and the loader reads only this.
+ */
+const sensitiveCache = new Map<string, string[]>();
+const SENSITIVE_CACHE_MAX = 5_000;
+const sensitiveKey = (item: ItemKey, head: string): string => `${keyOf(item)}@${head}`;
+
+/** A goal-merge PR whose only approval is the automatic rule's: the merge rule's content limits hold at every head. */
+const ruleApprovedMerge = (row: ItemRow): boolean => row.kind === "pr" && row.goal === "merge" && row.approved?.login === AUTO_RULE;
+
+/**
+ * Reads the sensitive-content reasons of a PR's head into the loader's cache, before the reducer's transaction: for a
+ * rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A failed read leaves the head
+ * unread, and the next step reads again.
+ */
+export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps> } = {}): Promise<void> {
+  const [rows, prs] = await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
+  const row = rows.get(keyOf(item));
+  if (row ? !(ruleApprovedMerge(row) || (o.ruleMayApprove && row.kind === "pr")) : !o.ruleMayApprove) return;
+  const pr = prs.get(keyOf(item))?.item;
+  const head = pr?.head_oid;
+  if (!head || pr.state !== "OPEN" || sensitiveCache.has(sensitiveKey(item, head))) return;
+  const reasons = await ({ ...realDeps(), ...o.deps }.sensitive)(item.repo, item.number, head).catch(() => null);
+  if (!reasons) return;
+  if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
+  sensitiveCache.set(sensitiveKey(item, head), reasons);
 }
 
 /**
@@ -764,6 +797,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
       },
       redMain,
+      ...(ruleApprovedMerge(row) ? { sensitive: sensitiveCache.get(sensitiveKey(k, head)) ?? "unread" } : {}),
       ci,
       review: reviewFacts(row, head, tasks, edges),
       merge,
