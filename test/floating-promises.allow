@@ -1,5 +1,5 @@
 # Deliberate fire-and-forget promises: file :: function :: statement (first 100 characters). One line per site; the test fails on new and stale entries.
-src/checktool/bridge.ts :: startBridge.<anonymous>.on-callback :: tool.run(input, current).then(reply, (e) => reply({ text: `the check could not run: ${String((e as E
+src/remote/checktool/bridge.ts :: startBridge.<anonymous>.on-callback :: tool.run(input, current).then(reply, (e) => reply({ text: `the check could not run: ${String((e as E
 src/classify/run.ts :: pool :: launch(any);
 src/classify/run.ts :: pool :: launch(i);
 src/classify/run.ts :: pool :: launch(pending[0]!);

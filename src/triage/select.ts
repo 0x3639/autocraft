@@ -10,7 +10,7 @@ import { embedderId, modelName } from "../embed/model.ts";
 import { classifyHash, embedHash as hashOfText, SCHEME_ID } from "../itemhash.ts";
 import type { By } from "../github/guard.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS } from "../data/control/index.ts";
-import { loadBacklogRefs, loadInScope, loadStartedRefs } from "../data/control/started.ts";
+import { loadBacklogRefs, loadInScope, loadStartedRefs } from "../data/control/index.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
 import { loadOwnIntegration } from "../data/merge/index.ts";
 import { loadItems, loadItemsWithHashes, openItemKeys } from "../data/mirror/index.ts";

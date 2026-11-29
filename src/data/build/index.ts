@@ -13,3 +13,4 @@ export * from "./workspace-views.ts";
 export * from "./workspaces.ts";
 export { privateStepExpr } from "./fragments.ts";
 export { warmKeyOfRepo } from "./warm-key.ts";
+export { onTaskEnded, wakeWaiters } from "./ended.ts";

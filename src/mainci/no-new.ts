@@ -18,7 +18,7 @@ import type { PrChecks } from "../github/pr-checks.ts";
 import type { KeySource } from "../data/keys.ts";
 import type { Db } from "../db/index.ts";
 import { slugOf } from "../owners.ts";
-import { loadStartedRefs } from "../data/control/started.ts";
+import { loadStartedRefs } from "../data/control/index.ts";
 import type { FailingTest } from "../item/contract.ts";
 
 /**

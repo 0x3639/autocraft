@@ -13,3 +13,4 @@ export * from "./commits.ts";
 export * from "./audit.ts";
 export * from "./core-events.ts";
 export type * from "./types.ts";
+export { loadBacklogRefs, loadInScope, loadStartedRefs } from "./started.ts";

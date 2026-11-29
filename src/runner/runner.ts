@@ -16,7 +16,7 @@ import { applyProposals, AUTOPILOT_USER, failureDelayMs, isEnabled, KEY_ENABLED,
 import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
-import { wakeWaiters } from "../data/build/ended.ts";
+import { wakeWaiters } from "../data/build/index.ts";
 import { loadStaleTasks } from "../data/build/index.ts";
 import { freshConfig } from "../data/control/index.ts";
 import { pruneBench } from "../nightly/index.ts";

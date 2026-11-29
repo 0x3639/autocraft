@@ -22,7 +22,7 @@ import { itemsOf, loadTriage, priorityDue, triageDue, type TriageDue, type Triag
 import { countItems } from "../data/mirror/index.ts";
 import { keepEarlierUsage } from "../data/inference/index.ts";
 import { classifyRun, countVerdicts, markHaikuAlone, setClassifyRun } from "../data/triage/index.ts";
-import { loadStartedRefs } from "../data/control/started.ts";
+import { loadStartedRefs } from "../data/control/index.ts";
 import type { StepContext } from "./steps.ts";
 import { areaListsDue, assignAreas, type AskedList, type AssignResult } from "../areas/assign.ts";
 import type { Db } from "../db/index.ts";

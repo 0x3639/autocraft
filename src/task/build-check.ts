@@ -7,7 +7,7 @@ import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
 import { createTask, warmKeyOf } from "../build/tasks.ts";
 import { loadTasks, TERMINAL } from "../data/build/index.ts";
-import { onTaskEnded } from "../data/build/ended.ts";
+import { onTaskEnded } from "../data/build/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { artifactText, changedRsFiles, lintPlan, readLint } from "./lint/index.ts";
 
