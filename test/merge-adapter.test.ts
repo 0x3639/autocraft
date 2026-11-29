@@ -113,3 +113,82 @@ test("a batch whose PR a person closed holds its members instead of rebuilding t
   assert.deepEqual(refused.map((e) => e.item.number).sort(), [2, 3]);
   assert.ok(refused.every((e) => !e.canClear && e.reason.includes(`#${car.pr_number}`)), "each asks a person, naming the batch PR");
 });
+
+/**
+ * Batch deps whose default branch moves to MOVED when a batch PR merges. Main's change since MAIN and every car's change touch the repo's
+ * root files, so a car built on MAIN is stale on MOVED by the freshness rule (src/merge/fresh.ts).
+ */
+function movingMain(w: World) {
+  const MAIN = "a".repeat(40), MOVED = "c".repeat(40);
+  const base = w.gh.batchDeps({ cars: { ci: "pending" } });
+  let main = MAIN;
+  const deps: typeof base = {
+    ...base,
+    mainHead: async () => main,
+    run: async (cmd, args) => {
+      const r = await base.run(cmd, args);
+      if (r.code === 0 && Number(args[1]) >= 900) main = MOVED;
+      return r;
+    },
+    exec: async (cmd, args, opts) => {
+      const a = [...args];
+      while (cmd === "git" && a[0] === "-c") a.splice(0, 2);
+      if (cmd === "git" && a[0] === "rev-parse" && a[1] === "refs/batch/main") return { code: 0, stdout: `${main}\n`, stderr: "" };
+      if (cmd === "git" && a[0] === "merge-base") return { code: 0, stdout: `${MAIN}\n`, stderr: "" };
+      if (cmd === "git" && a[0] === "diff-tree") return { code: 0, stdout: ":100644 100644 1111111 2222222 M\0README.md\0", stderr: "" };
+      if (cmd === "git" && a[0] === "ls-tree") return { code: 0, stdout: "", stderr: "" };
+      return base.exec(cmd, args, opts);
+    },
+  };
+  return { deps, MAIN, MOVED };
+}
+
+/** The car's CI fails CHECK on a green default branch, and its log is read: one failing test, a new one. */
+async function redCar(w: World, car: { pr_number: number; commit_sha: string; base_sha: string }) {
+  w.gh.live(car.pr_number, { ci: "failure" });
+  await w.db.prepare(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('app', ?, 'main', 'green', '[]', '[]', ?, ?, ?)`)
+    .run(car.base_sha, T0, T0, T0);
+  const keys = JSON.stringify({ [CHECK]: { steps: [{ step: "test", keys: ["test greet::hi"], targets: [], crash: false }], tests: ["greet::hi"], summary: null, bad: null, runId: null } });
+  await w.db.prepare("INSERT INTO pr_head_failures (repo, head_sha, state, keys, reason, read_at) VALUES ('app', ?, 'read', ?, NULL, ?)").run(car.commit_sha, keys, T1);
+}
+
+const batchRows = async (w: World) => (await w.rows("SELECT b.id, b.state, b.pr_number, b.base_sha, b.side, GROUP_CONCAT(bp.number) AS members FROM merge_batches b JOIN merge_batch_prs bp ON bp.batch_id = b.id GROUP BY b.id ORDER BY b.id")) as
+  { id: number; state: string; pr_number: number | null; base_sha: string; side: number; members: string }[];
+
+test("split halves never land a combination CI did not run: the half the other half's landing made stale is rebuilt on the new head first", async () => {
+  const w = await setup([2, 3]);
+  const m = movingMain(w);
+  const deps = { merge: w.gh.mergeDeps(), batch: m.deps, log: () => {} };
+  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  await redCar(w, await openCar(w));
+  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  const halves = (await batchRows(w)).filter((b) => b.state === "open");
+  assert.deepEqual(halves.map((b) => b.members), ["2", "3"], "the red car is split in two halves");
+  assert.ok(halves.every((b) => b.base_sha === m.MAIN && b.side === 1), "both built beside the train on the failed car's base");
+
+  for (const h of halves) w.gh.live(h.pr_number!, { ci: "success" });
+  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  const merged = () => w.gh.writesOf("merge").map((x) => x.number);
+  assert.ok(merged().includes(halves[0]!.pr_number!), "the first half lands");
+  assert.ok(!merged().includes(halves[1]!.pr_number!), "the second half's CI ran on the old head: it does not land");
+  const rebuilt = (await batchRows(w)).filter((b) => b.state === "open");
+  assert.equal(rebuilt.length, 1);
+  assert.equal(rebuilt[0]!.members, "3");
+  assert.equal(rebuilt[0]!.base_sha, m.MOVED, "it is rebuilt on the head the first half made, so its CI runs again there");
+
+  w.gh.live(rebuilt[0]!.pr_number!, { ci: "success" });
+  await runQueue(w.db, queueOf([], [3]), JOB, deps);
+  assert.ok(merged().includes(rebuilt[0]!.pr_number!), "the rebuilt half lands on its fresh CI");
+});
+
+test("a PR that failed alone in a batch goes to its CI fix: no new batch takes it in the same pass", async () => {
+  const w = await setup([5]);
+  const deps = { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps({ cars: { ci: "pending" } }), log: () => {} };
+  await runQueue(w.db, queueOf([], [5]), JOB, deps);
+  await redCar(w, await openCar(w));
+  const pass = await runQueue(w.db, queueOf([], [5]), JOB, deps);
+  assert.deepEqual(of(pass.events, "failed-alone").map((e) => e.item.number), [5]);
+  assert.deepEqual(of(pass.events, "joined-batch"), [], "the queue's row at the same head is not batched again");
+  assert.equal(w.gh.writesOf("pr").length, 1, "no second one-PR batch is opened");
+  assert.deepEqual((await batchRows(w)).filter((b) => b.state !== "failed"), []);
+});

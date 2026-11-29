@@ -275,7 +275,8 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   for (const b of after) {
     const prev = before.find((x) => x.id === b.id);
     if (!prev) batches.push({ repo, batch: b.id, change: "formed" });
-    else if (prev.state === "checking" && b.state === "open") batches.push({ repo, batch: b.id, change: "ci-started" });
+    // The one rerun of a red batch's failed runs starts its CI again: its members' waits name the rerun.
+    else if ((prev.state === "checking" && b.state === "open") || (!Number(prev.ci_reruns ?? 0) && Number(b.ci_reruns ?? 0) > 0)) batches.push({ repo, batch: b.id, change: "ci-started" });
   }
   for (const b of ended.values()) batches.push({ repo, batch: b.id, change: b.state === "merged" ? "landed" : "dissolved" });
   return batches;

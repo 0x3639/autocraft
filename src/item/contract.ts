@@ -389,8 +389,11 @@ export type ReviewFacts = {
  * Merge facts, by source. The merge runs as `runsAs(row)`: the approver, or the app (null) for the automatic merge rule.
  */
 export type MergeFacts = {
-  /** From the kept merge mechanics' batch tables: the batch the item is in; null when it is in none. */
-  batch: { id: number; ref: string } | null;
+  /**
+   * From the kept merge mechanics' batch tables: the batch the item is in; null when it is in none. `rerun`: the batch's CI failed and
+   * its one rerun of the failed runs was made; the batch waits for that rerun's result.
+   */
+  batch: { id: number; ref: string; rerun?: boolean } | null;
   /** From the same tables: the item ahead whose car this one waits behind. */
   behind: ItemKey | null;
   /** From the mirror: GitHub says it can be merged now. */
