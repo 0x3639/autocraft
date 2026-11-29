@@ -9,7 +9,6 @@ autocraft-runner.test.ts
 build-capacity.test.ts
 build-display.test.ts
 build-disruption.test.ts
-build-script-rule.test.ts
 build-warm-mount.test.ts
 checktool.test.ts
 classify.test.ts
@@ -17,7 +16,6 @@ data-layer.test.ts
 discord-perms.test.ts
 downloads-classify.test.ts
 env-crypto.test.ts
-fixup-recount.test.ts
 gql-documents.test.ts
 hardening-visibility.test.ts
 helper-supervision.test.ts
@@ -37,7 +35,6 @@ no-floating-promises.test.ts
 no-package-imports.test.ts
 no-raw-sql.test.ts
 old-links.test.ts
-patch-guards-sec3.test.ts
 pg-schema.test.ts
 prepush.test.ts
 prompt-harness.test.ts
