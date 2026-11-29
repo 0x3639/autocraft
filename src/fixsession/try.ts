@@ -19,7 +19,7 @@ import { conflictShown } from "../fixup/conflict.ts";
 import { fixupEditable } from "../fixup/patch.ts";
 import { buildScriptsAt } from "../task/protected.ts";
 import { loadRepos } from "../data/mirror/index.ts";
-import { statOf, type Pod } from "../implement/checks.ts";
+import { statOf, type Pod } from "../task/checks.ts";
 import { ownFailure } from "../mainci/no-new.ts";
 import { ghExec } from "../merge/safe-merge.ts";
 import { ownerOf } from "../owners.ts";

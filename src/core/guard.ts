@@ -19,7 +19,8 @@ import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
-import { runsAs } from "../item/contract.ts";
+import { loadTask } from "../data/task/index.ts";
+import { runsAs, TERMINAL_STATES } from "../item/contract.ts";
 
 declare const guarded: unique symbol;
 
@@ -238,4 +239,26 @@ export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, me
     if ("refused" in r) return r;
   }
   return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "merge" }, batch.head);
+}
+
+/**
+ * The item core's grants for an implement task to open its PR (src/task/kinds/implement.ts): the core is on (setting core_v2),
+ * the task is the issue's running implement task, and the issue still holds goal implement (or merge, which on an issue reads
+ * as implement and merge), not parked. The item grant pushes the implementation's own branch and opens its PR; the repo grant
+ * finds or makes the fork. Both are made as the app: AutoCraft authors the change, and only merges and closes go as the approver.
+ */
+export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Promise<{ item: GuardedItem; repo: GuardedRepo } | Refused> {
+  const name = `${ref.repo}#${ref.number}`;
+  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
+  const row = await loadItemRow(db, ref);
+  if (!row || row.kind !== "issue") return { refused: `${name}: not an issue the item core holds` };
+  if (TERMINAL_STATES.includes(row.state)) return { refused: `${name}: the issue is ${row.state}` };
+  if (row.parked) return { refused: `${name}: the issue is parked (${row.parked.kind} by ${row.parked.by})` };
+  if (row.goal !== "implement" && row.goal !== "merge") return { refused: `${name}: the issue's goal is no longer implement` };
+  const task = await loadTask(db, taskId);
+  if (!task || task.item.repo !== ref.repo || task.item.number !== ref.number || task.kind !== "implement") return { refused: `${name}: task ${taskId} is not its implement task` };
+  if (task.state !== "running") return { refused: `${name}: implement task ${taskId} is ${task.state}` };
+  const item = { scope: "item", action: { kind: "implement", bucket: "build" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
+  const repo = { scope: "repo", need: "fix-issue", repo: ref.repo, as: "app" } as unknown as GuardedRepo;
+  return { item, repo };
 }

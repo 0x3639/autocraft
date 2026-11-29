@@ -29,7 +29,7 @@ import { preapproveMerge, PreapprovalRefused } from "../preapproval/index.ts";
 import {
   MAX_BINARY_BYTES, MAX_IMPLEMENTATION_LINES, validateImplementation,
   type ChangedFile, type CompileTimeChange, type ImplementationCheck, type ManifestTexts,
-} from "./diff.ts";
+} from "../task/diff.ts";
 import { writeStep } from "./attempt.ts";
 import { implBranch, implCommentText, implCommitMessage, implPrBody, implTitle, type CheckLine } from "./template.ts";
 import type { Implementation, ImplementationPatch, ImplementationState } from "./types.ts";

@@ -16,8 +16,8 @@ import { awaitTurn, queueTurn, realCalls, settleOrphan, type CallDeps, type Roun
 import { resumePrompt, type WorkspaceCallRequest } from "../build/workspace-call.ts";
 import { WORK_ROOT } from "../build/workspace-tool-specs.ts";
 import { describeHeader, execWs, getWorkspace } from "../build/workspaces.ts";
-import { runChecks, statOf, workspacePod, type CheckRound, type Pod } from "../implement/checks.ts";
-import { workspaceDiff } from "../implement/diff.ts";
+import { runChecks, statOf, workspacePod, type CheckRound, type Pod } from "../task/checks.ts";
+import { workspaceDiff } from "../task/diff.ts";
 import { CLAUDE_PROMPTS, claudeParts } from "../prompts/index.ts";
 import { promptTier } from "../remote/bundle.ts";
 import { withdrawCall } from "../remote/calls.ts";

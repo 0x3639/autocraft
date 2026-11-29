@@ -18,9 +18,9 @@ import { assertFence } from "../db/fence.ts";
 import { fixupDir, Git, exec as realExec } from "../fixup/git.ts";
 import { buildScriptsAt } from "../task/protected.ts";
 import { awaitTurn, queueTurn, realCalls, settleOrphan, type CallDeps } from "../build/session-turns.ts";
-import { validateImplementation, workspaceDiff } from "./diff.ts";
+import { validateImplementation, workspaceDiff } from "../task/diff.ts";
 import { defaultPrDeps, openImplementationPr } from "./pr.ts";
-import { checkLines, roundDir, runChecks, workspacePod, type CheckRound, type Pod } from "./checks.ts";
+import { checkLines, roundDir, runChecks, workspacePod, type CheckRound, type Pod } from "../task/checks.ts";
 import {
   findingsMessage, implementRounds, lintedReport, LOST_REPLY_MESSAGE, needsDependency, REPORT_MESSAGE, retryStdin, SESSION_MODEL, sessionInput, sessionTask,
   summaryFixTurn, type TurnRequest, type TurnRound,

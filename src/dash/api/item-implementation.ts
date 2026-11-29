@@ -2,7 +2,7 @@
 // implementations store, its rounds, and the agent runs of its model calls. Redaction: viewers get the state, the PR, the
 // change size, the check outcomes and the cost; plans, questions, screenshots, summaries, findings and errors are staff only.
 import type { ItemShown, HistoryCall, ImplementationCall, ImplementationCheckPart, ImplementationCheckRound, ImplementationQuestion, ItemImplementation, TimelineEntry } from "../../../web/src/api/types.ts";
-import type { CheckPart, CheckRound } from "../../implement/checks.ts";
+import type { CheckPart, CheckRound } from "../../task/checks.ts";
 import type { TurnRound } from "../../implement/session.ts";
 import type { AskFailedRound, AnswerRound, Implementation, ImplementationRound, PlanReply, QuestionRound, RetryRound } from "../../data/implement/types.ts";
 import { loadItemImplementation, type ImplementationFacts } from "../../data/views/item-implementation.ts";

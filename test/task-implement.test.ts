@@ -1,0 +1,85 @@
+// The implementation PR starts with its issue's intent (design 2.8): `implement and merge` gives it goal merge with a full
+// review approved by the same person, `implement` gives it goal review; once, and never over intent a person gave the PR.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Db } from "../src/db/index.ts";
+import type { By, Facts, ItemKey, ItemRow } from "../src/item/contract.ts";
+import { ensureItemRow, eventLines, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { handOver } from "../src/task/kinds/implement.ts";
+import type { ReduceDeps } from "../src/item/reduce.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+
+const T0 = "2026-11-29T10:00:00.000Z";
+const T1 = "2026-11-29T11:00:00.000Z";
+const REPO = "app";
+const ISSUE: ItemKey = { repo: REPO, number: 5 };
+const PR: ItemKey = { repo: REPO, number: 9 };
+const mira: By = { login: "mira", at: T0, via: "github" };
+const ola: By = { login: "ola", at: "2026-11-29T10:30:00.000Z", via: "discord" };
+
+// The PR's facts as far as the reducer reads them for a command, and a next() that leaves a started PR waiting for a runner.
+const reduce: Partial<ReduceDeps> = {
+  loadFacts: async (db, item) => {
+    const row = await loadItemRow(db, item);
+    return row && ({ kind: "pr", item, row, github: { head: "c".repeat(40), author: "autocraft" }, question: null, live: { pushing: null, readOnly: [] }, redMain: null, merge: { inFlight: null } } as unknown as Facts);
+  },
+  next: (f) => (f.row.goal === null
+    ? { type: "done", state: "idle", why: "no goal" }
+    : { type: "wait", wait: { kind: "runner", ref: "login:ola", since: T1, detail: { task: "review" } }, effects: [], why: "a review waits for a runner" }),
+};
+
+async function world(issue: Partial<ItemRow>): Promise<Db> {
+  const db = await connectDb(":memory:");
+  await db.run(db.k.insertInto("items").values([
+    { repo: REPO, number: ISSUE.number, kind: "issue", state: "OPEN", title: "Export to PNG", author: "rae", created_at: T0, updated_at: T0 },
+    { repo: REPO, number: PR.number, kind: "pr", state: "OPEN", title: "Add PNG export", author: "autocraft", created_at: T1, updated_at: T1, head_oid: "c".repeat(40) },
+  ]));
+  const row = await ensureItemRow(db, ISSUE, "issue", T0);
+  assert.ok(await writeItemRow(db, { ...row, state: "working", ...issue }, row.version));
+  return db;
+}
+
+test("an approved issue's PR gets goal merge with a full review, approved by the issue's approver, once", async () => {
+  const db = await world({ goal: "merge", started: mira, approved: ola, weight: 8 });
+  try {
+    await handOver(db, ISSUE, PR.number, T1, { reduce });
+    const pr = await loadItemRow(db, PR);
+    assert.equal(pr?.goal, "merge");
+    assert.equal(pr?.fullReview, true);
+    assert.equal(pr?.approved?.login, ola.login);
+    assert.equal(pr?.weight, 8);
+    const lines = (await eventLines(db, PR)).length;
+    await handOver(db, ISSUE, PR.number, T1, { reduce });
+    assert.equal((await eventLines(db, PR)).length, lines, "the second hand-over changes nothing");
+  } finally {
+    await db.close();
+  }
+});
+
+test("an issue started with implement gives its PR goal review, started by the same person and not approved", async () => {
+  const db = await world({ goal: "implement", started: mira, approved: null });
+  try {
+    await handOver(db, ISSUE, PR.number, T1, { reduce });
+    const pr = await loadItemRow(db, PR);
+    assert.equal(pr?.goal, "review");
+    assert.equal(pr?.started?.login, mira.login);
+    assert.equal(pr?.approved, null);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a PR a person already started keeps its own intent", async () => {
+  const db = await world({ goal: "merge", started: mira, approved: mira });
+  try {
+    const own = await ensureItemRow(db, PR, "pr", T1);
+    const wait = { kind: "runner" as const, ref: "login:ola" as const, since: T1, detail: { task: "review" as const } };
+    assert.ok(await writeItemRow(db, { ...own, state: "waiting", wait, goal: "review", started: ola }, own.version));
+    await handOver(db, ISSUE, PR.number, T1, { reduce });
+    const pr = await loadItemRow(db, PR);
+    assert.equal(pr?.goal, "review");
+    assert.equal(pr?.approved, null);
+  } finally {
+    await db.close();
+  }
+});

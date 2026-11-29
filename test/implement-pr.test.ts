@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { compileTimeChanges, DIFF_FLAGS, MAX_IMPLEMENTATION_FILES, MAX_IMPLEMENTATION_LINES, validateImplementation } from "../src/implement/diff.ts";
+import { compileTimeChanges, DIFF_FLAGS, MAX_IMPLEMENTATION_FILES, MAX_IMPLEMENTATION_LINES, validateImplementation } from "../src/task/diff.ts";
 import { implBranch, implPrBody, implTitle } from "../src/implement/template.ts";
 import { openImplementationPr } from "../src/implement/pr.ts";
 import { implementationById, setImplementationState, startImplementation } from "./implement-rows.ts";
