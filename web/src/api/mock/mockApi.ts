@@ -5,6 +5,7 @@ import { createAdminMock } from "./adminMock";
 import { createMcpMock } from "./mcpMock";
 import { createAgentsMock } from "./agentsMock";
 import { createTraceMock } from "./traceMock";
+import { createV2Mock } from "./v2Mock";
 import { createChatMock } from "./chatMock";
 import { createHealthMock } from "./healthMock";
 import { createMaintainMock } from "./maintainMock";
@@ -260,6 +261,7 @@ export function createMockApi(): Api {
     ...createRepoSwitchMock(me, changed),
     ...createMaintainItemMock(me, changed),
     ...createChatMock(me, changed),
+    ...createV2Mock(me),
     ...createPromptsMock(me, changed, wait),
     next: () => wait(nextPageFixture(), 60),
     mention: () => wait({ mention: "autocraftbot" }, 20),
