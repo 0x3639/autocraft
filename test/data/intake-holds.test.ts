@@ -116,10 +116,14 @@ both("candidates are in-scope items of outside authors with their admission and 
   assert.ok(!(await loadCandidates(db, { dayAgo: iso(24), surge: false, own: [], bots: [] })).some((r) => r.number === 9));
 });
 
-both("a post-merge follow-up issue counts as an item of the merged PR's author", async (db) => {
+both("a follow-up issue AutoCraft filed for a PR counts as an item of the PR's author", async (db) => {
   const q = queryDb(db);
   await seed(db, [{ number: 20, author: "eve" }, { number: 21, author: "pipeline-user", kind: "issue" }]);
-  await q.run(q.k.insertInto("main.postmerge_followups").values({ repo: "app", number: 20, review_at: iso(2), finding: 1, title: "t", issue_number: 21, state: "filed", at: iso(2) }));
+  const effect = { item: { repo: "app", number: 20 }, as: null, key: "followup:app#20:part:1", kind: "open-issue", title: "t", body: "b" };
+  await q.run(q.k.insertInto("main.effects").values({
+    repo: "app", number: 20, kind: "open-issue", effect_key: effect.key, payload: JSON.stringify(effect), state: "done", next_at: iso(2), created_at: iso(2), done_at: iso(2),
+    result: JSON.stringify({ number: 21, url: "https://example.test/app/issues/21" }),
+  }));
   const rows = await loadCandidates(db, { dayAgo: iso(24), surge: false, own: [], bots: [] });
   assert.deepEqual(rows.map((r) => [r.number, r.author]), [[20, "eve"], [21, "eve"]]);
 });

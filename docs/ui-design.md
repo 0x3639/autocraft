@@ -160,36 +160,13 @@ The top bar shows the reader's role badge (Operator / Maintainer / Viewer).
 
 ### Item detail
 
-Two panels: the item (68 %) and a collapsible side panel (32 %).
+One column (at most `max-w-3xl`), the same in the page and in the panel the Items list opens beside itself; on phones the list opens the page.
 
-- Header as on GitHub: title with `#number`, a state pill (Open / Merged / Closed), author with avatar, age and repo. The header shows the item's `ItemIcon` with `repo#number`, and a "See in GitHub" button (GitHub icon and text, new tab, 44 px high on phones) among the header actions beside the menu.
-- Properties as a key-value list: author with whitelist tier badge and merged / closed-unmerged counts; size (+/−, file count, S/M/L/XL); checks; mergeable; labels; updated.
-- Classifier verdicts as a table, one column per classifier (type, want, reference, topics, reason). Values that disagree with the majority get an amber highlight; the heading says "2 of 3 agree on type". On phones, one block per classifier.
-- Timeline with an icon per stage in plain words ("Waiting for an answer", "Merged by the pipeline"), actor and age; the current stage is highlighted.
-- Files changed as a table with mono paths, +/− and a proportional bar.
-- The description below the properties, rendered as described above.
-- Side: the workflow (status, recommendation, answers), linked and duplicate items, CI checks, then the `item.side` slot.
-
-### Item timeline icons
-
-One icon per meaning (Phosphor, regular weight), chosen by `timelineIcon` in `web/src/ui/molecules/timelineIcon.ts`; each icon has an `aria-label` naming its kind. Events AutoCraft produced (pipeline steps, planner, model calls, its checks, its GitHub writes) draw the icon in the accent ink colour; people's events stay neutral. The events read oldest first.
-
-| Meaning | Icon |
-| --- | --- |
-| GitHub event by a person (opened, pushed, comment, merge) | `GithubLogo` |
-| Model call, grouped calls | `Sparkle` |
-| Review verdict (Opus, pre-merge, post-merge) | `MagnifyingGlass` |
-| Verification | `ShieldCheck` |
-| Build, test or lint check, sandbox task | `Wrench` |
-| Push by AutoCraft (fix-up, conflict merge, CI fix) | `GitCommit` |
-| Merge by AutoCraft | `GitMerge` |
-| Comment or review posted by AutoCraft | `ChatText` |
-| Label change | `Tag` |
-| Assigned, unassigned | `UserPlus`, `UserMinus` |
-| Planner state change | `Signpost` |
-| Job, other step action | `Gear` |
-| Recommendation made, answered | `Question`, `CheckCircle` |
-| Conversation turn | `ChatsCircle` |
+- Header: the item's `ItemRef` (kind and state icon, `repo#number`, title) and the GitHub button, then the `StateLine`: the label as a `Badge` (tone per label: Working accent, Waiting and Waiting for author warn, Needs answer bad, Merged merged, the rest neutral) and the one state sentence, marked when the wait is past its bound. Below it, an issue's implementation PR or the issue a PR fixes.
+- Tabs (`Tabs`): **AutoCraft** (the default) and **GitHub**.
+- AutoCraft tab: the open question (`QuestionBox`: the recommendation, what a yes runs, the answer box) for readers who may act; the numbered parts with their state, marking a part that blocks the merge; the chat box (`RequestBox`), which sends a command, an answer or a question; the history, one line per `item_events` row oldest first, each with its time; and the tasks, each with its kind, state, outcome and number of tries.
+- GitHub tab (`GithubTab`): the item's text and conversation as the mirror has them, and a pull request's CI summary.
+- Every line is plain words from `view()`: the page draws no state of its own.
 
 ### Progress (part of Stats)
 

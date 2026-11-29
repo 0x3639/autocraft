@@ -2,11 +2,17 @@
 
 ## Project Structure
 
-AutoCraft uses a TypeScript backend with a SQLite database and a separate web frontend. Refer to the [README](README.md) for setup, [pipeline documentation](docs/pipeline.md) for stage details, and [operations](docs/operations.md) for running the service.
+AutoCraft uses a TypeScript backend with a SQLite or Postgres database and a separate web frontend. Refer to the [README](README.md) for setup, [pipeline documentation](docs/pipeline.md) for stage details, and [operations](docs/operations.md) for running the service.
 
 Key directories:
 - `src/cli.ts`: CLI entry point.
-- `src/runner/`: Pipeline execution.
+- `src/item/`: The item core: each item's state, `next()`, the reducer, facts, `view()` and questions.
+- `src/task/`: Tasks of the item session: the session, the gate every push goes through, the task kinds and the retry rule.
+- `src/effects/`: The outbox of writes the reducer asks for (comments, issues, merges as a person) and their writers.
+- `src/commands/`: Reading what people send and `request()`, the one call every surface makes.
+- `src/merge/adapter.ts`: How the item core merges: directly when CI is fresh, else in a batch.
+- `src/data/item/`, `src/data/task/`: Reads and writes of the item core's tables (`item_state`, `questions`, `item_events`, `effects`, `tasks`, `task_runs`).
+- `src/runner/`: Pipeline execution: the jobs of every step, the item core's among them.
 - `src/stages/registry.ts`: Stage definitions.
 - `src/github/write.ts`: GitHub API writes.
 - `src/dash/` and `web/`: Dashboard and frontend.
