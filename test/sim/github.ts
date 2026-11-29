@@ -9,7 +9,7 @@ import type { GateDeps } from "../../src/task/gate.ts";
 import type { Surface } from "../../src/item/contract.ts";
 import { setRepoSwitches } from "../../src/data/control/repos.ts";
 import type { FakeGithub } from "./contract.ts";
-import { send, sha, SIM_APP, SIM_CHECK, SIM_MENTION, type ItemSim, type RepoSim, type SimState, type Write } from "./world.ts";
+import { send, sha, SIM_APP, SIM_CHECK, SIM_MENTION, simRunId, type ItemSim, type RepoSim, type SimState, type Write } from "./world.ts";
 
 export type SimGithub = FakeGithub & {
   /** Adds a tracked repo with a green default branch. */
@@ -73,6 +73,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       name: SIM_CHECK,
       state: overall,
       ...(ci.awaiting ? { conclusion: "action_required" } : ci.state === "red" && ci.transient ? { conclusion: "timed_out" } : {}),
+      // GitHub names a failed check's workflow run (src/review/checks.ts); a rerun keeps it.
+      ...(ci.state === "red" ? { run: simRunId(head) } : {}),
       ...(ci.failing.length ? { tests: ci.failing } : {}),
     };
     const row = { repo: it.key.repo, number: it.key.number, head_oid: head, state: "OPEN", is_draft: it.draft ? 1 : 0, overall, checks: JSON.stringify([check]), mergeable: it.mergeable.toUpperCase(), maintainer_can_modify: it.fork ? 0 : 1, fetched_at: now() };
