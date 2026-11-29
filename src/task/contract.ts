@@ -94,8 +94,19 @@ export type TaskState = "queued" | "running" | "done" | "cancelled";
 export const OUTCOMES = ["pushed", "replied", "nothing-to-do", "needs-decision", "failed"] as const;
 export type Outcome = (typeof OUTCOMES)[number];
 
-/** A finding of a review, as the session reports it with its file and line claim. */
-export type Finding = { title: string; detail: string; blocking: boolean; file?: string; line?: number };
+/**
+ * What makes a finding block the merge of a PR a maintainer approved (owner, 11-26): it breaks what worked or the build or
+ * tests, a security problem, data loss, or the PR does not do what its title and body say.
+ */
+export const FINDING_CLASSES = ["regression", "security", "data-loss", "off-purpose"] as const;
+export type FindingClass = (typeof FINDING_CLASSES)[number];
+
+/**
+ * A finding of a review, as the session reports it with its file and line claim. `class`: why it blocks, with `why` in one
+ * sentence; absent on a blocking finding the review gave no valid class (a post-merge one is classed after the review,
+ * src/task/review/classify.ts) and on every non-blocking one.
+ */
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number };
 export type FollowUp = { title: string; body: string };
 
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */

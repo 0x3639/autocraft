@@ -167,6 +167,7 @@ test("an issue's task gets no PR diff, and a delta review of an unchanged own di
   const deps: ReviewContextDeps = {
     ownDiffs: async () => ({ ok: true, before: diff("y").replace("@@ -1 +1 @@", "@@ -4 +4 @@"), after }),
     merged: async () => ({ ok: false, tooLarge: false, error: "unused" }),
+    prDiff: async () => ({ ok: false, tooLarge: false, error: "unused" }),
     baseRef: async () => "main",
   };
   const delta = task(11, { kind: "review", scope: "delta", pushes: false, headAtStart: HEAD2, trigger: { from: HEAD1 } });

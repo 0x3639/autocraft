@@ -135,6 +135,9 @@ export const inputDeps: InputDeps = {
   async prDiff(_db, task) {
     if (!task.headAtStart) return null;
     const r = await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff);
+    // A diff GitHub does not serve is not placed: the session has the tree, and a review of a change too large to review
+    // automatically ended before the seed (src/task/review/context.ts reviewBeforeRun).
+    if (!r.ok && r.tooLarge) return null;
     if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
     return r.text;
   },

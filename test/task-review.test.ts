@@ -40,6 +40,7 @@ test("a delta review reads only what the new commits changed, accepts a small fi
   const ctx = await reviewKind.context({} as Db, task, {
     baseRef: async () => "main",
     merged: async () => ({ ok: false, tooLarge: false, error: "unused" }),
+    prDiff: async () => ({ ok: false, tooLarge: false, error: "unused" }),
     ownDiffs: async () => ({ ok: true, before: featureDiff, after: featureDiff + fileDiff("src/bound.rs", "fn fixed_bound() {}") }),
   });
   const delta = ctx.files.find((f) => f.path === DELTA_PATH)?.text ?? "";

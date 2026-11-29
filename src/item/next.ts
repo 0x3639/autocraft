@@ -406,7 +406,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
         case "human-review": return f.merge.humanRule === "human-review";
-        case "protected-file": return true;
+        // A new head withdraws it (the check above), and the review of that head reads its size again.
+        case "protected-file": case "too-large": return true;
       }
   }
 }

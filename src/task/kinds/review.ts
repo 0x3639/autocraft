@@ -2,7 +2,7 @@
 // blocking ones of an item approved for merge are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { REVIEW_SCOPES, type FailedEnd, type Finding, type KindModule, type ReviewScope, type RunEnd, type SessionReport, type Task, type TaskResult } from "../contract.ts";
+import { FINDING_CLASSES, REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type ReviewScope, type RunEnd, type SessionReport, type Task, type TaskResult } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
@@ -11,19 +11,33 @@ import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
 import { reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext } from "../review/context.ts";
+import { classifyPostMerge } from "../review/classify.ts";
+import { runTask } from "../session.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
 const TITLE_CHARS = 200;
 const DETAIL_CHARS = 2000;
 const TEXT_CHARS = 1500;
+const WHY_CHARS = 300;
 
 const scopeOf = (task: Task): ReviewScope => ((REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full");
 const failed = (why: string, result?: TaskResult): FailedEnd => ({ end: "outcome", outcome: "failed", why, ...(result && { result }) });
 const text = (v: unknown, max: number): string => (typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, max) : "");
 const short = (sha: string | null | undefined): string => (sha ? sha.slice(0, 7) : "");
 
-/** The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. */
+/** A report's class: one of FINDING_CLASSES, null for "does not block", undefined when absent or not one. */
+export function classOf(v: unknown): FindingClass | null | undefined {
+  if (v === null) return null;
+  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
+  if (s === "none" || s === "null") return null;
+  return (FINDING_CLASSES as readonly string[]).includes(s) ? s as FindingClass : undefined;
+}
+
+/**
+ * The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. A valid class makes a
+ * finding blocking and null makes it not; without a valid class, `blocking: true` keeps it blocking with no class.
+ */
 export function findingsOf(v: unknown): Finding[] {
   if (!Array.isArray(v)) return [];
   const out: Finding[] = [];
@@ -35,7 +49,10 @@ export function findingsOf(v: unknown): Finding[] {
     if (!title) continue;
     const file = text(o.file, 300).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
-    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking: o.blocking === true, ...(file && { file }), ...(file && line && { line }) });
+    const cls = classOf(o.class);
+    const blocking = cls === undefined ? o.blocking === true : cls !== null;
+    const why = cls ? text(o.why, WHY_CHARS) : "";
+    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }) });
   }
   return out;
 }
@@ -100,6 +117,15 @@ function closingLine(scope: ReviewScope, r: TaskResult, clean: (s: string, max?:
   return t("Recommendation: merge after CI passes.");
 }
 
+function classWord(c: FindingClass): string {
+  switch (c) {
+    case "regression": return t("regression");
+    case "security": return t("security");
+    case "data-loss": return t("data loss");
+    case "off-purpose": return t("not what the PR says");
+  }
+}
+
 /**
  * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product and
  * ends with the recommendation. Model text is cleaned: no mentions, raw HTML, or links outside the repo's owner.
@@ -112,7 +138,7 @@ export function reviewPost(task: Task, r: TaskResult): string {
   const summary = clean(r.summary);
   const foot = task.headAtStart ? t("Reviewed at {head}.", { head: short(task.headAtStart) }) : "";
   const rec = closingLine(scope, r, clean);
-  const line = (f: Finding): string => `- ${clean(`${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}${f.detail ? `: ${f.detail}` : ""}`, 500)}`;
+  const line = (f: Finding): string => `- ${clean(`${f.class ? `[${classWord(f.class)}] ` : ""}${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}${f.detail ? `: ${f.detail}` : ""}`, 500)}`;
   const findings = r.findings ?? [];
   const blocking = findings.filter((f) => f.blocking), later = findings.filter((f) => !f.blocking);
   const both = blocking.length > 0 && later.length > 0;
@@ -167,4 +193,6 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   end: reviewEnd,
   beforeRun: reviewBeforeRun,
   context: reviewContext,
+  // A post-merge review's blocking findings without a class are classed before the reducer reads them.
+  run: async (db, task, run, deps) => await classifyPostMerge(db, task, await runTask(db, task, run, reviewKind, deps.session)),
 };

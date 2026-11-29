@@ -89,7 +89,7 @@ const BLOCKING = "A finding is blocking only when it is a regression (it breaks 
 const LOCATED = "Every finding names the file (path from the repository root) and the line it is about. A claim you cannot point to in the code is not a finding.";
 const SETTLE = "Settle doubts with the workspace instead of reporting them as unsure: read the code, build it and run the tests that cover the change. /work/src is the tree, and the shell runs in it.";
 const REVIEW_DECISION = "Use outcome needs-decision only for a question of scope, policy or architecture that a maintainer must settle (for example whether a feature is wanted at all). Never ask about something you can check yourself, and never ask because CI is red, the branch conflicts or the change has small problems: those are fixed without asking.";
-const FINDING = 'FINDING is {"title": "one line", "detail": "what is wrong and why, in a few sentences", "blocking": true or false, "file": "path", "line": 12}.';
+const FINDING = 'FINDING is {"title": "one line", "detail": "what is wrong and why, in a few sentences", "class": "regression", "security", "data-loss", "off-purpose" or null, "why": "one sentence on why it has that class", "file": "path", "line": 12}. "class" says why a finding blocks: "regression" (it breaks what worked, the build or the tests), "security", "data-loss", or "off-purpose" (the PR does not do what its title and body say); null for a finding that does not block.';
 const COMMAND_TEXT = 'A command is text, as a maintainer would write it ("fix 3, then merge").';
 const QUESTION = 'For a decision: {"outcome": "needs-decision", "summary": "...", "findings": [...], "question": {"text": "the question", "recommendation": "the command you recommend", "options": [{"label": "...", "commands": "..."}]}}.';
 const CANNOT_REVIEW = 'If the review cannot be done: {"outcome": "failed", "summary": "why"}.';
@@ -119,7 +119,7 @@ const REVIEW_FULL = review(
   "task.review.full",
   "The full review of a pull request in its workspace (read-only): what blocks the merge, what else should change as follow-ups, settled by building and testing; one recommendation read as commands, and a decision only for scope, policy or architecture.",
   ["Review this pull request. Find what blocks its merge, and list what else should change.", BLOCKING, LOCATED, SETTLE, REVIEW_DECISION, NUMBERED,
-    "Give a recommendation: one sentence for the maintainer, and the command a yes runs. Commands: `merge` (nothing blocks), `fix <numbers>, then merge` (fix those findings first), `fix-up, then merge` (fix every finding first), `ask author` (the PR is incomplete or wrong and only its author can finish it), `close` (it should not be merged)."].join("\n\n"),
+    "Give a recommendation: one sentence for the maintainer, and the command a yes runs. Commands: `merge` (nothing blocks), `fix <numbers>, then merge` (fix those findings first), `fix-up, then merge` (fix every finding first), `ask author <what the author should do, written to them>` (the PR is incomplete or wrong and only its author can finish it; AutoCraft posts your words to the author and waits for their push), `close` (it should not be merged)."].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "recommendation": {"text": "...", "commands": "merge"}}', true,
 );
 
@@ -143,7 +143,7 @@ const REVIEW_FINAL = review(
 const REVIEW_POST_MERGE = review(
   "task.review.post-merge",
   "The check of a merged pull request whose code AutoCraft changed after the approval, or that the automatic rule merged: blocking problems in what landed; every finding becomes a follow-up issue, and a blocking one is fixed at once.",
-  ["This pull request is merged; /work/src is the tree at the merged commit the task names, and /work/inputs/pr.diff holds what it landed. Check what landed for blocking problems. Each finding becomes a follow-up issue; a blocking one is a regression, which is fixed at once.",
+  ["This pull request is merged; /work/src is the tree at the merged commit the task names, and /work/inputs/pr.diff holds what it landed. Check what landed for blocking problems. Each finding becomes a follow-up issue. A regression or an off-purpose change is fixed at once; a security or data-loss finding pauses the repository's merges until its fix merges or the pull request is reverted, so give every blocking finding its class.",
     BLOCKING, LOCATED, SETTLE, NUMBERED].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...]}', false,
 );
