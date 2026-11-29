@@ -1,11 +1,11 @@
 // The statement behind recomputeHolds: the in-scope items of outside authors with their admission and release flags.
-// reads: mirror.items (the candidate items and their follow-up parents, in one statement)
+// reads: mirror.items, item.effects (the candidate items and their follow-up parents, in one statement)
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { isStaff } from "../access/fragments.ts";
 import { pipelineOn, tripActiveSince } from "../control/fragments.ts";
-import { followupParentOf } from "../review/fragments.ts";
+import { followupParentOf } from "../effects/fragments.ts";
 import { startedExpr } from "../control/started.ts";
 import { OUTSIDE_SURGE, type Candidate } from "./types.ts";
 
@@ -22,7 +22,7 @@ const surgeFromSql = (db: Db, eb: kx.AnyEb) => {
 
 /**
  * Items created since `dayAgo` (or since an hour before an active breaker's trip when `surge`), in repos with the pipeline on, with
- * no live workflow, whose author (a post-merge follow-up issue counts as its merged PR's author) is outside: not a collaborator by
+ * nothing started, whose author (a follow-up issue AutoCraft filed for a PR counts as that PR's author) is outside: not a collaborator by
  * association, not a bot, not an operator or maintainer, not one of `own` (lower case). `bots` are the review bot logins
  * (lower case) that count as bots when the author type is unknown. 1 statement.
  */
@@ -30,7 +30,7 @@ export async function loadCandidates(db: Db, o: { dayAgo: string; surge: boolean
   const q = queryDb(db);
   const k = q.k as any;
   const base = k.selectFrom("main.items as i")
-    .leftJoin("main.items as p", (j: any) => j.on("i.kind", "=", "issue").onRef("p.repo", "=", "i.repo").on((eb: any) => eb("p.number", "=", followupParentOf(eb, "i.repo", "i.number"))))
+    .leftJoin("main.items as p", (j: any) => j.on("i.kind", "=", "issue").onRef("p.repo", "=", "i.repo").on((eb: any) => eb("p.number", "=", followupParentOf(db, eb, "i.repo", "i.number"))))
     .select((eb: any) => [
       "i.repo as repo", "i.number as number", "i.kind as kind", "i.state as state", "i.created_at as created_at",
       eb.fn.coalesce("p.author", "i.author").as("author"),

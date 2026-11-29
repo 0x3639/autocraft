@@ -1,13 +1,14 @@
-// Owner memory: what the operators said once (a comment on GitHub, a message in an AutoCraft conversation) is kept as a
+// Owner memory: what the operators said once (a comment on GitHub, a message in an item's chat) is kept as a
 // statement with an embedding. Reviews of related work get the closest statements (retrieve.ts).
 import type { Embedder } from "../embed/model.ts";
 import { BODY_CHARS, cleanBody } from "../embed/text.ts";
 import { toBlob } from "../embed/store.ts";
 import type { Db } from "../db/index.ts";
-import { STATEMENT_BATCH, collectStatements as collectOwnerStatements, loadStatementWork, setStatementVectors } from "../data/conversations/index.ts";
+import { STATEMENT_BATCH, collectStatements as collectOwnerStatements, loadStatementWork, setStatementVectors } from "../data/memory/index.ts";
 
-export { STATEMENT_MAX_CHARS, STATEMENT_MIN_CHARS, commentDatabaseId } from "../data/conversations/index.ts";
-export type StatementKind = "comment" | "conversation";
+export { STATEMENT_MAX_CHARS, STATEMENT_MIN_CHARS, commentDatabaseId } from "../data/memory/index.ts";
+/** `conversation`: a turn of the old conversations, kept from before the item core. */
+export type StatementKind = "comment" | "chat" | "conversation";
 
 const SOURCES_TOPIC = "statement-sources";
 
@@ -22,7 +23,7 @@ const collectedAt = new WeakMap<Db, number>();
 
 /**
  * Whether there are statements to embed with `modelId`, after collecting the new sources. It runs on every planner pass, so it collects only when
- * the `statement-sources` topic moved since this handle last collected: an operator's comment or turn, a role, or a removed statement.
+ * the `statement-sources` topic moved since this handle last collected: an operator's comment or chat message, a role, or a removed statement.
  */
 export async function statementsDue(db: Db, modelId: string): Promise<boolean> {
   const seq = (await db.seqs([SOURCES_TOPIC]))[SOURCES_TOPIC] ?? 0;

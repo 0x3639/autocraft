@@ -3,11 +3,11 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { tk } from "../../i18n/index.ts";
+import { ENTRY_LABEL } from "../../commands/vocab.ts";
+import type { ChatKind, ChatMessageRow, ChatVia, ConversationRow, NewChatMessage, Ref } from "./types.ts";
 
 /** The title of a conversation before its item has a goal. */
 const UNTITLED = tk("Conversation");
-import { ENTRY_LABEL } from "../../commands/vocab.ts";
-import type { ChatKind, ChatMessageRow, ChatVia, ConversationRow, NewChatMessage, Ref } from "./types.ts";
 
 const GOAL_LABEL = { review: ENTRY_LABEL.review, merge: ENTRY_LABEL.merge, implement: ENTRY_LABEL.implement } as const;
 
@@ -24,12 +24,12 @@ const parse = (text: string | null): unknown => {
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 
 const CONVERSATION_COLS = ["id", "repo", "number", "is_main", "title", "created_at", "created_by"] as const;
-const MESSAGE_COLS = ["id", "conversation_id", "author", "via", "kind", "body", "payload", "workflow_event_id", "turn_id", "workflow_id", "github_comment_id", "at"] as const;
+const MESSAGE_COLS = ["id", "conversation_id", "author", "via", "kind", "body", "payload", "github_comment_id", "at"] as const;
 
 type ConversationDbRow = { id: number | string; repo: string | null; number: number | string | null; is_main: number | string; title: string; created_at: string; created_by: string };
 type MessageDbRow = {
   id: number | string; conversation_id: number | string; author: string; via: string; kind: string; body: string; payload: string | null;
-  workflow_event_id: number | string | null; turn_id: number | string | null; workflow_id: number | string | null; github_comment_id: number | string | null; at: string;
+  github_comment_id: number | string | null; at: string;
 };
 
 const conversationOf = (r: ConversationDbRow): ConversationRow => ({
@@ -37,7 +37,7 @@ const conversationOf = (r: ConversationDbRow): ConversationRow => ({
 });
 const messageOf = (r: MessageDbRow): ChatMessageRow => ({
   id: Number(r.id), conversationId: Number(r.conversation_id), author: r.author, via: r.via as ChatVia, kind: r.kind as ChatKind, body: r.body, payload: parse(r.payload),
-  workflowEventId: num(r.workflow_event_id), turnId: num(r.turn_id), workflowId: num(r.workflow_id), githubCommentId: num(r.github_comment_id), at: r.at,
+  githubCommentId: num(r.github_comment_id), at: r.at,
 });
 
 /** The title a new main conversation takes: the label of the item's goal, or UNTITLED while it has none. */
@@ -51,7 +51,7 @@ const titleOf = (q: ReturnType<typeof queryDb>, repo: string, number: number) =>
  * The main conversation of each item, made where there is none (`by` and `at` are its creator and time). Two statements per 500 items.
  * Joins the caller's `db.write`.
  */
-export async function ensureMainConversations(db: Db, items: readonly { repo: string; number: number; by: string; at?: string }[]): Promise<Map<Ref, number>> {
+async function ensureMainConversations(db: Db, items: readonly { repo: string; number: number; by: string; at?: string }[]): Promise<Map<Ref, number>> {
   const out = new Map<Ref, number>();
   const byKey = new Map(items.map((i) => [keyOf(i.repo, i.number), i]));
   if (!byKey.size) return out;
@@ -69,13 +69,6 @@ export async function ensureMainConversations(db: Db, items: readonly { repo: st
     }
   });
   return out;
-}
-
-/** The id of the item's main conversation, made when it has none. */
-export async function ensureMainConversation(db: Db, repo: string, number: number, by: string): Promise<number> {
-  const id = (await ensureMainConversations(db, [{ repo, number, by }])).get(keyOf(repo, number));
-  if (id === undefined) throw new Error(`chat: no main conversation for ${repo}#${number}`);
-  return id;
 }
 
 /** The item's conversations, the main one first, then oldest first. */
@@ -118,7 +111,7 @@ export async function recordMessages(db: Db, ms: readonly NewChatMessage[]): Pro
       const got = await q.all((q.k as any).insertInto("main.chat_messages").values(part.map((m) => ({
         conversation_id: convs.get(keyOf(m.repo, m.number))!, author: m.author, via: m.via, kind: m.kind, body: m.body,
         payload: m.payload === undefined || m.payload === null ? null : JSON.stringify(m.payload),
-        workflow_event_id: m.workflowEventId ?? null, turn_id: m.turnId ?? null, workflow_id: m.workflowId ?? null, github_comment_id: m.githubCommentId ?? null, at: m.at ?? now,
+        github_comment_id: m.githubCommentId ?? null, at: m.at ?? now,
       }))).onConflict((oc: any) => oc.column("github_comment_id").where("github_comment_id", "is not", null).doNothing()).returning(MESSAGE_COLS)) as MessageDbRow[];
       out.push(...got.map(messageOf).sort((a, b) => a.id - b.id));
     }
@@ -130,114 +123,4 @@ export async function recordMessages(db: Db, ms: readonly NewChatMessage[]): Pro
     }
     return out;
   });
-}
-
-/**
- * Stores Task Runner notices (kind `notice`), each in its item's main conversation: a notice whose workflow already has one of the same
- * payload (its reason) is left out by the unique index `chat_messages_notice`, so two processes never store it twice. Returns how many
- * were stored. Joins the caller's `db.write`.
- */
-export async function recordNotices(db: Db, ms: readonly (NewChatMessage & { kind: "notice"; workflowId: number })[]): Promise<number> {
-  if (!ms.length) return 0;
-  const q = queryDb(db);
-  const now = new Date().toISOString();
-  return await db.write(async () => {
-    const convs = await ensureMainConversations(db, ms.map((m) => ({ repo: m.repo, number: m.number, by: m.author })));
-    let n = 0;
-    for (const m of ms) {
-      const got = await q.all((q.k as any).insertInto("main.chat_messages").values({
-        conversation_id: convs.get(keyOf(m.repo, m.number))!, author: m.author, via: m.via, kind: m.kind, body: m.body,
-        payload: m.payload === undefined || m.payload === null ? null : JSON.stringify(m.payload), workflow_id: m.workflowId, at: m.at ?? now,
-      }).onConflict((oc: any) => oc.doNothing()).returning(["id"]), { label: "chat.recordNotices" }) as { id: unknown }[];
-      n += got.length;
-    }
-    return n;
-  });
-}
-
-/** Stores one message; see recordMessages. */
-export async function recordMessage(db: Db, m: NewChatMessage): Promise<ChatMessageRow> {
-  const [row] = await recordMessages(db, [m]);
-  if (!row) throw new Error(`chat: message on ${m.repo}#${m.number} was not stored`);
-  return row;
-}
-
-/** The item and id of the message stored for a GitHub comment, or null. */
-export async function loadCommentMessage(db: Db, commentId: number): Promise<{ id: number; repo: string; number: number } | null> {
-  const q = queryDb(db);
-  const m = await q.get(q.k.selectFrom("main.chat_messages as m").innerJoin("main.chat_conversations as c", "c.id", "m.conversation_id")
-    .select(["m.id as id", "c.repo as repo", "c.number as number"]).where("m.github_comment_id", "=", commentId));
-  return m && m.repo ? { id: Number(m.id), repo: m.repo, number: Number(m.number) } : null;
-}
-
-/** Links a stored message to what it produced: the workflow event of its command, or the turn of its question. Joins the caller's `db.write`. */
-export async function linkMessage(db: Db, id: number, link: { workflowEventId?: number; turnId?: number }): Promise<void> {
-  const set = { ...(link.workflowEventId !== undefined ? { workflow_event_id: link.workflowEventId } : {}), ...(link.turnId !== undefined ? { turn_id: link.turnId } : {}) };
-  if (!Object.keys(set).length) return;
-  const q = queryDb(db);
-  await db.write(() => q.run(q.k.updateTable("main.chat_messages").set(set).where("id", "=", id)));
-}
-
-/**
- * Keeps the reply to a said message that produced no event or turn (a refused command, a question Opus could not take) in its payload
- * as `refusal`, beside what the payload holds already. Joins the caller's `db.write`.
- */
-export async function setMessageRefusal(db: Db, id: number, refusal: string): Promise<void> {
-  const q = queryDb(db);
-  await db.write(async () => {
-    const row = await q.get(q.k.selectFrom("main.chat_messages").select("payload").where("id", "=", id));
-    if (!row) return;
-    const was = parse(row.payload as string | null);
-    const payload = was && typeof was === "object" && !Array.isArray(was) ? { ...(was as Record<string, unknown>), refusal } : { refusal };
-    await q.run(q.k.updateTable("main.chat_messages").set({ payload: JSON.stringify(payload) }).where("id", "=", id));
-  });
-}
-
-/** The person's message a question turn was put from (linkMessage turnId): where it came from, or null. */
-export async function loadTurnMessage(db: Db, turnId: number): Promise<{ id: number; via: ChatVia; author: string; githubCommentId: number | null; payload: unknown } | null> {
-  const q = queryDb(db);
-  const m = await q.get(q.k.selectFrom("main.chat_messages").select(["id", "via", "author", "github_comment_id", "payload"]).where("turn_id", "=", turnId).orderBy("id").limit(1));
-  return m ? { id: Number(m.id), via: m.via as ChatVia, author: m.author, githubCommentId: m.github_comment_id === null ? null : Number(m.github_comment_id), payload: parse(m.payload as string | null) } : null;
-}
-
-/** Links the person's newest message on the item from `via` that is linked to nothing yet to the question turn it was put as; returns its id, or null. */
-export async function linkNewestSaid(db: Db, o: { repo: string; number: number; author: string; via: ChatVia; turnId: number }): Promise<number | null> {
-  const q = queryDb(db);
-  return await db.write(async () => {
-    const m = await q.get(q.k.selectFrom("main.chat_messages as m").innerJoin("main.chat_conversations as c", "c.id", "m.conversation_id").select("m.id as id")
-      .where("c.repo", "=", o.repo).where("c.number", "=", o.number).where("m.author", "=", o.author).where("m.via", "=", o.via).where("m.kind", "=", "said")
-      .where("m.turn_id", "is", null).where("m.workflow_event_id", "is", null).orderBy("m.id", "desc").limit(1));
-    if (!m) return null;
-    await q.run(q.k.updateTable("main.chat_messages").set({ turn_id: o.turnId }).where("id", "=", Number(m.id)));
-    return Number(m.id);
-  });
-}
-
-/** Sets fields of a message's payload, beside what it holds already; false when there is no such message. Joins the caller's `db.write`. */
-export async function setPayloadFields(db: Db, id: number, fields: Record<string, unknown>): Promise<boolean> {
-  const q = queryDb(db);
-  return await db.write(async () => {
-    const row = await q.get(q.k.selectFrom("main.chat_messages").select("payload").where("id", "=", id));
-    if (!row) return false;
-    const was = parse(row.payload as string | null);
-    const payload = was && typeof was === "object" && !Array.isArray(was) ? { ...(was as Record<string, unknown>), ...fields } : { ...fields };
-    await q.run(q.k.updateTable("main.chat_messages").set({ payload: JSON.stringify(payload) }).where("id", "=", id));
-    return true;
-  });
-}
-
-/**
- * The question messages from Discord written after `since` (linked to a turn), with their items, payloads and the state and end time
- * of their Opus turn (null: the turn is gone), oldest first.
- */
-export async function loadDiscordQuestions(db: Db, since: string): Promise<{ id: number; repo: string; number: number; at: string; payload: unknown; turnStatus: string | null; turnError: string | null; turnEndedAt: string | null }[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.chat_messages as m").innerJoin("main.chat_conversations as c", "c.id", "m.conversation_id")
-    .leftJoin("main.conversation_turns as t", "t.id", "m.turn_id")
-    .select(["m.id as id", "c.repo as repo", "c.number as number", "m.at as at", "m.payload as payload", "t.status as status", "t.error as error", "t.ended_at as ended_at"])
-    .where("m.via", "=", "discord").where("m.kind", "=", "said").where("m.turn_id", "is not", null).where("m.at", ">=", since).orderBy("m.id"));
-  return rows.flatMap((r) => (r.repo === null || r.number === null ? [] : [{
-    id: Number(r.id), repo: String(r.repo), number: Number(r.number), at: String(r.at), payload: parse(r.payload as string | null), turnStatus: r.status ?? null, turnError: r.error ?? null,
-    turnEndedAt: r.ended_at ?? null,
-  }]));
 }

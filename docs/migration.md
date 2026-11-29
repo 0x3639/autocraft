@@ -58,7 +58,7 @@ Steps marked **admin** need a person with access to the secrets or to DNS and th
 
    | Path | Verdict | Evidence |
    |---|---|---|
-   | `reference/<repo>/` (private reference pages, about 1.5 GB) | **Carry over.** It is not rebuildable from GitHub; without it the calls that judge reference-app behaviour run without `/reference`. | `src/reference.ts:22-33`, `src/review/opus.ts:256` |
+   | `reference/<repo>/` (private reference pages, about 1.5 GB) | **Carry over.** It is not rebuildable from GitHub; without it the calls that judge reference-app behaviour run without `/reference`. | `src/reference.ts:22-33`, `src/classify/run.ts:338` |
    | `item-snapshot/items.db` (about 0.9 GB) | **Drop.** It is built from the database. The runner leader creates it when it starts leading (`rebuilt`) and refreshes it after each sync run; the dashboard does not need it. Check that it exists before the pipeline goes on (step 9). | `src/itemtools/snapshot.ts:94-110`, `src/mirror.ts:895` |
    | `artifacts/` (task output) | **Optional.** Rows in `build_artifacts` point to these files. A missing file makes the artifact download answer 404 ("the artifact file is gone"). Tasks older than 30 days lose their artifacts anyway. Copy it only to keep recent downloads. | `src/dash/api/build.ts:77-82`, `src/build/tasks.ts:23` |
    | `backups/` | **Optional.** Keep the old files off the box as history; the container writes new ones to `/data/backups`. | `deploy/backup.sh` |
@@ -236,9 +236,8 @@ Untrusted pull request builds never run on the VPS: it has no worker. A worker r
 
 | Work | Effect |
 |---|---|
-| Verify for a PR whose repo has no upstream CI, or a bugfix that changes a test | The verification stays "Planned" (tasks queued for a worker). Repos whose upstream CI is enough are not affected. |
-| Fix-up and CI fix lint tasks | The patch waits for its lint task; there is no queue timeout. |
-| Check tool inside a Claude call | The check waits up to the 45-minute cap on all check time of the call, then the call gets "no worker had taken it (still queued)". |
+| Item tasks (reviews, fixes, CI fixes, conflict merges, implementations, `do`) | Not affected: they build and test in the item's workspace pod, which a Kubernetes environment runs, not a worker. |
+| The daily warm build of a worker environment | Stays queued until a worker takes it. |
 | Security fix builds | Wait up to 4 hours, then the tasks are cancelled and the round counts as failed. |
 
 It shows as: the warning `Build worker <label> has not reported for N min` (a `fail` check `worker:<id>`) once the worker has been silent for 5 minutes; `N build tasks have waited over 10 minutes for a worker` (`build-queue`, `fail` when no enabled environment is up) on the dashboard's warnings menu and in `GET /healthz/checks` (503); and the Build environments page, where the environment is offline. A worker that returns claims the queue in priority order; tasks it held when it went silent are requeued once.

@@ -5,19 +5,19 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { storedDecision, storedDoubts } from "./stored.ts";
-import type { HeadKey, HeadRef, HistoryRow, ReviewFinding, ReviewRow, ReviewWorkflow, RefKey, StoredReview, Verdict } from "./types.ts";
+import type { HeadKey, HeadRef, ReviewFinding, ReviewRow, ReviewWorkflow, RefKey, Verdict } from "./types.ts";
 
 export const refKey = (repo: string, number: number): RefKey => `${repo}#${number}`;
 export const headRef = (repo: string, number: number, head: string): HeadRef => `${repo}#${number}@${head}`;
 export const noKeys = (keys: KeySource): boolean => Array.isArray(keys) && keys.length === 0;
 
-export const listOf = <T>(s: string | null | undefined): T[] => {
+const listOf = <T>(s: string | null | undefined): T[] => {
   try { const v = JSON.parse(s ?? "[]") as unknown; return Array.isArray(v) ? (v as T[]) : []; } catch { return []; }
 };
 const objectOf = <T>(s: string | null | undefined): T | null => {
   try { const v = JSON.parse(s ?? "null") as unknown; return v && typeof v === "object" && !Array.isArray(v) ? (v as T) : null; } catch { return null; }
 };
-export const refsOf = (s: string | null | undefined): RefKey[] => listOf<unknown>(s).filter((x): x is string => typeof x === "string");
+const refsOf = (s: string | null | undefined): RefKey[] => listOf<unknown>(s).filter((x): x is string => typeof x === "string");
 
 /** The `opus_reviews` columns of a `ReviewRow`, without the heavy texts. */
 const REVIEW_COLS = ["repo", "number", "head_oid", "at", "run_id", "model", "mode", "base_head", "base_ref", "verdict", "sure", "reason", "fixes", "risks", "conflicts", "blocked_by", "seen_at", "disc_hash", "workflow", "decision", "doubts"] as const;
@@ -45,19 +45,8 @@ export function parseReview(r: any): ReviewRow {
   };
 }
 
-/** Every stored review of the PRs of `keys`, newest first within a PR. One statement. */
-export async function storedReviews(db: Db, keys: KeySource): Promise<Map<RefKey, StoredReview[]>> {
-  const out = new Map<RefKey, StoredReview[]>();
-  if (noKeys(keys)) return out;
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.opus_reviews as o").innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "o.repo").onRef("kk.number", "=", "o.number"))
-    .select((eb) => [...reviewSelect(db, eb, "o"), "o.claims"] as any).orderBy("o.at", "desc").orderBy(kx.rowid("main.opus_reviews", "o"), "desc") as any) as any[];
-  for (const r of rows) pushTo(out, refKey(r.repo, r.number), { ...parseReview(r), verdict: (r.verdict ?? null) as Verdict | null, claims: r.claims ?? null });
-  return out;
-}
-
 /** Rows with a verdict, one per (PR, head), newest first within a PR, for the PRs of `keys`; `rn` is the position (1 is the latest). */
-export function reviewWindow(db: Db, keys: KeySource): SelectQueryBuilder<any, any, any> {
+function reviewWindow(db: Db, keys: KeySource): SelectQueryBuilder<any, any, any> {
   const q = queryDb(db);
   return q.k.selectFrom("main.opus_reviews as o")
     .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "o.repo").onRef("kk.number", "=", "o.number"))
@@ -76,15 +65,3 @@ export async function latestRows(db: Db, keys: KeySource): Promise<Map<RefKey, R
 }
 
 export const headTuples = (heads: HeadKey[]) => heads.map((h) => [h.repo, h.number, h.head] as const);
-
-export function parseHistory(r: any): HistoryRow {
-  return {
-    rowid: Number(r.rowid), head: r.head_oid, at: r.at, model: r.model ?? null, mode: r.mode ?? null, verdict: r.verdict, sure: sureOf(r.sure), reason: r.reason ?? "",
-    summary: r.summary ?? null, risks: listOf<string>(r.risks), fixes: listOf<ReviewFinding>(r.fixes), claims: r.claims ?? null, blocked_by: refsOf(r.blocked_by), trigger: r.trigger ?? null, job_id: r.job_id === null || r.job_id === undefined ? null : Number(r.job_id),
-  };
-}
-
-export function pushTo<K, V>(m: Map<K, V[]>, k: K, v: V): void {
-  const l = m.get(k);
-  if (l) l.push(v); else m.set(k, [v]);
-}

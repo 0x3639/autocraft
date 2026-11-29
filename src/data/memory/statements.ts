@@ -1,5 +1,5 @@
-// Owner statements (memory) (M12 conversations).
-// reads: mirror.comments, access.access (operators' comments that become statements, in one statement)
+// Owner statements: what operators said once, kept with an embedding for the reviews of related work (src/memory).
+// reads: mirror.comments, chat.chat_messages, chat.chat_conversations, access.access (operators' words that become statements, in one statement)
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -53,8 +53,10 @@ const tag = (eb: kx.Eb, value: string) => eb.cast<string>(eb.val(value), "text")
 const textLength = (eb: kx.Eb, col: string) => eb.fn<number>("length", [eb.fn("trim", [col])]);
 
 /**
- * Operators' comments and reviews and operators' conversation turns that have no statement yet (an `ignored` row counts as one), with the item's title.
- * The login joins use the case-insensitive login indexes (comments_author_nocase, conversation_turns_operator), so the read walks only operators' rows.
+ * Operators' comments and reviews, and operators' messages in an item's chat, that have no statement yet (an `ignored` row counts as one), with
+ * the item's title. A chat message that copies a GitHub comment (`github_comment_id`) is that comment's, and one put to the old core as a
+ * conversation turn (`turn_id`) has that turn's statement (kind `conversation`), so neither is read again. The login joins use the
+ * case-insensitive login indexes (comments_author_nocase, chat_messages_author_nocase), so the read walks only operators' rows.
  */
 export const statementSources = (db: Db) => {
   const k = queryDb(db).k;
@@ -63,11 +65,13 @@ export const statementSources = (db: Db) => {
     .select((eb) => [tag(eb, "comment").as("kind"), "c.id as sid", "c.repo", "c.number", eb.fn<string>("trim", ["c.body"]).as("text"), "c.author", "c.created_at as at"])
     .where("c.kind", "in", ["comment", "review"])
     .where((eb) => eb.and([eb(textLength(eb, "c.body"), ">=", STATEMENT_MIN_CHARS), eb.not(ownPost(db, eb))]))
-    .unionAll(k.selectFrom("main.conversation_turns as t")
-      .innerJoin("main.access as a", (j) => j.on(kx.nocaseEq(db, "t.login", "a.login")).on("a.role", "=", "operator"))
-      .select((eb) => [tag(eb, "conversation").as("kind"), eb.cast<string>("t.id", "text").as("sid"), "t.repo", "t.number", eb.fn<string>("trim", ["t.body"]).as("text"), "t.login as author", "t.at"])
-      .where("t.kind", "=", "operator")
-      .where((eb) => eb.and([eb(eb.fn.coalesce("t.status", eb.val("")), "<>", "failed"), eb(textLength(eb, "t.body"), ">=", STATEMENT_MIN_CHARS)])));
+    .unionAll(k.selectFrom("main.chat_messages as m")
+      .innerJoin("main.access as a", (j) => j.on(kx.nocaseEq(db, "m.author", "a.login")).on("a.role", "=", "operator"))
+      .innerJoin("main.chat_conversations as cv", "cv.id", "m.conversation_id")
+      .select((eb) => [tag(eb, "chat").as("kind"), eb.cast<string>("m.id", "text").as("sid"), "cv.repo", "cv.number", eb.fn<string>("trim", ["m.body"]).as("text"), "m.author", "m.at"])
+      .where("m.kind", "=", "said").where("m.github_comment_id", "is", null).where("m.turn_id", "is", null).where("cv.repo", "is not", null)
+      .where((eb) => eb(textLength(eb, "m.body"), ">=", STATEMENT_MIN_CHARS))
+      .$narrowType<{ repo: string; number: number }>());
   return k.selectFrom(union.as("s"))
     .leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
     .select((eb) => ["s.kind", "s.sid", "s.repo", "s.number", "s.text", "s.author", "s.at", eb.fn.coalesce("i.title", eb.val("")).as("title")])
@@ -113,7 +117,7 @@ export async function loadStatementWork(db: Db, modelId: string, limit: number):
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.owner_statements as s").select(["s.id", "s.repo", "s.number", "s.text", "s.source_kind", "s.source_id", "s.item_title",
     (eb) => eb.case().when("s.embedding", "is", null).then(0).else(1).end().as("embedded")])
-    .where("s.ignored", "=", 0).where((eb) => eb.or([eb("s.embedding", "is", null), eb("s.model", "is distinct from", modelId)])).orderBy("s.id").limit(limit), { alone: true, label: "conversations.loadStatementWork" });
+    .where("s.ignored", "=", 0).where((eb) => eb.or([eb("s.embedding", "is", null), eb("s.model", "is distinct from", modelId)])).orderBy("s.id").limit(limit), { alone: true, label: "memory.loadStatementWork" });
   return rows.map((r) => ({ id: Number(r.id), repo: r.repo, number: r.number === null ? null : Number(r.number), text: r.text, source_kind: r.source_kind, source_id: r.source_id, item_title: r.item_title, embedded: Number(r.embedded) === 1 }));
 }
 
@@ -138,12 +142,12 @@ export async function loadStatementPools(db: Db, repos: string[], models: string
   const rows = await q.all(q.k.selectFrom("main.owner_statements as s").select(["s.id", "s.repo", "s.number", "s.text", "s.source_kind", "s.item_title", "s.at", "s.model", "s.embedding"])
     .where("s.ignored", "=", 0).where("s.embedding", "is not", null).where(kx.inList(db, "s.repo", repos)).where(kx.inList(db, "s.model", models))
     .where((eb) => eb.not(eb.and([eb("s.number", "is not", null), quietPrExpr(eb, "s.repo", "s.number")]))).orderBy("s.id")
-    .$narrowType<{ embedding: Uint8Array; model: string }>(), { alone: true, label: "conversations.loadStatementPools" });
+    .$narrowType<{ embedding: Uint8Array; model: string }>(), { alone: true, label: "memory.loadStatementPools" });
   for (const r of rows) (out.get(r.repo) ?? out.set(r.repo, []).get(r.repo)!).push({ id: Number(r.id), repo: r.repo, number: r.number === null ? null : Number(r.number), text: r.text, source_kind: r.source_kind, item_title: r.item_title, at: r.at, model: r.model, vec: r.embedding });
   return out;
 }
 
-/** Statements by id, for the planner facts. 1 statement. */
+/** Statements by id. 1 statement. */
 export async function loadStatements(db: Db, ids: number[]): Promise<Map<number, Statement>> {
   const out = new Map<number, Statement>();
   if (!ids.length) return out;
@@ -154,7 +158,7 @@ export async function loadStatements(db: Db, ids: number[]): Promise<Map<number,
 }
 
 // reads: mirror.items
-/** The item page's conflicts: each statement with its item's kind, state and title (one join). 1 statement. */
+/** Each statement with its item's kind, state and title (one join). 1 statement. */
 export async function loadStatementViews(db: Db, ids: number[]): Promise<Map<number, StatementView>> {
   const out = new Map<number, StatementView>();
   if (!ids.length) return out;

@@ -1,11 +1,10 @@
-// Review, history, post and pre- and post-merge loaders (M13 review).
+// Loaders of the stored Opus reviews (M13 review), kept for history and read by the merge and duplicate checks.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
-import { resolveKeys, type KeySource } from "../keys.ts";
-
-import { headRef, headTuples, latestRows, listOf, noKeys, parseHistory, parseReview, pushTo, refKey, reviewSelect } from "./rows.ts";
-import type { Finding, Followup, HeadKey, HeadRef, HistoryRow, PostmergeRow, RefKey, ReviewPost, ReviewRow, StoredHistory } from "./types.ts";
+import type { KeySource } from "../keys.ts";
+import { headRef, headTuples, latestRows, parseReview, reviewSelect } from "./rows.ts";
+import type { HeadKey, HeadRef, RefKey, ReviewRow } from "./types.ts";
 
 /** Window `row_number() OVER (PARTITION BY repo, number ORDER BY at DESC, rowid DESC) = 1` over the rows with a verdict. 1 statement. */
 export async function loadLatestReviews(db: Db, keys: KeySource): Promise<Map<RefKey, ReviewRow>> {
@@ -24,57 +23,3 @@ export async function loadReviewsAt(db: Db, heads: HeadKey[]): Promise<Map<HeadR
   }
   return out;
 }
-
-/** `opus_review_history` rows with a verdict (`any`: every row), oldest first; `headOnly` keeps the rows at those heads. 1 statement. */
-export async function loadReviewHistory(db: Db, keys: KeySource, o: { headOnly?: HeadKey[]; any: true }): Promise<Map<RefKey, StoredHistory[]>>;
-export async function loadReviewHistory(db: Db, keys: KeySource, o?: { headOnly?: HeadKey[] }): Promise<Map<RefKey, HistoryRow[]>>;
-export async function loadReviewHistory(db: Db, keys: KeySource, o?: { headOnly?: HeadKey[]; any?: true }): Promise<Map<RefKey, StoredHistory[]>> {
-  const out = new Map<RefKey, StoredHistory[]>();
-  if (noKeys(keys) || (o?.headOnly && !o.headOnly.length)) return out;
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.opus_review_history as h")
-    .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "h.repo").onRef("kk.number", "=", "h.number"))
-    .select(["h.repo", "h.number", kx.rowid("main.opus_review_history", "h").as("rowid"), "h.head_oid", "h.at", "h.model", "h.mode", "h.verdict", "h.sure", "h.reason", "h.summary", "h.risks", "h.fixes", "h.claims", "h.blocked_by", "h.trigger", "h.job_id"])
-    .$if(!o?.any, (b) => b.where("h.verdict", "is not", null))
-    .$if(!!o?.headOnly, (b) => b.where(kx.tupleIn(db, ["h.repo", "h.number", "h.head_oid"], headTuples(o!.headOnly!), ["text", "bigint", "text"])))
-    .orderBy("h.at").orderBy(kx.rowid("main.opus_review_history", "h")));
-  for (const r of rows) pushTo(out, refKey(r.repo, r.number), parseHistory(r));
-  return out;
-}
-
-/** `review_posts` rows. 1 statement. */
-export async function loadPosts(db: Db, keys: KeySource): Promise<Map<RefKey, ReviewPost>> {
-  const out = new Map<RefKey, ReviewPost>();
-  if (noKeys(keys)) return out;
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.review_posts as rp").innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "rp.repo").onRef("kk.number", "=", "rp.number"))
-    .select(["rp.repo", "rp.number", "rp.review_id", "rp.head_oid", "rp.posted_at", "rp.edited_at", "rp.opus_at", "rp.posted_as"]));
-  for (const r of rows) out.set(refKey(r.repo, r.number), { repo: r.repo, number: r.number, review_id: r.review_id, head: r.head_oid, posted_at: r.posted_at, edited_at: r.edited_at, opus_at: r.opus_at, posted_as: r.posted_as });
-  return out;
-}
-
-export const parsePostmerge = (r: { repo: string; number: number; merge_sha: string; at: string; model: string | null; run_id: string | null; findings: string | null; error: string | null; tries: number }): PostmergeRow =>
-  ({ repo: r.repo, number: r.number, merge_sha: r.merge_sha, at: r.at, model: r.model, run_id: r.run_id, findings: listOf<Finding>(r.findings), error: r.error, tries: Number(r.tries) });
-
-/** Post-merge rows. 1 statement. */
-export async function loadPostmerge(db: Db, keys: KeySource): Promise<Map<RefKey, PostmergeRow>> {
-  const out = new Map<RefKey, PostmergeRow>();
-  if (noKeys(keys)) return out;
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.postmerge_reviews as r").innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "r.repo").onRef("kk.number", "=", "r.number"))
-    .select(["r.repo", "r.number", "r.merge_sha", "r.at", "r.model", "r.run_id", "r.findings", "r.error", "r.tries"]));
-  for (const r of rows) out.set(refKey(r.repo, r.number), parsePostmerge(r));
-  return out;
-}
-
-/** Ordered by `review_at`, `finding`. 1 statement. */
-export async function loadFollowups(db: Db, keys: KeySource): Promise<Map<RefKey, Followup[]>> {
-  const out = new Map<RefKey, Followup[]>();
-  if (noKeys(keys)) return out;
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.postmerge_followups as f").innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "f.repo").onRef("kk.number", "=", "f.number"))
-    .select(kx.cols("postmerge_followups", "f")).orderBy("f.repo").orderBy("f.number").orderBy("f.review_at").orderBy("f.finding"));
-  for (const r of rows) pushTo(out, refKey(r.repo, r.number), r as Followup);
-  return out;
-}
-
