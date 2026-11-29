@@ -208,9 +208,10 @@ async function call<I, V, C>(db: Db, step: ClaudeStep<I, V, C> | JevStep<I, V, C
 }
 
 /**
- * A Jev step with its Haiku fallback. Jev answers each item; Haiku answers (in batches) the items Jev is not sure about. An unsure
- * answer whose Haiku batch no Task Runner could take is kept (jev_unsure) and stands in for Jev's answer while the item's Jev
- * request is unchanged, so later passes ask only Haiku.
+ * A Jev step with its Haiku fallback. Jev answers each item; Haiku answers (in batches) the items Jev is not sure about. Each Jev
+ * answer is kept (jev_unsure) from the moment it comes until the pass settles its item; an unsure answer whose Haiku batch no Task
+ * Runner could take stays kept. A kept answer stands in for Jev's while the item's Jev request is unchanged, so a resumed job or a
+ * later pass asks only Haiku.
  */
 export type TieredStep<It, JV, HV, C = void, B = It[]> = {
   jev: JevStep<It, JV, C>;
@@ -263,12 +264,16 @@ export async function runTiered<It, JV, HV, C = void, B = It[]>(db: Db, tier: Ti
   for (const x of items) if (opts.given?.has(tier.ref(x))) out.jev.set(tier.ref(x), opts.given.get(tier.ref(x))!);
   const kept = await keptUnsure(db, tier, items, opts.ctx as C);
   for (const x of items) { const k = kept.rows.get(tier.ref(x)); if (k !== undefined && !out.jev.has(tier.ref(x)) && k.hash === kept.hashOf(x)) { out.jev.set(tier.ref(x), k.answer); out.kept.add(tier.ref(x)); } }
+  // Jev's answers are kept as soon as they are known, so a job interrupted before its Haiku stage ends (a restart while it waits
+  // for a Task Runner) reads them when it resumes instead of asking Jev again; keepUnsure drops those of the items this pass settles.
+  await keepAnswers(db, tier, items.filter((x) => opts.given?.has(tier.ref(x))), out.jev, kept);
   const toJev = items.filter((x) => !out.jev.has(tier.ref(x)));
   if (toJev.length && await jevAvailable(db)) {
     await pool(toJev.map((x) => async () => {
       if (!await jevAvailable(db)) return;
       const r = await runModelStep(db, tier.jev, x, { ctx: opts.ctx, usage: opts.jevUsage?.(x), cancelled: opts.cancelled });
       out.jev.set(tier.ref(x), r.ok ? r.value : null);
+      await keepAnswers(db, tier, [x], out.jev, kept);
     }), opts.jevWidth ?? (async () => (await loadLiveConfig(db)).jevParallel));
   }
   const down = !await jevAvailable(db);
@@ -321,9 +326,36 @@ async function keptUnsure<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV,
   return { rows, hashOf };
 }
 
-/** Whether a kept Jev answer with `hash` is for the item's current request: its next call is then Haiku's, not Jev's. */
-export async function keptIsCurrent<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, item: It, hash: string, ctx: C): Promise<boolean> {
-  return (await keptUnsure(db, tier, [], ctx)).hashOf(item) === hash;
+/**
+ * Whether a kept Jev answer (`hash`, and `answer` as stored JSON) leaves the item waiting for Haiku: it is for the item's current
+ * request and not sure. A sure one only waits for the pass that stores it.
+ */
+export async function keptWaitsForHaiku<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, item: It, kept: { hash: string; answer: string }, ctx: C): Promise<boolean> {
+  if ((await keptUnsure(db, tier, [], ctx)).hashOf(item) !== kept.hash) return false;
+  let answer: JV | null;
+  try { answer = JSON.parse(kept.answer) as JV | null; } catch { return false; }
+  return answer === null || !tier.sure(answer);
+}
+
+/** Keeps the Jev answers of `items` that are not kept yet at their current request (an item without a valid answer keeps nothing here), and records them in `kept`. */
+async function keepAnswers<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], answers: ReadonlyMap<string, JV | null>, kept: Kept<It, JV>): Promise<void> {
+  const at = new Date().toISOString();
+  const keep = items.flatMap((x) => {
+    const ref = tier.ref(x), answer = answers.get(ref) ?? null, hash = kept.hashOf(x);
+    return answer === null || kept.rows.get(ref)?.hash === hash ? [] : [{ ref, hash, answer, at }];
+  });
+  if (!keep.length) return;
+  await saveUnsure(db, { promptId: tier.jev.id, keep: keep.map((k) => ({ ...k, answer: JSON.stringify(k.answer) })), drop: [] });
+  for (const k of keep) kept.rows.set(k.ref, { hash: k.hash, answer: k.answer });
+}
+
+/**
+ * Keeps Jev answers to the step's requests that came in another request (src/runner/classify.ts asks the impact with the type), as
+ * runTiered keeps its own, so they outlast a restart before the step's pass takes them as `given`.
+ */
+export async function keepJevAnswers<It, JV, HV, C, B>(db: Db, tier: TieredStep<It, JV, HV, C, B>, items: It[], answers: ReadonlyMap<string, JV>, ctx: C): Promise<void> {
+  const todo = items.filter((x) => answers.has(tier.ref(x)));
+  if (todo.length) await keepAnswers(db, tier, todo, answers, await keptUnsure(db, tier, todo, ctx));
 }
 
 /**

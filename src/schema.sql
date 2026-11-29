@@ -1409,9 +1409,10 @@ CREATE TABLE IF NOT EXISTS item_priority (
   PRIMARY KEY (repo, number)
 );
 CREATE INDEX IF NOT EXISTS item_priority_score ON item_priority(score);
--- An unsure Jev answer of a Jev step with a Haiku fallback whose Haiku tier did not answer (src/agents/step.ts runTiered):
--- the next pass reuses it while the Jev request (input_hash: sha256 of its body) is unchanged, instead of asking Jev again.
--- answer: the step's parsed value as JSON. Not a result: the step stores nothing until the fallback answers.
+-- A Jev answer of a Jev step with a Haiku fallback (src/agents/step.ts runTiered), kept from the moment Jev gives it until the
+-- pass settles its item, and after the pass when Jev was unsure and the Haiku tier did not answer: a resumed job or the next
+-- pass reuses it while the Jev request (input_hash: sha256 of its body) is unchanged, instead of asking Jev again.
+-- answer: the step's parsed value as JSON. Not a result: the step stores nothing until the item is settled.
 CREATE TABLE IF NOT EXISTS jev_unsure (
   prompt_id TEXT NOT NULL,
   ref TEXT NOT NULL,
