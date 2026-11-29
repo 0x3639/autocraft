@@ -177,7 +177,7 @@ test("an issue's task gets no PR diff, and a delta review of an unchanged own di
   await t.close();
 });
 
-test("a lint step the change made fail is a finding for the model; a lint task that ran no step is infra", async () => {
+test("a lint step the change made fail is a finding for the model; a fetch the change did not break and a task that ran no step are infra", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "demo", pipeline: 1 }]));
@@ -185,17 +185,31 @@ test("a lint step the change made fail is a finding for the model; a lint task t
   const env = "lint-env";
   await createEnv(db, { id: env, label: env, kind: "local-sandbox", slots: 2 }, "op");
   await hello(db, env, { version: "1.0", capabilities: { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["rust-stable"] }, slots: 8 });
-  const lintTask = async () => {
-    const id = await createTask(db, { step: "gate-lint", repo: "demo", number: 7, headSha: HEAD1, baseSha: HEAD2, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
+  const lintTask = async (patch?: string) => {
+    const id = await createTask(db, { step: "gate-lint", repo: "demo", number: 7, headSha: HEAD1, baseSha: HEAD2, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])!, ...(patch && { patch }) });
     await claim(db, env, 1);
     return id;
   };
-  const stale = await lintTask();
-  await appendLog(db, env, stale, "fetch deps", "error: the lock file needs to be updated but --locked was passed\n");
-  await finishTask(db, env, stale, { results: [{ step: "fetch deps", exitCode: 101, durationMs: 5, timedOut: false }], summary: "fetch deps failed" });
+  const failFetch = async (id: number, log: string) => {
+    await appendLog(db, env, id, "fetch deps", log);
+    await finishTask(db, env, id, { results: [{ step: "fetch deps", exitCode: 101, durationMs: 5, timedOut: false }], summary: "fetch deps failed" });
+  };
+  const STALE = "error: the lock file needs to be updated but --locked was passed\n";
+  const manifest = "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1 +1,2 @@\n [dependencies]\n+serde = \"1\"\n";
+  const stale = await lintTask(manifest);
+  await failFetch(stale, STALE);
   const r = await readLint(db, stale);
   assert.equal(r.kind, "result");
   assert.ok(r.kind === "result" && r.findings.some((f) => /lock file needs to be updated/.test(f.rendered)), "the step's output reaches the model");
+
+  const source = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn b() {}\n";
+  const unreachable = await lintTask(source);
+  await failFetch(unreachable, "error: failed to download from `https://index.crates.io/config.json`\n");
+  const u = await readLint(db, unreachable);
+  assert.ok(u.kind === "infra-failed" && u.infra === "network", "an unreachable registry is no finding for the model");
+  const staleOnBase = await lintTask(source);
+  await failFetch(staleOnBase, STALE);
+  assert.equal((await readLint(db, staleOnBase)).kind, "infra-failed", "a lock file the change did not touch is not the change's failure");
 
   const lost = await lintTask();
   await finishTask(db, env, lost, { results: [], summary: "the pod was evicted", failed: true });

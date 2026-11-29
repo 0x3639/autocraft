@@ -96,7 +96,7 @@ export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Pro
   // Findings count on the session's own lines: for a conflict those of its resolution, not the merge's.
   const r = await readLint(db, id, { against: own });
   if (r.kind === "pending") throw new InfraError("lint", `lint task ${id} ended without a result`);
-  if (r.kind === "infra-failed") throw new InfraError("lint", `lint task ${id}: ${r.reason}`);
+  if (r.kind === "infra-failed") throw new InfraError(r.infra === "network" ? "network" : "lint", `lint task ${id}: ${r.reason}`);
   const out: GateProblem[] = [];
   for (const path of r.formatDiff ? formatPaths(r.formatDiff) : [])
     out.push({ step: "lint", code: "fmt", path, detail: `rustfmt changes ${path}: run cargo fmt on it` });
