@@ -3,7 +3,7 @@
 import {
   AUTO_RULE, INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
   type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
-  type PausedWait, type PrFacts, type Question, type Tries, type Wait, type WaitKind,
+  type PausedWait, type PrFacts, type Question, type ReviewFacts, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
   HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
@@ -26,6 +26,11 @@ function common(f: Facts): Next | null {
   }
   const live = liveDecision(f);
   if (live) return live;
+  // Our push the mirror has not seen yet: every later check would read the head under it (a delta review of our own push
+  // read backwards, a request seeded without it, green CI at the old head merging it without our fix). The sync ends it.
+  if (f.kind === "pr" && aheadOfMirror(f)) {
+    return githubWait(f, { what: "mirror", reason: `Our push ${short(f.row.acceptedHead)} is not in the mirror yet` }, `The accepted head ${short(f.row.acceptedHead)} is ahead of the mirror's head ${short(f.github.head)}`);
+  }
   // 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was
   // asked at, so the session seeds that tree and the gate's head lease holds.
   const request = f.row.requests[0];
@@ -57,6 +62,9 @@ function liveDecision(f: Facts): Next | null {
   const oldest = oldestQueued(readOnly.filter((t) => !isChat(t.task)));
   return oldest ? liveTask(f, oldest, false) : null;
 }
+
+/** ReviewFacts.aheadOfMirror (src/item/facts.ts reviewFacts): the accepted head is our push the mirror has not seen yet. */
+const aheadOfMirror = (f: PrFacts): boolean => (f.review as ReviewFacts & { aheadOfMirror?: boolean }).aheadOfMirror === true;
 
 const isChat = (task: Task): boolean => task.kind === "do" && !task.pushes;
 
@@ -97,6 +105,10 @@ export function nextPr(f: PrFacts): Next {
   // 8
   if (!f.review.headAccepted) {
     return start(f, "review", "delta", { from: f.row.acceptedHead ?? undefined }, `Commits after the accepted head ${short(f.row.acceptedHead)}`);
+  }
+  // A PR AutoCraft cannot merge gets no model call: goal merge asks for the base before any review or fix.
+  if (goal === "merge" && gh.base !== gh.defaultBranch) {
+    return { type: "ask", ask: cannotAsk(f, "base-not-default", `The PR targets ${gh.base}, not the default branch ${gh.defaultBranch}. AutoCraft merges only into the default branch: change the base on GitHub.`, []), why: "The base is not the default branch" };
   }
   // 9. A red-main PR's only code is AutoCraft's own gated pushes: its first task is ci-fix (design 3.3), not a review.
   const fullDue = goal === "review" || (goal === "merge" && f.row.fullReview);
@@ -161,9 +173,6 @@ export function nextPr(f: PrFacts): Next {
   const as = runsAs(f.row);
   if (as && !f.merge.approverCanWrite) {
     return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: "The approver lost write access" };
-  }
-  if (gh.base !== gh.defaultBranch) {
-    return { type: "ask", ask: cannotAsk(f, "base-not-default", `The PR targets ${gh.base}, not the default branch ${gh.defaultBranch}. AutoCraft merges only into the default branch: change the base on GitHub.`, []), why: "The base is not the default branch" };
   }
   if (f.merge.humanRule) {
     return { type: "ask", ask: cannotAsk(f, f.merge.humanRule, humanRuleText(f.merge.humanRule, f.merge.refused?.reason), []), why: `A rule only a person can satisfy: ${f.merge.humanRule}` };
