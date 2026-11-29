@@ -4,7 +4,7 @@
 // is left. T1.3.
 import type { Db } from "../db/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
-import { addInbox, claimDueInbox, removeInbox, retryInbox } from "../data/item/inbox.ts";
+import { addInbox, claimDueInbox, removeInbox, retryInbox } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
 

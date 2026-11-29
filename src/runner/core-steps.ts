@@ -13,7 +13,7 @@ import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
-import { inboxDue, releaseFailedInbox } from "../data/item/inbox.ts";
+import { inboxDue, releaseFailedInbox } from "../data/item/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
 import { loadFacts, prefetchFreshness, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";

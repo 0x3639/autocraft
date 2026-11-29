@@ -3,7 +3,9 @@
 // head's CI counts as fresh, so merges go direct), a red head's failed log as the simulated check names it, writes made as the person through
 // the GitHub App, an enabled environment so pods can start, Task Runners that report their status, and stand-ins for the
 // task kinds whose tracks build them.
-import { itemId, type ItemId } from "../src/item/contract.ts";
+import { itemId, type ItemId, type ItemKey } from "../src/item/contract.ts";
+import type { Db } from "../src/db/index.ts";
+import { loadItems, refKey } from "../src/data/mirror/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { TASK_KINDS, type KindModule, type RunEnd, type TaskKind } from "../src/task/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
@@ -89,6 +91,12 @@ export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; re
   const push = world.deps.gate.push;
   const inputs = {
     prDiff: async () => null, ciLogs: async () => [], ownerStatements: async () => [],
+    // The discussion is the mirror's title and body (GitHub's live read has no simulated counterpart); no maintainer documents.
+    item: async (db: Db, k: ItemKey) => {
+      const row = (await loadItems(db, [k], "text")).get(refKey(k.repo, k.number));
+      return { title: row?.title ?? "", body: row?.body ?? "", comments: [] };
+    },
+    repoDocs: async () => [], reference: () => false,
     defaultHead: async (_db: unknown, repo: string) => world.state.repos.get(repo)!.mainHead,
   };
   world.deps = {
