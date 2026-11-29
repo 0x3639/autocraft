@@ -15,7 +15,7 @@ import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, type BatchView } fro
 import type { ItemRow } from "../item/contract.ts";
 import { release, take } from "../runner/leases.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { mergeDirect, type MergeDeps } from "./index.ts";
+import { mergeDirect, PERSON_REFUSAL, type MergeDeps } from "./index.ts";
 import { runTrain, type BatchDeps } from "./batch.ts";
 import type { BatchCand, MemberInfo, MergeSource, MergeVerdict } from "./source.ts";
 
@@ -52,8 +52,12 @@ export type MergeCall = { by: "job"; job: MergeJob } | { by: "batch"; batch: num
 export type MergeEvent =
   /** `by`: the login the merge ran as; null for the app identity (an item the automatic merge rule approved). */
   | { kind: "merged"; item: ItemKey; head: string; sha: string; by: string | null }
-  /** `canClear`: the reason can clear by itself (wait github); otherwise only a person can satisfy it (ask cannot). */
-  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean }
+  /**
+   * `canClear`: the reason can clear by itself (wait github); otherwise only a person can satisfy it (ask cannot). `retryAt`: the
+   * merge is tried again then (wait backoff), for a refusal no event on the item would clear; `stale`: the PR's CI does not hold on
+   * the default branch as it is (behind a branch that must be up to date, or CI ran on an older one), so it goes to the next batch.
+   */
+  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-batch"; item: ItemKey; batch: number; ref: string }
   /** Waiting behind the car ahead in the train. */
@@ -258,9 +262,11 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
     }
     await apply({ kind: "left-batch", item: key(number), batch: end.id, reason: why(end) });
   }
-  // A landing whose merge call did not merge leaves its batch active: its members are no longer in flight, and the car tries again.
+  // A landing whose merge call did not merge leaves its batch active: its members are no longer in flight, and the car tries again,
+  // unless only a person can clear the refusal (a required review of the batch PR, a ruleset): then its members ask.
   for (const b of after.filter((x) => train.landing.includes(x.id))) {
-    for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason: `the batch PR did not merge: ${why(b)}`, canClear: true });
+    const reason = `the batch PR did not merge: ${why(b)}`;
+    for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !PERSON_REFUSAL.test(reason) });
   }
   // Members now in a car they were not in before: joined, and behind the car ahead while that one is in flight.
   for (const [number, m] of now) {

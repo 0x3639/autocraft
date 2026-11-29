@@ -3,6 +3,7 @@
 // item core's (src/item/contract.ts WAIT_TABLE); the support steps here retry on the runner's own failure backoff.
 import { INFRA_RECHECK_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
+import { SOON_RETRY_MIN, TRANSIENT_BACKOFF_MIN, UNCLEAR_RETRY_MIN } from "../merge/retry.ts";
 
 /** Why a frozen feature's steps and commands refuse: the item core replaced the machinery they ran on. */
 export const OFF = {
@@ -212,5 +213,6 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Sweep", why: "The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices", everyMs: 10 * 60_000, showsAs: "Health check `core`" },
   { name: "Infra re-check", why: "A task waiting on an unhealthy layer is checked again after each period at the layer's health check", everyMs: INFRA_RECHECK_MS, showsAs: "The item's `infra` wait" },
   { name: "Upstream poll", why: "An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period", everyMs: UPSTREAM_POLL_MS, showsAs: "The item's `github` wait (upstream)" },
+  { name: "Merge retry", why: "A merge refused for a reason no event on the item clears is tried again after a period: GitHub's state not computed yet, a failed read or no room in the day's limit (the first), a refusal that says nothing yet (the second; the same one again asks a person), a failure of GitHub or the network (the series, growing at each one in a row)", everyMs: [SOON_RETRY_MIN, UNCLEAR_RETRY_MIN, ...TRANSIENT_BACKOFF_MIN].map((m) => m * 60_000), showsAs: "The item's `backoff` wait" },
   { name: "Effect retry series", why: "A write that failed is retried after each period in turn; the next failure after the last is final and health lists it", everyMs: INFRA_BACKOFF_MS, showsAs: "History line; health check `core`" },
 ];

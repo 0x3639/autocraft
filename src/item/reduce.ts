@@ -194,9 +194,14 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   const f = ctx.facts;
   const fns = ctx.fns ?? REDUCE_DEPS;
   const author = f?.github.author ?? null;
-  const clearable = () => { if (row.mergeRefused?.canClear) row.mergeRefused = null; };
+  // A stale refusal is about the default branch, not the PR's checks or mergeability: it stays until the head moves or a merge starts.
+  const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.stale) row.mergeRefused = null; };
   switch (event.kind) {
-    case "opened": case "draft-changed": case "base-changed": case "run-claimed": case "sweep": case "migrated": case "effect-failed":
+    case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed":
+      break;
+    // A refusal for a draft or another base clears once the PR is marked ready or retargeted.
+    case "draft-changed": case "base-changed":
+      clearable();
       break;
     case "head-moved": {
       row.triesSince = event.at;
@@ -275,6 +280,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       // same ci-fix at the same head would find the same nothing.
       const batch = q.kind === "failed-twice" && q.cause.kind === "failed-twice" && q.cause.task === "ci-fix" && ctx.causeTask?.id === q.cause.taskId ? ctx.causeTask.trigger.failedBatch : undefined;
       const yes = event.commands.every((c) => c.word === "yes" || c.word === "merge");
+      // A yes on a merge refusal only a person can clear: they cleared it, so the merge is tried again.
+      if (yes && q.cause.kind === "cannot" && q.cause.rule === "human-review" && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
       if (batch && yes && f?.kind === "pr" && f.merge.failedAlone?.batch === batch.id) {
         out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${event.by.login} answered: ${event.text}` };
       }
@@ -317,7 +324,10 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           break;
         case "refused":
           row.mergeStarted = null;
-          row.mergeRefused = { head: m.head, at: event.at, reason: m.reason, canClear: m.canClear, missingToken: !!m.missingToken };
+          row.mergeRefused = {
+            head: m.head, at: event.at, reason: m.reason, canClear: m.canClear, missingToken: !!m.missingToken,
+            ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.stale ? { stale: true } : {}),
+          };
           break;
         case "left-batch": case "failed-alone":
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.batch) row.mergeStarted = null;

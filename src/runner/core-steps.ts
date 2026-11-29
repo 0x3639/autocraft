@@ -374,7 +374,8 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   if (querier !== null) {
     ran.add("ci");
     // Below its reserve the read fails as this repo's `ci` fault rather than sleep: the merge passes and the outbox wait on this job.
-    const read = await readCi(db, () => querier ?? new Client(1000, undefined, { waits: false }), now, log);
+    // GitHub's REST endpoint is asked for an unknown mergeable state only where the reads go to GitHub itself.
+    const read = await readCi(db, () => querier ?? new Client(1000, undefined, { waits: false }), now, log, querier ? null : undefined);
     for (const r of read) if (r.error !== undefined) passes.push({ pass: "ci", repo: r.repo, error: r.error });
     did += read.reduce((n, r) => n + r.read, 0);
   }
@@ -387,20 +388,29 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
     touch(e.item);
     await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e });
   };
-  for (const repo of await queueRepos(db, woken)) {
+  // The repos' passes run side by side (owner, 11-26: no per-repo serialisation), MERGE_PASSES_AT_ONCE at a time, so a slow batch
+  // publish or git fetch in one repo does not hold the others; each repo's own lease keeps one pass per repo (src/merge/adapter.ts).
+  const repos = await queueRepos(db, woken);
+  let stopped: StoppedError | null = null;
+  const passOf = async (repo: string): Promise<void> => {
     try {
       const pass = await merge.run(db, await queueOf(db, repo), job, apply);
       did += pass.events.length + pass.batches.length;
       for (const e of pass.events) touch(e.item);
       await emitPass(db, pass, clock());
     } catch (e) {
-      // A stop of the job ends the job; any other failure is this repo's alone.
-      if (e instanceof StoppedError) throw e;
+      // A stop of the job ends the job once the passes already running are done; any other failure is this repo's alone.
+      if (e instanceof StoppedError) { stopped ??= e; return; }
       const error = e instanceof Error ? e.message : String(e);
       log(`merge pass: ${repo}: ${error}`);
       passes.push({ pass: "merge", repo, error });
     }
-  }
+  };
+  let nextRepo = 0;
+  await Promise.all(Array.from({ length: Math.min(MERGE_PASSES_AT_ONCE, repos.length) }, async () => {
+    while (!stopped && nextRepo < repos.length) await passOf(repos[nextRepo++]!);
+  }));
+  if (stopped) throw stopped;
   await notePasses(db, faults, passes, ran, clock()).catch((e) => log(`pass faults: ${e instanceof Error ? e.message : String(e)}`));
   // Rows the pass itself changed (a batch's members, the cars behind it) and the items it touched.
   await queueStatusEffects(db, clock(), { changedSince: now, items: [...touched.values()] }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
@@ -415,6 +425,9 @@ async function notePasses(db: Db, known: Awaited<ReturnType<typeof loadPassFault
   for (const p of failed) await recordPassFault(db, { pass: p.pass, repo: p.repo, at, error: p.error });
   await clearPassFaults(db, known.filter((f) => ran.has(f.pass) && !failed.some((p) => p.pass === f.pass && p.repo === f.repo)));
 }
+
+/** Repos whose merge passes one effects job runs at the same time. */
+export const MERGE_PASSES_AT_ONCE = 8;
 
 /** The lane_state mark of the effects step's status-comment pass: the `now` of the last pass. */
 const STATUS_MARK = "core_status";

@@ -152,7 +152,9 @@ function waitText(wait: Wait): string {
     case "github": {
       const d = wait.detail;
       switch (d.what) {
-        case "mergeable": return t("Waiting for GitHub to report whether the PR can merge; ends when it does.");
+        case "mergeable": return d.reason
+          ? t("Waiting for GitHub to report whether the PR can merge ({reason}); ends when it does, read every minute.", { reason: oneLine(d.reason, 120) })
+          : t("Waiting for GitHub to report whether the PR can merge; ends when it does.");
         case "refused": {
           // `subject` is the contract request of core-v2-gf7: which call GitHub refused. Without it the line names no call.
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
@@ -209,6 +211,7 @@ function waitText(wait: Wait): string {
       return t("The outside-surge breaker is open; ends when an operator resumes it.");
     }
     case "backoff":
+      if ("merge" in wait.detail) return t("The merge is tried again at {until} ({reason}).", { until: when(wait.until), reason: wait.detail.merge });
       return t("Retrying after a failure{layer}; ends at {until}.", { layer: wait.detail.layer ? t(" in the {layer} layer", { layer: wait.detail.layer }) : "", until: when(wait.until) });
     case "infra":
       return t("Waiting for the {layer} layer{error}; ends when its health check passes (checked hourly).", {

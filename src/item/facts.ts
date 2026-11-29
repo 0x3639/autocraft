@@ -2,6 +2,8 @@
 // questions. Reads only kept tables and the core's own, through the data modules: one wave of reads per kind of fact for
 // many items. The pure parts (accepted heads, the CI summary, review cover, pauses, pods) are exported; runner routes are
 // in src/runner/core-route.ts. T1.4.
+import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
+import { stuckHeads } from "../merge/mergeable.ts";
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, itemId, refs, runsAs, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
@@ -748,7 +750,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Wave 1: the rows and what every item reads.
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db), loadTrips(db, { active: true }), loadStageLimits(db), readConfig(db, ["pipeline_enabled", "pipeline_login"]),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login"]),
   ]));
   const present = uniq.filter((k) => rows.has(keyOf(k)) && tracked.has(k.repo));
   if (!present.length) return out;
@@ -826,6 +828,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const belowIds = [...new Set([...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])))];
   const below = belowIds.length ? await loadBatches(db, belowIds) : new Map<number, never>();
 
+  // PRs whose unknown mergeable state GitHub did not compute when asked (src/merge/mergeable.ts), read only where it is unknown.
+  const unknownHeads = new Map(prKeys.flatMap((k) => {
+    const h = headOfItem(k), m = checks.get(keyOf(k));
+    return h && !(m?.head_oid === h && (m.mergeable === "MERGEABLE" || m.mergeable === "CONFLICTING")) ? [[keyOf(k), h] as const] : [];
+  }));
+  const stuck = await stuckHeads(db, unknownHeads);
   const mainHeads = new Map<string, Promise<MainHeadSummary[]>>();
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
@@ -932,7 +940,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       behind: car?.pr_number != null ? { repo: k.repo, number: car.pr_number } : null,
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
-      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken } : null,
+      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}) } : null,
+      mergeableStuck: stuck.has(key),
       // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
       approverToken: tokenOk,
