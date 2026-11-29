@@ -13,6 +13,7 @@ import { onTaskEnded } from "../data/build/index.ts";
 import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
+import { gh } from "./review/diff.ts";
 import { artifactText, changedRsFiles, FETCH_STEP, lintPlan, LOCKED_REFUSAL, readLint, STEP_TAIL_BYTES } from "./lint/index.ts";
 import { rustPlan } from "../worker/rust.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
@@ -81,6 +82,26 @@ type BuildPlan = NonNullable<ReturnType<typeof lintPlan>>;
 const buildTestPlan = (): BuildPlan => rustPlan({ cargoArgs: ["--workspace"] });
 
 /**
+ * The manifest of the one build AutoCraft knows how to run (buildTestPlan): a tree without it at the root has no build and test
+ * of AutoCraft's, so in a repo with no CI it has no check at all.
+ */
+const BUILD_MANIFEST = "Cargo.toml";
+
+/** Whether `commit` in AutoCraft's clone has the build AutoCraft runs. */
+export async function hasKnownBuild(tree: TreeReader, commit: string): Promise<boolean> {
+  return (await tree.git(["cat-file", "-e", `${commit}:${BUILD_MANIFEST}`])).code === 0;
+}
+
+/** Whether a commit has the build AutoCraft runs, from GitHub; null when GitHub could not be read now. */
+export type KnownBuildRead = (repo: string, head: string) => Promise<boolean | null>;
+
+export const readKnownBuild: KnownBuildRead = async (repo, head) => {
+  const r = await gh(["api", `repos/${slugOf(repo)}/contents/${BUILD_MANIFEST}?ref=${head}`, "--jq", ".type"]);
+  if (r.code === 0) return r.out.trim() === "file";
+  return /\b404\b|Not Found/i.test(r.err) ? false : null;
+};
+
+/**
  * Queues AutoCraft's build and test of a PR head in a repo with no CI, in the CI environment the default branch's latest head
  * defines; a task already queued or running at the head is reused. A full build queue, or a default branch the mirror has not
  * read, fails as a layer's failure, which the outbox sends again.
@@ -140,8 +161,10 @@ export async function buildTestLog(db: Db, id: number, maxBytes: number): Promis
 /**
  * The gate's build and test in a repo with no CI: the change on its base, built and tested on a fresh build pod. A build or test
  * step that fails is a problem that goes back to the session with its log tail; a task that could not run is its layer's failure.
+ * A changed tree without the build AutoCraft runs has nothing to build.
  */
 export async function buildTestOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
+  if (!(await hasKnownBuild(tree, input.commit))) return [];
   const id = await queue(db, input, BUILD_CHECK_STEP, buildTestPlan(), tree);
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);

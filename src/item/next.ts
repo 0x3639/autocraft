@@ -171,7 +171,8 @@ export function nextPr(f: PrFacts): Next {
     const approve: Effect = { item: f.item, as: runsAs(f.row), key: `approve-runs:${itemId(f.item)}:${head}`, kind: "approve-runs", head };
     return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
   }
-  // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5).
+  // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
+  if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
   if (ci.build?.state === "none") return requestBuild(f, ci.build);
   if (ci.state === "pending" || ci.state === "unreported") {
     if (ci.total === 0 && !ci.build) return unreported(f);

@@ -1,12 +1,14 @@
 // Task kind `ci-fix` (design 3.3): read the failing logs, find the cause, fix it; say so when the failure is not the PR's.
 // A failure that is not the PR's ends as nothing-to-do, so while CI stays red it counts as a try and the second asks a person
 // instead of the same task starting again. On a red-main PR (design 4.4) the failure is the task, never someone else's.
-// The workspace holds the tree CI tested: a failing pull_request run tests the head merged with the default branch, so the
-// harness makes that merge (clean only) and seeds the session there, and the push is the merge with the session's change on
-// top; a failure only in push runs, or one on a merge batch's commit, keeps the bare head.
+// The workspace holds the tree CI tested: a failing pull_request run tests the head merged with the default branch, and a merge
+// batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
+// that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top; a failure
+// only in push runs, or in AutoCraft's build and test, keeps the bare head.
 import type { Db } from "../../db/index.ts";
 import { SCOPE_SENTENCES, type KindModule, type RunEnd, type Task, type TaskRun } from "../contract.ts";
 import { InfraError } from "../../effects/infra.ts";
+import { loadBatches } from "../../data/merge/index.ts";
 import { slugOf } from "../../owners.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { gh } from "../review/diff.ts";
@@ -55,20 +57,28 @@ export type CiFixDeps = {
 export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fix/${number}`;
 
 /**
- * The merge a failing pull_request run tested, as a commit in AutoCraft's clone: the head merged with the default-branch commit
- * GitHub names for the run when the fetched default branch holds it, else with the default branch head. Null when the head is
- * the tree CI tested (no failing pull_request run, a batch commit's failure, AutoCraft's build and test in a repo with no CI,
- * the head already holds that commit) or the merge
+ * The merge the failing CI tested, as a commit in AutoCraft's clone: the head merged with the default-branch commit the CI
+ * names (GitHub's base of a failing pull_request run, or the commit a merge batch the PR failed alone in was built on) when
+ * the fetched default branch holds it, else with the default branch head. Null when the head is the tree CI tested (no
+ * failing pull_request run, AutoCraft's build and test in a repo with no CI, the head already holds that commit) or the merge
  * does not apply cleanly (next() check 13 sends a conflict to `update` and `conflict`).
  */
-export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">): Promise<{ commit: string; branch: string; sha: string } | null> {
+export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">): Promise<{ commit: string; branch: string; sha: string; batch?: number } | null> {
   const head = task.headAtStart;
   // AutoCraft's build and test (a repo with no CI) tested the bare head.
-  if (!head || task.trigger.ciAt !== undefined || task.trigger.buildTask !== undefined) return null;
-  const tested = await (deps.tested ?? readTested)(task.item.repo, task.item.number, head);
-  if (!tested.merge) return null;
+  if (!head || task.trigger.buildTask !== undefined) return null;
+  let named: string | null;
+  const batch = task.trigger.ciAt !== undefined ? task.trigger.failedBatch?.id : undefined;
+  if (task.trigger.ciAt !== undefined) {
+    // A batch is built on the default branch, or on the cars ahead of it in the train, whose bottom stands on `root_sha`.
+    const b = batch !== undefined ? (await loadBatches(db, [batch])).get(batch) : undefined;
+    named = b ? b.root_sha ?? b.base_sha : null;
+  } else {
+    const tested = await (deps.tested ?? readTested)(task.item.repo, task.item.number, head);
+    if (!tested.merge) return null;
+    named = tested.base;
+  }
   const side = await (deps.source ?? mergeSource)(db, task);
-  const named = tested.base;
   const at = named && named !== side.defaultHead && (await side.git.git(["merge-base", "--is-ancestor", named, side.defaultHead])).code === 0 ? named : side.defaultHead;
   const s = { ...side, defaultHead: at };
   const m = await mergeDefault(s);
@@ -76,7 +86,7 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   const who = await (deps.identity ?? defaultIdentity)(db, task.item.repo);
   const commit = await s.git.commitMerge(m.tree, [s.head, at], `${mergeTitle(s)}\n`, who);
   await s.git.must(["update-ref", ciFixSeedRef(task.item.number), commit]);
-  return { commit, branch: s.defaultBranch, sha: at };
+  return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}) };
 }
 
 /** One try of a ci-fix: the item session in a workspace seeded at the tree CI tested (`mergedSeed`), or at the head. */
@@ -92,7 +102,7 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps
   const kind: KindModule = {
     ...ciFixKind,
     seed: () => ({ at: "merge-commit", ref: m.commit }),
-    prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha } }),
+    prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) } }),
   };
   return await runTask(db, task, run, kind, deps.session);
 }

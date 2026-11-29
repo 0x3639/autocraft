@@ -9,9 +9,13 @@ import type { GateDeps } from "../../src/task/gate.ts";
 import type { Surface } from "../../src/item/contract.ts";
 import { setRepoSwitches } from "../../src/data/control/repos.ts";
 import { setMainFixApproval } from "../../src/data/control/mainfix-approval.ts";
+import { reloadRepoOwners } from "../../src/repos.ts";
 import type { FakeGithub } from "./contract.ts";
 import { atSimTime } from "./clock.ts";
 import { pairKey, send, sha, SIM_APP, SIM_CHECK, SIM_MENTION, simRunId, type ItemSim, type RepoSim, type SimState, type Write } from "./world.ts";
+
+/** The owner of every simulated repo; a PR from the repo itself has its head in `<owner>/<repo>`, as GitHub names it. */
+const SIM_OWNER = "sim";
 
 export type SimGithub = FakeGithub & {
   /** Adds a tracked repo with a green default branch. */
@@ -260,7 +264,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     await q.run(q.k.insertInto("main.items").values({
       repo: key.repo, number: key.number, kind: o.kind, state: "OPEN", title: o.title ?? `${o.kind === "pr" ? "Change" : "Issue"} ${key.number}`, body: o.body ?? "",
       author: o.author, author_type: o.author === SIM_APP ? "Bot" : "User", created_at: now(), updated_at: now(), is_draft: it.draft ? 1 : 0, labels: "[]", assignees: "[]", detail_level: "full",
-      ...(o.kind === "pr" ? { head_ref: it.branch, head_oid: head, head_repo: it.fork ? `${o.author}/${key.repo}` : key.repo, base_ref: r.defaultBranch, maintainer_can_modify: it.fork ? 0 : 1, mergeable: "MERGEABLE", additions: 10, deletions: 2, changed_files: 1 } : {}),
+      ...(o.kind === "pr" ? { head_ref: it.branch, head_oid: head, head_repo: it.fork ? `${o.author}/${key.repo}` : `${SIM_OWNER}/${key.repo}`, base_ref: r.defaultBranch, maintainer_can_modify: it.fork ? 0 : 1, mergeable: "MERGEABLE", additions: 10, deletions: 2, changed_files: 1 } : {}),
     }));
     if (head) await q.run(q.k.insertInto("main.pr_commits").values({ repo: key.repo, number: key.number, oid: head, committed_at: now(), author: o.author, first_seen_at: now() }));
     await send(state, { item: key, at: now(), key: "opened", kind: "opened", itemKind: o.kind });
@@ -463,9 +467,10 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     async repo(name, o = {}) {
       const r: RepoSim = { name, defaultBranch: o.defaultBranch ?? "main", ciMs: o.ciMs ?? ciMsDefault, mainHead: sha(state, `${name}:main`), mainRed: false, next: 1, landed: new Map() };
       state.repos.set(name, r);
-      const row = { name, owner: "sim", visibility: "public", default_branch: r.defaultBranch, synced_at: now() };
+      const row = { name, owner: SIM_OWNER, visibility: "public", default_branch: r.defaultBranch, synced_at: now() };
       const { name: _n, ...set } = row;
       await q.run(q.k.insertInto("main.repos").values(row).onConflict((oc) => oc.column("name").doUpdateSet(set)));
+      await reloadRepoOwners(state.db);
       await q.run(q.k.insertInto("main.tracked_repos").values({ name, added_by: "sim", added_at: now() }).onConflict((oc) => oc.doNothing()));
       await writeMainCi(r, false, []);
       return r;
