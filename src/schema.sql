@@ -1611,7 +1611,7 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   build_state TEXT,                   -- batch-build feature: NULL (not built) | pending | passed | failed | skipped
   build_tries INTEGER NOT NULL DEFAULT 0, -- build tasks queued for the batch
   ci_reruns INTEGER NOT NULL DEFAULT 0, -- failed runs of the batch PR rerun (once, when no PR was traced)
-  ci_rerun_at TEXT,                   -- when that rerun was asked for
+  ci_rerun_at TEXT,                   -- when that rerun was asked for; before it, when the batch was first read red with no PR traced
   opened_at TEXT,                     -- when the first batch PR of its lineage opened (upstream CI started); a rebuild carries its parent's
   topped_up INTEGER NOT NULL DEFAULT 0, -- 1: a top-up or a rebuild of one, so the lineage takes no other
   below_id INTEGER,                   -- merge train: the car this batch is built on (its tip is base_sha); null: built on the default branch
