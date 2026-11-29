@@ -1,19 +1,120 @@
 // The sweep (design 2.6): every 10 minutes re-run the reducer for every item that is not idle, parked or terminal, and
 // check invariants I1–I5. A sweep that changes an item's state counts in health as a missed event. T1.3.
 import type { Db } from "../db/index.ts";
-import type { ItemKey, ItemRow, WaitKind } from "./contract.ts";
+import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId } from "./contract.ts";
+import type { ItemKey, ItemRow, State, WaitKind } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import type { Question } from "./contract.ts";
-import { notBuilt } from "./not-built.ts";
+import * as itemData from "../data/item/index.ts";
+import * as taskData from "../data/task/index.ts";
+import { loadTrackedRepos } from "../data/control/repos.ts";
+import { loadOpenNumbers } from "../data/mirror/items.ts";
+import { mergeCallLive } from "../merge/adapter.ts";
+import { recheckItem, stateOf } from "./reduce.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
 
 export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I10"; detail: string };
 export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[] };
 
-export async function sweep(db: Db, now: string): Promise<SweepReport> {
-  return notBuilt("sweep");
+const PAGE = 200;
+const OPEN_STATES: readonly State[] = ["idle", "working", "waiting", "asking", "parked"];
+
+/** What the sweep reads and runs; each absent entry is the real one. */
+export type SweepDeps = {
+  itemsInStates: typeof itemData.itemsInStates;
+  loadItemRow: typeof itemData.loadItemRow;
+  loadItemRows: typeof itemData.loadItemRows;
+  ensureItemRow: typeof itemData.ensureItemRow;
+  openQuestion: typeof itemData.openQuestion;
+  liveTasksMany: typeof taskData.liveTasksMany;
+  liveRuns: typeof taskData.liveRuns;
+  recheckItem: (db: Db, item: ItemKey, at: string) => ReturnType<typeof recheckItem>;
+  mergeCallLive: typeof mergeCallLive;
+  /** Open mirror items of tracked repos, by kind: what I1 says has a row. */
+  openItems: (db: Db) => Promise<{ item: ItemKey; kind: ItemRow["kind"] }[]>;
+};
+
+async function openItems(db: Db): Promise<{ item: ItemKey; kind: ItemRow["kind"] }[]> {
+  const repos = [...(await loadTrackedRepos(db)).keys()];
+  const [prs, issues] = await db.together(() => Promise.all([loadOpenNumbers(db, repos, "pr"), loadOpenNumbers(db, repos, "issue")]));
+  const out: { item: ItemKey; kind: ItemRow["kind"] }[] = [];
+  for (const [kind, map] of [["pr", prs], ["issue", issues]] as const) for (const [repo, numbers] of map) for (const number of numbers) out.push({ item: { repo, number }, kind });
+  return out;
 }
+
+export const SWEEP_DEPS: SweepDeps = {
+  itemsInStates: itemData.itemsInStates, loadItemRow: itemData.loadItemRow, loadItemRows: itemData.loadItemRows,
+  ensureItemRow: itemData.ensureItemRow, openQuestion: itemData.openQuestion,
+  liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
+  recheckItem: (db, item, at) => recheckItem(db, item, at, "sweep"),
+  mergeCallLive, openItems,
+};
+
+/**
+ * Re-runs every working, waiting and asking item (a state or wait it changes is a missed event, `corrected`), then checks
+ * I1–I5 and I10 on every open row. An open mirror item with no row gets one (state idle) and is reported under I1.
+ */
+export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Promise<SweepReport> {
+  const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
+  const report: SweepReport = { checked: 0, corrected: [], violations: [] };
+
+  for await (const page of pages(db, d, SWEPT_STATES)) {
+    for (const item of page) {
+      const before = await d.loadItemRow(db, item);
+      if (!before) continue;
+      const r = await d.recheckItem(db, item, now);
+      report.checked++;
+      const wait = stateOf(r.next, before).wait;
+      if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
+        report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
+      }
+    }
+  }
+
+  const runsByTask = new Map<number, number>();
+  for (const run of await d.liveRuns(db)) runsByTask.set(run.taskId, (runsByTask.get(run.taskId) ?? 0) + 1);
+  for await (const page of pages(db, d, OPEN_STATES)) {
+    const [rows, tasks, questions] = await db.together(() => Promise.all([
+      d.loadItemRows(db, page),
+      d.liveTasksMany(db, page),
+      Promise.all(page.map((item) => d.openQuestion(db, item))),
+    ]));
+    for (const [i, item] of page.entries()) {
+      const row = rows.get(itemId(item));
+      if (!row) continue;
+      const live = tasks.get(itemId(item)) ?? [];
+      const q = questions[i];
+      const mergeInFlight = row.mergeStarted ? await d.mergeCallLive(db, row.mergeStarted) : false;
+      const claimedRuns = live.reduce((n, t) => n + (runsByTask.get(t.id) ?? 0), 0);
+      report.violations.push(...invariants(row, { tasks: live, claimedRuns, mergeInFlight, questions: q ? [q] : [] }));
+    }
+  }
+
+  const open = await d.openItems(db);
+  for (let i = 0; i < open.length; i += PAGE) {
+    const chunk = open.slice(i, i + PAGE);
+    const rows = await d.loadItemRows(db, chunk.map((o) => o.item));
+    const missing = chunk.filter((o) => !rows.has(itemId(o.item)));
+    if (!missing.length) continue;
+    await db.write(async () => { for (const m of missing) await d.ensureItemRow(db, m.item, m.kind, now); });
+    for (const m of missing) report.violations.push({ item: m.item, invariant: "I1", detail: "an open item of a tracked repo had no row; created idle" });
+  }
+  return report;
+}
+
+async function* pages(db: Db, d: SweepDeps, states: readonly State[]): AsyncGenerator<ItemKey[]> {
+  let after: ItemKey | undefined;
+  for (;;) {
+    const page = await d.itemsInStates(db, states, { after, limit: PAGE });
+    if (!page.length) return;
+    yield page;
+    if (page.length < PAGE) return;
+    after = page[page.length - 1];
+  }
+}
+
+const isLive = (t: Task) => t.state === "queued" || t.state === "running";
 
 /**
  * I1–I5 and I10 for one row and what is live on it. Pure. I2–I5 are checked on open rows only: a post-merge review's claimed
@@ -21,5 +122,45 @@ export async function sweep(db: Db, now: string): Promise<SweepReport> {
  * row's `mergeStarted`, never the column alone: a row left working by a lost merge call is an I2 violation.
  */
 export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: number; mergeInFlight: boolean; questions: Question[] }): Violation[] {
-  return notBuilt("invariants");
+  const out: Violation[] = [];
+  const add = (invariant: Violation["invariant"], detail: string) => out.push({ item: row.item, invariant, detail });
+  const tasks = live.tasks.filter(isLive);
+  const pushing = tasks.filter((t) => t.pushes);
+  if (!STATES.includes(row.state)) add("I1", `unknown state ${String(row.state)}`);
+  if (pushing.length > 1) add("I10", `${pushing.length} live pushing tasks (${pushing.map((t) => t.id).join(", ")})`);
+  if (TERMINAL_STATES.includes(row.state)) return out;
+
+  // I2: working exactly while a claimed run or a merge call in flight decides it (next() check 4).
+  const p = pushing[0];
+  const runningReadOnly = tasks.some((t) => !t.pushes && t.state === "running");
+  const runs = p ? p.state === "running" : runningReadOnly;
+  if (row.state === "working" && !(live.claimedRuns > 0 || live.mergeInFlight)) add("I2", "working with no claimed run and no merge call in flight");
+  if (row.state === "waiting" && live.mergeInFlight) add("I2", "waiting while a merge call is in flight");
+  if (row.state === "waiting" && runs && live.claimedRuns > 0) add("I2", `waiting while task ${p?.id ?? tasks.find((t) => t.state === "running")?.id} runs`);
+
+  // I3: waiting exactly with one wait of the 10 kinds, with its ref and since; a time only on a backoff or a limit (I7).
+  const w = row.wait;
+  if ((row.state === "waiting") !== (w !== null)) add("I3", row.state === "waiting" ? "waiting with no wait" : `a wait (${w?.kind}) in state ${row.state}`);
+  if (w) {
+    if (!WAIT_KINDS.includes(w.kind)) add("I3", `unknown wait kind ${String(w.kind)}`);
+    if (!w.ref || !w.since) add("I3", `wait ${w.kind} without its ref or since`);
+    const until = (w as { until?: string }).until;
+    const timed = w.kind === "backoff" || (w.kind === "paused" && w.detail.by === "limit");
+    if (timed && !until) add("I3", `wait ${w.kind} without its time`);
+    if (!timed && until) add("I3", `wait ${w.kind} carries a time`);
+  }
+
+  // I4: asking exactly with one open question.
+  const open = live.questions.filter((q) => q.state === "open");
+  if (row.state === "asking" && open.length !== 1) add("I4", `asking with ${open.length} open questions`);
+  if (row.state !== "asking" && open.length) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
+
+  // I5: parked exactly with its kind, by whom and when; idle with no goal, no task and no question.
+  if ((row.state === "parked") !== (row.parked !== null)) add("I5", row.state === "parked" ? "parked with no kind" : `parked data in state ${row.state}`);
+  if (row.parked && (!row.parked.by || !row.parked.at)) add("I5", "parked without by whom or when");
+  if (row.state === "idle") {
+    if (row.goal !== null) add("I5", `idle with goal ${row.goal}`);
+    if (tasks.length) add("I5", `idle with live task ${tasks.map((t) => t.id).join(", ")}`);
+  }
+  return out;
 }
