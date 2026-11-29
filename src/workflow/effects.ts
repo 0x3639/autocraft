@@ -27,7 +27,7 @@ import { PARTS_ONLY, PARTS_TOO, partLine } from "../core/evidence.ts";
 import { byHand, conflictPath, fixupConflictPath, type ConflictPath } from "../core/decide.ts";
 import { loadPrFact } from "../core/facts.ts";
 import { cancelPreapproval, checkFixup, checkMergeLeg, inActiveBatch, INSTRUCTIONS_MAX, NotYet, PreapprovalRefused, type CheckedStep } from "../preapproval/index.ts";
-import { parseBranch, parsePrRef } from "../repin/manifest.ts";
+import { parseBranch, parsePrRef } from "../task/kinds/repin-manifest.ts";
 import { requestRepin } from "../repin/index.ts";
 import { markReviewsStale } from "../review/discussion.ts";
 import { LANE_STEPS } from "./blockers.ts";
