@@ -5,7 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { MAX_RESUMES, MAX_TOTAL_RESUMES } from "../../runner/resuming.ts";
 import { drainJobItems } from "./items.ts";
-import { nowIso } from "./sql.ts";
+import { nowIso, numberOf } from "./sql.ts";
 import type { JobFlags, JobPatch, JobPulse, JobResult, PulseRow } from "./types.ts";
 
 const PIPELINE_USER = "pipeline";
@@ -47,6 +47,24 @@ async function endQueued(db: Db, rows: { id: number; reason: string }[], by: str
       .returning(["id", "step"])));
   }
   return out;
+}
+
+/** The LIKE pattern of the summary of a job `by` ended before it ran because its item has no work of its step due (src/runner/autopilot.ts). */
+export const NOT_DUE_END_LIKE = "Ended before it % no longer due";
+
+/**
+ * Whether `by` already ended a job older than `before` of `step` for the item, at `head` when one is given, because its item had no
+ * work of the step due: the planner ends such a job once per step, item and head, and leaves a later one queued.
+ */
+export async function endedNotDueBefore(db: Db, w: { step: string; repo: string; number: number; head: string | null; before: number }, by: string): Promise<boolean> {
+  const q = queryDb(db);
+  const head = w.head;
+  const row = await q.get(q.k.selectFrom("jobs").select("id")
+    .where("step", "=", w.step).where("repo", "=", w.repo).where((eb) => eb(numberOf(db), "=", w.number)).where("id", "<", w.before)
+    .where("state", "=", "cancelled").where("cancel_requested_by", "=", by).where("summary", "like", `${NOT_DUE_END_LIKE}%`)
+    .$if(head !== null, (b) => b.where((eb) => eb(kx.jsonText(db, "params", "$.head"), "=", head!)))
+    .limit(1));
+  return !!row;
 }
 
 /** The running branch; `coalesce` keeps the first requester. */

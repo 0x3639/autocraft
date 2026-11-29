@@ -3,7 +3,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/trace.ts";
 import { itemsListPath, itemsPath } from "../web/src/lib/links.ts";
-import { slugOf } from "./owners.ts";
+import { knownOwner } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";
 import { readAppSecrets } from "./github/install-token.ts";
 import { FOREIGN_WARN_MS } from "./github/allowed-owners.ts";
@@ -207,6 +207,9 @@ async function syncCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return [ok("sync", "/pipeline")];
 }
 
+/** `owner/name` for a check's text; a repo without a known owner still gets its check, never a throw that fails every check. */
+const shownSlug = (repo: string): string => `${knownOwner(repo) ?? "(owner unknown)"}/${repo}`;
+
 async function syncRepoChecks({ f }: CheckCtx): Promise<Check[]> {
   const errors = f.repoErrors;
   const total = f.tracked.size;
@@ -214,7 +217,7 @@ async function syncRepoChecks({ f }: CheckCtx): Promise<Check[]> {
   const state: CheckState = errors.length * 2 > total ? "fail" : "warn";
   if (!errors.length) return [ok("sync-repos", "/repos", { group: "sync-repos", of: total })];
   return errors.map((e) => {
-    const slug = slugOf(e.repo);
+    const slug = shownSlug(e.repo);
     const why = e.kind === "not-found"
       ? `${slug} no longer resolves on GitHub (${e.moved_to ? `moved to ${e.moved_to}` : "moved, renamed or deleted"})`
       : e.kind === "forbidden" ? `${slug} cannot be read: GitHub denied access`
@@ -557,7 +560,7 @@ async function freshnessCheck({ f }: CheckCtx): Promise<Check[]> {
   if (!bad.length) return [ok("freshness", "/pipeline", { group: "freshness" })];
   return bad.map(([repo, e]) => ({
     id: `freshness:${repo}`, state: "warn", group: "freshness", repo, since: e.since, count: e.unknown, to: "/pipeline",
-    text: `${slugOf(repo)}: on ${e.unknown} of ${e.reads} merges in the last day AutoCraft could not read whether the PR's CI still held on the default branch, and merged on its CI as it was${e.why ? ` (${clip(e.why, 160)})` : ""}`,
+    text: `${shownSlug(repo)}: on ${e.unknown} of ${e.reads} merges in the last day AutoCraft could not read whether the PR's CI still held on the default branch, and merged on its CI as it was${e.why ? ` (${clip(e.why, 160)})` : ""}`,
     brief: "A repo's merges cannot check that their CI is current",
   }) satisfies Check);
 }

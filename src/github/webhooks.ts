@@ -8,7 +8,7 @@ import { createHmac } from "node:crypto";
 import { installationEvent } from "./allowed-owners.ts";
 import { queueCommand } from "./commands.ts";
 import { ONE_QUERY, Transient, writeItemNode, type Querier } from "../mirror.ts";
-import { ownedBy, ownerOf } from "../owners.ts";
+import { ensureOwner, ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
@@ -38,7 +38,8 @@ async function trackedName(db: Db, payload: Obj): Promise<string | null> {
   const owner = full.slice(0, i);
   const name = full.slice(i + 1);
   if (!(await loadTrackedRepos(db, [name])).has(name)) return null;
-  return ownedBy(name, owner) ? name : null;
+  // A repo another process tracked a moment ago is read again rather than dropped.
+  return (await ensureOwner(name))?.toLowerCase() === owner.toLowerCase() ? name : null;
 }
 
 /**

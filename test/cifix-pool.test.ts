@@ -15,6 +15,7 @@ import { reportingTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -56,6 +57,7 @@ async function setup(calls = 2) {
     await acting(db, ["op"]);
   }
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }));
+  await putRepos(db, { name: "app" });
   await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
   await reportingTaskRunner(db);
   const querier: Querier = validating({

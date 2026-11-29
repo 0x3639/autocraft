@@ -69,7 +69,7 @@ import { refreshOutsideHolds } from "../outside.ts";
 import { ackDeadlines, addAudit, freshConfig, loadAuditMax, loadLiveConfig, loadStageLimits, loadTrips, readSettingsSnapshot, rereadSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { prLease } from "../prepush/settle.ts";
-import { enqueueJobs, itemFpStep, loadLastJobPerStep, loadDeadlineStops, loadHeldLeaseKeys, loadLaneInputs, loadLaneState, markCancelQueued, pruneItemFps, removeLaneState, saveLaneState, saveLanes, loadLanes, markEndedQueued, markEndedUnstarted, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut, type StreakRow } from "../data/jobs/index.ts";
+import { enqueueJobs, itemFpStep, loadLastJobPerStep, loadDeadlineStops, loadHeldLeaseKeys, loadLaneInputs, loadLaneState, markCancelQueued, pruneItemFps, removeLaneState, saveLaneState, saveLanes, loadLanes, markEndedQueued, markEndedUnstarted, endedNotDueBefore, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut, type StreakRow } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadDueOwnRetries } from "../data/implement/index.ts";
@@ -1791,10 +1791,24 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
       states = derived.diff;
       // A queued job for work its item no longer has due ends with the reason, a person's only once its item is gone or parked.
       const ending = new Set(obsolete.map((j) => j.id)), byId = new Map(live.map((j) => [j.id, j]));
+      const notDueEndedBefore = async (job: LiveJob): Promise<boolean> => {
+        let params: Params;
+        try { params = JSON.parse(job.params) as Params; } catch { return false; }
+        const number = lanePrOf(params);
+        if (job.repo === null || number === null) return false;
+        return await endedNotDueBefore(db, { step: job.step, repo: job.repo, number, head: isHeadSha(params.head) ? params.head : null, before: job.id }, AUTOPILOT_USER);
+      };
       for (const j of derived.staleJobs) {
         const job = byId.get(j.id);
         if (!job || ending.has(j.id)) continue;
         if (job.requested_by === AUTOPILOT_USER || j.why !== "not-due") {
+          // A lane whose own detect still names the work queues it again; ending that one too would loop and drop its remote calls
+          // each time. One end per step, item and head; a later job stays queued with the item flagged I6.
+          if (j.why === "not-due" && await notDueEndedBefore(job)) {
+            const key = `stale-job-kept:${j.id}`;
+            if (!warned.has(key)) { warned.add(key); log(`autopilot: item status: job ${j.id} (${j.step}) for ${j.ref} kept queued: a job of its step and head already ended as not due`); }
+            continue;
+          }
           obsolete.push({ id: j.id, step: j.step, reason: j.reason, ...(Number(job.resumes) > 0 ? { resumed: true } : {}) });
           ending.add(j.id);
           continue;

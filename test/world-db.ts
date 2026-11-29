@@ -25,6 +25,7 @@ import type { PremergeFinding } from "../src/premerge/types.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 export const T0 = "2026-01-01T00:00:00Z";
 export const T1 = "2026-01-02T00:00:00Z";
@@ -70,6 +71,8 @@ export type IssueOpts = { label?: string; flags?: string[]; title?: string; body
 
 export async function world() {
   const db: Db = await connectDb(join(tmpdir("world"), "t.db"));
+  // The world's repo "app" is known under its owner from the start; repo() tracks it.
+  await putRepos(db, { name: "app", visibility: "public", default_branch: "main" });
   process.env.AUTOCRAFT_ARTIFACT_DIR = tmpdir("artifacts");
   const restore: (() => void)[] = [];
   const live = new Map<number, Live>();
@@ -195,7 +198,6 @@ export async function world() {
     /** The tracked repo "app" with its switch `on` (on unless false), an operator, and the global pipeline switch on. */
     async repo(on = true) {
       await db.prepare("INSERT OR IGNORE INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('app', ?, ?, 0)").run(OPERATOR, T0);
-      await db.prepare("INSERT OR IGNORE INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'storytold', 'public', 'main')").run();
       await db.prepare("INSERT OR IGNORE INTO access (login, role) VALUES (?, 'operator')").run(OPERATOR);
       await db.prepare("INSERT OR IGNORE INTO whitelist_overrides (login, status, by, at, github_id) VALUES ('regular', 'allow', ?, ?, ?)").run(OPERATOR, T0, REGULAR_ID);
       await setRepoSwitches(db, [{ repo: "app", on }], OPERATOR);

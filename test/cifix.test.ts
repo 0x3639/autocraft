@@ -22,6 +22,7 @@ import { reportingTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { ownersOnly, putRepos } from "./helpers/repos.ts";
 import { rowid } from "../src/db/kx.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -47,6 +48,7 @@ async function fresh(head: string, o: Opts = {}): Promise<Db> {
   await db.run(db.k.insertInto("opus_reviews").values({ repo: "app", number: 7, head_oid: head, run_id: "rv", at: T0, model: "m", verdict: o.verdict ?? "take", reason: "looks right", fixes: "[]", sure: 1, mode: "full" }));
   await db.run(db.k.insertInto("pr_checks").values({ repo: "app", number: 7, head_oid: head, state: "OPEN", is_draft: 0, overall: o.overall ?? "failure", checks: '[{"name":"gate / test","state":"failure"}]', mergeable: "MERGEABLE", maintainer_can_modify: o.canModify === false ? 0 : 1, fetched_at: T1 }));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, { name: "app" });
   await insertWorkflow(db, { repo: "app", number: 7, kind: "pr", entry: "fixup", state: "running", startedBy: "op", startedAt: T0, startedVia: "dashboard" });
   await acting(db, ["op"]);
   await reportingTaskRunner(db);
@@ -146,6 +148,7 @@ describe("triage", () => {
       if (/^repos\/[^/]+\/r\/actions\/jobs\/501$/.test(args[1]!)) return JSON.stringify(job);
       throw new Error(`unexpected gh ${args.join(" ")}`);
     };
+    ownersOnly({ r: "o" });
     const r = await readFailure(gh, "r", "h");
     assert.equal(r.kind, "failure");
     const [check] = r.kind === "failure" ? r.failure.checks : [];
@@ -163,6 +166,7 @@ describe("gate checks", () => {
     { id: 1, name: "lint", status: "completed", conclusion: "failure" }, { id: 2, name: "ci-gate", ...gate },
   ] }), "r", "h");
   test("a failed optional check next to a gate still running is unread; once the gate passed it is skipped", async () => {
+    ownersOnly({ r: "o" });
     const running = await read({ status: "in_progress", conclusion: null });
     assert.equal(running.kind, "unread");
     assert.equal(running.kind === "unread" && running.permanent, false);

@@ -44,6 +44,8 @@ let source: (() => OwnerTable) | null = null;
 // The async reader of a process on a database it reads asynchronously (Postgres): another process may track a repo.
 let asyncSource: (() => Promise<OwnerTable>) | null = null;
 let reloading = false;
+// The awaited read of ensureOwner() on a miss, shared while it runs.
+let missRead: Promise<void> | null = null;
 let loadedAt = 0;
 let missedAt = 0;
 // Counts loads. An async reload stores its rows only when no load started after it, so a reload whose read finished
@@ -104,6 +106,19 @@ export function knownOwner(repo: string): string | null {
   return cache.get(repo) ?? null;
 }
 
+/**
+ * knownOwner() for an async caller: on a miss, a process on an async reader (Postgres) reads the owners again and waits for it,
+ * so a repo another process tracked a moment ago is found. Concurrent misses share one read.
+ */
+export async function ensureOwner(repo: string): Promise<string | null> {
+  const o = knownOwner(repo);
+  if (o !== null || !asyncSource) return o;
+  missRead ??= reloadOwners(asyncSource).finally(() => { missRead = null; });
+  // A failed read answers from the cache as it is; the background refresh tries again.
+  await missRead.catch(() => undefined);
+  return cache.get(repo) ?? null;
+}
+
 /** The owner of `repo`. Throws UnknownOwnerError when it has none: a caller never reads or writes under a guessed owner. */
 export function ownerOf(repo: string): string {
   const o = knownOwner(repo);
@@ -144,6 +159,7 @@ export function resetOwners(): void {
   source = null;
   asyncSource = null;
   reloading = false;
+  missRead = null;
   loadedAt = 0;
   missedAt = 0;
 }

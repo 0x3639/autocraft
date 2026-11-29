@@ -16,6 +16,7 @@ import { reportingTaskRunner } from "../fake-runner.ts";
 import { validating } from "../gql.ts";
 import { SCRATCH } from "../scratch.ts";
 import { connectDb, type Db } from "./raw-db.ts";
+import { putRepos } from "./repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 export const dir = mkdtempSync(join(SCRATCH, "fixup-test-"));
@@ -39,6 +40,7 @@ export async function fresh(head: string, o: Opts = {}): Promise<Db> {
   await db.run(db.k.insertInto("opus_reviews").values({ repo: "app", number: 7, head_oid: o.reviewHead ?? head, run_id: "rv", at: T0, model: "m", verdict: o.verdict ?? "take-fix", reason: "nearly right", fixes: FIXES, sure: 1, mode: "full" }));
   await db.run(db.k.insertInto("pr_checks").values({ repo: "app", number: 7, head_oid: head, state: "OPEN", is_draft: 0, overall: "success", checks: "[]", mergeable: o.mergeable ?? "MERGEABLE", maintainer_can_modify: o.canModify === false ? 0 : 1, fetched_at: T1 }));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 0 }).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, { name: "app" });
   await setRepoSwitches(db, [{ repo: "app", on: o.approved !== false }], "op");
   await insertWorkflow(db, { repo: "app", number: 7, kind: "pr", entry: "fixup", state: "running", startedBy: "op", startedAt: T0, startedVia: "dashboard" });
   await acting(db, ["op"]);

@@ -22,6 +22,7 @@ import { reportingTaskRunner } from "./fake-runner.ts";
 import { callId, fixPod } from "./helpers/fix-pod.ts";
 import { SCRATCH } from "./scratch.ts";
 import { world } from "./world-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const top = join(SCRATCH, "review-ws");
 process.env.AUTOCRAFT_FIXUP_DIR = join(top, "fixups");
@@ -152,6 +153,7 @@ test("a fix step resumed after a halt redoes its turn on a tree reseeded since t
   execFileSync("git", ["clone", "-q", "--bare", work, join(top, "fixups/lib")]);
 
   const db = (await world()).db;
+  await putRepos(db, { name: "lib" });
   await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 4, settings: { image: "autocraft:test" } }, "op");
   await setFixSessions(db, { steps: ["fixup"], repos: null }, "op");
   const pod = fixPod(db, { top: join(top, "resume-pods"), src: work, head, repo: "lib" });

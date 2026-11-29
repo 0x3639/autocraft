@@ -27,6 +27,7 @@ import { reportingTaskRunner } from "./fake-runner.ts";
 import { validating } from "./gql.ts";
 import { callId, fixPod } from "./helpers/fix-pod.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 
@@ -69,6 +70,7 @@ test("lint findings on a session's CI fix go back to that session, an unclaimed 
   await db.run(db.k.insertInto("opus_reviews").values({ repo: "app", number: 7, head_oid: head, run_id: "rv", at: T0, model: "m", verdict: "take", reason: "looks right", fixes: "[]", sure: 1, mode: "full" }));
   await db.run(db.k.insertInto("pr_checks").values({ repo: "app", number: 7, head_oid: head, state: "OPEN", is_draft: 0, overall: "failure", checks: '[{"name":"gate / test","state":"failure"}]', mergeable: "MERGEABLE", maintainer_can_modify: 1, fetched_at: T0 }));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }));
+  await putRepos(db, { name: "app" });
   await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
   await insertWorkflow(db, { repo: "app", number: 7, kind: "pr", entry: "fixup", state: "running", startedBy: "op", startedAt: T0, startedVia: "dashboard" });
   await acting(db, ["op"]);

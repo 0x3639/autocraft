@@ -11,7 +11,7 @@ import { tripKey } from "../core/push-outcome.ts";
 import { loadMergedInfo } from "../data/merge/index.ts";
 import { autocraftTexts } from "../mainfix/status.ts";
 import { classify, derive, type Culprit, type HeadRow, type MainCheck, type MainCiState } from "./classify.ts";
-import { ownerOf } from "../owners.ts";
+import { knownOwner, ownerOf } from "../owners.ts";
 import type { HiddenRepos } from "../hidden-sql.ts";
 import { loadDecidingHeads, loadRepos, loadSyncState, saveMainHeads, saveSyncState, type MainHeadSummary } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
@@ -113,7 +113,8 @@ export async function saveHeads(db: Db, heads: Head[], at: string): Promise<Map<
 /** Reads the default-branch heads of the synced repos (or of `only`) and stores them. */
 export async function pollMainCi(db: Db, client: Querier, only?: string, log: (line: string) => void = () => {}): Promise<{ repos: number; heads: number }> {
   const [known, tracked] = await db.together(() => Promise.all([loadRepos(db), trackedNames(db)]));
-  const repos = tracked.filter((r) => known.get(r)?.synced_at != null && (!only || r === only));
+  // A repo without a known owner is left out (the sync records it as failing); one such repo never stops the others' reads.
+  const repos = tracked.filter((r) => known.get(r)?.synced_at != null && (!only || r === only) && knownOwner(r) !== null);
   let heads = 0;
   for (let i = 0; i < repos.length; i += REPOS_PER_QUERY) {
     const chunk = repos.slice(i, i + REPOS_PER_QUERY);
