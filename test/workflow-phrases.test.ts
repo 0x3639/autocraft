@@ -1,8 +1,8 @@
 // How maintainers actually write: each phrase reads as the commands it means, or runs nothing.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { describe, parse } from "../src/workflow/parse.ts";
-import { resolve } from "../src/workflow/resolve.ts";
+import { describe, parse } from "../src/commands/parse.ts";
+import { resolve } from "../src/commands/resolve.ts";
 import type { ItemWorkflow, PlanPart, Recommendation } from "../src/workflow/types.ts";
 
 const SLUG = "autocraft-bot";

@@ -26,13 +26,13 @@ import { actRefusal } from "../github/identity.ts";
 import { t } from "../i18n/index.ts";
 import { homeOwner, knownOwner, ownedBy } from "../owners.ts";
 import { jevRequestOf } from "../prompts/index.ts";
-import { runCommand, type Actor, type CommandInput, type CommandResult } from "./apply.ts";
+import { runCommand, type Actor, type CommandInput, type CommandResult } from "../workflow/apply.ts";
 import { askedQuestion, CONDITION, GUARD, parse, type ParseOptions } from "./parse.ts";
 import { addedWords, jevScore, NONE_CHOICE, parseTranslation, READ_ITEMS_MAX, READ_MARGIN, READ_RUN_SCORE, READ_SECOND_SCORE, READ_TEXT_CHARS, readState, scoreState, type ReadAsk, type ReadItem, type ScoreAsk } from "./read-ask.ts";
 import { ASK_CHOICE, candidatesFor, choiceCriteria, groupChoice, jevChoice, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
 import { isLive, optionNamed, resolve, type ItemState } from "./resolve.ts";
-import { MEANING_WORDS, recommendationText } from "./status.ts";
-import { openRecommendation, shownWorkflow, type ItemRef, type Parsed, type Surface } from "./types.ts";
+import { MEANING_WORDS, recommendationText } from "../workflow/status.ts";
+import { openRecommendation, shownWorkflow, type ItemRef, type Parsed, type Surface } from "../workflow/types.ts";
 
 export { READ_MARGIN, READ_RUN_SCORE, READ_SECOND_SCORE } from "./read-ask.ts";
 /** The longest a reading may take, from the first call to the score, while the sender waits for the reply (dashboard, agent, Discord); past it the parser's own reply goes out. */

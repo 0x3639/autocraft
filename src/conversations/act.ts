@@ -25,7 +25,7 @@ import { actionRefusal, cardRepos, dependsOnCode, isRegistry, itemLabels, otherT
 import { ConversationError, insertTurn, prChanged, seenHead, systemBlock, type StoreDeps } from "./store.ts";
 import { NOTE_MAX } from "./types.ts";
 import { ownerOf } from "../owners.ts";
-import { parse } from "../workflow/parse.ts";
+import { parse } from "../commands/parse.ts";
 import { runCommand } from "../workflow/apply.ts";
 import type { Surface } from "../workflow/types.ts";
 import type { Db } from "../db/index.ts";

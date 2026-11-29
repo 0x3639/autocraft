@@ -1,5 +1,5 @@
 // A command written in Discord, run the same way from `/autocraft do` and from an @-command (src/discord/at-commands.ts): the workflow
-// parser, the model reading of text it cannot read with its refusal rules (src/workflow/read.ts runText), the sender's linked login
+// parser, the model reading of text it cannot read with its refusal rules (src/commands/read.ts runText), the sender's linked login
 // with their write permission (freshWrite: cached a minute, else asked through the GitHub App), and the questions the sender's alerts
 // showed. `/autocraft do` has no items of its own, so the text must name them; an @-command may have context items (the replied-to
 // message's, or its thread's), which a command naming none acts on.
@@ -8,14 +8,14 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { addSentAlerts, loadShownQuestions } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
 import type { CommandResult } from "../workflow/apply.ts";
-import { parse } from "../workflow/parse.ts";
-import { READ_OWN_MAX, refsIn, runText, type ReadDeps } from "../workflow/read.ts";
+import { parse } from "../commands/parse.ts";
+import { READ_OWN_MAX, refsIn, runText, type ReadDeps } from "../commands/read.ts";
 import type { ItemRef, Parsed } from "../workflow/types.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { t } from "../i18n/index.ts";
 import { slugOf } from "../owners.ts";
 import { writeAccess, type PermissionFn } from "../remote/permission.ts";
-import { linkAskTurn, saying } from "../workflow/said.ts";
+import { linkAskTurn, saying } from "../commands/said.ts";
 import { askQuestion } from "../conversations/ask.ts";
 import { keepAskedAt, type AskedAt } from "./answers.ts";
 
@@ -86,7 +86,7 @@ function discordAsk(db: Db, keys: DiscordKeys, o: { login: string; own: readonly
 
 /**
  * Runs the text as the sender's linked login, through the command core. The text is a message in the chat of each item it is about
- * (src/workflow/said.ts); `messageId` is the Discord message or interaction it came in, whose hash keeps the item's chat from also
+ * (src/commands/said.ts); `messageId` is the Discord message or interaction it came in, whose hash keeps the item's chat from also
  * showing that message as a mention. `askedAt`: where an `ask <question>` was written, which the answer replies to; without it a
  * question is no command. `asked` in the result: the text was put to Opus as a question.
  */

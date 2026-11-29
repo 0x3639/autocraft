@@ -9,7 +9,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { commentDatabaseId } from "../data/conversations/statements.ts";
 import { CHAT_AUTHOR, conversationTitle, parsedText, recommendedMessage } from "../workflow/chat.ts";
 import { ASKING_STATES, RULE_STARTER, type Parsed, type PlanPart, type Recommendation } from "../workflow/types.ts";
-import { ENTRY_LABEL } from "../workflow/vocab.ts";
+import { ENTRY_LABEL } from "../commands/vocab.ts";
 import type { Db } from "./index.ts";
 import type { PgClient } from "./pg-triggers.ts";
 import { queryDb } from "./query-db.ts";

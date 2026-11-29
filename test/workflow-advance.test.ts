@@ -13,7 +13,7 @@ import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { parseOpusReply } from "../src/review/opus-parse.ts";
 import { advanceWorkflows, type FailedCheck } from "../src/workflow/advance.ts";
 import { runCommand } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { eventsOf, liveWorkflow, workflowHistory } from "../src/workflow/store.ts";
 import { legWait } from "../src/workflow/waits.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";

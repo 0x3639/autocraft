@@ -9,7 +9,7 @@ import { filingOutcome, heldOf, heldVerdict, holdFollowup, HELD_STUCK_MS } from 
 import { loadDueHeld } from "../src/data/conversations/index.ts";
 import type { Exec } from "../src/fixup/git.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { runCommand } from "../src/workflow/apply.ts";
 import { T0, world, type World } from "./world-db.ts";
 

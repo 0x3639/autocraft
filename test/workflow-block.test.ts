@@ -13,7 +13,7 @@ import { markStuck } from "../src/implement/stuck.ts";
 import { setFeature } from "../src/build/features.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { eventsOf, liveWorkflow, workflowHistory } from "../src/workflow/store.ts";
 import { world, type World } from "./world-db.ts";
 

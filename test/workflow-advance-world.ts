@@ -5,7 +5,7 @@ import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { addOwnCommits } from "../src/data/control/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";
 import type { Surface } from "../src/workflow/types.ts";
 import { untilQuiet, world, type World } from "./world-db.ts";

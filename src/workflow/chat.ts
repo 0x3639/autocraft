@@ -2,10 +2,10 @@
 // ends with. Also the words of a command whose text was never kept (commands given before the chat existed), rebuilt from its parse.
 import { t, tk } from "../i18n/index.ts";
 import { askedLogins, asksNobody } from "./asked.ts";
-import { describe } from "./parse.ts";
+import { describe } from "../commands/parse.ts";
 import { ruleStopLine } from "./status.ts";
 import { type Entry, type ItemWorkflow, type Parsed, type PlanPart, type Recommendation } from "./types.ts";
-import { ENTRY_LABEL, weightWord } from "./vocab.ts";
+import { ENTRY_LABEL, weightWord } from "../commands/vocab.ts";
 
 /** The author and surface of AutoCraft's own messages. */
 export const CHAT_AUTHOR = "autocraft";

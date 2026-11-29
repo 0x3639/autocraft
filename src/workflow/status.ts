@@ -2,12 +2,12 @@
 // answered or holds it, its place in line, and the one-line confirmation and reply to each command. GitHub, Discord, the
 // agent and the dashboard all build their text here, so the same words appear everywhere. All text goes through t().
 import { t, tk } from "../i18n/index.ts";
-import type { Ambiguity, Refusal, Resolved, Run } from "./resolve.ts";
+import type { Ambiguity, Refusal, Resolved, Run } from "../commands/resolve.ts";
 import type { Blocker, Entry, ItemWorkflow, Recommendation } from "./types.ts";
 import { clipText } from "../prose.ts";
 import { asksNobody } from "./asked.ts";
 import { authorAsk, heldWork, openRecommendation, RULE_STARTER } from "./types.ts";
-import { ASK, COMMANDS, ENTRY_LABEL, weightWord } from "./vocab.ts";
+import { ASK, COMMANDS, ENTRY_LABEL, weightWord } from "../commands/vocab.ts";
 import type { RunnerRoom } from "../core/runner-room.ts";
 
 export type StepName = "implement" | "review" | "fix-up" | "review again" | "update from main" | "fix CI and conflicts" | "batch" | "merge" | "recommend" | "review new commits";

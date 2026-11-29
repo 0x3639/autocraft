@@ -34,7 +34,7 @@ import { dropFixParts, mirrorBehind } from "../preapproval/index.ts";
 import { settlesNow } from "../preapproval/permissions.ts";
 import * as fx from "./effects.ts";
 import { isOpenQuestion } from "./question.ts";
-import { isLive, resolve, type Refusal, type Run } from "./resolve.ts";
+import { isLive, resolve, type Refusal, type Run } from "../commands/resolve.ts";
 import { approvedNowLine, attributionLines, confirmLine, currentStep, listText, recommendationLine, replyLine, runnerLine, stateLine, stepsFor, utcClock, workflowSteps, type Clock } from "./status.ts";
 import { asksForApprover, heldWork, openRecommendation, RULE_STARTER, WEIGHT_NORMAL, type CloseReason, type HeldWork, type ItemKind, type ItemRef, type ItemWorkflow, type Parsed, type QuestionRef, sameQuestion, type Surface, type WorkflowEventKind } from "./types.ts";
 import { takenOver } from "./work.ts";

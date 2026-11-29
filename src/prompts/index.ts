@@ -35,7 +35,7 @@ import { GROUP_BODY_LIMIT, GROUP_DIFF_CHARS, GROUP_MAX, GROUP_MAX_POINTS, GROUP_
 import { JEV_ACCEPT, JEV_REJECT, MAX_ASK_CANDIDATES, PAIR_BODY_LIMIT, VERDICTS as PAIR_VERDICTS, askKey, askView, groupPairs, pairView, type DupeAsk, type DupePair } from "../dupes/pair.ts";
 import { CHECK_MAX_PROBLEMS, CHECK_REASON_WORDS, SAMPLE_FIXUP_CHECK, type FixupCheckInput } from "../patchcheck/types.ts";
 import { COMMENT_MAX, ISSUE_TITLE_MAX, SAMPLE_CONVERSATION, type ConversationInput } from "../conversations/types.ts";
-import { COMMANDS, WEIGHT_HELP } from "../workflow/vocab.ts";
+import { COMMANDS, WEIGHT_HELP } from "../commands/vocab.ts";
 import { SAMPLE_COMPARE_ISSUES, SAMPLE_COMPARE_PRS, SAMPLE_CONFLICT_PRS, SAMPLE_DUPE_PAIRS, SAMPLE_FIXUP_PRS, SAMPLE_ITEMS, SAMPLE_OPUS_PRS, SAMPLE_PREMERGE_PRS } from "./samples.ts";
 import { QUOTE_WORDS, REFERENCE_JEV_ACCEPT, REFERENCE_JEV_REJECT, SAMPLE_REFERENCE_LINT, type ReferenceLintInput } from "../replylint.ts";
 import { LEVELS, LEVEL_MEANING } from "../priority/score.ts";
@@ -47,7 +47,7 @@ import { SAMPLE_FIX_SESSION, firstMessage, type FixSessionTask } from "../fixses
 import { REPORT_LIST_MAX, REPORT_SHOTS_MAX, REPORT_TEXT_MAX, SAMPLE_SESSION, SESSION_CALL, SESSION_SERVER, type SessionInput } from "../implement/session-input.ts";
 import { FOLLOW_UPS, ISSUE_BODY_CHARS, ISSUE_TITLE_CHARS, SAMPLE_ISSUE_DRAFT, SAMPLE_ISSUE_QUESTIONS, type IssueDraftInput, type IssueQuestionsInput } from "../discord/issue-prompt.ts";
 import { JUNK_JEV_YES, JUNK_QUESTION, JUNK_TEXT_CHARS, SAMPLE_JUNK, junkState, type JunkAsk } from "../discord/junk-ask.ts";
-import { NONE_CHOICE, READ_COMMAND_CHARS, READ_ITEMS_MAX, READ_MARGIN, READ_PARTS_MAX, READ_RUN_SCORE, READ_SECOND_SCORE, READ_ASKS, READ_QUESTION, READ_TEXT_CHARS, READ_VOCABULARY, SAMPLE_READ, readState, type ReadAsk } from "../workflow/read-ask.ts";
+import { NONE_CHOICE, READ_COMMAND_CHARS, READ_ITEMS_MAX, READ_MARGIN, READ_PARTS_MAX, READ_RUN_SCORE, READ_SECOND_SCORE, READ_ASKS, READ_QUESTION, READ_TEXT_CHARS, READ_VOCABULARY, SAMPLE_READ, readState, type ReadAsk } from "../commands/read-ask.ts";
 import { RESULT_LINE_CHARS, RESULT_PARTS_MAX, RESULT_SUMMARY_LINES, RESULT_TITLE_CHARS, SAMPLE_RESULT, resultState, type ResultAsk } from "../discord/result-ask.ts";
 import { SAMPLE_SIGNAL, SIGNAL_JEV_YES, SIGNAL_QUESTION, SIGNAL_TEXT_CHARS, signalState, type SignalAsk } from "../discord/signal-ask.ts";
 import { PLAN_ACCEPTANCE_MAX, PLAN_BODY_CHARS, PLAN_COMMENT_CHARS, PLAN_COMMENTS_MAX, PLAN_GUIDANCE_CHARS, PLAN_GUIDANCE_MAX, PLAN_ITEM_CHARS, PLAN_ITEMS_MAX, PLAN_MAX_TURNS, PLAN_OPTIONS_MAX, PLAN_PART_FILES_MAX, PLAN_PART_TITLE_CHARS, PLAN_PARTS_MAX, PLAN_QUESTION_CHARS, PLAN_QUESTIONS_MAX, PLAN_RECOMMENDATION_CHARS, PLAN_SUMMARY_CHARS, PLAN_TEXT_CHARS, PLAN_TIMEOUT_SEC, SAMPLE_PLAN, type PlanInput } from "../implement/plan-types.ts";
@@ -1759,7 +1759,7 @@ Reply with ONLY one JSON object:
   extra: [{ label: "Run", value: "On the main-CI poll, for a stored defect without a class when Jev is unsure or unavailable; no tools" }],
 };
 
-/** The model reading of a message the command parser could not read (src/workflow/read.ts): one prompt, under two ids for its two routes. */
+/** The model reading of a message the command parser could not read (src/commands/read.ts): one prompt, under two ids for its two routes. */
 const COMMAND_READ_TEMPLATE = `A maintainer wrote a message to AutoCraft, the service that reviews, fixes and merges the repository's issues and pull requests, and AutoCraft's command parser could not read it. Translate the message into the one command it asks for, in AutoCraft's words, or say that it is unclear.
 
 AutoCraft's commands:

@@ -11,7 +11,7 @@ import {
   setRepoSwitches, setStageLimit, tripMergeBreakers, tripStage,
 } from "../../src/data/control/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
-import { TEST_PG_URL, testDatabase } from "./../test-db.ts";
+import { TEST_PG_URL, testDatabase } from "../test-db.ts";
 
 async function open(dialect: Dialect): Promise<{ db: Db; close(): Promise<void> }> {
   const t = await testDatabase("", dialect);

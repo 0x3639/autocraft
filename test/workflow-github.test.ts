@@ -20,7 +20,7 @@ import { roundsOf, startImplementation } from "./implement-rows.ts";
 import type { AppPermission } from "../src/remote/permission.ts";
 import { insertWorkflow, liveWorkflow, updateWorkflow } from "../src/workflow/store.ts";
 import { OPERATOR, T0, T1, world, type World } from "./world-db.ts";
-import { askedQuestion, commentQuestion, parse } from "../src/workflow/parse.ts";
+import { askedQuestion, commentQuestion, parse } from "../src/commands/parse.ts";
 import { answerPending } from "../src/conversations/run.ts";
 import { setEnabled } from "../src/runner/autopilot.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";

@@ -11,7 +11,7 @@ import { runMerge } from "../src/merge/index.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";
 import { legWait } from "../src/workflow/waits.ts";
 import { world, type World } from "./world-db.ts";

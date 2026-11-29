@@ -4,7 +4,7 @@
 // The server side is read.ts. Pure; no Node imports.
 import { describe } from "./parse.ts";
 import { NONE_CHOICE } from "./read-ask.ts";
-import { WEIGHT_WORDS, type CommandPart, type Parsed, type WeightWord } from "./types.ts";
+import { WEIGHT_WORDS, type CommandPart, type Parsed, type WeightWord } from "../workflow/types.ts";
 /** The label of the choice that the message is only a question. */
 export const ASK_CHOICE = "ask";
 /** Plan parts that get choices of their own; later parts are reached by the other choices or by typing the command. */

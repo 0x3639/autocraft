@@ -16,7 +16,7 @@ import { detectAutopilot, LANES, planCtx } from "../src/runner/autopilot.ts";
 import { checkRequest } from "../src/runner/jobs.ts";
 import { scopeRepos } from "../src/runner/scope.ts";
 import { runCommand } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";
 import { stateLine } from "../src/workflow/status.ts";
 import { legWait } from "../src/workflow/waits.ts";

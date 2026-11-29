@@ -13,7 +13,7 @@ import { mergeVerdicts } from "../src/merge/approval.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";
 import { LANES, planCtx } from "../src/runner/autopilot.ts";
 import { T0, untilQuiet, world, type World } from "./world-db.ts";

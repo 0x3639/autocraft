@@ -7,7 +7,7 @@ import { loadQueue } from "../src/data/runners/index.ts";
 import { enqueueCall } from "../src/remote/calls.ts";
 import { callLevel } from "../src/remote/level.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { insertWorkflow, liveWorkflow } from "../src/workflow/store.ts";
 import { OPERATOR, T0, world, type World } from "./world-db.ts";
 import { putRepos } from "./helpers/repos.ts";

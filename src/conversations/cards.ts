@@ -1,5 +1,5 @@
 // Action cards: what Opus may propose, checked by our code, and the plain lines a person reads. A card is a registered command
-// (src/workflow/vocab.ts) that a press runs as the presser, a comment, a label, or a GitHub action that has no command. Opus writes
+// (src/commands/vocab.ts) that a press runs as the presser, a comment, a label, or a GitHub action that has no command. Opus writes
 // resolutions of steps; each step becomes the card that carries it out. Descriptions are built here from the parameters; the model never writes them.
 import { knownOwner, ownedBy, splitSlug } from "../owners.ts";
 import { REFERENCE_LEAK } from "../review/opus-parse.ts";
@@ -11,8 +11,8 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import type { NewCard as StoredCard } from "../data/conversations/index.ts";
 import { listWorkflows } from "../data/workflow/index.ts";
-import { closeText, describe as describeParts, parse } from "../workflow/parse.ts";
-import { resolve } from "../workflow/resolve.ts";
+import { closeText, describe as describeParts, parse } from "../commands/parse.ts";
+import { resolve } from "../commands/resolve.ts";
 import { t } from "../i18n/index.ts";
 import type { CloseReason, ItemWorkflow } from "../workflow/types.ts";
 import { COMMENT_MAX, ISSUE_TITLE_MAX } from "./types.ts";
@@ -23,7 +23,7 @@ export type FollowUp = { repo: string; title: string; body: string };
 
 /** A command of the registry: a press runs `text` through the workflow's runCommand as the presser. */
 export type RegistryCommand = {
-  /** Registry words as src/workflow/parse.ts reads them, in canonical form ("fix-up, merge"). */
+  /** Registry words as src/commands/parse.ts reads them, in canonical form ("fix-up, merge"). */
   text: string;
   /** The text approves a merge. */
   merges?: boolean;

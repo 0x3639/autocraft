@@ -12,7 +12,7 @@ import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor, type CommandInput } from "../src/workflow/apply.ts";
 import { holdBatched, stopBatch } from "../src/workflow/batch.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { eventsOf, insertWorkflow, liveWorkflow, updateWorkflow, workflowHistory } from "../src/workflow/store.ts";
 import { T0, world, type World } from "./world-db.ts";
 

@@ -10,7 +10,7 @@
 // (`no-merge`). On a pull request nobody started they are made first, then it goes on as the merge queue does, with no review;
 // with review or fix-up the entry's review follows them; on an issue the implementation gets them.
 import { CONDITION, describe, GUARD } from "./parse.ts";
-import { COMMAND_TEXT_MAX, heldWork, sameQuestion, type CloseReason, type CommandPart, type Entry, type ItemKind, type ItemWorkflow, type Parsed, type PlanPart, type QuestionAnswer, type WorkflowState } from "./types.ts";
+import { COMMAND_TEXT_MAX, heldWork, sameQuestion, type CloseReason, type CommandPart, type Entry, type ItemKind, type ItemWorkflow, type Parsed, type PlanPart, type QuestionAnswer, type WorkflowState } from "../workflow/types.ts";
 
 /**
  * `held`: the item is held, and what it goes on with when it is resumed; no live workflow works on it. `closing`: a close of the item is

@@ -3,7 +3,7 @@
 // descriptions are generated from it. Text is stored as translation keys (tk) and shown through t(). Plain data; the
 // dashboard bundle loads it too.
 import { tk } from "../i18n/index.ts";
-import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "./types.ts";
+import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "../workflow/types.ts";
 
 export type CommandWord = "review" | "fix-up" | "implement" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin";
 

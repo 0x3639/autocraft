@@ -11,7 +11,7 @@ import { mergeVerdicts } from "../src/merge/approval.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import { statusDue } from "../src/prstatus/index.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { eventsOf, insertWorkflow, liveWorkflow, updateWorkflow, workflowHistory } from "../src/workflow/store.ts";
 import { loadPrWorkflows } from "../src/data/workflow/index.ts";
 import { implementMay, implementRefusal, moveTurns } from "../src/implement/gate.ts";

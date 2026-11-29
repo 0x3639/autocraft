@@ -12,7 +12,7 @@ import { loadItemFact } from "../src/core/issue-facts.ts";
 import { scopeSettled } from "../src/review/opus.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";
 import { legWait } from "../src/workflow/waits.ts";
 import { dupeGroups, kindSets } from "../src/dupes/plan.ts";
