@@ -33,6 +33,8 @@ export type ReduceDeps = {
   ensureItemRow: typeof itemData.ensureItemRow;
   writeItemRow: typeof itemData.writeItemRow;
   itemsWaitingOn: typeof itemData.itemsWaitingOn;
+  /** Items in the given states, of one repo: a default-branch move re-checks the repo's open questions. */
+  itemsInStates: typeof itemData.itemsInStates;
   waitsDue: typeof itemData.waitsDue;
   eventApplied: typeof itemData.eventApplied;
   insertEventLine: typeof itemData.insertEventLine;
@@ -88,7 +90,7 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 
 export const REDUCE_DEPS: ReduceDeps = {
   lockItemRow: itemData.lockItemRow, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
-  itemsWaitingOn: itemData.itemsWaitingOn, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
+  itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
   insertEventLine: itemData.insertEventLine,
   insertTask: taskData.insertTask, loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
@@ -119,6 +121,9 @@ export async function reduce(db: Db, event: Event, o?: { after?: string; deps?: 
 async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string): Promise<Reduced[]> {
   if (event.kind === "main-ci") await db.write(() => d.onMainCi(db, event.repo, event.head, event.red, event.failing, event.at));
   const items = event.kind === "time-due" ? await d.waitsDue(db, event.at, { after }) : event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
+  // A question's cause can read the default branch: a failed-alone batch is set aside once the branch moves past its base, and
+  // failures can be the default branch's. Questions carry no re-check key, so each default-branch head re-runs the repo's.
+  if (event.kind === "main-ci") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
   const seen = new Set<string>();
   const out: Reduced[] = [];
   for (const item of items) {
