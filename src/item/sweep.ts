@@ -11,6 +11,7 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadOpenNumbers } from "../data/mirror/index.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { recheckItem, stateOf } from "./reduce.ts";
+import { liftMergeBreakers } from "./merge-breaker.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
 
@@ -31,6 +32,8 @@ export type SweepDeps = {
   liveRuns: typeof taskData.liveRuns;
   recheckItem: (db: Db, item: ItemKey, at: string) => ReturnType<typeof recheckItem>;
   mergeCallLive: typeof mergeCallLive;
+  /** Lifts the merge breakers whose causes ended (src/item/merge-breaker.ts): a fix or revert the reducer did not see. */
+  liftMergeBreakers: (db: Db) => Promise<string[]>;
   /** Open mirror items of tracked repos, by kind: what I1 says has a row. */
   openItems: (db: Db) => Promise<{ item: ItemKey; kind: ItemRow["kind"] }[]>;
 };
@@ -48,7 +51,7 @@ export const SWEEP_DEPS: SweepDeps = {
   ensureItemRow: itemData.ensureItemRow, openQuestionsOf: itemData.openQuestionsOf,
   liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
   recheckItem: (db, item, at) => recheckItem(db, item, at, "sweep"),
-  mergeCallLive, openItems,
+  mergeCallLive, openItems, liftMergeBreakers: (db) => liftMergeBreakers(db),
 };
 
 /**
@@ -58,6 +61,8 @@ export const SWEEP_DEPS: SweepDeps = {
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
   const report: SweepReport = { checked: 0, corrected: [], violations: [] };
+  // First, so the items a lift resumes are re-run in this pass.
+  await d.liftMergeBreakers(db);
 
   for await (const page of pages(db, d, SWEPT_STATES)) {
     for (const item of page) {

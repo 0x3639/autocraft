@@ -127,11 +127,14 @@ export async function resumeTrips(db: Db, keys: string[], by: string): Promise<{
   return out;
 }
 
+/** A repo's merge breaker (`merge:<repo>`), which a post-merge review's security, data-loss or unclassed finding trips (src/item/merge-breaker.ts); null for any other key. */
+export const mergeBreakerRepo = (key: string): string | null => (key.startsWith("merge:") && key.length > "merge:".length ? key.slice("merge:".length) : null);
+
 /** Clears one breaker; throws `TripError` for a key that names no breaker, or for one that is not paused. */
 export async function resumeStage(db: Db, key: string, by: string): Promise<void> {
-  if (key !== OUTSIDE_SURGE_KEY) throw new TripError(`no such breaker: ${key}; the only breaker is ${OUTSIDE_SURGE_KEY}`);
+  if (key !== OUTSIDE_SURGE_KEY && mergeBreakerRepo(key) === null) throw new TripError(`no such breaker: ${key}; the breakers are ${OUTSIDE_SURGE_KEY} and merge:<repo>`);
   if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`${key} is not paused by the circuit breaker`);
 }
 
-/** Who may resume the outside-author surge breaker: an operator. */
+/** Who may resume the outside-author surge breaker: an operator. A repo's merge breaker is per repo (src/dash/repo-access.ts mayRunRepo). */
 export const mayResumeTrip = (user: { role?: string }): boolean => user.role === "operator";

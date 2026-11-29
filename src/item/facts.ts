@@ -14,6 +14,7 @@ import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } fro
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
+import { mergeBreakerKey } from "./merge-breaker.ts";
 import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissionDenials, loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
 import { loadRunnerSnapshot } from "../data/runners/index.ts";
@@ -545,7 +546,8 @@ const automatic = (row: ItemRow): boolean => {
 
 /**
  * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switch pause only automatic
- * work, and the outside-surge breaker only automatic work on an outside author's item; the merge's daily limit pauses any.
+ * work, and the outside-surge breaker only automatic work on an outside author's item; the repo's merge breaker and the
+ * merge's daily limit pause any merge.
  * A task a person asked for passes the switch and surge pauses of its kind (queuedHold). The global switch's ref is `switch:*`.
  */
 export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; outside: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
@@ -555,6 +557,8 @@ export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipel
     if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.repoOn) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
     else if (auto && o.outside && o.trips.has(OUTSIDE_SURGE_KEY)) out[step] = { ref: "surge", by: "surge", step };
+    // A post-merge review's security, data-loss or unclassed finding pauses every merge of the repo (src/item/merge-breaker.ts).
+    else if (step === "merge" && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
   }
   return out;

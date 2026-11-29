@@ -25,7 +25,9 @@ export async function switchesChanged(db: Db, repos: (string | null)[]): Promise
 export async function breakersChanged(db: Db, keys: string[]): Promise<void> {
   const at = new Date().toISOString();
   await send(db, [...new Set(keys)].map((key): RecheckEvent => ({
-    kind: "breaker-changed", ref: `breaker:${key}`, at, keys: [{ kind: "paused", ref: key === OUTSIDE_SURGE_KEY ? "surge" : `breaker:${key}` }],
+    kind: "breaker-changed", ref: `breaker:${key}`, at,
+    // A repo's merge breaker (`merge:<repo>`) also stops the merges already queued: their rows wait `ci` on the repo's queue.
+    keys: [{ kind: "paused", ref: key === OUTSIDE_SURGE_KEY ? "surge" : `breaker:${key}` }, ...(key.startsWith("merge:") ? [{ kind: "ci" as const, ref: `queue:${key.slice("merge:".length)}` as const }] : [])],
   })));
 }
 
