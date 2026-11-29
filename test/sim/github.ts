@@ -7,6 +7,7 @@ import { itemId, refs, type FailingTest, type ItemKey } from "../../src/item/con
 import type { MergeAdapter, MergeEvent, MergePass, MergeQueue } from "../../src/merge/adapter.ts";
 import type { GateDeps } from "../../src/task/gate.ts";
 import type { Surface } from "../../src/item/contract.ts";
+import { setRepoSwitches } from "../../src/data/control/repos.ts";
 import type { FakeGithub } from "./contract.ts";
 import { send, sha, SIM_APP, SIM_CHECK, SIM_MENTION, type ItemSim, type RepoSim, type SimState, type Write } from "./world.ts";
 
@@ -21,6 +22,10 @@ export type SimGithub = FakeGithub & {
   mergeByHand(item: ItemKey, by: string): Promise<void>;
   close(item: ItemKey, by: string): Promise<void>;
   draft(item: ItemKey, draft: boolean): Promise<void>;
+  /** A person signs in to AutoCraft: writes made as them can run. */
+  signIn(login: string): Promise<void>;
+  /** A maintainer flips the repo's switch for automatic work. */
+  switchRepo(repo: string, on: boolean, by: string): Promise<void>;
   /** The next batch CI of the repo fails. */
   failNextBatch(repo: string): void;
   item(item: ItemKey): ItemSim;
@@ -375,11 +380,11 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       const id = await addComment(it, author, body);
       const text = body.trimStart();
       if (!text.startsWith(SIM_MENTION)) return;
-      state.commanded.add(itemId(k));
+      if (!state.commanded.has(itemId(k))) state.commanded.set(itemId(k), clock.ms());
       await state.core.request(state.db, { actor: { login: author, githubId: githubId(author) }, on: k, items: [], text: text.slice(SIM_MENTION.length).trim(), via: "github", replyTo: id });
     },
     async command(k, login, text, via = "dashboard") {
-      state.commanded.add(itemId(k));
+      if (!state.commanded.has(itemId(k))) state.commanded.set(itemId(k), clock.ms());
       await state.core.request(state.db, { actor: { login, githubId: githubId(login) }, on: k, items: [], text, via });
     },
     async mergeByHand(k, by) {
@@ -395,6 +400,14 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       it.draft = draft;
       await q.run(q.k.updateTable("main.items").set({ is_draft: draft ? 1 : 0, updated_at: now() }).where("repo", "=", k.repo).where("number", "=", k.number));
       await send(state, { item: k, at: now(), key: `draft:${draft}:${state.seq++}`, kind: "draft-changed", draft });
+    },
+    async signIn(login) {
+      await q.run(q.k.insertInto("main.user_tokens").values({ login, github_id: githubId(login), token_enc: "sim", updated_at: now() }).onConflict((oc) => oc.column("login").doUpdateSet({ status: "ok", updated_at: now() })));
+      await send(state, { kind: "signed-in", at: now(), login, keys: [{ kind: "access", ref: refs.login(login) }] });
+    },
+    async switchRepo(repo, on, by) {
+      await setRepoSwitches(state.db, [{ repo, on }], by);
+      await send(state, { kind: "switch-changed", at: now(), repo, keys: [{ kind: "paused", ref: refs.switch(repo) }] });
     },
     failNextBatch(repo) {
       failBatch.add(repo);

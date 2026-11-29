@@ -34,6 +34,8 @@ export type SimReportFull = SimReport & {
   events: number;
   /** Items that had a command and still have no row: the command never reached the core. */
   unapplied: ItemKey[];
+  /** For each item AutoCraft merged: milliseconds from its first command to the merge. */
+  mergeMs: { item: ItemKey; ms: number }[];
 };
 
 export async function report(state: SimState, o: { maxStepMs: number }): Promise<SimReportFull> {
@@ -90,14 +92,19 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
       if (st === "idle" && (r.goal !== null || (liveBy.get(id) ?? 0) > 0 || questions > 0)) v("I5", "idle with a goal, a live task or an open question");
     }
     if ((pushingBy.get(id) ?? 0) > 1) v("I10", `${pushingBy.get(id)} live pushing tasks`);
+    // An item nobody started is idle by design, not stuck.
     const owned = r.goal !== null || state.commanded.has(id);
     const settled = !isOpen || st === "parked" || (st === "waiting" && wait !== null) || (st === "asking" && questions === 1) || (st === "working" && (claimed > 0 || r.merge_started_head !== null));
     if (owned && !settled) stuck.push(it.key);
   }
   const sweepCorrections = lines.filter((l) => l.kind === "sweep" && l.state_before !== l.state_after).length;
   const writes = state.writes.map((w) => ({ ...w }));
+  const mergeMs = writes.flatMap((w) => {
+    const from = w.kind === "merge" && w.item ? state.commanded.get(itemId(w.item)) : undefined;
+    return w.item && from !== undefined ? [{ item: w.item, ms: Date.parse(w.at) - from }] : [];
+  });
   return {
     items, merged: writes.filter((w) => w.kind === "merge").length, stuck, violations, sweepCorrections, maxStepMs: o.maxStepMs,
-    outsideI8: state.outsideI8.map((w) => ({ ...w })), writes, events: state.emitted, unapplied,
+    outsideI8: state.outsideI8.map((w) => ({ ...w })), writes, events: state.emitted, unapplied, mergeMs,
   };
 }

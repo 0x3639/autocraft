@@ -90,8 +90,8 @@ export type SimState = {
   writes: Write[];
   /** Pushes and merges outside invariant I8 (design 2.5), found when they were made. */
   outsideI8: (Write & { why: string })[];
-  /** Comments that carried a command: their items are expected to have a row. */
-  commanded: Set<ItemId>;
+  /** When each item first got a command: it is expected to have a row from then on. */
+  commanded: Map<ItemId, number>;
   seq: number;
   emitted: number;
 };
@@ -131,7 +131,7 @@ export type SimOptions = {
 export function simWorld(db: Db, start: string, o: SimOptions = {}): Sim {
   const state: SimState = {
     db, q: queryDb(db), clock: simClock(start), core: o.core ?? realCore,
-    repos: new Map(), items: new Map(), writes: [], outsideI8: [], commanded: new Set(), seq: 0, emitted: 0,
+    repos: new Map(), items: new Map(), writes: [], outsideI8: [], commanded: new Map(), seq: 0, emitted: 0,
   };
   const pods = fakePods(state);
   const runners = fakeRunners(state, pods);

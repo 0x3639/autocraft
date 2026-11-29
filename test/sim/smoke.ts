@@ -18,10 +18,10 @@ export const SMOKE_EXPECT: { name: string; state: State; wait?: WaitKind }[] = [
   { name: "merge, conflicting: conflict task merges the default branch", state: "merged" },
   { name: "review: the recommendation asks, the answer yes merges", state: "merged" },
   { name: "merge, then hold", state: "parked" },
-  { name: "issue: implement and merge, its PR merges", state: "closed" },
+  { name: "issue: implement and merge, its PR (an 11th item) merges and closes it", state: "closed" },
   { name: "merge, the approver's runner offline, back later", state: "merged" },
   { name: "merge, transient CI failure: rerun, then green", state: "merged" },
-  { name: "merge, a workspace failure on the first try: backoff, then pushed", state: "merged" },
+  { name: "review and merge, a blocking finding, a workspace failure on the next pod start: backoff, the fix, then merged", state: "merged" },
 ];
 
 /** The 10-item smoke scenario: T1.13 runs it against stubs, T2.7 on real wiring. */
@@ -48,8 +48,6 @@ export function smokeScenario(): Scenario {
         await w.github.mergeable(items[3]!, "conflicting");
         // 9: a time-out on the first CI run.
         await w.github.checks(items[8]!, { state: "red", transient: true, durationMs: 5 * MIN });
-        // 10: the first workspace start fails.
-        w.pods.fail("workspace", "workspace", 1);
         w.runners.script(items[9]!, "review", [{ outcome: "replied", summary: "One blocking finding.", findings: [{ title: "Off-by-one in the parser", detail: "The loop skips the last byte.", blocking: true, file: "src/lib.rs", line: 12 }], accepted: true }]);
       } },
       { atMs: 1 * MIN, act: say(0, mira, "merge") },
@@ -62,7 +60,8 @@ export function smokeScenario(): Scenario {
       { atMs: 4 * MIN, act: say(6, mira, "implement and merge") },
       { atMs: 5 * MIN, act: async (w) => { await w.runners.disconnect(tomas); await say(7, tomas, "review and merge")(w); } },
       { atMs: 5 * MIN, act: say(8, mira, "merge") },
-      { atMs: 5 * MIN, act: say(9, mira, "review and merge") },
+      // 10: the next workspace start fails.
+      { atMs: 5 * MIN, act: async (w) => { w.pods.fail("workspace", "workspace", 1); await say(9, mira, "review and merge")(w); } },
       // 5: the review's recommendation is asked by now; a yes runs it.
       { atMs: 60 * MIN, act: say(4, mira, "yes") },
       // 8: the approver's runner comes back.
