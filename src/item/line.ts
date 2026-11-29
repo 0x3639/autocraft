@@ -176,10 +176,6 @@ function waitText(wait: Wait): string {
         case "log": return t("Waiting for GitHub to provide the CI log; ends when it is readable.");
         case "changes-requested": return t("{reviewer} requested changes; ends when they approve or dismiss the review.", { reviewer: d.reviewer ?? t("A reviewer") });
         case "mirror": return t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives.");
-        case "ci-silent": {
-          const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
-          return t("CI never started at {head}{reason}; ends when a check reports or the head changes.", { head: d.head ? short(d.head) : t("the head"), reason });
-        }
         case "upstream": {
           const other = d.item ? itemName(d.item) : refTail(wait.ref);
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
@@ -242,6 +238,7 @@ function cannotWhy(rule: string | null): string {
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
     case "cannot-push": return t("AutoCraft cannot push to the PR's branch");
+    case "ci-silent": return t("No check ran at this head");
     default: return t("Only a person can do the next step");
   }
 }

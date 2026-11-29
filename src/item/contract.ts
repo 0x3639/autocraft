@@ -136,11 +136,7 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
  * and `reason` the last reading; the registered poll re-reads it.
  */
-/**
- * `what: "ci-silent"`: no check reported at `head` within its bound, after the one restart of its workflow runs or with no run
- * to restart; health lists it, and a check that reports or a new head ends it.
- */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "ci-silent"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line" }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
@@ -222,7 +218,8 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * three from the merge facts.
  */
 /** `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a workflow file). */
-export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push";
+/** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
+export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "ci-silent";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
