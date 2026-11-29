@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
 import { COLUMN_TYPE, ENDED, IMPL_COLS, columnsOf, json, ofRow, type ImplRow } from "./rows.ts";
-import { COMMAND_TEXT_MAX } from "../../workflow/types.ts";
+import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
 import { reviseCopy, type AttemptGuidance, type AttemptStep, type Implementation, type ImplementationState, type RefKey, type RetryRound, type ReviseRound, type StartAttempt } from "./types.ts";
 
 const now = () => new Date().toISOString();
