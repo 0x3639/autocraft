@@ -45,7 +45,7 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   const taskShapes: ItemTaskShape[] = tasks.map((t, i) => ({
     id: t.id, kind: t.kind, scope: t.scope, pushes: t.pushes, state: t.state, outcome: t.outcome, requestedBy: t.requestedBy?.login ?? null, createdAt: t.createdAt,
     endedAt: t.endedAt, tries: t.tries, infraFailures: t.infraFailures, notBefore: t.notBefore,
-    summary: staff ? t.result?.summary ?? null : null, instruction: staff ? t.instruction : null,
+    summary: staff ? t.result?.summary ?? null : null, instruction: staff ? t.instruction : null, conflicts: staff ? t.result?.conflicts ?? [] : [],
     runs: (runs[i] ?? []).map((run): ItemRunShape => ({
       id: run.id, try: run.try, runner: run.runner?.login ?? null, claimedAt: run.claimedAt, endedAt: run.endedAt, end: run.end?.end ?? null,
       outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost,

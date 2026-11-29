@@ -68,7 +68,16 @@ export function ItemBody({ repo, number, panel }: { repo: string; number: number
         <section aria-labelledby="tasks-h">
           <h2 id="tasks-h" className="mb-1 text-sm font-semibold">{t("Tasks")}</h2>
           <ul className="flex flex-col gap-1 text-sm">
-            {d.tasks.map((k) => <li key={k.id}>{k.kind}{k.scope ? ` (${k.scope})` : ""}: {k.state}{k.outcome ? `, ${k.outcome}` : ""}{k.runs.length > 1 ? `, ${k.runs.length} tries` : ""}</li>)}
+            {d.tasks.map((k) => (
+              <li key={k.id}>
+                {k.kind}{k.scope ? ` (${k.scope})` : ""}: {k.state}{k.outcome ? `, ${k.outcome}` : ""}{k.runs.length > 1 ? `, ${k.runs.length} tries` : ""}
+                {k.conflicts.length > 0 && (
+                  <ul aria-label={t("Goes against what maintainers said")} className="ml-4 list-disc">
+                    {k.conflicts.map((c, i) => <li key={i} className="break-words">{c.reason}<span className="block text-ink/70">{t("Goes against: {statement}", { statement: c.statement })}</span></li>)}
+                  </ul>
+                )}
+              </li>
+            ))}
           </ul>
         </section>
       )}

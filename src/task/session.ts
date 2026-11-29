@@ -6,7 +6,14 @@
 import type { Db } from "../db/index.ts";
 import type { ItemKey, Part, Question } from "../item/contract.ts";
 import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
-import { loadComments, loadItems, refKey } from "../data/mirror/index.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { loadComments, loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
+import { loginsWithRole } from "../data/access/index.ts";
+import { ownLoginTest } from "../github/identity.ts";
+import { referenceDir } from "../reference.ts";
+import { repoDocsFor } from "../sandbox/repo-docs.ts";
+import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadTask, noteRun, sessionsOf, updateSession,
 } from "../data/task/index.ts";
@@ -28,16 +35,17 @@ import { cachedDiff, gh, ghDiff } from "./review/diff.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import {
   GATE_REFUSALS_MAX, HARNESS_KINDS, OUTCOMES,
-  type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type KindModule, type RunEnd, type SessionForm, type SessionInput,
-  type SessionReport, type Task, type TaskRun, type TaskState,
+  type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type RunEnd, type SessionForm, type SessionInput,
+  type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
 import { taskPromptId } from "./kinds/prompt-text.ts";
-import { slugOf } from "../owners.ts";
+import { ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
-import { ciLogPath, PR_DIFF_PATH, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
+import { REFERENCE_SERVER } from "../remote/bundle.ts";
+import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 
 /** Turns one try sends at most, whatever they are (the task, report requests, gate follow-ups); past it the try fails. */
 export const TRY_TURNS_MAX = 8;
@@ -56,6 +64,8 @@ const SHA = /^[0-9a-f]{40}$/;
 export type TurnRequest = {
   db: Db; session: ItemSession; task: Task; run: TaskRun; workspace: WorkspaceRef;
   prompt: string; resume: string | null; readOnly: boolean; adopt?: string; queued?: (callId: string) => Promise<void>;
+  /** The call gets the repo's reference documentation tools. */
+  reference?: boolean;
 };
 /** Where a run's last call is: `open` (queued, leased, or answered and unread), `read` (its reply was read), or `ended` (failed or gone). */
 export type EarlierCall = "open" | "read" | "ended";
@@ -64,7 +74,14 @@ export type TurnReply = { callId: string; report: SessionReport | null; error?: 
 
 /** The item's own facts a session's inputs come from; each has a real default, and the simulator and tests replace them. */
 export type InputDeps = {
+  /** The title, body and discussion (src/task/review/discussion.ts): a pull request's read live with its review threads, an issue's from the mirror. */
   item(db: Db, item: ItemKey): Promise<SessionInput["item"]>;
+  /** The item's start and merge approval, from its row. */
+  standing(db: Db, item: ItemKey): Promise<ItemStanding | null>;
+  /** The default branch's maintainer documents (AGENTS.md as AGENTS.txt, ROADMAP.md) that exist; none when they cannot be read. */
+  repoDocs(db: Db, repo: string): Promise<{ name: string; text: string }[]>;
+  /** Whether the repo has private reference documentation, whose tools a review's calls get. */
+  reference(repo: string): boolean;
   parts(db: Db, item: ItemKey): Promise<Part[]>;
   question(db: Db, item: ItemKey): Promise<Question | null>;
   /** Whether the item is a pull request, as the mirror has it: only a PR has a diff to place. */
@@ -177,16 +194,40 @@ const ghText = async (args: string[]): Promise<string> => {
   return r.out;
 };
 
+/** The pull request's discussion read live with DISCUSSION_QUERY; a failed read is infra (layer github), so nobody's words are lost silently. */
+async function livePr(repo: string, number: number): Promise<LivePr> {
+  const r = await gh(["api", "graphql", "-f", `query=${DISCUSSION_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${repo}`, "-F", `number=${number}`]);
+  if (r.code !== 0) throw new InfraError("github", `the discussion of ${repo}#${number} could not be read: ${r.err.trim().split("\n")[0] || `gh exited ${r.code}`}`);
+  const pr = (JSON.parse(r.out) as { data?: { repository?: { pullRequest?: LivePr | null } | null } }).data?.repository?.pullRequest;
+  if (!pr) throw new InfraError("github", `the discussion of ${repo}#${number} was not returned`);
+  return pr;
+}
+
 export const inputDeps: InputDeps = {
   async item(db, item) {
     const k = refKey(item.repo, item.number);
     const row = (await loadItems(db, [{ repo: item.repo, number: item.number }], "text")).get(k);
-    const comments = (await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [];
-    return {
-      title: row?.title ?? "", body: row?.body ?? "",
-      comments: comments.map((c) => ({ author: c.author ?? "", at: c.created_at ?? "", body: c.body ?? "" })),
-    };
+    const [own, staff] = await Promise.all([ownLoginTest(db, item.repo), loginsWithRole(db, ["operator", "maintainer"])]);
+    const w: Writers = { own, itemAuthor: row?.author ?? null, staff: new Set(staff.map((l) => l.toLowerCase())) };
+    const entries = row?.kind === "pr" ? liveEntries(await livePr(item.repo, item.number), w)
+      : mirrorEntries(((await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [])
+        .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
+    return { title: row?.title ?? "", body: row?.body ?? "", comments: fitDiscussion(entries) };
   },
+  async standing(db, item) {
+    const row = await loadItemRow(db, item);
+    return row ? { goal: row.goal, started: row.started, approved: row.approved } : null;
+  },
+  async repoDocs(db, repo) {
+    const branch = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
+    if (!branch) return [];
+    const dir = await repoDocsFor(repo, branch);
+    if (!dir) return [];
+    return REPO_DOC_NAMES.flatMap((name) => {
+      try { return [{ name, text: readFileSync(join(dir, name), "utf8") }]; } catch { return []; }
+    });
+  },
+  reference: (repo) => referenceDir(repo) !== undefined,
   parts: async (db, item) => (await loadItemRow(db, item))?.parts ?? [],
   question: (db, item) => openQuestion(db, item),
   isPr: async (db, item) => (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number))?.kind === "pr",
@@ -243,20 +284,31 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const context = o.kind?.context ? await o.kind.context(db, task) : null;
   const ownDiff = context !== null && context.diff !== undefined;
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && task.scope !== "issue" && await d.isPr(db, task.item);
-  const [item, parts, question, diff, logs, ownerStatements, earlier] = await Promise.all([
+  const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs] = await Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? d.prDiff(db, task) : Promise.resolve(null),
-    d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run),
+    d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
+    d.repoDocs(db, task.item.repo),
   ]);
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);
+  files.push(...docFiles(docs));
   const input: SessionInput = {
     task, item, diff, ciLogs: logs.map((l, i) => ({ check: l.check, path: files[i]!.path })), instruction: task.instruction ?? "",
-    parts, ownerStatements, earlier, question, context,
+    parts, ownerStatements, earlier, question, context, standing, reference: task.kind === "review" && d.reference(task.item.repo),
   };
   return { input, files };
 }
+
+/**
+ * The default branch's maintainer documents as input files at REPO_DOCS_DIR, never the item's own copy: the pod runs the item's
+ * code, so a pull request cannot rewrite the rules its session follows.
+ */
+export const docFiles = (docs: { name: string; text: string }[]): InputFile[] =>
+  docs.filter((x) => (REPO_DOC_NAMES as readonly string[]).includes(x.name)).map((x) => ({ path: `${REPO_DOCS_DIR}/${x.name}`, text: x.text }));
+/** Whether an input file is one of the maintainer documents, which are written again before every later turn of a try. */
+const isDocFile = (f: InputFile): boolean => f.path.startsWith(`${REPO_DOCS_DIR}/`);
 
 // ---- the run ----------------------------------------------------------------------------------------------------------
 
@@ -376,7 +428,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       // The tree is the one the workspace was seeded at for this try, whatever the default branch did since.
       const seed = { at: kind.seed(task).at, ref: ws.head };
       const quiet = task.pushes && await d.quiet(db, task.item);
-      return await turns(db, { task, run, kind, session, ws, seed, prompt: "", first: cut.go.first, quiet, deps, w, gateOf, record, now, stopIfEnded });
+      const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
+      return await turns(db, { task, run, kind, session, ws, seed, prompt: "", first: cut.go.first, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
     }
     const seed = await seedOf(db, task, kind, d);
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
@@ -389,7 +442,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // The kind's prompt renders its active revision and the repo's guidance from the revisions as they are now.
     await ensurePrompts(db);
     const prompt = [kind.prompt(input), dependencyNote(ws.dependencies)].filter((x) => x !== null).join("\n\n");
-    return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded });
+    return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
     // A stop withdraws the run's calls and ends a read-only workspace, which the layers raise as their failure: it is the stop.
@@ -444,7 +497,15 @@ type TurnsCtx = {
   task: Task; run: TaskRun; kind: KindModule; session: ItemSession; ws: WorkspaceRef; seed: Seed & { ref: string }; prompt: string; quiet: boolean; first?: First;
   deps: SessionDeps; w: WorkspaceDeps; gateOf: (db: Db, i: GateInput) => Promise<GateResult>;
   record: (db: Db, runId: number, r: GateRecord) => Promise<void>; now: () => string; stopIfEnded: () => Promise<void>;
+  /** The try's inputs, and the maintainer documents among its files, written again before every later turn. */
+  input: SessionInput; docs: InputFile[];
 };
+
+/** Asked of a session whose report would post text the lint refused: every problem, then the whole report again. */
+export function lintMessage(problems: TextProblem[]): string {
+  const lines = problems.map((p) => `- ${p.field}: ${p.message}`);
+  return `AutoCraft posts parts of your report, and these texts cannot be posted as they are:\n${lines.join("\n")}\n\nDo not use tools. Reply with the whole JSON report again, with those texts rewritten in your own words and nothing else changed.`;
+}
 
 async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   const { task, run, kind, session, ws } = c;
@@ -454,28 +515,40 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   const ask = c.first && "ask" in c.first ? c.first.ask : null;
   let adopt = c.first && "adopt" in c.first ? c.first.adopt : undefined;
   let resume = ask ?? (readOnly ? null : session.lastCallId);
-  let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0;
+  let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
   const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
   for (;;) {
     if (n >= TRY_TURNS_MAX) return failed(`the turn limit (${TRY_TURNS_MAX}) was reached`);
     await c.stopIfEnded();
-    const r = await c.deps.turn({ db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }) });
+    // The item's code runs in the pod between turns and could rewrite the maintainers' documents, so they are written again.
+    if (n > 0 && c.docs.length) await c.w.placeInputs(db, ws, c.input, c.docs);
+    const r = await c.deps.turn({ db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }) });
     adopt = undefined;
     n++;
     await updateSession(db, session.id, { lastCallId: r.callId, addTurns: 1, addCost: r.cost });
     session.lastCallId = r.callId;
     await noteRun(db, run.id, { callId: r.callId, addTurns: 1, addCost: r.cost });
     resume = r.callId;
-    const report = r.report;
+    let report = r.report;
     if (!report) {
       if (reportAsks++ >= 1) return failed(`the session's reply was not the report: ${r.error ?? "unreadable"}`);
       prompt = REPORT_MESSAGE;
       continue;
     }
-    if (report.outcome !== "pushed") return withModel(kind.end(task, report), r.model);
+    if (kind.lint && report.outcome !== "failed") {
+      const stage = lintAsks ? "fix" : "first";
+      const problems = await kind.lint(db, task, report, { stage, statements: c.input.ownerStatements, login: run.runner?.login ?? null });
+      if (problems.length && !lintAsks++) {
+        prompt = lintMessage(problems);
+        continue;
+      }
+      // What the fix turn did not clear is not posted.
+      if (problems.length && kind.strip) report = kind.strip(report, problems);
+    }
+    if (report.outcome !== "pushed") return withModel(kind.end(task, report, c.input), r.model);
     if (readOnly) return failed("a read-only task reported a push");
     // The kind decides whether the report is a push before anything is pushed: an end it gives otherwise is returned as it is.
-    const end = withModel(kind.end(task, report), r.model);
+    const end = withModel(kind.end(task, report, c.input), r.model);
     if (end.end !== "outcome" || end.outcome !== "pushed") return end;
 
     const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, report));
@@ -590,6 +663,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     timeoutSeconds: TURN_CALL.timeoutSeconds, maxTurns: TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
     servers: [ITEM_SERVER], keepSession: true, forLogin: login, boundSlot: !own, maxAttempts: 2,
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
+    ...(o.reference && { servers: [ITEM_SERVER, REFERENCE_SERVER], referenceRepo: o.task.item.repo }),
   }));
   // A cancel between the try's last check and this queue did not see the call: it is withdrawn here, and the try stops.
   const checked = async (id: number): Promise<number> => {

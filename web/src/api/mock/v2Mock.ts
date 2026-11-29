@@ -21,7 +21,13 @@ const rows: ItemsRow[] = [
 const counts = Object.fromEntries(LABELS.map((l) => [l, rows.filter((r) => r.label === l).length])) as Record<ViewLabel, number>;
 
 const detail = (r: ItemsRow): ItemResponse => ({
-  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, tasks: [], questions: [], canAct: true,
+  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, questions: [], canAct: true,
+  tasks: r.kind === "pr" ? [{
+    id: 3, kind: "review", scope: "full", pushes: false, state: "done", outcome: "replied", requestedBy: "mira", createdAt: "2026-11-29T01:00:00Z", endedAt: "2026-11-29T01:18:00Z",
+    tries: 1, infraFailures: 0, notBefore: null, summary: "The reader drops the last byte of a chunk.", instruction: null,
+    conflicts: [{ statement: "photocraft (2026-11-12): Keep the PNG reader streaming; no whole-file buffers.", reason: "The fix reads the whole chunk into memory before checking its length." }],
+    runs: [],
+  }] : [],
   history: [
     { at: "2026-11-29T01:00:00Z", kind: "started" as never, actor: "mira", line: "mira started it: review and merge" },
     { at: "2026-11-29T01:20:00Z", kind: "asked" as never, actor: null, line: "AutoCraft asked: fix the parser, then merge it?" },

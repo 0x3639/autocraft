@@ -2,7 +2,7 @@
 // blocking ones of an item approved for merge are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { REVIEW_SCOPES, type FailedEnd, type Finding, type KindModule, type ReviewScope, type RunEnd, type SessionReport, type Task, type TaskResult } from "../contract.ts";
+import { REVIEW_SCOPES, type FailedEnd, type Finding, type KindModule, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
@@ -11,6 +11,7 @@ import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
 import { reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext } from "../review/context.ts";
+import { lintReview, stripReview } from "../review/lint.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
@@ -36,6 +37,27 @@ export function findingsOf(v: unknown): Finding[] {
     const file = text(o.file, 300).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
     out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking: o.blocking === true, ...(file && { file }), ...(file && line && { line }) });
+  }
+  return out;
+}
+
+export const CONFLICT_REASON_CHARS = 300;
+
+/**
+ * The owner statements a report says the change goes against: entries naming a statement the prompt listed (by its number, from
+ * 1), one per statement, each with a reason. Anything else is left out.
+ */
+export function conflictsOf(v: unknown, statements: readonly string[]): StatementConflict[] {
+  if (!Array.isArray(v)) return [];
+  const seen = new Set<number>(), out: StatementConflict[] = [];
+  for (const x of v) {
+    const o = x as Record<string, unknown> | null;
+    const n = o && typeof o === "object" ? o.statement : undefined;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > statements.length || seen.has(n)) continue;
+    const reason = text(o!.reason, CONFLICT_REASON_CHARS);
+    if (!reason) continue;
+    seen.add(n);
+    out.push({ statement: statements[n - 1]!, reason });
   }
   return out;
 }
@@ -132,7 +154,7 @@ export function reviewPost(task: Task, r: TaskResult): string {
  * nothing has replied; for a delta review, unless it says otherwise, the commits are accepted). A delta review that does not
  * say whether the commits are accepted, or a decision without a readable question, fails the try.
  */
-export function reviewEnd(task: Task, report: SessionReport): RunEnd {
+export function reviewEnd(task: Task, report: SessionReport, input?: SessionInput): RunEnd {
   const scope = scopeOf(task);
   const repo = task.item.repo;
   const raw = report as SessionReport & Record<string, unknown>;
@@ -141,7 +163,8 @@ export function reviewEnd(task: Task, report: SessionReport): RunEnd {
   if (report.outcome === "pushed") return failed("a review reported a push");
   const findings = scope === "issue" ? [] : findingsOf(raw.findings);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
-  const result: TaskResult = { summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }) };
+  const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
+  const result: TaskResult = { summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }) };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo);
     if (rec) result.recommendation = rec;
@@ -167,4 +190,6 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   end: reviewEnd,
   beforeRun: reviewBeforeRun,
   context: reviewContext,
+  lint: (db, task, report, o) => lintReview(db, task, report, o),
+  strip: stripReview,
 };
