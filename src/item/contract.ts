@@ -96,7 +96,7 @@ export type WaitRefs = {
   item: ItemId | `batch:${number}`;
   access: `login:${string}`;
   paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}`;
-  backoff: `task:${number}`;
+  backoff: `task:${number}` | `item:${ItemId}`;
   infra: InfraLayer;
 };
 /** The re-check key of one wait kind: emitters and waiters share this one checked form. */
@@ -148,7 +148,10 @@ export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "c
 export type PausedWait =
   | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
   | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}`>; until?: never });
-export type BackoffWait = WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer }> & { until: string };
+/** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
+export type BackoffWait =
+  | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer }> & { ref: `task:${number}`; until: string })
+  | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string });
 export type InfraWait = WaitBase<"infra", { layer: InfraLayer; taskId?: number; error?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
 
@@ -274,8 +277,12 @@ export type MergeQueued = { head: string; mode: "direct" | "batch"; at: string }
  */
 export type MergeStarted = { head: string; at: string; call: MergeCall };
 
-/** The last merge call the mechanics refused (MergeEvent `refused`), as next() reads it (design 3.6). */
-export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean };
+/**
+ * The last merge call the mechanics refused (MergeEvent `refused`), as next() reads it (design 3.6). `retryAt`: the merge is tried
+ * again then, whatever else happens (a refusal from GitHub or the network, or one that says nothing yet); `stale`: the PR is behind
+ * a default branch that requires up-to-date branches, or its CI ran on an older default branch, so it goes to the next batch.
+ */
+export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean };
 
 export type ItemRow = {
   item: ItemKey;
@@ -488,7 +495,12 @@ export type MergeFacts = {
    */
   inFlight: { head: string; since: string } | null;
   /** `ItemRow.mergeRefused` at the current head. A missing-token refusal counts only while the approver has not signed in since. */
-  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean } | null;
+  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean } | null;
+  /**
+   * GitHub kept reporting the mergeable state as unknown at this head, and the REST read that asks it to compute the state
+   * answered nothing either (src/item/ci-poll.ts): the branch is updated once, then the PR waits `github` for the state. Absent: false.
+   */
+  mergeableStuck?: boolean;
   /** From the access tables: the person the merge runs as still has write access; true when it runs as the app. */
   approverCanWrite: boolean;
   /** From the token store: a token for the person the merge runs as; true when it runs as the app. */

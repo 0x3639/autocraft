@@ -14,6 +14,7 @@
 // is rebuilt on the new head. Every rebuild also takes the PRs a new batch would take now, and a batch whose CI
 // started less than TOPUP_WINDOW_MS ago is rebuilt once to take those that became eligible since. Every GitHub write
 // goes through `exec` / `run`.
+import { freeMergeRoom, holdMergeRoom, mergeDayLeft } from "./day-limit.ts";
 import { ownPrSelect } from "../github/adopt.ts";
 import { standsLive, type RefreshDeps } from "../remote/standing.ts";
 import { mkdirSync } from "node:fs";
@@ -988,7 +989,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     // A batch on the default branch that the branch moved past never merges where branches must be up to date: it is rebuilt (or waits)
     // as soon as GitHub reports it behind, not after its CI ends.
     if (ch.merge_state === "BEHIND" && (b.below_id ?? null) === null) return behindBatch(b, members);
-    const today = await dayLeft();
+    const today = Math.min(await dayLeft(), await mergeDayLeft(db, d.now()));
     if (members.length > today) { log(`  ${b.branch}: ${members.length} PRs exceed the ${Math.max(today, 0)} left of the daily limit; waits`); s.waiting.push(b.branch); return; }
     // CI still running (neither red nor green): the PRs that became eligible since it started may join, once.
     if (ci !== "success" && await topUp(b)) return;
@@ -1081,8 +1082,10 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
         s.waiting.push(b.branch);
         return;
       }
-      // Other repos' merge jobs land under the same daily limit meanwhile: read it again right before the merge.
-      if (members.length > await dayLeft()) { log(`  ${b.branch}: the daily merge limit has no room left for its ${members.length} PRs; waits`); s.waiting.push(b.branch); return; }
+      // Other repos' passes merge under the same daily limit meanwhile: its room is held for the members right before the merge call,
+      // and given back once the call ended (src/merge/day-limit.ts).
+      if (!(await holdMergeRoom(db, members.length, d.now()))) { log(`  ${b.branch}: the daily merge limit has no room left for its ${members.length} PRs; waits`); s.waiting.push(b.branch); return; }
+      leases.push(async () => freeMergeRoom(members.length));
       let after: Awaited<ReturnType<typeof refreshChecks>>[number] | undefined;
       // Every member must still hold at its batched head, and the batch PR at the batch tip.
       const g = await source.batchGrant({ number: b.pr_number!, head: b.commit_sha }, members.map((m) => ({ number: m.number, head: m.head_oid })), liveRead);

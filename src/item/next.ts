@@ -216,20 +216,39 @@ export function nextPr(f: PrFacts): Next {
     return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: "The approver lost write access" };
   }
   if (f.merge.humanRule) {
-    return { type: "ask", ask: cannotAsk(f, f.merge.humanRule, humanRuleText(f.merge.humanRule, f.merge.refused?.reason), []), why: `A rule only a person can satisfy: ${f.merge.humanRule}` };
+    // A yes on a refusal only a person can clear says it is cleared: the merge is tried again (reduce.ts answer).
+    const again: Command[] = f.merge.humanRule === "human-review" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];
+    return { type: "ask", ask: cannotAsk(f, f.merge.humanRule, humanRuleText(f.merge.humanRule, f.merge.refused?.reason), again), why: `A rule only a person can satisfy: ${f.merge.humanRule}` };
   }
   const paused = f.paused.merge;
   if (paused) return wait(pausedWait(f, paused), [], `Merging is paused by ${paused.ref}`);
-  // 19
+  // 19. A merge refused because the PR is behind a default branch that must be up to date, or because its CI ran on an older
+  // default branch, goes to the next batch at once: the live read outran the mirror's default-branch head the freshness rule reads.
   const batch = f.merge.batch;
-  if (ci.fresh === "unknown" && !batch) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
-  if (ci.fresh === false || batch) {
-    return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why: batch ? `In batch ${batch.id}` : "CI is green and stale: the next batch" };
-  }
-  // 20
   const refused = f.merge.refused;
-  if (refused && !refused.missingToken) return githubWait(f, { what: "refused", subject: "merge", reason: refused.reason }, `GitHub refused the merge: ${refused.reason}`);
-  if (f.merge.mergeable !== "mergeable") return githubWait(f, { what: "mergeable" }, "GitHub does not yet say mergeable");
+  const staleNow = !!refused?.stale;
+  if (ci.fresh === "unknown" && !batch && !staleNow) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
+  if (ci.fresh === false || batch || staleNow) {
+    const why = batch ? `In batch ${batch.id}` : staleNow ? `The merge was refused (${refused!.reason}): the next batch` : "CI is green and stale: the next batch";
+    return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
+  }
+  // 20. A refusal with a time (GitHub or the network failed, or the reason says nothing yet) is tried again then; any other
+  // waits for the event that clears it.
+  if (refused && !refused.missingToken) {
+    if (refused.retryAt === undefined) return githubWait(f, { what: "refused", subject: "merge", reason: refused.reason }, `GitHub refused the merge: ${refused.reason}`);
+    if (f.now < refused.retryAt) {
+      const ref = refs.item(f.item);
+      return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: refused.retryAt, detail: { merge: refused.reason } }, [], `The merge is tried again at ${refused.retryAt}: ${refused.reason}`);
+    }
+  }
+  if (f.merge.mergeable !== "mergeable") {
+    // GitHub did not compute the state when asked (src/merge/mergeable.ts): an update of the branch gives it a new head to compute, once.
+    if (f.merge.mergeableStuck && f.merge.mergeable === "unknown") {
+      if (workTries(f.tries.update) === 0) return start(f, "update", null, {}, "GitHub did not compute the mergeable state when asked: the branch is updated for a new head");
+      return githubWait(f, { what: "mergeable", reason: "GitHub did not compute it when asked, nor after the branch update" }, "GitHub still does not say mergeable");
+    }
+    return githubWait(f, { what: "mergeable" }, "GitHub does not yet say mergeable");
+  }
   // 21
   if (as && (!f.merge.approverToken || refused?.missingToken)) {
     const ref = refs.login(as);
@@ -530,7 +549,8 @@ function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: C
 }
 
 function humanRuleText(rule: CannotRule, reason: string | undefined): string {
-  if (rule === "human-review") return "The repo requires a review by a person. Review it on GitHub; AutoCraft merges when it is approved.";
+  // `human-review` is any refusal only a person can clear; the review wording only where the reason is a required review.
+  if (rule === "human-review" && (!reason || /\breview/i.test(reason))) return "The repo requires a review by a person. Review it on GitHub; AutoCraft merges when it is approved.";
   return `GitHub refuses the merge for a rule only a person can satisfy${reason ? `: ${reason}` : ""}.`;
 }
 

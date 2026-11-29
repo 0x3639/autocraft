@@ -7,6 +7,7 @@ import type { Querier } from "../mirror.ts";
 import { CHECKS_PER_QUERY, refreshChecks, type Overall } from "../github/pr-checks.ts";
 import { ciReadRows, type CiReadRow } from "../data/item/index.ts";
 import { emit } from "./events.ts";
+import { noteUnknown, requestUnknown, restMergeable, type RestRead } from "../merge/mergeable.ts";
 import type { ItemEvent } from "./contract.ts";
 
 /** Least time between two reads of a PR's checks that only poll (CORE_TIMERS "CI read" in src/stages/registry.ts). */
@@ -73,9 +74,11 @@ export type CiReadPass = { repo: string; read: number; error?: string };
 
 /**
  * Reads the checks of the PRs due, one repo at a time; a repo whose read fails is reported in its pass and the others go on.
- * `querier` is called only when a PR is due.
+ * `querier` is called only when a PR is due. A PR whose mergeable state stayed unknown for READS_BEFORE_REQUEST reads is
+ * requested once per head through `rest` (src/merge/mergeable.ts; null: never): an answer is read back with its checks, and no
+ * answer marks it stuck and emits `mergeable-changed` (unknown), so next() takes it up.
  */
-export async function readCi(db: Db, querier: () => Querier, now: string, log: (line: string) => void = () => {}): Promise<CiReadPass[]> {
+export async function readCi(db: Db, querier: () => Querier, now: string, log: (line: string) => void = () => {}, rest: RestRead | null = restMergeable): Promise<CiReadPass[]> {
   const due = await ciReadDue(db, now);
   if (!due.size) return [];
   const q = querier();
@@ -84,6 +87,17 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
     try {
       const read = await refreshChecks(db, q, repo, rows.map((r) => r.number), log);
       await emitMergeable(db, rows, read);
+      const due = await noteUnknown(db, repo, read, now);
+      if (rest && due.length) {
+        const asked = await requestUnknown(db, repo, due, rest, log);
+        if (asked.answered.length) {
+          const again = await refreshChecks(db, q, repo, asked.answered, log);
+          await emitMergeable(db, rows, again);
+          await noteUnknown(db, repo, again, now);
+        }
+        const at = new Date().toISOString();
+        if (asked.stuck.length) await emit(db, ...asked.stuck.map((s): ItemEvent => ({ item: { repo, number: s.number }, at, key: `mergeable-stuck:${s.head}`, kind: "mergeable-changed", mergeable: "unknown" })));
+      }
       out.push({ repo, read: read.length });
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
