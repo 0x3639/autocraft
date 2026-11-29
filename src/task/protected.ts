@@ -74,3 +74,8 @@ export async function buildScriptsAt(git: TreeReader, sha: string): Promise<Buil
   }
   return buildScripts(files, (p) => text.get(p) ?? null);
 }
+
+/** Licence, copyright, notice and ownership files (`LICENSE-MIT`, `COPYING.LESSER`, `NOTICE`, `AUTHORS`, `CODEOWNERS`): no automated change edits them. */
+const LICENCE_OR_OWNERSHIP = /^(licen[cs]e|copying|copyright|notice|patents|authors|contributors|maintainers|owners|codeowners)([-._][^/]*)?$/i;
+
+export const isLicenceOrOwnership = (path: string): boolean => LICENCE_OR_OWNERSHIP.test(path.split("/").pop() ?? "");
