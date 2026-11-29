@@ -16,6 +16,7 @@ import { applyProposals, AUTOPILOT_USER, failureDelayMs, isEnabled, KEY_ENABLED,
 import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
+import { wakeWaiters } from "../data/build/ended.ts";
 import { loadStaleTasks } from "../data/build/index.ts";
 import { freshConfig } from "../data/control/index.ts";
 import { pruneBench } from "../nightly/index.ts";
@@ -260,6 +261,8 @@ export class Runner {
     if (this.stopping) return;
     try {
       const lost = await reapLost(this.db, read.at, wave?.staleTasks);
+      // A build task another process ended has no NOTIFY on SQLite: the gate's waiters read their tasks again each tick.
+      wakeWaiters();
       if (lost) {
         read.stale = true;
         this.o.log(`${lost} build tasks lost their worker`);
