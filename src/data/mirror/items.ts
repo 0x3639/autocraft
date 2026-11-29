@@ -23,6 +23,14 @@ export async function loadItems<P extends ItemPreset>(db: Db, keys: KeySource, p
   return out;
 }
 
+/** The open pull requests of `repo` whose head branch is `branch`, newest first. */
+export async function openPrsOnBranch(db: Db, repo: string, branch: string): Promise<number[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("items as i").select("i.number").where("i.repo", "=", repo).where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where("i.head_ref", "=", branch)
+    .orderBy("i.number", "desc"));
+  return rows.map((r) => Number(r.number));
+}
+
 /** The conditions of a filter on the items table aliased `i`. */
 function conditions(db: Db, eb: kx.AnyEb, f: ItemFilter): Expression<SqlBool>[] {
   const c: Expression<SqlBool>[] = [];

@@ -355,6 +355,12 @@ export type CiFacts = {
   rerunsAtHead: number;
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
+  /**
+   * The failures came in with the default branch (design 4.3): none is in the default branch's set at its current head, which is
+   * green, and every one is in the set of an earlier red default-branch head, this sha. The branch took in a red default branch
+   * (or its CI tested one), so merging the current default branch clears them. Absent otherwise.
+   */
+  fromDefault?: string;
   /** Fresh by src/merge/fresh.ts; `unknown` while it cannot be read. */
   fresh: boolean | "unknown";
   /** Fork runs wait for approval at this head. */
