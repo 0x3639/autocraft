@@ -22,7 +22,7 @@
 // opt-in covers the repo (fix-red-main.ts; the lease's condition is fixRedMainAllows in src/data/runners/cross.ts).
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
-import type { Entry } from "../workflow/types.ts";
+import type { Entry } from "../commands/parsed.ts";
 import { judges, roleFits } from "./rules.ts";
 import { fixRedMainCovers } from "./fix-red-main.ts";
 import { taskOfStep } from "./my-tasks.ts";

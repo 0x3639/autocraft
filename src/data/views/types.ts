@@ -161,11 +161,3 @@ export type PublicStatsFacts = {
   reviews: { repo: string; n: number }[]; queues: { repo: string; n: number }[];
 };
 export type HeldFixupFacts = { repo: string; number: number; title: string | null; author: string | null; note: string | null; head: string; reason: string | null; fixes: unknown; latestFixup: { state: string; reason: string | null } | null };
-
-/** src/data/views/prStatus.ts */
-export type StatusInputs = {
-  stored: import("../workflow/types.ts").StatusRow[];
-  inScope: Set<number>;
-  started: Map<number, { wf: ItemWorkflow; open: boolean }>;
-};
-export type StatusExtras = { batches: Map<string, { pr: number | null }>; answered: Map<number, { login: string; at: string }>; quiet: Set<string> };

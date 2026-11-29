@@ -6,18 +6,6 @@ import { queryDb } from "../../db/query-db.ts";
 import type { RefKey, StatusRow } from "./types.ts";
 
 const T = "main.pr_status_comments";
-/** The line of a comment on a closed item; it is final until the item is open again. */
-const CLOSED_LINE = "Closed";
-
-/** Rows not final, by number, leaving out a Closed line on an item that is closed. */
-export async function loadStatusComments(db: Db, repos: readonly string[]): Promise<StatusRow[]> {
-  if (!repos.length) return [];
-  const q = queryDb(db);
-  return await q.all(q.k.selectFrom("main.pr_status_comments as c").select(kx.cols(T, "c")).where(kx.inList(db, "c.repo", [...repos])).where("c.final", "=", 0)
-    .where((eb) => eb.not(eb.and([eb("c.line", "=", CLOSED_LINE), eb.exists(kx.schemaEb(eb).selectFrom("main.items as ci").select(eb.lit(1).as("one"))
-      .where("ci.repo", "=", kx.ref<string>("c.repo")).where("ci.number", "=", kx.ref<number>("c.number")).where("ci.state", "=", "CLOSED"))])))
-    .orderBy("c.repo").orderBy("c.number")) as StatusRow[];
-}
 
 /** Every row of the repo, final ones included (a final row is never written again). */
 export async function loadStatusRows(db: Db, repo: string): Promise<StatusRow[]> {
@@ -47,27 +35,6 @@ export async function markQuestionShown(db: Db, repo: string, number: number, ke
     await q.run(q.k.insertInto(T).values({ repo, number, pinged: key, ping_failures: 0, updated_at: at })
       .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet({ pinged: key, ping_failures: 0 })));
   });
-}
-
-/** The question key (`<workflow id>:<rec_at>`) last pinged or shown on the item's status comment; null when none. */
-export async function loadPingedKey(db: Db, repo: string, number: number): Promise<string | null> {
-  const q = queryDb(db);
-  return (await q.get(q.k.selectFrom(T).select("pinged").where("repo", "=", repo).where("number", "=", number)))?.pinged ?? null;
-}
-
-/** The earliest end of a failure backoff of each repo's comments after `nowMs`, as epoch milliseconds; a repo without one is absent. */
-export async function loadStatusRetriesAt(db: Db, repos: readonly string[], nowMs: number): Promise<Map<string, number>> {
-  if (!repos.length) return new Map();
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom(T).select((eb) => ["repo", eb.fn.min("retry_at").as("at")]).where(kx.inList(db, "repo", [...repos])).where("final", "=", 0).where("retry_at", ">", new Date(nowMs).toISOString()).groupBy("repo"));
-  return new Map(rows.flatMap((r) => (r.at ? [[r.repo, Date.parse(r.at)] as const] : [])));
-}
-
-/** Backoffs that have ended, across repos, for the lane fingerprint. */
-export async function countStatusRetriesDue(db: Db, nowMs: number): Promise<number> {
-  const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom(T).select((eb) => eb.fn.countAll().as("n")).where("final", "=", 0).where("retry_at", "<=", new Date(nowMs).toISOString()));
-  return Number(r?.n ?? 0);
 }
 
 /** The GitHub id of each item's status comment (the number in its #issuecomment- URL), by `repo#number`; an item without a known one is absent. */

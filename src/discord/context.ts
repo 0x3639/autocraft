@@ -7,7 +7,8 @@
 //      items its text names);
 //   2. the items recorded in the same channel or thread within BARE_WINDOW_MS, newest first (mention rows of its messages, what the
 //      bot's threads and replies started there follow), then the thread's own items;
-//   3. the items the sender started, approved or answered, or whose question their alerts showed, within the same window;
+//   3. the open items the sender started, approved or holds, most recently changed first, and those whose open question is in
+//      their inbox;
 //   4. the context items' one repo, else the channel's default repo.
 // Only tracked repos count. One item: the text is read with its repo#n. Several: nothing runs and the reply asks which. None: the
 // reply says so. A number after an explicit repo#n, a plan part (`fix 2`), a weight, and the argument of autorepin or of a
@@ -15,27 +16,30 @@
 // item is written out and the rest is left to the model reading.
 //
 // Focus: in a thread that follows several items, a command that names none and replies to no particular message addresses some:
-//   - an answer (yes, plan parts) goes to the items with an open question; to several only when their questions are of one kind,
-//     else the reply asks which; with none open, to the item the bot posted about last;
+//   - an answer (yes, plan parts) goes to the items with an open question; to several only when their questions are of one kind
+//     and a yes runs the same commands, else the reply asks which; with none open, to the item the bot posted about last;
 //   - any other command goes to the item or items the bot posted about last;
 //   - a text ending in "all" or "both" keeps every item.
 import { loadTrackedRepos } from "../data/control/index.ts";
 import * as dc from "../data/discord/index.ts";
-import { listWorkflows, loadLoginItems, loadWorkflowHistory } from "../data/workflow/index.ts";
+import { itemsOfLogin, openQuestion, openQuestionsFor } from "../data/item/index.ts";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { parse, PART_BEFORE } from "../commands/parse.ts";
 import { refsIn } from "../commands/read.ts";
-import { isLive } from "../commands/resolve.ts";
-import { openRecommendation, type ItemRef, type ItemWorkflow, type Parsed } from "../workflow/types.ts";
+import type { ItemRef, Parsed } from "../commands/parsed.ts";
+import { STATES, TERMINAL_STATES, type Question } from "../item/contract.ts";
 import { prepareDo, type DoText } from "./do.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { TextMessage } from "./refs.ts";
 import { messageItems } from "./store.ts";
 import { resultAad, threadTarget, type Follow } from "./threads.ts";
 
-/** How far back the channel's messages and the sender's own work count for a bare number. */
+/** How far back the channel's messages count for a bare number. */
 export const BARE_WINDOW_MS = 24 * 3_600_000;
+/** The sender's own open items a bare number is looked up among, most recently changed first. */
+const OWN_ITEMS = 200;
+const OPEN_STATES = STATES.filter((x) => !TERMINAL_STATES.includes(x));
 /** A repo name no repo has: a bare number written as an item of it shows whether the parser reads the number as an item. */
 const PROBE = "bare-number-probe";
 const NUMBER_RE = /(^|[\s,;:(])(#?)(\d{1,9})(?=$|[\s,;:)!?]|\.(?:\s|$))/g;
@@ -140,9 +144,8 @@ async function resolveNumbers(db: Db, keys: DiscordKeys, numbers: number[], d: D
       return [...dated, ...(c.thread?.items ?? [])];
     },
     async () => {
-      const [mine, shown] = await Promise.all([loadLoginItems(db, { login: c.login, numbers, since }), dc.loadShownSince(db, keys.hash("author", c.userId), since)]);
-      const asked = shown.length ? (await listWorkflows(db, { ids: shown })).filter((w) => numbers.includes(w.number)) : [];
-      return [...mine, ...asked];
+      const [mine, asked] = await Promise.all([itemsOfLogin(db, c.login, OPEN_STATES, OWN_ITEMS), openQuestionsFor(db, c.login)]);
+      return [...mine, ...asked.map((q) => q.item)];
     },
     async () => {
       const repos = new Set(d.context.map((i) => short(i.repo)));
@@ -167,11 +170,8 @@ async function resolveNumbers(db: Db, keys: DiscordKeys, numbers: number[], d: D
 /** An answer to a question: yes, or plan parts by number. */
 const isAnswer = (p: Parsed): boolean => p.kind === "yes" || (p.kind === "commands" && (!!p.yes || p.parts.some((x) => x.word === "fix" || x.word === "drop")));
 
-/** What a yes to the workflow's open question runs, so that one yes may answer several alike questions. */
-function questionKind(wf: ItemWorkflow): string {
-  const rec = openRecommendation(wf)!;
-  return JSON.stringify([wf.state, wf.blockerParams?.code ?? null, rec.merges, !!rec.close, !!rec.backlog, rec.author ?? null, rec.parts.fix.length > 0, rec.parts.drop.length > 0]);
-}
+/** The question's kind and what a yes to it runs, so that one yes may answer several alike questions. */
+const questionKind = (q: Question): string => JSON.stringify([q.kind, q.cause.kind, q.recommendation.map((x) => x.word)]);
 
 async function focus(db: Db, keys: DiscordKeys, d: DoText, c: Conversation): Promise<Settled> {
   const p = d.parsed;
@@ -179,11 +179,8 @@ async function focus(db: Db, keys: DiscordKeys, d: DoText, c: Conversation): Pro
   const narrow = (items: readonly ItemRef[]): Settled => ({ kind: "run", d: { ...d, context: [...items], picked: true } });
   const last = await lastPosted(db, c.thread, d.context);
   if (!isAnswer(p)) return last.length ? narrow(last) : { kind: "run", d };
-  const history = await loadWorkflowHistory(db, d.context.map((i) => ({ repo: short(i.repo), number: i.number })));
-  const open = d.context.flatMap((i) => {
-    const wf = (history.get(keyOf(i)) ?? []).findLast((w) => isLive(w));
-    return wf && openRecommendation(wf) ? [{ item: i, kind: questionKind(wf) }] : [];
-  });
+  const questions = await Promise.all(d.context.map((i) => openQuestion(db, { repo: short(i.repo), number: i.number })));
+  const open = d.context.flatMap((i, n) => (questions[n] ? [{ item: i, kind: questionKind(questions[n]) }] : []));
   if (!open.length) return last.length ? narrow(last.slice(0, 1)) : { kind: "run", d };
   if (new Set(open.map((o) => o.kind)).size === 1) return narrow(open.map((o) => o.item));
   return { kind: "ask", line: t("Which one: {refs}? Reply to its message or name it. Nothing ran.", { refs: orText(open.map((o) => keyOf(o.item))) }) };

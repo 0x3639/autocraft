@@ -1,16 +1,16 @@
-// Workflow alerts by direct message. A linked account that turned alerts on gets a text message when a workflow it started or
-// approved (workflow/asked.ts) recommends or stops at a blocker and it may still answer there, with the link and the command that
-// answers it. A row only the automatic merge rule started asks nobody and sends none. Stored per message: the workflow and the
-// recommendation's time, nothing else about the content.
-import { questionAt } from "../workflow/quiet.ts";
+// Question alerts by direct message. A linked account that turned alerts on gets a text message when an item asks a question whose
+// inbox names it (the starter, the approver and the item's chat participants, src/item/questions.ts) in a repo where it may answer,
+// with the link and the command that answers it. A question of an item only the automatic merge rule started has an empty inbox and
+// sends none. Stored per message: the question's id and when it was asked, nothing else about the content.
 import { loadAccess, loadPermissionsOfLogins, permKey, readsUseApp, isWrite, savePermissions, type PermEntry } from "../data/access/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { addSentAlerts, loadAlertOptIns, loadAlertState, pruneSentAlerts, removeAlertOptIns, saveAlertOptIn } from "../data/discord/index.ts";
-import { listWorkflows } from "../data/workflow/index.ts";
+import { openQuestionsFor } from "../data/item/index.ts";
 import { loadShown } from "../data/mirror/index.ts";
 import type { Role } from "../dash/types.ts";
 import { t } from "../i18n/index.ts";
-import { blockerLabel, recommendationLine } from "../workflow/status.ts";
+import type { Question } from "../item/contract.ts";
+import { commandsText } from "../item/line.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { loginOf } from "./links.ts";
 import type { Call, Interactions } from "./interactions.ts";
@@ -18,8 +18,6 @@ import { RestError, type DiscordRest } from "./rest.ts";
 import { ghPermission, type PermissionReader } from "../github/author-permission.ts";
 import { exclusive } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
-import { isAsked, openQuestion } from "../workflow/asked.ts";
-import type { ItemWorkflow } from "../workflow/types.ts";
 
 /** What the alerts need from Discord beyond messages: the direct-message channel of a user. */
 export type DmRest = DiscordRest & { createDm(userId: string): Promise<{ id: string }> };
@@ -28,13 +26,13 @@ export const PER_HOUR = 20;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const POLL_MS = 2000;
-/** The topics an alert depends on: the workflows. */
-const TOPICS = ["workflows"];
+/** The topics an alert depends on: the item core's (questions). */
+const TOPICS = ["core"];
 /** Who may answer and the item facts change often and matter less: looked at this rarely. */
 const SLOW_TOPICS = ["access", "items"];
 const SLOW_MS = 60_000;
-/** How long a workflow alert is remembered: a recommendation older than this is not sent. */
-const WORKFLOW_ALERT_DAYS = 7;
+/** How long an alert is remembered: a question asked longer ago than this is not sent. */
+const ALERT_DAYS = 7;
 
 type Alerter = { userHash: string; login: string; role: Role; channelId: string; createdAt: string };
 
@@ -93,15 +91,17 @@ export const alertsOn = async (db: Db, keys: DiscordKeys, userId: string): Promi
   return (await loadAlertOptIns(db, [h])).has(h);
 };
 
-/** The text alert for a workflow that stopped at a blocker or came back with a recommendation: no buttons, an answer is a command. */
-export function buildWorkflowMessage(w: ItemWorkflow, title: string, baseUrl: string | null): string {
-  const item = `${soft(w.repo, 60)}#${w.number}`;
-  const lines = [`**${item}** ${soft(title, 120)}`];
-  lines.push(w.state === "blocked" && w.blocker ? t("Stopped at a blocker: {blocker}.", { blocker: blockerLabel(w.blocker) }) : t("Waiting for an answer."));
-  const rec = recommendationLine(w.rec);
-  if (rec) lines.push(soft(rec, 600));
-  lines.push(t("Answer with /autocraft do, for example: yes {ref}", { ref: item }));
-  if (baseUrl) lines.push(`${baseUrl.replace(/\/+$/, "")}/items/${encodeURIComponent(w.repo)}/${w.number}`);
+/** The text alert for a question: no buttons, an answer is a command. */
+export function buildQuestionMessage(q: Question, title: string, baseUrl: string | null): string {
+  const item = `${soft(q.item.repo, 60)}#${q.item.number}`;
+  const lines = [`**${item}** ${soft(title, 120)}`, soft(q.text, 600)];
+  if (q.recommendation.length) {
+    lines.push(soft(t("A yes runs: {commands}.", { commands: commandsText(q.recommendation) }), 300));
+    lines.push(t("Answer with /autocraft do, for example: yes {ref}", { ref: item }));
+  } else {
+    lines.push(t("Answer with /autocraft do and what to do, for example: hold {ref}", { ref: item }));
+  }
+  if (baseUrl) lines.push(`${baseUrl.replace(/\/+$/, "")}/items/${encodeURIComponent(q.item.repo)}/${q.item.number}`);
   return lines.join("\n").slice(0, 1990);
 }
 
@@ -130,7 +130,7 @@ export class Alerts {
     this.#d = d;
   }
 
-  /** Polls the change markers of the workflow topic; a change runs one pass. Runs a first pass at once. */
+  /** Polls the change markers of the item core's topic; a change runs one pass. Runs a first pass at once. */
   start(signal: AbortSignal): void {
     void this.sync();
     const poll = exclusive(async () => {
@@ -173,22 +173,22 @@ export class Alerts {
   }
 
   /**
-   * Workflows that stopped at a blocker or came back with a recommendation since the person turned alerts on, whose question goes to
-   * them, in repos where they may answer: one text message per recommendation, within an hourly limit per person.
+   * Questions asked since the person turned alerts on, whose inbox names them, in repos where they may answer: one text message per
+   * question, within an hourly limit per person.
    */
   async #pass(): Promise<void> {
     const { db, keys, rest, log } = this.#d;
     const now = (this.#d.now ?? Date.now)();
-    const [state, workflows, tracked, app] = await db.together(() => Promise.all([
-      loadAlertState(db, { sinceIso: new Date(now - (WORKFLOW_ALERT_DAYS + 1) * DAY_MS).toISOString() }),
-      listWorkflows(db, { states: ["blocked", "recommending"], recAfter: new Date(now - WORKFLOW_ALERT_DAYS * DAY_MS).toISOString() }),
-      loadTrackedRepos(db), readsUseApp(db),
+    const since = new Date(now - ALERT_DAYS * DAY_MS).toISOString();
+    const [state, tracked, app] = await db.together(() => Promise.all([
+      loadAlertState(db, { sinceIso: new Date(now - (ALERT_DAYS + 1) * DAY_MS).toISOString() }), loadTrackedRepos(db), readsUseApp(db),
     ]));
-    // A question that came back after its cause closed it by itself, unchanged or changed within a day of its last notice, alerts nobody again (workflow/quiet.ts).
-    const rows = workflows.filter((w) => w.recAt !== null && tracked.has(w.repo) && openQuestion(w) !== null && questionAt(w) === w.recAt);
     const logins = [...new Set(state.alerters.map((a) => a.login))];
+    const asked = new Map<string, Question[]>();
+    for (const login of logins) asked.set(login, (await openQuestionsFor(db, login)).filter((q) => q.askedAt > since && tracked.has(q.item.repo)));
+    const rows = [...new Map([...asked.values()].flat().map((q) => [q.id, q])).values()];
     const [access, permRows, shown] = await db.together(() => Promise.all([
-      loadAccess(db, logins), loadPermissionsOfLogins(db, logins), loadShown(db, rows.map((w) => ({ repo: w.repo, number: w.number }))),
+      loadAccess(db, logins), loadPermissionsOfLogins(db, logins), loadShown(db, rows.map((q) => q.item)),
     ]));
     const people: Alerter[] = [];
     for (const a of state.alerters) {
@@ -198,22 +198,23 @@ export class Alerts {
     }
     const perms = new Map<string, PermEntry>();
     for (const list of permRows.values()) for (const p of list) perms.set(permKey(p.login, p.repo), { permission: p.permission, checkedAt: p.checked_at });
-    await this.#refreshPermissions(people, [...new Set(rows.map((w) => w.repo))], perms, now);
+    await this.#refreshPermissions(people, [...new Set(rows.map((q) => q.item.repo))], perms, now);
     if (rows.length) {
       const facts: ReceiveFacts = { app, perms };
+      // A sent row holds the question's id (its workflowId field) and when it was asked.
       const have = new Set(state.sent.map((s) => `${s.userHash}|${s.workflowId}|${s.recAt}`));
       const hourAgo = new Date(now - HOUR_MS).toISOString();
       for (const p of people) {
-        const fresh = rows.filter((w) => w.recAt! >= p.createdAt && isAsked(w, p.login) && !have.has(`${p.userHash}|${w.id}|${w.recAt}`) && mayReceive(facts, p.login, p.role, [w.repo], now, this.#kept));
+        const fresh = (asked.get(p.login) ?? []).filter((q) => q.askedAt >= p.createdAt && !have.has(`${p.userHash}|${q.id}|${q.askedAt}`) && mayReceive(facts, p.login, p.role, [q.item.repo], now, this.#kept));
         let room = (this.#d.perHour ?? PER_HOUR) - state.sent.filter((s) => s.userHash === p.userHash && s.sentAt > hourAgo).length;
-        for (const w of fresh) {
+        for (const q of fresh) {
           if (room <= 0) break;
           let closed = false;
-          const row = { userHash: p.userHash, workflowId: w.id, recAt: w.recAt!, sentAt: new Date(now).toISOString() };
+          const row = { userHash: p.userHash, workflowId: q.id, recAt: q.askedAt, sentAt: new Date(now).toISOString() };
           try {
-            await rest.createMessage(p.channelId, { content: buildWorkflowMessage(w, shown.get(`${w.repo}#${w.number}`)?.title ?? "", this.#d.baseUrl), allowed_mentions: { parse: [] } });
+            await rest.createMessage(p.channelId, { content: buildQuestionMessage(q, shown.get(`${q.item.repo}#${q.item.number}`)?.title ?? "", this.#d.baseUrl), allowed_mentions: { parse: [] } });
           } catch (e) {
-            log(`discord: workflow alert not sent: ${(e as Error).message}`);
+            log(`discord: question alert not sent: ${(e as Error).message}`);
             // Direct messages that are closed will stay closed; anything else is tried again on the next change.
             if (!(e instanceof RestError && e.status === 403)) break;
             closed = true;
@@ -224,11 +225,11 @@ export class Alerts {
         }
       }
     }
-    await pruneSentAlerts(db, new Date(now - (WORKFLOW_ALERT_DAYS + 1) * DAY_MS).toISOString());
+    await pruneSentAlerts(db, new Date(now - (ALERT_DAYS + 1) * DAY_MS).toISOString());
   }
 
   /**
-   * Maintainers' permissions older than RECEIVE_PERMISSION_TTL_MS on the repos of waiting workflows are read again from GitHub, at most once a
+   * Maintainers' permissions older than RECEIVE_PERMISSION_TTL_MS on the repos of open questions are read again from GitHub, at most once a
    * day per (login, repo): the cache is otherwise written only by the maintainer's own dashboard visits. A failed read keeps the older row,
    * so a sent message does not flip on a read error. The refreshed rows are saved in one batch and merged into `perms`.
    */
@@ -284,7 +285,7 @@ export function installAlertCommands(ix: Interactions, alerts: Alerts): void {
       return void (await call.edit({ content: "I could not open a direct message with you. Allow direct messages from server members and try again." }));
     }
     await setAlerts(db, keys, call.userId, channel);
-    await call.edit({ content: "Alerts are on. Workflows that need your answer arrive here as direct messages." });
+    await call.edit({ content: "Alerts are on. Questions that need your answer arrive here as direct messages." });
     void alerts.sync();
   });
 }

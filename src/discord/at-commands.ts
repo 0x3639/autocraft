@@ -1,24 +1,23 @@
 // Commands to the bot written in a watched channel, publicly. A person's message is a command when it is addressed to the bot (it
 // mentions the bot, or it replies to the bot's message in a thread the bot follows or to the bot's command reply) and its text without
 // mentions starts with a command word (an alias counts) or reads whole as one (`yes`, `urgent`). A mention that is no command stays a
-// search ping (pings.ts). A command runs as `/autocraft do` runs it (do.ts): the same parser, model reading, linked login, write
-// permission per repo, limits and audit.
+// search ping (pings.ts). A command goes to request() as `/autocraft do` sends it (request-v2.ts): the same reading, linked login and
+// write permission per repo as every surface; request() refuses while core_v2 is off.
 //
 // Items: those the text names. A command naming none acts on its context: the items of the message it replies to (the bot's reply
 // or result post, else the message's mention rows and the items its text names), else the thread's. Named items replace the
 // context; they need not be among it. `review all` reads as `review`. A bare number, and a command in a thread with several items,
 // are settled against the conversation first (context.ts).
 //
-// `status` (alone, or followed by items) is a lookup, not a workflow command: anyone may send it, at most READ_LIMIT a minute. It
+// `status` (alone, or followed by items) is a lookup, not a command to the item: anyone may send it, at most READ_LIMIT a minute. It
 // answers with a plain reply like `/autocraft status`: the items named, else the replied-to message's items (its mention rows, the
 // bot's reply's items, and the item links and references in its text), else the thread's items; with none, the same "No item found".
 //
 // Who: a sender with no linked login, or without write access on a repo of the command's items, gets one short public reply (at most
 // one per REFUSAL_GAP_MS) and nothing runs.
 //
-// `ask <question>` (and text the model reading takes for only a question) is no workflow command: on one item, from an operator or a
-// maintainer with write access, it goes to Opus as the sender's message in the item's chat (do.ts, src/conversations/ask.ts). The
-// bot replies to the question's message that it was asked, and posts the answer as a reply to it when Opus's turn ends (answers.ts),
+// `ask <question>` (and text the reading takes for only a question) is a read-only `do` task on its item. The bot replies to the
+// question's message with the confirmation line, and the task's answer comes as a reply to it (the `reply` effect, reply-v2.ts),
 // in the channel or thread where it was asked. A question starts no thread and makes nothing follow its item.
 //
 // Answer: when anything ran, the bot starts a public thread on the command message ("review · photocraft#123 (+2)") and posts the
@@ -26,22 +25,17 @@
 // Threads, Send Messages in Threads or Read Message History in the channel, or when starting the thread fails, the answer is a plain
 // reply (logged once per channel). The thread, or that reply, then follows the items that ran (threads.ts). A command that ran nothing
 // gets a plain reply. No reply mentions anyone.
-import { loadTrackedRepos } from "../data/control/index.ts";
-import { loadItems } from "../data/mirror/index.ts";
 import * as dc from "../data/discord/index.ts";
-import { freshWrite, type PermissionFn } from "../remote/permission.ts";
+import type { PermissionFn } from "../remote/permission.ts";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
-import type { CommandResult } from "../workflow/apply.ts";
 import { askedQuestion, describe, parse } from "../commands/parse.ts";
+import type { ItemRef, Parsed } from "../commands/parsed.ts";
 import type { ReadDeps } from "../commands/read.ts";
-import { listText } from "../workflow/status.ts";
-import type { ItemRef, Parsed } from "../workflow/types.ts";
 import { commandOf } from "../commands/vocab.ts";
 import { bareNumbers, repliedItems, settle } from "./context.ts";
-import { prepareDo, runDo, targetsOf, type DoText } from "./do.ts";
+import { prepareDo, type DoText } from "./do.ts";
 import type { DiscordKeys } from "./keys.ts";
-import { discordDetail } from "./visibility.ts";
 import { statusReply } from "./commands.ts";
 import { parseRefs, withoutRefs, type ItemKey, type TextMessage } from "./refs.ts";
 import { messageItems, trackedRepos } from "./store.ts";
@@ -50,7 +44,7 @@ import { CREATE_PUBLIC_THREADS, READ_MESSAGE_HISTORY, SEND_MESSAGES_IN_THREADS, 
 import type { DiscordRest } from "./rest.ts";
 import { follow, followOf, replyTarget, threadTarget, type Follow, type FollowTarget } from "./threads.ts";
 import { WindowLimits } from "./window-limit.ts";
-import { coreV2On, discordRequest, publicShown, type Shown } from "./request-v2.ts";
+import { discordRequest, publicShown, type Shown } from "./request-v2.ts";
 
 /** The least time between two refusal replies to one sender. */
 export const REFUSAL_GAP_MS = 10 * 60_000;
@@ -95,7 +89,7 @@ export type AtDeps = {
   db: Db; keys: DiscordKeys; rest: AtRest; log: (line: string) => void; read?: ReadDeps; now?: () => number;
   /** Replaces the GitHub App permission lookup (tests). */
   permission?: PermissionFn;
-  /** Called once the answer is posted and its target follows what ran: the thread's first status lines go out without waiting for a workflow change. */
+  /** Called once the answer is posted and its target follows what ran: the thread's first status lines go out without waiting for an item change. */
   followed?: () => void;
 };
 
@@ -117,26 +111,11 @@ function discordCode(e: unknown): string {
   return /\b(\d{5})\b/.exec(msg)?.[1] ?? String((e as { status?: number }).status ?? "error");
 }
 
-/**
- * The lines of a result as a public channel may show them: an item of a private or quiet repo gets a status line (item, whether it
- * ran, GitHub link) in place of its line, which can carry the recommendation or review text.
- */
-export async function publicLines(db: Db, result: CommandResult): Promise<string[]> {
-  const detail = await discordDetail(db, result.items);
-  const quiet = (o: CommandResult["items"][number]): boolean => detail.get(`${o.repo.split("/").pop()!}#${o.number}`) !== "full";
-  if (!result.items.some(quiet)) return result.lines;
-  const many = result.items.length > 1;
-  const lines: string[] = [];
-  for (const o of result.items) {
-    const ref = refOf(o);
-    if (!quiet(o)) { lines.push(many ? t("{ref}: {line}", { ref, line: o.line }) : o.line); continue; }
-    const row = (await loadItems(db, [{ repo: o.repo.split("/").pop()!, number: o.number }], "labels")).values().next().value;
-    const state = o.outcome === "run" ? t("ran") : t("did not run");
-    lines.push([`${ref}: ${state}.`, row?.url].filter(Boolean).join(" "));
-  }
-  const failed = result.items.filter((o) => o.outcome !== "run");
-  if (many && failed.length) lines.push(t("Not run: {refs}.", { refs: listText(failed.map(refOf)) }));
-  return lines;
+/** An item picked out of the conversation (context.ts) is named in the reply, which for one item request() leaves out. */
+function named(d: DoText, shown: Shown): Shown {
+  const one = shown.items.length === 1 ? shown.items[0]! : null;
+  if (!d.picked || !one || shown.lines.length !== 1 || shown.lines[0]!.includes(`#${one.number}`)) return shown;
+  return { ...shown, lines: [t("{ref}: {line}", { ref: refOf(one), line: shown.lines[0]! })] };
 }
 
 export class AtCommands {
@@ -209,51 +188,23 @@ export class AtCommands {
     const login = await loginOf(db, keys, userId);
     if (!login) return await this.#refuse(m, t("Link your Discord account with /autocraft account action:link to send commands. Nothing ran."));
     if (!await mayCommand(db, keys, userId, login)) return await this.#refuse(m, t("Commands need an AutoCraft login with write access. Nothing ran."));
-    if (await coreV2On(db)) return await this.#runV2(m, said, here, replied, login);
     const settled = await settle(db, keys, said, { channelId: m.channel_id, replied, thread: here, userId, login, nowMs: (this.#d.now ?? Date.now)() });
     if (settled.kind === "ask") {
       await this.#d.rest.createMessage(m.channel_id, { content: settled.line, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
       return;
     }
     const d = settled.d;
-    const tracked = await loadTrackedRepos(db);
-    const denied: string[] = [], unknown: string[] = [];
-    for (const repo of new Set(targetsOf(d).map((i) => i.repo.split("/").pop()!))) {
-      if (!tracked.has(repo)) continue;
-      const w = await freshWrite(db, login, repo, this.#d.permission);
-      if (w.kind === "no") denied.push(repo);
-      else if (w.kind === "unknown") unknown.push(repo);
-    }
-    if (denied.length) return await this.#refuse(m, t("{login} has no write access to {repos}. Nothing ran.", { login, repos: listText(denied) }));
-    if (unknown.length) return await this.#refuse(m, t("Could not check {login}'s write access to {repos}. Try again. Nothing ran.", { login, repos: listText(unknown) }));
+    // The text as the conversation settled it (a bare number written out as repo#n); the items it acts on when it names none.
+    const items = d.named.length ? [] : replied.length ? replied : d.context;
     const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);
-    const askedAt = { guildId: m.guild_id ?? where?.guildId ?? "", channelId: m.channel_id, messageId: m.id };
-    const result = await runDo(db, keys, d, { userId, login, messageId: m.id }, this.#d.read, this.#d.permission, askedAt);
-    if (result.asked) {
-      // A question is answered by a reply to its message, where it was asked: no thread, nothing to follow.
-      const content = (await publicLines(db, result)).join("\n").slice(0, 1990) || t("Nothing ran.");
-      await this.#d.rest.createMessage(m.channel_id, { content, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
-      return;
-    }
-    await this.#answer(m, d, result, here, login);
-    if (result.items.some((o) => o.outcome === "run")) this.#d.followed?.();
-  }
-
-  /**
-   * The core v2 path: the same request() as every surface. Its confirmation and state lines are posted as the old path's are (a
-   * thread that follows what ran, or a reply). A question (`ask`) is answered by a reply to its message, so it starts no thread.
-   */
-  async #runV2(m: AtMessage, said: DoText, here: Follow | null, replied: readonly ItemRef[], login: string): Promise<void> {
-    const { db } = this.#d;
-    const items = said.named.length ? [] : replied.length ? replied : said.context;
-    const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);
-    const shown = await discordRequest(db, { login, text: said.written, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) });
+    const shown = named(d, await discordRequest(db, { login, text: d.text, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) }));
     if (shown.readOnly) {
+      // A question is answered by a reply to its message, where it was asked: no thread, nothing to follow.
       const content = (await publicShown(db, shown)).join("\n").slice(0, 1990) || t("Nothing ran.");
       await this.#d.rest.createMessage(m.channel_id, { content, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
       return;
     }
-    await this.#answer(m, said, shown, here, login);
+    await this.#answer(m, d, shown, here, login);
     if (shown.items.some((o) => o.outcome === "run")) this.#d.followed?.();
   }
 
@@ -264,9 +215,9 @@ export class AtCommands {
     await this.#d.rest.createMessage(m.channel_id, { content: line, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
   }
 
-  async #answer(m: AtMessage, d: DoText, result: CommandResult | Shown, here: Follow | null, login: string): Promise<void> {
+  async #answer(m: AtMessage, d: DoText, result: Shown, here: Follow | null, login: string): Promise<void> {
     const { db, keys, rest } = this.#d;
-    const content = (await ("v2" in result ? publicShown(db, result) : publicLines(db, result))).join("\n").slice(0, 1990) || t("Nothing ran.");
+    const content = (await publicShown(db, result)).join("\n").slice(0, 1990) || t("Nothing ran.");
     const ran = result.items.filter((o) => o.outcome === "run").map((o) => ({ repo: o.repo, number: o.number }));
     const command = commandLabel(d.parsed);
     const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);

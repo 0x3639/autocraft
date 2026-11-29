@@ -19,7 +19,7 @@ Stages run in this order. Details, limits and rules for each are in [docs/pipeli
 | Duplicates | Finds items that describe the same bug or request as another open item, or one closed in the last year, and compares each group. A duplicate is a signal on the items; it closes nothing and never holds a started item. | Jev, Haiku, Opus, Sonnet | no |
 | Label | Writes each settled type label and flag to GitHub in repos whose switch is on. A label a person set is never changed. | none | yes: automatic work on, or a person's start |
 | Item work | Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers. | Opus, Sonnet, Haiku, Jev | yes: hard blockers only: scope, author work nobody approved, a step failing twice |
-| Status comments | Keeps one status comment per pull request up to date with its state line, in repos that are on and on every item a person started or approved. | none | no |
+| Status comments | Keeps one status comment per pull request up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it. | none | no |
 | Nightly checks and self-evaluation | Runs the nightly checks of repos whose build feature is on, and the hourly self-evaluation of AutoCraft's own records while the setting eval_repo names a repo. | Opus | no |
 <!-- stages:end stage-table -->
 

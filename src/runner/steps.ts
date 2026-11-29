@@ -497,27 +497,6 @@ export const STEPS: StepDef[] = [
     },
   },
   {
-    name: "pr-status",
-    title: "PR status comments",
-    description: "Keeps one status comment on each pull request the pipeline works on, in repos that are on, and on each issue or PR a person started or approved, in any repo: posted once the item is past triage or started, then edited in place when its status changes, and when it merges or closes. Calls no model.",
-    stage: runStage("pr-status"),
-    requires: "operator",
-    params: [
-      { name: "repo", label: "Repo", kind: "repo", required: true },
-      { name: "limit", label: "At most", kind: "int", min: 1, max: 2000, default: 100, help: "comments to post or edit in this job" },
-    ],
-    // No check on the repo's switch: the comments of started items need none (src/prstatus/index.ts runPrStatus guards each write).
-    run: async (ctx) => {
-      const { runPrStatus } = await import("../prstatus/index.ts");
-      const repo = String(ctx.params.repo);
-      const r = await runPrStatus(ctx.db, { repo, by: byOfJob(ctx.job.requestedBy), runId: `pr-status-${ctx.job.id}`, limit: Number(ctx.params.limit), log: ctx.log });
-      ctx.acted(r.posted.length + r.edited.length + r.pinged.length);
-      // A comment that could not be written waits out its own retry time (src/prstatus/index.ts retryAt) and is not due meanwhile, so
-      // the job does not fail: a failed job would hold the repo's other comments in the step's backoff.
-      return `${repo}: ${r.posted.length} posted, ${r.edited.length} edited${r.pinged.length ? `, ${r.pinged.length} pinged` : ""}${r.pingFailed.length ? `, ${r.pingFailed.length} pings failed` : ""}${r.failed.length ? `, ${r.failed.length} failed` : ""}${r.gone.length ? `, ${r.gone.length} deleted on GitHub` : ""}${r.paced ? "; the rest wait for the write budget" : ""}`;
-    },
-  },
-  {
     name: "nightly",
     title: "Nightly checks",
     description: "For a repo with the Nightly checks build feature on, queues its selected checks (dependency audit, cross builds, Miri, benchmarks) once a day as low-priority sandbox tasks at the default branch head, and collects the results of finished ones. A check that fails two nights in a row is shown on the Nightly page, where a person opens an issue for it. Calls no model.",

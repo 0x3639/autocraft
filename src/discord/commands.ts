@@ -1,6 +1,6 @@
 // `/autocraft account` (link, unlink, alerts, optout, optin), `status` (an item, or counts), `do` and `help`. Replies are visible to the caller only. Everything
 // they say about items and counts comes from the public status layer (src/public/status.ts).
-import { COMMAND_TEXT_MAX } from "../workflow/types.ts";
+import { COMMAND_TEXT_MAX } from "../commands/parsed.ts";
 import { audit } from "./audit.ts";
 import { publicRepoNames, publicStats, publicStatus, type PublicStats, type PublicStatus } from "../public/status.ts";
 import type { Call, Interactions } from "./interactions.ts";
@@ -12,8 +12,8 @@ import { t } from "../i18n/index.ts";
 import type { ReadDeps } from "../commands/read.ts";
 import { settle } from "./context.ts";
 import { followOf, threadTarget } from "./threads.ts";
-import { prepareDo, runDo } from "./do.ts";
-import { coreV2On, discordRequest } from "./request-v2.ts";
+import { prepareDo } from "./do.ts";
+import { discordRequest } from "./request-v2.ts";
 import { COMMANDS, WEIGHT_HELP } from "../commands/vocab.ts";
 import { deliver, IS_COMPONENTS_V2, plain, type Rendered } from "./reply.ts";
 import type { Db } from "../db/index.ts";
@@ -107,7 +107,7 @@ function helpSections(): string[] {
       `**${t("Your account")}**`,
       t("`/autocraft account action:link code:<code>` links your AutoCraft login (code: Link Discord in the dashboard menu)"),
       t("`/autocraft account action:unlink` removes the link"),
-      t("`/autocraft account action:alerts state:on` (or off): direct messages when a workflow needs your answer"),
+      t("`/autocraft account action:alerts state:on` (or off): direct messages when an item asks you a question"),
       t("`/autocraft account action:optout` stops recording your messages and deletes the records"),
       t("`/autocraft account action:optin` records them again"),
       t("Contributor role: press Verify in the role channel (needs a merged pull request)"),
@@ -211,23 +211,18 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
     const login = await loginOf(db, keys, call.userId);
     if (!login) return void (await call.edit({ content: t("Link your account first with /autocraft account action:link.") }));
     if (!await mayCommand(db, keys, call.userId, login)) return void (await call.edit({ content: t("Commands need an AutoCraft login with write access. Nothing ran.") }));
-    // Discord has no item the text was written on, so the items come from the list in the text; a bare number from the channel (context.ts).
+    // Discord has no item the text was written on, so the items come from the list in the text, a bare number from the channel
+    // (context.ts), else the thread's items.
     const channelId = call.interaction.channel_id;
-    if (await coreV2On(db)) {
-      // The same request() as every surface; the thread's items are what a text naming none acts on.
-      const thread = channelId ? await followOf(db, keys, threadTarget(keys, channelId)) : null;
-      const shown = await discordRequest(db, { login, text: call.option("text") ?? "", items: thread?.items ?? [], messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, ...(deps.read ? { read: deps.read } : {}) });
-      return void (await call.edit({ content: shown.lines.join("\n").slice(0, 1990) || t("Nothing ran.") }));
-    }
+    const thread = channelId ? await followOf(db, keys, threadTarget(keys, channelId)) : null;
     let d = prepareDo(call.option("text") ?? "");
     if (channelId) {
-      const thread = await followOf(db, keys, threadTarget(keys, channelId));
       const settled = await settle(db, keys, d, { channelId, replied: [], thread, userId: call.userId, login, nowMs: Date.now() });
       if (settled.kind === "ask") return void (await call.edit({ content: settled.line }));
       d = settled.d;
     }
-    const result = await runDo(db, keys, d, { userId: call.userId, login, messageId: call.interaction.id }, deps.read);
-    await call.edit({ content: result.lines.join("\n").slice(0, 1990) || t("Nothing ran.") });
+    const shown = await discordRequest(db, { login, text: d.text, items: d.named.length ? [] : thread?.items ?? [], messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, ...(deps.read ? { read: deps.read } : {}) });
+    await call.edit({ content: shown.lines.join("\n").slice(0, 1990) || t("Nothing ran.") });
   });
   ix.command("autocraft help", null, async (call) => {
     await deliver(help, (b) => call.edit(b));

@@ -11,7 +11,7 @@ export const QUEUE_EXACT = 10;
 
 export type StatusText = { line: string; body: string };
 
-const partLine = (p: Part): string =>
+export const partLine = (p: Pick<Part, "n" | "title" | "state">): string =>
   `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : p.state === "listed" ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
 
 function queueLine(q: NonNullable<View["queue"]>): string {

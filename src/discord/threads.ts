@@ -12,7 +12,7 @@
 import * as dc from "../data/discord/index.ts";
 import type { FollowRow } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
-import type { ItemRef } from "../workflow/types.ts";
+import type { ItemRef } from "../commands/parsed.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { DiscordRest, MessageBody } from "./rest.ts";
 

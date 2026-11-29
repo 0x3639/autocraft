@@ -1,54 +1,50 @@
 // The work on the items a thread (or a command reply) follows, posted where the command was answered (src/discord/threads.ts).
 //
-// What is posted: for each followed item, its status line whenever it changes (the first line of the item's GitHub status comment,
-// src/prstatus workflowHead, without the place in line or what a running item waits for, which change too often: "Running: review",
-// "Running: fix-up: 1 and 2", "Stopped at a blocker: …", "Held by …", "Merged"), and its result when it comes back to a person: the
-// numbered parts and the recommendation line, the same words as the status comment, with a link button to that comment (to the item
-// where none is known). The status lines of one target that changed together go in one message. A result that changes while it stays
-// open edits its message; a new link edits only the button.
+// What is posted: for each followed item, its status line whenever it changes (the item's label and state line from view(), the
+// same words as its GitHub status comment: "Working: Reviewing the PR (on mira's Task Runner); ends when the run finishes.",
+// "Merged."), and its result when it comes back to a person with a question: the numbered parts and the question's line word for
+// word, with a link button to the status comment (to the item where none is known). The status lines of one target that changed
+// together go in one message. A result that changes while its question stays open edits its message; a new link edits only the
+// button.
 //
 // Long results: a result that does not fit one message gets a Haiku summary of its parts (discord.result.haiku, on an Interactive
-// slot); the recommendation line stays word for word. Without a summary the parts are cut to fit, with how many more are on GitHub.
+// slot); the question's line stays word for word. Without a summary the parts are cut to fit, with how many more are on GitHub.
 // The text is kept in memory by the result's hash, so a send that is tried again makes no new call.
 //
-// Private repos and quiet items (visibility.ts discordDetail): status lines and links only, never parts, recommendations or review
-// text. An item that becomes status-only after its result was posted has that message edited down to its status line and link.
+// Private repos and quiet items (visibility.ts discordDetail): status lines and links only, never parts, questions or review text;
+// an item waiting for an answer shows only its label. An item that becomes status-only after its result was posted has that
+// message edited down to its status line and link.
 //
-// When: like Alerts.start (alerts.ts), a poll of the change markers of the `workflows` topic; a change runs one pass, and so does a new
-// follow (AtCommands' `followed`). A pass reads each followed item's workflow version, visibility and status comment, and builds the
-// full view only of items where one of them changed, that a target newly follows, or whose post failed. Nothing here writes a planner
-// topic (`discord_follow_posts` feeds none). What was posted is kept per (target, item) in `discord_follow_posts`, so a restart posts
-// nothing twice. A target whose channel is gone or closed to the bot (Discord codes 10003, 50001) stops being followed; any other
-// failed send backs that target off (FAIL_FIRST_MS, doubling up to FAIL_MAX_MS) and its items are tried again after it.
-import { questionAt } from "../workflow/quiet.ts";
+// When: like Alerts.start (alerts.ts), a poll of the change markers of the item core's `core` topic; a change runs one pass, and so
+// does a new follow (AtCommands' `followed`). A pass reads each followed item's view, visibility and status comment, and builds what
+// it posts only for items where one of them changed, that a target newly follows, or whose post failed. Nothing here writes a
+// planner topic (`discord_follow_posts` feeds none). What was posted is kept per (target, item) in `discord_follow_posts`, so a
+// restart posts nothing twice. A target whose channel is gone or closed to the bot (Discord codes 10003, 50001) stops being followed;
+// any other failed send backs that target off (FAIL_FIRST_MS, doubling up to FAIL_MAX_MS) and its items are tried again after it.
 import { createHash } from "node:crypto";
 import { runModelStep, type ClaudeStep } from "../agents/step.ts";
 import { exclusive } from "../async-seq.ts";
-import { loadNotices } from "../data/chat/index.ts";
+import type { ItemRef } from "../commands/parsed.ts";
 import * as dc from "../data/discord/index.ts";
 import type { FollowPost } from "../data/discord/index.ts";
-import { loadWorkflowHistory } from "../data/workflow/index.ts";
 import { loadStatusCommentIds } from "../data/github/index.ts";
-import { loadStatusExtras } from "../data/views/prStatus.ts";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
-import { partLine, statusLine, workflowHead, type StatusFacts } from "../prstatus/index.ts";
+import { itemId, type View } from "../item/contract.ts";
+import { views as loadViews } from "../item/view.ts";
+import { partLine } from "../prstatus/status.ts";
 import { commentStatuses } from "../public/status.ts";
-import { openQuestion } from "../workflow/asked.ts";
-import { recommendationLine } from "../workflow/status.ts";
-import { ASKING_STATES, shownWorkflow, type ItemRef, type ItemWorkflow, type WorkflowState } from "../workflow/types.ts";
-import { legWaits, notPostedLines } from "../workflow/waits.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
 import { MISSING_ACCESS, RestError, UNKNOWN_CHANNEL, UNKNOWN_MESSAGE, type DiscordRest, type EditBody } from "./rest.ts";
-import { parseResult, type ResultAsk, type ResultLine } from "./result-ask.ts";
+import { parseResult, type ResultAsk, type ResultLine, type ResultPart } from "./result-ask.ts";
 import { followsOf, resultAad as sealAad, sendToFollow, type Follow } from "./threads.ts";
 import { discordDetail, type DiscordDetail } from "./visibility.ts";
 
 /** Discord allows 2000 characters per message; a result is kept under this. */
 export const RESULT_MAX = 1900;
 const POLL_MS = 2000;
-const TOPICS = ["workflows", "chat"];
+const TOPICS = ["core"];
 /** Link buttons in one action row. */
 const ROW_BUTTONS = 5;
 /** The back-off of a target after a failed send: the first wait, doubled per failure in a row up to the last. */
@@ -57,13 +53,10 @@ export const FAIL_MAX_MS = 30 * 60_000;
 /** Result texts kept in memory by hash. */
 const TEXT_CACHE = 200;
 
-/**
- * What the thread shows of one item. `result`: the parts and recommendation, null while nothing waits for a person or where only status may
- * show. `notice`: the latest Task Runner notice of its workflow (src/core/runner-room.ts stallNotices).
- */
+/** What the thread shows of one item. `result`: the parts and the question's line, null while no question waits or where only status may show. */
 export type ItemView = {
-  ref: ItemRef; key: string; url: string; status: string; detail: DiscordDetail; notice: Notice | null;
-  result: { key: string; parts: { n: number; title: string; state: "planned" | "dropped" | "fixed"; major?: boolean }[]; rec: string | null } | null;
+  ref: ItemRef; key: string; url: string; status: string; detail: DiscordDetail;
+  result: { key: string; parts: ResultPart[]; rec: string | null } | null;
 };
 
 export type ResultDeps = {
@@ -92,61 +85,48 @@ const hash = (s: string): string => createHash("sha256").update(s).digest("base6
 /** Text from GitHub or a model in a message: no mention or link syntax, one line. */
 const plain = (s: string): string => s.replace(/[<>]/g, " ").replace(/\s+/g, " ").trim();
 
-type Notice = { id: number; body: string; at: string };
-/** What is read of every followed item each pass: its shown workflow, visibility, status comment id and latest Task Runner notice; `sig` changes when any does. */
-type Glance = { wf: ItemWorkflow | undefined; detail: DiscordDetail; commentId: string | undefined; notice: Notice | null; sig: string };
+/** What is read of every followed item each pass: its view, visibility and status comment id; `sig` changes when any does. */
+type Glance = { v: View | undefined; detail: DiscordDetail; commentId: string | undefined; sig: string };
+
+/** The status line: the label and the state line, or the label alone while a question waits (its line goes in the result) or where the line repeats it. */
+export function statusOf(v: Pick<View, "state" | "label" | "line">): string {
+  if (v.state === "asking") return `${v.label}.`;
+  return v.line.startsWith(v.label) ? v.line : t("{label}: {line}", { label: v.label, line: v.line });
+}
 
 export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<string, Glance>> {
   const out = new Map<string, Glance>();
   if (!refs.length) return out;
-  const [history, detail, commentIds] = await db.together(() => Promise.all([
-    loadWorkflowHistory(db, [...refs]), discordDetail(db, refs), loadStatusCommentIds(db, refs.map(shortKey)),
-  ]));
-  const shown = new Map(refs.map((ref) => [shortKey(ref), shownWorkflow(history.get(shortKey(ref)) ?? []) ?? undefined]));
-  const notices = await loadNotices(db, [...shown.values()].flatMap((wf) => (wf ? [wf.id] : [])));
-  for (const ref of refs) {
-    const key = shortKey(ref);
-    const wf = shown.get(key);
+  const keys = refs.map((r) => ({ repo: r.repo.split("/").pop()!, number: r.number }));
+  const [shown, detail, commentIds] = await db.together(() => Promise.all([loadViews(db, keys), discordDetail(db, refs), loadStatusCommentIds(db, keys.map(itemId))]));
+  for (const k of keys) {
+    const key = itemId(k);
+    const v = shown.get(key);
     const d = detail.get(key) ?? "status", commentId = commentIds.get(key);
-    const n = wf ? notices.get(wf.id)?.at(-1) : undefined, notice = n ? { id: n.id, body: n.body, at: n.at } : null;
-    out.set(key, { wf, detail: d, commentId, notice, sig: `${wf ? `${wf.id}:${wf.version}` : "-"}|${d}|${commentId ?? ""}|${notice?.id ?? ""}` });
+    const seen = v ? `${v.state}|${hash(v.line)}|${hash(JSON.stringify(v.parts))}|${v.question?.id ?? ""}` : "-";
+    out.set(key, { v, detail: d, commentId, sig: `${seen}|${d}|${commentId ?? ""}` });
   }
   return out;
 }
 
-/** What each of `refs` shows now, by `repo#number`; an item without a public status row is absent. */
+/** What each of `refs` shows now, by `repo#number`; an item without a public status row or an item core row is absent. */
 export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<string, Glance>): Promise<Map<string, ItemView>> {
   const out = new Map<string, ItemView>();
   if (!refs.length) return out;
   const [g, statuses] = await Promise.all([seen ?? glances(db, refs), commentStatuses(db, refs)]);
-  const wfs = refs.flatMap((r) => g.get(shortKey(r))?.wf ?? []);
-  const [extras, waits, unposted] = await Promise.all([loadStatusExtras(db, refs, wfs.map((w) => w.id)), legWaits(db, wfs, Date.now(), { shown: false }), notPostedLines(db, wfs)]);
   for (const ref of refs) {
     const key = shortKey(ref);
     const status = statuses.get(key), at = g.get(key);
-    if (!status || !at) continue;
-    const { wf, detail } = at;
-    const pr = (status.queue ? extras.batches.get(`open:${key}`) : status.step === "Merged" ? extras.batches.get(`merged:${key}`) : undefined)?.pr;
-    const a = wf ? extras.answered.get(wf.id) : undefined;
-    // No place in line: it moves with every merge ahead.
-    const facts: StatusFacts = {
-      status: { ...status, queue: undefined }, ...(pr ? { batch: { pr } } : {}),
-      ...(wf ? { workflow: { wf, answered: a ? { by: a.login, at: a.at } : null, quiet: extras.quiet.has(key), wait: waits.get(wf.id) ?? null } } : {}),
-    };
-    const head = facts.workflow ? workflowHead({ ...facts, workflow: facts.workflow }, { wait: false }) : statusLine(facts);
-    // A review the thread's result points to, held back from GitHub: the thread says so and why.
-    const notPosted = wf && !extras.quiet.has(key) ? unposted.get(wf.id) : undefined;
-    const line = notPosted ? `${head}\n${notPosted}` : head;
-    // A row only the automatic merge rule started asks nobody: its status line says why it stopped and what AutoCraft would do.
-    const open = wf && status.step !== "Merged" && status.step !== "Closed" ? openQuestion(wf) : null;
-    const asking = !!wf && (ASKING_STATES as readonly WorkflowState[]).includes(wf.state) && !!open;
+    if (!status || !at?.v) continue;
+    const { v, detail } = at;
+    const asking = v.state === "asking" && !!v.question;
     out.set(key, {
-      ref, key, url: at.commentId ? `${status.url}#issuecomment-${at.commentId}` : status.url, status: line, detail, notice: at.notice,
+      ref, key, url: at.commentId ? `${status.url}#issuecomment-${at.commentId}` : status.url, status: statusOf(v), detail,
       result: asking && detail === "full" ? {
-        // Keyed by the question's chain: one that came back after its cause closed it by itself edits the earlier message instead of posting anew.
-        key: `${wf!.id}|${questionAt(wf!) ?? ""}|${wf!.state}`,
-        parts: wf!.plan.map((p) => ({ n: p.n, title: plain(p.title), state: p.state, ...(p.major ? { major: true } : {}) })),
-        rec: recommendationLine(open!.rec),
+        // Keyed by the question: a new question posts anew, a change of the open one's parts edits its message.
+        key: `q:${v.question!.id}`,
+        parts: v.parts.map((p) => ({ n: p.n, title: plain(p.title), state: p.state, ...(p.blocking ? { major: true } : {}) })),
+        rec: v.line,
       } : null,
     });
   }
@@ -216,7 +196,7 @@ export class ThreadResults {
     this.#d = d;
   }
 
-  /** Polls the change markers of the workflow topic; a change, or the end of a target's back-off, runs one pass. Runs a first pass at once. */
+  /** Polls the change markers of the item core topic; a change, or the end of a target's back-off, runs one pass. Runs a first pass at once. */
   start(signal: AbortSignal): void {
     void this.sync();
     const poll = exclusive(async () => {
@@ -315,14 +295,11 @@ export class ThreadResults {
     const { db, keys, rest } = this.#d;
     const at = new Date(this.#now()).toISOString();
     const changed: { v: ItemView; post: FollowPost }[] = [];
-    // A notice newer than the item's last post here (than the command, before its first) is posted once, after the status lines.
-    const notices: ItemView[] = [];
     for (const item of items) {
       const v = views.get(shortKey(item));
       if (!v) continue;
       const base = { targetHash: f.targetHash, repo: item.repo, number: item.number };
       const prev = posts.get(dc.followPostKey(base));
-      if (v.notice && v.notice.at > (prev?.at ?? f.at)) notices.push(v);
       const statusHash = hash(v.status);
       const msg = prev?.sealed ? keys.open(prev.sealed, sealAad(base))?.messageId : undefined;
       const save = async (p: FollowPost): Promise<void> => { await dc.saveFollowPosts(db, [p]); posts.set(dc.followPostKey(p), p); };
@@ -356,16 +333,6 @@ export class ThreadResults {
       await dc.saveFollowPosts(db, changed.map((c) => c.post));
       for (const c of changed) posts.set(dc.followPostKey(c.post), c.post);
     }
-    if (!notices.length) return;
-    // Where only the status may show, the notice says only that the work waits.
-    await sendToFollow(rest, f.target, { content: notices.map((v) => `**${v.key}** ${v.detail === "full" ? plain(v.notice!.body) : t("Waiting for a Task Runner")}`).join("\n").slice(0, RESULT_MAX) });
-    // Each item's post is stamped now, so the notice is behind it.
-    const stamped = notices.flatMap((v) => {
-      const p = posts.get(dc.followPostKey({ targetHash: f.targetHash, repo: v.ref.repo, number: v.ref.number }));
-      return p ? [{ ...p, at }] : [];
-    });
-    await dc.saveFollowPosts(db, stamped);
-    for (const p of stamped) posts.set(dc.followPostKey(p), p);
   }
 
   /** The full result when it fits, else Haiku's summary, else the result cut to fit; kept by `resultHash`. */

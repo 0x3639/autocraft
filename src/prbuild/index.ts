@@ -10,7 +10,7 @@ import { QueueFullError, TERMINAL, cancelTasks, loadTasks } from "../data/build/
 import { loadLateDisagreements, loadPendingPrBuilds, queuePrBuilds, restartPrBuilds, savePrBuildErrors, settlePrBuilds, type NewPrBuild } from "../data/merge/index.ts";
 import { config, withConfig } from "../data/control/index.ts";
 import { loadChecks } from "../data/mirror/index.ts";
-import { loadInScope } from "../data/workflow/index.ts";
+import { loadInScope } from "../data/control/started.ts";
 import { leaseItem } from "../runner/leases.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { outcomeOf } from "../build/outcome.ts";

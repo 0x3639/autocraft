@@ -9,7 +9,8 @@ export const RESULT_TITLE_CHARS = 400;
 export const RESULT_SUMMARY_LINES = 6;
 export const RESULT_LINE_CHARS = 160;
 
-export type ResultPart = { n: number; title: string; state: "planned" | "dropped" | "fixed"; major?: boolean };
+/** `listed`: a follow-up, not fixed here. */
+export type ResultPart = { n: number; title: string; state: "planned" | "listed" | "dropped" | "fixed"; major?: boolean };
 /** `recommendation` is given as context only; the model does not write it. */
 export type ResultAsk = { ref: string; recommendation: string | null; parts: ResultPart[] };
 /** One summary line: the part numbers it covers and its text. */

@@ -1,10 +1,9 @@
 // The core v2 `reply` effect writer for Discord (design 3.6, 7.3): posts the answer of an `@AutoCraft ask ...` or a do task where
-// the request came from (its channel, as a reply to the message), through sendToFollow, with the same rule as answers.ts: an item of a
-// private or quiet repo gets the pointer to its chat instead of the text. Install it with installEffectWriters while core_v2 is on.
-import { chatPointer } from "../conversations/ask.ts";
+// the request came from (its channel, as a reply to the message), through sendToFollow, with the same rule on every Discord post: an item of
+// a private or quiet repo gets the pointer to its chat instead of the text (answers.ts). Install it with installEffectWriters while core_v2 is on.
 import type { Db } from "../db/index.ts";
 import type { Effect } from "../effects/contract.ts";
-import { answerText } from "./answers.ts";
+import { answerText, chatPointer } from "./answers.ts";
 import { parseReplyRef } from "./request-v2.ts";
 import { MISSING_ACCESS, RestError, UNKNOWN_CHANNEL, type DiscordRest } from "./rest.ts";
 import { sendToFollow } from "./threads.ts";

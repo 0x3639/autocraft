@@ -114,9 +114,9 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "status", title: "Status comments", order: 7, runStage: 6, docSection: "Status comments", mode: "steps",
-    description: "Keeps one status comment per pull request up to date with its state line, in repos that are on and on every item a person started or approved.",
-    steps: [{ name: "pr-status", maxMin: 10, label: "PR status comments", limit: 2000 }],
-    lanes: [{ name: "pr-status", steps: ["pr-status"], order: 7 }],
+    description: "Keeps one status comment per pull request up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it.",
+    steps: [],
+    lanes: [],
     models: [],
     promptIds: [], promptStage: "Status comments",
     writes: [{ what: "One status comment per PR, edited in place", approval: "status" }],

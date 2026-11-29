@@ -14,7 +14,6 @@ import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/writ
 import { featureRepos } from "../build/features.ts";
 import { nightlyRepos } from "../nightly/index.ts";
 import { EVAL_EVERY_MS, evalRepo } from "../eval/schedule.ts";
-import { personStarted, statusDueIn, statusRetriesAt, statusRetriesDue } from "../prstatus/index.ts";
 import { defaultPerDay, lanesInOrder, limitSteps, zeroOnlySteps } from "../stages/registry.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, PACED_SKIP, pacedUntil, UNITS_RAN } from "./leases.ts";
@@ -143,25 +142,6 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   {
     name: "labels",
     detect: async (db, ctx) => (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked)).map((repo) => ({ step: "labels-apply", params: { repo } })),
-  },
-  {
-    // One status comment per PR, in repos that are on, and per item a person started or approved in any repo: queued
-    // when the item's status line differs from the posted one.
-    name: "pr-status",
-    scope: "cleanup",
-    // A PR's failure backoff ends with the clock, not with a change in the data.
-    extra: async (db) => await statusRetriesDue(db),
-    detect: async (db, ctx) => {
-      const t = Date.now();
-      const repos = await reposFor(db, ctx, "cleanup");
-      const on = new Set(ctx.tracked);
-      const [retries, dueIn] = await db.together(() => Promise.all([statusRetriesAt(db, repos, t), statusDueIn(db, repos, t, on)]));
-      for (const at of retries.values()) ctx.wake.push(at);
-      // Repos with a due comment of an item a person started or approved come first: the daily limit goes to them before the rest.
-      const first = (repo: string): number => (dueIn.get(repo)?.some(personStarted) ? 0 : 1);
-      const due = repos.filter((repo) => !!dueIn.get(repo)?.length);
-      return (await withWriteRoom(db, ctx, "pr-status", "pr-status-comment", due)).sort((a, b) => first(a) - first(b) || a.localeCompare(b)).map((repo) => ({ step: "pr-status", params: { repo } }));
-    },
   },
   {
     // The nightly checks of repos with the build feature on: queued once a day per repo (in data, from the last run's time).
