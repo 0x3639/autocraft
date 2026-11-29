@@ -47,6 +47,8 @@ export type TaskTrigger = {
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
   failingTests?: string[];
+  /** `ci-fix`: the commit whose CI the failing checks come from when it is not the task's head (a batch the PR failed alone in). */
+  ciAt?: string;
   /** `review` delta: the commits since the accepted head. */
   from?: string;
   /** The review task whose findings a fix makes, or the question an answer came from. */
@@ -146,8 +148,8 @@ export type Task = {
 
 /**
  * The layer an infra failure came from, as the layer that raised it classes it: never by message text (design 3.5).
- * `harness`: AutoCraft's own fault (a HarnessFault, a seam not built); its health check fails while a fault recorded under
- * the running deploy stands, so a deploy re-checks it.
+ * `harness`: AutoCraft's own fault (a HarnessFault); its health check fails while a fault recorded after the last release
+ * stands, and the first item step under a new code version releases it (src/runner/core-health.ts).
  */
 export const INFRA_LAYERS = ["workspace", "pod", "cluster", "runner", "call", "github", "network", "database", "lint", "harness"] as const;
 export type InfraLayer = (typeof INFRA_LAYERS)[number];
