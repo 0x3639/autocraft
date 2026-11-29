@@ -52,6 +52,6 @@ test("the repo docs come from the default branch, and the prompt names them only
   assert.match(text({ repo_docs: true }), /\/repo-docs\/AGENTS\.txt.*\/repo-docs\/ROADMAP\.md/s);
   assert.ok(!text({}).includes("/repo-docs"));
   assert.ok(!text({ repo_docs: true }).includes("repo_docs"), "the flag is not item data");
-  assert.ok(claudeArgs("fixup.patch", "opus", true, undefined, null, false, false, true).join(" ").includes("--add-dir /repo-docs"));
-  assert.ok(!claudeArgs("fixup.patch", "opus", true).join(" ").includes("repo-docs"));
+  assert.ok(claudeArgs("fixup.patch", "sonnet", true, undefined, null, false, false, true).join(" ").includes("--add-dir /repo-docs"));
+  assert.ok(!claudeArgs("fixup.patch", "sonnet", true).join(" ").includes("repo-docs"));
 });

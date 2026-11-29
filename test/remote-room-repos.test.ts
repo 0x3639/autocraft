@@ -89,17 +89,17 @@ test("room and takers count only the runners whose users take the call's task (M
   const id = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, id, "olga", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
   await markHelperIdle(db, { tokenId: id, login: "olga", role: "operator" }, { now: Date.now(), tiers: ["top"], repos: null });
-  await setUserTasks(db, "olga", TASK_CHOICES.map((t) => t.id).filter((t) => t !== "review"));
+  await setUserTasks(db, "olga", TASK_CHOICES.map((t) => t.id).filter((t) => t !== "dupes"));
   const room = async (repos: string[] | undefined, step: string) => await remoteRoom(db, 0, Date.now(), repos, step);
   assert.ok(await room(["deckcraft"], "fixissue") > 0);
-  assert.equal(await room(["deckcraft"], "opus-review"), 0, "the only runner's user unticked Review");
-  assert.equal(await room(undefined, "opus-review"), 0, "with no repo named as well");
+  assert.equal(await room(["deckcraft"], "dupes-compare"), 0, "the only runner's user unticked Duplicates");
+  assert.equal(await room(undefined, "dupes-compare"), 0, "with no repo named as well");
   const pass = await queueRoomPass(db);
-  assert.equal(await pass.taker(["deckcraft"], "opus-review"), false, "no taker for the unticked task");
+  assert.equal(await pass.taker(["deckcraft"], "dupes-compare"), false, "no taker for the unticked task");
   assert.equal(await pass.taker(["deckcraft"], "fixissue"), true);
-  setCallContext({ jobId: 1, step: "opus-review", stage: 5, repo: "deckcraft", cancelled: async () => false });
+  setCallContext({ jobId: 1, step: "dupes-compare", stage: 3, repo: "deckcraft", cancelled: async () => false });
   try {
-    assert.equal(await queueRoom(db, 0, ["deckcraft"]), 0, "a review job's calls get no room");
+    assert.equal(await queueRoom(db, 0, ["deckcraft"]), 0, "a duplicates job's calls get no room");
   } finally {
     setCallContext(null);
   }

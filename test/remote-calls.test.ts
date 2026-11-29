@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { allocation, WaitLimitError } from "../src/agents/call.ts";
+import { allocation, setCallContext, WaitLimitError } from "../src/agents/call.ts";
 import { askClaude, setWorkspace } from "../src/classify/run.ts";
 import type { Lint } from "../src/replylint.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
@@ -12,7 +12,9 @@ import { noteLine } from "../src/github/note.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { RateLimiter } from "../src/dash/server/util.ts";
 import type { User } from "../src/dash/types.ts";
-import { SAMPLE_FIXUP_PRS } from "../src/prompts/samples.ts";
+import { SAMPLE_COMPARE_PRS } from "../src/prompts/samples.ts";
+import { SAMPLE_EVAL } from "../src/eval/prompt.ts";
+const EVAL_PHOTOCRAFT = SAMPLE_EVAL.map((e) => ({ ...e, evidence: e.evidence.map((x) => ({ ...x, ref: "photocraft#1287" })) }));
 import { awaitCall, bundleOf, claimableCalls, claimCall, CLAIM_RETRY_S, enqueueCall, expireLeases, heartbeat, leaseState, RELEASE_SKIP_MS, releaseCall, SETUP_RETRY_MS, withdrawCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { stampAlive } from "../src/remote/liveness.ts";
 import { clearCooloff } from "../src/remote/cooloff.ts";
@@ -75,14 +77,14 @@ describe("user-local remote calls", async () => {
     tools: [{ name: "mcp__items__item", args: '{"ref":"photocraft#1"}', resultBytes: 300, isError: false, startedAt: "2026-11-19T10:00:00.000Z", endedAt: "2026-11-19T10:00:01.000Z" }], durationMs: 1000 });
 
   test("a helper claims, fetches the bundle and submits; authors and co-authors give way while another helper is idle", async () => {
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     await idle("bob");
     assert.equal(await leaseFor("alice"), null, "the PR's author");
     assert.equal(await leaseFor("carol"), null, "a committer on the PR");
     assert.equal(await leaseFor("dave"), null, "a co-author of a commit");
     await assert.rejects(claimCall(db, callers.bob!, { ...claim(), helperVersion: "0.9.0" }, canWrite), /older than/);
     const lease = (await leaseFor("bob"))!;
-    assert.match(lease.title, /^review\.opus on photocraft#1287/);
+    assert.match(lease.title, /^dupes\.compare-prs\.opus on photocraft#1287/);
     const b = (await bundleOf(db, lease.secret))!;
     assert.equal(b.tier, "top");
     assert.equal(b.callId, lease.id);
@@ -109,7 +111,7 @@ describe("user-local remote calls", async () => {
 
   test("with no other helper asking for work, the PR's author gets the review", async () => {
     await noneIdle();
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     const lease = (await leaseFor("alice"))!;
     assert.ok(lease, "the author's helper takes it");
     await done(lease.secret, "by the author");
@@ -117,7 +119,7 @@ describe("user-local remote calls", async () => {
   });
 
   test("the author does not give way to a helper whose write permission is not known", async () => {
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     await idle("bob");
     await db.run(db.k.deleteFrom("repo_permissions").where("login", "=", "bob"));
     const lease = (await leaseFor("alice"))!;
@@ -128,7 +130,7 @@ describe("user-local remote calls", async () => {
   });
 
   const queue = async () => await enqueueCall(db, {
-    promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 2,
+    promptId: "dupes.compare-prs.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 2,
     bundle: { stdin: "x", timeoutSeconds: 600, mcpServers: [], hints: {}, mounts: [], keepSession: false, system: null } as never,
   });
 
@@ -190,7 +192,7 @@ describe("user-local remote calls", async () => {
   });
 
   test("a lease without heartbeats goes back to the queue and the next claim gets it; the old secret is dead", async () => {
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     const first = (await leaseFor("bob"))!;
     await db.run(db.k.updateTable("remote_calls").set((eb) => ({ heartbeat_at: eb("heartbeat_at", "-", 3 * 60000) })).where("id", "=", first.id));
     let second = null;
@@ -205,7 +207,7 @@ describe("user-local remote calls", async () => {
     // A reply from another model family than the claim declared is refused.
     assert.equal((await submitCall(db, second!.secret, { ok: true, text: "x", model: "claude-sonnet-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 }))?.accepted, false);
     assert.equal(await ask, null, "both attempts are used up");
-    const runs = await db.all(db.k.selectFrom("agent_runs").select(["state", "error"]).where("prompt_id", "=", "fixup.patch").orderBy("id", "desc").limit(2));
+    const runs = await db.all(db.k.selectFrom("agent_runs").select(["state", "error"]).where("prompt_id", "=", "dupes.compare-prs.opus").orderBy("id", "desc").limit(2));
     assert.deepEqual(runs.map((x) => x.state), ["failed", "failed"]);
     assert.match(runs[1]!.error!, /lease expired/);
   });
@@ -223,7 +225,7 @@ describe("user-local remote calls", async () => {
         await expireLeases(db, now);
       });
     };
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     const t0 = Date.now();
     let lease = null;
     for (let i = 0; i < 200 && !lease; i++) { lease = await mine(); if (!lease) await sleep(5); }
@@ -237,14 +239,14 @@ describe("user-local remote calls", async () => {
     assert.equal(await ask, null, "the call used its attempts");
     const take = async () => { for (let i = 0; i < 200; i++) { const l = await mine(); if (l) return l; await sleep(5); } throw new Error("no lease"); };
     // A second call, lost twice: one more drop.
-    const ask2 = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask2 = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     const second = await take();
     await lose(second.id, t0 + 1500);
     assert.equal((await claimCall(db, erin, claim(), canWrite, t0 + 1600)).lease?.id, second.id, "two drops: no cool-off yet");
     await lose(second.id, t0 + 1700);
     assert.equal(await ask2, null);
     erin = { ...erin, tokenId: tokens[1]! };
-    const ask3 = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask3 = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     await lose((await take()).id, t0 + 2000);
     const reply = await claimCall(db, erin, claim(), canWrite, t0 + 3000);
     assert.equal(reply.lease, null);
@@ -284,7 +286,7 @@ describe("user-local remote calls", async () => {
     const names = async (e: McpEnv) => ((await handleMcp(e, { jsonrpc: "2.0", id: 1, method: "tools/list" }))!.result as { tools: { name: string }[] }).tools.map((t) => t.name);
     assert.ok((await names(env("bob"))).includes("next_task"));
     assert.ok(!(await names(env("bob", false))).includes("next_task"), "not offered without a Task Runner that reports in");
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     while (!await db.get(db.k.selectFrom("remote_calls").select((eb) => eb.lit(1).as("one")).where("state", "=", "queued"))) await sleep(5);
     await idle("bob");
     assert.match((await call(env("alice"), "next_task")).text, /^No call is queued/, "the PR's author, while bob's helper is idle");
@@ -298,7 +300,7 @@ describe("user-local remote calls", async () => {
     const lease = (await leaseFor("bob"))!;
     assert.match((await call(env("bob"), "task_status", { lease: String(lease.id) })).text, /: leased$/);
     assert.equal((await call(env("alice"), "task_status", { lease: String(lease.id) })).isError, true, "another login's lease");
-    assert.match((await call(env("bob"), "my_work")).text, /review\.opus/);
+    assert.match((await call(env("bob"), "my_work")).text, /dupes\.compare-prs\.opus/);
     await done(lease.secret, "ok");
     await ask;
   });
@@ -337,7 +339,7 @@ describe("user-local remote calls", async () => {
     const got = await pick(["fontcraft", "gridcraft"]);
     assert.deepEqual([got.repos, got.repoChoices], [["fontcraft", "gridcraft"], ["fontcraft", "photocraft"]], "picks are kept; choices are the pipeline-on repos");
     await assert.rejects(pick(["nosuchrepo"]), /not tracked/);
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     while (!await db.get(db.k.selectFrom("remote_calls").select((eb) => eb.lit(1).as("one")).where("state", "=", "queued"))) await sleep(5);
     assert.equal((await claimCall(db, callers.bob!, claim(), canWrite)).lease, null, "photocraft is not picked");
     assert.equal((await db.get(db.k.selectFrom("remote_helpers").select("idle_repos").where("token_id", "=", callers.bob!.tokenId)))!.idle_repos, '["fontcraft","gridcraft"]', "the idle helper records what it takes");
@@ -357,7 +359,7 @@ describe("user-local remote calls", async () => {
 
   test("a repeated claim gets the same lease, and a dashboard outage ends no lease", async () => {
     await noneIdle();
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     while (!await db.get(db.k.selectFrom("remote_calls").select((eb) => eb.lit(1).as("one")).where("state", "=", "queued"))) await sleep(5);
     const c = claim();
     const [a, b] = await Promise.all([claimCall(db, callers.bob!, c, canWrite), claimCall(db, callers.bob!, c, canWrite)]);
@@ -386,8 +388,8 @@ describe("user-local remote calls", async () => {
     const wait = 100;
     const opts = { checkout, lint, itemTools: null, forLogin: "alice", firstWaitMs: wait };
     try {
-      await assert.rejects(askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db, opts), WaitLimitError, "no runner took the first call in time");
-      const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db, opts);
+      await assert.rejects(askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, opts), WaitLimitError, "no runner took the first call in time");
+      const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, opts);
       const first = (await leaseFor("alice"))!;
       await reply(first.secret, JSON.stringify({ verdict: "take", summary: "s", why: "w", public: { summary: "ok", points: ["a leaky point", "second"] } }));
       // The fix turn on the session waits longer than the first call could.
@@ -415,7 +417,7 @@ describe("user-local remote calls", async () => {
     try {
       const checkout = await checkoutForPr("photocraft", 1287, sha);
       assert.ok(checkout, "the existing checkout is used");
-      const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db, { checkout, itemTools: null });
+      const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { checkout, itemTools: null });
       await idle("bob");
       const lease = (await leaseFor("bob"))!;
       const b = (await bundleOf(db, lease.secret))!;
@@ -435,7 +437,7 @@ describe("user-local remote calls", async () => {
   });
 
   test("a failed reply sends the call back to the queue with its next attempt, for another user's helper; the old secret answers 410", async () => {
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     const first = (await leaseFor("bob"))!;
     assert.equal(await heartbeat(db, first.secret, { phase: "running" }), true);
     const runId = (await db.get(db.k.selectFrom("remote_calls").select("run_id").where("id", "=", first.id)))!.run_id!;
@@ -471,7 +473,8 @@ describe("user-local remote calls", async () => {
     const fail = (subtype: string) => ({ ok: false, error: "the run stopped", subtype, usage: { inputTokens: 900, outputTokens: 100 }, durationMs: 5 });
     try {
       const checkout = (await checkoutForPr("photocraft", 1287, sha))!;
-      const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db, { checkout, itemTools: null });
+      setCallContext({ jobId: 1, step: "eval", stage: 9, repo: "photocraft", cancelled: async () => false });
+      const ask = askClaude("eval.investigate", "opus", EVAL_PHOTOCRAFT, db, { checkout, itemTools: null });
       const newer = { harnessVersion: "2.1.323" };
       await idle("bob");
       const first = (await leaseFor("bob", newer))!;
@@ -503,11 +506,12 @@ describe("user-local remote calls", async () => {
       if (saved.no === undefined) delete process.env.AUTOCRAFT_NO_SANDBOX;
       if (saved.bin === undefined) delete process.env.AUTOCRAFT_CLAUDE_BIN;
       restore();
+      setCallContext(null);
     }
   });
 
   test("after a give-back for a local setup failure the same user's runner takes the call again within minutes, up to its attempts; other give-backs keep it away longer", async () => {
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     let lease = (await leaseFor("bob"))!;
     const id = lease.id;
     const ago = async (ms: number) => {
@@ -538,7 +542,7 @@ describe("user-local remote calls", async () => {
   });
 
   test("a call given back because its helper is stopping is the same user's again at once and uses nothing; a give-back for another reason keeps the skip", async () => {
-    const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     let lease = (await leaseFor("bob"))!;
     const id = lease.id;
     const before = (await db.get(db.k.selectFrom("remote_calls").select(["attempt", "setup_retries", "released_by"]).where("id", "=", id)))!;
@@ -555,10 +559,11 @@ describe("user-local remote calls", async () => {
     assert.equal((await ask)?.text, "after the restart");
   });
 
-  test("an Opus review gets its task budget when a Task Runner whose Claude Code takes the flag leases it, and not from the queued call or for an older one", async () => {
+  test("an Opus call gets its task budget when a Task Runner whose Claude Code takes the flag leases it, and not from the queued call or for an older one", async () => {
     const REVIEW = JSON.stringify({ verdict: "take", summary: "s", why: "w", public: { summary: "ok", points: [] } });
     for (const [version, budget] of [["2.1.323", true], ["2.1", false]] as const) {
-      const ask = askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
+      setCallContext({ jobId: 1, step: "eval", stage: 9, repo: "photocraft", cancelled: async () => false });
+      const ask = askClaude("eval.investigate", "opus", EVAL_PHOTOCRAFT, db);
       const lease = (await leaseFor("bob", { harnessVersion: version }))!;
       const queued = (await db.get(db.k.selectFrom("remote_calls").select("bundle").orderBy("id", "desc").limit(1)))!;
       assert.equal(queued.bundle.includes("--task-budget"), false, "a server of an earlier version leasing the queued call hands on no flag");
@@ -568,6 +573,7 @@ describe("user-local remote calls", async () => {
       await done(lease.secret, REVIEW);
       await ask;
     }
+    setCallContext(null);
   });
 
   test("gating calls go first, the fast lane takes only gating and small calls, and Max calls at once stops new leases but lets a session finish", async () => {

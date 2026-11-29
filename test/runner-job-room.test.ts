@@ -36,7 +36,7 @@ test("job room per user: calls one user or nobody takes leave the others' room, 
   await runner("nora", "maintainer", ["designcraft"]);
   await setManualOnly(db, "nora", true);
   const at = new Date().toISOString();
-  await db.run(db.k.insertInto("item_workflows").values({ repo: "designcraft", number: 3260, kind: "pr", entry: "merge", weight: 5, state: "running", started_by: "nora", approved_by: "nora", started_at: at, started_via: "github", plan: "[]", updated_at: at } as never));
+  await db.run(db.k.insertInto("item_state").values({ repo: "designcraft", number: 3260, kind: "pr", state: "working", goal: "merge", weight: 5, started_by: "nora", approved_by: "nora", started_at: at, started_via: "github", updated_at: at } as never));
   const call = (repo: string, number: number) => enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo, number }], level: 0, maxAttempts: 1,
     bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } });
   // Two calls only olga takes, one nobody takes.
@@ -46,7 +46,7 @@ test("job room per user: calls one user or nobody takes leave the others' room, 
   dropQueueCache(db);
   dropSnapshotCache(db);
   const rooms = jobRoom(await roomState(db));
-  const job = (repo: string, extra: Record<string, unknown> = {}) => jobCalls("opus-review", repo, JSON.stringify({ repo, limit: 1, ...extra }));
+  const job = (repo: string, extra: Record<string, unknown> = {}) => jobCalls("task", repo, JSON.stringify({ repo, limit: 1, ...extra }));
 
   assert.equal(rooms.room(0, job("deckcraft")), 0, "olga's slot goes to the deckcraft calls");
   assert.ok(rooms.room(0, job("photocraft")) > 0, "dave's slot is not used up by calls only olga takes, nor by one nobody takes");

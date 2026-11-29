@@ -70,10 +70,7 @@ test("a Manual only runner is no taker for an automatic call, which is withdrawn
   await ready(t0);
   await setManualOnly(db, "dave", true);
   const at = new Date(t0).toISOString();
-  await db.run(db.k.insertInto("item_workflows").values({ repo: "deckcraft", number: 8, kind: "pr", entry: "merge", weight: 5, state: "running", started_by: "dave", approved_by: "dave", started_at: at, started_via: "github", plan: "[]", updated_at: at } as never));
-  // On fontcraft dave's only work is a PR his workflow merged: its post-merge review is his, before its job knows the items.
-  await db.run(db.k.insertInto("items").values({ repo: "fontcraft", number: 20, kind: "pr", state: "MERGED", title: "x", author: "dev", created_at: at }));
-  await db.run(db.k.insertInto("item_workflows").values({ repo: "fontcraft", number: 20, kind: "pr", entry: "merge", weight: 5, state: "done", started_by: "dave", approved_by: "dave", started_at: at, started_via: "github", plan: "[]", updated_at: at } as never));
+  await db.run(db.k.insertInto("item_state").values({ repo: "deckcraft", number: 8, kind: "pr", state: "working", goal: "merge", weight: 5, started_by: "dave", approved_by: "dave", started_at: at, started_via: "github", updated_at: at } as never));
   const call = (number: number) => enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "deckcraft", number }], level: 0, maxAttempts: 1,
     bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
   const auto = await call(7), started = await call(8);
@@ -97,8 +94,7 @@ test("a Manual only runner is no taker for an automatic call, which is withdrawn
   assert.equal(claim.lease?.id, started);
 
   const takes = takerTest(db, t1);
-  assert.ok(await takes({ prompt_id: "postmerge.opus", repos: ["fontcraft"], step: "postmerge" }), "a post-merge job of his merged PR has his runner");
-  assert.equal(await takes({ prompt_id: "review.opus", repos: ["fontcraft"], step: "opus-review" }), false, "an automatic review there has none");
+  assert.equal(await takes({ prompt_id: "review.opus", repos: ["fontcraft"], step: "task" }), false, "an automatic task there has none");
   await db.close();
 });
 
@@ -116,7 +112,7 @@ test("approved work goes to the approver's runner first while it reports, and to
   // Dave's own settings take no automatic work: his approval alone sends the calls to his runner.
   await setManualOnly(db, "dave", true);
   const at = new Date(t0).toISOString();
-  for (const number of [8, 9]) await db.run(db.k.insertInto("item_workflows").values({ repo: "photocraft", number, kind: "pr", entry: "merge", weight: 5, state: "running", started_by: "dave", approved_by: "dave", started_at: at, started_via: "github", plan: "[]", updated_at: at } as never));
+  for (const number of [8, 9]) await db.run(db.k.insertInto("item_state").values({ repo: "photocraft", number, kind: "pr", state: "working", goal: "merge", weight: 5, started_by: "dave", approved_by: "dave", started_at: at, started_via: "github", updated_at: at } as never));
   const call = (number: number) => enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number }], level: 0, maxAttempts: 1,
     bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
   const first = await call(8), second = await call(9);

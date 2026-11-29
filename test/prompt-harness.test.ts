@@ -61,7 +61,7 @@ test("a helper's path root moves only the marked sandbox paths and the path argu
   }
   assert.ok(paths > 0 && seen > 0);
 
-  const args = claudeArgs("fixup.patch", "opus", true, { config: MCP_PATH, servers: ["items"] }, null, false, true, true);
+  const args = claudeArgs("fixup.patch", "sonnet", true, { config: MCP_PATH, servers: ["items"] }, null, false, true, true);
   const agents = JSON.stringify(agentsDefinition(["items"]));
   const b = { ...BUNDLE, hints: { claude: { args, agents } } };
   // A Claude Code that takes every flag the arguments carry (the task budget included).
