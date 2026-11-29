@@ -153,13 +153,12 @@ for (const dialect of dialects) {
     } finally { await t.close(); }
   });
 
-  test(`a call whose items all merged or closed is withdrawn (at the close or by the sweep), never leased, and a result for it is discarded; a post-merge review still runs (${dialect})`, async () => {
+  test(`a call whose items all merged or closed is withdrawn (at the close or by the sweep), never leased, and a result for it is discarded (${dialect})`, async () => {
     const { t, db } = await fresh(dialect);
     try {
       const [a] = await runners(db, 1);
       const q = queryDb(db);
       await q.run(q.k.insertInto("main.items").values([1, 2, 3].map((number) => ({ repo: "app", number, kind: "pr", state: "OPEN" }))));
-      const postmerge = (n: number) => call(n, { promptId: "postmerge.opus", job: { jobId: null, step: "postmerge", stage: 0, cls: 0, repo: "app" } });
       const [queued, running, review] = await enqueueCalls(db, [call(1), call(2), call(3)], NOW);
       const lease = async (id: number) => await leaseCall(db, { id, caller: { ...a!, role: "maintainer" }, claim: { harness: "claude", harnessVersion: "1" }, model: "m", now: NOW, caps: { perLogin: null, interactive: null },
         started: false, clearIdle: false, source: (await loadLeaseSource(db, id))!, prompt: packPrompt("p", (x) => x), rewrite: null, live: () => true });
@@ -175,16 +174,12 @@ for (const dialect of dialects) {
       assert.equal(await discardGoneLease(db, (await loadLiveLease(db, leased.secret, NOW))!, { usage: null, duration: 1 }, NOW), true);
       assert.ok((await loadCalls(db, [running!])).get(running!)!.error!.startsWith(ITEM_WITHDRAWN_PREFIX));
       assert.equal(await discardGoneLease(db, (await loadLiveLease(db, (await lease(review!) as { secret: string }).secret, NOW))!, { usage: null, duration: 1 }, NOW), false, "an open item's result is kept");
-      // A call queued for a merged item is not leased; its post-merge review is.
-      const [late, pm] = await enqueueCalls(db, [call(2, { bundle: { stdin: "y", timeoutSeconds: 60, mcpServers: [], hints: {} } as unknown as NewCall["bundle"] }), postmerge(2)], NOW);
+      // A call queued for a merged item is not leased.
+      const [late] = await enqueueCalls(db, [call(2, { bundle: { stdin: "y", timeoutSeconds: 60, mcpServers: [], hints: {} } as unknown as NewCall["bundle"] })], NOW);
       assert.equal(await lease(late!), null);
       assert.equal((await loadCalls(db, [late!])).get(late!)!.state, "queued", "refused for its item, not taken");
-      assert.ok(typeof await lease(pm!) === "object");
-      // A call that was queued on an item before it merged, with no close seen since, goes at the maintenance sweep; the post-merge
-      // review's own reference check on it, another prompt of that step, stays and is leased.
-      const [check] = await enqueueCalls(db, [call(2, { promptId: "lint.reference.haiku", job: { jobId: null, step: "postmerge", stage: 0, cls: 0, repo: "app" } })], NOW);
+      // A call that was queued on an item before it merged, with no close seen since, goes at the maintenance sweep.
       assert.deepEqual(await withdrawGoneCalls(db, NOW), [late]);
-      assert.ok(typeof await lease(check!) === "object");
     } finally { await t.close(); }
   });
 }

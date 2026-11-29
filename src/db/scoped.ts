@@ -34,9 +34,12 @@ function views(): [string, string][] {
 /** Every table name a scoped handle shadows with a view; writes to them go through `main.`. */
 export const SHADOWED_TABLES: readonly string[] = views().map(([t]) => t);
 
-/** The TEMP views that scope a SQLite connection. They carry rowid explicitly because queries order by it. */
+/** Shadowed tables declared WITHOUT ROWID. */
+const NO_ROWID: readonly string[] = ["item_state"];
+
+/** The TEMP views that scope a SQLite connection. They carry rowid explicitly because queries order by it (a table without one has none). */
 export function sqliteScopeSql(): string {
-  return views().map(([t, where]) => `CREATE TEMP VIEW IF NOT EXISTS ${t} AS SELECT rowid AS rowid, * FROM main.${t} WHERE ${where};`).join("\n");
+  return views().map(([t, where]) => `CREATE TEMP VIEW IF NOT EXISTS ${t} AS SELECT ${NO_ROWID.includes(t) ? "" : "rowid AS rowid, "}* FROM main.${t} WHERE ${where};`).join("\n");
 }
 
 /** A schema name that needs no quoting: it goes into a connection's startup options and into statement text. */

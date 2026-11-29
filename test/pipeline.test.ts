@@ -21,6 +21,7 @@ const { loadConfig } = await import("../src/dash/server/config.ts");
 const { startServer } = await import("../src/dash/server/index.ts");
 const { FakeProvider } = await import("../src/dash/server/provider.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
+const { stagesInOrder } = await import("../src/stages/registry.ts");
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "pipeline-test-"));
@@ -97,7 +98,7 @@ describe("pipeline api", () => {
       const c = await signedIn(login);
       const o = await c.get<PipelineOverview>("/api/pipeline");
       assert.ok(o.steps.some((s) => s.name === "test-echo"));
-      assert.equal(o.stages.length, 7);
+      assert.equal(o.stages.length, stagesInOrder().length, "every registered stage is listed");
       const listed = (await c.get<JobList>("/api/pipeline/jobs")).jobs.find((j) => j.id === job.id);
       assert.ok(listed);
       const d = await c.get<JobDetail>(`/api/pipeline/jobs/${job.id}`);

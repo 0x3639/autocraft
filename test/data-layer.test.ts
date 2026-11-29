@@ -73,11 +73,11 @@ test("the scan flags query calls, SQL text and imports of query internals, and p
 
 /**
  * The old core's tables, frozen at the cut-over (design 8.2) and dropped after the rollback window. `lane_state` is left out: the
- * runner keeps its marks there.
+ * runner keeps its marks there; so are `item_settled*`: classification settles its verdicts there.
  */
 const FROZEN_TABLES = [
   "item_workflows", "workflow_events", "workflow_actions", "preapprovals", "operator_fixups", "item_plans", "item_plans_rev", "plan_history", "lane_next",
-  "item_status", "item_status_moves", "liveness_items", "liveness_state", "item_settled", "item_settled_runs", "item_settled_dirty", "review_gates", "review_state",
+  "item_status", "item_status_moves", "liveness_items", "liveness_state", "review_gates", "review_state",
   "merge_state", "merge_holds", "fast_track", "fixups", "ci_fixes", "conflict_merges", "main_fixes", "fix_attempts", "patch_checks", "model_checks", "push_outcomes",
   "fix_sessions", "fix_session_turns", "implementations", "implementation_rounds", "verifications", "screenshot_config", "screenshot_runs", "premerge_reviews",
   "premerge_followups", "review_followups", "postmerge_reviews", "postmerge_followups", "held_followups", "opus_carried_fixes", "conversations", "conversation_turns",

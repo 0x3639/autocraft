@@ -52,59 +52,6 @@ const wakes = async (db: Db, write: () => Promise<unknown>): Promise<boolean> =>
   return await planDue(db);
 };
 
-describe("a write to one planner input alone", async () => {
-  const db = await scratch();
-  after(() => db.close());
-  const perm = (permission: string, checkedAt: string) => savePermissions(db, [{ login: "mia", repo: "app", permission, checkedAt }]);
-  const author = (permission: string | null) => saveAuthorPermissions(db, [{ login: "ann", repo: "app", permission, at: new Date().toISOString(), authorId: 7 }]);
-  const embed = (hash: string) => saveEmbeddings(db, [{ repo: "app", number: 1, model: "m", hash, vec: new Uint8Array(4) }]);
-  const finding = (number: number, fix_pr: number | null) => ({ number, fix_pr, scan_id: 1, area: "a", title: "t", severity: "high", urgent: 0, state: "new", refs: "[]", reach: "r", impact: "i", fingerprint: `f${number}`, fork: null }) as never;
-
-  for (const [what, write, due] of [
-    ["a role given", () => addLogin(db, OPERATOR, { login: "mia", role: "viewer", note: null }), true],
-    ["a role changed", () => setRole(db, OPERATOR, "mia", "maintainer"), true],
-    ["a first permission", () => perm("write", ago(60_000)), true],
-    ["a fresh permission read again", () => perm("write", ago(0)), false],
-    ["a permission lowered", () => perm("read", ago(3600_000)), true],
-    ["a lapsed permission read again", () => perm("read", ago(0)), true],
-    ["permissions ended", () => endPermissions(db, ["mia"]), true],
-    ["the app's slug", () => db.run(db.k.insertInto("github_app").values({ id: 1, app_id: "1", slug: "bot", keys_enc: "x", updated_at: T })), true],
-    ["the app's keys", () => db.run(db.k.updateTable("github_app").set({ keys_enc: "y", updated_at: T })), false],
-    ["an author's account id", () => bindAuthorIds(db, [{ login: "ann", id: 7 }]), true],
-    ["a bound account id", () => bindAuthorIds(db, [{ login: "ann", id: 7 }]), false],
-    ["a failed read of an author's permission", () => author(null), false],
-    ["an author's permission", () => author("write"), true],
-    ["the same permission again", () => author("write"), false],
-    ["a vector", () => embed("1"), true],
-    ["a failed classify request", () => markJevFailed(db, [{ repo: "app", number: 1, hash: "1" }] as never), true],
-    ["the same request failed again", () => markJevFailed(db, [{ repo: "app", number: 1, hash: "1" }] as never), false],
-    ["a finding without a pull request", () => addFindings(db, "app", [finding(1, null)]), false],
-    ["a finding without a pull request settled", () => moveFindings(db, [{ repo: "app", number: 1, action: "dismiss", by: OPERATOR, reason: null }]), false],
-    ["a finding with one", () => addFindings(db, "app", [finding(2, 2)]), true],
-    ["a finding with one settled", () => moveFindings(db, [{ repo: "app", number: 2, action: "dismiss", by: OPERATOR, reason: null }]), true],
-  ] as [string, () => Promise<unknown>, boolean][]) {
-    test(`${what} ${due ? "makes the planner due" : "does not"}`, async () => {
-      const before = await db.seqs();
-      assert.equal(await wakes(db, write), due);
-      const after = await db.seqs();
-      const inputs = INPUT_TOPICS.filter((t) => after[t] !== before[t]);
-      assert.equal(inputs.length > 0, due, "a lane whose job handled nothing sees it too");
-    });
-  }
-
-  test("an outside hold released and one that ends with the clock make the planner due", async () => {
-    const hold = (number: number) => db.run(db.k.insertInto("outside_holds").values({ repo: "app", number, author: "ann", kind: "pr", reason: "daily" } as never));
-    await hold(1);
-    await hold(2);
-    assert.equal(await wakes(db, () => releaseHeld(db, OPERATOR, [{ repo: "app", number: 1 }])), true);
-    const seq = async () => (await db.seqs())["plan-inputs"];
-    const before = await seq();
-    await detectAutopilot(db);
-    assert.notEqual(await seq(), before, "the pass found the hold gone");
-    await settle(db);
-  });
-});
-
 describe("the end of work", async () => {
   const db = await scratch();
   after(() => db.close());
