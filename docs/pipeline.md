@@ -552,6 +552,7 @@ An item waits only for one of the ten kinds below, and its state line names the 
 |---|---|---|---|
 | Merge queue poll | A merge queue or batch waits on CI or mergeable state, which move outside AutoCraft; the effects job polls them | 1 min | The item's `ci` or `github` wait |
 | CI read | The checks of a PR with a goal change on GitHub; the effects job reads them when none are stored at its head, and at most once a period while the mirror's CI state differs from the stored one, the item waits `ci` on its head, or GitHub has not computed its mergeable state | 1 min | The item's `ci` or `github` wait |
+| Batch rerun wait | A red batch with no PR traced waits for its CI runs to finish before its one rerun of the failed runs, at most this long from its first red reading; then the finished failed runs are rerun and runs still going are left out. After the rerun it waits at most this long for new results, then splits | 45 min | The batch's summary; the item's `ci` wait on the batch |
 | Sweep | The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices | 10 min | Health check `core` |
 | Infra re-check | A task waiting on an unhealthy layer is checked again after each period at the layer's health check | 1 h | The item's `infra` wait |
 | Upstream poll | An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period | 5 min | The item's `github` wait (upstream) |

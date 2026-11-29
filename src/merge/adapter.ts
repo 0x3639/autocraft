@@ -16,8 +16,8 @@ import type { ItemRow } from "../item/contract.ts";
 import { release, take } from "../runner/leases.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { mergeDirect, type MergeDeps } from "./index.ts";
-import { runTrain, type BatchDeps } from "./batch.ts";
-import type { BatchCand, MemberInfo, MergeSource, MergeVerdict } from "./source.ts";
+import { directHold, runTrain, type BatchDeps, type DirectHold } from "./batch.ts";
+import type { BatchCand, MemberInfo, MergePick, MergeSource, MergeVerdict } from "./source.ts";
 
 /** A queued item, as next() put it in the queue (`ItemRow.mergeQueued`) with the row's approver and rank. */
 export type MergeQueueEntry = {
@@ -104,10 +104,12 @@ const heldEnd = (b: BatchView): boolean => b.state === "failed" && HELD_ENDS.inc
  * is the queue's: in it at the same head, made as its approver. The write grants read item_state again at the write. `active`: the
  * repo's active batches at the start of the pass.
  */
-export function queueSource(db: Db, queue: MergeQueue, active: readonly BatchView[]): MergeSource {
+export function queueSource(db: Db, queue: MergeQueue, active: readonly BatchView[], hold: DirectHold | null = null): MergeSource {
   const { repo } = queue;
   const at = new Map(queue.entries.map((e) => [e.item.number, e]));
   const batched = membership(active);
+  /** Fresh PRs the direct merges held back this pass (directHold): batched like stale ones. */
+  const toCar = new Set<number>();
   const queuedAt = (number: number, head: string): MergeQueueEntry | null => {
     const e = at.get(number);
     return e && e.head === head ? e : null;
@@ -122,12 +124,19 @@ export function queueSource(db: Db, queue: MergeQueue, active: readonly BatchVie
     discussionHolds: false,
     batchBuilds: true,
     // A PR already in a car stays there: it lands with its car. A red-main PR goes first (design 4.2), whatever order the queue came in.
-    direct: async () => queue.entries.filter((e) => e.fresh && !batched.has(e.item.number))
-      .sort((a, b) => Number(b.redMain !== null) - Number(a.redMain !== null))
-      .map((e) => ({ number: e.item.number, head: e.head, path: pathOf(e), staleOk: false, ci: "", mergeable: "" })),
+    // A fresh PR whose merge would make the CI of the car that lands next stale once more (directHold) goes to the next car instead.
+    async direct() {
+      const picks = queue.entries.filter((e) => e.fresh && !batched.has(e.item.number))
+        .sort((a, b) => Number(b.redMain !== null) - Number(a.redMain !== null))
+        .map((e): MergePick => ({ number: e.item.number, head: e.head, path: pathOf(e), staleOk: false, ci: "", mergeable: "" }));
+      if (!hold) return picks;
+      const out: MergePick[] = [];
+      for (const p of picks) if (await hold(p)) toCar.add(p.number); else out.push(p);
+      return out;
+    },
     async batchable(taken) {
       const held = await heldNow();
-      const stale = queue.entries.filter((e) => !e.fresh && !taken.has(e.item.number) && !held.has(e.item.number));
+      const stale = queue.entries.filter((e) => (!e.fresh || toCar.has(e.item.number)) && !taken.has(e.item.number) && !held.has(e.item.number));
       if (!stale.length) return [];
       const items = await loadItems(db, stale.map((e) => e.item), "pr");
       return stale.map((e): BatchCand => {
@@ -225,7 +234,7 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   const key = (number: number): ItemKey => ({ repo, number });
   const before = (await loadBatchRun(db, repo)).active;
   const was = membership(before);
-  const source = queueSource(db, queue, before);
+  const source = queueSource(db, queue, before, await directHold(db, repo, deps.batch, log));
   await mergeDirect(db, source, { repo, dryRun: false, by: "pipeline", report: apply, call: { by: "job", job } }, log, deps.merge);
   // A landing batch's members are working from right before its merge call until the batch ends.
   const onLanding = async (b: BatchView, members: readonly { number: number; head_oid: string }[]) => {
