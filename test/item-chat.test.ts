@@ -53,6 +53,20 @@ async function seed(): Promise<Db> {
   await finishRun(db, run, { state: "done", output: "o", costUsd: 0.4 });
   await db.run(db.k.insertInto("opus_review_history").values({ repo: "photocraft", number: 7, head_oid: "a".repeat(40), at: at(2), model: "opus", mode: "full", verdict: "take", sure: 1, reason: "one fix" }));
   await db.run(db.k.insertInto("audit").values({ at: at(2, 10), login: "bot", action: "review-post", target: "photocraft#7", details: JSON.stringify({ head: "a".repeat(40), state: "done", text: "review text" }) }));
+  // Bookkeeping and repeats of other entries: the status comment's edit, a pipeline state row, a triage pass's rating of many items.
+  await db.run(db.k.insertInto("audit").values([
+    { at: at(2, 11), login: "pr-status", action: "pr-status-comment-edit", target: "photocraft#7", details: JSON.stringify({ text: "**Running: review**", state: "done" }) },
+    { at: at(2, 12), login: "pipeline", action: "preapproval", target: "photocraft#7", details: JSON.stringify({ id: 1, state: "ci" }) },
+  ]));
+  const triage = await insertRun(db, { jobId: null, step: "prioritize", stage: 2, promptId: "priority.jev", promptVersion: "1", provider: "jev", model: "jev", items: [{ repo: "photocraft", number: 7 }, { repo: "photocraft", number: 8 }], prompt: "p" });
+  await db.run(db.k.updateTable("agent_runs").set({ started_at: at(2, 13) }).where("id", "=", triage));
+  await finishRun(db, triage, { state: "done", output: "o" });
+  // A conflict merge: its model call, then the step's row.
+  const resolve = await insertRun(db, { jobId: null, step: "fixup", stage: 6, promptId: "fixup.conflict", promptVersion: "1", provider: "claude", model: "sonnet", items: [{ repo: "photocraft", number: 7 }], prompt: "p" });
+  await db.run(db.k.updateTable("agent_runs").set({ started_at: at(2, 14) }).where("id", "=", resolve));
+  await finishRun(db, resolve, { state: "done", output: "o", costUsd: 0.1 });
+  await db.run(db.k.updateTable("agent_runs").set({ ended_at: at(2, 15) }).where("id", "=", resolve));
+  await db.run((db.k as any).insertInto("conflict_merges").values({ repo: "photocraft", number: 7, from_head: "a".repeat(40), to_head: "b".repeat(40), state: "merged", files: "[]", attempt: 1, created_at: at(2, 16) }));
 
   await db.run(k.insertInto("chat_conversations").values({ repo: "photocraft", number: 7, is_main: 1, title: "Review", created_at: at(1), created_by: "maint" }));
   await db.run(k.insertInto("chat_messages").values([
@@ -95,6 +109,9 @@ test("the chat tells an item as bubbles, replies, work and folded GitHub and Dis
   const work = es.filter((e) => e.t === "work");
   assert.equal(work.filter((e) => e.eventId?.startsWith("review:")).length, 1, "the review is shown once");
   assert.ok(!work.some((e) => e.eventId?.startsWith("run:")), "its model call is inside the review, not a row of its own");
+  assert.ok(!work.some((e) => e.eventId?.startsWith("audit:")), "the review's post, the status comment's edit and state rows stay in Events");
+  const conflict = work.find((e) => e.eventId?.startsWith("conflict:"));
+  assert.ok(conflict && conflict.model === "sonnet" && conflict.costUsd !== null, "the conflict merge's model call is inside its entry, with its model and cost");
 
   const github = es.filter((e) => e.t === "github");
   const folded = github[1]!;

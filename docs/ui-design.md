@@ -112,7 +112,7 @@ Rules:
 
 ### Item page
 
-- A header with the status, the next step and badges (weight, duplicates, outside hold, security findings for staff), over the chat with AutoCraft: people's messages from every surface, AutoCraft's replies and recommendations, its work rows, and folded GitHub and Discord lines. Holds and paused steps show as a notice with their button above the composer.
+- A header with the status, the next step and badges (weight, duplicates, outside hold, security findings for staff), over the chat with AutoCraft: people's messages from every surface, AutoCraft's replies and recommendations, its work rows (one per step it ran, with the step's model calls inside; bookkeeping writes such as the status comment's edits, assignment, labels and state rows, and triage passes over many items, stay in Events), and folded GitHub and Discord lines. Holds and paused steps show as a notice with their button above the composer.
 - The side dock holds the GitHub and Events tabs beside the chat, resizable, with a width remembered per viewer and tab. Phones show Chat, GitHub and Events as tabs under the header.
 - `?tab=github|events&event=<id>` opens a tab, and an event in Events; a work row opens its event.
 
