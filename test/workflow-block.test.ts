@@ -93,8 +93,9 @@ test("a stop at a blocker and a person's command, in any order: both stand, and 
     }[text], label);
     if (text === "urgent") assert.equal(last.weight, 10, label);
     assert.equal(await activeLegs(w), last.state === "running" ? 1 : 0, label);
-    // The leg ended by the command, or with the stop it belongs to.
-    assert.equal((await legs(w))[0]!.reason_code, n === 0 && text.startsWith("stop") ? "person" : "blocked", label);
+    // The leg the blocker parked: a stop ends it as the person's, a yes or an approval resumes it (its stop cleared), and otherwise it stays
+    // parked with the stop it belongs to.
+    assert.equal((await legs(w))[0]!.reason_code, text.startsWith("stop") ? "person" : last.state === "running" ? null : "blocked", label);
     assert.ok(last.blocker !== "other", `${label}: the leg's own end is not a blocker`);
     w.close();
   }
@@ -143,7 +144,7 @@ test("a blocker found while an integration batch holds the PR leaves the batch a
 
   await db.run(db.k.updateTable("merge_batches").set({ state: "failed" }));
   await advanceWorkflows(db);
-  assert.deepEqual([(await liveWorkflow(db, "app", 1))!.state, (await legs(w)).map((l) => [l.state, l.reason_code])], ["blocked", [["cancelled", "blocked"]]]);
+  assert.deepEqual([(await liveWorkflow(db, "app", 1))!.state, (await legs(w)).map((l) => [l.state, l.reason_code])], ["blocked", [["parked", "blocked"]]]);
 });
 
 /** Issue 7 started with Implement, its attempt's PR 8 open at our commit sha8; `approved`: its merge too. */

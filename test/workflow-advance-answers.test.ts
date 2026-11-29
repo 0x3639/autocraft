@@ -36,7 +36,8 @@ test("a plain approval does not accept a hold review nobody was shown: the hold 
   await advanceWorkflows(db);
   const wf = (await liveWorkflow(db, "app", 2))!;
   assert.deepEqual([wf.state, wf.rec], ["running", null]);
-  assert.deepEqual((await w.rows("SELECT state FROM preapprovals WHERE number = 2 ORDER BY id")).map((r) => r.state), ["failed", "fixup"], "the hold stops the leg, and its fix-up comes first");
+  // The hold stops the leg; its fix-up comes first, and the same leg waits for it with the approval it had.
+  assert.deepEqual((await w.rows("SELECT state, fix_id IS NOT NULL AS fix FROM preapprovals WHERE number = 2 ORDER BY id")).map((r) => [r.state, Number(r.fix)]), [["fixup", 1]], "the hold stops the leg, and its fix-up comes first");
 });
 
 test("an answer is for the head its question showed: after an author push it approves nothing, and the question is asked again at the new head", async () => {
@@ -235,7 +236,8 @@ test("the merge leg a question ended is no reason to ask again after an answer t
   await pause();
   await advanceWorkflows(w.db);
   const asked = (await liveWorkflow(w.db, "app", 2))!;
-  assert.deepEqual([asked.blocker, (await leg2(w)).state], ["failed-twice", "cancelled"]);
+  // The question parks the leg; the merge approval carries through it.
+  assert.deepEqual([asked.blocker, (await leg2(w)).state], ["failed-twice", "parked"]);
   await pause();
   const o = await answer(w, "yes");
   assert.equal(o.outcome, "run", o.line);

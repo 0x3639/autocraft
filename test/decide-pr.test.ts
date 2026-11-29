@@ -274,8 +274,9 @@ const rows: Row[] = [
   { name: "cifix: infra failure is rerun once", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra"], infraRuns: [11] }) }, expect: { actions: ["cifix:rerun"] } },
   { name: "cifix: a PR a person started is rerun in a repo that is off", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra"], infraRuns: [11] }), repoOn: false }, expect: { actions: ["cifix:rerun"] } },
   { name: "cifix: a rerun of a PR nobody started needs the repo on", facts: { ...UNSTARTED, ...CI_FAIL, cifix: cifix({ states: ["infra"], infraRuns: [11] }), repoOn: false }, expect: { actions: [] } },
-  { name: "cifix: rerun done, checks not read since", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra", "rerun"], infraRuns: [11], rerunAt: "2026-11-04T11:30:00.000Z" }) }, expect: { actions: [] } },
-  { name: "cifix: rerun done, checks read after it: fix", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra", "rerun"], infraRuns: [11], rerunAt: "2026-11-04T10:30:00.000Z" }) }, expect: { actions: ["cifix:work"] } },
+  { name: "cifix: rerun done, checks not read since", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra", "rerun"], infraRuns: null, reruns: 1, rerunRuns: [11], rerunAt: "2026-11-04T11:30:00.000Z" }) }, expect: { actions: [] } },
+  // A transient failure read again after the rerun is due the next one (infraRuns set again); the rows above have none read since.
+  { name: "cifix: rerun done, checks read after it: fix", facts: { ...CI_FAIL, cifix: cifix({ states: ["infra", "rerun"], infraRuns: null, reruns: 1, rerunRuns: [11], rerunAt: "2026-11-04T10:30:00.000Z" }) }, expect: { actions: ["cifix:work"] } },
   { name: "cifix: a push or comment at this head ends the work", facts: { ...CI_FAIL, cifix: cifix({ states: ["pushed"], tries: 1 }) }, expect: { actions: [] } },
   { name: "cifix: not while a maintainer requested changes", facts: { ...CI_FAIL, cifix: cifix(), changesRequested: { why: "w", live: false } }, expect: { state: "changes-requested", actions: [] } },
   { name: "cifix: a take-fix PR goes through the fix-up first", facts: { ...CI_FAIL, ...TAKE_FIX, fixup: fixup(), cifix: cifix() }, expect: { actions: ["fixup:fix"] } },

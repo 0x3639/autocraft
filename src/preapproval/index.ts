@@ -57,7 +57,7 @@ import { permKey, standings, type Standing } from "../data/access/index.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { addTurns } from "../data/conversations/index.ts";
 import {
-  addFixupRequests, addLegs, adoptLegs, endFixupRequests, listWorkflows, loadFixupRequests, loadLegPass, loadLegs, loadWorkflowFacts, moveFixupRequests, moveLegs, relinkLegFix, resumeLeg,
+  addFixupRequests, addLegs, adoptLegs, endFixupRequests, listWorkflows, loadFixupRequests, loadLegPass, loadLegs, loadWorkflowFacts, moveFixupRequests, moveLegs, relinkLegFix, resumeLeg, LEG_FINAL,
   type LegContext, type LegMove, type LegPass, type LegRow, type LegState, type WorkflowFact,
 } from "../data/workflow/index.ts";
 import type { Db } from "../db/index.ts";
@@ -265,6 +265,14 @@ export async function checkFixup(db: Db, o: { repo: string; number: number; by: 
   return {
     write: async (workflowId) => {
       if (merge && await hasLeg(db, repo, number)) throw busy(ref);
+      // The approval carries through what stopped the workflow's own leg: that leg waits for this fix-up, and no new one is made.
+      const last = merge ? (await loadLegs(db, [{ repo, number }], { latestOnly: true })).get(ref)?.at(-1) : undefined;
+      if (last && last.workflow_id === workflowId && resumable(last)) {
+        const request = (await addFixupRequests(db, [{ repo, number, fromHead: head, instructions, by, merge: false }])).get(ref)!;
+        if (!await resumeLeg(db, { id: last.id, repo, number, workflowId, from: last.state, head, fromHead: head, by, via: "workflow", fixId: request.requestId })) throw busy(ref);
+        await say(db, repo, number, `${by} approved a merge after a fix-up: a fix-up of ${short(head)} is queued; if its review says take and CI is green, the PR goes to the merge queue.`);
+        return last.id;
+      }
       const made = (await addFixupRequests(db, [{ repo, number, fromHead: head, instructions, by, merge, ...(merge ? { workflowId } : {}) }])).get(ref);
       await say(db, repo, number, merge
         ? `${by} approved a merge after a fix-up: a fix-up of ${short(head)} is queued; if its review says take and CI is green, the PR goes to the merge queue.`
@@ -287,8 +295,9 @@ export async function checkFixup(db: Db, o: { repo: string; number: number; by: 
  */
 /**
  * A leg of the workflow that stopped while the approval stands, which goes on when the workflow does: parked at a blocker, ended by a stop of
- * its own, or by an author's push the workflow's review round took in; and a leg an earlier release cancelled at a blocker other than the
- * author's commits. A person's cancel, a lost approval or approver, and a closed PR end the approval with the leg.
+ * its own, or by an author's push the workflow's review round took in; and a leg an earlier release cancelled at a blocker. A cancel at a
+ * blocker marked final (the author's commits beyond the approval, an approver gone), a person's cancel, a lost approval and a closed PR end
+ * the approval with the leg.
  */
 export function resumable(l: Pick<LegRow, "state" | "reason" | "reason_code" | "reason_params">): boolean {
   if (l.state === "parked" || l.state === "failed") return true;
@@ -297,9 +306,9 @@ export function resumable(l: Pick<LegRow, "state" | "reason" | "reason_code" | "
   if (code === "author-push" || code === "head-back") return true;
   // A cancel at a blocker, as an earlier release wrote it; one for a lost approver carries its own code and ends the approval.
   if (code !== "blocked") return false;
-  let params: { blocker?: unknown } | null = null;
-  try { params = l.reason_params ? JSON.parse(l.reason_params) as { blocker?: unknown } : null; } catch { params = null; }
-  return l.reason === `cancelled by ${ACTOR}` && params?.blocker !== "author-commits";
+  let params: Record<string, unknown> | null = null;
+  try { params = l.reason_params ? JSON.parse(l.reason_params) as Record<string, unknown> : null; } catch { params = null; }
+  return l.reason === `cancelled by ${ACTOR}` && !params?.[LEG_FINAL];
 }
 
 export async function checkMergeLeg(db: Db, o: { repo: string; number: number; by: string; via?: string; head?: string; fromHead?: string }): Promise<CheckedStep> {

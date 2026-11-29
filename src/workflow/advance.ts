@@ -595,6 +595,8 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
     const r = await blockWorkflow(db, {
       w: w0, patch: withStep({ ...patch, state: "blocked" }), at, line: patch.rec?.text ?? null, pr: target === null ? null : { repo: w.repo, number: target }, leg: legRow,
       stop: { code: "blocked", who: "person", params: { blocker: patch.blocker }, text: OWN_CANCEL },
+      // The approval carries through every blocker but the author's commits beyond it and an approver gone, which end the leg for good.
+      legEnd: patch.blockerParams?.code === "actor-gone" ? { to: "cancelled", code: "actor-gone" } : patch.blocker === "author-commits" ? { to: "cancelled", code: "blocked" } : { to: "parked", name: patch.blocker },
     });
     switch (r) {
       case "written": writes.stored.add(w0.id); return w0.state === "blocked" ? null : "blocked";

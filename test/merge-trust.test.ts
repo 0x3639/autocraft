@@ -236,8 +236,9 @@ test("a conflict merge of ours that was force-pushed away is made again, and aft
   await w.db.run(w.db.k.updateTable("pr_checks").set({ mergeable: "CONFLICTING" }));
   await w.db.run(w.db.k.updateTable("items").set({ base_ref: "main" }));
   const conflicts = async () => (await w.prPlan(1)).actions.filter((a) => a.kind === "conflict" && a.params?.bucket === "merge").length;
-  // After the last try the PR approved for merge is not left to its contributor: the workflow asks its approver, and its leg ends with that question.
-  for (const [to, again, leg] of [["sha1b", 1, "ci"], ["sha1c", 0, "cancelled"]] as const) {
+  // After the last try the PR approved for merge is not left to its contributor: the workflow asks its approver, and its leg is parked at that
+  // question, the merge approval kept.
+  for (const [to, again, leg] of [["sha1b", 1, "ci"], ["sha1c", 0, "parked"]] as const) {
     assert.equal(await conflicts(), 1);
     const at = new Date().toISOString();
     await merged("same")(w, 1, "sha1", to);

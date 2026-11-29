@@ -157,23 +157,23 @@ export const fixable = (rec: Recommendation, f: PrFacts, o: Asked): Recommendati
  * no longer shows a wait that the leg's hand-over, hold or pre-merge review made: a question of one of those stands until it is answered.
  */
 export const STEP_WAITS: ReadonlySet<string> = new Set<WaitCode>([
-  // A conflict our step could not resolve, red CI the CI fix could not repair or had nothing to fix, a comment that failed, a merge batch it
-  // failed alone in, a merge state GitHub does not compute: each stands only while the step facts say so (tries superseded, a push of ours,
-  // green CI, a grant), so the question is re-derived from them on every pass.
-  "conflict-person", "mergeable-unknown", "ci-fix-failed", "ci-own-breakage", "ci-nothing-to-fix", "ask-failed", "batch-failed",
+  // A conflict our step could not resolve, red CI the CI fix could not repair or had nothing to fix, a comment that failed, a merge state
+  // GitHub does not compute: each stands only while the step facts say so (tries superseded, a push of ours, green CI, a grant), so the
+  // question is re-derived from them on every pass. A failed batch is not one: its hand-over is what clears it, and a question about it
+  // closes only on an answer (a lone CI failure asks as a failed step, src/core/decide.ts aloneWait).
+  "conflict-person", "mergeable-unknown", "ci-fix-failed", "ci-own-breakage", "ci-nothing-to-fix", "ask-failed",
 ]);
 
 /** Whether a question kept with only the wait `wait` that asked it may close once the plan no longer stops there (causeWent). */
 export const waitCloses = (wait: string, approved: boolean): boolean => !approved || STEP_WAITS.has(wait);
 
-/** Causes a step wait's own re-derivation covers: it closes the question whenever they would, and also when the step can run again. */
-const COVERED: ReadonlySet<string> = new Set(["conflict", "red-ci"]);
-
-/** The question of the plan's wait `code`. Its cause is its own where one says more, else the wait itself where that may close (waitCloses). */
+/**
+ * The question of the plan's wait `code`. Its cause is its own where one says more, else the wait itself where that may close (waitCloses).
+ * A step wait with a cause of its own is re-derived besides, while it stops an approved item (stepStop).
+ */
 function recFor(code: WaitCode, f: PrFacts, wait: string | null, o: Asked): Recommendation {
   const rec = waitRec(code, f, wait, o);
-  const own = rec.cause && !(STEP_WAITS.has(code) && COVERED.has(rec.cause.code));
-  return own || !waitCloses(code, o.approved) ? rec : { ...rec, cause: { code: "wait", wait: code } };
+  return rec.cause || !waitCloses(code, o.approved) ? rec : { ...rec, cause: { code: "wait", wait: code } };
 }
 
 /**

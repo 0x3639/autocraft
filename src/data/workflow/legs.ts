@@ -18,6 +18,8 @@ const ACTIVE_LEGS = ["fixup", "review", "ci", "queued"];
 /** The `reason_params` keys of a parked leg: the state it was parked from, and its `updated_at` then. */
 export const PARKED_FROM = "parkedFrom";
 export const PARKED_AT = "parkedAt";
+/** The `reason_params` key of a leg a blocker cancelled for good: the approval no longer applies, so nothing resumes it. */
+export const LEG_FINAL = "final";
 
 /**
  * A parked leg as it stood when it was parked, for the planner's facts (data/workflow/rows.ts): its state and time then. Null for a leg that
@@ -218,7 +220,7 @@ export async function endParkedWorkflowLegs(db: Db, workflowIds: number[], by: s
  * workflow got past): the same row starts over in `review` at `head`, as a new leg would (addLegs), with the approval it was given. Applies only
  * while the leg is still in `from` and the PR has no other active leg (the partial unique index). Audits the move as `preapproval`. True when it moved.
  */
-export async function resumeLeg(db: Db, r: { id: number; repo: string; number: number; workflowId: number; from: string; head: string; fromHead: string; by: string; via: string }): Promise<boolean> {
+export async function resumeLeg(db: Db, r: { id: number; repo: string; number: number; workflowId: number; from: string; head: string; fromHead: string; by: string; via: string; /** A fix-up request the leg waits for: it goes on in `fixup`, with no head until the push, as a fix-up's new leg would (addFixupRequests). */ fixId?: number }): Promise<boolean> {
   const q = queryDb(db);
   const k = q.k as any;
   const now = new Date().toISOString();
@@ -228,10 +230,12 @@ export async function resumeLeg(db: Db, r: { id: number; repo: string; number: n
     // Only while its workflow is still live: one that ended meanwhile takes its leg with it.
     const live = await q.get(k.selectFrom("main.item_workflows").select("id").where("id", "=", r.workflowId).where("state", "in", LIVE_STATES));
     if (!live) return false;
-    const got = await q.all(k.updateTable("main.preapprovals").set({ state: "review", head: r.head, from_head: r.fromHead, fix_id: null, by: r.by, reason: null, reason_code: null, reason_params: null, updated_at: now })
+    const fix = r.fixId !== undefined, state = fix ? "fixup" : "review";
+    const got = await q.all(k.updateTable("main.preapprovals").set({ state, head: fix ? null : r.head, from_head: r.fromHead, fix_id: r.fixId ?? null, by: r.by, reason: null, reason_code: null, reason_params: null, updated_at: now })
       .where("id", "=", r.id).where("state", "=", r.from).returning(["id"])) as { id: number }[];
     if (!got.length) return false;
-    await addAudit(db, [{ login: r.by, action: "preapproval", target: refKey(r.repo, r.number), at: now, details: { id: r.id, from: r.from, state: "review", head: r.head, queued: "merge-queue", resumed: true, via: r.via } }]);
+    if (fix) await q.run(k.updateTable("main.operator_fixups").set({ preapproval_id: r.id }).where("id", "=", r.fixId));
+    await addAudit(db, [{ login: r.by, action: "preapproval", target: refKey(r.repo, r.number), at: now, details: { id: r.id, from: r.from, state, head: fix ? r.fromHead : r.head, ...(fix ? {} : { queued: "merge-queue" }), resumed: true, via: r.via } }]);
     return true;
   });
 }
