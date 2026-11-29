@@ -7,13 +7,12 @@
 import { filterSeq } from "../../async-seq.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { readFileSync } from "node:fs";
-import type { BuildEnv, BuildFeatureState, ScreenshotSetups, BuildFeatures, BuildSummary, BuildTask, BuildTaskDetail, TaskFilter, TaskPage, TaskState } from "../../../web/src/api/types.ts";
+import type { BuildEnv, BuildFeatureState, BuildFeatures, BuildSummary, BuildTask, BuildTaskDetail, TaskFilter, TaskPage, TaskState } from "../../../web/src/api/types.ts";
 import { absolute, implementationShotPath, SHOT_FILE } from "../../build/artifacts.ts";
 import { callRunner, runnerClient, RunnerError } from "../../remote/runner-client.ts";
 import { BuildError, createEnv, listEnvs, rotateKey, updateEnv } from "../../build/envs.ts";
 import { PRIVATE_STEPS, cancelTask, getTaskDetail, listTasks, summary } from "../../build/tasks.ts";
 import { BUILD_FEATURES, REPO_SCOPED, featureStates, shownFeatures, isFeature, setFeature, type BuildFeature } from "../../build/features.ts";
-import { ScreenshotConfigError, deleteConfig, listConfigs, putConfig } from "../../verify/screenshot-config.ts";
 import { audit } from "../audit.ts";
 import { scopeOf, perDayOf, setScope, setPerDay } from "../../prbuild/select.ts";
 import type { CacheReport, PrBuildScope } from "../../../web/src/api/types.ts";
@@ -142,12 +141,6 @@ export const postFeature = async (db: Db, req: Req): Promise<BuildFeatures> => {
   return featuresOf(db, req);
 };
 
-async function screenshotSetups(db: Db, req: Req): Promise<ScreenshotSetups> {
-  const shown = new Set(await visibleRepos(db, req));
-  const manageable = await filterSeq([...shown].sort(), async (r) => await mayRunRepo(req.user, r));
-  return { setups: (await listConfigs(db)).filter((c) => shown.has(c.repo)).map(({ repo, updatedBy, updatedAt, ...config }) => ({ repo, config, updatedBy, updatedAt })), manageable };
-}
-
 /** An operator, or a maintainer with write access to the repo, changes its build settings. */
 async function needRunRepo(req: Req, repo: string | undefined): Promise<void> {
   if (!repo || !await mayRunRepo(req.user, repo)) throw new HttpError(403, "only an operator, or a maintainer with write access to the repo, changes its build settings");
@@ -157,29 +150,6 @@ async function trackedRepo(db: Db, repo: string): Promise<string> {
   if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new HttpError(400, "repo must be a tracked repo");
   return repo;
 }
-
-export const screenshots = async (db: Db, req: Req): Promise<ScreenshotSetups> => {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the screenshot setup");
-  return screenshotSetups(db, req);
-};
-
-export const putScreenshots = async (db: Db, req: Req): Promise<ScreenshotSetups> => {
-  await needRunRepo(req, req.params.repo);
-  const repo = await trackedRepo(db, req.params.repo);
-  try {
-    await putConfig(db, req.user.login, repo, req.json);
-  } catch (e) {
-    if (e instanceof ScreenshotConfigError) throw new HttpError(400, e.message);
-    throw e;
-  }
-  return screenshotSetups(db, req);
-};
-
-export const deleteScreenshots = async (db: Db, req: Req): Promise<ScreenshotSetups> => {
-  await needRunRepo(req, req.params.repo);
-  if (!await deleteConfig(db, req.user.login, req.params.repo)) throw new HttpError(404, "no screenshot setup for that repo");
-  return screenshotSetups(db, req);
-};
 
 /** An artifact's bytes: from the artifact directory when it is on this disk, otherwise from the runner, which stored them. */
 async function artifactBytes(db: Db, taskId: number, name: string, login: string): Promise<Buffer> {

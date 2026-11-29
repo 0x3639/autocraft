@@ -69,7 +69,7 @@ const REDIRECTS: [path: string, element: ReactElement][] = [
   ["reports", <RedirectTo to="/stats" search="" />],
   ["stuck", <RedirectTo to="/items" search="?q=is:stuck" />],
   // The pages that became folds of Stats open their fold, with their query.
-  ...["progress", "cost", "classifiers", "rates", "downloads", "nightly"].map((p): [string, ReactElement] => [p, <RedirectTo to="/stats" hash={`#${p}`} />]),
+  ...["progress", "cost", "classifiers", "rates", "downloads"].map((p): [string, ReactElement] => [p, <RedirectTo to="/stats" hash={`#${p}`} />]),
   ["inference", <RedirectTo to="/admin/inference" search="" />],
   ["access", <RedirectTo to="/admin/users" search="" />],
   ["admin/audit", <RedirectTo to="/audit" />],

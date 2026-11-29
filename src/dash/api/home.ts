@@ -51,8 +51,6 @@ export async function problems(db: Db, o: Omit<ProblemFacts, "facts"> & { stops:
     out.push({ kind: p.area === "deadline" ? "stuck" : "health", title: p.text, detail: "", to: p.to, ...(action && { action }) });
   }
   if (staff) {
-    for (const f of facts.gaveUp)
-      out.push({ kind: "gave-up", title: `${f.repo} finding ${f.number}: fix gave up after ${f.fix_attempts} round${f.fix_attempts === 1 ? "" : "s"}`, detail: f.last_failure ?? "", to: `/security/${f.repo}/${f.number}` });
     for (const r of facts.ciFixFailed)
       out.push({ kind: "gave-up", title: `${r.repo}#${r.number}: CI fix gave up`, detail: r.title ?? "", to: itemsListPath([r]) });
     for (const r of facts.closesFailed) {

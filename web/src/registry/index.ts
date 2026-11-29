@@ -20,7 +20,6 @@ import { connectModule } from "../modules/connect";
 import { pipelineModule } from "../modules/pipeline";
 import { mainCiModule } from "../modules/mainci";
 import { batchModule } from "../modules/batch";
-import { securityModule } from "../modules/security";
 import { similarModule } from "../modules/similar";
 
 export const modules: FeatureModule[] = [
@@ -43,7 +42,6 @@ export const modules: FeatureModule[] = [
   pipelineModule,
   mainCiModule,
   batchModule,
-  securityModule,
   similarModule,
 ];
 

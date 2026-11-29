@@ -12,13 +12,10 @@ import { createMaintainMock } from "./maintainMock";
 import { createRepoSwitchMock } from "./repoSwitchMock";
 import { createMaintainItemMock } from "./maintainItemMock";
 import { createActivityMock } from "./activityMock";
-import { createAreasMock } from "./areasMock";
-import { createSecurityMock } from "./securityMock";
 import { createItemPagesMock, type ItemPagesApi } from "./itemPagesMock";
 import { authorStatsFor } from "./browseMock";
 import { createBuildMock } from "./buildMock";
 import { createWorkspacesMock } from "./workspacesMock";
-import { createNightlyMock } from "./nightlyMock";
 import { createPipelineMock } from "./pipelineMock";
 import { createPromptsMock } from "./promptsMock";
 import { semanticHits } from "./similarFixtures";
@@ -235,7 +232,6 @@ export function createMockApi(): Api {
     },
     progress: () => wait(progress()),
     mainCi: () => wait(mainCi()),
-    ...createAreasMock(me, changed),
     ...createAdminMock(me, changed),
     mcp: mcpMock.mcp,
     inference: mcpMock.inference,
@@ -254,8 +250,6 @@ export function createMockApi(): Api {
     ...createActivityMock(),
     ...createBuildMock(me, changed),
     ...createWorkspacesMock(me),
-    ...createNightlyMock(me, changed),
-    ...createSecurityMock(me, changed),
     ...createQueueMock(me, changed),
     ...createMaintainMock(me),
     ...createRepoSwitchMock(me, changed),

@@ -13,7 +13,6 @@ import { useRepoFlip } from "../../lib/hooks";
 import { useUser } from "../../shell/UserContext";
 import { RepoSettings } from "../admin/repoDetail";
 import { Toggle, useRepoWrite } from "../admin/repoParts";
-import { RepoAreasSection } from "./areas";
 import { RepoGuidanceSection } from "./guidance";
 import { Fold, List, Loading, RefPage } from "./parts";
 
@@ -115,7 +114,7 @@ function Settings({ name }: { name: string }) {
     <Fold title={t("Settings")} className="border-t border-line pt-3">
       <div className="pb-2">
         <ErrorLine error={write.error} />
-        <RepoSettings r={r} write={write} staff />
+        <RepoSettings r={r} write={write} />
         {operator && <div className="mt-4"><Toggle r={r} write={write} /></div>}
       </div>
     </Fold>
@@ -166,7 +165,6 @@ function RepoPage({ name }: { name: string }) {
               <Link to="/contributors" className="rounded text-accent-ink underline underline-offset-2">{t("Contributors")}</Link>.
             </p>
           </Fold>
-          <RepoAreasSection repo={name} />
           <RepoGuidanceSection repo={name} />
           {user.role !== "viewer" && r.canRun && <Settings name={name} />}
         </>

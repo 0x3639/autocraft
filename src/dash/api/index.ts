@@ -42,9 +42,6 @@ import * as authors from "./authors.ts";
 import * as maintainItem from "./maintain-item.ts";
 import * as runners from "./runners.ts";
 import * as modelQueue from "./model-queue.ts";
-import * as areas from "./areas.ts";
-import * as security from "./security.ts";
-import * as securityPage from "./security-page.ts";
 import * as insight from "./insight.ts";
 import * as pipeline from "./pipeline.ts";
 import * as outside from "./outside.ts";
@@ -59,7 +56,6 @@ import { itemPage } from "./item-page.ts";
 import { itemChat, postChat, postChatWithdraw } from "./item-chat.ts";
 import { trace as itemTrace, traceDetail as itemTraceDetail } from "./trace.ts";
 import { mergedAsApproved, postmergeOf } from "./postmerge.ts";
-import * as nightly from "./nightly.ts";
 import { canSeeInternals } from "./staff.ts";
 import * as operator from "./operator.ts";
 import { actionsOf as releasesOf } from "../../operator-actions.ts";
@@ -435,11 +431,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "POST", pattern: "/api/items/:repo/:n/review-again", handler: ok(operator.reviewItemAgain) },
     { method: "POST", pattern: "/api/items/:repo/:n/verify-again", handler: ok(operator.verifyItemAgain) },
     { method: "POST", pattern: "/api/items/:repo/:n/stop-fix", handler: ok(operator.stopFixItem) },
-    get("/api/areas/:repo", areas.repoAreas),
-    { method: "POST", pattern: "/api/areas/:repo/edit", handler: ok(areas.edit) },
-    { method: "POST", pattern: "/api/areas/:repo/run", handler: ok(areas.run) },
-    { method: "POST", pattern: "/api/area-proposals/:id/accept", handler: ok(areas.acceptProposalApi) },
-    { method: "POST", pattern: "/api/area-proposals/:id/dismiss", handler: ok(areas.dismiss) },
     { method: "POST", pattern: "/api/items/:repo/:n/batch-again", handler: ok(operator.batchItemAgain) },
     heavy(get("/api/search", async (db, req) => req.query.get("mode") === "semantic" ? sim.semanticSearch(db, req, vectors) : items.quickSearch(db, req)), (q) => q.get("mode") === "semantic"),
     get("/api/progress", async (db, req) => await progress(db, await hiddenRepos(db, req))),
@@ -545,33 +536,16 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "POST", pattern: "/api/tasks/:id/cancel", handler: ok(build.cancel) },
     { method: "GET", pattern: "/api/tasks/:id/artifacts/:name", external: true, handler: build.artifact },
     { method: "GET", pattern: "/api/implementations/:id/shots/:file", external: true, handler: build.implementationShot },
-    get("/api/nightly", nightly.grid),
-    get("/api/nightly/bench/:repo/:bench", nightly.series),
-    { method: "POST", pattern: "/api/nightly/select", handler: ok(nightly.select) },
-    { method: "POST", pattern: "/api/nightly/issue", handler: ok((db, req) => nightly.openIssue(db, req)) },
     get("/api/build/summary", build.buildSummary),
     get("/api/build/features", build.features),
     { method: "POST", pattern: "/api/build/features", handler: ok(build.postFeature) },
-    get("/api/build/screenshots", build.screenshots),
-    { method: "PUT", pattern: "/api/build/screenshots/:repo", handler: ok(build.putScreenshots) },
-    { method: "DELETE", pattern: "/api/build/screenshots/:repo", handler: ok(build.deleteScreenshots) },
     scoped(get("/api/next", next)),
     get("/api/batches/:id", batchOne),
     scoped(get("/api/queue/page", queuePage)),
     { method: "POST", pattern: "/api/merge/batch-remove", handler: ok(async (db, req) => batchRemovePr(db, req, opts.exec)) },
     { method: "POST", pattern: "/api/queue/batches/:id/stop", handler: ok(async (db, req) => batchStop(db, req, opts.exec)) },
-    get("/api/repos/:repo/security", security.security),
-    post("/api/repos/:repo/security/scans", security.startScan),
-    get("/api/security/scans", security.scans),
-    get("/api/security/scans/:id", security.scanOf),
-    post("/api/security/scans/:id/stop", security.stopScan),
-    post("/api/security/scans/:id/continue", security.continueScan),
-    get("/api/security/findings/:repo/:n", security.finding),
-    post("/api/security/findings/:repo/:n", security.actOnFinding),
     scoped(get("/api/live-board", live)),
     get("/api/health", health),
     heavy(get("/api/similar/:repo/:n", async (db, req) => sim.similar(db, req, vectors))),
-    get("/api/security/findings", securityPage.securityFindings),
-    get("/api/security/findings/:repo/:n/page", securityPage.findingPage),
   ];
 }

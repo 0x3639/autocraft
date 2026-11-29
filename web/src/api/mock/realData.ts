@@ -5,8 +5,8 @@ import { barFromStatus } from "./itemPagesData";
 import { withTimeline, type ResultCard, type ResultTone } from "./storyMock";
 import type { PeekRow } from "./itemPagesData";
 import type {
-  FindingPageData, ItemPageHeader, GithubEvent, GithubSide, HistoryCall, HistoryEntry, HistoryKind, ItemPageData, ItemPhase, ItemState, ItemStatus,
-  OpusReviewEntry, ReviewTrigger, ReviewVerdict, CiState, FindingView,
+  ItemPageHeader, GithubEvent, GithubSide, HistoryCall, HistoryEntry, HistoryKind, ItemPageData, ItemPhase, ItemState, ItemStatus,
+  OpusReviewEntry, ReviewTrigger, ReviewVerdict, CiState,
 } from "../types";
 
 type Json = Record<string, any>;
@@ -17,8 +17,8 @@ export interface RealItem {
   decision?: Json; choices?: Json | null; conversation?: { turns?: Json[] };
   plan: Json[]; planHistory: Json[]; reviewHistory: Json[]; verifications: Json[];
 }
-export interface RealExport { exportedAt: string; items: RealItem[]; findings: { repo: string; number: number; finding: FindingView }[] }
-export interface RealPages { exportedAt: string; pages: ItemPageData[]; rows: PeekRow[]; findings: Map<string, FindingPageData> }
+export interface RealExport { exportedAt: string; items: RealItem[] }
+export interface RealPages { exportedAt: string; pages: ItemPageData[]; rows: PeekRow[] }
 
 const short = (s: string | null | undefined) => (s ?? "").slice(0, 7);
 const json = <T,>(s: unknown, fallback: T): T => { if (typeof s !== "string") return (s as T) ?? fallback; try { return JSON.parse(s) as T; } catch { return fallback; } };
@@ -247,26 +247,9 @@ export function pageOf(r: RealItem): ItemPageData {
   });
 }
 
-/** A finding page for staff: the finding as exported plus a status line from its state. */
-export function findingPageOf(f: FindingView, now: string): FindingPageData {
-  const waiting: Record<string, [ItemPhase, string | null, string | null]> = {
-    new: ["Waiting for a person", "a decision to fix", "Fix opens a private fix"],
-    fixing: ["Fixing", "the fix rounds", "Opus review of the patch"],
-    ready: ["Waiting for a person", "Land or an advisory", "Land opens a quiet pull request"],
-  };
-  const [phase, w, next] = waiting[f.state] ?? ["Closed", null, null];
-  const kinds: Record<string, string> = { area: "Area scan", verify: "Verification", model: "Threat model", fix: "Fix" };
-  return {
-    finding: f, question: null, attempts: 0, rounds: [], costUsd: f.timeline.reduce((s, c) => s + (c.costUsd ?? 0), 0),
-    status: { phase, waiting: w, next, since: f.updatedAt ?? now },
-    history: f.timeline.map((c, i) => ({ id: `t${i}`, at: c.at, step: kinds[c.kind] ?? c.kind, outcome: c.ok ? "done" : "failed", model: "Opus", costUsd: c.costUsd, kind: "model" as const, calls: [], writeId: null })),
-  };
-}
-
 export function convertReal(x: RealExport): RealPages {
   const ok = x.items.filter((i) => i.item && !i.item.error);
   const pages = ok.map(pageOf);
   const rows = pages.map((p, i): PeekRow => ({ repo: p.repo, number: p.number, kind: p.kind, state: p.state, title: p.title, author: p.author ?? null, status: p.status, updatedAt: ok[i]!.item.updatedAt, closes: [] }));
-  const findings = new Map(x.findings.filter((f) => f.finding && !("error" in f.finding)).map((f) => [`${f.repo}#${f.number}`, findingPageOf(f.finding, x.exportedAt)]));
-  return { exportedAt: x.exportedAt, pages, rows, findings };
+  return { exportedAt: x.exportedAt, pages, rows };
 }

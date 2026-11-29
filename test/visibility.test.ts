@@ -152,19 +152,6 @@ describe("repo visibility", () => {
     assert.deepEqual(read, []);
   });
 
-  test("the Security list and the finding page are staff only", async () => {
-    await db.run(db.k.insertInto("security_scans").values({ id: 900, repo: "open-app", state: "done", started_by: "boss", started_at: "2026-01-01T00:00:00Z" }));
-    await db.run(db.k.insertInto("security_findings").values({ repo: "open-app", number: 1, scan_id: 900, area: "a", title: "t", severity: "high", urgent: 0, state: "new", refs: "[]", reach: "r", impact: "i", fingerprint: "fp1", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" }));
-    for (const login of ["reader", "outsider"]) {
-      const c = await signedIn(login);
-      assert.equal(await c.status("/api/security/findings"), 404, login);
-      assert.equal(await c.status("/api/security/findings/open-app/1/page"), 404, login);
-    }
-    const c = await signedIn("maint");
-    assert.equal((await c.get<{ groups: { rows: unknown[] }[] }>("/api/security/findings")).groups[0]!.rows.length, 1);
-    assert.equal(await c.status("/api/security/findings/open-app/1/page"), 200);
-  });
-
   test("a viewer with read permission, and an operator, see it", async () => {
     for (const login of ["reader", "boss"]) {
       const c = await signedIn(login);

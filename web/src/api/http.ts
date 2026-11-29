@@ -95,15 +95,6 @@ export function createHttpApi(): Api {
     }),
     repos: () => get("/api/repos"),
     repoOwners: () => get("/api/repos/owners"),
-    areas: {
-      get: (repo) => get(`/api/areas/${encodeURIComponent(repo)}`),
-      edit: (repo, edit) => post(`/api/areas/${encodeURIComponent(repo)}/edit`, edit),
-      run: (repo, step) => post(`/api/areas/${encodeURIComponent(repo)}/run`, { step }),
-      accept: (id, body) => post(`/api/area-proposals/${id}/accept`, body ?? {}),
-      dismiss: async (id) => {
-        await post(`/api/area-proposals/${id}/dismiss`);
-      },
-    },
     live: () => get("/api/live-board"),
     health: () => get("/api/health"),
     item: (repo, number) => get(`/api/items/${encodeURIComponent(repo)}/${encodeURIComponent(String(number))}`),
@@ -152,24 +143,12 @@ export function createHttpApi(): Api {
     },
     itemPeek: (repo, number) => get(`/api/items/${encodeURIComponent(repo)}/${encodeURIComponent(String(number))}/peek`),
     authorStats: (login) => get(`/api/authors/${encodeURIComponent(login)}`),
-    securityList: () => get("/api/security/findings"),
-    findingPage: (repo, number) => get(`/api/security/findings/${encodeURIComponent(repo)}/${number}/page`),
     mainCi: () => get("/api/main-ci"),
     contributors: {
       list: (filter) => get(`/api/contributors${qs(filter)}`),
       previewRule: (rule) => get(`/api/contributors/rule-preview${qs(rule)}`),
       setRule: (rule) => post("/api/contributors/rule", rule),
       override: (login, input) => post(`/api/contributors/${encodeURIComponent(login)}/override`, input),
-    },
-    security: {
-      overview: (repo) => get(`/api/repos/${encodeURIComponent(repo)}/security`),
-      startScan: (repo, capUsd) => post(`/api/repos/${encodeURIComponent(repo)}/security/scans`, { capUsd }),
-      stopScan: (id) => post(`/api/security/scans/${id}/stop`),
-      continueScan: (id, capUsd) => post(`/api/security/scans/${id}/continue`, { cap: capUsd }),
-      scans: (repo) => get(`/api/security/scans${qs({ repo })}`),
-      scan: (id) => get(`/api/security/scans/${id}`),
-      finding: (repo, number) => get(`/api/security/findings/${encodeURIComponent(repo)}/${number}`),
-      act: (repo, number, action, reason) => post(`/api/security/findings/${encodeURIComponent(repo)}/${number}`, { action, reason }),
     },
     repoSwitch: {
       get: (repo) => get(`/api/repos/${encodeURIComponent(repo)}/switch`),
@@ -278,17 +257,6 @@ export function createHttpApi(): Api {
     buildFeatures: {
       list: () => get("/api/build/features"),
       set: (input) => post("/api/build/features", input),
-    },
-    nightly: {
-      grid: () => get("/api/nightly"),
-      series: (repo, bench) => get(`/api/nightly/bench/${encodeURIComponent(repo)}/${encodeURIComponent(bench)}`),
-      select: (input) => post("/api/nightly/select", input),
-      openIssue: (input) => post("/api/nightly/issue", input),
-    },
-    screenshotSetup: {
-      list: () => get("/api/build/screenshots"),
-      put: (repo, config) => put(`/api/build/screenshots/${encodeURIComponent(repo)}`, config),
-      remove: (repo) => del(`/api/build/screenshots/${encodeURIComponent(repo)}`),
     },
     workspaces: {
       list: (f) => get(`/api/workspaces${qs(f)}`),
