@@ -25,7 +25,7 @@
 // Quoted lines and code are not read; inline code in a fix's words stays part of them.
 import { commentLines } from "../github/comment-lines.ts";
 import { parseBranch, parsePrRef } from "../repin/manifest.ts";
-import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "./types.ts";
+import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "./parsed.ts";
 import { commandOf, COMMANDS, HOLD_WORDS, weightWord, YES_TRAILERS, YES_WORDS } from "./vocab.ts";
 
 export type ParseOptions = {
@@ -157,6 +157,9 @@ const CODE_RE = /\u0002(\d+)\u0002/g;
  * one is never read as a command, whatever else it says; the hold phrases that hold one ("not yet", "don't merge yet") are read before this.
  */
 export const GUARD = /(?<![\w-])(?:not|never|maybe|perhaps|unless|dont|do not|cannot|cant|wont|shouldnt|should|could we|can we)(?![\w-])|n't(?![\w-])|\?/i;
+
+/** Words that reverse or postpone a command: a reply holding one is never read back as that command. */
+export const MEANING_WORDS = /(?<![\w-])(?:don't|dont|do not|not|no|never|wait|hold|stop|pause|later|unless|but|if|instead|n't)(?![\w-])|n't(?![\w-])/i;
 
 /**
  * The command in a GitHub comment, or null when no line of it is addressed to the app. A command starts on a line of its own with

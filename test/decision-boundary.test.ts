@@ -23,7 +23,7 @@ const DECIDES: Record<Kind, readonly string[]> = {
   workflow: [
     "src/workflow/advance.ts",
     "src/workflow/apply.ts",
-    "src/workflow/resolve.ts",
+    "src/commands/resolve.ts",
     "src/workflow/retired-stops.ts",
     "src/workflow/store.ts",
   ],

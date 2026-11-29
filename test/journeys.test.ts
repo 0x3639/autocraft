@@ -15,7 +15,7 @@ import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";
 import { runCommand } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { OPERATOR, untilQuiet } from "./world-db.ts";
 import { reportingTaskRunner } from "./fake-runner.ts";
 import { excluded } from "../src/db/kx.ts";

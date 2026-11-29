@@ -1,8 +1,8 @@
 // Maintainer text to workflow actions: the parser and the resolver decide what runs, and anything unclear runs nothing.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { describe as describe_, parse, parseComment } from "../src/workflow/parse.ts";
-import { resolve, type ItemState } from "../src/workflow/resolve.ts";
+import { describe as describe_, parse, parseComment } from "../src/commands/parse.ts";
+import { resolve, type ItemState } from "../src/commands/resolve.ts";
 import { recommendationLine, replyLine } from "../src/workflow/status.ts";
 import type { ItemWorkflow, PlanPart, Recommendation } from "../src/workflow/types.ts";
 

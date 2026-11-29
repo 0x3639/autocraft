@@ -25,7 +25,7 @@ import { liveWorkflow } from "../src/workflow/store.ts";
 import { LANES, planCtx } from "../src/runner/autopilot.ts";
 import { checkRequest } from "../src/runner/jobs.ts";
 import { runCommand } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { OPERATOR, T1, tmpdir, untilQuiet, world, type World } from "./world-db.ts";
 import { reportingTaskRunner } from "./fake-runner.ts";
 import { DIFF, endLint, fresh, gitWorld, keep, quiet, sh } from "./journeys-world.ts";

@@ -2,7 +2,7 @@
 // They change local tables only; the pipeline picks the item up on its next pass. `stopFixItem` runs the item commands.
 import { ActionError, batchAgain, reviewAgain, verifyAgain } from "../../operator-actions.ts";
 import { loadItems } from "../../data/mirror/index.ts";
-import { parse } from "../../workflow/parse.ts";
+import { parse } from "../../commands/parse.ts";
 import { runCommand } from "../../workflow/apply.ts";
 import { cancelPreapproval, preapprovalOf } from "../../preapproval/index.ts";
 import { HttpError } from "../server/util.ts";

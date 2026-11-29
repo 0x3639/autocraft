@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseComment } from "../src/workflow/parse.ts";
+import { parseComment } from "../src/commands/parse.ts";
 import { addressNames, shownMention, validMentionName } from "../src/github/slugs.ts";
 
 const names = addressNames("example-bot", "example");

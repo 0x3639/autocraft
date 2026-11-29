@@ -1,5 +1,5 @@
 // Commands to the GitHub App in a GitHub comment. A comment line that starts with `@<app-slug>` is an answer: the text after the
-// mention is read by the workflow parser (src/workflow/parse.ts parseComment) and run by the command core (src/workflow/apply.ts
+// mention is read by the workflow parser (src/commands/parse.ts parseComment) and run by the command core (src/workflow/apply.ts
 // runCommand, via github), the same words as on every other surface (`@<app-slug> fix-up and merge`, `@<app-slug> yes`,
 // `@<app-slug> drop 2`, `@<app-slug> autorepin <pull request>`). `merge queue` is read as `merge`. A comment acts on the item it is
 // written on: a list naming another item, or several, runs nothing. The app answers in the thread with the confirmation line, or
@@ -36,10 +36,11 @@ import { ghComment, WritePacedError, type Writer } from "./write.ts";
 import { envVar } from "../env.ts";
 import { t } from "../i18n/index.ts";
 import { runCommand, type Actor, type CommandResult } from "../workflow/apply.ts";
-import { namesOption, READ_BACKGROUND_WAIT_MS, runText, type ReadDeps } from "../workflow/read.ts";
+import { namesOption, runText } from "../commands/run-text.ts";
+import { READ_BACKGROUND_WAIT_MS, type ReadDeps } from "../commands/read.ts";
 import { commentLines } from "./comment-lines.ts";
-import { commentCondition, commentQuestion, parseComment, withoutMention } from "../workflow/parse.ts";
-import { linkAskTurn, linkingComment, recordSaid } from "../workflow/said.ts";
+import { commentCondition, commentQuestion, parseComment, withoutMention } from "../commands/parse.ts";
+import { linkAskTurn, linkingComment, recordSaid } from "../commands/said.ts";
 import { askQuestion } from "../conversations/ask.ts";
 import type { ItemRef, Parsed } from "../workflow/types.ts";
 import type { Db } from "../db/index.ts";
@@ -390,7 +391,7 @@ function addressedText(body: string, names: readonly string[]): string {
 }
 
 /**
- * Reads an answer the parser could not read with a model (src/workflow/read.ts runText), off the drain, which would otherwise wait for the
+ * Reads an answer the parser could not read with a model (src/commands/run-text.ts runText), off the drain, which would otherwise wait for the
  * call; then settles the command and posts its answer. Just before a command the reading runs, the comment is read again, as a typed one
  * is: deleted or changed meanwhile, the command ends unanswered; when GitHub cannot give it, the command stays queued and is tried again. It is pinned to the PR's head at the comment, as a typed one is. The row
  * stays queued meanwhile, and the drain passes over it (`reading`); after a restart the drain reads it again.

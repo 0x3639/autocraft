@@ -12,7 +12,7 @@ import { activeBatch, batchOf, ControlError, endStoppedBatch, removeFromBatch } 
 import { ownedBy } from "../owners.ts";
 import { inActiveBatch } from "../preapproval/index.ts";
 import { runCommand, type Actor, type ItemOutcome } from "./apply.ts";
-import { saying } from "./said.ts";
+import { saying } from "../commands/said.ts";
 import { endLeg } from "./effects.ts";
 import type { Parsed, Surface } from "./types.ts";
 

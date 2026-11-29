@@ -11,7 +11,7 @@ import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";
 import { findAutoStops, startAutoStops } from "../src/workflow/auto-stop.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";
 import { askedLogins, openQuestion } from "../src/workflow/asked.ts";
 import { stateLine } from "../src/workflow/status.ts";

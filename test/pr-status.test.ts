@@ -8,7 +8,7 @@ import { MARKER, isNext, onlyWaitFlip, runPrStatus, withoutPosition } from "../s
 import type { Exec } from "../src/fixup/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { runCommand } from "../src/workflow/apply.ts";
-import { parse } from "../src/workflow/parse.ts";
+import { parse } from "../src/commands/parse.ts";
 import { OPERATOR, world } from "./world-db.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 
