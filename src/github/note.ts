@@ -1,6 +1,6 @@
 // The first line of every text AutoCraft posts to GitHub. src/github/write.ts adds it, so no post can skip it.
 // No Node imports: the Prompts page lists templates that show the line.
-import { modelLabel } from "../review/post-template.ts";
+import { modelLabel } from "../task/review/post-format.ts";
 
 /**
  * Who stands behind the post.

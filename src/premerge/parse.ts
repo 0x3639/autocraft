@@ -3,7 +3,8 @@
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { safePath } from "../task/protected.ts";
 import type { LintProblem } from "../replylint.ts";
-import { CLAIM_INCOMPLETE, DOUBT_CHARS, DOUBT_TRIED_CHARS, decisionShapeProblems, doubtAndDecisionTexts, evidenceAt, lintDoubtsAndDecision, OPUS_MAX_FIXES, parseDecision, parseDoubts, REFERENCE_LEAK, parseClaims, type Claim, type Doubt, type ParsedDoubt, parseStatementConflicts, type ReviewDecision, type StatementConflict, type OwnerStatement } from "../review/opus-parse.ts";
+import { CLAIM_INCOMPLETE, DOUBT_CHARS, DOUBT_TRIED_CHARS, decisionShapeProblems, doubtAndDecisionTexts, evidenceAt, lintDoubtsAndDecision, OPUS_MAX_FIXES, parseDecision, parseDoubts, REFERENCE_LEAK, parseClaims, type Claim, type Doubt, type ParsedDoubt, parseStatementConflicts, type ReviewDecision, type StatementConflict } from "../review/opus-parse.ts";
+import type { OwnerStatement } from "../memory/prompt.ts";
 import { BLOCKING_CLASSES, NO_FILE, blockingOf, notBlocking, type Blocking, type PremergeFinding } from "./types.ts";
 
 export const PREMERGE_MAX_FINDINGS = 30;

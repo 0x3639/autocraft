@@ -18,7 +18,7 @@ import type { ItemsCall } from "./items-worker.ts";
 import { ThreadCall } from "../thread-call.ts";
 import { snapshotFile } from "../itemtools/snapshot.ts";
 import { MAX_AROUND, MAX_RESULTS, referenceAround, referenceSearch, type Passage, type SearchOptions } from "../data/external/index.ts";
-import { diffCacheDir } from "../review/diff.ts";
+import { diffCacheDir } from "../task/review/diff.ts";
 import { REFERENCE_SERVER } from "./bundle.ts";
 import { relayCheck } from "./check-relay.ts";
 import { relayWorkspaceCall } from "../build/workspace-relay.ts";

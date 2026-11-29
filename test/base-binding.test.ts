@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { baseRefusal } from "../src/merge/base.ts";
-import { cachedDiff, diffCacheDir, type DiffFetcher } from "../src/review/diff.ts";
+import { cachedDiff, diffCacheDir, type DiffFetcher } from "../src/task/review/diff.ts";
 import { decidePr } from "../src/core/decide.ts";
 import { authorWrites, ensureAuthorWrites } from "../src/fixup/author-permission.ts";
 import { prFacts } from "./world.ts";

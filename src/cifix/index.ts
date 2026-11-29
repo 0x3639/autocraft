@@ -46,7 +46,7 @@ import { ghExec, type Gh } from "../merge/safe-merge.ts";
 import { checkLine, parseCheck, recordCheck } from "../patchcheck/index.ts";
 import { CHECK_DIFF_CAP, CHECK_PATCH_CAP, type FixupCheckInput } from "../patchcheck/types.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
-import { cachedDiff, ghDiff, type DiffFetcher } from "../review/diff.ts";
+import { cachedDiff, ghDiff, type DiffFetcher } from "../task/review/diff.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForPr } from "../sandbox/index.ts";
 import { checkoutDiff } from "../fixup/diff-view.ts";

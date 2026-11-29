@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { runOpusReview, type OpusDeps } from "../src/review/opus.ts";
 import { runPremerge } from "../src/premerge/review.ts";
-import type { DiffResult } from "../src/review/diff.ts";
+import type { DiffResult } from "../src/task/review/diff.ts";
 import { tmpdir, world, type World } from "./world-db.ts";
 
 const quiet = () => {};

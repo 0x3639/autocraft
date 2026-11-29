@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { diffCacheDir } from "../review/diff.ts";
+import { diffCacheDir } from "../task/review/diff.ts";
 import type { Crate } from "./types.ts";
 import { slugOf } from "../owners.ts";
 import { readEnvFor } from "../github/read.ts";

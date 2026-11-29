@@ -1,6 +1,5 @@
 // The owner statements a review of a PR gets: the closest ones to the PR's embedding, from the PR's own repo.
-import type { OwnerStatement } from "../review/opus-parse.ts";
-import { STATEMENT_PROMPT_CHARS } from "../review/opus-parse.ts";
+import { STATEMENT_PROMPT_CHARS, type OwnerStatement } from "./prompt.ts";
 import { loadStatementPools } from "../data/conversations/index.ts";
 import { loadEmbeddingVectors } from "../data/triage/index.ts";
 import type { Db } from "../db/index.ts";

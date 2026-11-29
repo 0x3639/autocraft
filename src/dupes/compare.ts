@@ -17,7 +17,7 @@ import { ownerOf } from "../owners.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { checksOfAll } from "../review/checks.ts";
-import { cachedDiff, codeDiff, ghDiff, type DiffFetcher } from "../review/diff.ts";
+import { cachedDiff, codeDiff, ghDiff, type DiffFetcher } from "../task/review/diff.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import type { Lint } from "../replylint.ts";
 import { compareCanonical, canonInfo, canonInfoAll, pickCanonical, type CanonInfo } from "./canonical.ts";

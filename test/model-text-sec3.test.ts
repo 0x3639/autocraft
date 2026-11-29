@@ -2,12 +2,13 @@
 // owner statements and reference pages a posted review may not carry.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reviewBody } from "../src/review/post-template.ts";
+import { reviewBody } from "../src/task/review/post-format.ts";
 import { issueBody } from "../src/postmerge/template.ts";
 import { cleanReason } from "../src/act/templates.ts";
 import { implCommitMessage, implTitle } from "../src/implement/template.ts";
 import { relatedStatements } from "../src/memory/retrieve.ts";
-import { publicTexts, statementsList } from "../src/review/opus-parse.ts";
+import { publicTexts } from "../src/review/opus-parse.ts";
+import { statementsList } from "../src/memory/prompt.ts";
 import { quotedTexts, shingleSet, statementProblems } from "../src/reference-lint.ts";
 import { toBlob } from "../src/embed/store.ts";
 import { carryTexts, parsePrComparison } from "../src/dupes/group.ts";

@@ -1,7 +1,7 @@
 // Content a person looks at before it merges, whatever the review says: the README, brand files, CI and build configuration,
 // submodules, symlinks, modes and binaries, lockfile changes beyond registry updates, test files the review could not show,
 // and third-party links or images in docs. Pure: it reads a unified diff and the whole files cached beside it (see facts.ts).
-import { MAX_DIFF_CHARS, codeDiff, isDeletedFile, isNewFile, splitDiff, textBefore, wholeInDiff, type FileDiff } from "../review/diff.ts";
+import { MAX_DIFF_CHARS, codeDiff, isDeletedFile, isNewFile, splitDiff, textBefore, wholeInDiff, type FileDiff } from "../task/review/diff.ts";
 import { isTrustPath } from "./trust-paths.ts";
 import { manifestRiskChanged } from "./cargo-manifest.ts";
 import { lockfileReasons } from "./lockfiles.ts";

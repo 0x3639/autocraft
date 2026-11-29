@@ -8,7 +8,7 @@ import { CHECK_DIFF_CAP, CHECK_PATCH_CAP } from "../patchcheck/types.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { parseCheck, checkLine } from "../patchcheck/index.ts";
 import { queueLintFor, readLint } from "../prepush/index.ts";
-import { cachedDiff } from "../review/diff.ts";
+import { cachedDiff } from "../task/review/diff.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { parseFixes } from "./candidates.ts";
 import { DIFF_CAP, FILE_CAP, TOTAL_CAP, defaultDeps, type FixupDeps } from "./index.ts";

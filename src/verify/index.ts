@@ -18,7 +18,7 @@ import { VERIFY_PLAN } from "../agents/steps.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForPr } from "../sandbox/index.ts";
-import { cachedDiff, codeDiff, ghDiff, type DiffFetcher } from "../review/diff.ts";
+import { cachedDiff, codeDiff, ghDiff, type DiffFetcher } from "../task/review/diff.ts";
 import { cachedCrates, ghApi, ghCrates, type CratesFetcher } from "./crates.ts";
 import { NOT_RUST_REASON, type VerifyCandidate } from "./candidates.ts";
 import type { By } from "../core/gates.ts";

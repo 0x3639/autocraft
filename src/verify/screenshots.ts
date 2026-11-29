@@ -22,7 +22,7 @@ import { cancelOpen, oneLine, outcomeOf } from "./results.ts";
 import { featureOn } from "../build/features.ts";
 import { runModelStep } from "../agents/step.ts";
 import { VERIFY_COMPARE, VERIFY_SCREENSHOT } from "../agents/steps.ts";
-import { cachedDiff, codeDiff, splitDiff } from "../review/diff.ts";
+import { cachedDiff, codeDiff, splitDiff } from "../task/review/diff.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { matchesGlob } from "node:path";

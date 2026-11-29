@@ -5,10 +5,10 @@ import {
   sensitiveReasons, CI_FILES_REASON as CI, EXTERNAL_LINK_REASON as LINK, FILE_KIND_REASON as KIND, TESTS_UNREAD_REASON, UNREADABLE_PATH_REASON,
 } from "../src/core/sensitive.ts";
 import { LOCK_ALONE_REASON, LOCK_CHECKSUM_REASON, LOCK_SOURCE_REASON } from "../src/core/lockfiles.ts";
-import { MAX_DIFF_CHARS, codeDiff } from "../src/review/diff.ts";
+import { MAX_DIFF_CHARS, codeDiff } from "../src/task/review/diff.ts";
 import { buildScripts } from "../src/task/protected.ts";
 import { workflowSteps } from "../src/core/workflow-runs.ts";
-import { REREADS_PER_HOUR, extrasPending, rereadPaceAt, takeRereadSlot } from "../src/review/diff.ts";
+import { REREADS_PER_HOUR, extrasPending, rereadPaceAt, takeRereadSlot } from "../src/task/review/diff.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

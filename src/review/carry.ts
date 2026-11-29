@@ -4,7 +4,7 @@
 // same way (carriedPremerges): it is read again only where a later head got a review that counts (src/core/evidence.ts premergeSource).
 import { ourPathIn, type OurCommit } from "./ours.ts";
 import { storedDecision, storedDoubts, type OpusReview, type ReviewFix } from "./opus-parse.ts";
-import { reviewAfterBaseMerge } from "./own-diff.ts";
+import { reviewAfterBaseMerge } from "../task/review/own-diff.ts";
 import { mergeApprovalsIn, mergeApprovedIn } from "../core/author-round.ts";
 import { askedParts, beyondPlanned, partsBeside, premergeSource, type ChainReview } from "../core/evidence.ts";
 import { findingsOf } from "../premerge/store.ts";

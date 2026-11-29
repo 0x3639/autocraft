@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { getTask, logTail, TERMINAL } from "../build/tasks.ts";
 import { ghExec } from "../merge/safe-merge.ts";
-import { ghDiff } from "../review/diff.ts";
+import { ghDiff } from "../task/review/diff.ts";
 import { changedRsFiles, queueLint, queueLintFor, readLint, type Finding, type LintJob } from "./index.ts";
 import { cratesForTests } from "./tests.ts";
 import { ghCrates } from "../verify/crates.ts";

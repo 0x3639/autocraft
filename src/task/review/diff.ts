@@ -6,16 +6,16 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { envVar } from "../env.ts";
-import { ownerOf, slugOf } from "../owners.ts";
-import { readEnv, readEnvFor } from "../github/read.ts";
-import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "../core/workflow-runs.ts";
-import { lockfileNeedsWhole } from "../core/lockfiles.ts";
-import { sensitiveReasons } from "../core/sensitive.ts";
-import type { Db } from "../db/index.ts";
-import { setting, writeSetting } from "../data/control/index.ts";
-import { loadAllDiffFacts, loadDiffFacts, markDiffRead, removeDiffFacts, saveDiffFacts, setDiffFactsIf, type DiffFactsRow } from "../data/mirror/index.ts";
-import { loadLatestReviews } from "../data/review/index.ts";
+import { envVar } from "../../env.ts";
+import { ownerOf, slugOf } from "../../owners.ts";
+import { readEnv, readEnvFor } from "../../github/read.ts";
+import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "../../core/workflow-runs.ts";
+import { lockfileNeedsWhole } from "../../core/lockfiles.ts";
+import { sensitiveReasons } from "../../core/sensitive.ts";
+import type { Db } from "../../db/index.ts";
+import { setting, writeSetting } from "../../data/control/index.ts";
+import { loadAllDiffFacts, loadDiffFacts, markDiffRead, removeDiffFacts, saveDiffFacts, setDiffFactsIf, type DiffFactsRow } from "../../data/mirror/index.ts";
+import { loadLatestReviews } from "../../data/review/index.ts";
 
 // gh picks its account from the working directory, so it runs in this repo.
 const REPO_DIR = fileURLToPath(new URL("../..", import.meta.url));

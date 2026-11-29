@@ -34,7 +34,7 @@ import { Client, type Querier } from "../mirror.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
-import { cachedDiff, ghDiff, type DiffFetcher } from "../review/diff.ts";
+import { cachedDiff, ghDiff, type DiffFetcher } from "../task/review/diff.ts";
 import { checkoutDiff } from "./diff-view.ts";
 import { checkLine, parseCheck, recordCheck } from "../patchcheck/index.ts";
 import { CHECK_DIFF_CAP, CHECK_PATCH_CAP, type FixupCheckInput } from "../patchcheck/types.ts";

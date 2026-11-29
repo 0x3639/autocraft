@@ -1,5 +1,5 @@
 // The base branch a review read its diff against, and what may merge into which base.
-import { dropCachedDiff } from "../review/diff.ts";
+import { dropCachedDiff } from "../task/review/diff.ts";
 import { applyLocal, loadRepos } from "../data/mirror/index.ts";
 import { loadReviewsAt } from "../data/review/index.ts";
 import type { Db } from "../db/index.ts";
