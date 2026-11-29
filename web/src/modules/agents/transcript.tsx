@@ -1,6 +1,5 @@
 // The full transcript of one attempt of a model call: model text, thinking, each tool call with its arguments and result.
 import { useState } from "react";
-import { Link } from "react-router-dom";
 import { BrainIcon, ChatTextIcon, DownloadSimpleIcon, FlagCheckeredIcon, GearSixIcon, TerminalWindowIcon, UserIcon, WrenchIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
@@ -31,33 +30,7 @@ const OUTCOME: Record<AgentRunTranscript["outcome"], { label: string; tone: "ok"
 const FOLD_LINES = 14;
 
 const clock = (iso: string | null) => (iso ? new Date(iso).toISOString().slice(11, 19) : "");
-export const kib = (n: number) => (n < 1024 * 1024 ? `${num(Math.max(1, Math.round(n / 1024)))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
-
-/** One line per transcript of a run, linking to its page (the run detail's Transcripts list). */
-export function TranscriptLinks({ runId, transcripts, off }: { runId: number; transcripts: AgentRunTranscript[]; off?: boolean }) {
-  if (transcripts.length === 0 && !off) return null;
-  return (
-    <section aria-label={t("Transcripts")}>
-      <h3 className="text-xs font-semibold text-ink/65">{t("Transcripts")}</h3>
-      {off && <p className="mt-1 text-sm text-ink/65">{t("Transcripts are off for this instance.")}</p>}
-      {transcripts.length > 0 && <ul className="mt-1 divide-y divide-line rounded border border-line">
-        {transcripts.map((x) => (
-          <li key={x.id}>
-            <Link to={`/agents/${runId}/transcripts/${x.id}`} className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-sm hover:bg-ink/[0.04]">
-              <span className="font-medium text-accent-ink">
-                {t("Attempt")} {x.attempt + 1}
-              </span>
-              <Badge tone={OUTCOME[x.outcome].tone}>{t(OUTCOME[x.outcome].label)}</Badge>
-              <span className="num text-ink/65">
-                {num(x.lines)} {t("events")} · {num(x.toolCount)} {t("tool calls")} · {kib(x.bytes)}
-              </span>
-            </Link>
-          </li>
-        ))}
-      </ul>}
-    </section>
-  );
-}
+const kib = (n: number) => (n < 1024 * 1024 ? `${num(Math.max(1, Math.round(n / 1024)))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
 function EntryText({ e }: { e: TranscriptEntry }) {
   const lines = e.text.split("\n");
@@ -116,9 +89,9 @@ function TranscriptBody({ v }: { v: TranscriptView }) {
   return (
     <>
       <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
-        <Link to={`/agents/${v.runId}`} className="num font-medium text-accent-ink hover:underline">
+        <span className="num font-medium">
           {t("Run")} {v.runId}
-        </Link>
+        </span>
         <span>
           {t("Attempt")} {x.attempt + 1}
         </span>
@@ -153,7 +126,7 @@ export function TranscriptPage({ params }: ViewProps) {
   const runId = Number(params.id), id = Number(params.tid);
   const q = useQuery<TranscriptView>(`transcript-${runId}-${id}`, (a) => a.agents.transcript(runId, id));
   return (
-    <HostFrame.Provider value={{ title: t("Transcript"), back: { to: `/agents/${runId}`, label: `${t("Run")} ${runId}` } }}>
+    <HostFrame.Provider value={{ title: t("Transcript"), back: { to: "/agents", label: t("Agents") } }}>
       <Page title={t("Transcript")}>
         {q.error && <ErrorLine error={q.error.message} className="mt-3" />}
         {!q.data && !q.error && <p className="mt-3 text-sm text-ink/50">{t("Loading.")}</p>}

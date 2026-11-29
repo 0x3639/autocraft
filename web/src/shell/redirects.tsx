@@ -5,10 +5,10 @@ import { decisionItem, itemPath } from "../lib/links";
 import { ALL } from "../api/scope";
 import { useUser } from "./UserContext";
 
-/** `search` replaces the query; without it the old query stays. `hash` names the part of the page to open. */
-function RedirectTo({ to, search, hash = "" }: { to: string; search?: string; hash?: string }) {
+/** `search` replaces the query; without it the old query stays. */
+function RedirectTo({ to, search }: { to: string; search?: string }) {
   const loc = useLocation();
-  return <Navigate to={`${to}${search ?? loc.search}${hash}`} replace />;
+  return <Navigate to={`${to}${search ?? loc.search}`} replace />;
 }
 
 /** Old item links: `/item/<repo>/<n>` and the `<repo>/<n>` form of a decision link. */
@@ -24,12 +24,11 @@ function DecisionRedirect() {
   return <RedirectTo to={item ? itemPath(item.repo, item.number) : "/"} search="" />;
 }
 
-/** The old Needs page: its Stopped tab is the Work queue's waiting list, the rest is the reader's own items. */
+/** The old Needs page: its Stopped tab is the Work queue, the rest is Home (the reader's questions). */
 function NeedsRedirect() {
   const q = new URLSearchParams(useLocation().search);
   const repo = q.get("repo");
-  if (q.get("tab") === "stopped") return <RedirectTo to="/queue" search={repo ? `?repo=${encodeURIComponent(repo)}` : ""} />;
-  return <RedirectTo to="/items" search={`?filter=mine${repo ? `&repo=${encodeURIComponent(repo)}` : ""}`} />;
+  return <RedirectTo to={q.get("tab") === "stopped" ? "/queue" : "/"} search={repo ? `?repo=${encodeURIComponent(repo)}` : ""} />;
 }
 
 /** A project's home is Home narrowed to the repo. */
@@ -57,19 +56,13 @@ const REDIRECTS: [path: string, element: ReactElement][] = [
     [`${p}/:repo/:number`, <ItemRedirect />],
     [`${p}/:repo/:number/:kind`, <ItemRedirect />],
   ]),
-  ["queue/merge", <RedirectTo to="/next/merge" />],
-  ["queue/*", <RedirectTo to="/next/steps" />],
-  ["work", <RedirectTo to="/next/steps" />],
-  ["merge-queue", <RedirectTo to="/next/merge" />],
-  ["model-queue", <RedirectTo to="/agents" search="?state=waiting" />],
-  ["github-activity", <RedirectTo to="/activity" search="?kinds=write" />],
-  ["now", <RedirectTo to="/activity" search="" />],
+  ...["queue/*", "next", "next/*", "work", "merge-queue", "batches", "batches/*"].map((p): [string, ReactElement] => [p, <RedirectTo to="/queue" search="" />]),
+  ["model-queue", <RedirectTo to="/agents" search="" />],
+  ["github-activity", <RedirectTo to="/audit" search="" />],
+  ...["now", "activity", "stuck"].map((p): [string, ReactElement] => [p, <RedirectTo to="/" search="" />]),
   ["flow", <RedirectTo to="/help/workflows" search="" />],
   ["about/*", <RedirectTo to="/help" search="" />],
-  ["reports", <RedirectTo to="/stats" search="" />],
-  ["stuck", <RedirectTo to="/items" search="?q=is:stuck" />],
-  // The pages that became folds of Stats open their fold, with their query.
-  ...["progress", "cost", "classifiers", "rates", "downloads"].map((p): [string, ReactElement] => [p, <RedirectTo to="/stats" hash={`#${p}`} />]),
+  ...["reports", "progress", "cost", "classifiers", "rates", "downloads"].map((p): [string, ReactElement] => [p, <RedirectTo to="/stats" search="" />]),
   ["inference", <RedirectTo to="/admin/inference" search="" />],
   ["access", <RedirectTo to="/admin/users" search="" />],
   ["admin/audit", <RedirectTo to="/audit" />],
