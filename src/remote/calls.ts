@@ -31,7 +31,6 @@ import { INTERACTIVE_HELPER, interactive, slotsOf } from "./interactive-slots.ts
 import { holdMs, Ticket, type ClaimTry, type ClaimWaits, type EmptyReply } from "./claim-wait.ts";
 import { scaled, scaledS } from "./time-scale.ts";
 import { CALLER_STALE_MS, IDLE_FRESH_MS, SEEN_EVERY_MS } from "./room.ts";
-import { serveChecks, endChecks } from "./check-relay.ts";
 import { loadQueuedWorkspaces } from "../data/build/index.ts";
 import { WorkspaceServer, type ToolSession } from "../build/workspace-relay.ts";
 import { resumePrompt } from "../build/workspace-call.ts";
@@ -43,7 +42,6 @@ import { orderedOf, releaseSkip, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
 import { itemFilterIn, settingsOf, type RemoteView } from "./view.ts";
-import type { CheckTool } from "./checktool/index.ts";
 import type { Db } from "../db/index.ts";
 
 export { judges, roleFits, runnerTakes };
@@ -741,10 +739,7 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
     const turns = Number.isInteger(s.turns) && s.turns! >= 0 ? s.turns! : null;
     const sessionId = typeof s.sessionId === "string" && s.sessionId.length <= 200 ? s.sessionId : null;
     const costUsd = typeof s.costUsd === "number" && Number.isFinite(s.costUsd) && s.costUsd >= 0 ? s.costUsd : null;
-    let tools: Awaited<ReturnType<typeof remoteToolRows>> = [];
-    if (l.runId !== null) {
-      try { tools = await remoteToolRows(db, l.runId, l.id, rootless((s as { tools?: unknown }).tools, l.root)); } catch (e) { console.log(`tool uses of remote call ${l.id} not stored: ${(e as Error).message}`); }
-    }
+    const tools = l.runId !== null ? remoteToolRows(rootless((s as { tools?: unknown }).tools, l.root)) : [];
     // The lease can end between the check above and this write (another process expired it): then the reply is not taken.
     const r = await runners.submitLease(db, l, {
       reply: unrooted(s.text, l.root), model: s.model, usage: { ...(usage ?? usageOf({})), ...(Object.keys(byModel).length > 0 && { byModel }), ...(costUsd !== null && { costUsd }) },
@@ -854,24 +849,24 @@ export type Outcome =
   /** A follow-up turn that the session's helper did not take in time (STICKY_MS, STICKY_CAP_MS); it was withdrawn. */
   | { state: "unclaimed" };
 
-/** What an await serves while its call is leased: the check relay, the tool calls of its workspace. */
-type Held = { checks: boolean; workspaceId: number | null };
-/** A call's poll, with whether a check or a tool call of it waits to be run. */
-type Polled = runners.CallPoll & { checks: boolean; tools: boolean };
+/** What an await serves while its call is leased: the tool calls of its workspace. */
+type Held = { workspaceId: number | null };
+/** A call's poll, with whether a tool call of it waits to be run. */
+type Polled = runners.CallPoll & { tools: boolean };
 
 /**
  * The change topics whose writes change a waiting call's poll (src/data/runners/triggers.ts, src/data/build/triggers.ts): its
- * state and progress, a check requested for it, its lease starting or ending, the queue and Task Runners a queued call waits on,
+ * state and progress, its lease starting or ending, the queue and Task Runners a queued call waits on,
  * and its workspace's tool calls.
  */
 const POLL_TOPICS = ["remote-calls", "remote-queue", "remote-helpers", "workspaces"];
 
 /**
- * The poll of every call this process waits on, one read wave whatever their number (runners.loadCallPolls), with the check
- * requests and tool calls that wait for them, and the caller's `seen_at` stamp for all of them every SEEN_EVERY_MS. The wave
+ * The poll of every call this process waits on, one read wave whatever their number (runners.loadCallPolls), with the tool
+ * calls that wait for them, and the caller's `seen_at` stamp for all of them every SEEN_EVERY_MS. The wave
  * runs for a call not polled yet, when a counter of POLL_TOPICS moved, and at least every SEEN_EVERY_MS, for what moves with
  * time alone (a lease running out, a session's helper going idle). At the other poll intervals only the counters are read, and
- * the waiters get the last poll again without its checks and tool calls. A lost lease or a gone call among them is ended
+ * the waiters get the last poll again without its tool calls. A lost lease or a gone call among them is ended
  * (runners.expireLeases) and read again in the same poll; a queued call's poll carries the waits' fields. A failed read of the
  * wave fails every call waiting on it (no reply is taken by then); a write that fails after it fails only the calls it was for,
  * and a stamp that fails none: the next poll stamps again.
@@ -891,7 +886,7 @@ class CallPoller {
 
   hold(id: number, o: Held): void {
     const h = this.#held.get(id);
-    this.#held.set(id, { n: (h?.n ?? 0) + 1, checks: o.checks || !!h?.checks, workspaceId: o.workspaceId ?? h?.workspaceId ?? null });
+    this.#held.set(id, { n: (h?.n ?? 0) + 1, workspaceId: o.workspaceId ?? h?.workspaceId ?? null });
   }
   release(id: number): void {
     const h = this.#held.get(id);
@@ -943,15 +938,15 @@ class CallPoller {
       if (cached.every((c) => c && now - c.at < SEEN_EVERY_MS)) {
         const stamp = await this.#stampOf();
         if (cached.every((c) => c!.stamp === stamp)) {
-          ids.forEach((id, i) => { for (const w of batch.get(id)!) w.resolve({ ...cached[i]!.poll, checks: false, tools: false }); });
+          ids.forEach((id, i) => { for (const w of batch.get(id)!) w.resolve({ ...cached[i]!.poll, tools: false }); });
           return;
         }
       }
       const held = ids.map((id) => ({ callId: id, ...this.#held.get(id) }));
       const workspaces = held.flatMap((h) => (h.workspaceId != null ? [{ callId: h.callId, workspaceId: h.workspaceId }] : []));
       // The counters are read in the same statement as the polls, so a write after them moves the counters.
-      const [stamp, polls, checks, tools] = await db.together(() => Promise.all([
-        this.#stampOf(), runners.loadCallPolls(db, ids, now), runners.loadRequestedChecks(db, held.filter((h) => h.checks).map((h) => h.callId)), loadQueuedWorkspaces(db, workspaces),
+      const [stamp, polls, tools] = await db.together(() => Promise.all([
+        this.#stampOf(), runners.loadCallPolls(db, ids, now), loadQueuedWorkspaces(db, workspaces),
       ]));
       // A done call's poll carries the reply this wave takes, so it is never served again from here.
       for (const id of ids) {
@@ -960,7 +955,7 @@ class CallPoller {
         else this.#polls.delete(id);
       }
       const asked = new Set(workspaces.filter((w) => tools.has(w.workspaceId)).map((w) => w.callId));
-      const resolve = (id: number, p: runners.CallPoll): void => { for (const w of batch.get(id)!) w.resolve({ ...p, checks: checks.has(id), tools: asked.has(id) }); };
+      const resolve = (id: number, p: runners.CallPoll): void => { for (const w of batch.get(id)!) w.resolve({ ...p, tools: asked.has(id) }); };
       const ended = ids.filter((id) => polls.get(id)!.lost || polls.get(id)!.gone);
       await this.#hand(batch, ids.filter((id) => !ended.includes(id)), polls, now, resolve);
       if (ended.length) {
@@ -1004,28 +999,22 @@ const pollerOf = (db: Db): CallPoller => {
  * (takers.ts) throws a NoTakerError and counts as a skipped item (skipItem), so the planner runs the step again. A call withdrawn
  * because of its item (runners.ITEM_WITHDRAWN_PREFIX: merged or closed, its work ended, or taken over by a person's workflow) throws an
  * ItemWithdrawnError: the item is skipped without a failure, and nothing plans it again on that account. While the
- * call is leased, each poll runs the `check` requests the dashboard relayed for it on `check` (src/remote/check-relay.ts)
- * and the tool calls of the workspace bound to the call (src/build/workspace-relay.ts), which also run as soon as their wake
+ * call is leased, each poll runs the tool calls of the workspace bound to the call (src/build/workspace-relay.ts), which also run as soon as their wake
  * arrives. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
  */
 export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Promise<Outcome> {
   const ws = await WorkspaceServer.open(db, id, opts.workspace);
   const poller = pollerOf(db);
-  poller.hold(id, { checks: !!opts.check, workspaceId: ws?.workspaceId ?? null });
+  poller.hold(id, { workspaceId: ws?.workspaceId ?? null });
   try {
     return await pollCall(db, id, opts, ws, poller);
   } finally {
     poller.release(id);
-    // Each cleanup runs even when one before it fails.
-    try {
-      await endChecks(db, id);
-    } finally {
-      await ws?.end();
-    }
+    await ws?.end();
   }
 }
 
-type AwaitOptions = { onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; check?: Pick<CheckTool, "run">; workspace?: (db: Db, workspaceId: number) => ToolSession };
+type AwaitOptions = { onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession };
 
 const parseJson = (v: string | null): unknown => {
   if (!v) return {};
@@ -1084,7 +1073,6 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
         }
       }
     }
-    if (r.state === "leased" && opts.check && poll.checks) await serveChecks(db, id, opts.check);
     if (r.state === "leased" && ws && poll.tools) await ws.serve();
     if (r.progress !== null && r.progress !== lastProgress) {
       lastProgress = r.progress;

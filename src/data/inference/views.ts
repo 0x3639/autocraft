@@ -147,7 +147,7 @@ export async function loadRefusalCounts(db: Db, since: string, vis: RunVisibilit
 
 /**
  * Run detail; null when the run is missing or hidden from `vis`. Texts only when `vis.staff`, tool arguments likewise. 3 statements in one wave, the
- * texts (bytes) read `alone` (2 for a viewer who is not staff); the caller joins `changes.loadModelChecksOfRun` to the tools.
+ * texts (bytes) read `alone` (2 for a viewer who is not staff).
  */
 export async function loadRun(db: Db, id: number, vis: RunVisibility): Promise<RunDetail | null> {
   const q = queryDb(db);

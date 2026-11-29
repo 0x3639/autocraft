@@ -12,15 +12,11 @@ import { fixTurnMessage, mergeFixFields, needsFixTurn, type Lint, type LintProbl
 import { scrubError } from "../agents/text.ts";
 import { hasFixedCredential, scrub } from "../runner/scrub.ts";
 import { itemTools } from "../itemtools/index.ts";
-import { CHECK_SERVER } from "../remote/checktool/bridge.ts";
-import type { CheckTool } from "../remote/checktool/index.ts";
-import { CHECK_MAX_WALL_MS } from "../core/rules.ts";
 import { agentsDefinition, MCP_PATH } from "../sandbox/agents.ts";
 import { callLevel } from "../remote/level.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import { awaitCall, enqueueCall, REFUSED_PREFIX, type Outcome } from "../remote/calls.ts";
-import type { CallDeps } from "../build/session-turns.ts";
-import { queueWorkspaceCall } from "../build/workspace-call.ts";
+import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
 import type { WorkspaceToolName } from "../build/workspace-tool-specs.ts";
 import { bundleMounts, checkoutCommit, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { repoDocsFor, repoOfCheckout } from "../sandbox/repo-docs.ts";
@@ -339,13 +335,12 @@ const exitClass = (code: number | null): string => (code === null ? "timed out o
  * Prompts with `sandbox.docs` also get the default branch's AGENTS.md (as AGENTS.txt) and ROADMAP.md of the checkout's repository read-only at /repo-docs when the repo has them.
  * `shared`: for a prompt with the workspace, replaces the default workspace (every tracked repository's default branch, src/sandbox/workspace.ts).
  * `itemTools`: the item tools' read-only mounts and MCP servers (`mcpServers` as in an MCP config), for the call and its explorer; null means none, absent means `itemTools()` (src/itemtools).
- * `check`: the build tool of a patch call (src/checktool); a sandboxed call of a prompt whose sandbox allows it gets the `check` tool, and the call may run that much longer.
  * `maxWaitMs`: the longest wait for a free account slot; past it the call throws a WaitLimitError (src/agents/call.ts). Absent: wait as long as it takes.
  * `session`: a sandboxed call keeps its session store and reports it in `session.kept` (the caller removes it). With `session.resume` the call continues that session with the message on its account, or returns undefined from `askOnce` when it cannot.
  * `lint`: checks the parsed reply (src/replylint.ts). With problems, and for a sandboxed call of a prompt that registers `lint`, one follow-up message goes to the same session and its reply is linted too.
  */
 export type AskOptions = {
-  check?: CheckTool; lint?: Lint; onProgress?: (line: string) => void; checkout?: string; reference?: string; maxWaitMs?: number; shared?: { name: string; dir: string }[]; session?: SessionAsk; itemTools?: { mounts: { host: string; path: string }[]; mcpServers: Record<string, unknown> } | null;
+  lint?: Lint; onProgress?: (line: string) => void; checkout?: string; reference?: string; maxWaitMs?: number; shared?: { name: string; dir: string }[]; session?: SessionAsk; itemTools?: { mounts: { host: string; path: string }[]; mcpServers: Record<string, unknown> } | null;
   /** The call runs only on this user's own Task Runners (src/remote/calls.ts NewCall.forLogin), never on the server's accounts. */
   forLogin?: string;
   /** User-local mode: the longest wait of the first call alone in the queue (WaitLimitError past it); follow-ups on its session wait as `maxWaitMs` says. */
@@ -369,6 +364,12 @@ export type WorkspaceAsk = {
   /** The longest the first call waits in the queue (WaitLimitError past it), unless `firstWaitMs` says otherwise. */
   firstWaitMs: number;
   calls?: CallDeps;
+};
+
+/** The model calls of a workspace call. Tests replace them. */
+type CallDeps = {
+  queue(db: Db, r: WorkspaceCallRequest): Promise<number>;
+  await(db: Db, id: number, o: { log: (line: string) => void; maxWaitMs: number }): Promise<Outcome>;
 };
 
 /** The repo-docs directory for the item's repository, or undefined (no docs, or a checkout that is not one of ours). */
@@ -417,14 +418,6 @@ export function noToolArgs(args: string[]): string[] {
 
 /** `problems` are what the lint still found in `text` (absent when there was no lint or the reply could not be linted); `fixTurn` is true when a follow-up message was sent. */
 export type LintedReply = Reply & { problems?: LintProblem[]; fixTurn?: boolean };
-
-/** The follow-up message for a patch call whose model answered without running clippy. */
-export const CHECK_REMINDER = "You have not run the check tool with command clippy on your final diff. Before you answer you must: call check with command fmt and then command clippy, passing your complete final diff as patch; fix what they report; and reply with the final diff that passed, as the diff only.";
-
-/** Whether a reply with a diff of Rust files came from a call that never got a clippy result from the check tool. */
-export function needsClippy(tool: Pick<CheckTool, "ran">, reply: string): boolean {
-  return /^\+\+\+ (?:b\/)?\S+\.rs\s*$/m.test(reply) && !tool.ran.has("clippy");
-}
 
 /**
  * Backstop: nothing that looks like a token or key leaves a model call. The stored copy is scrubbed. A reply that carries
@@ -504,8 +497,8 @@ function remoteUsage(o: Extract<Outcome, { state: "done" }>, model: string): Ret
 /**
  * askOnce in the user-local mode: each turn is a remote call (src/remote/calls.ts) that a maintainer's helper runs. The
  * bundle carries what the sandboxed call would get here: the checkouts as mounts, the repo docs inline, and MCP servers
- * served per lease (items when a snapshot exists, the check tool, reference documentation instead of a /reference mount).
- * Follow-up turns (check reminder, lint fix, a resume of a kept session) go to the helper that holds the session; when it
+ * served per lease (items when a snapshot exists, reference documentation instead of a /reference mount).
+ * Follow-up turns (lint fix, a resume of a kept session) go to the helper that holds the session; when it
  * does not take one in time, the turn is skipped or, for a resume, the caller asks anew. No account is used.
  */
 async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: ClaudeInput[K], db: Db, opts: AskOptions): Promise<LintedReply | null | undefined> {
@@ -530,97 +523,82 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
   if (resume && (!sandboxed || parent === null || resume.session.checkout !== opts.checkout)) return undefined;
   // A resumed session goes on with the prompt it started with: its turns record that call's version.
   const version = resume ? (await loadCallPrompt(db, parent!))?.promptVersion ?? parts.version : parts.version;
-  const checkTool = at !== null && opts.check !== undefined && p.sandbox?.check === true ? opts.check : undefined;
-  try {
-    // Item tools come with the shared repositories; a workspace call has the item tools but neither the repositories nor the explorer.
-    const workspace = sandboxed && p.sandbox?.workspace === true;
-    const shared = workspace && !pod ? opts.shared ?? await workspaceOf(db) : undefined;
-    const it = workspace ? opts.itemTools === undefined ? itemTools() : opts.itemTools : null;
-    const servers = [...Object.keys(it?.mcpServers ?? {}), ...(checkTool ? [CHECK_SERVER] : []), ...(reference ? [REFERENCE_SERVER] : [])].sort();
-    const persist = sandboxed && ((opts.lint !== undefined && p.lint === true) || checkTool !== undefined || ses !== undefined);
-    const args = pod ? [] : claudeArgs(id, model, sandboxed, servers.length ? { config: MCP_PATH, servers } : undefined, parts.system, false, persist, docs !== undefined);
-    const agents = workspace && !pod ? JSON.stringify(agentsDefinition(Object.keys(it?.mcpServers ?? {}).sort())) : undefined;
-    const mounts = at ? await bundleMounts(db, at, items, shared, docs) : [];
-    const timeoutSeconds = p.limits.timeoutSeconds + (checkTool ? CHECK_MAX_WALL_MS / 1000 : 0) + (pod?.seconds ?? 0);
-    const tier = tierOfModel(model);
-    const level = await callLevel(db, items[0]);
+  // Item tools come with the shared repositories; a workspace call has the item tools but neither the repositories nor the explorer.
+  const workspace = sandboxed && p.sandbox?.workspace === true;
+  const shared = workspace && !pod ? opts.shared ?? await workspaceOf(db) : undefined;
+  const it = workspace ? opts.itemTools === undefined ? itemTools() : opts.itemTools : null;
+  const servers = [...Object.keys(it?.mcpServers ?? {}), ...(reference ? [REFERENCE_SERVER] : [])].sort();
+  const persist = sandboxed && ((opts.lint !== undefined && p.lint === true) || ses !== undefined);
+  const args = pod ? [] : claudeArgs(id, model, sandboxed, servers.length ? { config: MCP_PATH, servers } : undefined, parts.system, false, persist, docs !== undefined);
+  const agents = workspace && !pod ? JSON.stringify(agentsDefinition(Object.keys(it?.mcpServers ?? {}).sort())) : undefined;
+  const mounts = at ? await bundleMounts(db, at, items, shared, docs) : [];
+  const timeoutSeconds = p.limits.timeoutSeconds + (pod?.seconds ?? 0);
+  const tier = tierOfModel(model);
+  const level = await callLevel(db, items[0]);
 
-    /** The call of a turn queued on the workspace (queueWorkspaceCall binds it to the workspace); `lean` allows no tool. */
-    const queueInPod = async (w: WorkspaceAsk, stdin: string, after: number | null, lean: boolean): Promise<number> => await (w.calls?.queue ?? queueWorkspaceCall)(db, {
-      workspaceId: w.workspaceId, promptId: id, promptVersion: version, model, tier, effort: p.effort, stdin, system: parts.system, timeoutSeconds,
-      maxTurns: lean ? FIX_TURN_MAX_TURNS : p.sandbox!.maxTurns + w.turns, items, level, maxAttempts: p.limits.attempts, servers, keepSession: persist, tools: lean ? [] : w.tools,
-      ...(reference && { referenceRepo: basename(opts.reference!) }), ...(after !== null && { parentId: after }), ...(opts.forLogin !== undefined && { forLogin: opts.forLogin }),
+  /** The call of a turn queued on the workspace (queueWorkspaceCall binds it to the workspace); `lean` allows no tool. */
+  const queueInPod = async (w: WorkspaceAsk, stdin: string, after: number | null, lean: boolean): Promise<number> => await (w.calls?.queue ?? queueWorkspaceCall)(db, {
+    workspaceId: w.workspaceId, promptId: id, promptVersion: version, model, tier, effort: p.effort, stdin, system: parts.system, timeoutSeconds,
+    maxTurns: lean ? FIX_TURN_MAX_TURNS : p.sandbox!.maxTurns + w.turns, items, level, maxAttempts: p.limits.attempts, servers, keepSession: persist, tools: lean ? [] : w.tools,
+    ...(reference && { referenceRepo: basename(opts.reference!) }), ...(after !== null && { parentId: after }), ...(opts.forLogin !== undefined && { forLogin: opts.forLogin }),
+  });
+
+  /** One remote turn: the first message, or with `after` a follow-up on the session of that call. The reference folder is named after its repo (referenceDir). */
+  const turn = async (stdin: string, after: number | null, lean = false, first = false): Promise<{ reply: Turned; callId: number } | "failed" | "unclaimed"> => {
+    const firstWaitMs = opts.firstWaitMs ?? pod?.firstWaitMs;
+    const maxWaitMs = first && firstWaitMs !== undefined ? Math.min(firstWaitMs, opts.maxWaitMs ?? Infinity) : opts.maxWaitMs;
+    const sent = stdin === parts.stdin ? stdin : stripMarks(stdin);
+    const callId = pod ? await queueInPod(pod, sent, after, lean) : await enqueueCall(db, {
+      promptId: id, promptVersion: version, tier, effort: p.effort, askedModel: model, items, level, maxAttempts: p.limits.attempts, ...(after !== null && { parentId: after }), ...(reference && { referenceRepo: basename(opts.reference!) }), ...(opts.forLogin !== undefined && { forLogin: opts.forLogin }),
+      bundle: {
+        promptId: id, promptVersion: version, tier, effort: p.effort, timeoutSeconds, maxTurns: sandboxed ? (lean ? FIX_TURN_MAX_TURNS : p.sandbox!.maxTurns) : null,
+        stdin: sent, system: parts.system, mounts, mcpServers: servers, keepSession: persist, ...(after !== null && { resume: { parentCallId: after } }),
+        // The task budget is added when a Task Runner takes the call, for a Claude Code that takes the flag (forHarness).
+        hints: { claude: { args: withoutTaskBudget(lean ? noToolArgs(args) : args), ...(agents && { agents }) } },
+      },
     });
-
-    /** One remote turn: the first message, or with `after` a follow-up on the session of that call. The reference folder is named after its repo (referenceDir). */
-    const turn = async (stdin: string, after: number | null, lean = false, first = false): Promise<{ reply: Turned; callId: number } | "failed" | "unclaimed"> => {
-      const firstWaitMs = opts.firstWaitMs ?? pod?.firstWaitMs;
-      const maxWaitMs = first && firstWaitMs !== undefined ? Math.min(firstWaitMs, opts.maxWaitMs ?? Infinity) : opts.maxWaitMs;
-      const sent = stdin === parts.stdin ? stdin : stripMarks(stdin);
-      const callId = pod ? await queueInPod(pod, sent, after, lean) : await enqueueCall(db, {
-        promptId: id, promptVersion: version, tier, effort: p.effort, askedModel: model, items, level, maxAttempts: p.limits.attempts, ...(after !== null && { parentId: after }), ...(reference && { referenceRepo: basename(opts.reference!) }), ...(opts.forLogin !== undefined && { forLogin: opts.forLogin }),
-        bundle: {
-          promptId: id, promptVersion: version, tier, effort: p.effort, timeoutSeconds, maxTurns: sandboxed ? (lean ? FIX_TURN_MAX_TURNS : p.sandbox!.maxTurns) : null,
-          stdin: sent, system: parts.system, mounts, mcpServers: servers, keepSession: persist, ...(after !== null && { resume: { parentCallId: after } }),
-          // The task budget is added when a Task Runner takes the call, for a Claude Code that takes the flag (forHarness).
-          hints: { claude: { args: withoutTaskBudget(lean ? noToolArgs(args) : args), ...(agents && { agents }) } },
-        },
-      });
-      // A workspace call's tool calls are served while it is awaited (src/build/workspace-relay.ts).
-      const o = pod?.calls ? await pod.calls.await(db, callId, { log: opts.onProgress ?? (() => {}), maxWaitMs: maxWaitMs ?? Infinity })
-        : await awaitCall(db, callId, { ...(opts.onProgress && { onProgress: opts.onProgress }), ...(maxWaitMs !== undefined && { maxWaitMs }), ...(checkTool && { check: checkTool }) });
-      if (o.state === "unclaimed") return "unclaimed";
-      if (o.state === "failed") {
-        if (o.runId !== null) await finishRun(db, o.runId, { state: "failed", ...(o.tokens && { tokens: o.tokens }), error: scrubError(o.error), summary: "failed" });
-        if (o.error.startsWith(REFUSED_PREFIX)) opts.onRefused?.(o.error);
-        opts.onFailed?.(o.error, !!o.tokens && o.tokens.input + o.tokens.output + o.tokens.cacheRead + o.tokens.cacheWrite > 0);
-        return "failed";
-      }
-      const { usage, all: tokens } = remoteUsage(o, model);
-      const { text, stored, refused } = screenReply(id, o.text);
-      if (refused) {
-        if (o.runId !== null) await finishRun(db, o.runId, { state: "failed", tokens, error: "the reply holds a credential; refused", summary: "unreadable output", output: stored });
-        return "failed";
-      }
-      const turns = sandboxed && o.turns !== null ? o.turns : undefined;
-      if (o.runId !== null) await finishRun(db, o.runId, { state: "done", tokens, costUsd: o.costUsd, summary: (after !== null ? "fix turn answered" : turns === undefined ? replySummary(stored, items.length) : `answered in ${turns} turns`) + (after === null && checkTool && checkTool.calls ? `, ${checkTool.calls} checks (${Math.round(checkTool.usedMs / 1000)} s)` : ""), output: stored });
-      const ran = o.runId !== null ? (await loadRunsById(db, [o.runId])).get(o.runId)?.reportedModel ?? null : null;
-      return { reply: { text, usage, ...(turns !== undefined && { turns }), ...(ran && { model: ran }), ...(o.sessionId && { sessionId: o.sessionId }) }, callId };
-    };
-
-    const first = await turn(resume ? resume.message : parts.stdin, parent, false, true);
-    // A resume nobody took: the caller asks anew, as when a local session cannot be resumed.
-    if (first === "unclaimed") return undefined;
-    if (first === "failed") return null;
-    let { sessionId, ...reply } = first.reply;
-    let last = first.callId;
-    // The prompt tells the model to run clippy on its final diff, and a model may skip it: one follow-up message on the same session asks for it.
-    if (checkTool && persist && sessionId && needsClippy(checkTool, reply.text)) {
-      const again = await turn(CHECK_REMINDER, last);
-      if (typeof again === "object") {
-        reply = { text: again.reply.text, usage: add(reply.usage, again.reply.usage), ...(reply.turns !== undefined && { turns: reply.turns }), ...((again.reply.model ?? reply.model) && { model: again.reply.model ?? reply.model }) };
-        sessionId = again.reply.sessionId ?? sessionId;
-        last = again.callId;
-      } else if (again === "unclaimed") console.log("check reminder skipped: the helper holding the session did not take it");
+    // A workspace call's tool calls are served while it is awaited (src/build/workspace-relay.ts).
+    const o = pod?.calls ? await pod.calls.await(db, callId, { log: opts.onProgress ?? (() => {}), maxWaitMs: maxWaitMs ?? Infinity })
+      : await awaitCall(db, callId, { ...(opts.onProgress && { onProgress: opts.onProgress }), ...(maxWaitMs !== undefined && { maxWaitMs }) });
+    if (o.state === "unclaimed") return "unclaimed";
+    if (o.state === "failed") {
+      if (o.runId !== null) await finishRun(db, o.runId, { state: "failed", ...(o.tokens && { tokens: o.tokens }), error: scrubError(o.error), summary: "failed" });
+      if (o.error.startsWith(REFUSED_PREFIX)) opts.onRefused?.(o.error);
+      opts.onFailed?.(o.error, !!o.tokens && o.tokens.input + o.tokens.output + o.tokens.cacheRead + o.tokens.cacheWrite > 0);
+      return "failed";
     }
-    const keep = (): void => { if (ses && persist && sessionId) ses.kept = { id: sessionId, dir: remoteSessionDir(last), account: REMOTE_ACCOUNT, checkout: opts.checkout! }; };
+    const { usage, all: tokens } = remoteUsage(o, model);
+    const { text, stored, refused } = screenReply(id, o.text);
+    if (refused) {
+      if (o.runId !== null) await finishRun(db, o.runId, { state: "failed", tokens, error: "the reply holds a credential; refused", summary: "unreadable output", output: stored });
+      return "failed";
+    }
+    const turns = sandboxed && o.turns !== null ? o.turns : undefined;
+    if (o.runId !== null) await finishRun(db, o.runId, { state: "done", tokens, costUsd: o.costUsd, summary: (after !== null ? "fix turn answered" : turns === undefined ? replySummary(stored, items.length) : `answered in ${turns} turns`), output: stored });
+    const ran = o.runId !== null ? (await loadRunsById(db, [o.runId])).get(o.runId)?.reportedModel ?? null : null;
+    return { reply: { text, usage, ...(turns !== undefined && { turns }), ...(ran && { model: ran }), ...(o.sessionId && { sessionId: o.sessionId }) }, callId };
+  };
+
+  const first = await turn(resume ? resume.message : parts.stdin, parent, false, true);
+  // A resume nobody took: the caller asks anew, as when a local session cannot be resumed.
+  if (first === "unclaimed") return undefined;
+  if (first === "failed") return null;
+  const { sessionId, ...reply } = first.reply;
+  let last = first.callId;
+  const keep = (): void => { if (ses && persist && sessionId) ses.kept = { id: sessionId, dir: remoteSessionDir(last), account: REMOTE_ACCOUNT, checkout: opts.checkout! }; };
+  keep();
+  if (!opts.lint) return reply;
+  return await lintTail(reply, opts.lint, persist && sessionId !== undefined, async (message) => {
+    const fix = await turn(message, last, true);
+    if (fix === "unclaimed") {
+      console.log("fix turn skipped: the helper holding the session did not take it");
+      return "skipped";
+    }
+    if (fix === "failed") return null;
+    last = fix.callId;
     keep();
-    if (!opts.lint) return reply;
-    return await lintTail(reply, opts.lint, persist && sessionId !== undefined, async (message) => {
-      const fix = await turn(message, last, true);
-      if (fix === "unclaimed") {
-        console.log("fix turn skipped: the helper holding the session did not take it");
-        return "skipped";
-      }
-      if (fix === "failed") return null;
-      last = fix.callId;
-      keep();
-      return fix.reply;
-    });
-  } finally {
-    // Check tasks still open when the call ends are cancelled.
-    await opts.check?.close();
-  }
+    return fix.reply;
+  });
 }
 
 /**

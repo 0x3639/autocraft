@@ -91,15 +91,3 @@ export async function loadFixSessionRows(db: Db): Promise<SessionRow[]> {
   return rows.map((r) => ({ kind: "security", id: `${r.repo}#${r.number}#${r.round}`, state: r.state, session: r.session }));
 }
 
-/** Sets `session = NULL` on rounds. Returns the rows changed. */
-export async function clearSessions(db: Db, rows: { repo: string; number: number; round: number }[]): Promise<number> {
-  if (rows.length === 0) return 0;
-  const q = queryDb(db);
-  let changed = 0;
-  await db.write(async () => {
-    for (const chunk of kx.chunks(rows)) {
-      changed += (await q.run(q.k.updateTable("security_fix_rounds").set({ session: null }).where(kx.tupleIn(db, ["repo", "number", "round"], chunk.map((r) => [r.repo, r.number, r.round]), ["text", "bigint", "bigint"])))).changes;
-    }
-  });
-  return changed;
-}

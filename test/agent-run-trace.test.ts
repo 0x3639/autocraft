@@ -8,19 +8,17 @@ const start = async (db: Db) => await insertRun(db, { jobId: null, step: "fixup"
 const use = (id: string, name: string, input: unknown) => ({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
 const result = (id: string, content: unknown, is_error = false) => ({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error }] } });
 
-test("tool uses of a call are stored with result sizes, scrubbed arguments and the check row they ran", async () => {
+test("tool uses of a call are stored with result sizes and capped arguments", async () => {
   const db = await connectDb(":memory:");
   const run = await start(db);
-  const check = (await db.get(db.k.insertInto("model_checks").values({ run_id: run, step: "fixup", repo: "app", number: 1, head: "h", command: "clippy", started_at: "t" }).returning("id")))!.id;
   await saveTools(db, run, [
     use("a", "Read", { file_path: "/repo/x.rs" }), result("a", "héllo"),
-    use("b", "mcp__build__check", { command: "fmt", patch: "p" }), result("b", [{ type: "text", text: "refused" }], true),
-    use("c", "mcp__build__check", { command: "clippy", patch: "x".repeat(10_000) }), result("c", "0 findings"),
+    use("b", "Edit", { file_path: "/repo/x.rs" }), result("b", [{ type: "text", text: "refused" }], true),
+    use("c", "Write", { content: "x".repeat(10_000) }), result("c", "0 findings"),
   ]);
   const tools = await runTools(db, run);
-  assert.deepEqual(tools.map((t) => [t.seq, t.tool, t.resultBytes, t.isError, t.check?.id ?? null]), [[1, "Read", 6, false, null], [2, "mcp__build__check", 7, true, null], [3, "mcp__build__check", 10, false, check]]);
+  assert.deepEqual(tools.map((t) => [t.seq, t.tool, t.resultBytes, t.isError]), [[1, "Read", 6, false], [2, "Edit", 7, true], [3, "Write", 10, false]]);
   assert.ok(tools[2]!.args!.length <= 4000);
-  assert.equal(tools[2]!.check?.command, "clippy");
 });
 
 test("texts past 14 days are kept compressed and read back; old plain rows still read", async () => {
@@ -42,17 +40,6 @@ test("texts past 14 days are kept compressed and read back; old plain rows still
   await db.run(db.k.updateTable("agent_runs").set({ started_at: ago(RUN_KEEP_MS / 86_400_000 + 1) }));
   await pruneRuns(db);
   assert.equal((await db.get(db.k.selectFrom("agent_run_texts").select((eb) => eb.fn.countAll<number>().as("n"))))!.n, 0);
-});
-
-test("a check use that wrote no row does not take the row of a later use of the same command", async () => {
-  const db = await connectDb(":memory:");
-  const run = await start(db);
-  const check = (await db.get(db.k.insertInto("model_checks").values({ run_id: run, step: "fixup", repo: "app", number: 1, head: "h", command: "fmt", started_at: "t" }).returning("id")))!.id;
-  await saveTools(db, run, [
-    use("a", "mcp__build__check", { command: "fmt", patch: "p" }), result("a", "rustfmt: the patch changes no .rs file; nothing to format"),
-    use("b", "mcp__build__check", { command: "fmt", patch: "q" }), result("b", "ok"),
-  ]);
-  assert.deepEqual((await runTools(db, run)).map((t) => t.check?.id ?? null), [null, check]);
 });
 
 test("viewers without text access get tools without arguments", async () => {

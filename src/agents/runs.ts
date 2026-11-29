@@ -1,7 +1,6 @@
 // Agent runs: one row per model call made through the prompt registry. Written by the callers in src/classify/run.ts, read by the API.
 // Storage and queries live in src/data/inference; this file shapes the API rows and carries the end-of-run waker.
 import type { AgentRun, AgentRunDetail, AgentRunFilter, AgentRunPage, AgentRunTool, ItemRef, ItemShown, RateBucket, Rates, RefusalBreakdown, RefusalGroup, RefusalWindow } from "../../web/src/api/types.ts";
-import { loadModelChecksOfRun } from "../data/changes/index.ts";
 import * as inference from "../data/inference/index.ts";
 import type { HiddenRepos, RunEnd as ModuleRunEnd, RunRow, RunStart as ModuleRunStart } from "../data/inference/index.ts";
 import { loadItemsByBucket } from "../data/jobs/index.ts";
@@ -174,22 +173,17 @@ export async function refusals(db: Db, window: unknown, hidden: HiddenRepos = []
 export async function getRun(db: Db, id: unknown, view: { hidden?: HiddenRepos; texts?: boolean; reader?: string } = { texts: true }): Promise<AgentRunDetail> {
   if (typeof id !== "number" || !Number.isInteger(id) || id < 1) throw new RunQueryError(400, "not a run id");
   const staff = view.texts === true;
-  const [detail, checks] = await db.together(() => Promise.all([inference.loadRun(db, id, { hidden: view.hidden ?? [], staff }), loadModelChecksOfRun(db, id)]));
+  const detail = await inference.loadRun(db, id, { hidden: view.hidden ?? [], staff });
   if (!detail) throw new RunQueryError(404, `no agent run ${id}`);
-  const byId = new Map(checks.map((c) => [c.id, c]));
   // Tool arguments carry file paths and patch text: like the prompt, for operators only.
-  const tools: AgentRunTool[] = detail.tools.map((t) => {
-    const c = t.checkId === null ? undefined : byId.get(t.checkId);
-    return { seq: t.seq, tool: t.tool, args: t.args, resultBytes: t.resultBytes, isError: t.isError, startedAt: t.startedAt, endedAt: t.endedAt,
-      check: t.checkId === null ? null : { id: t.checkId, command: c?.command ?? "", crate: c?.crate ?? null, testName: c?.testName ?? null, outcome: c?.outcome ?? null } };
-  });
+  const tools: AgentRunTool[] = detail.tools.map((t) => ({ seq: t.seq, tool: t.tool, args: t.args, resultBytes: t.resultBytes, isError: t.isError, startedAt: t.startedAt, endedAt: t.endedAt, check: null }));
   const [shown, retries, names] = await db.together(() => Promise.all([shownOf(db, [detail.run]), staff && detail.run.refusal ? inference.loadRetries(db, [detail.run]) : Promise.resolve(new Map() as Retries), namesOf(db, [detail.run], staff)]));
   const run = toRun(detail.run, shown, staff, retries, names, view.reader ?? null);
   if (!view.texts) return { ...run, prompt: null, output: null, error: detail.run.error ? "failed" : null, tools, textsHidden: true };
   return { ...run, prompt: inference.unpackText(detail.prompt), output: inference.unpackText(detail.output), error: detail.run.error, tools };
 }
 
-/** The tool uses of a run in order; a check-tool use carries its model_checks row. */
+/** The tool uses of a run in order. */
 export async function runTools(db: Db, runId: number): Promise<AgentRunTool[]> {
   return (await getRun(db, runId, { texts: true })).tools;
 }

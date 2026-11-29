@@ -5,7 +5,7 @@ import { currentJobId } from "../agents/call.ts";
 import type { BuildSummary, BuildTask, BuildTaskDetail, Capabilities, Requires, SandboxEnv, TaskFilter, TaskPage, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import {
   appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTasks, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
-  loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, releaseClaims, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
+  loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
 import type { ClaimInputs, ClaimPick, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
@@ -52,7 +52,7 @@ export function parseWarm(v: unknown): Warm {
   return { key: o.key, role: o.role };
 }
 
-export function parsePatch(v: unknown): string {
+function parsePatch(v: unknown): string {
   if (typeof v !== "string" || v.length === 0) throw new BuildError(400, "patch must be a non-empty string");
   if (Buffer.byteLength(v) > MAX_PATCH_BYTES) throw new BuildError(400, "patch is larger than 1 MiB");
   if (v.includes("\0")) throw new BuildError(400, "patch must be text");
@@ -210,16 +210,6 @@ export async function loseTask(db: Db, id: number, reason: string, cancelled = "
   removeFiles(await loseTasks(db, [{ id, reason, cancelled }], nowMs));
 }
 
-/** Undoes a claim whose task never started (its first pod could not be created): queued again, the claim not counted. */
-export async function releaseClaim(db: Db, envId: string, id: number): Promise<void> {
-  await releaseClaims(db, envId, [id]);
-}
-
-/** Keeps a task alive while its pods run (they send no heartbeats of their own). */
-export async function touchTask(db: Db, envId: string, id: number): Promise<void> {
-  await touchTasks(db, envId, [id], nowIso());
-}
-
 /** What a build pod's API containers need of their task: the source to fetch, the patch, and each step's name and artifact patterns. */
 export type PodTask = {
   id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; patch?: string; steps: { name: string; artifacts: string[] }[];
@@ -340,8 +330,11 @@ export async function getTaskDetail(db: Db, id: number): Promise<BuildTaskDetail
   return await loadTaskDetail(db, id, scopeOf([], true));
 }
 
-/** The step of a security fix's builds: its tasks run under the finding's real repo, so viewers must not see them. */
-export const FIX_CHECK_STEP = "fix-check";
+/** The last 2,500 bytes of the failing step's log of a finished task. */
+export async function failureTail(db: Db, taskId: number, step: string): Promise<string> {
+  const tail = (await loadLogTails(db, [{ id: taskId, step }], { maxBytes: 2500, maxChunks: 40 })).get(taskId);
+  return (tail?.text ?? "").slice(-2500);
+}
 
 /**
  * Since when the private tasks can be claimed: the earliest first worker call of an enabled confidential environment

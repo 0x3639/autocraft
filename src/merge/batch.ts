@@ -17,9 +17,8 @@
 import { ownPrSelect } from "../github/adopt.ts";
 import { standsLive, type RefreshDeps } from "../remote/standing.ts";
 import { mkdirSync } from "node:fs";
-import { cloneTask, createTask, getTask, MAX_PATCH_BYTES, TERMINAL, warmKeyOf } from "../build/tasks.ts";
+import { cloneTask, createTask, failureTail, getTask, MAX_PATCH_BYTES, TERMINAL, warmKeyOf } from "../build/tasks.ts";
 import { featureOn } from "../build/features.ts";
-import { failureTail } from "../build/rounds.ts";
 import { outcomeOf } from "../build/outcome.ts";
 import { scrub } from "../runner/scrub.ts";
 import { rustPlan } from "../worker/rust.ts";
