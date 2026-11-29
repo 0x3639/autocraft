@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciSummary, ownEdges, reachedByOwn, reviewFacts, workflowsSinceSeen } from "../src/item/facts.ts";
+import { ciSummary, ownEdges, reachedByOwn, redMainPrs, reviewFacts, workflowsSinceSeen } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
 import { storedCheck } from "../src/review/checks.ts";
 import type { OwnDiffReader } from "../src/task/review/own-diffs.ts";
@@ -71,4 +71,18 @@ test("fork runs after a delta review accepted the author's change to .github/ wa
   assert.equal(n.type, "wait");
   assert.equal(n.type === "wait" && n.wait.kind, "github");
   assert.ok(n.type === "wait" && !n.effects.some((e) => e.kind === "approve-runs"));
+});
+
+test("a red-main branch name alone does not make a PR the red-main PR: our open effect must name it and its head must be ours", () => {
+  const sha = "a".repeat(40), branch = `autocraft/red-main-${sha}`;
+  const opened = new Map([["app", { repo: "app", number: 7 }]]);
+  const prs = [
+    { item: { repo: "app", number: 7 }, headRef: branch, headRepo: "bot/app" },
+    { item: { repo: "app", number: 8 }, headRef: branch, headRepo: "mallory/app" },
+    { item: { repo: "lib", number: 7 }, headRef: branch, headRepo: "bot/lib" },
+  ];
+  assert.deepEqual([...redMainPrs(prs, opened, "bot")], [["app#7", sha]]);
+  // The named PR with its head in a stranger's fork, or with no known pipeline account, is not ours.
+  assert.equal(redMainPrs([{ ...prs[0]!, headRepo: "mallory/app" }], opened, "bot").size, 0);
+  assert.equal(redMainPrs([prs[0]!], opened, null).size, 0);
 });
