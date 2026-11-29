@@ -16,6 +16,10 @@ import { sweep } from "../src/item/sweep.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { WritePacedError } from "../src/github/write.ts";
 import { assignmentEffect } from "../src/effects/assignment.ts";
+import { onPermissionsChanged } from "../src/item/permissions.ts";
+import { insertQuestion, loadQuestion } from "../src/data/item/index.ts";
+import { addGateRecord, endRun, insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
+import { WORKFLOWS_REASON } from "../src/github/push-error.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const at = (min: number) => new Date(Date.parse(START) + min * 60_000).toISOString();
@@ -131,4 +135,33 @@ test("the pipeline's account is assigned when AutoCraft takes up work and unassi
   assert.equal(kind(working, ci), null, "still worked");
   for (const stop of [asking, parked, author]) assert.equal(kind(working, stop), "unassign", `stopped: ${stop.state}`);
   assert.equal(kind(idle, asking), null, "never worked: nothing of ours to take back");
+});
+
+test("a permissions change on the owner's repos withdraws a cannot-push question GitHub's permissions refusal asked, and resets the tries; nothing while the core is off", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const head = "a".repeat(40);
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "asking", goal: "merge", started: by, approved: by, acceptedHead: head } } });
+    const task = await insertTask(db, { item: key(1), kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: head }, at(1));
+    await moveTask(db, task.id, ["queued"], { state: "running", at: at(1) });
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(1) });
+    await addGateRecord(db, run.id, { at: at(2), turn: 1, result: { pass: false, step: "push", problems: [{ step: "push", code: "push-denied", detail: WORKFLOWS_REASON }] } });
+    const cannot = { rule: "cannot-push" as const, detail: WORKFLOWS_REASON };
+    await endRun(db, run.id, { end: "outcome", outcome: "failed", why: "Nothing was pushed", cannot }, { at: at(2) });
+    await moveTask(db, task.id, ["running"], { state: "done", at: at(2), outcome: "failed", tries: 1 });
+    const q = await db.write(() => insertQuestion(db, { item: key(1), kind: "cannot", text: "AutoCraft cannot push", recommendation: [], options: [], cause: { kind: "cannot", head, ...cannot, taskId: task.id }, taskId: task.id, askedAt: at(2), inbox: ["maint"] }));
+
+    await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "0" }], "test");
+    assert.equal(await onPermissionsChanged(db, TEST_OWNER, ["app"], at(5)), 0, "the core off: nothing is sent");
+    assert.equal((await loadQuestion(db, q.id))?.state, "open");
+
+    await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+    assert.equal(await onPermissionsChanged(db, TEST_OWNER, ["app"], at(10)), 1);
+    assert.equal((await loadQuestion(db, q.id))?.state, "withdrawn", "the refusal's cause is gone");
+    const row = await loadItemRow(db, key(1));
+    assert.notEqual(row?.state, "asking");
+    assert.ok(row?.triesSince && row.triesSince > at(2), "the tries start again after the question");
+  } finally {
+    await t.close();
+  }
 });

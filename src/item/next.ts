@@ -463,8 +463,10 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "human-review": return f.merge.humanRule === "human-review";
         // A new head withdraws it (the check above), and the review of that head reads its size again.
         case "protected-file": case "too-large": return true;
-        // Until the head moves, or the author's fork now allows the edits the refusal named.
-        case "cannot-push": return f.github.head === c.head && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""));
+        // Until the head moves, the author's fork now allows the edits the refusal named, or the tries were reset after it
+        // was asked (permissions-granted: the app's permissions changed, so the push is tried again).
+        case "cannot-push": return f.github.head === c.head && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""))
+          && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
       }
   }
 }
