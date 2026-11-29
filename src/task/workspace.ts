@@ -15,7 +15,7 @@ import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { FETCH_CALL_MS, fetchDependencies } from "../build/workspace-fetch.ts";
 import { cargoLocksDiffer, READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
-  CALL_GRACE_MS, createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, LIVE_STATES, MAX_CALL_OUTPUT, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
+  CALL_GRACE_MS, createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, MAX_CALL_OUTPUT, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
   type WorkspaceStateName,
 } from "../build/workspaces.ts";
 import { InfraError } from "../effects/infra.ts";
@@ -39,8 +39,6 @@ export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | 
 /** What the workspace calls need: the cluster, a log, and a clock for the ready wait. */
 export type WorkspaceEnv = { db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number };
 
-/** workspaces.owner of an item session's workspaces. */
-export const ITEM_SESSION_WORKSPACE_OWNER = "item session";
 /** A session's pod lives this long from its start; the sweep ends sessions of closed items sooner. */
 export const SESSION_WORKSPACE_DEADLINE_SEC = 24 * 3600;
 /** Where the harness places the session's inputs: below /work, outside /work/src, so they are never part of the diff. */

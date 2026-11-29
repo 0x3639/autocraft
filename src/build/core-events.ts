@@ -1,9 +1,17 @@
 // The item core's re-checks for pods (design 5.1, waits `pod` and `infra` on the workspace layer): an environment whose
-// health check stopped failing lets workspace and build pods start again for every repo (environments are not per repo).
+// health check stopped failing, or that an operator changed, lets workspace and build pods start again for every repo
+// (environments are not per repo); a workspace that leaves its slot lets the next waiting one start; an environment whose
+// health check starts failing re-runs the items with queued tasks, so their hold names the failing layer.
 import type { Db } from "../db/index.ts";
-import { refs, type RecheckEvent } from "../item/contract.ts";
+import { refs, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
-import { loadTrackedRepos } from "../data/control/index.ts";
+import { loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
+import { queuedTasks } from "../data/task/index.ts";
+
+const note = (what: string, e: unknown): void => {
+  // The sweep re-runs every waiting item: a lost re-check is a delay.
+  console.error(`core: ${what} not sent: ${e instanceof Error ? e.message : String(e)}`);
+};
 
 export async function podsReady(db: Db): Promise<void> {
   try {
@@ -14,7 +22,41 @@ export async function podsReady(db: Db): Promise<void> {
     }));
     if (events.length) await emit(db, ...events);
   } catch (e) {
-    // The sweep re-runs every waiting item: a lost re-check is a delay.
-    console.error(`core: pod re-check not sent: ${e instanceof Error ? e.message : String(e)}`);
+    note("pod re-check", e);
+  }
+}
+
+/** A workspace left its slot (parked, ended or failed): the items waiting for a workspace pod of a tracked repo are re-run. */
+export async function workspaceFreed(db: Db): Promise<void> {
+  try {
+    const keys = [...(await loadTrackedRepos(db)).keys()].map((repo): RecheckKey => ({ kind: "pod", ref: refs.pool("workspace", repo) }));
+    if (keys.length) await emit(db, { kind: "capacity-freed", at: new Date().toISOString(), keys });
+  } catch (e) {
+    note("workspace capacity re-check", e);
+  }
+}
+
+/**
+ * An environment's health check started failing: every item with a queued task is re-run, so its hold moves to the pod or
+ * infra wait. Those rows wait on a runner or show their task as working, which no pod or infra key reaches. Nothing while
+ * the core is off.
+ */
+export async function podsFailing(db: Db): Promise<void> {
+  try {
+    if (!(await readConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
+    const items = new Map((await queuedTasks(db)).map((t) => [`${t.item.repo}#${t.item.number}`, t.item]));
+    if (!items.size) return;
+    // Loaded when used, as the event intake loads it: a static import would make the launcher load the whole core.
+    const { recheckItem } = await import("../item/reduce.ts");
+    const at = new Date().toISOString();
+    for (const item of items.values()) {
+      try {
+        await recheckItem(db, item, at, "recheck", { event: "health-changed" });
+      } catch (e) {
+        note(`health re-check of ${item.repo}#${item.number}`, e);
+      }
+    }
+  } catch (e) {
+    note("health re-check", e);
   }
 }
