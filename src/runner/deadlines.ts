@@ -1,6 +1,5 @@
 // The longest a job of a step may run. The bound comes from the code's own limits: every model call the job can make, at its
-// prompt's time limit, times its attempts, plus the check tool's wall time for a patch call and a turn for each lint round,
-// times the items of the job. The registry's `maxMin` (src/stages/registry.ts) is the floor from the history of finished jobs;
+// prompt's time limit, times its attempts, plus a turn for each lint round, times the items of the job. The registry's `maxMin` (src/stages/registry.ts) is the floor from the history of finished jobs;
 // the deadline is the larger of the two, so a job is never stopped while the code would still let it work.
 import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
 import { TRY_TURNS_MAX, TURN_CALL, TURN_QUEUE_WAIT_MS } from "../task/session.ts";
@@ -9,8 +8,8 @@ import { stepMaxMin } from "../stages/registry.ts";
 /** How long a part of the runner's work fails before it counts as failing (the health check, and which failure it shows). */
 export const RUNNER_FAILING_MS = 60_000;
 
-/** Lint rounds of a patch call (follow-up turns of the same call), and the check tool's longest wall time for one patch. */
-const LINT_MAX_ROUNDS = 2, CHECK_MAX_WALL_MS = 45 * 60_000;
+/** Lint rounds of a call (follow-up turns of the same call). */
+const LINT_MAX_ROUNDS = 2;
 
 /** One call per item. `lint`: follow-up turns of the same call (one per lint round). */
 type Call = { id: ClaudePromptId; lint?: boolean };
@@ -29,12 +28,11 @@ export const STEP_PLANS: Record<string, Plan> = {
   "areas-suggest": { calls: [item("areas.suggest")], items: 1 },
 };
 
-/** Minutes one call can take: each attempt runs the first turn and the lint follow-ups at the prompt's time limit, and a patch call adds the check tool's wall time. */
+/** Minutes one call can take: each attempt runs the first turn and the lint follow-ups at the prompt's time limit. */
 function callMin(c: Call): number {
   const p = CLAUDE_PROMPTS[c.id];
   const turns = 1 + (c.lint ? LINT_MAX_ROUNDS : 0);
-  const check = "sandbox" in p && p.sandbox && "check" in p.sandbox && p.sandbox.check ? CHECK_MAX_WALL_MS / 60_000 : 0;
-  return p.limits.attempts * (turns * p.limits.timeoutSeconds / 60 + check);
+  return p.limits.attempts * turns * p.limits.timeoutSeconds / 60;
 }
 
 /** The longest the code lets a job of `step` work with `items` items (default: the plan's), in minutes, or null for a step with no model call. */

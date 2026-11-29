@@ -10,7 +10,6 @@ build-capacity.test.ts
 build-display.test.ts
 build-disruption.test.ts
 build-warm-mount.test.ts
-checktool.test.ts
 classify.test.ts
 data-layer.test.ts
 discord-perms.test.ts
@@ -41,7 +40,6 @@ prompt-harness.test.ts
 prompt-segments.test.ts
 prose.test.ts
 referee-final.test.ts
-regression-name.test.ts
 remote-archive.test.ts
 reply-lint.test.ts
 repo-docs.test.ts

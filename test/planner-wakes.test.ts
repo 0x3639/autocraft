@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { addLogin, endPermissions, savePermissions, setRole } from "../src/data/access/index.ts";
 import { claimTasks, createTasks, finishTask } from "../src/data/build/index.ts";
-import { finishPatch } from "../src/data/changes/index.ts";
 import { addAudit } from "../src/data/control/index.ts";
 import { finishRuns, openRun } from "../src/data/inference/index.ts";
 import { releaseHeld } from "../src/data/intake/index.ts";
@@ -62,7 +61,6 @@ describe("a write to one planner input alone", async () => {
   const author = (permission: string | null) => saveAuthorPermissions(db, [{ login: "ann", repo: "app", permission, at: new Date().toISOString(), authorId: 7 }]);
   const embed = (hash: string) => saveEmbeddings(db, [{ repo: "app", number: 1, model: "m", hash, vec: new Uint8Array(4) }]);
   const finding = (number: number, fix_pr: number | null) => ({ number, fix_pr, scan_id: 1, area: "a", title: "t", severity: "high", urgent: 0, state: "new", refs: "[]", reach: "r", impact: "i", fingerprint: `f${number}`, fork: null }) as never;
-  const merge = (state: string) => finishPatch(db, { kind: "conflict", repo: "app", number: 1, head: "h", state, reason: "r", files: [], attempt: 1, at: T } as never);
 
   for (const [what, write, due] of [
     ["a role given", () => addLogin(db, OPERATOR, { login: "mia", role: "viewer", note: null }), true],
@@ -86,7 +84,6 @@ describe("a write to one planner input alone", async () => {
     ["a vector", () => embed("1"), true],
     ["a failed classify request", () => markJevFailed(db, [{ repo: "app", number: 1, hash: "1" }] as never), true],
     ["the same request failed again", () => markJevFailed(db, [{ repo: "app", number: 1, hash: "1" }] as never), false],
-    ["a conflict merge", () => merge("failed"), true],
     ["a finding without a pull request", () => addFindings(db, "app", [finding(1, null)]), false],
     ["a finding without a pull request settled", () => moveFindings(db, [{ repo: "app", number: 1, action: "dismiss", by: OPERATOR, reason: null }]), false],
     ["a finding with one", () => addFindings(db, "app", [finding(2, 2)]), true],

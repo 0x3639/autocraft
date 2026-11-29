@@ -8,8 +8,8 @@ import { TEST_PG_URL, testDatabase } from "../test-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import {
   addCalls, addFindings, addScanFindings, countEnvWaits, listScans, loadActiveScans, loadFindingAttention, loadFindingsForLinking, loadFindingsToFix, loadFixPrFindings, loadOverview, loadScanGuard, addQuietPrs, addScan, advanceFinding, advanceFindings, beginScanCall, clearRounds, countFindings, endScanCall, finishArea, finishScanTests, finishScans, listQuietPrs,
-  loadFindingBoard, loadFindingDetail, loadFindings, loadFixesToAdvance, loadQuiet, loadRoundLog, loadRounds, loadScanDetail, loadScanRun, loadScans, markDuplicates, reconcileSecurity,
-  resumeScan, saveRound, saveScanTest, saveThreatModel, setFindingEnvWait, type NewFinding,
+  loadFindingBoard, loadFindingDetail, loadFindings, loadQuiet, loadRoundLog, loadRounds, loadScanDetail, loadScanRun, loadScans, markDuplicates, reconcileSecurity,
+  resumeScan, saveRound, saveScanTest, saveThreatModel, type NewFinding,
 } from "../../src/data/security/index.ts";
 
 const T0 = "2020-01-01T00:00:00.000Z";
@@ -202,19 +202,6 @@ both("markDuplicates and finishScanTests only touch findings in the state the mo
   assert.equal(rows.get("app#1")!.note, "passes today");
   assert.equal(rows.get("app#2")!.note, null);
   assert.equal(rows.get("app#4")!.note, null);
-});
-
-both("loadFixesToAdvance lists building rounds then confidential waits, skipping findings with a live fix job", async (db) => {
-  await addFindings(db, "app", [finding(1, { state: "fixing", decided_by: "ann" }), finding(2, { state: "fixing" }), finding(3, { state: "fixing", env_wait_at: T0 }), finding(4, { state: "fixing", env_wait_at: T0 })]);
-  const round = (number: number) => ({ repo: "app", number, round: 1, patch: "p", test_patch: "t", title: "t", summary: "s", head_task: 7, base_task: 8, retried: 0, session: null, state: "building", failure: null, created_at: T0 });
-  await saveRound(db, round(1));
-  await saveRound(db, round(2));
-  await addJob(db, "security-fix", "queued", { repo: "app", number: 2 });
-  await addJob(db, "security-fix", "done", { repo: "app", number: 4 });
-  const rows = await loadFixesToAdvance(db);
-  assert.deepEqual(rows.map((r) => [r.number, r.by, r.tasks, r.envWaitAt]), [[1, "ann", { head: 7, base: 8 }, null], [3, null, null, T0], [4, null, null, T0]]);
-  await setFindingEnvWait(db, "app#3", null);
-  assert.equal((await loadFindings(db, ["app#3"])).get("app#3")!.env_wait_at, null);
 });
 
 test("the page loaders issue the same statements for any number of calls, rounds and findings", async () => {

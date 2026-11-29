@@ -128,34 +128,6 @@ export class Git {
     return { ok: true, mode: m[1]!, content: r.stdout };
   }
 
-  /**
-   * Applies `patch` to the tree of `head` in a private index file (no working
-   * tree) and returns the new tree id, or why it doesn't apply. A hunk applied at an offset is refused in the paths of `exact`.
-   */
-  async applyToTree(head: string, patch: string, indexFile: string, exact: string[] = []): Promise<{ ok: true; tree: string } | { ok: false; reason: string }> {
-    const env = { GIT_INDEX_FILE: indexFile };
-    await this.must(["read-tree", head], { env });
-    const chk = await this.git(["apply", "--cached", "--check", "--verbose", "--whitespace=nowarn", "-"], { input: patch, env });
-    if (chk.code !== 0) {
-      // --verbose puts "Checking patch <path>..." lines first; the cause is on the "error:" lines.
-      const lines = chk.stderr.split("\n").map((l) => l.trim()).filter(Boolean);
-      const errors = lines.filter((l) => l.startsWith("error:")).map((l) => l.slice(6).trim());
-      const why = errors.length ? errors.join("; ") : lines.at(-1) ?? "failed";
-      return { ok: false, reason: `git apply --check: ${why}`.slice(0, 500) };
-    }
-    // In the files in `exact` (shown in part), a hunk found elsewhere than its header says may sit on a block the model never saw.
-    let current = "";
-    let offset = false;
-    for (const l of chk.stderr.split("\n")) {
-      const f = /^Checking patch (.*?)\.\.\.$/.exec(l);
-      if (f) current = f[1]!;
-      else if (/\(offset -?\d+ lines?\)/.test(l) && exact.includes(current)) offset = true;
-    }
-    if (offset) return { ok: false, reason: "a hunk of the patch applies at a different line than its header states" };
-    await this.must(["apply", "--cached", "--whitespace=nowarn", "-"], { input: patch, env });
-    return { ok: true, tree: (await this.must(["write-tree"], { env })).trim() };
-  }
-
   /** Changes between two commits as `git diff-tree --raw` rows: [old mode, new mode, status, path]. */
   async rawChanges(from: string, to: string): Promise<string[][]> {
     const out = await this.must(["diff-tree", "-r", "--raw", "--no-renames", "-z", from, to]);

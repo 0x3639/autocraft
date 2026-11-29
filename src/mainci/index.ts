@@ -16,9 +16,6 @@ import { warmPass } from "../build/warm-queue.ts";
 import { refreshMirrorSources } from "../build/mirror-sources.ts";
 import type { RedMain } from "./no-new.ts";
 
-/** Branch prefix of the PRs AutoCraft opens to fix a red main. */
-export const MAIN_FIX_BRANCH_PREFIX = "autocraft/main-ci-";
-
 /**
  * Repos whose default branch counts as red (derive()), also while its newest head's checks run after a red result: the settled red
  * head and the checks that failed there, which a PR's failures are compared with (src/mainci/no-new.ts), when it was seen red, and
@@ -168,7 +165,7 @@ export async function pollMainCiIfDue(db: Db, client: Querier, now = Date.now())
 export type MainCiRepoRow = {
   repo: string; state: MainCiState; headState: MainCiState; branch: string; headSha: string; headline: string | null; committedAt: string | null;
   failing: { name: string; url: string | null }[]; redSince: string | null; lastGreenSha: string | null; culprit: Culprit | null; updatedAt: string;
-  /** What AutoCraft is doing about the red head (src/mainfix); null when nothing. */
+  /** What AutoCraft is doing about the red head (src/mainci/fix-status.ts); null when nothing. */
   autocraft: string | null;
 };
 
