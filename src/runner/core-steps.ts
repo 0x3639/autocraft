@@ -192,9 +192,29 @@ function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent
     : { item: task.item, at, kind: "run-ended", taskId: task.id, runId };
 }
 
-/** The tasks a task job is due for: queued tasks a runner may claim now, and tasks with an open run. */
-export async function taskWork(db: Db, now: string): Promise<{ claimable: Task[]; open: TaskRun[] }> {
-  return { claimable: (await claimable(db, now, await queuedTasks(db, { limit: 500 }))).map((c) => c.task), open: await liveRuns(db) };
+/**
+ * The tasks a task job may be due for, read cheaply for the schedule: queued model tasks of items that wait for a Task
+ * Runner (or work on another task) and for which a runner is free, harness tasks the reducer claimed, and tasks with an open
+ * run. The job itself decides (taskStep with its task), so a job queued for a task that cannot run ends having done nothing.
+ */
+export async function taskWork(db: Db, now: string): Promise<Task[]> {
+  const out = new Map<number, Task>();
+  const queued = (await queuedTasks(db, { limit: 500 })).filter((t) => !HARNESS_KINDS.includes(t.kind));
+  if (queued.length) {
+    const rows = await loadItemRows(db, queued.map((t) => t.item));
+    const view = await loadRouteView(db, Date.parse(now));
+    for (const task of queued) {
+      const row = rows.get(itemId(task.item));
+      if (!row || !(row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner"))) continue;
+      if (pickRunner(view, task, row, { redMain: row.redMain !== null })) out.set(task.id, task);
+    }
+  }
+  for (const run of await liveRuns(db)) {
+    if (out.has(run.taskId)) continue;
+    const task = await loadTask(db, run.taskId);
+    if (task) out.set(task.id, task);
+  }
+  return [...out.values()];
 }
 
 // ---- effects ------------------------------------------------------------------------------------------------------------

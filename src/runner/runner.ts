@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dbEnv, dbLockName, dbTarget } from "../db/open.ts";
 import { advancePreapprovals, preapprovalInputs } from "../preapproval/index.ts";
+import { scheduleCore } from "./core-schedule.ts";
 import { applyProposals, AUTOPILOT_USER, isEnabled, KEY_ENABLED, loadPlanDue, planDue, type Detected } from "./autopilot.ts";
 import { guardPass, type GuardState } from "../workflow/stall-guard.ts";
 import { pruneRuns } from "../agents/runs.ts";
@@ -76,6 +77,8 @@ const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
  * of src/db/postgres.ts. A job that calls Claude also waits for room in the model queue (see startJobs).
  */
 export const DEFAULT_MAX_JOBS = 32;
+/** How often the runner looks for the item core's due jobs. */
+export const CORE_EVERY_MS = 5_000;
 /** The job capacity mark: the cap startJobs keeps and where it comes from (JSON JobCapacity). */
 export const JOB_CAPACITY_MARK = "job_capacity";
 /** A Claude job started this recently that has no call queued or leased yet is still preparing its call: it takes room the queue does not show yet. */
@@ -293,7 +296,22 @@ export class Runner {
     await this.pruneTick();
     this.workerUpdateTick();
     await this.autopilot(read);
+    await this.coreTick(read);
     await this.startJobs(read);
+  }
+
+  private coreAt = 0;
+
+  /** The item core's jobs (src/runner/core-schedule.ts), looked for every CORE_EVERY_MS; nothing while core_v2 is off. */
+  private async coreTick(read: TickReads): Promise<void> {
+    const t = Date.now();
+    if (t - this.coreAt < CORE_EVERY_MS) return;
+    this.coreAt = t;
+    try {
+      const n = await scheduleCore(this.db, t);
+      if (n) read.stale = true;
+      this.passed("core");
+    } catch (e) { this.fault("core", e); }
   }
 
   /** The part ran and did not fail. */

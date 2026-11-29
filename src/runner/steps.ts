@@ -197,6 +197,9 @@ function runStage(step: string): number {
   return s.runStage;
 }
 
+/** The stage the item core's steps record their runs under: the merge stage, the end they all work toward. */
+const CORE_STAGE = runStage("merge");
+
 export const STEPS: StepDef[] = [
   {
     name: "classify-new",
@@ -1148,6 +1151,75 @@ export const STEPS: StepDef[] = [
       const line = `${r.groups} candidate groups, ${r.added} new pieces of evidence, ${r.investigated} investigated (${r.defects} real defects), ${r.waiting} waiting; ${f ? `${f.filed.length} issues filed, ${f.commented.length} comments${f.note ? ` (${f.note})` : ""}` : "nothing filed"}`;
       if (f?.later) throw new Error(`${f.later}; ${line}`);
       return line;
+    },
+  },
+  // The item core (core v2). Each step does nothing while the core_v2 setting is off; src/runner/core-schedule.ts queues them.
+  {
+    name: "item",
+    title: "Re-check items whose wait came due",
+    description: "Runs the item core's reducer for every item whose wait ends by time: a failure backoff, a limit until its time, and an unhealthy layer once an hour. Events re-check items as they happen; this is the one re-check made by the clock. Calls no model and writes nothing to GitHub.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    models: [],
+    params: [],
+    run: async (ctx) => {
+      const { itemStep } = await import("./core-steps.ts");
+      const r = await itemStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log });
+      ctx.acted(r.did);
+      return r.note ?? `${r.did} items moved`;
+    },
+  },
+  {
+    name: "task",
+    title: "Run an item task",
+    description: "Runs one task of the item core: binds it to the Task Runner that may take it (the approver's or starter's first, then one whose user opted in for the repo and the task) and runs one try in the item's session, in a workspace pod, through the gate for any push. Its end goes back to the item. A try its job left unfinished ends as an infrastructure failure and is retried after a backoff.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    // The task's runner is picked when the job claims it; its calls are bound to that runner (src/task/session.ts).
+    models: [],
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      { name: "number", label: "Item", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the item the task works" },
+      { name: "task", label: "Task", kind: "int", min: 1, max: 1_000_000_000_000, required: true, help: "the task's id" },
+      { name: LANE_PARAM.name, label: "Lane", kind: "enum", options: [APPROVED_LANE], default: APPROVED_LANE, help: "approved: one job per item, beside the repo's other items" },
+    ],
+    run: async (ctx) => {
+      const { taskStep } = await import("./core-steps.ts");
+      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      ctx.acted(r.did);
+      return r.note ?? (r.did ? `task ${ctx.params.task} ran` : `task ${ctx.params.task} had nothing to run`);
+    },
+  },
+  {
+    name: "effects",
+    title: "Send item writes and run merge passes",
+    description: "Sends the item core's writes that are due (comments, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. Then runs a merge pass for each repo with a merge queue or a batch in flight: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [],
+    run: async (ctx) => {
+      const { effectsStep } = await import("./core-steps.ts");
+      const r = await effectsStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      ctx.acted(r.did);
+      return r.note ?? `${r.did} writes and merge events`;
+    },
+  },
+  {
+    name: "sweep",
+    title: "Sweep the item core",
+    description: "Every 10 minutes runs the item core's reducer for every item that is working, waiting or asking, and checks its invariants. A state the sweep changes is a missed event and is logged with its wait kind. Calls no model and writes nothing to GitHub.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    models: [],
+    params: [],
+    run: async (ctx) => {
+      const { sweepStep } = await import("./core-steps.ts");
+      const r = await sweepStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log });
+      ctx.acted(r.did);
+      return r.note ?? `${r.did} items corrected`;
     },
   },
 ];
