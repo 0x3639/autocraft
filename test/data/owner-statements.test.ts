@@ -94,9 +94,20 @@ if (dialects().includes("postgres")) {
     const { t, db } = await openApp("postgres");
     try {
       const q = queryDb(db);
+      // Many rows by people who are not operators and one operator: the planner reaches the rows through the author only when the
+      // statistics say the lookup is selective, so the tables are filled and analyzed first.
+      const rows = Array.from({ length: 2000 }, (_, i) => i);
+      await q.run(q.k.insertInto("main.access").values({ login: "Op", role: "operator" }));
+      await q.run(q.k.insertInto("main.chat_conversations").values({ id: 1, repo: "o/a", number: 1, is_main: 1, title: "t", created_at: AT, created_by: "op" }));
+      for (let from = 0; from < rows.length; from += 500) {
+        const part = rows.slice(from, from + 500);
+        await q.run(q.k.insertInto("main.comments").values(part.map((i) => ({ repo: "o/a", number: 1, id: `c${i}`, kind: "comment", author: `user${i % 200}`, created_at: AT, body: "we never vendor dictionaries in an app" }))));
+        await q.run(q.k.insertInto("main.chat_messages").values(part.map((i) => ({ conversation_id: 1, author: `user${i % 200}`, via: "dashboard", kind: "said", body: "we never vendor dictionaries in an app", at: AT }))));
+      }
+      await q.script("ANALYZE");
       const c = statementSources(db).compile();
-      // Tables this small are scanned whatever the indexes: with scans disabled, the planner reaches each table through an author lookup
-      // when an index serves the join, and otherwise walks them all (a disabled scan, or a full walk of another index).
+      // With scans disabled, the planner reaches each table through an author lookup when an index serves the join, and otherwise
+      // walks them all (a disabled scan, or a full walk of another index).
       const plan = await db.write(async () => {
         await q.script("SET LOCAL enable_seqscan = off");
         return (await q.all<Record<string, string>>({ compile: () => ({ ...c, sql: `EXPLAIN ${c.sql}` }) })).map((r) => Object.values(r)[0]!);
