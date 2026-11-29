@@ -618,8 +618,9 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     }
   }
   base.batch = d.merge.batchStates.get(`${ref}@${qh}`) ?? null;
-  // A hand-over after the batch failed (a person answered): the merge is tried again.
-  if (base.batch === "batch-failed" && handed && handed.updated_at > (d.merge.batchFailedAt.get(`${ref}@${qh}`) ?? "")) base.batch = null;
+  // A hand-over after a person answered past the batch failure: the merge is tried again. A leg that went on by itself (a resumed one) is no answer.
+  const failedAt = d.merge.batchFailedAt.get(`${ref}@${qh}`) ?? "";
+  if (base.batch === "batch-failed" && handed && handed.updated_at > failedAt && (wfFact?.since ?? "") > failedAt) base.batch = null;
   // A batch that failed on CI with only this PR in it: the PR fails on the default branch as it was then (src/core/decide.ts baseUpdateDue).
   // Only failures since its person last went on with it count: one they had seen when they answered, they chose to go on past.
   const from = wfFact?.since ?? "";

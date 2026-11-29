@@ -280,7 +280,7 @@ export function atBlocker(found: Found, _review: ReviewView | null, plan: readon
       }
       // A failure that still looks transient after the reruns is nothing a review changes: a person fixes it, and CI passing closes the question.
       if (p.step === "CI fix" && p.last === CIFIX_INFRA_AGAIN_REASON) {
-        return go(`${ciFixFailed({ ...p, last: null })} ${t("It still looks like an infrastructure error (a timed-out, cancelled or lost run, a network or runner error) after AutoCraft reran the failed jobs twice. Fix it on the pull request's branch or on GitHub; AutoCraft goes on once CI passes.")}`, { goes: "look", cause: { code: "red-ci" } });
+        return go(`${ciFixFailed({ ...p, last: null })} ${t("It still looks like an infrastructure error (a lost runner, a network or runner error) after AutoCraft reran the failed jobs twice. Fix it on the pull request's branch or on GitHub; AutoCraft goes on once CI passes.")}`, { goes: "look", cause: { code: "red-ci" } });
       }
       const again = t("Review it again with the failing checks, then merge.");
       return go(p.step === "CI fix" ? `${ciFixFailed(p)} ${again}` : again, { again: "review" });

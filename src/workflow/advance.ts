@@ -19,7 +19,7 @@ import { loadIssueReviews, type IssueReviewRow } from "../data/issuereview/index
 import { loadItems } from "../data/mirror/index.ts";
 import { loadReviewRows, type PremergeRow, type ReviewRow } from "../data/review/index.ts";
 import { alertSentFor } from "../data/discord/index.ts";
-import { adoptLegs, endParkedLegs, fixupRequestsAt, loadPingedKey, listWorkflows, loadFixupRequests, moveFixupRequests, loadActions, loadGoOnAt, loadLegs, moveWorkflows, recordEvents, resumeLeg, retryActions, saveWorkflows, type GoneOn, type Preapproval, type WorkflowPatch, type WorkflowRead } from "../data/workflow/index.ts";
+import { adoptLegs, endParkedLegs, fixupRequestsAt, loadPingedKey, listWorkflows, loadFixupRequests, moveFixupRequests, loadActions, loadGoOnAt, loadLegs, moveWorkflows, recordEvents, retryActions, saveWorkflows, type GoneOn, type Preapproval, type WorkflowPatch, type WorkflowRead } from "../data/workflow/index.ts";
 import { loadOwnPushes } from "../data/views/own-pushes.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
 import { CALL_WAIT_LIMIT, INFRA_ERROR, loadLaneRuns, RUNNER_STOPPED, saveWorkflowFailures, type LaneRun, type WorkflowFailure } from "../data/jobs/index.ts";
@@ -34,7 +34,7 @@ import { loadItemFacts } from "../core/issue-facts.ts";
 import { acceptedHeads, agreedAt, approvedHead, chainsOwn, isAccepted, LOCKFILE, neededReview, type RecordedPush } from "../core/evidence.ts";
 import type { ItemFacts, PrFacts } from "../core/plan.ts";
 import type { PlanReply } from "../implement/types.ts";
-import { PreapprovalRefused, preapproveMerge, say } from "../preapproval/index.ts";
+import { PreapprovalRefused, preapproveMerge } from "../preapproval/index.ts";
 import { operatorTries } from "../preapproval/state.ts";
 import { FIXUP_MAX_ATTEMPTS } from "../core/rules.ts";
 import { asSentence, clipText } from "../prose.ts";
@@ -47,7 +47,7 @@ import { loadBlockerReads, openFrom, type BlockerReads } from "../review/blocker
 import { nextUtcMidnight } from "../review/discussion.ts";
 import { authorUnaskable } from "./unaskable.ts";
 import { actBlocked } from "../data/control/index.ts";
-import { causeWent, fixable, itemQuestion, legStop, questionFor, stepStop, type CauseNow, type Question } from "./ask.ts";
+import { causeWent, fixable, itemQuestion, legStop, questionFor, STEP_WAITS, stepStop, type CauseNow, type Question } from "./ask.ts";
 import { asksNobody } from "./asked.ts";
 import { headKey, premergeOf, recheckRuleRow, startAutoStops } from "./auto-stop.ts";
 import { blockWorkflow } from "./block.ts";
@@ -215,6 +215,8 @@ export const CLOSED_WAIT_MS = 60 * 60_000;
 export function closedUntil(closed: ClosedWaits | null, cause: Recommendation["cause"], head: string | null, at: string): number | null {
   const k = closeKey(cause), keyHead = closeHead(cause, head);
   if (k === null || keyHead === null || closed?.head !== keyHead || !closed.waits.includes(k) || closed.at === undefined) return null;
+  // A step wait closed once without an answer at this head stays with its question when it comes back there: a new head or an answer ends it.
+  if (STEP_WAITS.has(k)) return Number.POSITIVE_INFINITY;
   const until = Date.parse(closed.at) + CLOSED_WAIT_MS;
   return until > Date.parse(at) ? until : null;
 }
@@ -305,21 +307,6 @@ const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON
 /** A row the automatic merge rule started whose question nobody answered: it asks nobody (asked.ts). */
 const unansweredRuleRow = (w: ItemWorkflow): boolean => w.state === "recommending" && w.startedBy === RULE_STARTER && asksNobody(w);
 
-/**
- * A leg of the workflow that stopped while the approval stands, which goes on when the workflow does: parked at a blocker, ended by a stop of
- * its own, or by an author's push the workflow's review round took in; and a leg an earlier release cancelled at a blocker other than the
- * author's commits. A person's cancel, a lost approval or approver, and a closed PR end the approval with the leg.
- */
-function resumable(l: Preapproval): boolean {
-  if (l.state === "parked" || l.state === "failed") return true;
-  if (l.state !== "cancelled") return false;
-  const code = codeOf({ reason: l.reason ?? "", code: l.reason_code as StopCode | null });
-  if (code === "author-push" || code === "head-back") return true;
-  let params: { blocker?: unknown } | null = null;
-  try { params = l.reason_params ? JSON.parse(l.reason_params) as { blocker?: unknown } : null; } catch { params = null; }
-  return l.reason === OWN_CANCEL && params?.blocker !== "author-commits";
-}
-
 /** Starts, resumes or adopts the approved PR's merge leg; a refusal is returned as the reason it cannot go on. */
 async function ensureLeg(db: Db, pass: Pass, writes: Writes, w: ItemWorkflow, repo: string, pr: number, head: string, since: string): Promise<string | null> {
   const legs = pass.legs.get(key(repo, pr)) ?? [];
@@ -328,13 +315,7 @@ async function ensureLeg(db: Db, pass: Pass, writes: Writes, w: ItemWorkflow, re
     // The queue merged the leg and the mirror does not show it yet: no new leg on a merged PR.
     if (legs.at(-1)?.state === "merged") return null;
     const fromHead = approvedHead(pass.moves.get(key(repo, pr)) ?? [], head, since);
-    // The approval carries through what stopped the workflow's own leg: the same leg goes on, and no new approval record is made.
-    const last = legs.at(-1);
-    if (last && last.workflow_id === w.id && resumable(last)) {
-      await resumeLeg(db, { id: last.id, repo, number: pr, from: last.state, head, fromHead, by: w.approvedBy!, via: "workflow" });
-      await say(db, repo, pr, `The pre-approved merge goes on at ${head.slice(0, 7)}: it merges once the review there says take, the pre-merge review is clean and CI is green.`);
-      return null;
-    }
+    // The approval carries through what stopped the workflow's own leg: preapproveMerge resumes the same leg (checkMergeLeg), and no new approval record is made.
     try {
       await preapproveMerge(db, { repo, number: pr, by: w.approvedBy!, via: "workflow", head, fromHead, workflowId: w.id });
     } catch (e) {
@@ -761,12 +742,12 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
       unread: () => (head ? reviewAt(pass, ref, head)?.model === null : undefined),
     };
     const closedTill = closedUntil(w.closedWaits, w.rec?.cause, head, pass.at);
-    if (closedTill !== null) pass.wake(closedTill);
+    if (closedTill !== null && Number.isFinite(closedTill)) pass.wake(closedTill);
     // A stop of an approved item that the step facts made is re-derived from them on every pass, whatever cause its question was stored with:
     // once the step can run again (its tries superseded, a push of ours, green CI, a grant), the question goes and the parked leg resumes.
-    const derived = w.state === "blocked" ? stepStop(w.blockerParams, w.rec?.cause) : null;
+    const derived = w.state === "blocked" ? stepStop(w.blocker, w.blockerParams, w.rec?.cause) : null;
     const derivedTill = derived ? closedUntil(w.closedWaits, derived, head, pass.at) : null;
-    if (derivedTill !== null) pass.wake(derivedTill);
+    if (derivedTill !== null && Number.isFinite(derivedTill)) pass.wake(derivedTill);
     const derivedWent = (): string | null => (derived && derivedTill === null && now ? causeWent(derived, now, approved, causeNow) : null);
     const ownWent = closedTill === null && now ? causeWent(w.rec?.cause, now, approved, causeNow) : null;
     const byStep = ownWent === null ? derivedWent() : null;

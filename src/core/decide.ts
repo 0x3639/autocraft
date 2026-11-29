@@ -494,8 +494,14 @@ function aloneWait(f: PrFacts): Wait {
   if (c.bucket === "retry") return conflictRetry(c);
   if (c.bucket === "capped") return system("conflict-cap", "conflict merge cap for today reached; next merge tomorrow");
   if (c.bucket === "linting") return system("lint", "the lint run of the update of its branch");
-  // Pushed and not in the mirror yet, or CI and GitHub's mergeable state still to settle at the head.
-  return system("base-update", `the update of its branch from the default branch, ${updateWhy(f)}`);
+  if (f.changesRequested) return person("changes-requested", "the maintainer's review");
+  if (f.draft) return contributor("draft", "the pull request to be marked ready for review");
+  if (f.inActiveBatch) return BATCH;
+  if (c.bucket === "done") return system("base-update", "the mirror to show the update of its branch from the default branch");
+  if (f.mergeable !== "MERGEABLE") return system("mergeable-unknown", "GitHub's merge state, before its branch is updated from the default branch");
+  if (!ciAllows(f.ci)) return system("ci", "CI at its head, before its branch is updated from the default branch");
+  // A review of the head that went stale: it is read again before any push of ours.
+  return system("review-hold", "a fresh review of its head, before its branch is updated from the default branch");
 }
 
 /** A PR found behind (or with stale CI) that no update of ours brings up to date in time (or at all): it merges through an integration batch, built on the default branch. */

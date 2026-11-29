@@ -72,7 +72,7 @@ function redCiByHand(code: WaitCode, f: PrFacts | undefined, parts: Recommendati
     return go(why ? t("CI fails, and the CI fix has nothing to fix there: {why}.", { why: why.replace(/[.\s]+$/, "") }) : t("CI fails, and the CI fix has nothing to fix there."));
   }
   if ((code === "ci-fix-failed" || code === "ci-own-breakage") && f?.cifix?.lastTry === CIFIX_INFRA_AGAIN_REASON) {
-    return go(t("CI fails with what looks like an infrastructure error (a timed-out, cancelled or lost run, a network or runner error), also after AutoCraft reran the failed jobs twice."));
+    return go(t("CI fails with what looks like an infrastructure error (a lost runner, a network or runner error), also after AutoCraft reran the failed jobs twice."));
   }
   return null;
 }
@@ -180,9 +180,10 @@ function recFor(code: WaitCode, f: PrFacts, wait: string | null, o: Asked): Reco
  * The wait a stored blocked question stands for when it came from the step facts (its `blockerParams.code`), where its own cause does not
  * re-derive it already: the pass re-checks that wait as for a `wait` cause (advance.ts). Null for stops only a person ends.
  */
-export function stepStop(blockerParams: Record<string, unknown> | null | undefined, cause: Recommendation["cause"]): Extract<NonNullable<Recommendation["cause"]>, { code: "wait" }> | null {
+export function stepStop(blocker: string | null, blockerParams: Record<string, unknown> | null | undefined, cause: Recommendation["cause"]): Extract<NonNullable<Recommendation["cause"]>, { code: "wait" }> | null {
   const code = blockerParams?.code;
-  if (typeof code !== "string" || !STEP_WAITS.has(code) || cause?.code === "wait") return null;
+  // A step that failed twice is no stop the facts end (questionFor): an answer or a new head does.
+  if (blocker !== "other" || typeof code !== "string" || !STEP_WAITS.has(code) || cause?.code === "wait") return null;
   return { code: "wait", wait: code };
 }
 
@@ -277,11 +278,13 @@ export function questionFor(f: PrFacts, p: Plan, o: Asked): Question | null {
   if (busy || !code || !p.waitKind || !needsQuestion(code, p.waitKind, o.approved)) return null;
   // The implementation's own question, and a review that says hold or close: what the person has not answered comes back by itself (question.ts, blockers.ts).
   if (code === "implement-question" || code === "implement-stuck" || (p.state === "opus-hold" || p.state === "opus-close") && code === "answer") return null;
-  const rec = recFor(code, f, p.wait, o);
+  const asked = recFor(code, f, p.wait, o);
   // Blocking fixes of an approved PR that nobody can make: a fix that could not be made. So is red CI the CI fix cannot repair, and a merge
   // batch the PR failed alone in that its branch update did not settle: a step that failed, named with what failed.
   const step = !o.approved ? null : code === "answer" || code === "ask-failed" ? "fix-up" : RED_CI.has(code) ? "CI fix" : code === "batch-failed" && f.failedAlone ? "merge batch" : null;
   const named = step === "CI fix" && f.cifix?.failing.length ? { failing: f.cifix.failing.slice(0, 3) } : step === "merge batch" ? { count: f.failedAlone!.count } : {};
+  // A step that failed twice is settled by an answer or a new head, never by its wait reading differently: red CI still closes once CI is green.
+  const rec = step && asked.cause?.code === "wait" ? (({ cause: _c, ...r }) => (RED_CI.has(code) ? { ...r, cause: { code: "red-ci" as const } } : r))(asked) : asked;
   return {
     blocker: step ? "failed-twice" : "other",
     params: { code, reason: (p.wait ?? code).replace(/^a person: /, ""), ...(step ? { step, ...named } : {}) }, rec: rec.goes ? rec : onConflict(rec, o.conflict),

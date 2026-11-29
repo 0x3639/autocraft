@@ -4,7 +4,8 @@ import type { CiFailure } from "./types.ts";
 
 export type Triage =
   | { kind: "format"; why: string }
-  | { kind: "infra"; why: string }
+  /** `hang`: the run ran into a timeout or was cancelled, which a hang in the code does too once reruns do not help. */
+  | { kind: "infra"; why: string; hang?: true }
   | { kind: "code"; why: string }
   /** Nothing at the head is the CI fix's to act on. */
   | { kind: "skip"; why: string }
@@ -37,8 +38,10 @@ export function triage(f: CiFailure): Triage {
   // Cancelled runs are set aside where another check failed. A run that was only cancelled (a job past its timeout, a runner that went
   // away, a cancel) says nothing about the code: its failed jobs are rerun.
   const checks = f.checks.filter((c) => c.conclusion !== "cancelled");
-  if (f.checks.length && !checks.length) return { kind: "infra", why: `the run was cancelled (${f.checks.map((c) => c.name).slice(0, 3).join(", ")}): a job past its timeout, a lost runner or a cancel` };
-  if (checks.length && checks.every((c) => INFRA_CONCLUSION.has(c.conclusion))) return { kind: "infra", why: `the run was ${checks[0]!.conclusion.replace("_", " ")}` };
+  if (f.checks.length && !checks.length) return { kind: "infra", why: `the run was cancelled (${f.checks.map((c) => c.name).slice(0, 3).join(", ")}): a job past its timeout, a lost runner or a cancel`, hang: true };
+  if (checks.length && checks.every((c) => INFRA_CONCLUSION.has(c.conclusion))) {
+    return { kind: "infra", why: `the run was ${checks[0]!.conclusion.replace("_", " ")}`, ...(checks.every((c) => c.conclusion === "timed_out") ? { hang: true as const } : {}) };
+  }
   const steps = checks.flatMap((c) => c.steps);
   if (!steps.length) return { kind: "unreadable", why: "no failed step log to read (the failed checks are not GitHub Actions jobs)" };
   const text = steps.map((s) => s.tail).join("\n").replace(GATE_SUMMARY, "");

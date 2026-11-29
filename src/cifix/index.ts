@@ -53,7 +53,7 @@ import { selectCifix } from "./select.ts";
 import { formattingOnly, guardPatch, TEST_PATH } from "./guard.ts";
 import { ownFailure } from "../mainci/no-new.ts";
 import { ASK_TOO_LARGE_REASON, askCiText, askText, commentText, commitMessage } from "./template.ts";
-import { formatDiffPaths, matchPrFiles, triage, unrelatedTests } from "./triage.ts";
+import { formatDiffPaths, matchPrFiles, triage, unrelatedTests, type Triage } from "./triage.ts";
 import { CIFIX_ASK_REASON, CIFIX_INFRA_AGAIN_REASON, CIFIX_INFRA_RERUNS } from "../core/rules.ts";
 import { CheckTool, applyCheck, refusal } from "../checktool/index.ts";
 import { foldFormat, queueLintFor, readLint } from "../prepush/index.ts";
@@ -849,8 +849,10 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
         await notRead("infra", "the rerun produced no new check results yet", false);
         return;
       }
-      const t = triage(failure);
       const reruns = c.reruns ?? (c.rerun ? 1 : 0);
+      const read = triage(failure);
+      // A run that still times out or is cancelled after its reruns may be the code hanging: the code fix looks at it.
+      const t: Triage = read.kind === "infra" && read.hang && reruns >= CIFIX_INFRA_RERUNS ? { kind: "code", why: `${read.why}, also after ${reruns} reruns of the failed jobs: the code may hang` } : read;
       log(`  ${ref}: ${t.kind}: ${t.why}`);
       // A code fix in a fix session counts once it did not wait.
       if (!(sessions && t.kind === "code")) handle();

@@ -10,7 +10,7 @@ import { releaseHeld } from "../data/intake/index.ts";
 import { loadChecks, loadItems, loadRepoCiSignals, loadRepos } from "../data/mirror/index.ts";
 import { queueIssueReviews } from "../data/issuereview/index.ts";
 import { withdrawItemCalls, withdrawUnownedItemCalls } from "../data/runners/index.ts";
-import { adoptLegs, endFixupRequests, endParkedLegs, listWorkflowLegs, listWorkflows, loadActions, loadFixupRequests, loadLegs, queueActions, saveActions, type CloseAs, type Preapproval } from "../data/workflow/index.ts";
+import { adoptLegs, endFixupRequests, endParkedLegs, endParkedWorkflowLegs, listWorkflowLegs, listWorkflows, loadActions, loadFixupRequests, loadLegs, queueActions, saveActions, type CloseAs, type Preapproval } from "../data/workflow/index.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { headRef, loadReviewsAt, type ReviewRow } from "../data/review/index.ts";
@@ -299,6 +299,7 @@ export async function stopAll(c: Ctx): Promise<string[]> {
     for (const p of await listWorkflowLegs(db, [c.workflowId])) {
       await attempt(() => endLeg(c, p));
     }
+    await attempt(() => endParkedWorkflowLegs(db, [c.workflowId!], by, `cancelled by ${by}`, "person"));
   }
   await withdrawItemCalls(db, ref(item), why);
   return failed;

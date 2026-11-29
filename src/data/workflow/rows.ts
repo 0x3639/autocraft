@@ -12,6 +12,7 @@ import { openItem } from "../mirror/fragments.ts";
 import { weightOfScore } from "../../core/work-score.ts";
 import { endedByMerge, MERGE_WAYS, goOnAt, isGoOn, linkRows, LIVE_LINKS, LIVE_STATES, MERGED_WORK_MS, notArchived, prIssueWorkflows, seenAt, withLiveLinks, workScore } from "./fragments.ts";
 import { linkWorkflows } from "./link.ts";
+import { asParkedFrom } from "./legs.ts";
 import { patchRows } from "./update.ts";
 import { loadChatBefore, patchTalks, recordWorkflowMessages, retitleConversations } from "../chat/workflow.ts";
 import type {
@@ -183,7 +184,7 @@ export async function loadWorkflowFacts(db: Db, keys: KeySource, o: { nowMs?: nu
     .orderBy("o.repo").orderBy("o.number").orderBy("o.from_head").orderBy("o.id");
 
   const legsQ = k.selectFrom("main.preapprovals as p").innerJoin(resolveKeys(db, keys, "kl"), (j: any) => j.onRef("kl.repo", "=", "p.repo").onRef("kl.number", "=", "p.number"))
-    .selectAll("p").where("p.state", "in", ACTIVE_LEGS).orderBy("p.id");
+    .selectAll("p").where("p.state", "in", [...ACTIVE_LEGS, "parked"]).orderBy("p.id");
 
   const [live, ended, requests, legs] = await db.together(() => Promise.all([q.all(liveQ), q.all(endedQ), q.all(requestsQ), q.all(legsQ)])) as
     [(WorkflowRow & { pr: number | null; own: unknown; pr_hit: unknown; answer_by: string | null; answer_at: string | null; go_on: string | null })[], { repo: string; number: number; state: string }[], OperatorWork["requests"], Preapproval[]];
@@ -202,7 +203,12 @@ export async function loadWorkflowFacts(db: Db, keys: KeySource, o: { nowMs?: nu
     return w;
   };
   for (const r of requests) work(r.repo, r.number).requests.push(r);
-  for (const p of legs) work(p.repo, p.number).legs.push(p);
+  // A leg parked at its workflow's blocker counts as it stood when it was parked (legs.ts asParkedFrom), only while that workflow is live and blocked.
+  const blocked = new Set(live.filter((r) => r.state === "blocked").map((r) => Number(r.id)));
+  for (const p of legs) {
+    const leg = p.state === "parked" ? (p.workflow_id !== null && blocked.has(Number(p.workflow_id)) ? asParkedFrom(p) : null) : p;
+    if (leg) work(p.repo, p.number).legs.push(leg);
+  }
   return out;
 }
 

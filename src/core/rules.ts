@@ -183,7 +183,7 @@ export const CIFIX_MAX_TRIES_PER_PR = 4;
 /** Reruns of the failed jobs per head where the failure is transient by its evidence: a timed-out, cancelled or lost run, a network or runner error. */
 export const CIFIX_INFRA_RERUNS = 2;
 /** The reason of the failed try of a head whose failure still looks transient after its reruns. */
-export const CIFIX_INFRA_AGAIN_REASON = "the failure still looks like an infrastructure error (a timed-out, cancelled or lost run, a network or runner error) after the reruns of the failed jobs";
+export const CIFIX_INFRA_AGAIN_REASON = "the failure still looks like an infrastructure error (a lost runner, a network or runner error) after the reruns of the failed jobs";
 /**
  * Integration batches a PR failed alone in during its workflow at which the failure is a person's. Below it the failure is the PR's own on the
  * default branch as it is now: its branch is updated from the default branch, so its own CI shows the failure and the CI fix works on it.
