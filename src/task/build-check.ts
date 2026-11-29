@@ -31,7 +31,7 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
       if (done) return;
       if (busy) { again = true; return; }
       busy = true;
-      ended().then((yes) => {
+      void ended().then((yes) => {
         busy = false;
         if (yes) { done = true; off(); resolve(); }
         else if (again) { again = false; check(); }
