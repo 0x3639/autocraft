@@ -10,6 +10,7 @@ import { runCommand, type Actor } from "../src/workflow/apply.ts";
 import { parse } from "../src/workflow/parse.ts";
 import { insertWorkflow, liveWorkflow } from "../src/workflow/store.ts";
 import { OPERATOR, T0, world, type World } from "./world-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 let current: World | undefined;
 afterEach(() => current?.close());
@@ -70,7 +71,7 @@ test("a command sent from the dashboard to a list of items checks each item's re
   await w.pr(1);
   const db = w.db;
   await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline, workflow) VALUES ('lib', ?, ?, 1, 'new')").run(OPERATOR, T0);
-  await db.prepare("INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('lib', 'storytold', 'public', 'main')").run();
+  await putRepos(db, { name: "lib", visibility: "public", default_branch: "main" });
   await db.prepare("INSERT INTO items (repo, number, kind, state, title, author, head_oid, created_at, updated_at) VALUES ('lib', 2, 'pr', 'OPEN', 'PR 2', 'regular', 'sha2', ?, ?)").run(T0, T0);
   // The maintainer may write to app only.
   const req: Req = {
