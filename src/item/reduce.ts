@@ -368,7 +368,8 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
       requeue({ infraFailures: d.infraFailures, notBefore: null });
       break;
     case "failed-twice":
-      it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: work ? (end.result ?? { summary: end.why }) : { summary: end.error } } });
+      // The failed try counts on the task, so the failed-twice question's cause (two work tries at the head) holds.
+      it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", tries: task.tries + (work ? 1 : 0), result: work ? (end.result ?? { summary: end.why }) : { summary: end.error } } });
       it.asks.push(failedTwiceAsk(task, d.why));
       break;
   }
@@ -492,7 +493,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     let version = original.version;
     let stored = original;
     if (!sameRow(row1, original)) {
-      stored = { ...row1, updatedAt: at };
+      stored = { ...provisional(row1), updatedAt: at };
       await writeRow(db, d, stored, version);
       version++;
       wrote = true;
@@ -608,6 +609,16 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
   });
+}
+
+/**
+ * The row the event left, as written before next() runs: the table's checks hold for every write, so its state follows its
+ * columns (a goal on an idle row, a hold, a resume). next() reads no state; the step's last write sets the real one.
+ */
+function provisional(row: ItemRow): ItemRow {
+  if (row.parked) return { ...row, state: "parked", wait: null, mergeQueued: null };
+  if (row.state === "parked" || (row.state === "idle" && row.goal !== null)) return { ...row, state: row.goal !== null ? "working" : "idle", wait: null };
+  return row;
 }
 
 async function writeRow(db: Db, d: ReduceDeps, row: ItemRow, version: number): Promise<void> {

@@ -11,6 +11,7 @@
 // and the quota; the slots are the ceiling. It sees no other pod, so the scheduler is the feedback: while one of our
 // pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
 // same volume without using one of the task's attempts.
+import { podsReady } from "./core-events.ts";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
@@ -184,8 +185,11 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
   const cluster = s.capacity === "cluster" && !!d.capacity;
   // Under cluster capacity the slots offered come from this pass's capacity reads; undefined keeps the last figure.
   let slots: number | undefined = cluster ? undefined : env.slots;
-  const report = async (health: Omit<EnvHealth, "since"> | null, reachable: boolean) =>
+  const report = async (health: Omit<EnvHealth, "since"> | null, reachable: boolean) => {
     await reportKubeEnv(db, { id: env.id, caps, slots, health, priorHealth: env.health, reachable, at: new Date(now()).toISOString() });
+    // Pods can start again: the item core re-checks what waits for them.
+    if (env.health?.state === "fail" && health?.state !== "fail") await podsReady(db);
+  };
   const image = s.image ?? d.defaultImage;
   const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null };
   let first: Run[] | null = firstRuns;

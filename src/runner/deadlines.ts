@@ -9,6 +9,7 @@ import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
 import { CHECK_FOLLOW_UPS, FIX_FOLLOW_UP_CALL, FIX_SESSION_CALL } from "../fixsession/report.ts";
 import type { FixStep } from "../data/fixsession/types.ts";
 import { AREAS_MAX, FINDINGS_PER_AREA_MAX, FIX_ROUNDS } from "../security/rules.ts";
+import { TRY_TURNS_MAX, TURN_CALL, TURN_QUEUE_WAIT_MS } from "../task/session.ts";
 import { stepMaxMin } from "../stages/registry.ts";
 
 /** How long a part of the runner's work fails before it counts as failing (the health check, and which failure it shows). */
@@ -112,7 +113,20 @@ export const SLICE_SHARE = 0.5;
 const margin = (min: number): number => Math.ceil(min * 1.25) + 5;
 
 /** The deadline of a job of `step` in minutes. `items`: the job's `limit` param, when it has one; `variant`: the job's (StepVariant). */
+/**
+ * The item core's task job (src/runner/core-steps.ts): one try of one task, at most TRY_TURNS_MAX turns, each waiting for
+ * its Task Runner at most TURN_QUEUE_WAIT_MS and running at most its call's time limit.
+ */
+const CORE_BOUNDS: Record<string, () => { bound: number; longest: number }> = {
+  task: () => {
+    const turn = TURN_CALL.timeoutSeconds / 60 + TURN_QUEUE_WAIT_MS / 60_000;
+    return { bound: TRY_TURNS_MAX * turn, longest: turn };
+  },
+};
+
 export function stepDeadlineMin(step: string, items?: number, variant?: StepVariant): number {
+  const core = CORE_BOUNDS[step];
+  if (core) return Math.max(stepMaxMin(step), margin(core().bound));
   const session = variant === "fix-session" ? SESSION_BOUNDS[step] : undefined;
   const bound = session ? session().bound : stepBoundMin(step, items);
   return Math.max(stepMaxMin(step), bound === null ? 0 : margin(bound));
@@ -126,7 +140,7 @@ export function longestCallMin(step: string): number | null {
 
 /** Minutes a job of `step` may show no progress (no new job log line): its longest single call plus 10; the registry floor for a step with no model call. */
 export function stepNoProgressMin(step: string, variant?: StepVariant): number {
-  const session = variant === "fix-session" ? SESSION_BOUNDS[step] : undefined;
+  const session = variant === "fix-session" ? SESSION_BOUNDS[step] : CORE_BOUNDS[step];
   const call = session ? session().longest : longestCallMin(step);
   return call === null ? stepMaxMin(step) : Math.ceil(call) + 10;
 }

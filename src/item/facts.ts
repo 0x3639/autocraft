@@ -40,7 +40,16 @@ export type FactsDeps = {
 };
 
 let realFreshness: FreshnessRead | null = null;
-const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy });
+let installed: Partial<FactsDeps> = {};
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy, ...installed });
+
+/**
+ * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
+ * the simulator's git-free freshness. `{}` restores the real ones.
+ */
+export function installFactsDeps(d: Partial<FactsDeps>): void {
+  installed = d;
+}
 
 /** Freshness answers by `<repo>#<n>@<head>@<default head>`: the rule reads git, and its answer holds while both heads stay. */
 const freshCache = new Map<string, boolean>();

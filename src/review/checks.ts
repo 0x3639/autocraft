@@ -1,4 +1,5 @@
 // CI and merge state of PR heads: one GraphQL query per chunk of PRs, stored in pr_checks.
+import { emitChecks } from "../mirror-events.ts";
 import { ownerOf } from "../owners.ts";
 import type { Querier } from "../mirror.ts";
 import { overallsAt, type Suite } from "../merge/ci-approval.ts";
@@ -143,6 +144,7 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
   await settlePushing(db, rows, at);
   await resolvePushes(db, rows.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, checks: JSON.stringify(r.checks) })), at);
   await noteMergeable(db, rows, at);
+  await emitChecks(db, rows.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks) })));
 }
 
 /** Fetches and stores the checks of the given PRs (all open PRs of the repo when none are given). */

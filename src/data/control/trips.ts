@@ -1,4 +1,5 @@
 // Circuit breakers (M06 control-b). The pure rules stay in `src/core/push-outcome.ts`.
+import { breakersChanged } from "./core-events.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -84,7 +85,7 @@ export async function tripStage(db: Db, rowsIn: { key: string; reason: string; e
     .values(list.map((r) => ({ stage: r.key, active: 1, reason: r.reason, evidence: JSON.stringify(r.evidence), tripped_at: r.at })))
     .onConflict((oc) => oc.column("stage").doUpdateSet(kx.excluded(["active", "reason", "evidence", "tripped_at"])).where((eb) => eb(eb.ref("stage_trips.active" as never), "=", 0 as never)))
     .returning("stage"))).map((r) => r.stage));
-  return await db.write(async () => {
+  const out = await db.write(async () => {
     const tripped = await insert(unique);
     const added: typeof unique = [];
     if (o.append) {
@@ -114,19 +115,23 @@ export async function tripStage(db: Db, rowsIn: { key: string; reason: string; e
     await addAudit(db, [...unique.filter((r) => tripped.has(r.key)), ...added].map((r) => ({ login: "pipeline", action: "stage-trip", target: r.key, details: { reason: r.reason, evidence: r.evidence } })));
     return unique.filter((r) => tripped.has(r.key)).map((r) => r.key);
   });
+  await breakersChanged(db, out);
+  return out;
 }
 
 /** Clears active trips (`cleared_at`, `cleared_by`) and audits each; returns the ones that were active. */
 export async function resumeTrips(db: Db, keys: string[], by: string): Promise<{ key: string; reason: string }[]> {
   if (!keys.length) return [];
   const q = queryDb(db);
-  return await db.write(async () => {
+  const out = await db.write(async () => {
     const at = new Date().toISOString();
     const done = await q.all(q.k.updateTable("main.stage_trips").set({ active: 0, cleared_at: at, cleared_by: by })
       .where(kx.inList(db, "stage", keys)).where("active", "=", 1).returning(["stage", "reason"]));
     await addAudit(db, done.map((r) => ({ login: by, action: "stage-resume", target: r.stage, details: { reason: r.reason }, at })));
     return done.map((r) => ({ key: r.stage, reason: r.reason }));
   });
+  await breakersChanged(db, out.map((t) => t.key));
+  return out;
 }
 
 /**
@@ -136,7 +141,7 @@ export async function resumeTrips(db: Db, keys: string[], by: string): Promise<{
 export async function resumeTripsIf(db: Db, keys: string[], by: string, may: (t: Pick<TripRow, "stage" | "reason" | "evidence">) => boolean): Promise<{ key: string; reason: string }[]> {
   if (!keys.length) return [];
   const q = queryDb(db);
-  return await db.write(async () => {
+  const out = await db.write(async () => {
     const at = new Date().toISOString();
     const done: { key: string; reason: string }[] = [];
     for (const t of (await rawRows(db, keys)).values()) {
@@ -148,6 +153,8 @@ export async function resumeTripsIf(db: Db, keys: string[], by: string, may: (t:
     await addAudit(db, done.map((r) => ({ login: by, action: "stage-resume", target: r.key, details: { reason: r.reason }, at })));
     return done;
   });
+  await breakersChanged(db, out.map((t) => t.key));
+  return out;
 }
 
 /**
@@ -175,7 +182,7 @@ export async function setTripReasons(db: Db, rowsIn: { key: string; reason: stri
 export async function liftTrips(db: Db, rowsIn: { key: string; trippedAt: string }[], by: string, at: string = new Date().toISOString()): Promise<string[]> {
   if (!rowsIn.length) return [];
   const q = queryDb(db);
-  return await db.write(async () => {
+  const out = await db.write(async () => {
     const out: string[] = [];
     for (const r of rowsIn) {
       const done = await q.all(q.k.updateTable("main.stage_trips").set({ active: 0, cleared_at: at, cleared_by: by })
@@ -185,6 +192,8 @@ export async function liftTrips(db: Db, rowsIn: { key: string; trippedAt: string
     }
     return out;
   });
+  await breakersChanged(db, out);
+  return out;
 }
 
 /** Clears one breaker; throws `TripError` for a key that names no breaker, or for one that is not paused. */

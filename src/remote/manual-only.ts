@@ -2,6 +2,7 @@
 // calls the user picked ("Run on my Task Runner", picks.ts), calls for work they started or approved, main-fix calls of the repos
 // they opted in to fix (fix-red-main.ts), and follow-ups of the user's own sessions (the claim in calls.ts). The planner's room (room.ts), the authors' give-way rule and the
 // `remote-starved` health check leave such runners out. No row means off.
+import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
 import { loadUserSettings, saveUserSettings } from "../data/runners/index.ts";
 
@@ -19,5 +20,7 @@ export function parseManualOnly(raw: unknown): boolean {
 
 /** Stores the user's switch (off removes the row); a change is audited. */
 export async function setManualOnly(db: Db, login: string, on: boolean): Promise<boolean> {
-  return (await saveUserSettings(db, login, { manualOnly: on }, login)).manualOnly;
+  const saved = await saveUserSettings(db, login, { manualOnly: on }, login);
+  await runnerChanged(db, login);
+  return saved.manualOnly;
 }

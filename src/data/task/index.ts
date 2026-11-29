@@ -143,7 +143,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id) }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
-    e.work += Number(t.tries);
+    // A nothing-to-do counts as a work try (Tries): the same nothing-to-do cannot repeat while its trigger holds.
+    e.work += Number(t.tries) + (t.state === "done" && t.outcome === "nothing-to-do" ? 1 : 0);
     e.infra += Number(t.infra_failures);
     if (t.state === "done") e.nothingToDo = t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
