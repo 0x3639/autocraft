@@ -8,6 +8,7 @@ import {
   DEFAULT_WORKSPACE_DEADLINE_SEC, LIVE_STATES, POD_STATES, WORKSPACE_STATES,
 } from "../data/build/index.ts";
 import type { WorkspaceRow, WorkspaceStateName } from "../data/build/index.ts";
+import { workspaceFreed } from "./core-events.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { KubeError, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
 import { ciCheckout } from "./pods.ts";
@@ -16,6 +17,15 @@ import { WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspa
 
 export { LIVE_STATES, POD_STATES, WORKSPACE_STATES };
 export type { WorkspaceRow, WorkspaceStateName };
+
+/** workspaces.owner of an item session's workspaces: `<prefix> <session id>`. */
+export const ITEM_SESSION_WORKSPACE_OWNER = "item session";
+/** The item session a workspace belongs to, or null for any other owner. */
+export function itemSessionOf(w: { owner: string | null }): number | null {
+  const prefix = `${ITEM_SESSION_WORKSPACE_OWNER} `;
+  const rest = w.owner?.startsWith(prefix) ? w.owner.slice(prefix.length) : "";
+  return /^\d+$/.test(rest) ? Number(rest) : null;
+}
 
 /** Output kept per call, after the helper's own cap. */
 export const MAX_CALL_OUTPUT = 64 * 1024;
@@ -83,7 +93,11 @@ export async function resumeWorkspace(db: Db, id: number, now = Date.now()): Pro
 
 /** Ends a live workspace; the launcher's next pass deletes its pod and volume. */
 export async function endWorkspace(db: Db, id: number, now = Date.now()): Promise<boolean> {
-  return await moveWorkspace(db, id, LIVE_STATES, "ended", {}, now);
+  if (await moveWorkspace(db, id, POD_STATES, "ended", {}, now)) {
+    await workspaceFreed(db);
+    return true;
+  }
+  return await moveWorkspace(db, id, LIVE_STATES.filter((s) => !POD_STATES.includes(s)), "ended", {}, now);
 }
 
 /** What a reseed did: the new base commit, or why not. `outdated`: the pod's helper has no `reseed` (an older image made it). */
@@ -119,6 +133,7 @@ export async function parkWorkspace(db: Db, api: KubeApi, id: number, now = Date
     const env = (await loadEnvs(db, { ids: [w.env_id] }))[0];
     await api.deletePod(envSettings(env ?? { settings: null }).namespace, w.pod).catch(() => {});
   }
+  await workspaceFreed(db);
   return true;
 }
 

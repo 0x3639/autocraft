@@ -7,6 +7,7 @@ import { parseSettings, settingsOf } from "./pods.ts";
 import type { Db } from "../db/index.ts";
 import { authenticateEnv, createEnv as saveNewEnv, helloEnv, loadEnvs, loadEnvTasks, reportKubeEnv, rotateEnvKey, saveEnv, StatusError, touchEnv } from "../data/build/index.ts";
 import type { EnvRecord } from "../data/build/index.ts";
+import { podsReady } from "./core-events.ts";
 
 export class BuildError extends Error {
   status: number;
@@ -112,6 +113,7 @@ export async function createEnv(db: Db, input: unknown, by: string): Promise<{ e
   const key = newKey(id);
   await saveNewEnv(db, [{ id, label, kind: o.kind as EnvKind, slots, confidential, keyHash: kube ? UNUSABLE_HASH : hashKey(key), settings: kube ? parseSettings(o.settings) : undefined }], by)
     .catch(rethrow);
+  await podsReady(db);
   return { env: (await getEnv(db, id))!, key: kube ? null : key };
 }
 
@@ -135,6 +137,8 @@ export async function updateEnv(db: Db, id: unknown, input: unknown, by: string)
     ...(o.confidential !== undefined ? { confidential: checkFlag(o.confidential, "confidential") } : {}),
     ...(settings ? { settings } : {}),
   }], by).catch(rethrow);
+  // What may start where changed: the item core re-checks the items waiting for pods or the workspace layer.
+  if (o.enabled !== undefined || o.slots !== undefined || settings) await podsReady(db);
   return (await getEnv(db, before.id))!;
 }
 
