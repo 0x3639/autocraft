@@ -1,14 +1,17 @@
 // Rollback (design 10.5): writes every command and answer people gave since the switch (item_events) back as workflow rows
-// the old core understands: starts, approvals, holds, backlog, resumes, weights and drops. What only the core can carry out
-// (a `do` or `ask` task, an author ask, a close, an autorepin, a take, a yes to a core question) is reported as skipped:
-// the old core asks its own questions, and a close already reached GitHub. Each written event leaves a workflow event that
-// names it (exportedLine), so a second run skips what the first wrote.
+// the old core understands: starts, approvals, holds, backlog, resumes, weights and drops. Only what the reducer applied is
+// written: a refused answer is left out. A yes, and a bare merge on a recommendation, run what the answered question
+// recommended, so they are written as those commands. What only the core can carry out (a `do` or `ask` task, an author ask,
+// a close, an autorepin, a take) is reported as skipped: the old core asks its own questions, and a close already reached
+// GitHub. Each written event leaves a workflow event that names it (exportedLine), so a second run skips what the first wrote.
 import type { Db } from "../db/index.ts";
 import { exportedLine, intentEventsSince, loadExportTargets, writeExport, OLD_LIVE, type CoreIntentEvent, type ExportEvent, type ExportRow, type OldEntry, type OldHeld, type OldWorkflow } from "../db/core-v2-cutover.ts";
 import type { Command } from "../commands/contract.ts";
-import { itemId, type By, type ItemKey, type ItemKind } from "./contract.ts";
+import { expandAnswer } from "../commands/apply.ts";
+import { questionsOf } from "../data/item/index.ts";
+import { itemId, type By, type ItemKey, type ItemKind, type Question } from "./contract.ts";
 
-export type ExportReport = { items: number; written: { item: ItemKey; what: string }[]; skipped: { item: ItemKey; why: string }[]; dryRun: boolean };
+export type ExportReport = { items: number; written: { item: ItemKey; what: string }[]; skipped: { item: ItemKey; why: string }[]; failed: { item: ItemKey; error: string }[]; dryRun: boolean };
 
 /** One person's commands on an item, at a time: a command event, or an answer that ran commands. */
 export type GivenCommands = { eventId: number; by: By; commands: Command[] };
@@ -16,12 +19,26 @@ export type GivenCommands = { eventId: number; by: By; commands: Command[] };
 const SURFACES: readonly string[] = ["github", "discord", "agent", "dashboard", "cli"];
 const oldVia = (v: string): string => (SURFACES.includes(v) ? v : "cli");
 
-/** The commands of one stored event; null when it ran none (an ambiguous answer). */
-export function givenOf(e: CoreIntentEvent): GivenCommands | null {
-  const d = e.data as { by?: By; commands?: Command[] | null } | null;
+/** The question that was open on the item at `at`, among its questions. */
+export function openAt(questions: readonly Question[], at: string): Question | null {
+  const t = Date.parse(at);
+  const after = (x: string | undefined) => x === undefined || Date.parse(x) >= t;
+  return questions.find((q) => Date.parse(q.askedAt) <= t && after(q.answer?.by.at) && after(q.withdrawn?.at)) ?? null;
+}
+
+/**
+ * The commands one stored event ran, as the reducer applied them (src/commands/apply.ts expandAnswer): an answer against the
+ * question it answered, a command against the question open then (a yes with none open resumes a held item). Null when it
+ * ran none (an ambiguous answer, a yes to nothing).
+ */
+export function givenOf(e: CoreIntentEvent, questions: readonly Question[] = []): GivenCommands | null {
+  const d = e.data as { by?: By; commands?: Command[] | null; questionId?: number } | null;
   if (!d || !Array.isArray(d.commands) || d.commands.length === 0) return null;
   const by: By = d.by && typeof d.by.login === "string" ? d.by : { login: e.actor ?? "unknown", at: e.at, via: (e.via ?? "cli") as By["via"] };
-  return { eventId: e.id, by, commands: d.commands };
+  const q = e.kind === "answer" ? questions.find((x) => x.id === d.questionId) ?? null : openAt(questions, e.at);
+  let commands = expandAnswer(d.commands, q);
+  if (!q && d.commands.some((c) => c.word === "yes")) commands = [{ word: "resume" }, ...commands];
+  return commands.length ? { eventId: e.id, by, commands } : null;
 }
 
 /** The old command part of a command (the old core's Parsed), for the workflow event that records it. */
@@ -186,19 +203,26 @@ export async function exportIntent(db: Db, o: { since: string; dryRun: boolean }
     byItem.set(k, g);
   }
   const targets = await loadExportTargets(db, [...byItem.values()].map((g) => g.item));
-  const report: ExportReport = { items: 0, written: [], skipped: [], dryRun: o.dryRun };
+  const report: ExportReport = { items: 0, written: [], skipped: [], failed: [], dryRun: o.dryRun };
   const at = new Date().toISOString();
   for (const { item, events: list } of byItem.values()) {
-    const t = targets.get(itemId(item));
-    if (!t) { report.skipped.push({ item, why: "not in the mirror" }); continue; }
-    const given = list.filter((e) => !t.exported.has(e.id)).flatMap((e) => givenOf(e) ?? []);
-    if (given.length === 0) continue;
-    const f = foldExport(item, t.kind, t.workflow, t.acceptedHead, given);
-    for (const why of f.skipped) report.skipped.push({ item, why });
-    if (!f.row) continue;
-    report.items += 1;
-    report.written.push({ item, what: `${f.written.join(", ")} → ${f.row.deleted ? "no workflow" : f.row.state}` });
-    if (!o.dryRun) await db.write(() => writeExport(db, f.row!, f.events, at));
+    try {
+      const t = targets.get(itemId(item));
+      if (!t) { report.skipped.push({ item, why: "not in the mirror" }); continue; }
+      const todo = list.filter((e) => !t.exported.has(e.id));
+      if (todo.length === 0) continue;
+      const questions = await questionsOf(db, item);
+      const given = todo.flatMap((e) => givenOf(e, questions) ?? []);
+      if (given.length === 0) continue;
+      const f = foldExport(item, t.kind, t.workflow, t.acceptedHead, given);
+      for (const why of f.skipped) report.skipped.push({ item, why });
+      if (!f.row) continue;
+      if (!o.dryRun) await db.write(() => writeExport(db, f.row!, f.events, at));
+      report.items += 1;
+      report.written.push({ item, what: `${f.written.join(", ")} → ${f.row.deleted ? "no workflow" : f.row.state}` });
+    } catch (e) {
+      report.failed.push({ item, error: e instanceof Error ? e.message : String(e) });
+    }
   }
   return report;
 }

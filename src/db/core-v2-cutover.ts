@@ -74,6 +74,11 @@ export type OldItem = {
   backlogBy: { login: string; at: string } | null;
   /** The old status state the planner last showed (item_status.state), null when none. */
   status: string | null;
+  /**
+   * The old planner put the PR on the automatic merge rule's path (item_plans.view `auto`, src/core/decide.ts onAutoPath): a
+   * small or medium bug fix or infra change by a whitelisted author, no unsure label, no needs-decision flag, no duplicate.
+   */
+  auto: boolean;
 };
 
 // ---- helpers ------------------------------------------------------------------------------------------------------------
@@ -123,9 +128,38 @@ async function newestWorkflows(db: Db, refs: readonly ItemKey[] | null): Promise
 
 // ---- migrate: reads ------------------------------------------------------------------------------------------------------
 
+/** The attempt states that end an implementation (the old link rule's ENDED_ATTEMPTS). */
+const ENDED_ATTEMPTS = ["merged", "closed", "failed", "cancelled"];
+
+/**
+ * The PR each implement workflow without a stored link works on, as the old link rule read it (src/data/workflow/fragments.ts
+ * linkRows, its unlinked arm): the newest attempt of the issue with a PR that belongs to this workflow (still going, or made or
+ * moved since the workflow started, or the newest attempt at all).
+ */
+async function unlinkedPrs(db: Db, ws: readonly { item: ItemKey; w: OldWorkflow }[]): Promise<Map<string, number>> {
+  const q = queryDb(db);
+  const out = new Map<string, number>();
+  const want = ws.filter((x) => x.w.kind === "issue" && x.w.entry === "implement" && x.w.prNumber === null);
+  for (const part of kx.batches(want)) {
+    const rows = await q.all(q.k.selectFrom("implementations").select(["id", "repo", "number", "state", "pr_number", "created_at", "updated_at"])
+      .where(kx.refIn(db, "implementations", part.map((x) => [x.item.repo, x.item.number] as const))).orderBy("id"));
+    for (const x of part) {
+      const mine = rows.filter((r) => r.repo === x.item.repo && Number(r.number) === x.item.number);
+      const newestId = mine.length ? Number(mine[mine.length - 1]!.id) : null;
+      const started = x.w.startedAt;
+      const of = mine.filter((r) => r.pr_number !== null && Number(r.pr_number) !== 0
+        && (!ENDED_ATTEMPTS.includes(String(r.state)) || r.created_at >= started || (r.updated_at >= started && Number(r.id) === newestId)));
+      const link = of[of.length - 1];
+      if (link) out.set(key(x.item.repo, x.item.number), Number(link.pr_number));
+    }
+  }
+  return out;
+}
+
 /**
  * The open items of tracked repos the old core holds something for: every one whose newest workflow row is not superseded,
- * done or closed, and every PR the planner last showed in `statuses` (the automatic rule's work, which has no workflow row).
+ * done or closed; every PR the planner last showed in `statuses` (the automatic rule's work, which has no workflow row); and
+ * the open PR each implement workflow works on (its stored link, or the one the old link rule reads), which has none either.
  */
 export async function loadOldItems(db: Db, statuses: readonly string[]): Promise<OldItem[]> {
   const q = queryDb(db);
@@ -141,15 +175,40 @@ export async function loadOldItems(db: Db, statuses: readonly string[]): Promise
     .select(["s.repo", "s.number"]).where("i.state", "=", "OPEN").where("i.kind", "=", "pr").where(kx.inList(db, "s.state", statuses)));
   const refs = new Map<string, ItemKey>();
   for (const r of [...withRows, ...statusRows]) refs.set(key(String(r.repo), Number(r.number)), { repo: String(r.repo), number: Number(r.number) });
-  const list = [...refs.values()];
-  if (list.length === 0) return [];
-  const workflows = await newestWorkflows(db, list);
-  const items = new Map<string, { kind: ItemKind; head: string | null; status: string | null }>();
+  if (refs.size === 0) return [];
+  const workflows = await newestWorkflows(db, [...refs.values()]);
+
+  // The implementation PRs: an issue's link, stored or read by the old rule; the PR joins the list when it is open.
+  const live = [...refs.values()].flatMap((item) => {
+    const w = workflows.get(key(item.repo, item.number));
+    return w && w.kind === "issue" && w.entry === "implement" ? [{ item, w }] : [];
+  });
+  const unlinked = await unlinkedPrs(db, live);
+  for (const { item, w } of live) w.prNumber ??= unlinked.get(key(item.repo, item.number)) ?? null;
+  const prRefs = live.flatMap(({ item, w }) => (w.prNumber !== null ? [{ issue: item, w, pr: { repo: item.repo, number: w.prNumber } }] : []));
+  const all = new Map(refs);
+  for (const p of prRefs) all.set(key(p.pr.repo, p.pr.number), p.pr);
+  const list = [...all.values()];
+
+  const items = new Map<string, { kind: ItemKind; head: string | null; status: string | null; open: boolean; closedAt: string | null; auto: boolean }>();
   for (const part of kx.batches(list)) {
-    const rows = await q.all(q.k.selectFrom("items as i").leftJoin("item_status as s", (j) => j.onRef("s.repo", "=", "i.repo").onRef("s.number", "=", "i.number"))
-      .select(["i.repo", "i.number", "i.kind", "i.head_oid", "s.state as status"]).where(kx.refIn(db, "i", part.map((r) => [r.repo, r.number] as const))));
-    for (const r of rows) items.set(key(r.repo, Number(r.number)), { kind: r.kind === "issue" ? "issue" : "pr", head: r.head_oid ?? null, status: r.status ?? null });
+    const rows = await q.all(q.k.selectFrom("items as i")
+      .leftJoin("item_status as s", (j) => j.onRef("s.repo", "=", "i.repo").onRef("s.number", "=", "i.number"))
+      .leftJoin("item_plans as p", (j) => j.onRef("p.repo", "=", "i.repo").onRef("p.number", "=", "i.number"))
+      .select(["i.repo", "i.number", "i.kind", "i.head_oid", "i.state", "i.closed_at", "s.state as status", "p.view as plan_view"]).where(kx.refIn(db, "i", part.map((r) => [r.repo, r.number] as const))));
+    for (const r of rows) {
+      const view = parse<{ auto?: unknown }>(r.plan_view, {});
+      items.set(key(r.repo, Number(r.number)), { kind: r.kind === "issue" ? "issue" : "pr", head: r.head_oid ?? null, status: r.status ?? null, open: r.state === "OPEN", closedAt: r.closed_at ?? null, auto: view.auto === true });
+    }
   }
+  // The old link rule leaves out a PR that was over before the workflow started (prOverBefore).
+  for (const p of prRefs) {
+    const i = items.get(key(p.pr.repo, p.pr.number));
+    if (i && !i.open && i.closedAt !== null && i.closedAt < p.w.startedAt) p.w.prNumber = null;
+  }
+  const prWorkflows = await newestWorkflows(db, prRefs.map((p) => p.pr).filter((k) => !refs.has(key(k.repo, k.number))));
+  for (const [k, w] of prWorkflows) workflows.set(k, w);
+
   const backlogIds = [...workflows.values()].filter((w) => w.state === "backlog").map((w) => w.id);
   const backlog = new Map<number, { login: string; at: string }>();
   for (const part of kx.batches(backlogIds)) {
@@ -159,9 +218,9 @@ export async function loadOldItems(db: Db, statuses: readonly string[]): Promise
   }
   return list.flatMap((item) => {
     const i = items.get(key(item.repo, item.number));
-    if (!i) return [];
+    if (!i || !i.open) return [];
     const workflow = workflows.get(key(item.repo, item.number)) ?? null;
-    return [{ item, kind: i.kind, head: i.head, workflow, backlogBy: workflow ? backlog.get(workflow.id) ?? null : null, status: i.status }];
+    return [{ item, kind: i.kind, head: i.head, workflow, backlogBy: workflow ? backlog.get(workflow.id) ?? null : null, status: i.status, auto: i.auto }];
   });
 }
 
@@ -175,15 +234,95 @@ export async function openItemsPage(db: Db, after: ItemKey | null, limit: number
   return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, kind: r.kind === "issue" ? "issue" : "pr" }));
 }
 
+/**
+ * The old steps whose running job is work in flight (model calls, pushes, merges, GitHub writes about items). The drain (design
+ * 10.3 step 2) ends them; the mirror and triage steps go on across the switch.
+ */
+export const OLD_WORK_STEPS = [
+  "act", "ci-approve", "cifix", "cifix-rerun", "conversation", "conversation-maintainer", "fixup", "implement", "issue-review", "issue-review-post",
+  "main-fix", "merge", "opus-review", "postmerge", "pr-build", "premerge", "review", "review-carry", "review-post", "verify", "workspace-try",
+] as const;
+
+/** What keeps a real migration from running: old work still in flight after the drain, each named. */
+export async function cutoverBlockers(db: Db): Promise<string[]> {
+  const q = queryDb(db);
+  const [jobs, batches, turns] = await db.together(() => Promise.all([
+    q.all(q.k.selectFrom("jobs").select(["id", "step", "repo"]).where("state", "=", "running").where(kx.inList(db, "step", OLD_WORK_STEPS)).orderBy("id")),
+    q.all(q.k.selectFrom("merge_batches").select(["id", "repo", "state"]).where(kx.inList(db, "state", ["checking", "open"])).orderBy("id")),
+    q.all(q.k.selectFrom("fix_session_turns as t").innerJoin("fix_sessions as s", "s.id", "t.session_id").select(["s.id", "s.repo", "s.number", "t.step"])
+      .where("s.state", "=", "live").where("t.outcome", "=", "queued").orderBy("s.id")),
+  ]));
+  return [
+    ...jobs.map((j) => `job ${j.id} (${j.step}${j.repo ? `, ${j.repo}` : ""}) is running`),
+    ...batches.map((b) => `merge batch ${b.id} of ${b.repo} is ${b.state}`),
+    ...turns.map((t) => `fix session ${t.id} (${t.repo}#${t.number}) has a ${t.step} turn in flight`),
+  ];
+}
+
+/** A live fix session of the old core, which the migration ends with its workspace (design 10.4). */
+export type OldFixSession = { id: number; kind: string; repo: string; number: number; workspaceId: number | null };
+
+export async function liveFixSessions(db: Db): Promise<OldFixSession[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("fix_sessions").select(["id", "kind", "repo", "number", "workspace_id"]).where("state", "=", "live").orderBy("id"));
+  return rows.map((r) => ({ id: Number(r.id), kind: String(r.kind), repo: r.repo, number: Number(r.number), workspaceId: r.workspace_id === null ? null : Number(r.workspace_id) }));
+}
+
+/** Ends the old fix sessions `ids` that are still live; returns the ids it ended. */
+export async function endFixSessionRows(db: Db, ids: readonly number[], at: string): Promise<number[]> {
+  if (ids.length === 0) return [];
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const rows = await q.all(q.k.updateTable("fix_sessions").set({ state: "ended", end_reason: "core-v2", ended_at: at, updated_at: at })
+      .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "live").returning("id"));
+    return rows.map((r) => Number(r.id));
+  });
+}
+
+/**
+ * A review the old core made of a PR head: an Opus review (`full` for a full one) or a pre-merge review. `clean`: it let the
+ * merge go on (an Opus take or take-fix, whose fixes are the plan's parts; a pre-merge review with no findings and no doubt).
+ */
+export type OldReview = { head: string; at: string; full: boolean; clean: boolean };
+
+/** The old core's finished reviews of each PR in `refs`, oldest first: Opus reviews with a verdict, pre-merge reviews without an error. */
+export async function oldReviews(db: Db, refs: readonly ItemKey[]): Promise<Map<string, OldReview[]>> {
+  const q = queryDb(db);
+  const out = new Map<string, OldReview[]>();
+  for (const part of kx.batches(refs)) {
+    if (part.length === 0) continue;
+    const pairs = part.map((r) => [r.repo, r.number] as const);
+    const [opus, pre] = await db.together(() => Promise.all([
+      q.all(q.k.selectFrom("opus_reviews as o").select(["o.repo", "o.number", "o.head_oid", "o.at", "o.mode", "o.verdict"]).where(kx.refIn(db, "o", pairs)).where("o.verdict", "is not", null)),
+      q.all(q.k.selectFrom("premerge_reviews as p").select(["p.repo", "p.number", "p.head_oid", "p.at", "p.findings", "p.unsure"]).where(kx.refIn(db, "p", pairs)).where("p.error", "is", null).where("p.findings", "is not", null)),
+    ]));
+    const add = (repo: string, number: number, r: OldReview) => {
+      const k = key(repo, number);
+      out.set(k, [...(out.get(k) ?? []), r]);
+    };
+    for (const r of opus) add(r.repo, Number(r.number), { head: r.head_oid, at: r.at, full: r.mode === "full", clean: r.verdict === "take" || r.verdict === "take-fix" });
+    for (const r of pre) {
+      const findings = parse<unknown[] | null>(r.findings, null);
+      add(r.repo, Number(r.number), { head: r.head_oid, at: r.at, full: false, clean: Array.isArray(findings) && findings.length === 0 && !Number(r.unsure ?? 0) });
+    }
+  }
+  for (const list of out.values()) list.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+  return out;
+}
+
 // ---- export-intent: reads and writes ----------------------------------------------------------------------------------------
 
 /** One command or answer event of the core since the switch (item_events), with its stored event. */
 export type CoreIntentEvent = { id: number; item: ItemKey; at: string; actor: string | null; via: string | null; kind: "command" | "answer"; data: unknown };
 
+/**
+ * The commands and answers the core applied since `since`. A refused answer (to a question that was not open, a second
+ * answer, an ambiguous one) is stored without its event key (src/item/reduce.ts): it is left out.
+ */
 export async function intentEventsSince(db: Db, since: string): Promise<CoreIntentEvent[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_events").select(["id", "repo", "number", "at", "actor", "via", "kind", "data"])
-    .where("at", ">=", since).where(kx.inList(db, "kind", ["command", "answer"])).orderBy("id"));
+    .where("at", ">=", since).where((eb) => eb.or([eb("kind", "=", "command"), eb.and([eb("kind", "=", "answer"), eb("event_key", "is not", null)])])).orderBy("id"));
   return rows.map((r) => ({ id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, at: r.at, actor: r.actor ?? null, via: r.via ?? null, kind: r.kind as "command" | "answer", data: parse<unknown>(r.data, null) }));
 }
 
