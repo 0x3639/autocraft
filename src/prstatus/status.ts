@@ -35,7 +35,8 @@ function peopleLine(p: View["people"]): string | null {
  * so the comment is edited exactly when its text changes.
  */
 export function statusText(v: View, o: { slug: string | null; base: string | null }): StatusText {
-  const out: string[] = [`**${v.label}.** ${v.line}`];
+  // A state whose line is only its label prints the label once.
+  const out: string[] = [v.line.replace(/\.$/, "") === v.label ? `**${v.label}.**` : `**${v.label}.** ${v.line}`];
   const people = peopleLine(v.people);
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));

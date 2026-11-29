@@ -138,7 +138,7 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
   })), at);
   // Under the box identity no event says its permissions changed: a refused approval is tried again once a sync reads other waiting runs.
   await recordRuns(db, rows, at, { recheckDenied: await githubIdentity(db) === "box" });
-  await emitChecks(db, rows.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks) })));
+  await emitChecks(db, rows.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null })));
 }
 
 /** Fetches and stores the checks of the given PRs (all open PRs of the repo when none are given). */

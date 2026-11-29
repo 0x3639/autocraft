@@ -42,7 +42,12 @@ function readyFor(s: RunnerSnapshot, login: string, repo: string, now: number): 
 export function ownRunner(s: RunnerSnapshot, login: string, repo: string, now: number): RunnerFacts {
   if (readyFor(s, login, repo, now)) return { first: login, ready: true };
   const mine = s.runners.filter((r) => lower(r.login) === lower(login));
-  if (mine.some((r) => r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS)) return { first: login, ready: false, why: "busy" };
+  const fresh = mine.filter((r) => r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS);
+  if (fresh.length) {
+    // Busy only when a runner is ready and its slots are full; otherwise the reason it reports.
+    const why = fresh.some((r) => r.readiness === "ready") ? "busy" : fresh.some((r) => r.readiness === "quota-held") ? "quota-held" : fresh.some((r) => r.readiness === "login-refresh") ? "login-refresh" : "not-ready";
+    return { first: login, ready: false, why };
+  }
   const seen = mine.flatMap((r) => (r.reportedAt ? [r.reportedAt] : []));
   return { first: login, ready: false, why: "offline", ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) };
 }

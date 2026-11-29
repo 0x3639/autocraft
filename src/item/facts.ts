@@ -568,7 +568,7 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   const build = envs.some((e) => !e.confidential && ok(e));
   if (misconfigured) return { workspace: false, build, misconfigured };
   const env = session[0]!;
-  return { workspace: ok(env) && (pool.active < envSettings(env).workspaceSlots || !!pool.holds), build };
+  return { workspace: ok(env) && (pool.active < envSettings(env).workspaceSlots || !!pool.holds), build, ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id } : {}) };
 }
 
 /** The workspace states that hold a slot of the session environment: requested ones too, which start as soon as they can. */
