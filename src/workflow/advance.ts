@@ -19,7 +19,7 @@ import { loadIssueReviews, type IssueReviewRow } from "../data/issuereview/index
 import { loadItems } from "../data/mirror/index.ts";
 import { loadReviewRows, type PremergeRow, type ReviewRow } from "../data/review/index.ts";
 import { alertSentFor } from "../data/discord/index.ts";
-import { adoptLegs, fixupRequestsAt, loadPingedKey, listWorkflows, loadFixupRequests, moveFixupRequests, loadActions, loadGoOnAt, loadLegs, moveWorkflows, recordEvents, retryActions, saveWorkflows, type GoneOn, type Preapproval, type WorkflowPatch, type WorkflowRead } from "../data/workflow/index.ts";
+import { adoptLegs, endParkedLegs, fixupRequestsAt, loadPingedKey, listWorkflows, loadFixupRequests, moveFixupRequests, loadActions, loadGoOnAt, loadLegs, moveWorkflows, recordEvents, resumeLeg, retryActions, saveWorkflows, type GoneOn, type Preapproval, type WorkflowPatch, type WorkflowRead } from "../data/workflow/index.ts";
 import { loadOwnPushes } from "../data/views/own-pushes.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
 import { CALL_WAIT_LIMIT, INFRA_ERROR, loadLaneRuns, RUNNER_STOPPED, saveWorkflowFailures, type LaneRun, type WorkflowFailure } from "../data/jobs/index.ts";
@@ -34,7 +34,7 @@ import { loadItemFacts } from "../core/issue-facts.ts";
 import { acceptedHeads, agreedAt, approvedHead, chainsOwn, isAccepted, LOCKFILE, neededReview, type RecordedPush } from "../core/evidence.ts";
 import type { ItemFacts, PrFacts } from "../core/plan.ts";
 import type { PlanReply } from "../implement/types.ts";
-import { PreapprovalRefused, preapproveMerge } from "../preapproval/index.ts";
+import { PreapprovalRefused, preapproveMerge, say } from "../preapproval/index.ts";
 import { operatorTries } from "../preapproval/state.ts";
 import { FIXUP_MAX_ATTEMPTS } from "../core/rules.ts";
 import { asSentence, clipText } from "../prose.ts";
@@ -304,15 +304,38 @@ const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON
 /** A row the automatic merge rule started whose question nobody answered: it asks nobody (asked.ts). */
 const unansweredRuleRow = (w: ItemWorkflow): boolean => w.state === "recommending" && w.startedBy === RULE_STARTER && asksNobody(w);
 
-/** Starts or adopts the approved PR's merge leg; a refusal is returned as the reason it cannot go on. */
+/**
+ * A leg of the workflow that stopped while the approval stands, which goes on when the workflow does: parked at a blocker, ended by a stop of
+ * its own, or by an author's push the workflow's review round took in; and a leg an earlier release cancelled at a blocker other than the
+ * author's commits. A person's cancel, a lost approval or approver, and a closed PR end the approval with the leg.
+ */
+function resumable(l: Preapproval): boolean {
+  if (l.state === "parked" || l.state === "failed") return true;
+  if (l.state !== "cancelled") return false;
+  const code = codeOf({ reason: l.reason ?? "", code: l.reason_code as StopCode | null });
+  if (code === "author-push" || code === "head-back") return true;
+  let params: { blocker?: unknown } | null = null;
+  try { params = l.reason_params ? JSON.parse(l.reason_params) as { blocker?: unknown } : null; } catch { params = null; }
+  return l.reason === OWN_CANCEL && params?.blocker !== "author-commits";
+}
+
+/** Starts, resumes or adopts the approved PR's merge leg; a refusal is returned as the reason it cannot go on. */
 async function ensureLeg(db: Db, pass: Pass, writes: Writes, w: ItemWorkflow, repo: string, pr: number, head: string, since: string): Promise<string | null> {
   const legs = pass.legs.get(key(repo, pr)) ?? [];
   const active = legs.filter((l) => ACTIVE_LEG.includes(l.state)).at(-1);
   if (!active) {
     // The queue merged the leg and the mirror does not show it yet: no new leg on a merged PR.
     if (legs.at(-1)?.state === "merged") return null;
+    const fromHead = approvedHead(pass.moves.get(key(repo, pr)) ?? [], head, since);
+    // The approval carries through what stopped the workflow's own leg: the same leg goes on, and no new approval record is made.
+    const last = legs.at(-1);
+    if (last && last.workflow_id === w.id && resumable(last)) {
+      await resumeLeg(db, { id: last.id, repo, number: pr, from: last.state, head, fromHead, by: w.approvedBy!, via: "workflow" });
+      await say(db, repo, pr, `The pre-approved merge goes on at ${head.slice(0, 7)}: it merges once the review there says take, the pre-merge review is clean and CI is green.`);
+      return null;
+    }
     try {
-      await preapproveMerge(db, { repo, number: pr, by: w.approvedBy!, via: "workflow", head, fromHead: approvedHead(pass.moves.get(key(repo, pr)) ?? [], head, since), workflowId: w.id });
+      await preapproveMerge(db, { repo, number: pr, by: w.approvedBy!, via: "workflow", head, fromHead, workflowId: w.id });
     } catch (e) {
       // A refusal by rule (not reviewable, merging not approved) needs a person; anything else is tried again on the next pass.
       // A leg that became active meanwhile is adopted, or waited for, on the next pass, and a draft is waited for as with a leg. A head
@@ -685,8 +708,11 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
   const ref = key(w.repo, target);
   const pr = pass.items.get(ref);
   if (!pr) return settle(base);
-  if (pr.state === "MERGED") return write({ state: "done", rec: null, blocker: null, blockerParams: null });
-  if (pr.state !== "OPEN") return write({ state: "closed", rec: null, blocker: null, blockerParams: null });
+  if (pr.state !== "OPEN") {
+    // A leg parked at a blocker ends with the PR.
+    await endParkedLegs(db, [{ repo: w.repo, number: target }], ACTOR, pr.state === "MERGED" ? "the PR was merged" : "the PR was closed", pr.state === "MERGED" ? "pr-merged" : "pr-closed");
+    return write({ state: pr.state === "MERGED" ? "done" : "closed", rec: null, blocker: null, blockerParams: null });
+  }
   const head = pr.head_oid;
   // Waiting for the author: nothing moves until they push. Their push ends the wait, and the item is looked at like a running one, so
   // its new commits are reviewed (the review round, on a PR approved for merge). A comment of theirs, or a push of ours, changes nothing.

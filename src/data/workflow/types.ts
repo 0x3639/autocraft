@@ -68,7 +68,7 @@ export type StartedFilter = { /** Live states only. */ states?: WorkflowState[];
   /** Only workflows a person started or approved: not those the automatic merge rule started that nobody approved. */
   people?: boolean };
 
-export type LegState = "fixup" | "review" | "ci" | "queued" | "merged" | "cancelled" | "failed";
+export type LegState = "fixup" | "review" | "ci" | "queued" | "merged" | "cancelled" | "failed" | "parked";
 export type Preapproval = Omit<Selectable<DB["preapprovals"]>, "state"> & { state: LegState };
 export type LegRow = Preapproval;
 export type LegContext = { workflowId: number; entry: Entry; startedAt: string; since: string; reviewAskedAt: string | null };

@@ -16,7 +16,7 @@ import type { Entry, FixupRequest, FixupRequestMove, LegContext, LegMove, LegMov
 
 const ACTIVE_LEGS = ["fixup", "review", "ci", "queued"];
 /** A leg in one of these states no longer works its request. */
-const LEG_ENDS = ["cancelled", "failed", "merged"];
+const LEG_ENDS = ["cancelled", "failed", "merged", "parked"];
 const ACTOR = "pipeline";
 
 const refKey = (repo: string, number: number): RefKey => `${repo}#${number}`;
@@ -179,6 +179,33 @@ export async function addLegs(db: Db, rows: NewLeg[]): Promise<Map<string, numbe
       })));
     }
     return out;
+  });
+}
+
+/** Cancels the parked legs of the PRs (their approval ended with the work: a person ended it, or the PR closed or merged). Audited as `preapproval`. */
+export async function endParkedLegs(db: Db, refs: { repo: string; number: number }[], by: string, reason: string, code: NonNullable<LegMove["code"]>): Promise<number> {
+  if (!refs.length) return 0;
+  const legs = [...(await loadLegs(db, refs)).values()].flat().filter((l) => l.state === "parked");
+  return (await moveLegs(db, legs.map((l) => ({ id: l.id, from: "parked", to: "cancelled", reason, code, by, via: "workflow" })))).length;
+}
+
+/**
+ * Resumes a merge leg that stopped while its workflow went on (parked at a blocker, or ended by a stop of its own or an author's push that the
+ * workflow got past): the same row starts over in `review` at `head`, as a new leg would (addLegs), with the approval it was given. Applies only
+ * while the leg is still in `from` and the PR has no other active leg (the partial unique index). Audits the move as `preapproval`. True when it moved.
+ */
+export async function resumeLeg(db: Db, r: { id: number; repo: string; number: number; from: string; head: string; fromHead: string; by: string; via: string }): Promise<boolean> {
+  const q = queryDb(db);
+  const k = q.k as any;
+  const now = new Date().toISOString();
+  return await db.write(async () => {
+    const busy = await q.get(k.selectFrom("main.preapprovals").select("id").where("repo", "=", r.repo).where("number", "=", r.number).where("state", "in", ACTIVE_LEGS));
+    if (busy) return false;
+    const got = await q.all(k.updateTable("main.preapprovals").set({ state: "review", head: r.head, from_head: r.fromHead, fix_id: null, by: r.by, reason: null, reason_code: null, reason_params: null, updated_at: now })
+      .where("id", "=", r.id).where("state", "=", r.from).returning(["id"])) as { id: number }[];
+    if (!got.length) return false;
+    await addAudit(db, [{ login: r.by, action: "preapproval", target: refKey(r.repo, r.number), at: now, details: { id: r.id, from: r.from, state: "review", head: r.head, queued: "merge-queue", resumed: true, via: r.via } }]);
+    return true;
   });
 }
 

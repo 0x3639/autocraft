@@ -178,11 +178,11 @@ export interface Preapproval {
   by: string;
   at: string;
   instructions: string;
-  state: "fixup" | "review" | "ci" | "queued" | "merged" | "asked" | "cancelled" | "failed";
+  state: "fixup" | "review" | "ci" | "queued" | "merged" | "asked" | "cancelled" | "failed" | "parked";
   /** The head the fix-up started from, and the head it pushed (null until it pushed). */
   fromHead: string;
   head: string | null;
-  /** Why it ended in asked, cancelled or failed, one plain sentence. */
+  /** Why it ended in asked, cancelled or failed, or is parked at a blocker, one plain sentence. */
   reason: string | null;
   updatedAt: string;
 }

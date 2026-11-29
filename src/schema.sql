@@ -2549,7 +2549,7 @@ CREATE TABLE IF NOT EXISTS operator_fixups (
 CREATE INDEX IF NOT EXISTS operator_fixups_item ON operator_fixups(repo, number, from_head);
 
 -- Pre-approved merges (src/preapproval): an operator's merge approval given ahead of a fix-up. state: fixup | review | ci | queued |
--- merged | asked | cancelled | failed (see Preapproval in web/src/api/types.ts). head is the pushed commit; fix_id the operator_fixups row.
+-- merged | asked | cancelled | failed | parked (see Preapproval in web/src/api/types.ts). head is the pushed commit; fix_id the operator_fixups row.
 CREATE TABLE IF NOT EXISTS preapprovals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL, number INTEGER NOT NULL,

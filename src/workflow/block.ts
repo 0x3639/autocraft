@@ -1,4 +1,6 @@
-// The one write that stops a workflow at a blocker: the merge leg that works for it ends with it, so nothing merges past the question.
+// The one write that stops a workflow at a blocker: the merge leg that works for it stops with it, so nothing merges past the question. The
+// leg is parked, not ended: the merge approval carries through the blocker, and the same leg resumes once the workflow goes on (advance.ts
+// ensureLeg). It ends only where the approval no longer applies: the author's commits beyond what was approved, or an approver gone.
 import { listWorkflows, loadLegs, moveLegs, recordEvents, sameWorkflow, saveWorkflows, type Preapproval, type WorkflowPatch } from "../data/workflow/index.ts";
 import type { Stop } from "../core/codes.ts";
 import type { Db } from "../db/index.ts";
@@ -33,8 +35,9 @@ export async function blockWorkflow(db: Db, b: BlockWrite): Promise<"written" | 
     if (b.leg !== null && b.leg.id !== leg?.id) return "merging";
     if (leg) {
       if (await pastCancel(db, leg) !== null) return "merging";
-      await moveLegs(db, [{ id: leg.id, from: leg.state, to: "cancelled", reason: stop.text, code: stop.code, ...(stop.params ? { params: stop.params } : {}), by: ACTOR, via: "workflow" }]);
-      await say(db, leg.repo, leg.number, `${ACTOR} cancelled the pre-approved merge.`);
+      const ends = b.patch.blocker === "author-commits" || b.patch.blockerParams?.code === "actor-gone";
+      await moveLegs(db, [{ id: leg.id, from: leg.state, to: ends ? "cancelled" : "parked", reason: ends ? stop.text : `parked by ${ACTOR} at a blocker (${b.patch.blocker})`, code: stop.code, ...(stop.params ? { params: stop.params } : {}), by: ACTOR, via: "workflow" }]);
+      await say(db, leg.repo, leg.number, ends ? `${ACTOR} cancelled the pre-approved merge.` : `${ACTOR} parked the pre-approved merge at a blocker; the merge stays approved and goes on once the blocker is settled.`);
     }
     await saveWorkflows(db, [{ id: w.id, patch: b.patch, at: b.at }]);
     await recordEvents(db, [{ workflowId: w.id, repo: w.repo, number: w.number, login: ACTOR, via: "cli", kind: "blocked", line: b.line, at: b.at }]);

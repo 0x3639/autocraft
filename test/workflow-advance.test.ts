@@ -725,7 +725,8 @@ test("the other blockers stop an approved implementation too", async () => {
     await advanceWorkflows(w.db);
     const wf = (await liveWorkflow(w.db, "app", 7))!;
     assert.deepEqual([wf.state, wf.blocker, wf.approvedBy], ["blocked", blocker, MAINT], blocker);
-    assert.equal(await leg8(w), "cancelled", blocker);
+    // The author's commits end the approval with the leg; any other blocker parks the leg, and the approval carries through it.
+    assert.equal(await leg8(w), blocker === "author-commits" ? "cancelled" : "parked", blocker);
     w.close();
   }
 });
