@@ -1,21 +1,211 @@
-// next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). T1.1.
-import type { Facts, IssueFacts, Next, PrFacts, Question, Wait } from "./contract.ts";
-import type { Task, TaskSpec } from "../task/contract.ts";
-import { notBuilt } from "./not-built.ts";
+// next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
+// the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
+import {
+  INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
+  type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type Next, type Pause,
+  type PausedWait, type PrFacts, type Question, type ReviewFacts, type Tries, type Wait, type WaitKind,
+} from "./contract.ts";
+import {
+  HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
+  type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
+} from "../task/contract.ts";
+import type { Command } from "../commands/contract.ts";
+import type { Effect } from "../effects/contract.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
   return facts.kind === "pr" ? nextPr(facts) : nextIssue(facts);
 }
 
-/** Design 2.7: the first check that applies decides. */
-export function nextPr(facts: PrFacts): Next {
-  return notBuilt("nextPr");
+// ---- checks a PR and an issue share (2.7 checks 2–6a; 2.8 check 2) -------------------------------------------------------
+
+function common(f: Facts): Next | null {
+  if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}` };
+  if (f.question && f.question.state === "open" && causeHolds(f.question, f)) {
+    return { type: "done", state: "asking", why: `Question ${f.question.id} (${f.question.kind}) is open and its cause holds` };
+  }
+  const live = liveDecision(f);
+  if (live) return live;
+  const request = f.row.requests[0];
+  if (request) return startSpec(f, request, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
+  if (!f.row.goal) return { type: "done", state: "idle", why: "No goal" };
+  const asked = f.row.authorAsk;
+  if (asked && !(f.github.authorActiveAt && f.github.authorActiveAt > asked.at)) {
+    const ref = refs.login(f.github.author);
+    return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "reply", asked: asked.text, askedBy: asked.by.login } }, [], `${asked.by.login} asked the author; no push or comment since`);
+  }
+  return null;
 }
 
-/** Design 2.8. */
-export function nextIssue(facts: IssueFacts): Next {
-  return notBuilt("nextIssue");
+/**
+ * Check 4: the pushing task decides while it is live; then a merge call in flight; then read-only tasks (a claimed one
+ * gives working, else the oldest queued one's hold).
+ */
+function liveDecision(f: Facts): Next | null {
+  const { pushing, readOnly } = f.live;
+  if (pushing) return liveTask(f, pushing.task, pushing.claimed);
+  if (f.kind === "pr" && f.merge.inFlight) return { type: "done", state: "working", why: `Merge call in flight at ${short(f.merge.inFlight.head)}` };
+  const claimed = readOnly.find((t) => t.claimed);
+  if (claimed) return liveTask(f, claimed.task, true);
+  const oldest = [...readOnly].sort((a, b) => (a.task.createdAt === b.task.createdAt ? a.task.id - b.task.id : a.task.createdAt < b.task.createdAt ? -1 : 1))[0];
+  return oldest ? liveTask(f, oldest.task, false) : null;
+}
+
+function liveTask(f: Facts, task: Task, claimed: boolean): Next {
+  if (claimed) return { type: "done", state: "working", why: `Task ${task.id} (${task.kind}) is running` };
+  const hold = queuedHold(task, f);
+  const why = `Task ${task.id} (${task.kind}) is queued`;
+  return hold === "harness" ? { type: "start-task", task: specOf(task), hold, why } : wait(hold, [], why);
+}
+
+// ---- a pull request (2.7) ------------------------------------------------------------------------------------------------
+
+/** Design 2.7: the first check that applies decides. */
+export function nextPr(f: PrFacts): Next {
+  const gh = f.github;
+  // 1
+  if (gh.state === "merged") return { type: "done", state: "merged", why: "GitHub says merged" };
+  if (gh.state === "closed") return { type: "done", state: "closed", why: "GitHub says closed" };
+  // 2–6a
+  const shared = common(f);
+  if (shared) return shared;
+  const goal = f.row.goal;
+  const head = gh.head;
+  // 7
+  if (gh.draft) {
+    const ref = refs.login(gh.author);
+    return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "ready" } }, [], "Draft: waits until marked ready");
+  }
+  // 8
+  if (!f.review.headAccepted) {
+    return start(f, "review", "delta", { from: f.row.acceptedHead ?? undefined }, `Commits after the accepted head ${short(f.row.acceptedHead)}`);
+  }
+  // 9. A red-main PR's only code is AutoCraft's own gated pushes: its first task is ci-fix (design 3.3), not a review.
+  const fullDue = goal === "review" || (goal === "merge" && f.row.fullReview);
+  if (fullDue && !f.review.fullCovered && !f.redMain) return start(f, "review", "full", {}, "No full review covers an accepted head");
+  // 10
+  if (goal === "review" && f.review.reviewDone) return { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
+  // 11
+  if (goal === "merge" && !f.row.fullReview && !f.review.finalCovered && !f.redMain) {
+    return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
+  }
+  // 12
+  const planned = f.row.parts.filter((p) => p.state === "planned").map((p) => p.n);
+  if (planned.length) return start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
+  // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
+  if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
+  // 13. A failed clean merge at this head means git cannot merge cleanly.
+  if (f.merge.mergeable === "conflicting") {
+    if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
+    return start(f, "update", null, {}, "The branch conflicts with the default branch");
+  }
+  const ci = f.ci;
+  // 14
+  if (ci.forkRunsAwaiting) {
+    if (ci.forkApprovalRefused) return githubWait(f, { what: "refused", reason: ci.forkApprovalRefused.reason }, "GitHub refused the fork-run approval at this head");
+    if (ci.touchesWorkflows) return githubWait(f, { what: "refused", reason: "Commits change workflow files: a person approves the fork runs on GitHub" }, "Fork runs wait; commits touch .github/");
+    const approve: Effect = { item: f.item, as: runsAs(f.row), key: `approve-runs:${itemId(f.item)}:${head}`, kind: "approve-runs", head };
+    return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
+  }
+  // 15
+  if (ci.state === "pending" || ci.state === "unreported") return wait(ciWait(f), [], `CI at ${short(head)} is ${ci.state}`);
+  if (ci.state === "red") {
+    // 16. A red-main PR's targets count as red: it exists to fix them.
+    const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
+    if (!(ci.noNewFailures === true && !targetsFail)) {
+      // 17
+      if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {
+        const reruns = ci.rerunsAtHead + 1;
+        const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
+        return wait(ciWait(f, reruns), [rerun], "CI failed transiently: rerun the failed jobs");
+      }
+      // Whether the failures are new is unknown while a log is unread (design 4.3).
+      if (ci.noNewFailures === "unknown" && !targetsFail) return githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet");
+      // 18
+      return start(f, "ci-fix", null, { failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id) }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
+    }
+  }
+  // CI is green, or red with no new failures. A rule only a person can satisfy refuses a batched merge as well as a direct
+  // one, so check 22 and the approver's access come before the queue.
+  const as = runsAs(f.row);
+  if (as && !f.merge.approverCanWrite) {
+    return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: false }]), why: "The approver lost write access" };
+  }
+  if (gh.base !== gh.defaultBranch) {
+    return { type: "ask", ask: cannotAsk(f, "base-not-default", `The PR targets ${gh.base}, not the default branch ${gh.defaultBranch}. AutoCraft merges only into the default branch: change the base on GitHub.`, []), why: "The base is not the default branch" };
+  }
+  if (f.merge.humanRule) {
+    return { type: "ask", ask: cannotAsk(f, f.merge.humanRule, humanRuleText(f.merge.humanRule, f.merge.refused?.reason), []), why: `A rule only a person can satisfy: ${f.merge.humanRule}` };
+  }
+  const paused = f.paused.merge;
+  if (paused) return wait(pausedWait(f, paused), [], `Merging is paused by ${paused.ref}`);
+  // 19
+  const batch = f.merge.batch;
+  if (ci.fresh === "unknown" && !batch) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
+  if (ci.fresh === false || batch) {
+    return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why: batch ? `In batch ${batch.id}` : "CI is green and stale: the next batch" };
+  }
+  // 20
+  const refused = f.merge.refused;
+  if (refused && !refused.missingToken) return githubWait(f, { what: "refused", reason: refused.reason }, `GitHub refused the merge: ${refused.reason}`);
+  if (f.merge.mergeable !== "mergeable") return githubWait(f, { what: "mergeable" }, "GitHub does not yet say mergeable");
+  // 21
+  if (as && (!f.merge.approverToken || refused?.missingToken)) {
+    const ref = refs.login(as);
+    return wait({ kind: "access", ref, since: since(f, "access", ref), detail: { login: as, write: "merge" } }, [], `The merge runs as ${as}, whose token is missing`);
+  }
+  // 23
+  return { type: "merge", mode: "direct", head, hold: mergeHold(f, "direct"), why: "CI is green and fresh" };
+}
+
+// ---- an issue (2.8) ------------------------------------------------------------------------------------------------------
+
+/** Design 2.8. Goal `merge` on an issue reads as implement (an approval on an issue is implement and merge). */
+export function nextIssue(f: IssueFacts): Next {
+  // 1
+  if (f.github.state === "closed") return { type: "done", state: "closed", why: "GitHub says closed" };
+  // 2
+  const shared = common(f);
+  if (shared) return shared;
+  // 3
+  if (f.row.goal === "review") {
+    if (f.reviewDone) return { type: "ask", ask: issueRecommendationAsk(f), why: "The issue review is done" };
+    return start(f, "review", "issue", {}, "Goal review: the issue is reviewed");
+  }
+  const pr = f.implementationPr;
+  // 4
+  if (!pr) return start(f, "implement", null, {}, "Goal implement, no implementation PR");
+  const prKey: ItemKey = { repo: f.item.repo, number: pr.number };
+  // 5
+  if (pr.state === "open") {
+    const ref = itemId(prKey);
+    return wait({ kind: "item", ref, since: since(f, "item", ref), detail: { item: prKey, why: "implementation-pr" } }, [], `Implementation PR #${pr.number} is open`);
+  }
+  // The PR merged and GitHub left the issue open: close it, and wait for the mirror to say so.
+  if (pr.state === "merged") {
+    const close: Effect = { item: f.item, as: runsAs(f.row), key: `close:${itemId(f.item)}:implemented:${pr.number}`, kind: "close", reason: "completed", comment: `Implemented in #${pr.number}.` };
+    return wait(githubHold(f, { what: "mirror", reason: `Closing after #${pr.number} merged` }), [close], `Implementation PR #${pr.number} merged`);
+  }
+  // 6
+  const again: Command = { word: "implement", thenMerge: f.row.approved !== null };
+  return {
+    type: "ask",
+    ask: {
+      kind: "recommendation",
+      text: `PR #${pr.number} was closed. Implement again?`,
+      recommendation: [again],
+      options: [{ label: "Implement again", commands: [again] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+      cause: recommendationCause(null, null, pr.number),
+    },
+    why: `Implementation PR #${pr.number} was closed without a merge`,
+  };
+}
+
+// ---- holds ---------------------------------------------------------------------------------------------------------------
+
+/** The layers a task needs healthy: a harness kind runs no model call; every kind runs in a workspace pod (design 3.1). */
+function layersOf(kind: TaskKind): InfraLayer[] {
+  return HARNESS_KINDS.includes(kind) ? ["cluster", "pod", "workspace", "github"] : ["cluster", "pod", "workspace", "runner", "call"];
 }
 
 /**
@@ -24,20 +214,245 @@ export function nextIssue(facts: IssueFacts): Next {
  * retry, or the layer unhealthy (`infra`); `task.notBefore` ahead (`backoff`); no pod of the pool the task needs (`pod`);
  * otherwise `runner` (the requester's own runner for a person's task, else the item's route), until a runner claims it.
  * `"harness"` for a harness kind (HARNESS_KINDS) that nothing holds: the reducer claims it at once. Pure.
+ *
+ * Past the last infra retry the task waits `infra` while the failing layer is unhealthy, and, when its health check finds
+ * nothing wrong, until INFRA_RECHECK_MS after the last failure; then it is tried again.
  */
 export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness" {
-  return notBuilt("queuedHold");
+  const f = facts;
+  const id = "id" in task ? task.id : task.taskId;
+  const key = triesKey({ kind: task.kind, id });
+  const tries: Tries | undefined = key ? f.tries[key] : undefined;
+  // paused
+  const pause = f.paused[task.kind];
+  if (pause) return pausedWait(f, pause);
+  // infra
+  const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
+  if (failures >= INFRA_FAILURES_MAX) {
+    const layer = tries?.lastLayer ?? "runner";
+    const recent = tries?.lastEndedAt ? Date.parse(f.now) - Date.parse(tries.lastEndedAt) < INFRA_RECHECK_MS : false;
+    if (f.infra[layer] || recent) return infraWait(f, layer, id, f.infra[layer] ? "Its health check fails" : `${failures} infra failures at this head`);
+  }
+  const unhealthy = layersOf(task.kind).find((l) => f.infra[l]);
+  if (unhealthy) return infraWait(f, unhealthy, id, "Its health check fails");
+  // backoff
+  if ("notBefore" in task && task.notBefore && task.notBefore > f.now) {
+    const ref = refs.task(task.id);
+    return { kind: "backoff", ref, since: since(f, "backoff", ref), until: task.notBefore, detail: { taskId: task.id, infraFailures: task.infraFailures, layer: tries?.lastLayer } };
+  }
+  // pod
+  if (!f.pods.workspace) {
+    const ref = refs.pool("workspace", f.item.repo);
+    return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace" } };
+  }
+  if (HARNESS_KINDS.includes(task.kind)) return "harness";
+  // runner
+  const own = task.requestedBy?.login;
+  const route = own ? f.ownRunners[own] : f.runner[task.kind];
+  const first = own ?? route?.first ?? null;
+  const ref = first ? refs.login(first) : refs.repo(f.item.repo);
+  return {
+    kind: "runner", ref, since: since(f, "runner", ref),
+    detail: { task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in" },
+  };
 }
 
 /**
  * What a queued merge waits on until the adapter reports `merge-started`: `direct` → `github` on `item:<repo>#<n>` (what
- * `mergeable`); `batch` → `ci` on `batch:<id>` once the queue placed it (MergeFacts.batch), else on `queue:<repo>`. Pure.
+ * `mergeable`); `batch` → `ci` on `batch:<id>` once the queue placed it (MergeFacts.batch), else on `queue:<repo>`; a car
+ * behind another waits `item` on the item ahead (design 4.2). Pure.
  */
 export function mergeHold(facts: PrFacts, mode: "direct" | "batch"): Wait {
-  return notBuilt("mergeHold");
+  const f = facts;
+  if (mode === "direct") return githubHold(f, { what: "mergeable" });
+  const batch = f.merge.batch;
+  if (batch && f.merge.behind) {
+    const ref = itemId(f.merge.behind);
+    return { kind: "item", ref, since: since(f, "item", ref), detail: { item: f.merge.behind, batch: batch.id, why: "car-ahead" } };
+  }
+  const ref = batch ? refs.batch(batch.id) : refs.queue(f.item.repo);
+  return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: 0, total: 0, batch: batch?.id } };
 }
+
+// ---- question causes (6.2) -----------------------------------------------------------------------------------------------
 
 /** Whether an open question's cause still holds at these facts (check 3); a question whose cause is gone is withdrawn. */
 export function causeHolds(question: Question, facts: Facts): boolean {
-  return notBuilt("causeHolds");
+  if (question.state !== "open") return false;
+  const f = facts;
+  const c = question.cause;
+  // Any cause is gone once someone else pushed past the head it was asked at.
+  if (f.kind === "pr" && c.head && f.github.head !== c.head && !f.review.headAccepted) return false;
+  switch (c.kind) {
+    case "recommendation": {
+      if (!f.row.goal) return false;
+      const rc = c as RecommendationCause;
+      if (rc.pr !== undefined) return f.kind === "issue" && f.implementationPr?.number === rc.pr && f.implementationPr.state === "closed";
+      // A newer review replaces the recommendation it asked.
+      const latest = f.kind === "pr" ? f.review.lastReviewTaskId : issueReview(f)?.taskId ?? null;
+      return latest === null || rc.taskId === null || latest <= rc.taskId;
+    }
+    case "decision":
+      return true;
+    case "author-work":
+      return f.kind === "pr" && !f.review.headAccepted && f.github.head === c.head;
+    case "failed-twice": {
+      const key = triesKey({ kind: c.task, taskId: c.taskId });
+      return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
+    }
+    case "cannot":
+      if (f.kind === "issue") return c.rule === "protected-file";
+      switch (c.rule) {
+        case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
+        case "base-not-default": return f.github.base !== f.github.defaultBranch;
+        case "human-review": return f.merge.humanRule === "human-review";
+        case "protected-file": return true;
+      }
+  }
+}
+
+/** Whether what starts a task of this kind still holds: a failed-twice question is gone once it does not. */
+function triggerHolds(f: Facts, kind: TaskKind): boolean {
+  if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
+  switch (kind) {
+    case "ci-fix": return f.ci.state === "red";
+    case "conflict":
+    case "update": return f.merge.mergeable === "conflicting";
+    case "fix": return f.row.parts.some((p) => p.state === "planned");
+    default: return true;
+  }
+}
+
+// ---- builders ------------------------------------------------------------------------------------------------------------
+
+/**
+ * The fields of core-v2/contract-requests.md entry T1.1 (the review result a recommendation asks, a recommendation cause
+ * with no task, the task a failed-twice question names), read in their requested shape and absent until the facts carry them.
+ */
+type Recommendation = { text: string; commands: Command[] };
+type IssueReview = { taskId: number; recommendation: Recommendation | null };
+type RecommendationCause = Omit<Extract<Cause, { kind: "recommendation" }>, "taskId"> & { taskId: number | null; pr?: number };
+
+function prRecommendation(f: PrFacts): Recommendation | null {
+  return (f.review as ReviewFacts & { recommendation?: Recommendation | null }).recommendation ?? null;
+}
+
+function issueReview(f: IssueFacts): IssueReview | null {
+  return (f as IssueFacts & { review?: IssueReview | null }).review ?? null;
+}
+
+function recommendationCause(head: string | null, taskId: number | null, pr?: number): Cause {
+  const cause: RecommendationCause = pr === undefined ? { kind: "recommendation", head, taskId } : { kind: "recommendation", head, taskId, pr };
+  return cause as Cause;
+}
+
+function recommendationAsk(f: PrFacts): Ask {
+  const rec = prRecommendation(f);
+  return {
+    kind: "recommendation",
+    text: rec?.text ?? "The review is done and the planned work is made. Merge?",
+    recommendation: rec?.commands ?? [{ word: "merge", fullReview: false }],
+    cause: recommendationCause(f.github.head, f.review.lastReviewTaskId),
+  };
+}
+
+function issueRecommendationAsk(f: IssueFacts): Ask {
+  const review = issueReview(f);
+  const implement: Command = { word: "implement", thenMerge: false };
+  return {
+    kind: "recommendation",
+    text: review?.recommendation?.text ?? "The issue review is done. Implement it?",
+    recommendation: review?.recommendation?.commands ?? [implement],
+    options: [{ label: "Implement", commands: [implement] }, { label: "Ask the reporter", commands: [{ word: "ask-author" }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+    cause: recommendationCause(null, review?.taskId ?? null),
+  };
+}
+
+function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: Command[]): Ask {
+  return { kind: "cannot", text, recommendation, cause: { kind: "cannot", head: f.github.head, rule, detail: f.merge.refused?.reason } };
+}
+
+function humanRuleText(rule: CannotRule, reason: string | undefined): string {
+  if (rule === "human-review") return "The repo requires a review by a person. Review it on GitHub; AutoCraft merges when it is approved.";
+  return `GitHub refuses the merge for a rule only a person can satisfy${reason ? `: ${reason}` : ""}.`;
+}
+
+/** Work tries at one head: failed runs, and a nothing-to-do whose trigger held, which counts as a failed try (design 3.4). */
+function workTries(t: Tries | undefined): number {
+  return t ? Math.max(t.work, t.nothingToDo ? 1 : 0) : 0;
+}
+
+/**
+ * Starts a task next() decided. Two failed work tries of the kind at this head ask failed-twice instead: next() never
+ * starts a third try (design 3.5).
+ */
+function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskTrigger, why: string): Next {
+  const head = f.kind === "pr" ? f.github.head : f.github.defaultHead;
+  const key = triesKey({ kind });
+  const t = key ? f.tries[key] : undefined;
+  if (t && workTries(t) >= WORK_TRIES_MAX) {
+    const taskId = (t as Tries & { lastTaskId?: number }).lastTaskId ?? 0;
+    return {
+      type: "ask",
+      ask: {
+        kind: "failed-twice",
+        text: `${kind}${scope ? ` (${scope})` : ""} failed twice at ${short(head)}. Try again, or give instructions?`,
+        recommendation: [],
+        options: [{ label: "Try again", commands: [] }, { label: "Hold", commands: [{ word: "hold" }] }],
+        cause: { kind: "failed-twice", head, task: kind, taskId },
+      },
+      why: `${why}; two tries failed at this head`,
+    };
+  }
+  return startSpec(f, { item: f.item, kind, scope, pushes: pushesOf(kind, scope), instruction: null, trigger, requestedBy: null, headAtStart: head }, why);
+}
+
+function startSpec(f: Facts, spec: TaskSpec, why: string): Next {
+  return { type: "start-task", task: spec, hold: queuedHold(spec, f), why };
+}
+
+function specOf(task: Task): TaskSpec {
+  return { item: task.item, kind: task.kind, scope: task.scope, pushes: task.pushes, instruction: task.instruction, trigger: task.trigger, requestedBy: task.requestedBy, headAtStart: task.headAtStart, taskId: task.id };
+}
+
+function wait(w: Wait, effects: Effect[], why: string): Next {
+  return { type: "wait", wait: w, effects, why };
+}
+
+function githubHold(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"]): Wait {
+  const ref = refs.item(f.item);
+  return { kind: "github", ref, since: since(f, "github", ref), detail };
+}
+
+function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"], why: string): Next {
+  return wait(githubHold(f, detail), [], why);
+}
+
+function ciWait(f: PrFacts, reruns?: number): Wait {
+  const ref = refs.head(f.github.head);
+  return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns } };
+}
+
+function infraWait(f: Facts, layer: InfraLayer, taskId: number | undefined, error: string): Wait {
+  return { kind: "infra", ref: layer, since: f.infra[layer] ?? since(f, "infra", layer), detail: { layer, taskId, error } };
+}
+
+function pausedWait(f: Facts, p: Pause): PausedWait {
+  const at = since(f, "paused", p.ref);
+  if (p.by === "limit") return { kind: "paused", ref: p.ref, since: at, until: p.until, detail: { by: "limit", step: p.step } };
+  return { kind: "paused", ref: p.ref, since: at, detail: { by: p.by, step: p.step } };
+}
+
+/** A wait keeps its start while the row already waits on the same kind and ref, so re-running next() changes nothing. */
+function since(f: Facts, kind: WaitKind, ref: string): string {
+  const w = f.row.wait;
+  return w && w.kind === kind && w.ref === ref ? w.since : f.now;
+}
+
+function isTarget(t: FailingTest, targets: FailingTest[]): boolean {
+  return targets.some((x) => x.id === t.id || (x.location !== undefined && x.location === t.location));
+}
+
+function short(sha: string | null): string {
+  return sha ? sha.slice(0, 7) : "none";
 }

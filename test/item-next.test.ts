@@ -1,0 +1,235 @@
+// next(): the PR path and the issue path of design 2.7 and 2.8, the red-main PR rules of 4.4, and totality (I6): every
+// result is one of the five variants, and a wait always names its kind, ref and start.
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
+import { next } from "../src/item/next.ts";
+import type { Task, TaskKind } from "../src/task/contract.ts";
+
+const NOW = "2026-11-29T10:00:00.000Z";
+const REPO = "acme/widget";
+const MIRA = { login: "mira", at: "2026-11-29T09:00:00.000Z", via: "github" as const };
+
+function row(over: Partial<ItemRow> = {}): ItemRow {
+  return {
+    item: { repo: REPO, number: 7 }, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null,
+    acceptedHead: "aaa1111", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
+    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, version: 1, updatedAt: NOW, ...over,
+  };
+}
+
+const ready = { first: "mira", ready: true };
+
+function pr(over: Partial<PrFacts> = {}): PrFacts {
+  const base: PrFacts = {
+    kind: "pr", item: { repo: REPO, number: 7 }, row: row(), now: NOW, question: null, live: { pushing: null, readOnly: [] },
+    tries: {}, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {},
+    pods: { workspace: true, build: true }, paused: {}, infra: {},
+    github: { state: "open", draft: false, head: "aaa1111", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    redMain: null,
+    ci: { head: "aaa1111", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+    review: { headAccepted: true, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null },
+    merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
+  };
+  return { ...base, ...over };
+}
+
+function issue(over: Partial<IssueFacts> = {}): IssueFacts {
+  const base: IssueFacts = {
+    kind: "issue", item: { repo: REPO, number: 9 }, row: row({ item: { repo: REPO, number: 9 }, kind: "issue", acceptedHead: null }), now: NOW,
+    question: null, live: { pushing: null, readOnly: [] }, tries: {}, runner: { review: ready, implement: ready }, ownRunners: {},
+    pods: { workspace: true, build: true }, paused: {}, infra: {},
+    github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "fff0000" },
+    reviewDone: false, implementationPr: null,
+  };
+  return { ...base, ...over };
+}
+
+function task(kind: TaskKind, over: Partial<Task> = {}): Task {
+  return {
+    id: 41, item: { repo: REPO, number: 7 }, kind, scope: null, pushes: kind !== "review", instruction: null, trigger: {}, requestedBy: null,
+    headAtStart: "aaa1111", state: "queued", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null,
+    sessionId: null, createdAt: NOW, endedAt: null, ...over,
+  };
+}
+
+/** I6 and I3: one of the five variants, and a wait names its kind, ref and start. */
+function wellFormed(n: Next): Next {
+  assert.ok(["start-task", "merge", "wait", "ask", "done"].includes(n.type), `unknown variant ${n.type}`);
+  const waits = n.type === "wait" ? [n.wait] : n.type === "merge" ? [n.hold] : n.type === "start-task" && n.hold !== "harness" ? [n.hold] : [];
+  for (const w of waits) {
+    assert.ok((WAIT_KINDS as readonly string[]).includes(w.kind));
+    assert.ok(w.ref.length > 0 && w.since.length > 0);
+  }
+  return n;
+}
+
+function decide(f: Facts): Next {
+  return wellFormed(next(f));
+}
+
+const approved = (over: Partial<ItemRow> = {}) => row({ goal: "merge", approved: MIRA, started: MIRA, ...over });
+
+describe("next() on a pull request", () => {
+  test("walks an approved PR from the command to the merge", () => {
+    const idle = decide(pr());
+    assert.ok(idle.type === "done" && idle.state === "idle");
+
+    // `merge`: no full review, so the final check starts first, on the approver's runner.
+    const final = decide(pr({ row: approved() }));
+    assert.ok(final.type === "start-task" && final.task.kind === "review" && final.task.scope === "final");
+    assert.ok(final.hold !== "harness" && final.hold.kind === "runner" && final.hold.ref === "login:mira");
+
+    // While the review runs the item is working.
+    const running = decide(pr({ row: approved(), live: { pushing: null, readOnly: [{ task: task("review"), claimed: true }] } }));
+    assert.ok(running.type === "done" && running.state === "working");
+
+    // A blocking finding planned as part 1 starts a fix of exactly that part.
+    const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const }];
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40 };
+    const fix = decide(pr({ row: approved({ parts }), review: covered }));
+    assert.ok(fix.type === "start-task" && fix.task.kind === "fix" && fix.task.pushes);
+    assert.deepEqual(fix.task.trigger.parts, [1]);
+
+    // A queued fix in backoff waits backoff, until its time.
+    const backoff = decide(pr({ row: approved({ parts }), review: covered, live: { pushing: { task: task("fix", { notBefore: "2026-11-29T10:05:00.000Z", infraFailures: 1 }), claimed: false }, readOnly: [] } }));
+    assert.ok(backoff.type === "wait" && backoff.wait.kind === "backoff" && backoff.wait.until > NOW);
+
+    // Pushed: the part is fixed and CI runs at the new head.
+    const fixed = [{ ...parts[0], state: "fixed" as const }];
+    const at = (ci: Partial<PrFacts["ci"]>, merge: Partial<PrFacts["merge"]> = {}) =>
+      pr({ row: approved({ parts: fixed }), review: covered, github: { ...pr().github, head: "bbb2222" }, ci: { ...pr().ci, head: "bbb2222", ...ci }, merge: { ...pr().merge, ...merge } });
+    const pending = decide(at({ state: "pending", running: 3 }));
+    assert.ok(pending.type === "wait" && pending.wait.kind === "ci" && pending.wait.ref === "head:bbb2222");
+
+    // A transient red reruns the failed jobs, once per call, then a real red starts ci-fix.
+    const flaky = decide(at({ state: "red", transient: true, failingRunIds: ["r1"], failingChecks: ["test"], noNewFailures: false }));
+    assert.ok(flaky.type === "wait" && flaky.wait.kind === "ci" && flaky.effects.some((e) => e.kind === "rerun-failed"));
+    const red = decide(at({ state: "red", transient: true, rerunsAtHead: 2, failingRunIds: ["r1"], failingChecks: ["test"], failing: [{ id: "t9" }], noNewFailures: false }));
+    assert.ok(red.type === "start-task" && red.task.kind === "ci-fix");
+    assert.deepEqual(red.task.trigger.failingTests, ["t9"]);
+
+    // Red with only the default branch's failures counts as green; stale CI joins the next batch.
+    const stale = decide(at({ state: "red", failing: [{ id: "t3" }], failingChecks: ["test"], noNewFailures: true, fresh: false }));
+    assert.ok(stale.type === "merge" && stale.mode === "batch" && stale.hold.kind === "ci" && stale.hold.ref === `queue:${REPO}`);
+    const inBatch = decide(at({ fresh: false }, { batch: { id: 3, ref: "batch-3" } }));
+    assert.ok(inBatch.type === "merge" && inBatch.hold.ref === "batch:3");
+
+    // Fresh: GitHub's mergeable state, then the approver's token, then the direct merge.
+    const unknown = decide(at({}, { mergeable: "unknown" }));
+    assert.ok(unknown.type === "wait" && unknown.wait.kind === "github");
+    const token = decide(at({}, { approverToken: false }));
+    assert.ok(token.type === "wait" && token.wait.kind === "access" && token.wait.ref === "login:mira");
+    const merge = decide(at({}));
+    assert.ok(merge.type === "merge" && merge.mode === "direct" && merge.head === "bbb2222");
+
+    const flying = decide(at({}, { inFlight: { head: "bbb2222", since: NOW } }));
+    assert.ok(flying.type === "done" && flying.state === "working");
+    const merged = decide(pr({ row: approved(), github: { ...pr().github, state: "merged" } }));
+    assert.ok(merged.type === "done" && merged.state === "merged");
+  });
+
+  test("author commits, conflicts, fork runs, person-only rules and repeated failures", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const delta = decide(pr({ row: approved(), review: { ...covered, headAccepted: false } }));
+    assert.ok(delta.type === "start-task" && delta.task.scope === "delta" && delta.task.trigger.from === "aaa1111");
+
+    // A conflict tries a clean merge by the harness first; once that failed at this head, the conflict task.
+    const update = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, mergeable: "conflicting" } }));
+    assert.ok(update.type === "start-task" && update.task.kind === "update" && update.hold === "harness");
+    const conflict = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, mergeable: "conflicting" }, tries: { update: { head: "aaa1111", since: null, work: 1, infra: 0 } } }));
+    assert.ok(conflict.type === "start-task" && conflict.task.kind === "conflict");
+
+    const fork = decide(pr({ row: approved(), review: covered, ci: { ...pr().ci, state: "unreported", forkRunsAwaiting: true } }));
+    assert.ok(fork.type === "wait" && fork.effects.some((e) => e.kind === "approve-runs" && e.as === "mira"));
+    const refused = decide(pr({ row: approved(), review: covered, ci: { ...pr().ci, state: "unreported", forkRunsAwaiting: true, forkApprovalRefused: { at: NOW, reason: "forbidden" } } }));
+    assert.ok(refused.type === "wait" && refused.wait.kind === "github" && refused.effects.length === 0);
+
+    const human = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, humanRule: "human-review" } }));
+    assert.ok(human.type === "ask" && human.ask.kind === "cannot");
+
+    // Two failed tries of ci-fix at this head: a question, never a third try.
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1" }], noNewFailures: false as const };
+    const twice = decide(pr({ row: approved(), review: covered, ci: red, tries: { "ci-fix": { head: "aaa1111", since: null, work: 2, infra: 0 } } }));
+    assert.ok(twice.type === "ask" && twice.ask.kind === "failed-twice");
+
+    // An open question decides while its cause holds, and stops deciding once someone else pushed past it.
+    const q: Question = { id: 5, item: { repo: REPO, number: 7 }, kind: "decision", text: "Keep it?", recommendation: [], options: [], cause: { kind: "decision", head: "aaa1111", taskId: 40 }, taskId: 40, askedAt: NOW, inbox: ["mira"], state: "open" };
+    const asking = decide(pr({ row: approved(), review: covered, question: q }));
+    assert.ok(asking.type === "done" && asking.state === "asking");
+    const gone = decide(pr({ row: approved(), review: { ...covered, headAccepted: false }, question: q, github: { ...pr().github, head: "ccc3333" } }));
+    assert.ok(gone.type === "start-task" && gone.task.scope === "delta");
+
+    // Goal review comes back with one recommendation and never reaches the merge checks.
+    const recommend = decide(pr({ row: row({ goal: "review", started: MIRA }), review: { ...covered, fullCovered: true, reviewDone: true, lastReviewTaskId: 40 } }));
+    assert.ok(recommend.type === "ask" && recommend.ask.kind === "recommendation");
+
+    const parked = decide(pr({ row: approved({ parked: { kind: "hold", by: "mira", at: NOW } }) }));
+    assert.ok(parked.type === "done" && parked.state === "parked");
+  });
+
+  test("a red-main PR's target failures count as red until fixed", () => {
+    const redMain = [{ id: "suite::flaky" }];
+    const rowRm = approved({ approved: { ...MIRA, via: "red-main" } });
+    // No final review: its first task is ci-fix.
+    const targets = decide(pr({ row: rowRm, redMain, ci: { ...pr().ci, state: "red", failing: [{ id: "suite::flaky" }], failingChecks: ["test"], noNewFailures: true } }));
+    assert.ok(targets.type === "start-task" && targets.task.kind === "ci-fix");
+    // Targets fixed; only failures the default branch also has, and not among its targets: it merges.
+    const fixed = decide(pr({ row: rowRm, redMain, ci: { ...pr().ci, state: "red", failing: [{ id: "other::test" }], failingChecks: ["test"], noNewFailures: true } }));
+    assert.ok(fixed.type === "merge");
+  });
+
+  test("re-running next() on its own wait changes nothing", () => {
+    const f = pr({ row: approved(), review: { ...pr().review, finalCovered: true }, ci: { ...pr().ci, state: "pending" } });
+    const first = decide(f);
+    assert.ok(first.type === "wait");
+    const later = decide({ ...f, now: "2026-11-29T11:00:00.000Z", row: { ...f.row, state: "waiting", wait: first.wait } });
+    assert.deepEqual(later, first);
+  });
+});
+
+describe("next() on an issue", () => {
+  test("walks review, implement, the implementation PR and its end", () => {
+    const idle = decide(issue());
+    assert.ok(idle.type === "done" && idle.state === "idle");
+    const review = decide(issue({ row: { ...issue().row, goal: "review", started: MIRA } }));
+    assert.ok(review.type === "start-task" && review.task.kind === "review" && review.task.scope === "issue");
+    const recommend = decide(issue({ row: { ...issue().row, goal: "review", started: MIRA }, reviewDone: true }));
+    assert.ok(recommend.type === "ask" && recommend.ask.kind === "recommendation");
+
+    const goal = { ...issue().row, goal: "implement" as const, started: MIRA, approved: MIRA };
+    const implement = decide(issue({ row: goal }));
+    assert.ok(implement.type === "start-task" && implement.task.kind === "implement" && implement.task.pushes);
+    const open = decide(issue({ row: goal, implementationPr: { number: 12, state: "open" } }));
+    assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === `${REPO}#12`);
+    const closedPr = decide(issue({ row: goal, implementationPr: { number: 12, state: "closed" } }));
+    assert.ok(closedPr.type === "ask" && closedPr.ask.recommendation.some((c) => c.word === "implement"));
+    const mergedPr = decide(issue({ row: goal, implementationPr: { number: 12, state: "merged" } }));
+    assert.ok(mergedPr.type === "wait" && mergedPr.effects.some((e) => e.kind === "close"));
+    const closed = decide(issue({ row: goal, github: { ...issue().github, state: "closed" } }));
+    assert.ok(closed.type === "done" && closed.state === "closed");
+  });
+});
+
+describe("next() is total", () => {
+  test("every combination of the deciding facts gives one of the five variants", () => {
+    const goals = [null, "review", "merge"] as const;
+    const ciStates = ["pending", "unreported", "green", "red"] as const;
+    let n = 0;
+    for (const goal of goals) for (const ci of ciStates) for (let bits = 0; bits < 1 << 9; bits++) {
+      const on = (i: number) => (bits & (1 << i)) !== 0;
+      const f = pr({
+        row: row({ goal, approved: goal === "merge" ? MIRA : null, fullReview: on(0), parts: on(1) ? [{ n: 1, title: "x", source: "review", blocking: true, state: "planned" }] : [] }),
+        review: { headAccepted: !on(2), fullCovered: on(3), finalCovered: on(3), reviewDone: on(4), lastReviewTaskId: 1 },
+        ci: { ...pr().ci, state: ci, transient: on(5), failingRunIds: ["r"], noNewFailures: on(6) ? "unknown" : on(7), fresh: on(8) ? "unknown" : false },
+        merge: { ...pr().merge, mergeable: on(5) ? "conflicting" : "mergeable", approverToken: !on(7) },
+        pods: { workspace: !on(6), build: true },
+        redMain: on(4) && on(1) ? [{ id: "t" }] : null,
+      });
+      decide(f);
+      decide(issue({ row: { ...issue().row, goal: goal === "merge" ? "implement" : goal }, reviewDone: on(4), implementationPr: on(1) ? { number: 3, state: on(2) ? "closed" : on(3) ? "merged" : "open" } : null }));
+      n++;
+    }
+    assert.ok(n > 1000);
+  });
+});
