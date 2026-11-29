@@ -7,10 +7,11 @@ import { itemId } from "../src/item/contract.ts";
 import type { Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Wait } from "../src/item/contract.ts";
 import type { RunEnd, Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
 import type { Effect } from "../src/effects/contract.ts";
+import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
-import { insertTask, moveTask, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, loadRun, moveTask, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { testDb } from "./test-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -270,6 +271,43 @@ test("two failed tries at one head ask once, and nothing more starts", async () 
     for (const min of [5, 6]) assert.equal((await recheckItem(db, key(1), at(min), "sweep", { deps })).after, "asking");
     assert.equal((await tasksOf(db, key(1))).filter((t) => t.kind === "fix").length, 1, "no new fix task starts");
     assert.equal((await questionsOf(db, key(1))).length, 1, "the question is not withdrawn and asked again");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a weight keeps the tries window, and a task queued before a reset still reaches failed-twice", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const deps = { ...realDeps({ optedIn: true, runs: new Map() }), loadRun };
+    const by = (min: number) => ({ login: "mira", at: at(min), via: "github" as const });
+    const command = (min: number, commands: Command[], text: string) =>
+      reduceItem(db, { item: key(1), at: at(min), key: `comment:c${min}`, kind: "command", by: by(min), commands, text }, deps);
+    const ask = { word: "do" as const, form: "read-only" as const };
+    await command(0, [{ ...ask, instructions: "list two ways to change the greeting and ask me which one" }], "ask");
+    const first = (await tasksOf(db, key(1))).find((t) => t.kind === "do");
+    assert.ok(first, "the do task is queued");
+    const fail = async (taskId: number, min: number) => {
+      await moveTask(db, taskId, ["queued"], { state: "running", at: at(min) });
+      const run = await insertRun(db, { taskId, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
+      await endRun(db, run.id, { end: "outcome", outcome: "failed", why: "no readable question" }, { at: at(min) });
+      return await reduceItem(db, { item: key(1), at: at(min), kind: "run-ended", taskId, runId: run.id }, deps);
+    };
+    assert.notEqual((await fail(first.id, 1)).after, "asking", "the first failure tries again");
+
+    const window = (await loadItemRow(db, key(1)))?.triesSince;
+    await command(2, [{ word: "weight", weight: 6 }], "weight 6");
+    assert.equal((await loadItemRow(db, key(1)))?.triesSince, window, "a weight does not reset the tries window");
+    await command(3, [{ ...ask, instructions: "and which one is shorter?" }], "ask");
+    assert.notEqual((await loadItemRow(db, key(1)))?.triesSince, window, "a new do resets it");
+    const second = (await tasksOf(db, key(1))).find((t) => t.kind === "do" && t.id !== first.id)!;
+    assert.equal((await triesAt(db, key(1), "h1", at(3)))[`do:${second.id}`]?.work ?? 0, 0, "the new do starts with no tries");
+
+    // The first do was queued before the reset: its second failure still asks.
+    assert.equal((await fail(first.id, 4)).after, "asking");
+    const q = await openQuestion(db, key(1));
+    assert.equal(q?.kind, "failed-twice");
+    assert.equal((await recheckItem(db, key(1), at(5), "sweep", { deps })).after, "asking", "the question's cause still holds after the task ended");
   } finally {
     await db.close();
   }

@@ -516,6 +516,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "head-moved"; head: string; own: boolean; pusher: string | null }
   | { kind: "checks-changed"; head: string }
   | { kind: "draft-changed"; draft: boolean }
+  /** The PR's base branch changed on GitHub: next() re-reads the base, so a base question whose cause is gone is withdrawn. */
+  | { kind: "base-changed"; base: string }
   | { kind: "mergeable-changed"; mergeable: "mergeable" | "conflicting" | "unknown" }
   | { kind: "comment"; author: string; commentId: string }
   | { kind: "review-submitted"; reviewer: string; state: string }

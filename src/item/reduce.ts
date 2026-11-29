@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
-import { HARNESS_KINDS, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
+import { HARNESS_KINDS, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
@@ -11,7 +11,7 @@ import { loadItems } from "../data/mirror/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
 import { fetchFreshness, headAccepted, loadFacts, prefetchFreshness, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
-import { applyCommands } from "../commands/apply.ts";
+import { answersQuestion, applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -185,7 +185,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   const author = f?.github.author ?? null;
   const clearable = () => { if (row.mergeRefused?.canClear) row.mergeRefused = null; };
   switch (event.kind) {
-    case "opened": case "draft-changed": case "run-claimed": case "sweep": case "migrated": case "effect-failed":
+    case "opened": case "draft-changed": case "base-changed": case "run-claimed": case "sweep": case "migrated": case "effect-failed":
       break;
     case "head-moved": {
       row.triesSince = event.at;
@@ -241,14 +241,15 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     }
     case "command": {
       const applied = fns.applyCommands(row, event.commands, event.by, { question: f?.question ?? null, head: headOf(f), seenHead: f?.kind === "pr" ? event.head ?? null : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
-      return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`);
+      const answered = !!f?.question && answersQuestion(event.commands);
+      return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered);
     }
     case "answer": {
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)` };
       const applied = fns.applyCommands(row, event.commands, event.by, { question: q, head: headOf(f), seenHead: f?.kind === "pr" ? event.head ?? null : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
-      const out = commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`);
+      const out = commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
       // same ci-fix at the same head would find the same nothing.
       const batch = q.kind === "failed-twice" && q.cause.kind === "failed-twice" && q.cause.task === "ci-fix" && ctx.causeTask?.id === q.cause.taskId ? ctx.causeTask.trigger.failedBatch : undefined;
@@ -309,11 +310,21 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   return it;
 }
 
-function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at: string, line: string): Intent {
-  const row = { ...applied.row, triesSince: at };
+/**
+ * A command's intent. The tries window restarts (design 3.5: a new instruction or an answer resets the counts) only when
+ * the commands change the work: an answer, a task, or any intent but the weight. A weight or a command that applied nothing
+ * keeps it, so the failed tries of the work already running still reach failed-twice.
+ */
+function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at: string, line: string, answered: boolean): Intent {
+  const changesWork = answered || applied.tasks.length > 0 || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0
+    || intentOf(applied.row) !== intentOf(it.row);
+  const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
   return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line };
 }
+
+/** The row's intent a command can change, without the weight and the head the person saw. */
+const intentOf = ({ weight: _w, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
 
 const headOf = (f: Facts | null): string | null => (f ? (f.kind === "pr" ? f.github.head : f.github.defaultHead) : null);
 
@@ -340,7 +351,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
-      it.asks.push({ kind: "cannot", text: end.cannot.detail, recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
+      it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
       return;
     }
     retry(it, task, end, tries, at, fns);
@@ -402,6 +413,16 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       break;
     }
   }
+}
+
+/**
+ * The question a person-only blocker found by a task asks: what blocks, why only a person can change it, and what to do. A
+ * task finds only a protected file (design 5.2); its detail is the path, or the gate's reason when no path was named.
+ */
+function cannotText(c: CannotBlock): string {
+  if (c.rule !== "protected-file") return c.detail;
+  const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
+  return `${what}. CI workflows, build scripts, toolchain files, agent instructions, licence and ownership files are protected: only a person may change them. Change the file on GitHub yourself, or answer with instructions that avoid it.`;
 }
 
 /** A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that asked. */

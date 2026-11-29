@@ -135,7 +135,9 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
 
 /**
  * Retry counts at a head (design 3.5), keyed by `triesKey`: by kind, and each do task on its own. Work tries come from the
- * item's tasks at `head` created at or after `since` (`ItemRow.triesSince`; null counts every task at the head). Infra
+ * item's tasks at `head` that are in the window of `since` (`ItemRow.triesSince`; null counts every task at the head):
+ * created at or after it, still live, or with a run that ended at or after it. A task queued before the reset keeps
+ * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
  * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. Not counted:
  * AutoCraft's own faults (layer `harness`) and the newest run of a running task, whose end the reducer is applying now.
@@ -144,11 +146,12 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
  */
 export async function triesAt(db: Db, item: ItemKey, head: string | null, since: string | null): Promise<Partial<Record<TriesKey, Tries>>> {
   const q = queryDb(db);
-  const counted = (t: { head_at_start: string | null; created_at: string }) => (head === null || t.head_at_start === head) && (since === null || t.created_at >= since);
   const scoped = <T extends { where: (...a: any[]) => T }>(sel: T): T => {
     if (head === null && since === null) return sel;
+    const atHead = (eb: any) => (head === null ? [] : [eb("t.head_at_start", "=", head)]);
+    const endedSince = (eb: any) => eb.exists(eb.selectFrom("task_runs as e").select(eb.lit(1).as("one")).whereRef("e.task_id", "=", "t.id").where("e.ended_at", ">=", since));
     return sel.where((eb: any) => eb.or([
-      eb.and([...(head === null ? [] : [eb("t.head_at_start", "=", head)]), ...(since === null ? [] : [eb("t.created_at", ">=", since)])]),
+      eb.and([...atHead(eb), ...(since === null ? [] : [eb.or([eb("t.created_at", ">=", since), endedSince(eb)])])]),
       eb("t.state", "in", ["queued", "running"]),
     ]));
   };
@@ -158,6 +161,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.layer", "r.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const [taskRows, runRows] = await Promise.all([q.all(tasks.orderBy("t.id")), q.all(runs.orderBy("r.id"))]);
+  const endedSince = new Set(runRows.filter((r) => since !== null && r.ended_at !== null && (r.ended_at as string) >= since).map((r) => Number(r.task_id)));
+  const counted = (t: { id: number | string; state: string; head_at_start: string | null; created_at: string }) => (head === null || t.head_at_start === head)
+    && (since === null || t.created_at >= since || t.state === "queued" || t.state === "running" || endedSince.has(Number(t.id)));
   const out: Partial<Record<TriesKey, Tries>> = {};
   const keyOfTask = new Map<number, TriesKey>();
   const running = new Set<number>();
@@ -166,7 +172,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     keyOfTask.set(Number(t.id), key);
     if (t.state === "running") running.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
-    if (!counted(t as { head_at_start: string | null; created_at: string })) continue;
+    if (!counted(t as { id: number; state: string; head_at_start: string | null; created_at: string })) continue;
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
     const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], parse<TaskResult | null>(t.result as string | null, null));
