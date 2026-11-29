@@ -49,6 +49,10 @@ export type CoreListFilter = {
   kind?: ItemKind;
   /** Items this login started or approved. */
   mine?: string;
+  /** Only these items (the item references of a search). */
+  only?: readonly ItemKey[];
+  /** Items whose mirror title contains this text, ignoring ASCII case. */
+  title?: string;
   /** Continue after this item in the order (updated_at desc, repo, number desc): the cursor `loadCoreList` returned. */
   cursor?: string;
   limit: number;
@@ -62,6 +66,12 @@ export async function loadCoreList(db: Db, f: CoreListFilter): Promise<{ items: 
   if (f.kind) sel = sel.where("kind", "=", f.kind);
   if (f.label) sel = sel.where((eb) => labelCond(eb as kx.AnyEb, f.label as ViewLabel) as never);
   if (f.mine) sel = sel.where((eb) => eb.or([eb("started_by", "=", f.mine as string), eb("approved_by", "=", f.mine as string)]));
+  if (f.only) sel = sel.where(kx.tupleIn(db, ["repo", "number"], f.only.map((i) => [i.repo, i.number]), ["text", "bigint"]));
+  if (f.title) {
+    const pattern = `%${kx.likeEscape(f.title)}%`;
+    sel = sel.where((eb) => eb.exists(eb.selectFrom("items as i").select(eb.lit(1).as("one"))
+      .whereRef("i.repo", "=", "item_state.repo").whereRef("i.number", "=", "item_state.number").where((e) => kx.like(db, "i.title", e.val(pattern), "\\"))));
+  }
   const cur = f.cursor ? parseCursor(f.cursor) : null;
   if (cur) {
     sel = sel.where((eb) => eb.or([
