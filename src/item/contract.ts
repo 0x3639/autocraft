@@ -81,25 +81,9 @@ export const WAIT_KINDS = ["ci", "runner", "pod", "github", "author", "item", "a
 export type WaitKind = (typeof WAIT_KINDS)[number];
 
 /**
- * A wait's `ref` names the thing waited on; together with the kind it is the re-check key: an event that carries the same
- * key re-runs exactly the items waiting on it (index item_state_wait). Forms by kind (WaitRefs; build them with `refs`):
- *
- * | kind | ref |
- * |---|---|
- * | ci | `head:<sha>` for checks at a head; `batch:<id>` for a merge batch's CI; `queue:<repo>` for a ready item the queue has not yet put in a batch |
- * | runner | `login:<login>` whose Task Runner the task goes to first, or `repo:<repo>` for any runner opted in for the repo |
- * | pod | `workspace:<repo>` or `build:<repo>` (the pool for the repo's environment) |
- * | github | `item:<repo>#<n>` for data about this item (mergeable state, a reviewer's requested changes, a log), `rate-limit` (GitHub's API rate limit), `budget:<action>` (a write budget GitHub imposes, such as its secondary limit on content creation) |
- * | author | `login:<login>` of the author |
- * | item | `<repo>#<n>` of the other item, or `batch:<id>` |
- * | access | `login:<login>` whose sign-in the write needs |
- * | paused | `switch:<repo>` (`switch:*` for the global pipeline switch), `breaker:<step>`, `breaker:<step>:<repo>`, `surge`, `limit:<action>` (AutoCraft's own owner-approved daily write limit, such as merge or review-post; it carries `until`) |
- * | backoff | `task:<id>` |
- * | infra | the InfraLayer |
- *
- * A limit AutoCraft sets for itself is always `paused` `limit:<action>`; `github` `budget:<action>` is only a limit GitHub
- * imposes and reports. Re-check triggers by kind are in RecheckEvent; `backoff`, `paused` with a limit and `infra` (every
- * INFRA_RECHECK_MS) also come due by time (`waitsDue`, src/data/item/index.ts).
+ * A wait's `ref` names the thing waited on; with the kind it is the re-check key (index item_state_wait): an event that
+ * carries the same key re-runs exactly the items waiting on it. Build refs with `refs`. A limit AutoCraft sets for itself
+ * is `paused` `limit:<action>` (with `until`); `github` `budget:<action>` is only a limit GitHub imposes.
  */
 export type WaitRefs = {
   ci: `head:${string}` | `batch:${number}` | `queue:${string}`;
@@ -137,7 +121,8 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
 export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number }>;
 export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: "offline" | "busy" | "not-opted-in" | "manual-only" }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string }>;
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror"; reason?: string; reviewer?: string }>;
+/** `subject`: which call GitHub refused, for `what: "refused"`. */
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line" }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
@@ -196,17 +181,11 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default";
 
-/**
- * What asked, in a form that can be re-checked: the question is withdrawn once it no longer holds (design 6.2). `head` is the
- * item head it was asked at; any cause is gone once the head moves past it by someone else's push.
- */
+/** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
-  /**
-   * `taskId` null: no core task asked it (the cut-over carried it over from the old core, design 10.4, or `pr` names the
-   * implementation PR that was closed, 2.8 check 6). Such a question stays open while its head holds; nothing looks a task up.
-   */
+  /** `taskId` null: carried over at the cut-over, or `pr` names the closed implementation PR (2.8 check 6). */
   | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number }
-  /** `taskId` null: carried over from the old core at the cut-over (10.4). */
+  /** `taskId` null: carried over at the cut-over. */
   | { kind: "decision"; head: string | null; taskId: number | null }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
@@ -280,38 +259,15 @@ export type ItemRow = {
   parts: Part[];
   /** Set by an `ask author`; cleared by the reducer when the author pushes or comments after it. */
   authorAsk: AuthorAsk | null;
-  /**
-   * A person's pushing tasks (`do` push form, `autorepin`) that wait behind the live pushing task (I10), oldest first.
-   * next() check 5 starts the first once no pushing task is live; the reducer removes it from the row when it inserts it.
-   * A hold, backlog or close clears them.
-   */
+  /** A person's pushing tasks waiting behind the live pushing task (I10), oldest first; next() check 5 starts the first. */
   requests: TaskSpec[];
-  /**
-   * Set by the reducer exactly while next() returns `merge`; cleared by any other result. The merge queue is these rows
-   * (`queueOf`, src/merge/adapter.ts): it reads and ranks them and judges nothing.
-   */
+  /** Set exactly while next() returns `merge`: the merge queue is these rows (`queueOf`, src/merge/adapter.ts). */
   mergeQueued: MergeQueued | null;
-  /**
-   * Set by the reducer from MergeEvent `merge-started`; cleared by the item's `merged`, `refused` or `left-batch` event, when
-   * the head moves, and when the facts find the call lost (`MergeFacts.inFlight` null while this is set: a crash or restart
-   * ended the call with no result). The item is working only while the call is live (I2); a lost call writes a history
-   * line, and next() puts the item back in the queue (a repeat is safe: the mechanics' head check and the mirror's merged
-   * event). The sweep re-runs working rows, so a lost call is found within SWEEP_EVERY_MS. Kept apart from `mergeQueued`,
-   * which next() clears once it returns done.
-   */
+  /** From MergeEvent `merge-started` until its result, a head move, or the facts finding the call lost (I2). */
   mergeStarted: MergeStarted | null;
-  /**
-   * Set by the reducer from MergeEvent `refused`; cleared when the head moves or a later merge starts or merges. A refusal
-   * that can clear is also cleared by the next mirror event on the item (head-moved, checks-changed, mergeable-changed,
-   * review-submitted), so next() offers the merge again once GitHub's data changed. A refusal that cannot clear by itself
-   * (a required human review) is cleared by an approving `review-submitted` and by `mergeable-changed`, so next() offers the
-   * merge again and the mechanics refuse once more if the rule still holds (design 6.2).
-   */
+  /** From MergeEvent `refused` until the head moves, a later merge starts, or a mirror event that can clear it (design 6.2). */
   mergeRefused: MergeRefused | null;
-  /**
-   * The retry counts' reset point (design 3.5): set by the reducer to the event's time on a head move, an answer and a
-   * person's command. Tries count only tasks created at or after it. Null: no reset yet (count every task at the head).
-   */
+  /** The retry counts' reset point (design 3.5): a head move, an answer or a person's command. Null: count every task at the head. */
   triesSince: string | null;
   /** Set exactly in state waiting (I3). */
   wait: Wait | null;
@@ -334,19 +290,12 @@ export type LiveTask = {
   claimed: boolean;
 };
 
-/**
- * The item's live tasks. The pushing task (at most one, I10) decides check 4 while it is live: claimed → working, queued →
- * its hold; read-only tasks (reviews, `ask`) then do not change the state. With no pushing task live, a claimed read-only
- * task gives working, else the oldest queued one's hold. Post-merge reviews on a terminal row are listed and decide nothing.
- */
+/** The item's live tasks: at most one pushing task (I10), and the read-only ones. */
 export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
 
 /**
- * The retry counts of one task kind at one head (design 3.5), counted over the tasks created at or after `since`
- * (`ItemRow.triesSince`): a new head, an answer or a person's command resets both counts. A `do` task counts on its own
- * (key `do:<taskId>`, `triesKey`), so each instruction has its own counts. A failed run that ended on a person-only
- * blocker (`FailedEnd.cannot`) asks `cannot` and counts as no try. `work` counts failed and nothing-to-do runs at the head,
- * so the same nothing-to-do cannot repeat forever. `lastTaskId`: the newest counted task of the key.
+ * The retry counts of one task kind at one head since `ItemRow.triesSince` (design 3.5); a `do` task counts on its own
+ * (`triesKey`). `lastTaskId`: the newest counted task of the key.
  */
 export type Tries = { head: string | null; since: string | null; work: number; infra: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean; lastTaskId?: number };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
@@ -368,7 +317,7 @@ export type RunnerFacts = {
   why?: "offline" | "busy" | "not-opted-in" | "manual-only";
 };
 
-/** Whether a pod of each pool can start now for the item's repo environment (pod wait until one can). */
+/** Whether a pod of each pool can start now (`podsOf`, src/item/facts.ts); a pod wait until one can. */
 export type PodFacts = { workspace: boolean; build: boolean };
 
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
@@ -399,10 +348,7 @@ export type CiFacts = {
   fresh: boolean | "unknown";
   /** Fork runs wait for approval at this head. */
   forkRunsAwaiting: boolean;
-  /**
-   * The approve-runs effect at this head failed for good (GitHub refused it). Check 14 then waits `github` (what `refused`,
-   * ref `item:<repo>#<n>`, the reason) instead of approving again; it ends when the runs start or the head moves. Never a question.
-   */
+  /** The approve-runs effect at this head failed for good (GitHub refused it): check 14 waits `github` instead of approving again. */
   forkApprovalRefused: { at: string; reason: string } | null;
   /** Commits after the head a person saw touch `.github/` (fork runs are then never approved). */
   touchesWorkflows: boolean;
@@ -447,6 +393,11 @@ export type MergeFacts = {
   approverToken: boolean;
   /** A rule only a person can satisfy refuses the merge (human-review, base-not-default), from the mirror's rules or `refused`. */
   humanRule: CannotRule | null;
+  /**
+   * The newest batch the PR failed alone in at its current head: the batch commit whose CI failed, and the tests that failed
+   * there (from its failed-alone event).
+   */
+  failedAlone: { batch: number; commit: string | null; failing: FailingTest[] } | null;
 };
 
 /**
@@ -480,13 +431,13 @@ type FactsBase = {
   infra: Partial<Record<InfraLayer, string>>;
   /**
    * The upstream pull requests of the item's live and requested autorepins, keyed by the task's instruction (the target as
-   * written), as the mirror has them; none for a target that names no tracked repository or no mirrored pull request.
+   * written); none for a target that names no tracked repository.
    */
   repins: Record<string, RepinFacts>;
 };
 
-/** The mirror's state of the upstream pull request an autorepin follows. */
-export type RepinFacts = { item: ItemKey; state: "open" | "merged" | "closed" };
+/** The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). */
+export type RepinFacts = { item: ItemKey; waits: string | null };
 
 export type PrFacts = FactsBase & {
   kind: "pr";
@@ -510,10 +461,7 @@ export type IssueFacts = FactsBase & {
   /** The newest issue review task and its recommendation; null when there is none. */
   review: { taskId: number; recommendation: Recommendation | null } | null;
   implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;
-  /**
-   * The close effect next() sends after the implementation PR merged failed past its last retry. next() then waits `github`
-   * (what `refused`, ref `item:<repo>#<n>`, the reason) and sends nothing; it ends when the issue is closed.
-   */
+  /** The close effect sent after the implementation PR merged failed past its last retry: next() waits `github` and sends nothing. */
   closeRefused: CloseRefused | null;
 };
 
@@ -524,17 +472,9 @@ export type Facts = PrFacts | IssueFacts;
 // ---- next() (2.7, 2.8) ----------------------------------------------------------------------------------------------------
 
 /**
- * The one decision. Five variants and nothing else (I6):
- * - `start-task`: queue the task (or dispatch the queued one `task.taskId` names). `hold` is `queuedHold()`: the item
- *   waits on it until a run is claimed, and the claim's event gives working. `"harness"` only for a harness kind
- *   (HARNESS_KINDS) that nothing holds: the reducer creates and claims its run in its own transaction, so the item is working.
- * - `merge`: put the item in the merge queue (row `mergeQueued`); `direct` when CI is fresh, `batch` when stale. `hold` is
- *   `mergeHold()`: wait `ci` on `batch:<id>` (or `queue:<repo>` before the queue places it), or `github` on
- *   `item:<repo>#<n>` (what `mergeable`) for a direct merge, until the adapter reports `merge-started` (then working).
- * - `wait`: state waiting on `wait`, after `effects` (approve fork runs, rerun failed jobs).
- * - `ask`: state asking with one new question.
- * - `done`: nothing to start: the item is in `state` (terminal, idle, parked, working on a claimed run or a merge in
- *   flight, or asking on an open question whose cause holds).
+ * The one decision, five variants (I6). `start-task` `hold` is `queuedHold()` (`"harness"`: a harness kind the reducer claims
+ * at once); `merge` `hold` is `mergeHold()` until the adapter reports `merge-started`; `wait` sends `effects` first; `done`
+ * names the state the item is in.
  */
 export type Next =
   | { type: "start-task"; task: TaskSpec; hold: Wait | "harness"; why: string }
@@ -545,8 +485,7 @@ export type Next =
 
 // ---- events (2.4, 2.6) ----------------------------------------------------------------------------------------------------
 
-/** What a person sent, as applied: the reader's commands, already authorised (src/commands). */
-/** `head`: the head the person saw; a start accepts it. */
+/** What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw. */
 export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null };
 export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null };
 

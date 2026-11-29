@@ -5,12 +5,11 @@ import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
 import { HARNESS_KINDS, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import type { Command } from "../commands/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { headAccepted, loadFacts } from "./facts.ts";
-import { next } from "./next.ts";
+import { failedTwiceAsk, next } from "./next.ts";
 import { applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -292,22 +291,7 @@ function triesOf(f: Facts | null, task: Task): Tries {
   return (key && f?.tries[key]) || resetTries(task.headAtStart, f?.row.triesSince ?? null);
 }
 
-const KIND_WORDS: Record<Task["kind"], string> = {
-  review: "Review", fix: "Fix", "ci-fix": "CI fix", conflict: "Conflict fix", update: "Update from the default branch", implement: "Implementation", do: "The requested change",
-};
-
 const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "the head");
-
-/** What a yes runs on a failed-twice question: try once more (an answer resets the counts); a do task is asked again. */
-function failedTwiceAsk(task: Task, why: string): Ask {
-  const again: Command[] = task.kind === "do" && task.instruction ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }] : [];
-  return {
-    kind: "failed-twice",
-    text: `${KIND_WORDS[task.kind]} failed twice at ${short(task.headAtStart)}: ${why}. Try again, or answer with instructions?`,
-    recommendation: again,
-    cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId: task.id, trigger: task.trigger.failingChecks?.join(", ") },
-  };
-}
 
 /** `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). */
 function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean): void {
@@ -418,7 +402,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
-      it.asks.push(failedTwiceAsk(task, d.why));
+      it.asks.push(failedTwiceAsk(task, task.id, d.why));
       break;
   }
 }
@@ -564,7 +548,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const facts1 = wrote ? await d.loadFacts(db, item, at) : facts0;
     // next() reads the event's row: the stored row's state and wait may be provisional.
-    const facts: Facts = facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 };
+    const facts: Facts = withFailedAlone(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
 
     // 3. next().
     let n = d.next(facts);
@@ -572,7 +556,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     if (task && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
       // The task ended without progress (nothing to do, a reply from a pushing kind, a delta review with no verdict), yet its trigger still holds: that counts as a failed try (design 3.4).
       const r = d.retryRule(triesOf(facts0, task), { end: "trigger-holds" }, at);
-      if (r.type === "failed-twice") n = { type: "ask", ask: failedTwiceAsk(task, r.why), why: "no progress twice while its trigger holds" };
+      if (r.type === "failed-twice") n = { type: "ask", ask: failedTwiceAsk(task, task.id, r.why), why: "no progress twice while its trigger holds" };
     }
 
     // 4. The result's writes.
@@ -680,6 +664,12 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
   });
+}
+
+/** A failed-alone event's own step takes the failing tests from the event: the history line that keeps them is written after next(). */
+function withFailedAlone(f: Facts, event: ItemEvent | null): Facts {
+  if (f.kind !== "pr" || event?.kind !== "merge-event" || event.event.kind !== "failed-alone" || f.merge.failedAlone?.batch !== event.event.batch) return f;
+  return { ...f, merge: { ...f.merge, failedAlone: { ...f.merge.failedAlone, failing: event.event.failing } } };
 }
 
 /**

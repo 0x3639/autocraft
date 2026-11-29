@@ -1,14 +1,13 @@
-// Which Task Runner claims a queued core task (design 3.1, "Where the model runs"): a person's own `do` task goes to their
-// own runner, outside its calls-at-once limit; any other task a person asked for to their runner first; then to the
-// approver's or starter's runner, then to a runner whose user opted in for the repo and the task, never one that did not
-// opt in. A runner takes a task only while it
-// has room under its user's calls-at-once limit. The same rules as the facts' runner route (src/item/facts.ts runnerRoute),
-// which says what the item waits for; this picks the login the run is bound to.
+// Task Runner routing for core tasks (design 3.1, "Where the model runs"), in one place: `runnerRoute` says what a queued
+// task of an item waits for (the facts), `pickRunner` picks the login a run is bound to (the claim). A person's own `do`
+// task goes to their own runner, outside its calls-at-once limit; any other task a person asked for to their runner first;
+// then to the approver's or starter's runner, then to a runner whose user opted in for the repo and the task, never one
+// that did not opt in. A runner takes a task only while it has room under its user's calls-at-once limit.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, type ItemRow } from "../item/contract.ts";
+import { AUTO_RULE, type ItemRow, type RunnerFacts } from "../item/contract.ts";
 import type { Task, TaskKind } from "../task/contract.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
-import { loadRunnerSnapshot } from "../data/runners/index.ts";
+import { loadRunnerSnapshot, STATUS_FRESH_MS, type UserSettings } from "../data/runners/index.ts";
 import type { RunnerSnapshot } from "../data/runners/types.ts";
 import { liveRuns } from "../data/task/index.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
@@ -16,6 +15,60 @@ import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 
 /** The Task Runner task choice (src/remote/my-tasks.ts) each model kind falls under, for a runner's unticked tasks. */
 const TASK_CHOICE: Partial<Record<TaskKind, string>> = { review: "review", fix: "fixup", "ci-fix": "fixup", conflict: "fixup", implement: "fix" };
+
+const lower = (s: string) => s.toLowerCase();
+
+/** The person whose runner a task of the row goes to first: the approver, else the starter; never the automatic rule. */
+const firstLogin = (row: ItemRow): string | null => [row.approved?.login, row.started?.login].find((l): l is string => !!l && l !== AUTO_RULE) ?? null;
+
+/**
+ * Whether a user's Task Runner settings let their runners take the repo's `kind` tasks that nobody asked them for. A
+ * red-main PR's ci-fix also passes the Fix red main opt-in, Manual only or not (owner, 11-28).
+ */
+function takesUnasked(st: UserSettings, repo: string, kind: TaskKind, redMain: boolean): boolean {
+  if (redMain && kind === "ci-fix" && st.fixRedMain && fixRedMainCovers(st, [repo])) return true;
+  const choice = TASK_CHOICE[kind];
+  return !st.manualOnly && (st.repos.length === 0 || st.repos.includes(repo)) && !(choice && st.skipTasks.includes(choice));
+}
+
+/** A fresh, ready runner of the login, which may write to the repo. */
+function readyFor(s: RunnerSnapshot, login: string, repo: string, now: number): boolean {
+  return s.runners.some((r) => lower(r.login) === lower(login) && freshReady(s, r, now)) && canWriteOf(s)(login, repo);
+}
+
+// ---- what an item waits for (the facts) -------------------------------------------------------------------------------------
+
+/** Whether one person's own runner can take a task of the repo now, and why not. */
+export function ownRunner(s: RunnerSnapshot, login: string, repo: string, now: number): RunnerFacts {
+  if (readyFor(s, login, repo, now)) return { first: login, ready: true };
+  const mine = s.runners.filter((r) => lower(r.login) === lower(login));
+  if (mine.some((r) => r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS)) return { first: login, ready: false, why: "busy" };
+  const seen = mine.flatMap((r) => (r.reportedAt ? [r.reportedAt] : []));
+  return { first: login, ready: false, why: "offline", ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) };
+}
+
+/**
+ * Whether some Task Runner, online or not, has opted in for the repo's `kind` tasks: the condition of the automatic merge
+ * rule (design 2.4), whose work goes only to opted-in runners.
+ */
+export function optedInFor(s: RunnerSnapshot, repo: string, kind: TaskKind): boolean {
+  const canWrite = canWriteOf(s);
+  return s.runners.some((r) => canWrite(r.login, repo) && takesUnasked(settingsOf(s, r.login), repo, kind, false));
+}
+
+/** The route of one model kind of an item: the approver's or starter's runner first, then the opted-in runners. */
+export function runnerRoute(s: RunnerSnapshot, o: { row: ItemRow; repo: string; kind: TaskKind; redMain: boolean; now: number }): RunnerFacts {
+  const first = firstLogin(o.row);
+  const own = first ? ownRunner(s, first, o.repo, o.now) : null;
+  if (own?.ready) return own;
+  const canWrite = canWriteOf(s);
+  const ready = s.runners.filter((r) => freshReady(s, r, o.now) && canWrite(r.login, o.repo));
+  if (ready.some((r) => takesUnasked(settingsOf(s, r.login), o.repo, o.kind, o.redMain))) return { first, ready: true };
+  if (own) return own;
+  return { first: null, ready: false, why: ready.some((r) => settingsOf(s, r.login).manualOnly) ? "manual-only" : "not-opted-in" };
+}
+
+// ---- which runner claims a run ------------------------------------------------------------------------------------------------
 
 /** What the claim reads once per task step: the runners and the runs each login holds now. */
 export type RouteView = { snapshot: RunnerSnapshot; held: Map<string, number>; now: number };
@@ -31,16 +84,6 @@ export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
   return { snapshot, held, now: nowMs };
 }
 
-const lower = (s: string) => s.toLowerCase();
-
-/** The person whose runner a task of the row goes to first: the approver, else the starter; never the automatic rule. */
-const firstLogin = (row: ItemRow): string | null => [row.approved?.login, row.started?.login].find((l): l is string => !!l && l !== AUTO_RULE) ?? null;
-
-function ready(v: RouteView, login: string, repo: string): boolean {
-  const mine = v.snapshot.runners.filter((r) => lower(r.login) === lower(login));
-  return mine.some((r) => freshReady(v.snapshot, r, v.now)) && canWriteOf(v.snapshot)(login, repo);
-}
-
 /** Calls the login may run at once: its setting, else the slots its fresh runners report, else one. */
 function room(v: RouteView, login: string): number {
   const limit = settingsOf(v.snapshot, login).maxCalls
@@ -54,24 +97,20 @@ function room(v: RouteView, login: string): number {
  */
 export function pickRunner(v: RouteView, task: Task, row: ItemRow, o: { redMain: boolean }): { login: string; ownLane: boolean } | null {
   const repo = task.item.repo;
+  const ready = (login: string) => readyFor(v.snapshot, login, repo, v.now);
   const own = task.requestedBy && task.requestedBy.login !== AUTO_RULE ? task.requestedBy.login : null;
-  if (own && task.kind === "do") return ready(v, own, repo) ? { login: own, ownLane: true } : null;
+  if (own && task.kind === "do") return ready(own) ? { login: own, ownLane: true } : null;
   const take = (login: string) => {
     v.held.set(lower(login), (v.held.get(lower(login)) ?? 0) + 1);
     return { login, ownLane: false };
   };
   // What a person asked for runs on their own runner first: their request is their permission (owner, 11-24).
-  if (own && ready(v, own, repo) && room(v, own) > 0) return take(own);
+  if (own && ready(own) && room(v, own) > 0) return take(own);
   const first = firstLogin(row);
-  if (first && ready(v, first, repo) && room(v, first) > 0) return take(first);
-  const choice = TASK_CHOICE[task.kind];
+  if (first && ready(first) && room(v, first) > 0) return take(first);
   const logins = [...new Set(v.snapshot.runners.filter((r) => freshReady(v.snapshot, r, v.now)).map((r) => r.login))].sort();
-  const takers = logins.filter((login) => {
-    if (!canWriteOf(v.snapshot)(login, repo) || room(v, login) <= 0) return false;
-    const st = settingsOf(v.snapshot, login);
-    if (o.redMain && task.kind === "ci-fix" && st.fixRedMain && fixRedMainCovers(st, [repo])) return true;
-    return !st.manualOnly && (st.repos.length === 0 || st.repos.includes(repo)) && !(choice && st.skipTasks.includes(choice));
-  });
+  const takers = logins.filter((login) => canWriteOf(v.snapshot)(login, repo) && room(v, login) > 0
+    && takesUnasked(settingsOf(v.snapshot, login), repo, task.kind, o.redMain));
   // The runner with the most room first, so the work spreads.
   takers.sort((a, b) => room(v, b) - room(v, a) || a.localeCompare(b));
   return takers[0] ? take(takers[0]) : null;

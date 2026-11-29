@@ -70,7 +70,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
         tries: { [kind]: { head: HEAD, since: null, work: counted.length, infra: 0 } }, runner: {}, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
         github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         redMain: null,
-        merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
+        merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
       } as unknown as Facts;
     },
     next,

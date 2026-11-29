@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { next } from "../src/item/next.ts";
+import { pausesOf } from "../src/item/facts.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -29,7 +30,7 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     redMain: null,
     ci: { head: "aaa1111", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
     review: { headAccepted: true, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null, recommendation: null },
-    merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
+    merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
   };
   return { ...base, ...over };
 }
@@ -204,6 +205,47 @@ describe("next() on a pull request", () => {
     // Targets fixed; only failures the default branch also has, and not among its targets: it merges.
     const fixed = decide(pr({ row: rowRm, redMain, ci: { ...pr().ci, state: "red", failing: [{ id: "other::test" }], failingChecks: ["test"], noNewFailures: true } }));
     assert.ok(fixed.type === "merge");
+  });
+
+  test("a PR that failed alone in a batch goes to its CI fix, and a re-approval keeps the full review", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const failing = [{ id: "test suite::adds", check: "test" }, { id: "test suite::subs", check: "test" }];
+    const alone = { ...pr().merge, failedAlone: { batch: 8, commit: "ddd4444", failing } };
+    // Its own CI is green and stale: without the batch failure it would join the next batch.
+    const stale = { ...pr().ci, fresh: false as const };
+    const fix = decide(pr({ row: approved(), review: covered, ci: stale, merge: alone }));
+    assert.ok(fix.type === "start-task" && fix.task.kind === "ci-fix", "a CI fix, never another batch");
+    assert.deepEqual(fix.task.trigger.failingTests, ["test suite::adds", "test suite::subs"]);
+    assert.deepEqual(fix.task.trigger.failingChecks, ["test"]);
+    // Two tries failed at this head: one question, which stays while the batch failure holds.
+    const tries = { "ci-fix": { head: "aaa1111", since: null, work: 2, infra: 0 } };
+    const twice = decide(pr({ row: approved(), review: covered, ci: stale, merge: alone, tries }));
+    assert.ok(twice.type === "ask" && twice.ask.kind === "failed-twice");
+    const q: Question = { id: 6, item: { repo: REPO, number: 7 }, ...twice.ask, options: twice.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" };
+    const held = decide(pr({ row: approved(), review: covered, ci: stale, merge: alone, tries, question: q }));
+    assert.ok(held.type === "done" && held.state === "asking");
+
+    // The approver lost write access: a yes approves again as `review and merge` when that was what they sent.
+    const lost = decide(pr({ row: approved({ fullReview: true }), review: { ...covered, fullCovered: true }, merge: { ...pr().merge, approverCanWrite: false } }));
+    assert.ok(lost.type === "ask" && lost.ask.kind === "cannot");
+    assert.deepEqual(lost.ask.recommendation, [{ word: "merge", fullReview: true }]);
+  });
+
+  test("an autorepin waits while its pin is not ready, and the surge breaker pauses only outside authors' automatic work", () => {
+    const text = "craft-libs#12 via next";
+    const repin = task("do", { requestedBy: MIRA, instruction: text, trigger: { preset: "autorepin" }, scope: "push" });
+    const live = { pushing: { task: repin, claimed: false }, readOnly: [] };
+    const upstream = { repo: "acme/craft-libs", number: 12 };
+    const waits = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: "merged but not on next yet" } } }));
+    assert.ok(waits.type === "wait" && waits.wait.kind === "item" && waits.wait.ref === "acme/craft-libs#12");
+    const runs = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: null } } }));
+    assert.ok(runs.type === "wait" && runs.wait.kind === "runner", "once the pin is ready only a runner holds it");
+
+    const AUTO = { login: "automatic merge rule", at: NOW, via: "auto" as const };
+    const surge = (r: ItemRow, outside: boolean) => pausesOf({ row: r, repo: REPO, repoOn: true, pipelineOn: true, outside, trips: new Set(["outside-surge"]), mergeLimit: null });
+    assert.equal(surge(row({ goal: "merge", started: AUTO, approved: AUTO }), true).review?.by, "surge");
+    assert.equal(surge(row({ goal: "merge", started: AUTO, approved: AUTO }), false).review, undefined, "a member's item goes on");
+    assert.equal(surge(row({ goal: "merge", started: MIRA, approved: AUTO }), true).review, undefined, "work a person started is theirs");
   });
 
   test("re-running next() on its own wait changes nothing", () => {

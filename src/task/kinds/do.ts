@@ -111,10 +111,10 @@ export type DoPrepared = { task: Task } | { end: RunEnd };
 
 /**
  * Prepares a do task for its run. Anything but an autorepin runs as it is. An autorepin reads its pin from GitHub: ready, the
- * task runs with the exact instruction; ended, or `off`, it replies why nothing is repinned. While the mirror has the upstream
- * pull request open the task is not claimed (queuedHold, wait `item`), so a run that finds no pin yet is one the mirror cannot
- * see: a merge not yet on the `via` branch, or a mirror behind GitHub. It replies with the reason, so the maintainer knows the
- * autorepin did nothing. A GitHub read that fails throws its InfraError.
+ * task runs with the exact instruction; ended, or `off`, it replies why nothing is repinned. While the upstream pull request
+ * is open, or GitHub has no pin for it yet (not merged, or not yet on the `via` branch), the task is not claimed (facts
+ * repinWaits, queuedHold wait `item`), so a run that still finds no pin raced GitHub. It replies with the reason, so the
+ * maintainer knows the autorepin did nothing. A GitHub read that fails throws its InfraError.
  */
 export async function prepareDo(db: Db, task: Task, deps: RepinDeps = repinDeps): Promise<DoPrepared> {
   if (task.kind !== "do" || task.trigger.preset !== "autorepin") return { task };

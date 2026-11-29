@@ -65,7 +65,7 @@ test("fork runs after a delta review accepted the author's change to .github/ wa
     github: { state: "open", draft: false, head: "b", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: true, maintainerCanModify: true },
     redMain: null, ci,
     review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: false, lastReviewTaskId: 3, recommendation: null },
-    merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
+    merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
   };
   const n = next(f);
   assert.equal(n.type, "wait");

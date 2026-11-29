@@ -120,8 +120,8 @@ export function nextPr(f: PrFacts): Next {
   const ci = f.ci;
   // 14
   if (ci.forkRunsAwaiting) {
-    if (ci.forkApprovalRefused) return githubWait(f, { what: "refused", reason: ci.forkApprovalRefused.reason }, "GitHub refused the fork-run approval at this head");
-    if (ci.touchesWorkflows) return githubWait(f, { what: "refused", reason: "Commits change workflow files: a person approves the fork runs on GitHub" }, "Fork runs wait; commits touch .github/");
+    if (ci.forkApprovalRefused) return githubWait(f, { what: "refused", subject: "fork-runs", reason: ci.forkApprovalRefused.reason }, "GitHub refused the fork-run approval at this head");
+    if (ci.touchesWorkflows) return githubWait(f, { what: "refused", subject: "fork-runs", reason: "Commits change workflow files: a person approves the fork runs on GitHub" }, "Fork runs wait; commits touch .github/");
     const approve: Effect = { item: f.item, as: runsAs(f.row), key: `approve-runs:${itemId(f.item)}:${head}`, kind: "approve-runs", head };
     return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
   }
@@ -144,11 +144,18 @@ export function nextPr(f: PrFacts): Next {
       return start(f, "ci-fix", null, { failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id), ...(f.redMain ? { redMain: true as const } : {}) }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
     }
   }
+  // 18a. The PR's own CI passes, but it failed alone in a batch on the default branch at this head: the batch's failures are
+  // its to fix, never another batch (a new head clears it).
+  const alone = f.merge.failedAlone;
+  if (alone && !f.merge.batch) {
+    const checks = [...new Set(alone.failing.flatMap((t) => (t.check ? [t.check] : [])))];
+    return start(f, "ci-fix", null, { failingChecks: checks, failingTests: alone.failing.map((t) => t.id), ...(f.redMain ? { redMain: true as const } : {}) }, `Failed alone in merge batch ${alone.batch}`);
+  }
   // CI is green, or red with no new failures. A rule only a person can satisfy refuses a batched merge as well as a direct
   // one, so check 22 and the approver's access come before the queue.
   const as = runsAs(f.row);
   if (as && !f.merge.approverCanWrite) {
-    return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: false }]), why: "The approver lost write access" };
+    return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: "The approver lost write access" };
   }
   if (gh.base !== gh.defaultBranch) {
     return { type: "ask", ask: cannotAsk(f, "base-not-default", `The PR targets ${gh.base}, not the default branch ${gh.defaultBranch}. AutoCraft merges only into the default branch: change the base on GitHub.`, []), why: "The base is not the default branch" };
@@ -166,7 +173,7 @@ export function nextPr(f: PrFacts): Next {
   }
   // 20
   const refused = f.merge.refused;
-  if (refused && !refused.missingToken) return githubWait(f, { what: "refused", reason: refused.reason }, `GitHub refused the merge: ${refused.reason}`);
+  if (refused && !refused.missingToken) return githubWait(f, { what: "refused", subject: "merge", reason: refused.reason }, `GitHub refused the merge: ${refused.reason}`);
   if (f.merge.mergeable !== "mergeable") return githubWait(f, { what: "mergeable" }, "GitHub does not yet say mergeable");
   // 21
   if (as && (!f.merge.approverToken || refused?.missingToken)) {
@@ -204,7 +211,7 @@ export function nextIssue(f: IssueFacts): Next {
   // good the item waits on GitHub with the reason and sends nothing again; it ends when the issue is closed.
   if (pr.state === "merged") {
     const refused = f.closeRefused;
-    if (refused) return githubWait(f, { what: "refused", reason: refused.reason }, `GitHub refused to close the issue after #${pr.number} merged`);
+    if (refused) return githubWait(f, { what: "refused", subject: "close", reason: refused.reason }, `GitHub refused to close the issue after #${pr.number} merged`);
     const close: Effect = { item: f.item, as: runsAs(f.row), key: implementedCloseKey(f.item, pr.number), kind: "close", reason: "completed", comment: `Implemented in #${pr.number}.` };
     return wait(githubHold(f, { what: "mirror", reason: `Closing after #${pr.number} merged` }), [close], `Implementation PR #${pr.number} merged`);
   }
@@ -273,9 +280,9 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     const ref = refs.task(task.id);
     return { kind: "backoff", ref, since: since(f, "backoff", ref), until: task.notBefore, detail: { taskId: task.id, infraFailures: task.infraFailures, layer: tries?.lastLayer } };
   }
-  // item: an autorepin whose upstream pull request is still open waits until it merges or closes (design 7.1).
+  // item: an autorepin waits on its upstream pull request until it merges or closes, and with `via` until the merge is on that branch (design 7.1).
   const upstream = repinUpstream(task, f);
-  if (upstream?.state === "open") {
+  if (upstream?.waits) {
     const ref = itemId(upstream.item);
     return { kind: "item", ref, since: since(f, "item", ref), detail: { item: upstream.item, why: "upstream-pr" } };
   }
@@ -362,7 +369,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
 function triggerHolds(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
   switch (kind) {
-    case "ci-fix": return f.ci.state === "red";
+    case "ci-fix": return f.ci.state === "red" || f.merge.failedAlone !== null;
     case "conflict":
     case "update": return f.merge.mergeable === "conflicting";
     case "fix": return f.row.parts.some((p) => p.state === "planned");
@@ -437,20 +444,30 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
   const key = triesKey({ kind });
   const t = key ? f.tries[key] : undefined;
   if (t && workTries(t) >= WORK_TRIES_MAX) {
-    const taskId = t.lastTaskId ?? 0;
-    return {
-      type: "ask",
-      ask: {
-        kind: "failed-twice",
-        text: `${kind}${scope ? ` (${scope})` : ""} failed twice at ${short(head)}. Try again, or give instructions?`,
-        recommendation: [],
-        options: [{ label: "Try again", commands: [] }, { label: "Hold", commands: [{ word: "hold" }] }],
-        cause: { kind: "failed-twice", head, task: kind, taskId },
-      },
-      why: `${why}; two tries failed at this head`,
-    };
+    return { type: "ask", ask: failedTwiceAsk({ kind, scope, instruction: null, trigger, headAtStart: head }, t.lastTaskId ?? 0), why: `${why}; two tries failed at this head` };
   }
   return startSpec(f, { item: f.item, kind, scope, pushes: pushesOf(kind, scope), instruction: null, trigger, requestedBy: null, headAtStart: head }, why);
+}
+
+const KIND_WORDS: Record<TaskKind, string> = {
+  review: "Review", fix: "Fix", "ci-fix": "CI fix", conflict: "Conflict fix", update: "Update from the default branch", implement: "Implementation", do: "The requested change",
+};
+
+/**
+ * The failed-twice question (design 3.5), asked by next() before a third try and by the reducer when a task's second try
+ * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again.
+ */
+export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string): Ask {
+  const again: Command[] = task.kind === "do" && task.instruction ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }] : [];
+  const what = `${KIND_WORDS[task.kind]}${task.kind === "review" && task.scope ? ` (${task.scope})` : ""}`;
+  const checks = task.trigger.failingChecks;
+  return {
+    kind: "failed-twice",
+    text: `${what} failed twice at ${task.headAtStart ? short(task.headAtStart) : "the head"}${why ? `: ${why}` : ""}. Try again, or answer with instructions?`,
+    recommendation: again,
+    options: [{ label: "Try again", commands: again }, { label: "Hold", commands: [{ word: "hold" }] }],
+    cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}) },
+  };
 }
 
 function headOf(f: Facts): string | null {
