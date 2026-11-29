@@ -9,7 +9,7 @@ import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
-import { headAccepted, loadFacts, readPins } from "./facts.ts";
+import { fetchFreshness, headAccepted, loadFacts, prefetchFreshness, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
 import { applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
@@ -58,6 +58,10 @@ export type ReduceDeps = {
   releaseFailedBatch: typeof releaseFailedBatch;
   /** An item's autorepin pins from GitHub, for the registered poll; called outside the transaction. */
   readPins: typeof readPins;
+  /** Freshness read from git into the loader's cache, before the transaction; called outside it. */
+  prefetchFreshness: typeof prefetchFreshness;
+  /** Freshness answers the transaction missed, read after its commit; called outside it. */
+  fetchFreshness: typeof fetchFreshness;
 };
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
@@ -74,7 +78,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   loadFacts, headAccepted, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
-  releaseFailedBatch, readPins,
+  releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness,
 };
 
 const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
@@ -120,6 +124,9 @@ export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "rec
 // ---- the pure part --------------------------------------------------------------------------------------------------------
 
 const LIVE: TaskState[] = ["queued", "running"];
+
+/** Events whose step can set the merge goal, so freshness is read before it whatever the row's goal. */
+const MAY_MERGE: readonly EventKind[] = ["command", "answer", "auto-eligible"];
 
 type TaskMove = { id: number; from: TaskState[]; patch: Parameters<typeof taskData.moveTask>[3] };
 
@@ -513,9 +520,17 @@ function viaOf(event: ItemEvent | null): Via | null {
  * write the state, the event line and the effects, all in one write transaction (I2, I9). A state change sends
  * `item-moved` for the items that wait on this one, after the commit.
  */
-async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>): Promise<Reduced> {
-  const factsDeps = pins?.size ? { pins } : undefined;
+async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
+  // Freshness reads git: before the transaction here, or, inside a caller's transaction (the migration), by that caller.
+  const tried = db.inTransaction() ? [] : await d.prefetchFreshness(db, item, { mayMerge: event !== null && MAY_MERGE.includes(event.kind) });
+  const missed: FreshWant[] = [];
+  const factsDeps = { ...(pins?.size ? { pins } : {}), freshMissed: (w: FreshWant) => { missed.push(w); } };
   return await db.write(async () => {
+    // After the commit, outside the transaction: an answer the facts missed is read, and once it lands the item is reduced again.
+    db.afterCommit(async () => {
+      if (!missed.length || !(await d.fetchFreshness(missed, tried))) return;
+      if (again) await step(db, item, at, null, "checks-changed", d, undefined, false);
+    });
     const key = event ? eventKeyOf(event) : null;
     let row = await d.lockItemRow(db, item);
     let created = false;
