@@ -9,7 +9,7 @@ import type { Command } from "../commands/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { loadFacts } from "./facts.ts";
+import { headAccepted, loadFacts } from "./facts.ts";
 import { next } from "./next.ts";
 import { applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
@@ -41,6 +41,8 @@ export type ReduceDeps = {
   /** The mirror's kind of an item the core has no row for yet; null when the mirror does not have it. */
   itemKindOf: (db: Db, item: ItemKey) => Promise<ItemKind | null>;
   loadFacts: typeof loadFacts;
+  /** Whether a head is the row's accepted head or reached from it by AutoCraft's own pushes (I8). */
+  headAccepted: typeof headAccepted;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -65,7 +67,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine,
   insertTask: taskData.insertTask, loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, headAccepted, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
 };
@@ -134,7 +136,14 @@ export type Intent = {
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
-export type ApplyCtx = { facts: Facts | null; task?: Task | null; end?: RunEnd | null; fns?: PureFns };
+export type ApplyCtx = {
+  facts: Facts | null;
+  task?: Task | null;
+  end?: RunEnd | null;
+  /** For a run's end: the task's start head was accepted (I8). Absent: only when it is the row's accepted head itself. */
+  startAccepted?: boolean;
+  fns?: PureFns;
+};
 
 /** The pure functions of other modules applyIntent calls (the real ones unless a test passes its own). */
 type PureFns = Pick<ReduceDeps, "applyCommands" | "retryRule">;
@@ -172,9 +181,18 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       clearable();
       break;
     }
-    case "checks-changed": case "mergeable-changed": case "review-submitted":
+    case "checks-changed":
       clearable();
       break;
+    case "mergeable-changed": case "review-submitted": {
+      clearable();
+      // A refusal only a person can clear (a required human review) goes when a reviewer approves or GitHub's mergeability
+      // changes (design 6.2): next() offers the merge again, and the mechanics refuse once more if the rule still holds.
+      const r = row.mergeRefused;
+      const approval = event.kind === "mergeable-changed" || event.state.toUpperCase() === "APPROVED";
+      if (r && !r.canClear && !r.missingToken && approval) row.mergeRefused = null;
+      break;
+    }
     case "comment":
       if (row.authorAsk && event.author === author && event.at > row.authorAsk.at) row.authorAsk = null;
       break;
@@ -189,12 +207,17 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       Object.assign(row, { goal: null, fullReview: false, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, triesSince: event.at });
       it.cancel = "all";
       break;
-    case "auto-eligible":
-      if (row.state === "idle" && row.goal === null && row.parked === null) {
+    case "auto-eligible": {
+      // The automatic rule takes up only a PR some runner opted in for the repo can review now; otherwise it stays idle
+      // (design 2.4, 10.4). Its head is the one the rule judged, so check 11's final review covers it, not a delta review.
+      const head = headOf(f);
+      const optedIn = f?.runner.review?.ready === true;
+      if (row.kind === "pr" && head !== null && optedIn && row.state === "idle" && row.goal === null && row.parked === null) {
         const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
-        Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by });
+        Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: head });
       }
       break;
+    }
     case "command": {
       const applied = fns.applyCommands(row, event.commands, event.by, { question: f?.question ?? null, head: headOf(f), live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
       return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`);
@@ -210,13 +233,13 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, end, triesOf(f, task), event.at, fns);
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead));
       break;
     }
     case "run-lost": {
       const task = ctx.task;
       if (!task || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns);
+      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false);
       break;
     }
     case "merge-event": {
@@ -286,13 +309,15 @@ function failedTwiceAsk(task: Task, why: string): Ask {
   };
 }
 
-function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns): void {
+/** `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). */
+function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean): void {
   const row = it.row;
-  const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null) =>
-    it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead } });
+  const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
+    it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
   if (end.end === "infra" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
-      done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot });
+      // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
+      done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
       it.asks.push({ kind: "cannot", text: end.cannot.detail, recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
       return;
     }
@@ -304,11 +329,12 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     case "pushed": {
       const head = end.pushedHead ?? null;
       done("pushed", result, head);
-      if (head && row.kind === "pr" && task.kind !== "implement") row.acceptedHead = head;
-      if (result.fixedParts?.length) {
-        const fixed = new Set(result.fixedParts);
-        row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
-      }
+      // A push from a head nobody accepted (a person's do after an author's push) leaves the accepted head, so check 8 still
+      // reviews the author's commits. A delta review queued for them stays: it reviews up to its own start head, and this
+      // push on top of that head is reached by our own pushes.
+      if (head && row.kind === "pr" && task.kind !== "implement" && startAccepted) row.acceptedHead = head;
+      const fixed = fixedBy(task, result);
+      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
       if (result.openedPr !== undefined && row.kind === "issue") row.prNumber = result.openedPr;
       break;
     }
@@ -368,10 +394,23 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
       requeue({ infraFailures: d.infraFailures, notBefore: null });
       break;
     case "failed-twice":
-      it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: work ? (end.result ?? { summary: end.why }) : { summary: end.error } } });
+      // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
+      it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: work ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) } });
       it.asks.push(failedTwiceAsk(task, d.why));
       break;
   }
+}
+
+/**
+ * The parts a push marks fixed. A fix task's push passed the push check against its trigger's parts, so those count; the
+ * report's `fixedParts` only narrows them (its claims about the diff count for nothing, design 3.1). Other kinds: the report's.
+ */
+function fixedBy(task: Task, result: TaskResult): Set<number> {
+  const claimed = result.fixedParts ?? [];
+  const scope = task.kind === "fix" ? task.trigger.parts ?? [] : [];
+  if (!scope.length) return new Set(claimed);
+  const narrowed = scope.filter((n) => claimed.includes(n));
+  return new Set(narrowed.length ? narrowed : scope);
 }
 
 /** A review's findings become numbered parts: blocking ones of an item approved for merge are planned, the rest listed. */
@@ -462,7 +501,11 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     let end: RunEnd | null = null;
     if (event?.kind === "run-ended" || event?.kind === "run-lost") task = await d.loadTask(db, event.taskId);
     if (event?.kind === "run-ended") end = (await d.loadRun(db, event.runId))?.end ?? null;
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, fns: d }) : blank(original);
+    let startAccepted: boolean | undefined;
+    if (task?.headAtStart && end?.end === "outcome" && end.outcome === "pushed" && original.kind === "pr") {
+      startAccepted = task.headAtStart === original.acceptedHead || (await d.headAccepted(db, original, task.headAtStart));
+    }
+    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, fns: d }) : blank(original);
     let wrote = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
@@ -492,13 +535,14 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     let version = original.version;
     let stored = original;
     if (!sameRow(row1, original)) {
-      stored = { ...row1, updatedAt: at };
+      stored = { ...provisional(row1), updatedAt: at };
       await writeRow(db, d, stored, version);
       version++;
       wrote = true;
     }
     const facts1 = wrote ? await d.loadFacts(db, item, at) : facts0;
-    const facts: Facts = facts1 ?? { ...facts0, row: row1 };
+    // next() reads the event's row: the stored row's state and wait may be provisional.
+    const facts: Facts = facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 };
 
     // 3. next().
     let n = d.next(facts);
@@ -608,6 +652,16 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
   });
+}
+
+/**
+ * The row as written before next() runs: the event's intent with a state the table's checks accept (a goal on an idle row,
+ * a hold on an open one, a resumed parked row). Only this transaction sees it; the step's final write sets the real state.
+ */
+function provisional(row: ItemRow): ItemRow {
+  if (row.parked) return { ...row, state: "parked", wait: null, mergeQueued: null };
+  const fits = row.state !== "parked" && !(row.state === "idle" && row.goal !== null) && (row.mergeQueued === null || row.state === "waiting" || row.state === "working");
+  return fits ? row : { ...row, state: "working", wait: null };
 }
 
 async function writeRow(db: Db, d: ReduceDeps, row: ItemRow, version: number): Promise<void> {

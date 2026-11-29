@@ -1,13 +1,18 @@
 // The reducer (design 2.6): an event applied twice changes nothing, and a re-check key re-runs exactly the items waiting on
-// it. The reducer runs in a real write transaction over an in-memory store passed through its seams.
+// it, over an in-memory store passed through its seams. On the real tables: a goal set on an idle row is stored, the
+// automatic rule takes up only what an opted-in runner can review, and two failures at one head ask once and stop.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId } from "../src/item/contract.ts";
 import type { Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Wait } from "../src/item/contract.ts";
 import type { Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
 import type { Effect } from "../src/effects/contract.ts";
-import { reduce, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { ownEdges, reviewFacts } from "../src/item/facts.ts";
+import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
+import { insertTask, moveTask, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { testDb } from "./test-db.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
 const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
@@ -170,4 +175,124 @@ test("a re-check key re-runs exactly the items waiting on it", async () => {
   } finally {
     await db.close();
   }
+});
+
+// ---- on the real tables -------------------------------------------------------------------------------------------------
+
+/**
+ * Facts read from the real item, task and question tables; GitHub, CI and resources are fixed: an open PR at h1 with green,
+ * fresh CI, and a runner opted in for the repo when `optedIn`. The real next(), retry rule and questions run on them.
+ */
+function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun> }): Partial<ReduceDeps> {
+  const route = { first: null, ready: o.optedIn, ...(o.optedIn ? {} : { why: "not-opted-in" as const }) };
+  return {
+    itemKindOf: async () => "pr",
+    loadRun: async (_db, id) => structuredClone(o.runs.get(id) ?? null),
+    emit: async () => {},
+    loadFacts: async (db, item, now) => {
+      const row = await loadItemRow(db, item);
+      if (!row) return null;
+      const head = "h1";
+      const tasks = await tasksOf(db, item);
+      const live = tasks.filter((t) => t.state === "queued" || t.state === "running");
+      const pushing = live.find((t) => t.pushes);
+      return {
+        kind: "pr", item, row, now, question: await openQuestion(db, item),
+        live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })) },
+        tries: await triesAt(db, item, head, row.triesSince),
+        runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {},
+        pods: { workspace: true, build: true }, paused: {}, infra: {},
+        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        redMain: null,
+        ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+        review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
+        merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
+      } satisfies Facts;
+    },
+  };
+}
+
+test("a goal set on an idle row is stored, and the automatic rule needs an opted-in runner", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const runs = new Map<number, TaskRun>();
+    const merge: ItemEvent = { item: key(1), at: at(1), key: "comment:m1", kind: "command", by: { login: "mira", at: at(1), via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" };
+    const r = await reduceItem(db, merge, realDeps({ optedIn: true, runs }));
+    assert.notEqual(r.after, "idle");
+    assert.equal((await loadItemRow(db, key(1)))?.goal, "merge");
+
+    const auto = (n: number): ItemEvent => ({ item: key(n), at: at(2), key: "auto:1", kind: "auto-eligible" });
+    const none = await reduceItem(db, auto(2), realDeps({ optedIn: false, runs }));
+    assert.equal(none.after, "idle", "with no opted-in runner the item stays idle");
+    assert.equal((await loadItemRow(db, key(2)))?.goal, null);
+    assert.deepEqual(await tasksOf(db, key(2)), []);
+
+    const taken = await reduceItem(db, auto(3), realDeps({ optedIn: true, runs }));
+    assert.notEqual(taken.after, "idle");
+    const row = await loadItemRow(db, key(3));
+    assert.equal(row?.goal, "merge");
+    assert.equal(row?.acceptedHead, "h1", "the rule accepts the head it judged");
+    assert.deepEqual((await tasksOf(db, key(3))).map((t) => `${t.kind}:${t.scope}`), ["review:final"], "the head gets the final review, not a delta review");
+  } finally {
+    await db.close();
+  }
+});
+
+test("two failed tries at one head ask once, and nothing more starts", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const runs = new Map<number, TaskRun>();
+    const deps = realDeps({ optedIn: true, runs });
+    const by = { login: "mira", at: T0, via: "github" as const };
+    // Approved for merge at h1, a final review covers it, and part 1 is planned: next() starts a fix.
+    await reduceItem(db, { item: key(1), at: T0, key: "comment:m1", kind: "command", by, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
+    const review = await insertTask(db, { item: key(1), kind: "review", scope: "final", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(1));
+    for (const t of await tasksOf(db, key(1))) if (t.id !== review.id) await moveTask(db, t.id, ["queued", "running"], { state: "cancelled", at: at(1) });
+    await moveTask(db, review.id, ["queued"], { state: "done", at: at(1), outcome: "replied", result: { summary: "fine" } });
+    const row = (await loadItemRow(db, key(1)))!;
+    const part = { n: 1, title: "Handle the empty list", source: "review" as const, blocking: true, state: "planned" as const };
+    await writeItemRow(db, { ...row, parts: [part], updatedAt: at(1) }, row.version);
+    await recheckItem(db, key(1), at(2), "recheck", { deps });
+    const fix = (await tasksOf(db, key(1))).find((t) => t.kind === "fix");
+    assert.ok(fix, "a fix starts for the planned part");
+
+    const fail = async (runId: number, min: number) => {
+      runs.set(runId, { id: runId, taskId: fix.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(min), endedAt: at(min), end: { end: "outcome", outcome: "failed", why: "the gate refused" }, gate: [], turns: 1, cost: 0, transcript: null });
+      return await reduceItem(db, { item: key(1), at: at(min), kind: "run-ended", taskId: fix.id, runId }, deps);
+    };
+    assert.notEqual((await fail(901, 3)).after, "asking", "the first failure tries again");
+    assert.equal((await fail(902, 4)).after, "asking");
+    const q = await openQuestion(db, key(1));
+    assert.equal(q?.kind, "failed-twice");
+
+    for (const min of [5, 6]) assert.equal((await recheckItem(db, key(1), at(min), "sweep", { deps })).after, "asking");
+    assert.equal((await tasksOf(db, key(1))).filter((t) => t.kind === "fix").length, 1, "no new fix task starts");
+    assert.equal((await questionsOf(db, key(1))).length, 1, "the question is not withdrawn and asked again");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a run's end and a review move only what they prove", () => {
+  const head = "h3";
+  const task = (kind: Task["kind"], trigger: Task["trigger"]): Task => ({
+    id: 7, item: key(1), kind, scope: null, pushes: true, instruction: kind === "do" ? "rename it" : null, trigger, requestedBy: null, headAtStart: "h2",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const pushed = { end: "outcome" as const, outcome: "pushed" as const, result: { summary: "done" }, pushedHead: head };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 7, runId: 1 };
+  const part = { n: 1, title: "Handle the empty list", source: "review" as const, blocking: true, state: "planned" as const };
+  const base = rowOf(1, { state: "working", goal: "merge", acceptedHead: "h1", parts: [part] });
+
+  // A person's do from a head the author pushed after the accepted one leaves the author's commits to check 8.
+  assert.equal(applyIntent(base, ended, { facts: null, task: task("do", {}), end: pushed, startAccepted: false }).row.acceptedHead, "h1");
+  assert.equal(applyIntent(base, ended, { facts: null, task: task("do", {}), end: pushed, startAccepted: true }).row.acceptedHead, head);
+  // A fix's push fixes its parts even when its report lists none.
+  assert.equal(applyIntent(base, ended, { facts: null, task: task("fix", { parts: [1] }), end: pushed, startAccepted: true }).row.parts[0]?.state, "fixed");
+
+  // A refusal only a person can clear goes with their approval, not with a comment review.
+  const refused = rowOf(1, { state: "asking", goal: "merge", mergeRefused: { head: "h1", at: T0, reason: "review required", canClear: false, missingToken: false } });
+  const review = (state: string): ItemEvent => ({ item: key(1), at: at(1), key: `review:${state}`, kind: "review-submitted", reviewer: "zoe", state });
+  assert.equal(applyIntent(refused, review("COMMENTED"), { facts: null }).row.mergeRefused?.reason, "review required");
+  assert.equal(applyIntent(refused, review("APPROVED"), { facts: null }).row.mergeRefused, null);
 });
