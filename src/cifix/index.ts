@@ -17,7 +17,8 @@ import { askClaude, POOL_MAX, pool, type WorkspaceAsk } from "../classify/run.ts
 import { isHalt, poolRoom, takersCut } from "../agents/call.ts";
 import { pushesAreUnsettled } from "../fixup/unsettled.ts";
 import { audit } from "../dash/audit.ts";
-import { finishInfraRerun, finishPatch, loadPatchFacts, recordPushing, startInfraRerun, storePatch } from "../data/changes/index.ts";
+import { finishInfraRerun, finishPatch, loadPatchFacts, recordPushing, retryOutcome, startInfraRerun, storePatch } from "../data/changes/index.ts";
+import { infraOf, transientError } from "../fixup/push-error.ts";
 import { loadTaskStates } from "../data/build/index.ts";
 import { loadArtifactFiles } from "../data/build/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
@@ -54,7 +55,7 @@ import { formattingOnly, guardPatch, TEST_PATH } from "./guard.ts";
 import { ownFailure } from "../mainci/no-new.ts";
 import { ASK_TOO_LARGE_REASON, askCiText, askText, commentText, commitMessage } from "./template.ts";
 import { formatDiffPaths, matchPrFiles, triage, unrelatedTests, type Triage } from "./triage.ts";
-import { CIFIX_ASK_REASON, CIFIX_INFRA_AGAIN_REASON, CIFIX_INFRA_RERUNS } from "../core/rules.ts";
+import { CIFIX_ASK_REASON, CIFIX_INFRA_AGAIN_REASON, CIFIX_INFRA_RERUNS, type InfraKind } from "../core/rules.ts";
 import { CheckTool, applyCheck, refusal } from "../checktool/index.ts";
 import { foldFormat, queueLintFor, readLint } from "../prepush/index.ts";
 import { findingsWord, lintVerdict, testsNoteOf } from "../prepush/tests.ts";
@@ -415,6 +416,22 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
   }
   const d = deps ?? defaultDeps();
   const rec = new Recorder(db, at);
+  /**
+   * A CI fix that failed for a reason of AutoCraft's own or the infrastructure's: no try, a `retry` row; it runs again after its backoff
+   * (retryWaitOf). Once the retries at the head are spent (retriesSpent) the failure is a failed try, unless it is the infrastructure's
+   * (`infra`): then the head holds, asking nobody, until a workspace gets ready or INFRA_HOLD_MS pass.
+   */
+  const retryFix = async (c: CifixCandidate, raw: string, infra: InfraKind | null): Promise<void> => {
+    const ref = refOf(c);
+    const rows = ((await loadPatchFacts(db, [{ repo, number: c.number }])).get(ref)?.cifixes ?? []).map((r) => ({ ...r, fromHead: r.head }));
+    const out = retryOutcome(rows, c.head, Date.parse(at()), raw, infra);
+    const reason = scrubReason(out.reason, d.root);
+    await rec.set(c, "code", out.state, reason);
+    const what = out.state === "failed" ? "failed" : out.held ? "held on the infrastructure" : "tried again later";
+    if (out.state === "failed") summary.failed.push({ ref, reason });
+    else summary.waiting.push({ ref, reason: `${what}: ${reason}` });
+    log(`  ${ref}: ${what}: ${reason}`);
+  };
   const dropped = await rec.dropUnlisted(repo, sel.listed);
   const gw: Writer = { db, login: ACTOR, ...d.lane };
   const git = new Git(d.exec, d.root, repo);
@@ -722,8 +739,11 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     log(`  ${ref}: fix session ${out.session.id}: ${out.turns.length} turns, ${out.kind}`);
     switch (out.kind) {
       case "wait": return wait(out.reason);
-      case "ended":
-      case "failed": return await fail("failed", out.reason);
+      case "ended": return await fail("failed", out.reason);
+      case "failed":
+        if (!out.startFailed && !out.transient) return await fail("failed", out.reason);
+        await retryFix(c, `fix session: ${out.reason}`, out.infra ?? null);
+        return "done";
       case "report": return await fail("failed", out.report.status === "blocked" ? `blocked: ${out.report.blocked_reason ?? out.report.summary}` : "no cause it can fix");
       case "empty": return await fail("failed", "the session reported a fix and changed nothing");
       case "refused": return await fail("refused", out.problems.join("; "));
@@ -913,10 +933,14 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     } catch (e) {
       if (isHalt(e)) throw e;
       if (sessions) { handle(); stepEnded = true; }
-      const reason = scrubReason(oneLine(String((e as Error).message ?? e)), d.root);
-      await rec.set(c, "code", "failed", reason);
-      summary.failed.push({ ref, reason });
-      log(`  ${ref}: failed: ${reason}`);
+      const msg = oneLine(String((e as Error).message ?? e));
+      if (transientError(e)) await retryFix(c, msg, infraOf(e));
+      else {
+        const reason = scrubReason(msg, d.root);
+        await rec.set(c, "code", "failed", reason);
+        summary.failed.push({ ref, reason });
+        log(`  ${ref}: failed: ${reason}`);
+      }
     }
     if (stepEnded) await endStep(c);
   };
@@ -995,9 +1019,13 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
     try { left = await collectLint(c); }
     catch (e) {
       if (isHalt(e)) { left = "wait"; throw e; }
-      const reason = scrubReason(oneLine(String((e as Error).message ?? e)), d.root);
-      await rec.set(c, "code", "failed", reason);
-      summary.failed.push({ ref: refOf(c), reason });
+      const msg = oneLine(String((e as Error).message ?? e));
+      if (transientError(e)) await retryFix(c, msg, infraOf(e));
+      else {
+        const reason = scrubReason(msg, d.root);
+        await rec.set(c, "code", "failed", reason);
+        summary.failed.push({ ref: refOf(c), reason });
+      }
     } finally {
       // With fix sessions a PR counts as handled once its lint result was acted on; a wait leaves it for a later job.
       if (sessions && (left === "pending" || left === "done")) params.onHandled?.(++handled);

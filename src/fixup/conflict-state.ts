@@ -6,7 +6,7 @@ import type { Db } from "../db/index.ts";
 /** Base branch names the merge accepts as a fetch ref. */
 export { BASE_NAME };
 
-export const CONFLICT_STATES = ["pushing", "merged", "failed", "refused", "rejected", "asked", "comment-failed", "comment-unsent", "linting", "skipped", "cannot-push", "push-denied", "superseded"] as const;
+export const CONFLICT_STATES = ["pushing", "merged", "failed", "refused", "rejected", "asked", "comment-failed", "comment-unsent", "linting", "skipped", "cannot-push", "push-denied", "superseded", "retry", "released"] as const;
 export type ConflictState = (typeof CONFLICT_STATES)[number];
 
 export type ConflictCandidate = {

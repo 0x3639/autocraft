@@ -8,6 +8,7 @@ import { addStageEvents } from "../planner/index.ts";
 import type { StageEventRow } from "../planner/types.ts";
 import type { CifixRerunRow, FixupSource, PatchKind, SessionClear } from "./types.ts";
 
+import { INFRA_STOP, infraStopped, RELEASED_STATE, RETRY_STATE } from "../../core/rules.ts";
 type Key = { repo: string; number: number };
 type Table = "fixups" | "ci_fixes" | "conflict_merges";
 const TABLE: Record<PatchKind, Table> = { fixup: "fixups", cifix: "ci_fixes", conflict: "conflict_merges" };
@@ -107,7 +108,8 @@ export async function finishPatch(db: Db, o: Key & { kind: PatchKind; head: stri
       const changed = o.storedId !== undefined ? await updateById(db, "fixups", o.storedId, set) : await updateOpenFixup(db, o, source, set);
       if (changed === 0) await insert(db, "fixups", { repo: o.repo, number: o.number, from_head: o.head, to_head: toHead, state: o.state, reason: o.reason, files, attempt, created_at: at, source: sourceCol(o.source), operator_fix: o.operatorFix ?? null });
     } else if (o.kind === "cifix") {
-      const insertOnly = o.state === "comment-unsent" || o.state === "formatting";
+      // A retry leaves a stored patch stored (its `linting` row stays), as retryPatch does for the other steps.
+      const insertOnly = o.state === "comment-unsent" || o.state === "formatting" || o.state === "retry";
       const set = { state: o.state, reason: o.reason, files, to_head: toHead };
       const changed = insertOnly ? 0 : o.storedId !== undefined ? await updateById(db, "ci_fixes", o.storedId, set)
         : await updateNewestOpen(db, "ci_fixes", { repo: o.repo, number: o.number, head: o.head }, ["formatting", "pushing", "linting"], set);
@@ -257,18 +259,59 @@ export async function clearSessions(db: Db, rows: SessionClear[]): Promise<numbe
 
 /**
  * Supersedes the fix-up and conflict rows in hold state `state` whose reason starts with `reason` on the repos `which` keeps, so the step runs
- * again once what held them may have changed (the GitHub App's permissions, the fix sessions switch). Returns the rows changed.
+ * again once what held them may have changed (the GitHub App's permissions, the fix sessions switch, a workspace that got ready). Returns
+ * the rows changed.
  */
-export async function clearHolds(db: Db, state: "push-denied" | "too-large" | "skipped", reason: string, which: (repo: string) => boolean): Promise<number> {
+export async function clearHolds(db: Db, state: "push-denied" | "too-large" | "skipped" | "retry", reason: string, which: (repo: string) => boolean, o: { /** The state the rows take (default superseded). */ to?: "superseded" | "released"; /** Only rows made before this (ISO). */ before?: string; /** Only rows of these repos (filtered in SQL). */ repos?: readonly string[] } = {}): Promise<number> {
   const q = queryDb(db);
   return await db.write(async () => {
     let n = 0;
-    for (const table of ["fixups", "conflict_merges"] as const) {
-      const rows = (await q.all((q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "repo", "reason"]).where("state", "=", state)) as { id: number; repo: string; reason: string | null }[])
+    for (const table of ["fixups", "conflict_merges", "ci_fixes"] as const) {
+      const rows = (await q.all((q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "repo", "reason"]).where("state", "=", state).where("reason", "like", `${reason}%`)
+        .$if(o.before !== undefined, (b: any) => b.where("created_at", "<", o.before)).$if(o.repos !== undefined, (b: any) => b.where("repo", "in", o.repos!.length ? o.repos : [""]))) as { id: number; repo: string; reason: string | null }[])
         .filter((r) => (r.reason ?? "").startsWith(reason) && which(r.repo));
       for (const part of kx.chunks(rows.map((r) => r.id)))
-        n += Number((await q.run((q.k as any).updateTable(table).set({ state: "superseded" }).where(kx.inList(db, kx.rowid(table), part, "bigint")))).changes);
+        n += Number((await q.run((q.k as any).updateTable(table).set({ state: o.to ?? "superseded" }).where(kx.inList(db, kx.rowid(table), part, "bigint")))).changes);
     }
     return n;
   });
+}
+
+/**
+ * Releases the infrastructure stops (INFRA_STOP) of the fix-ups, conflict merges and CI fixes, of one item or of all: each step runs once
+ * more, and stops again at its next infrastructure failure there. On each runner start (a deploy) and on a person's go-on command.
+ */
+export async function releaseInfraStops(db: Db, item?: Key): Promise<number> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    let n = 0;
+    for (const table of ["fixups", "conflict_merges", "ci_fixes"] as const) {
+      let sel = (q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "reason"]).where("state", "=", RETRY_STATE).where("reason", "like", `${INFRA_STOP} %`);
+      if (item) sel = sel.where("repo", "=", item.repo).where("number", "=", item.number);
+      const ids = ((await q.all(sel)) as { id: number; reason: string | null }[]).filter((r) => infraStopped(r.reason)).map((r) => r.id);
+      for (const part of kx.chunks(ids)) n += Number((await q.run((q.k as any).updateTable(table).set({ state: RELEASED_STATE }).where(kx.inList(db, kx.rowid(table), part, "bigint")))).changes);
+    }
+    return n;
+  });
+}
+
+/**
+ * The infrastructure stops that stand: a `retry` row with an INFRA_STOP reason that is the newest live row of its step at its head.
+ * The caller keeps those at the item's current head. 2 statements per table.
+ */
+export async function standingInfraStops(db: Db): Promise<{ repo: string; number: number; head: string; reason: string; at: string }[]> {
+  const q = queryDb(db);
+  const out: { repo: string; number: number; head: string; reason: string; at: string }[] = [];
+  for (const [table, headCol] of [["fixups", "from_head"], ["conflict_merges", "from_head"], ["ci_fixes", "head"]] as const) {
+    const stops = (await q.all((q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "repo", "number", `${headCol} as head`, "reason", "created_at"])
+      .where("state", "=", RETRY_STATE).where("reason", "like", `${INFRA_STOP} %`))) as { id: number; repo: string; number: number; head: string; reason: string; created_at: string }[];
+    if (!stops.length) continue;
+    const later = (await q.all((q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "repo", "number", `${headCol} as head`]).where("state", "<>", "superseded")
+      .where(kx.inList(db, headCol, [...new Set(stops.map((r) => r.head))], "text")))) as { id: number; repo: string; number: number; head: string }[];
+    for (const r of stops) {
+      if (!infraStopped(r.reason) || later.some((x) => x.repo === r.repo && x.number === r.number && x.head === r.head && Number(x.id) > Number(r.id))) continue;
+      out.push({ repo: r.repo, number: Number(r.number), head: r.head, reason: r.reason, at: r.created_at });
+    }
+  }
+  return out;
 }

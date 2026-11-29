@@ -1,5 +1,8 @@
 // Health checks computed from the database: one list read by the dashboard's warnings menu and by GET /healthz/checks.
 // Every check reads rows the runner, the sync and the build workers already write; none starts work or wakes the planner.
+import { standingInfraStops } from "./data/changes/index.ts";
+import { loadItems } from "./data/mirror/index.ts";
+import { itemPath } from "../web/src/lib/links.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/trace.ts";
 import { itemsListPath, itemsPath } from "../web/src/lib/links.ts";
@@ -565,7 +568,20 @@ async function freshnessCheck({ f }: CheckCtx): Promise<Check[]> {
   }) satisfies Check);
 }
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
+/** Fix-ups, conflict merges and CI fixes stopped at their item's head because the infrastructure kept failing there (INFRA_STOP): they ask no maintainer, so operators see them here. */
+async function infraStopsCheck({ db }: CheckCtx): Promise<Check[]> {
+  const stops = await standingInfraStops(db);
+  const heads = stops.length ? await loadItems(db, stops.map((s) => ({ repo: s.repo, number: s.number })), "pr") : new Map();
+  const now = stops.filter((s) => (heads.get(`${s.repo}#${s.number}`) as { head_oid?: string | null } | undefined)?.head_oid === s.head);
+  if (!now.length) return [ok("infra-stops", "/pipeline", { group: "steps" })];
+  return now.map((s) => ({
+    id: `infra-stop:${s.repo}#${s.number}`, state: "warn", group: "steps", repo: s.repo, since: s.at, to: itemPath(s.repo, s.number),
+    text: `${shownSlug(s.repo)}#${s.number}: AutoCraft stopped its work at this head: ${clip(s.reason, 200)}. A deploy or a person's go-on command runs it once more`,
+    brief: "An item's work stopped because the infrastructure kept failing",
+  }) satisfies Check);
+}
+
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, infraStopsCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

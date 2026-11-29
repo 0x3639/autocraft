@@ -13,6 +13,7 @@ import { loadImplementFacts, recordAnswers } from "../data/implement/index.ts";
 import { loadLatestIssueReview, queueIssueReviews } from "../data/issuereview/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { retryPremergeAt } from "../data/review/index.ts";
+import { releaseInfraStops } from "../data/changes/index.ts";
 import { dropSnapshotCache, setCallLevels } from "../data/runners/index.ts";
 import { addAudit } from "../data/control/index.ts";
 import { countEventsSince, dropWorkflows, loadItemRunners, releaseItemRunner, takeItemRunner, endFixupRequests, loadFixupRequests, listWorkflows, loadActions, loadLinks, loadPrWorkflows, loadWorkflowHistory, recordEvents, retryActions, sameWorkflow, saveWorkflows, startWorkflows, type CloseAs, type WorkflowAction, type WorkflowEvent, type WorkflowPatch } from "../data/workflow/index.ts";
@@ -672,6 +673,8 @@ async function carryOut(c: fx.Ctx, r: Run, wf: ItemWorkflow | null, actor: Actor
       if (issueReview) await queueIssueReviews(db, [{ workflowId: live.id, repo: live.repo, number: live.number, by, at, ...issueReview }]);
       if (r.approve) await fx.takeOver(c, on.item);
       if (r.retryPremerge && live.recHead !== null) await retryPremergeAt(db, [{ repo: on.item.repo, number: on.item.number, head: live.recHead }]);
+      // A person going on with the item releases its steps stopped on the infrastructure once.
+      if (r.goesOn || r.resume !== null || r.again !== null) await releaseInfraStops(db, { repo: on.item.repo, number: on.item.number });
       if (weighed.length) await setCallLevels(db, [...await claimLevels(db, weighed)].map(([ref, level]) => ({ ref, level })));
       await work?.write(live.id);
       if (dropOn) await dropFixParts(db, { repo: dropOn.repo, number: dropOn.number, titles: live.plan.filter((p) => r.drop.includes(p.n)).map((p) => p.title), by });

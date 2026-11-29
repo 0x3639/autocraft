@@ -158,6 +158,10 @@ const WAIT: Record<WaitCode, WaitClass | null> = {
   "fix-running": q("none", "review"), "fix-failed": ask, "conflict-contributor": author, "conflict-person": author, "update-contributor": author, "conflict-cap": q("timer", "fix"), "conflict-retry": q("timer", "fix"), "fix-retry": q("timer", "fix"),
   // GitHub refused our push for a permission the GitHub App lacks: held until the grant, whose installation webhook lets the step run again.
   "push-permission": held("instance"),
+  // Retries spent on the infrastructure: a workspace that gets ready supersedes the hold row, and it ends by itself at its time.
+  "infra-hold": q("timer", "fix"),
+  // Past the cap of infrastructure holds at the head: a named stop that asks no maintainer, released by a deploy, an operator's Try again or a new head.
+  "infra-stop": held("instance"),
   "ci-contributor": author, "ci-running": ext("ci"), "ci-fix-failed": ask, "ci-own-breakage": ask, "ci-nothing-to-fix": ask, "ask-unsent": q("timer", "fix"),
   "ask-failed": ask, lint: q("capacity", "fix"), screenshots: ask, revision: q("capacity", "implement"), "revision-failed": ask, "implement-question": ask,
   "implement-stuck": ask, "implement-off": held("step"), "implement-ended": ask, "implement-room": q("capacity", "implement"),

@@ -2,7 +2,7 @@
 // core/pass-load.ts. Each concept has one definition here.
 import { listQuietPrs } from "../data/security/index.ts";
 import { HOLD_MAX, loadOwnLogins, permKey, standing, type ActFacts, type ActIdentity, type PermKey, type Standing } from "../data/access/index.ts";
-import { loadMainFixPrs, attemptsIn, conflictAskRetryAtOf, conflictBucketOf, conflictStopOf, retryOf, cifixAt, fixupAtHead, lintOf, operatorTriesIn, premergeFixRunningIn, premergeFixUsedIn, premergeStalledIn, pushChainOf, baseMergesTo, type PushEdge } from "../data/changes/index.ts";
+import { loadMainFixPrs, attemptsIn, retryWaitOf, infraHoldAt, conflictAskRetryAtOf, conflictBucketOf, conflictStopOf, retryOf, cifixAt, fixupAtHead, lintOf, operatorTriesIn, premergeFixRunningIn, premergeFixUsedIn, premergeStalledIn, pushChainOf, baseMergesTo, type PushEdge } from "../data/changes/index.ts";
 import { withConfig, config, switchedOn } from "../data/control/index.ts";
 import { loadUnsureHeads, unsentTries } from "../data/review/index.ts";
 import { prPass } from "../data/planner/index.ts";
@@ -41,6 +41,9 @@ import { fixesToMake, followUpClaims, reviewFollowUps, verdictToAct } from "./re
 import { inStep, loadPassBase, loadPrPass, type EndWave, type PassBase, type PrPassData, type SharedDupes } from "./pass-load.ts";
 import type { AssignFacts, PassFacts, PrFacts, PrTier } from "./plan.ts";
 import type { Db } from "../db/index.ts";
+
+/** A retry wait of a fix-up as the facts hold it: under `retry`, or nothing. */
+const retryOn = (w: ReturnType<typeof retryWaitOf>): { retry?: NonNullable<ReturnType<typeof retryWaitOf>> } => (w ? { retry: w } : {});
 
 export type { PrFacts } from "./plan.ts";
 
@@ -228,7 +231,7 @@ export async function prFacts(db: Db, opts: LoadOptions & { base: PassBase; dupe
     // The timed waits the facts hold end at their own times; the refresh also covers the clock uses they do not show.
     const until = (u: { until: number } | "final" | undefined): number | undefined => (typeof u === "object" ? u.until : undefined);
     for (const f of out) {
-      const at = refresh.at(`${f.repo}#${f.number}`, f.reviewHold?.until, f.conflict?.until, until(f.fixup?.unsent), until(f.cifix?.unsent), f.cifix?.readAgainAt, f.verification?.retryAt, f.fixup?.retry?.at);
+      const at = refresh.at(`${f.repo}#${f.number}`, f.reviewHold?.until, f.conflict?.until, until(f.fixup?.unsent), until(f.cifix?.unsent), f.cifix?.readAgainAt, f.verification?.retryAt, f.fixup?.retry?.at, f.fixup?.infra?.at, f.cifix?.retry?.at, f.cifix?.infraHold?.at, f.premergeRetry?.at, f.operator?.fix?.retry?.at);
       if (at !== undefined) f.refreshAt = at;
     }
     return out;
@@ -432,7 +435,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     // A request counts only while GitHub confirmed its maker's write permission within HOLD_MAX, which ends with the clock alone.
     for (const r of operator.requests) if (r.maker_checked_at) refresh.soon(ref, Date.parse(r.maker_checked_at) + HOLD_MAX);
     base.operator = {
-      fix: !!head && operator.requests.some((r) => r.from_head === head) ? { attempts: operatorTriesIn(patch.fixups, wfFact?.since) } : null,
+      fix: !!head && operator.requests.some((r) => r.from_head === head) ? { attempts: operatorTriesIn(patch.fixups, wfFact?.since), ...retryOn(retryWaitOf(patch.fixups.filter((r) => r.source === "operator"), head, now)) } : null,
       hold: legs.some((l) => l.state !== "queued"), premerge: inCi, ...(ci === "unknown" || ci === "pending" ? { ciWait: true } : {}),
     };
   }
@@ -519,7 +522,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     // The comment asks the author to resolve it: never a bot, AutoCraft itself, or a quiet PR's author. Our own merge of the base still goes.
     const askless = authorUnaskable({ login: i.author, type: i.author_type, quiet: !!base.quiet, own: d.ownLogins }) !== null;
     const bucket = conflictBucketOf(patch.conflicts, { head: qh, pushable: base.pushable, gone: qh === head && !pushedOff, uncapped: owned !== null }, { push: pushAllowed(base, "conflict") || (!!base.operator?.fix && pushAllowed(base, "conflict", true)), comment: writesOn(base) && !askless }, now);
-    const until = bucket === "capped" ? nextUtcMidnight(now) : bucket === "ask-retry" ? conflictAskRetryAtOf(patch.conflicts, qh, now) : bucket === "retry" ? retryOf(patch.conflicts, qh, now)?.at : undefined;
+    const until = bucket === "capped" ? nextUtcMidnight(now) : bucket === "ask-retry" ? conflictAskRetryAtOf(patch.conflicts, qh, now) : bucket === "retry" ? retryOf(patch.conflicts, qh, now)?.at : bucket === "infra" ? infraHoldAt(patch.conflicts, qh, now)?.at : undefined;
     const stop = conflictStopOf(patch.conflicts, { head: qh, pushable: base.pushable }, now);
     base.conflict = { bucket, base: i.base_ref, baseOk: BASE_NAME.test(i.base_ref), ...(until !== undefined ? { until } : {}), ...(stop ? { stop } : {}) };
   };
@@ -615,6 +618,8 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
       const defectsAt = (h: string) => { const r = d.review.premerge.get(`${ref}@${h}`); return r?.findings ? stoppingDefects(findingsOf(r), approved, dropped) : null; };
       base.premergeFixUsed = premergeFixUsedIn(patch.fixups, premergeStalledIn(patch.fixups, qh, defectsAt));
       if (premergeFixRunningIn(patch.fixups, qh, pushedOff)) base.premergeFixRunning = true;
+      const again = retryWaitOf(patch.fixups.filter((r) => r.source === "premerge"), qh, now);
+      if (again) base.premergeRetry = again;
     }
   }
   base.batch = d.merge.batchStates.get(`${ref}@${qh}`) ?? null;

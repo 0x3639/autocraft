@@ -31,6 +31,7 @@ import { assertFence, FencedError, isFenced, setFence } from "../db/fence.ts";
 import { dropRetired } from "../db/retired.ts";
 import { holdsToItems } from "../db/holds-to-items.ts";
 import { resumeRetiredStops } from "../workflow/retired-stops.ts";
+import { releaseInfraStops } from "../data/changes/index.ts";
 import { reviewTooLargeAgain } from "../review/too-large.ts";
 import { switchOver } from "../db/switch-over.ts";
 import { inClusterApi } from "../build/kube-api.ts";
@@ -115,6 +116,8 @@ async function serve(): Promise<void> {
   if (gone.length) console.log(`runner: dropped ${gone.join(", ")}`);
   const held = await holdsToItems(db);
   if (held) console.log(`runner: ${held} merge holds of an earlier release became held items`);
+  const released = await releaseInfraStops(db);
+  if (released) console.log(`runner: released ${released} fix-up, conflict merge or CI fix stops on the infrastructure, to run once more`);
   const resumed = await resumeRetiredStops(db);
   if (resumed.length) console.log(`runner: resumed ${resumed.join(", ")}, stopped by an earlier release at a stop that no longer stops an approved merge`);
   const large = await reviewTooLargeAgain(db);

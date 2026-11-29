@@ -66,7 +66,8 @@ export type WorkspaceWait = {
   stuck?: true;
 };
 /** The session's workspace failed to start FIX_START_FAILURES times at the commit: the step fails. */
-export type WorkspaceFailed = { kind: "failed"; reason: string };
+/** `cluster`: the pod could not be created or started (a cluster failure), not a seeding failure that the commit causes. */
+export type WorkspaceFailed = { kind: "failed"; reason: string; cluster: boolean };
 /**
  * created: a new workspace; kept: the live one, already at the commit, tree as it was (keepTree); resumed: a parked one brought back
  * at the commit with its tree (keepTree); reseeded: a live one moved to the commit, or started anew at it; remade: a new one for one
@@ -155,7 +156,7 @@ export async function ensureWorkspace(session: FixSession, at: string, env: FixW
     if (cur?.state === "failed" && cur.base_sha === at && cur.fail_kind !== "capacity") {
       if (!await updateSession(db, session.id, { workspaceId: null }, now())) throw gone();
       env.log(`fix session ${session.id}: workspace ${cur.id} failed to start, start failure ${failures} at ${short(at)}; the step fails`);
-      return { kind: "failed", reason: `the fix session's workspace failed to start ${failures} times at ${short(at)}${cur.error ? `: ${cur.error}` : ""}` };
+      return { kind: "failed", reason: `the fix session's workspace failed to start ${failures} times at ${short(at)}${cur.error ? `: ${cur.error}` : ""}`, cluster: /^The workspace pod/.test(cur.error ?? "") };
     }
     return { ...pending(`the fix session's workspace failed to start ${failures} times at ${short(at)}; a new one starts on a new head or once a build environment is enabled or edited`), stuck: true };
   };
@@ -300,7 +301,8 @@ export async function fetchIfNeeded(env: FixWorkspaceEnv, w: WorkspaceRow, at: s
   return { state: r.isError ? "failed" : "fetched", text: r.text };
 }
 
-export type RestoreResult = { ok: true } | { ok: false; reason: string; stale: boolean };
+/** `infra`: the workspace is not ready, or the exec connection failed (ExecResult.transport). */
+export type RestoreResult = { ok: true } | { ok: false; reason: string; stale: boolean; infra?: true };
 
 /**
  * Makes a ready workspace's tree its base commit plus a stored patch (a lint follow-up after the pod was lost): the calls and apps
@@ -310,18 +312,18 @@ export type RestoreResult = { ok: true } | { ok: false; reason: string; stale: b
 export async function restorePatch(env: FixWorkspaceEnv, workspaceId: number, patch: { diff: Uint8Array | string; head: string }): Promise<RestoreResult> {
   const db = env.db;
   const w = await getWorkspace(db, workspaceId);
-  if (w?.state !== "ready" || !w.base_commit || !SHA.test(w.base_commit)) return { ok: false, stale: false, reason: `workspace ${workspaceId} is ${w?.state ?? "gone"}` };
+  if (w?.state !== "ready" || !w.base_commit || !SHA.test(w.base_commit)) return { ok: false, stale: false, reason: `workspace ${workspaceId} is ${w?.state ?? "gone"}`, infra: true };
   if (w.base_sha !== patch.head) return { ok: false, stale: true, reason: `the patch was made on ${short(patch.head)}; the workspace is at ${short(w.base_sha)}` };
   const diff = typeof patch.diff === "string" ? Buffer.from(patch.diff) : Buffer.from(patch.diff);
   // The calls and apps still running work on the tree that is about to be put back. A helper without `stop` (an older image) has
   // nothing of an earlier turn running: such a pod is never reseeded, so it holds no session of a fix step.
   const stop = await execWs(db, env.api, workspaceId, ["stop"], { tool: "seed", args: { restore: "stop" }, timeoutMs: 120_000, touch: true }, env.now);
-  if (stop.header?.kind !== "ok" && !(stop.header?.kind === "error" && stop.header.code === "usage")) return { ok: false, stale: false, reason: `the running calls could not be stopped: ${stop.error ?? describeHeader(stop.header)}` };
+  if (stop.header?.kind !== "ok" && !(stop.header?.kind === "error" && stop.header.code === "usage")) return { ok: false, stale: false, reason: `the running calls could not be stopped: ${stop.error ?? describeHeader(stop.header)}`, ...(stop.transport && { infra: true as const }) };
   const put = await execWs(db, env.api, workspaceId, ["put", RESTORE_FILE], { tool: "seed", args: { restore: "patch", bytes: diff.length }, stdin: diff, timeoutMs: 120_000, touch: true }, env.now);
-  if (put.header?.kind !== "ok") return { ok: false, stale: false, reason: `the patch could not be copied in: ${put.error ?? describeHeader(put.header)}` };
+  if (put.header?.kind !== "ok") return { ok: false, stale: false, reason: `the patch could not be copied in: ${put.error ?? describeHeader(put.header)}`, ...(put.transport && { infra: true as const }) };
   const r = await execWs(db, env.api, workspaceId, ["run", "300", "--", "sh", "-c", RESTORE_SH, "restore", w.base_commit], { tool: "seed", args: { restore: "apply" }, timeoutMs: 310_000, touch: true }, env.now);
   if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) {
-    return { ok: false, stale: false, reason: `the patch does not apply (${r.error ?? describeHeader(r.header)})${r.output.trim() ? `: ${r.output.trim().split("\n").pop()!.slice(0, 300)}` : ""}` };
+    return { ok: false, stale: false, reason: `the patch does not apply (${r.error ?? describeHeader(r.header)})${r.output.trim() ? `: ${r.output.trim().split("\n").pop()!.slice(0, 300)}` : ""}`, ...(r.transport && { infra: true as const }) };
   }
   // A checkpoint read before the restore does not hold (its compare-and-set), and a keepTree step sees the tree as whole.
   const at = new Date((env.now ?? Date.now)()).toISOString();

@@ -46,6 +46,8 @@ import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { describeHeader, execInWorkspace, execWs, getCheckpoint, getWorkspace, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
+import { clearHolds } from "../data/changes/index.ts";
+import { INFRA_RELEASE_MIN_MS, RELEASED_STATE, RETRY_STATE, WORKSPACE_HOLD } from "../core/rules.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
 export const IDLE_PARK_MS = 30 * 60_000;
@@ -741,9 +743,25 @@ async function seed(c: Ctx, id: number): Promise<void> {
     const at = new Date(c.now()).toISOString();
     if (await moveWorkspace(db, id, ["seeding"], "ready", { base_commit: commit, volume_fresh: 0, resume_tries: 0, ...(restored && { restored, restored_at: at }), ...ci }, c.now())) {
       c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}` : "ready"} (base ${commit.slice(0, 8)})`);
+      await releaseInfraHolds(c, w.repo);
     }
   } catch (e) {
     await giveUp(c, w, `Seeding failed: ${errText(e)}`);
+  }
+}
+
+/**
+ * A workspace of `repo` got ready, so workspaces work again there: the fix-ups, conflict merges and CI fixes of the repo held on a
+ * workspace failure (WORKSPACE_HOLD) at least INFRA_RELEASE_MIN_MS ago run once more; their rows keep their reasons, released. Holds
+ * on GitHub, the network or the model calls keep their own backoff.
+ */
+async function releaseInfraHolds(c: Ctx, repo: string): Promise<void> {
+  try {
+    const before = new Date(c.now() - INFRA_RELEASE_MIN_MS).toISOString();
+    const n = await clearHolds(c.d.db, RETRY_STATE, WORKSPACE_HOLD, () => true, { to: RELEASED_STATE, before, repos: [repo] });
+    if (n) c.d.log(`workspace launcher: ${n} fix-up, conflict merge or CI fix row${n === 1 ? "" : "s"} held on the infrastructure released`);
+  } catch (e) {
+    c.d.log(`workspace launcher: the holds on the infrastructure were not released: ${errText(e)}`);
   }
 }
 
@@ -761,7 +779,10 @@ async function seedKept(c: Ctx, w: WorkspaceRow, base: string, deadline: number)
       if (r.header?.kind === "status" && r.header.state === "exited") {
         if (r.header.exit !== 0) return await giveUp(c, w, `The kept volume does not hold the base commit ${base.slice(0, 8)} (git exit ${r.header.exit}); the volume is left as it is`);
         const at = new Date(c.now()).toISOString();
-        if (await moveWorkspace(db, w.id, ["seeding"], "ready", { resume_tries: 0, restored: "kept", restored_at: at }, c.now())) c.d.log(`workspace launcher: workspace ${w.id} resumed on its volume`);
+        if (await moveWorkspace(db, w.id, ["seeding"], "ready", { resume_tries: 0, restored: "kept", restored_at: at }, c.now())) {
+          c.d.log(`workspace launcher: workspace ${w.id} resumed on its volume`);
+          await releaseInfraHolds(c, w.repo);
+        }
         return;
       }
       why = r.error ?? describeHeader(r.header);

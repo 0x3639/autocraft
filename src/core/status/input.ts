@@ -1,4 +1,5 @@
 // The status input of one plan row (derive.ts StateInput), made where the plan cache makes the row, from the same facts and actions.
+import type { RetryWait } from "../plan.ts";
 import type { ItemFacts, PrFacts, WaitKind } from "../plan.ts";
 import type { WaitCode } from "../codes.ts";
 import type { DueAction, StateInput } from "./derive.ts";
@@ -15,6 +16,8 @@ const workflowOf = (f: PrFacts | ItemFacts): StateInput["workflow"] => {
 
 const inTrain = (f: PrFacts | null): boolean => !!f && (f.integration || f.inActiveBatch || f.batch === "in-batch" || f.batch === "batch-checking");
 
+const kindAt = (w: RetryWait | undefined, kind: "retry" | "hold"): number | undefined => (w?.kind === kind ? w.at : undefined);
+
 /** When a timed wait of the PR ends (ms), from the facts that hold its time; null when the code has no time or the facts none. */
 function untilOf(f: PrFacts | null, code: WaitCode | null, item: ItemFacts | null): number | null {
   if (code === "act-retry") return item?.close?.retry?.at ?? null;
@@ -23,7 +26,8 @@ function untilOf(f: PrFacts | null, code: WaitCode | null, item: ItemFacts | nul
     case "review-hold": case "review-failed": case "review-cap": return f.reviewHold?.until ?? null;
     case "followups": return f.followUps?.retry?.at ?? null;
     case "conflict-cap": case "conflict-retry": return f.conflict?.until ?? null;
-    case "fix-retry": return f.fixup?.retry?.at ?? null;
+    case "fix-retry": return f.fixup?.retry?.at ?? kindAt(f.operator?.fix?.retry, "retry") ?? kindAt(f.premergeRetry, "retry") ?? f.cifix?.retry?.at ?? null;
+    case "infra-hold": return (f.conflict?.bucket === "infra" ? f.conflict.until : undefined) ?? f.fixup?.infra?.at ?? kindAt(f.operator?.fix?.retry, "hold") ?? kindAt(f.premergeRetry, "hold") ?? f.cifix?.infraHold?.at ?? null;
     case "ask-unsent": { const u = f.fixup?.unsent; return u && u !== "final" ? u.until : f.conflict?.until ?? null; }
     default: return null;
   }

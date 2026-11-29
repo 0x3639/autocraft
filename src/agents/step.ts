@@ -138,7 +138,7 @@ export async function runModelStep<I, V, C = void>(db: Db, step: ClaudeStep<I, V
     opts.onAttempt?.(todo, attempt);
     let r: Reply | null;
     let refusal: string | null = null, failed: string | null = null;
-    try { r = await call(db, step, todo, { ...opts, onRefused: (e) => { refusal = e; opts.onRefused?.(e); }, onFailed: (e) => { failed = e; opts.onFailed?.(e); } }); } catch (e) {
+    try { r = await call(db, step, todo, { ...opts, onRefused: (e) => { refusal = e; opts.onRefused?.(e); }, onFailed: (e, spent) => { failed = e; opts.onFailed?.(e, spent); } }); } catch (e) {
       if (!(e instanceof NoTakerError)) throw e;
       // A call withdrawn for its item ends the item's work, earlier answers included.
       if (!values.length || e instanceof ItemWithdrawnError) untaken = e;

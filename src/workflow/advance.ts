@@ -614,7 +614,10 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
     Object.assign(base, on);
     w = { ...w, ...on };
   }
-  /** The question made at `head`: one that follows another the author pushed past says so. */
+  /**
+   * The question made at `head`: one that follows another the author pushed past says so. `recHead` names the earlier question's head
+   * only until the push past it is reviewed (cleared below), so a later question of the running workflow says nothing of it.
+   */
   const ask = (rec: Recommendation, head: string): Recommendation => {
     // A wait whose question closed by itself at this head keeps its cause: the pass does not close it by itself again before closedUntil.
     return w.recHead !== null && !ownChain(pass, key(w.repo, target!), w.recHead, head) ? afterPush(rec) : rec;
@@ -714,7 +717,7 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
     w = { ...w, ...on };
   }
   // Waiting for a person: nothing moves until they answer, the cause of their question goes, or someone else pushes past the head their question was made at. Then the
-  // question goes and the item is looked at like a running one; `recHead` stays, so that the next question says why it is asked.
+  // question goes and the item is looked at like a running one; `recHead` stays until the new head is reviewed, so that the next question says why it is asked.
   let repushed = w.state === "blocked" || w.state === "recommending";
   // The question closed because what ended the merge leg went (the hold that stopped its fix-up, a refusal of its merge, the items its review
   // waited for): that leg says nothing any more, and a new one starts.
@@ -807,6 +810,11 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
   const gone = { entry: w.entry, startedAt: w.startedAt, since, reviewAskedAt: w.reviewAskedAt };
   const needed = neededReview(gone, pass.moves.get(ref) ?? [], head, pass.reviews.get(ref) ?? []);
   const stored = reviewAt(pass, ref, head);
+  // The question the workflow stood at was made at an earlier head, and the push past it is reviewed (or, at a merge entry, which has no
+  // review, accepted as the head the workflow works on): the workflow went on past that question, so a later one is not the one after
+  // the push (ask). A question of this pass still reads the head it stood at.
+  const actedOn = !!stored || (w.entry === "merge" && (patch.acceptedHead ?? w.acceptedHead) === head);
+  if (w.recHead !== null && w.rec === null && actedOn && w.recHead !== head && !ownChain(pass, ref, w.recHead, head)) patch.recHead = null;
   const review = stored && needed && (needed.from === null || stored.at > needed.from) ? stored : null;
   const read = pass.facts.get(ref);
   // Where a new review failed for good, the question also names what an earlier one of the head asks.
