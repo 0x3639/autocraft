@@ -21,13 +21,6 @@ export interface ItemShown {
 
 export type Relation = "duplicate-of" | "duplicated-by" | "links" | "overlaps" | "fixes";
 
-export interface RelatedItem extends ItemRef {
-  relation: Relation;
-  title: string;
-  state: ItemState;
-  kind: ItemKind;
-}
-
 export type Classifier = "haiku" | "jev" | "sonnet" | "owner";
 export type TypeLabel = "bugfix" | "performance" | "missing feature" | "small extra" | "plugin candidate" | "infra";
 export type Want = "yes" | "no" | "unclear";
@@ -47,27 +40,6 @@ export type Tier = "whitelisted" | "not" | "override-allow" | "override-deny";
 
 /** Priority level, P0 (critical) to P4 (backlog). */
 export type PriorityLevel = "P0" | "P1" | "P2" | "P3" | "P4";
-
-/** Priority level of an item (src/priority). `model`: jev, haiku or jev-unsure. */
-export interface PriorityInfo {
-  level: PriorityLevel;
-  model: string;
-  reason: string | null;
-}
-
-/** Our own workspace build of a PR head: a second opinion beside upstream CI, never a merge gate. `disagree`: it failed while CI passed at the same head. */
-export interface ItemPrBuild {
-  headSha: string;
-  /** False when the PR has a newer head than the one built. */
-  current: boolean;
-  state: "queued" | "running" | "passed" | "failed" | "error" | "stale";
-  /** The failing step and exit code, or the error; null for viewers and for a pass. */
-  summary: string | null;
-  disagree: boolean;
-  ci: string | null;
-  createdAt: string;
-  finishedAt: string | null;
-}
 
 export interface SearchHit extends ItemRef {
   kind: ItemKind;
@@ -1369,21 +1341,6 @@ export type OutsideState = { prsPerDay: number; issuesPerDay: number; surgePerHo
 /** One outside author with held items (GET /api/pipeline/outside/held); `surge`: at least one is held by the surge breaker. */
 export type HeldAuthor = { author: string; prs: number; issues: number; /** When the oldest of them was opened. */ oldest: string | null; surge: boolean };
 
-/** An item in brief, for the hover card on its number: what it is and where it stands. */
-export interface ItemPeek {
-  repo: RepoName;
-  number: number;
-  kind: ItemKind;
-  state: ItemState;
-  title: string;
-  author: string | null;
-  createdAt: string | null;
-  updatedAt: string | null;
-  labels: string[];
-  status: ItemStatus;
-  /** PRs: the issues it closes when it merges. */
-  closes: number[];
-}
 /** An author's items in the repos the reader may see (GET /api/authors/<login>). Rejected: pull requests closed without a merge. */
 export interface AuthorStats {
   /** The login as GitHub spells it. */

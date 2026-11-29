@@ -3,8 +3,6 @@ import { limitsChanged } from "./core-events.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { GITHUB_ACTIONS } from "../../github/actions.ts";
-import { itemsSumSince } from "../jobs/fragments.ts";
 import { addAudit } from "./audit.ts";
 import type { LimitRow, StageDefaults } from "./types.ts";
 
@@ -55,38 +53,4 @@ export async function loadActLimit(db: Db, defaults?: StageDefaults): Promise<nu
   const q = queryDb(db);
   const row = await q.get(q.k.selectFrom("main.stage_limits").select(["per_day", "limit_set"]).where("step", "=", "act"));
   return row && row.limit_set === 1 ? row.per_day : defaults?.act ?? null;
-}
-
-/** Act job items started since `dayStart`, or since an operator reset Act's count after it, plus finished conversation-card GitHub writes since then, in one statement. */
-export async function loadActUsage(db: Db, dayStart: string): Promise<number> {
-  const q = queryDb(db);
-  const since = (eb: kx.AnyEb) => eb.fn.coalesce(kx.schemaEb(eb).selectFrom("main.stage_limits as sl").select("sl.reset_at").where("sl.step", "=", "act").where("sl.reset_at", ">", dayStart), eb.val(dayStart));
-  const r = await q.get(q.k.selectNoFrom((eb) => [
-    eb.fn.coalesce(itemsSumSince(eb, "act", since(eb)), eb.lit(0)).as("jobs"),
-    eb.selectFrom("main.audit").select((e) => e.fn.countAll<number>().as("n")).where((e) => e("at", ">=", since(e)))
-      .where((e) => e.and([kx.like(db, "details", e.val('%"source":"conversation"%')), kx.like(db, "details", e.val('%"state":"done"%')), kx.inList(db, "action", Object.keys(GITHUB_ACTIONS))])).as("cards"),
-  ]));
-  return Number(r?.jobs ?? 0) + Number(r?.cards ?? 0);
-}
-
-/**
- * Finished conversation-card writes per card id, in one grouped read. A card with `since` counts only rows at or after it (a
- * card runs again after a restart, and its earlier writes are not the running ones).
- */
-export async function countCardWrites(db: Db, cards: (number | { id: number; since?: string })[]): Promise<Map<number, number>> {
-  const out = new Map<number, number>();
-  if (!cards.length) return out;
-  const since = new Map(cards.map((c) => (typeof c === "number" ? [c, ""] : [c.id, c.since ?? ""]) as [number, string]));
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.audit").select((eb) => ["at", kx.jsonNum(db, eb.case().when(kx.jsonValid(db, "details")).then(eb.ref("details")).end(), "$.card").as("card")])
-    .where((eb) => {
-      const d = eb.case().when(kx.jsonValid(db, "details")).then(eb.ref("details")).end();
-      return eb.and([eb(kx.jsonText(db, d, "$.source"), "=", "conversation"), eb(kx.jsonText(db, d, "$.state"), "=", "done"), kx.inList(db, kx.jsonNum(db, d, "$.card"), [...since.keys()], "bigint")]);
-    }));
-  for (const id of since.keys()) out.set(id, 0);
-  for (const r of rows) {
-    const id = Number(r.card);
-    if (r.at >= (since.get(id) ?? "")) out.set(id, (out.get(id) ?? 0) + 1);
-  }
-  return out;
 }

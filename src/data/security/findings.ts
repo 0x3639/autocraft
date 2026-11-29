@@ -7,7 +7,7 @@ import { hiddenRepos } from "../control/fragments.ts";
 import { jobsOfItems } from "../jobs/fragments.ts";
 import { briefCols, nowIso, severityRank } from "./internal.ts";
 import {
-  ENV_WAIT_NOTE, INTERNAL_FINDING_STATES, TRANSITIONS, findingKey,
+  INTERNAL_FINDING_STATES, TRANSITIONS, findingKey,
   type CallRow, type FindingAttention, type FindingBoardRow, type FindingDetailData, type FindingKey, type FindingMove, type FindingRow, type FindingState, type HiddenRepos,
   type LandingWatch, type LinkRow, type LiveRound, type LogRound, type NewFinding, type NewScanFinding, type Ref, type ScanTestView, type StaleWork,
 } from "./types.ts";
@@ -312,18 +312,4 @@ export async function setFindingNote(db: Db, key: FindingKey, note: string): Pro
   const q = queryDb(db);
   const [[repo, number]] = pairs([key]);
   await q.run(q.k.updateTable("security_findings").set({ note, updated_at: nowIso() }).where("repo", "=", repo!).where("number", "=", number!));
-}
-
-/**
- * Sets or clears `env_wait_at`. Setting needs state `fixing`, keeps an earlier value and puts the confidential-wait note on the
- * finding; clearing also clears that note (any other note stays).
- */
-export async function setFindingEnvWait(db: Db, key: FindingKey, at: string | null): Promise<void> {
-  const q = queryDb(db);
-  const [[repo, number]] = pairs([key]);
-  if (at !== null) {
-    await q.run(q.k.updateTable("security_findings").set((eb) => ({ env_wait_at: eb.fn.coalesce("env_wait_at", eb.val(at)), note: ENV_WAIT_NOTE })).where("repo", "=", repo!).where("number", "=", number!).where("state", "=", "fixing"));
-    return;
-  }
-  await q.run(q.k.updateTable("security_findings").set((eb) => ({ env_wait_at: null, note: eb.case().when("note", "=", ENV_WAIT_NOTE).then(null).else(eb.ref("note")).end() })).where("repo", "=", repo!).where("number", "=", number!));
 }

@@ -22,11 +22,6 @@ export async function setOutsideLimits(db: Db, by: string, input: unknown): Prom
 
 export const holdWait = intake.holdWait;
 
-/** An operator exempts one held item from both holds. */
-export async function releaseOutside(db: Db, by: string, repo: string, number: number): Promise<void> {
-  await intake.releaseHeld(db, by, [{ repo, number }]);
-}
-
 /** An operator exempts every item now held for one author. Returns how many. */
 export const releaseAuthor = intake.releaseAuthor;
 

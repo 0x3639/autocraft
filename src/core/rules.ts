@@ -17,9 +17,6 @@ const RULE_TIERS: Tier[] = ["whitelisted", "allow"];
 export const autoEligible = (p: { label: string | null; size: string; tier: string; labelUnsure?: boolean; needsDecisionFlag: boolean; duplicates?: unknown }): boolean =>
   !p.duplicates && !!p.label && RULE_LABELS.includes(p.label) && RULE_SIZES.includes(p.size) && (RULE_TIERS as string[]).includes(p.tier) && !p.labelUnsure && !p.needsDecisionFlag;
 
-/** A PR whose mergeable state stayed unknown for several checks reads is requested once from GitHub's REST endpoint (src/merge/mergeable.ts); a null answer asks a person. */
-export const UNKNOWN_REREADS = 1;
-
 /**
  * The merge step's refusal of a PR that GitHub reports behind its base on a default branch that requires up-to-date branches. The conflict
  * step then merges the base into the branch (an update of ours, which keeps the approval), and the PR merges once CI is green on the new head.
@@ -78,29 +75,9 @@ export function sizeOf(linesChanged: number): Size {
 
 /** Approval attempts per CI run before the PR is left to a person. */
 export const MAX_FAILURES = 2;
-/** Automatic fix-up rounds of a PR's pre-merge defects over its whole life; a round that brings a defect back stops them sooner. */
-export const PREMERGE_FIX_ROUNDS = 3;
-/** How long a failed try waits before the next one. */
-const RETRY_AFTER_MS = 3600_000;
-const SLOW_RETRY_MS = 6 * RETRY_AFTER_MS;
-/**
- * Waits before AutoCraft runs an errored verification of a head again (an error is its own: the build, the plan, a lost task), after the
- * 1st, 2nd and later errors there: an hour, then 6 hours, for about a day. After the last one the error is a person's to settle.
- */
-const VERIFY_ERROR_RETRY_MS = [RETRY_AFTER_MS, SLOW_RETRY_MS, SLOW_RETRY_MS, SLOW_RETRY_MS, SLOW_RETRY_MS];
-
-/** When an errored verification runs again (ms); null for a verification in another state, and once its retries are used up. `errors`: the runs made over an error at its head so far. */
-export function verifyRetryAt(v: { state: string; finishedAt: string | null; errors?: number | null }): number | null {
-  if (v.state !== "error" || !v.finishedAt) return null;
-  const d = VERIFY_ERROR_RETRY_MS[Number(v.errors ?? 0)];
-  return d === undefined ? null : Date.parse(v.finishedAt) + d;
-}
 
 /** The checks a repo starts with as optional: SonarCloud's scan and its analysis report fail no merge. */
 export const DEFAULT_OPTIONAL_CHECKS: readonly string[] = ["sonarcloud / SonarCloud Scan", "SonarCloud Code Analysis"];
-
-/** The plain line of a PR or batch whose CI passes because its failing checks fail only where the red default branch fails (src/mainci/no-new.ts). */
-export const passesNote = (checks: readonly string[]): string => `CI fails only where main fails (${checks.join(", ")})`;
 
 /** Pushes GitHub refuses because they touch `.github/workflows` without the workflows permission (GitHub App) or scope (OAuth token). */
 export const WORKFLOWS_REFUSAL = /refusing to allow an? (GitHub App|OAuth App|Personal Access Token|integration)[^\n]*workflow/i;
@@ -109,25 +86,11 @@ export const WORKFLOWS_REASON = "GitHub refused the push: it changes CI workflow
 /** Base branch names a conflict merge accepts. */
 export const BASE_NAME = /^[A-Za-z0-9._/-]+$/;
 
-/**
- * A failure log that cannot be read yet (the run still goes on, GitHub has no log to download yet) is recorded as `unread` and
- * read again after these delays, then once per the last delay for as long as the head stays the same (src/mainci/no-new.ts).
- */
-export const CIFIX_UNREAD_DELAYS_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000];
-
 /** The infrastructure layer a failure is proven to come from (src/github/push-error.ts infraOf): a workspace's pod or exec, or GitHub, the network or a model call nobody took. */
 export type InfraKind = "workspace" | "service";
-/** When the next try after the `n`th (1-based) of a series is due: `delays` in turn, then the last one again for every further try. */
-export const repeatAfter = (lastMs: number, n: number, delays: readonly number[]): number => lastMs + delays[Math.min(Math.max(n, 1), delays.length) - 1]!;
 
 /** Setting that holds the pipeline account's login, recorded wherever the pipeline pushes as that account. */
 export const PIPELINE_LOGIN_KEY = "pipeline_login";
-
-/** Build-tool (check) calls one patch-writing model call may make, and the wall time they may take in all. */
-export const CHECK_MAX_CALLS = 6;
-export const CHECK_MAX_WALL_MS = 45 * 60_000;
-/** Lines of command output the tool returns to the model. */
-export const CHECK_OUTPUT_LINES = 150;
 
 /**
  * Value of the `pipeline_enabled` setting: "1" is on, "drain" is draining (no new jobs; jobs already running keep their writes),

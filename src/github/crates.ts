@@ -1,11 +1,10 @@
 // The crates of a repo at one commit, from the GitHub tree API, cached by sha next to the diff cache.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { diffCacheDir } from "../task/review/diff.ts";
 import type { Crate } from "../security/types.ts";
-import { slugOf } from "../owners.ts";
 import { readEnvFor } from "../github/read.ts";
 
 const REPO_DIR = fileURLToPath(new URL("../..", import.meta.url));
@@ -56,17 +55,6 @@ export async function cratesFromTree(tree: { path: string; type: string; sha: st
   return { rust: manifests.some((m) => m.path === "Cargo.toml"), crates };
 }
 
-export const ghCrates: CratesFetcher = async (repo, sha) => {
-  try {
-    const raw = await ghApi(`repos/${slugOf(repo)}/git/trees/${sha}?recursive=1`, "[.tree[] | {path, type, sha}]");
-    const tree = JSON.parse(raw) as { path: string; type: string; sha: string }[];
-    const info = await cratesFromTree(tree, async (blob) => Buffer.from((await ghApi(`repos/${slugOf(repo)}/git/blobs/${blob}`, ".content")).trim().replace(/\\n/g, ""), "base64").toString("utf8"));
-    return { ok: true, ...info };
-  } catch (e) {
-    return { ok: false, error: String((e as Error).message ?? e) };
-  }
-};
-
 const cachePath = (repo: string, sha: string): string => join(diffCacheDir(), repo, `crates-${sha}.json`);
 
 /** The cached answer for a commit, or null when none was fetched yet. */
@@ -78,20 +66,4 @@ export function cachedCratesOf(repo: string, sha: string): CrateInfo | null {
   } catch {
     return null;
   }
-}
-
-/**
- * The crates of a commit, fetched once and cached by sha.
- */
-export async function cachedCrates(repo: string, sha: string, fetch: CratesFetcher): Promise<CratesResult> {
-  const hit = cachedCratesOf(repo, sha);
-  if (hit) return { ok: true, ...hit };
-  const r = await fetch(repo, sha);
-  if (r.ok) {
-    const f = cachePath(repo, sha);
-    mkdirSync(join(diffCacheDir(), repo), { recursive: true });
-    writeFileSync(`${f}.tmp`, JSON.stringify({ rust: r.rust, crates: r.crates }));
-    renameSync(`${f}.tmp`, f);
-  }
-  return r;
 }

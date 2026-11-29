@@ -39,11 +39,6 @@ export function inScopeExpr(_db: Db, eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): 
   return eb.or([startedExpr(eb, repo, number), autoEligibleExpr(eb, repo, number)]);
 }
 
-/** The PR is in the item core's merge queue at `head` (item_state.merge_head, which next() sets only while every merge rule holds). */
-export const queuedAtExpr = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex, head: kx.Ex): AliasableExpression<SqlBool> =>
-  eb.exists(kx.schemaEb(eb).selectFrom("main.item_state as qs").select(one(eb)).where("qs.repo", "=", kx.exprOf(eb, repo)).where("qs.number", "=", kx.exprOf(eb, number))
-    .where("qs.merge_head", "=", kx.exprOf(eb, head)));
-
 /**
  * The refs (`repo#number`) of every item that holds started work, and of the implementation PRs of started issues. `people`: only work
  * a person started or approved, not what the automatic merge rule took up. 1 statement.

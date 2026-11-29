@@ -199,9 +199,6 @@ onSettingsWrite((db) => {
 /** A watching snapshot older than this is read again, so settings other processes change reach a long job. */
 const MAX_AGE_MS = 5000;
 
-/** Runs `fn` with the reads of a job's snapshot taken from the table, for the checks that guard a GitHub write (a planner pass keeps its reading). */
-export const freshSettings = <T>(fn: () => Promise<T>): Promise<T> => pass.getStore()?.watch ? pass.exit(fn) : fn();
-
 /**
  * The snapshot's map, read again first when it is watching and due; undefined outside a snapshot on `db` and for `live` keys.
  * A read due is shared by the contexts that wait for it, except inside a transaction: a transaction that waited for a read
@@ -277,13 +274,6 @@ export type SettingsSnapshot = Map<string, string | null>;
 export async function readSettingsSnapshot(db: Db): Promise<SettingsSnapshot> {
   const q = queryDb(db);
   return new Map((await q.all(q.k.selectFrom("main.settings").select(["key", "value"]))).map((r) => [r.key, r.value]));
-}
-
-/** Reads the table again for the snapshot of a pass on `db` (none: nothing), so a pass sees the settings of a read transaction it opens later. */
-export async function rereadSettingsSnapshot(db: Db): Promise<void> {
-  const s = pass.getStore();
-  if (s?.db !== db) return;
-  s.map = await readSettingsSnapshot(db);
 }
 
 /** The stored value, undefined when the key has no row. */

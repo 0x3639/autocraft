@@ -3,16 +3,13 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
-import { hiddenRepos } from "../control/fragments.ts";
 import { applyLocal } from "../mirror/index.ts";
 import { addStageEvents } from "../stages/index.ts";
-import { loadItemAreas } from "../triage/index.ts";
-import { batchViews, headOf, holdsMembers, publishDelayMs, refOf, short, toBatchView } from "./read.ts";
+import { batchViews, headOf, holdsMembers, refOf, short, toBatchView } from "./read.ts";
 import { ACTIVE_BATCH, MAX_BATCH, PUBLISH_FAILED, START_BATCH } from "./types.ts";
-import type { BatchByTask, BatchDue, BatchEnd, BatchLanded, BatchListRow, BatchPageView, BatchRun, BatchState, BatchUpdate, BatchView, HeadRef, HiddenRepos, NewBatch } from "./types.ts";
+import type { BatchByTask, BatchLanded, BatchPageView, BatchRun, BatchState, BatchUpdate, BatchView, HeadRef, NewBatch } from "./types.ts";
 
 const sizeOf = (n: number | undefined): number => (n !== undefined && Number.isInteger(n) && n >= 1 && n <= MAX_BATCH ? n : START_BATCH);
-const filtered = (h: HiddenRepos | undefined): h is HiddenRepos => !!h && (!!h.visible || h.length > 0);
 
 /** Active batches of the repo with members, and the repo's batch size. 2 statements in one wave. */
 export async function loadBatchRun(db: Db, repo: string): Promise<BatchRun> {
@@ -75,33 +72,6 @@ export async function loadEndedWithPr(db: Db, repo: string, since: string): Prom
   return rows.map(toBatchView);
 }
 
-/** Active batches with members, optionally of some repos and not hidden. 1 statement. */
-export async function listActiveBatches(db: Db, f: { repos?: string[]; hidden?: HiddenRepos }): Promise<BatchView[]> {
-  if (f.repos && f.repos.length === 0) return [];
-  const rows = await queryDb(db).all(batchViews(db).where("b.state", "in", ACTIVE_BATCH)
-    .$if(!!f.repos, (s) => s.where(kx.inList(db, "b.repo", f.repos!)))
-    .$if(filtered(f.hidden), (s) => s.where(hiddenRepos(db, "b.repo", f.hidden!)))
-    .orderBy("b.id"));
-  return rows.map(toBatchView);
-}
-
-/** A page of batches with members and areas: wave 1 count and page, wave 2 `triage.loadItemAreas`. */
-export async function listBatchPage(db: Db, o: { repo?: string; hidden?: HiddenRepos; before?: number; limit: number }): Promise<{ batches: BatchListRow[]; total: number; more: boolean }> {
-  const q = queryDb(db);
-  const [count, rows] = await db.together(() => Promise.all([
-    q.get(q.k.selectFrom("merge_batches as b").select((eb) => eb.fn.countAll<number>().as("n"))
-      .$if(!!o.repo, (s) => s.where("b.repo", "=", o.repo!)).$if(filtered(o.hidden), (s) => s.where(hiddenRepos(db, "b.repo", o.hidden!)))),
-    q.all(batchViews(db).$if(!!o.repo, (s) => s.where("b.repo", "=", o.repo!)).$if(filtered(o.hidden), (s) => s.where(hiddenRepos(db, "b.repo", o.hidden!)))
-      .$if(o.before !== undefined, (s) => s.where("b.id", "<", o.before!)).orderBy("b.id", "desc").limit(o.limit + 1)),
-  ]));
-  const page = rows.slice(0, o.limit).map(toBatchView);
-  const refs = page.flatMap((b) => b.members.map((m) => ({ repo: b.repo, number: m.number })));
-  const areaOf = refs.length ? await loadItemAreas(db, refs) : new Map<string, { area: string | null }>();
-  // The members' areas, each once, in batch order: the first is the area the batch was filled around.
-  const areasOf = (b: BatchView): string[] => [...new Set(b.members.flatMap((m) => areaOf.get(refOf(b.repo, m.number))?.area ?? []))];
-  return { batches: page.map((b) => ({ ...b, areas: areasOf(b) })), total: Number(count?.n ?? 0), more: rows.length > o.limit };
-}
-
 /** The batch of each build task id. 1 statement. */
 export async function loadBatchesByTask(db: Db, taskIds: number[]): Promise<Map<number, BatchByTask>> {
   if (taskIds.length === 0) return new Map();
@@ -112,12 +82,6 @@ export async function loadBatchesByTask(db: Db, taskIds: number[]): Promise<Map<
     if (!out.has(b.task_id!)) out.set(b.task_id!, { id: b.id, repo: b.repo, branch: b.branch, commitSha: b.commit_sha, baseSha: b.base_sha, fork: b.fork, members: b.members.map((m) => m.number) });
   }
   return out;
-}
-
-/** Active batches that are open, or checking and past their retry wait, with member refs. */
-export async function loadBatchDue(db: Db, now: Date): Promise<BatchDue[]> {
-  return (await loadActiveBatches(db)).filter((b) => b.state === "open" || now.getTime() - Date.parse(b.updated_at) >= publishDelayMs(b.retries))
-    .map((b) => ({ repo: b.repo, id: b.id, memberRefs: b.members.map((m) => refOf(b.repo, m.number)) }));
 }
 
 /**
@@ -234,22 +198,6 @@ async function resizeRepos(db: Db, ops: { repo: string; op: "grow" | "shrink"; a
 export async function updateBatches(db: Db, rows: BatchUpdate[]): Promise<number[]> {
   if (rows.length === 0) return [];
   return (await db.write(async () => await applyUpdates(db, rows))).map((c) => c.id);
-}
-
-/** Ends batches in one `db.write`: the batch rows, stage events and audit rows. */
-export async function endBatches(db: Db, rows: BatchEnd[]): Promise<void> {
-  if (rows.length === 0) return;
-  await db.write(async () => {
-    const at = new Date().toISOString();
-    // A control that already ended the batch wins over a supersede or fail; a merge that landed meanwhile always records.
-    const changed = await applyUpdates(db, rows.map((r) => ({ id: r.id, at, set: { state: r.state, summary: r.summary }, ...(r.state === "merged" ? {} : { onlyIf: ACTIVE_BATCH }) })));
-    const done = new Set(changed.map((c) => c.id));
-    const ended = rows.filter((r) => done.has(r.id));
-    const stages = ended.flatMap((r) => r.stage ?? []);
-    if (stages.length) await addStageEvents(db, stages);
-    const audits = ended.flatMap((r) => r.audit ?? []).map((a) => ({ login: a.actor, action: a.action, target: a.target, at: a.at, details: a.details }));
-    if (audits.length) await addAudit(db, audits);
-  });
 }
 
 /** Records a landed batch: batch to `merged`, member `merges` rows, size growth, mirror write-through, stage events and audit. Max 8 statements. */

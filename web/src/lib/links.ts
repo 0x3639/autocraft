@@ -29,13 +29,6 @@ export const itemsPath = (q: string, open?: { repo: string; number: number }): s
 export const githubProfileUrl = (login: string): string =>
   login.endsWith("[bot]") ? `https://github.com/apps/${encodeURIComponent(login.slice(0, -"[bot]".length))}` : `https://github.com/${encodeURIComponent(login)}`;
 
-/** An author's page, `/authors/<login>`. */
-export const authorPath = (login: string): string => `/authors/${encodeURIComponent(login)}`;
-
-/** The Items list of exactly these items; a single one also opens beside the list. */
-export const itemsListPath = (items: readonly { repo: string; number: number }[]): string =>
-  itemsPath(`items:${items.map((i) => `${shortRepo(i.repo)}/${i.number}`).join(",")}`, items.length === 1 ? items[0] : undefined);
-
 /**
  * `photocraft#15343` for a GitHub issue or PR link such as `https://github.com/storytold/photocraft/pull/15343/files#r1`,
  * so a pasted link searches like a typed ref. Anything else comes back unchanged.

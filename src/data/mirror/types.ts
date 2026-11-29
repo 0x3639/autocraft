@@ -68,10 +68,6 @@ export type CommentHead = { n: number; last: string | null };
 export type SpokenComment = { id: string; author: string | null; body: string };
 export type ReviewFact = { id: string; author: string; association: string | null; state: string; at: string | null };
 
-export type GateRow = Selectable<DB["review_gates"]>;
-export type Gate = GateRow;
-/** A successful live read; storing it resets the failure counter. */
-export type GateRead = Pick<GateRow, "repo" | "number" | "blocked" | "by_login" | "read_at">;
 export type DiffFactsRow = Selectable<DB["diff_facts"]>;
 export type DiffFactsKey = { ref: RefKey; head: string };
 export type RepoCiSignals = { known: boolean; noCi: boolean };

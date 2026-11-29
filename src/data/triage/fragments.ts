@@ -56,12 +56,6 @@ export const isDuplicateClose = (db: Db, eb: kx.AnyEb, repo: kx.Ex, number: kx.E
   eb.exists(kx.schemaEb(eb).selectFrom("main.dupe_group_items as dc").select(one(eb)).where("dc.repo", "=", kx.exprOf(eb, repo)).where("dc.number", "=", kx.exprOf(eb, number)).where("dc.role", "=", "close")
     .where((w) => onEdgeExpr(db, w, "dc.repo", "dc.number")));
 
-/** The item's rank level (`item_rank.score / 10000`, default 2). */
-export const rankLevel = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): Expression<number> => {
-  const s = kx.schemaEb(eb).selectFrom("main.item_rank as rl").select("rl.score").where("rl.repo", "=", kx.exprOf(eb, repo)).where("rl.number", "=", kx.exprOf(eb, number));
-  return eb.fn.coalesce(eb.cast<number>(eb(s, "/", eb.lit(10000)), "bigint"), eb.lit(2)) as unknown as Expression<number>;
-};
-
 /** An `item_embeddings` row of `model` exists for the item. */
 export const embeddedAt = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex, model: string): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.item_embeddings as ie").select(one(eb)).where("ie.repo", "=", kx.exprOf(eb, repo)).where("ie.number", "=", kx.exprOf(eb, number)).where("ie.model", "=", model));

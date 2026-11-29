@@ -13,7 +13,3 @@ export async function scopeRepos(db: Db, o: { for?: ScopeFor } = {}): Promise<Se
   if (o.for === "cleanup") return new Set(await trackedNames(db));
   return await onRepos(db, "all");
 }
-
-/** Whether `repo` is in scope for `what`. */
-export const inRepoScope = async (db: Db, repo: string, what: ScopeFor): Promise<boolean> =>
-  what === "cleanup" ? (await trackedNames(db)).includes(repo) : (await onRepos(db, [repo])).has(repo);

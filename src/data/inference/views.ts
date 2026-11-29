@@ -216,12 +216,6 @@ export async function loadJobRuns(db: Db, jobIds: number[], vis: RunVisibility):
   return out;
 }
 
-/** Running calls with no job, with their first item as a column. 1 statement. */
-export async function loadLooseRuns(db: Db, vis: RunVisibility): Promise<RunRow[]> {
-  const q = queryDb(db);
-  return ((await q.all(visibleOnly(q.k.selectFrom("main.agent_runs as r").select(runSelect()).where("r.state", "=", "running").where("r.job_id", "is", null), vis).orderBy("r.id"))) as unknown as Raw[]).map(toRun);
-}
-
 /** The worker view's calls: running, or ended after `sinceIso`; the newest `limit`, oldest first. 1 statement, no subqueries for item data. */
 export async function loadWorkerRuns(db: Db, vis: RunVisibility, sinceIso: string, limit: number): Promise<RunRow[]> {
   const q = queryDb(db);

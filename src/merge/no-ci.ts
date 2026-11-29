@@ -11,9 +11,6 @@ export async function repoHasNoCi(db: Db, repo: string): Promise<boolean> {
   return (await loadRepoCiSignals(db, [repo])).get(repo)?.noCi ?? false;
 }
 
-/** repoHasNoCi() from the latest checks of one repo, newest first. */
-export const noCiFrom = (rows: { overall: string | null }[]): boolean => rows.length > 0 && rows.every((r) => !r.overall || r.overall === "none");
-
 /** repoHasNoCi() for every repo, from one reading of each repo's latest NO_CI_SAMPLE checks. */
 export async function reposWithNoCi(db: Db): Promise<Set<string>> {
   return new Set([...await loadRepoCiSignals(db)].filter(([, s]) => s.noCi).map(([repo]) => repo));
