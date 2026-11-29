@@ -211,9 +211,9 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
 });
 
 test("a question these kinds report is read as commands, and one that does not read so fails the try", () => {
-  const asked = reportEnd({ outcome: "needs-decision", summary: "Two ways", question: { text: "Keep the new name?", recommendation: ["drop 2"] as never, options: [] } }, "org/app");
+  const asked = reportEnd({ outcome: "needs-decision", summary: "Two ways", question: { kind: "decision", text: "Keep the new name?", recommendation: ["drop 2"] as never, options: [] } }, "org/app");
   assert.ok(asked.end === "outcome" && asked.outcome === "needs-decision");
   assert.deepEqual(asked.result.question?.recommendation, [{ word: "drop", part: 2 }]);
-  const unreadable = reportEnd({ outcome: "needs-decision", summary: "Two ways", question: { text: "Keep it?", recommendation: [42] as never, options: [] } }, "org/app");
+  const unreadable = reportEnd({ outcome: "needs-decision", summary: "Two ways", question: { kind: "decision", text: "Keep it?", recommendation: [42] as never, options: [] } }, "org/app");
   assert.equal(unreadable.end === "outcome" && unreadable.outcome, "failed");
 });
