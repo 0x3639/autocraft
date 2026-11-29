@@ -45,16 +45,23 @@ const LOST_SQLSTATE = /^(?:08[0-9A-Z]{3}|57P0[1235]|53300)$/;
 const LOST_TEXT = /^Connection terminated unexpectedly$|^Connection terminated due to connection timeout$|is not queryable$|^Postgres connection has been discarded$/;
 
 /**
- * Whether `e` (or an error it was caused by) says the database connection broke or could not be opened: the statement's outcome
- * says nothing about the statement, and a fresh connection may succeed. Only Postgres errors match; SQLite has no connection to lose.
+ * Whether an error of the Postgres driver (or an error it was caused by) says the database connection broke or could not be
+ * opened: the statement's outcome says nothing about the statement, and a fresh connection may succeed. Only for errors the
+ * driver raised (src/db/postgres.ts marks them): other network clients (fetch) fail with the same socket codes.
  */
 export function isConnectionLost(e: unknown): boolean {
   for (let x = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) {
-    if (x instanceof ConnectionLost || x instanceof AnswerTimeout) return true;
+    if (x instanceof AnswerTimeout) return true;
     const code = pgCode(x);
     if (typeof code === "string" && (LOST_SOCKET.has(code) || LOST_SQLSTATE.test(code))) return true;
     if (x instanceof Error && LOST_TEXT.test(x.message)) return true;
   }
+  return false;
+}
+
+/** Whether `e` is a ConnectionLost or was caused by one: work that failed because its database connection broke. */
+export function hasConnectionLost(e: unknown): boolean {
+  for (let x = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) if (x instanceof ConnectionLost) return true;
   return false;
 }
 
