@@ -4,6 +4,9 @@
 import { itemId, refs, type ItemKey, type RecheckKey } from "../../src/item/contract.ts";
 import { InfraError } from "../../src/effects/infra.ts";
 import { saveUserSettings } from "../../src/data/runners/user-settings.ts";
+import { taskChoiceOf } from "../../src/remote/my-tasks.ts";
+
+const CORE_TASK_CHOICES = ["review", "fixup", "fix", "postmerge"];
 import type { SessionDeps } from "../../src/task/session.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { FakeRunners } from "./contract.ts";
@@ -42,7 +45,13 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
   };
 
   const writeHelper = async (r: RunnerSim): Promise<void> => {
-    const row = { token_id: r.tokenId, login: r.login, readiness: r.online ? "ready" : "paused", reason: r.online ? null : "offline", harness: "claude", models: JSON.stringify(["opus", "sonnet", "haiku"]), reserve: "{}", reported_at: clock.ms(), slots: r.slots, busy: 0 };
+    // A connected runner offers every tier and claims all the time (its last empty claim never ages while it is online); its
+    // `slots` are its calls at once, and a real runner reports one more for its fast lane.
+    const row = {
+      token_id: r.tokenId, login: r.login, readiness: r.online ? "ready" : "paused", reason: r.online ? null : "offline", harness: "claude",
+      models: JSON.stringify({ top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" }), reserve: "{}", reported_at: clock.ms(), slots: r.slots + 1, busy: 0,
+      idle_claim_at: r.online ? clock.ms() + 365 * 24 * 3_600_000 : null,
+    };
     const { token_id: _t, ...set } = row;
     await q.run(q.k.insertInto("main.remote_helpers").values(row).onConflict((oc) => oc.column("token_id").doUpdateSet(set)));
   };
@@ -60,7 +69,11 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
       if (o.slots !== undefined) r.slots = o.slots;
       if (o.optIn !== undefined) r.optIn = o.optIn;
       const repos = r.optIn ? (r.optIn.repos === "all" ? [...state.repos.keys()] : r.optIn.repos) : [];
-      await saveUserSettings(state.db, login, { repos, manualOnly: r.optIn === null, maxCalls: r.slots }, login);
+      // An opt-in for some kinds leaves the other kinds' task choices unticked.
+      const kinds = r.optIn?.kinds, ticked = new Set(kinds?.map((k) => taskChoiceOf(k, null)) ?? []);
+      if (ticked.has("review")) ticked.add("postmerge");
+      const skipTasks = kinds ? CORE_TASK_CHOICES.filter((c) => !ticked.has(c)) : [];
+      await saveUserSettings(state.db, login, { repos, manualOnly: r.optIn === null, maxCalls: r.slots, skipTasks }, login);
       await writeHelper(r);
       await send(state, { kind: "runner-changed", at: clock.now(), login, keys: keysOf(r) });
     },

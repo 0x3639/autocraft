@@ -2,7 +2,7 @@
 // credentials with their status and lease counts, their users' settings, cool-offs, cached non-write permissions and started
 // work) with the accepted model families. Every rule over it is pure; the snapshot is cached 2 s per process by the module.
 import type { Db } from "../db/index.ts";
-import { loadRunnerSnapshot, type RunnerRow, type RunnerSnapshot, type UserSettings } from "../data/runners/index.ts";
+import { IDLE_FRESH_MS, LIVE_LEASE_MS, loadRunnerSnapshot, type RunnerRow, type RunnerSnapshot, type UserSettings } from "../data/runners/index.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { acceptedModels, familyOf, isTier } from "./mode.ts";
 import type { Tier } from "./protocol.ts";
@@ -36,6 +36,28 @@ export const tiersOf = (models: RunnerRow["models"], accepted: Record<Tier, stri
 /** A runner whose last status is fresh and ready, of a login not cooling off. */
 export const freshReady = (s: RunnerSnapshot, r: RunnerRow, now: number): boolean =>
   r.readiness === "ready" && r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS && !s.cooled.has(r.login.toLowerCase());
+
+/** The roles whose Task Runners take calls (rules.ts roleFits): maintainers and operators. */
+export const takesCalls = (r: RunnerRow): boolean => r.role === "maintainer" || r.role === "operator";
+
+/**
+ * A runner that is claiming: a lease of it heartbeat within LIVE_LEASE_MS, or its last claim that found nothing is within
+ * IDLE_FRESH_MS. A runner that reports its status but claims nothing is not.
+ */
+export const isActive = (r: RunnerRow, now: number): boolean =>
+  (r.beatAt ?? -Infinity) >= now - LIVE_LEASE_MS || (r.idleClaimAt ?? -Infinity) >= now - IDLE_FRESH_MS;
+
+/** A runner's slots that are free now: its slots less the fast lane (with two or more slots) less its leases outside the own lane. */
+export const freeSlotsOf = (r: RunnerRow): number => {
+  const all = r.slots ?? 1;
+  return Math.max(0, all - (all >= 2 ? 1 : 0) - r.leased);
+};
+
+/** The calls the login may still start under its Max calls at once (Infinity without a limit). */
+export const callsLeftOf = (s: RunnerSnapshot, login: string): number => {
+  const max = settingsOf(s, login).maxCalls;
+  return max === null ? Infinity : Math.max(0, max - (s.leasedByLogin.get(login.toLowerCase())?.leased ?? 0));
+};
 
 /**
  * Whether a Task Runner credential of `login`, connected or not, offers one of `tiers` as it last reported (any tier before its first

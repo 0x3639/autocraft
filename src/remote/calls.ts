@@ -2,7 +2,7 @@
 // heartbeats while it runs and submits the reply. The rows and their writers live in the runners module
 // (src/data/runners); this file holds the rules: the claim order, eligibility, the lease routes' checks and the caller's poll.
 import type { ItemRef } from "../../web/src/api/types.ts";
-import { allocation, callQueue, ItemWithdrawnError, NoTakerError, stepOf, throwIfHalted, unitCalled, WaitLimitError } from "../agents/call.ts";
+import { allocation, callQueue, GivenBackError, ItemWithdrawnError, NoTakerError, stepOf, throwIfHalted, unitCalled, WaitLimitError } from "../agents/call.ts";
 import { packPrompt } from "../agents/runs.ts";
 import { scrubError } from "../agents/text.ts";
 import type { Usage } from "../classify/run.ts";
@@ -1010,7 +1010,11 @@ export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Pr
   }
 }
 
-type AwaitOptions = { onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession };
+type AwaitOptions = {
+  onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
+  /** Asked on each poll while the call is queued: a reason withdraws it and throws a GivenBackError (its bound runner can no longer take it). */
+  giveBack?: (nowMs: number) => Promise<string | null>;
+};
 
 const parseJson = (v: string | null): unknown => {
   if (!v) return {};
@@ -1056,6 +1060,11 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
         const waited = nowMs - (queued.queuedSince ?? queued.since);
         if (queued.parentId !== null && (waited >= STICKY_CAP_MS || (waited >= STICKY_MS && !poll.parentLive))) {
           if (await withdrawCall(db, id, "the helper holding the session did not take the follow-up", ["queued"])) return { state: "unclaimed" };
+          continue;
+        }
+        const back = opts.giveBack ? await opts.giveBack(nowMs) : null;
+        if (back !== null) {
+          if (await withdrawCall(db, id, `given back: ${back}`, ["queued"])) throw new GivenBackError(back);
           continue;
         }
         // Only time in the queue counts; a helper running the call is not waiting.

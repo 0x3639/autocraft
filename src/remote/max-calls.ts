@@ -1,6 +1,7 @@
 // Each user's "Max calls at once" for their user-local helpers (runners user settings, `max_calls`): the most calls all their
 // helpers hold leases on together (claimCall). No row means no limit.
 import type { Db } from "../db/index.ts";
+import { runnerChanged } from "./core-events.ts";
 import { loadUserSettings, MAX_CALLS_MAX, saveUserSettings } from "../data/runners/index.ts";
 
 export { MAX_CALLS_MAX };
@@ -18,7 +19,9 @@ export function parseMaxCalls(raw: unknown): number | null {
   return raw;
 }
 
-/** Stores the user's limit (null removes it); a change is audited. */
+/** Stores the user's limit (null removes it); a change is audited, and the items waiting on their runners are re-checked. */
 export async function setUserMaxCalls(db: Db, login: string, max: number | null): Promise<number | null> {
-  return (await saveUserSettings(db, login, { maxCalls: max }, login)).maxCalls;
+  const saved = (await saveUserSettings(db, login, { maxCalls: max }, login)).maxCalls;
+  await runnerChanged(db, login);
+  return saved;
 }

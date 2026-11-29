@@ -52,7 +52,8 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
     q.all(q.k.selectFrom("main.remote_cooloffs").select(["login", "until", "reason"]).where("until", ">", now)),
     q.all(q.k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
-        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or(INTERACTIVE_LIKE.map((p) => eb("c.prompt_id", "like", p)))).then(1).else(0).end()), eb.lit(0)).as("interactive")])
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or(INTERACTIVE_LIKE.map((p) => eb("c.prompt_id", "like", p)))).then(1).else(0).end()), eb.lit(0)).as("interactive"),
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.for_login", "is not", null).then(1).else(0).end()), eb.lit(0)).as("bound")])
       .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"])),
     deps.started(db, now),
     deps.denials(db, { runners: true }, now),
@@ -60,7 +61,7 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
   const logins = [...new Set(creds.map((r) => r.login))];
 
   const perToken = new Map<number, { leased: number; own: number; beat: number | null }>();
-  const leasedByLogin = new Map<LowerLogin, { leased: number; interactive: number }>();
+  const leasedByLogin = new Map<LowerLogin, { leased: number; interactive: number; bound: number }>();
   for (const l of leases) {
     const n = Number(l.n), own = Number(l.own_lane) === 1;
     if (l.token_id !== null) {
@@ -71,9 +72,11 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
     }
     if (l.user_login !== null) {
       const key = l.user_login.toLowerCase();
-      const u = leasedByLogin.get(key) ?? { leased: 0, interactive: 0 };
-      if (!own) u.leased += n;
-      else u.interactive += Number(l.interactive);
+      const u = leasedByLogin.get(key) ?? { leased: 0, interactive: 0, bound: 0 };
+      if (!own) {
+        u.leased += n;
+        u.bound += Number(l.bound);
+      } else u.interactive += Number(l.interactive);
       leasedByLogin.set(key, u);
     }
   }

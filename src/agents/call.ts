@@ -315,6 +315,9 @@ export function poolRoom(db: Db, reposOf: (i: number) => readonly string[] | und
 
 export class WaitLimitError extends Error {}
 
+/** A queued call withdrawn because the runners it is bound to can no longer take it (awaitCall's `giveBack`). */
+export class GivenBackError extends Error {}
+
 /** Records a Jev call (no account, no slot). */
 export async function startJevRun(db: Db, s: Omit<RunStart, "jobId" | "step" | "stage">): Promise<number> {
   return await insertRun(db, { ...s, ...stepOf(s.promptId) });

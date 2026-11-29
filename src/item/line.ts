@@ -134,9 +134,11 @@ function waitText(wait: Wait): string {
       if (d.why === "login-refresh" && login) return t("Waiting for {login}'s Task Runner (waiting for its login to refresh); {ends}", { login, ends });
       if (d.why === "not-ready" && login) return t("Waiting for {login}'s Task Runner (not ready to take work); {ends}", { login, ends });
       if (d.why === "busy" && login) return t("Waiting for {login}'s Task Runner (all slots busy); {ends}", { login, ends });
+      if (d.why === "no-model" && login) return t("Waiting for {login}'s Task Runner (it offers no model this task needs); {ends}", { login, ends });
       if (d.why === "manual-only" && login) return t("Waiting for {login}'s Task Runner (set to manual only); it ends when they allow this task or another runner claims it.", { login });
       if (d.why === "not-opted-in" || !login) {
         const repo = wait.ref.startsWith("repo:") ? refTail(wait.ref) : null;
+        if (d.why === "busy" && repo) return t("Waiting for a Task Runner opted in for {repo} (all slots busy); {ends}", { repo, ends });
         return repo
           ? t("Waiting for a Task Runner opted in for {repo}; {ends}", { repo, ends })
           : t("Waiting for a Task Runner that has opted in; {ends}", { ends });

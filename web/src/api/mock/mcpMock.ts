@@ -11,7 +11,10 @@ const TASKS = [
   { id: "classify", title: "Classify", about: "Gives each open item one type label and two flags (security, needs decision).", models: ["opus", "sonnet", "haiku"] },
   { id: "priority", title: "Priority", about: "Gives each open item a level from P0 to P4, then orders the merge queue and the waiting tasks by a work rank.", models: ["haiku"] },
   { id: "dupes", title: "Duplicates", about: "Finds items that describe the same bug or request as another open item, or one closed in the last year, and compares each group.", models: ["opus", "sonnet", "haiku"] },
-  { id: "core", title: "Item work", about: "Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue.", models: ["opus", "sonnet", "haiku"] },
+  { id: "review", title: "Review", about: "Reviews a pull request at its head, or an issue, in the item's workspace session.", models: ["opus"] },
+  { id: "fixup", title: "Fix-up", about: "Fixes review findings, red CI and merge conflicts on a pull request's branch.", models: ["sonnet"] },
+  { id: "fix", title: "Implement", about: "Implements an issue and opens its pull request.", models: ["opus"] },
+  { id: "postmerge", title: "Post-merge review", about: "Reviews a merged pull request that AutoCraft changed after its approval.", models: ["opus"] },
   { id: "checks", title: "Nightly checks and self-evaluation", about: "The nightly checks and the hourly self-evaluation are off with the new core; an operator can still request one by hand.", models: ["opus"] },
   { id: "other", title: "Other", about: "Calls of steps outside the stages above: the security scan's checks and private fixes, Discord mentions, searches and issue drafts, and any call whose step is not known.", models: ["haiku"] },
 ];
