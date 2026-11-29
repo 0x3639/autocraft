@@ -29,7 +29,7 @@ import {
   type SessionReport, type Task, type TaskRun, type TaskState,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
-import { notBuilt, NotBuiltError } from "../item/not-built.ts";
+import { NotBuiltError, unbuiltSeam } from "../item/not-built.ts";
 import { slugOf } from "../owners.ts";
 import { ciLogPath, PR_DIFF_PATH, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 
@@ -426,10 +426,11 @@ export function parseReport(text: string): { report: SessionReport } | { error: 
   return { report: v as unknown as SessionReport };
 }
 
-/** The item session's registered prompt; registering it is a contract request (contract-requests.md, T1.5). */
-export async function itemSessionPrompt(): Promise<SessionPrompt> {
-  return notBuilt("the item.session prompt");
-}
+/**
+ * The item session's registered prompt. Registering `item.session` in src/prompts/index.ts is still open (contract-requests.md,
+ * T1.5): an unbuilt seam, so the core runs no task on the real session seam while it remains (src/runner/core-steps.ts).
+ */
+export const itemSessionPrompt: () => Promise<SessionPrompt> = unbuiltSeam("session", "the item.session prompt (src/prompts/index.ts)");
 
 /**
  * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's own do task

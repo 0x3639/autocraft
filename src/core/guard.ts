@@ -21,6 +21,8 @@ import { setting, SETTINGS } from "../data/control/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
 import { runsAs, TERMINAL_STATES } from "../item/contract.ts";
+import type { TaskKind } from "../task/contract.ts";
+import type { AskKind } from "../github/write.ts";
 
 declare const guarded: unique symbol;
 
@@ -261,4 +263,35 @@ export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Prom
   const item = { scope: "item", action: { kind: "implement", bucket: "build" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
   const repo = { scope: "repo", need: "fix-issue", repo: ref.repo, as: "app" } as unknown as GuardedRepo;
   return { item, repo };
+}
+
+/** The write kind and bucket a pushing task's push goes as: a fix or a person's change is a fix-up, a CI fix a CI fix, a merge of the default branch a conflict push. */
+const TASK_PUSH: Partial<Record<TaskKind, Want<AskKind>>> = {
+  fix: { kind: "fixup", bucket: "fix" }, do: { kind: "fixup", bucket: "fix" }, "ci-fix": { kind: "cifix", bucket: "work" },
+  conflict: { kind: "conflict", bucket: "merge" }, update: { kind: "conflict", bucket: "merge" },
+};
+
+/** The write action a task's push is audited as, by kind. */
+export const TASK_PUSH_ACTION: Partial<Record<TaskKind, string>> = { fix: "fixup-push", do: "fixup-push", "ci-fix": "cifix-push", conflict: "conflict-push", update: "conflict-push" };
+
+/**
+ * The item core's grant for a task's push to a PR's branch (src/task/gate.ts, design 3.2 step 6): the core is on (setting core_v2),
+ * the task is the PR's running pushing task and started at `head`, the PR is held by the item core, not parked or ended, and it is
+ * still open at `head` on GitHub. Made as the app: AutoCraft authors the change. The gate's lease has checked the item's own
+ * conditions (I4, I8) right before; this grant is what write.ts takes.
+ */
+export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: string, live: Live): Promise<Guarded<AskKind> | Refused> {
+  const name = `${ref.repo}#${ref.number}`;
+  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
+  const row = await loadItemRow(db, ref);
+  if (!row || row.kind !== "pr") return { refused: `${name}: not a pull request the item core holds` };
+  if (TERMINAL_STATES.includes(row.state)) return { refused: `${name}: the pull request is ${row.state}` };
+  if (row.parked) return { refused: `${name}: the pull request is parked (${row.parked.kind} by ${row.parked.by})` };
+  const task = await loadTask(db, taskId);
+  if (!task || task.item.repo !== ref.repo || task.item.number !== ref.number) return { refused: `${name}: task ${taskId} is not its task` };
+  const want = TASK_PUSH[task.kind];
+  if (!want || !task.pushes) return { refused: `${name}: a ${task.kind} task does not push` };
+  if (task.state !== "running") return { refused: `${name}: ${task.kind} task ${taskId} is ${task.state}` };
+  if (task.headAtStart !== head) return { refused: `${name}: ${task.kind} task ${taskId} started at ${short(task.headAtStart)}, not ${short(head)}` };
+  return await liveAt(ref, head, live) ?? make(ref, want, head);
 }

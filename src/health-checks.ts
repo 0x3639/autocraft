@@ -17,6 +17,7 @@ import { interactiveSlotsOf } from "./remote/interactive-slots.ts";
 import { acceptedModels, familyOf } from "./remote/mode.ts";
 import { envVar } from "./env.ts";
 import type { Db } from "./db/index.ts";
+import { setting, SETTINGS } from "./data/control/index.ts";
 import { BEAT_MS } from "./db/leader.ts";
 import { RUNNER_FAILING_MS } from "./runner/deadlines.ts";
 import { capacityOf, capacityText } from "./runner/capacity.ts";
@@ -581,7 +582,20 @@ async function infraStopsCheck({ db }: CheckCtx): Promise<Check[]> {
   }) satisfies Check);
 }
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, infraStopsCheck];
+/**
+ * The item core (core v2): fails while the core_v2 setting is on and a real seam it runs on is not built yet. The core runs no
+ * task and queues no job then (src/runner/core-steps.ts unbuiltCoreSeams), so switching it on would leave every item waiting.
+ */
+async function coreCheck({ db }: CheckCtx): Promise<Check[]> {
+  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return [ok("core", "/pipeline")];
+  const { unbuiltCoreSeams } = await import("./runner/core-steps.ts");
+  const missing = unbuiltCoreSeams();
+  if (!missing.length) return [ok("core", "/pipeline")];
+  const text = `The item core is on, but it runs nothing: ${missing.length === 1 ? "a part it needs is" : `${missing.length} parts it needs are`} not built: ${clip(missing.join("; "), 400)}`;
+  return [{ id: "core", state: "fail", text, brief: "The item core is on but cannot run", since: null, count: missing.length, to: "/pipeline" }];
+}
+
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [coreCheck, runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, infraStopsCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

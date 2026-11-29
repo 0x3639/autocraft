@@ -8,29 +8,39 @@ import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
 import { headAccepted } from "../item/facts.ts";
 import { infraLayerOf } from "../effects/infra.ts";
-import { exec, fixupDir, Git } from "../fixup/git.ts";
+import { exec, fixupDir, Git, type Exec } from "../fixup/git.ts";
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { rustAttrChange, TEST_PATH } from "./test-guard.ts";
-import { notBuilt } from "../item/not-built.ts";
+import { unbuiltSeam } from "../item/not-built.ts";
+import { InfraError } from "../effects/infra.ts";
+import { guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../core/guard.ts";
+import { pushBranch, type Writer } from "../github/write.ts";
+import { pushFailure } from "../fixup/push-error.ts";
+import { Client } from "../mirror.ts";
+import { openImplementationPr } from "./kinds/implement.ts";
 
 export type GateDeps = {
   /** AutoCraft's clone of the repository, which holds the base and the session's commit (src/task/workspace.ts commitOf). */
   tree(input: GateInput): Promise<TreeReader>;
   /** fmt and clippy for the changed crates on a fresh build pod. */
-  lint(input: GateInput): Promise<GateProblem[]>;
+  lint(input: GateInput, db: Db): Promise<GateProblem[]>;
   /** One read-only model call judging the diff against the scope sentence. */
-  pushCheck(input: GateInput): Promise<GateProblem[]>;
-  /** The push with the head lease, recorded in own_pushes. */
-  push(input: GateInput): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string }>;
+  pushCheck(input: GateInput, db: Db): Promise<GateProblem[]>;
+  /**
+   * The push with the head lease, recorded in own_pushes. A refusal that says the branch moved or cannot take the push is
+   * `ok: false`; GitHub or the network failing for a moment throws InfraError("github").
+   */
+  push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string }>;
   /** The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none. */
   licences(input: GateInput, crates: string[]): Promise<Map<string, string | null>>;
 };
 
 /**
- * The real seam. lint, pushCheck, push and licences are carried to wave 2 (core-v2/contract-requests.md, T1.6); until then
- * they throw NotBuiltError, which runTask rethrows instead of counting a try.
+ * The real seam. An implement task's push opens its own PR (`openImplementationPr`); every other push goes to the PR's branch
+ * (`pushPrHead`). lint, pushCheck and licences are not built (core-v2/contract-requests.md, T1.6): they are registered
+ * unbuilt seams, so the core runs no task on these seams while they remain (src/runner/core-steps.ts).
  */
 export const gateDeps: GateDeps = {
   tree: async (input) => {
@@ -38,11 +48,43 @@ export const gateDeps: GateDeps = {
     await g.init();
     return g;
   },
-  lint: async () => notBuilt("gateDeps.lint"),
-  pushCheck: async () => notBuilt("gateDeps.pushCheck"),
-  push: async () => notBuilt("gateDeps.push"),
-  licences: async () => notBuilt("gateDeps.licences"),
+  lint: unbuiltSeam("gate", "gateDeps.lint (fmt and clippy on a fresh build pod)"),
+  pushCheck: unbuiltSeam("gate", "gateDeps.pushCheck (the push check model call)"),
+  push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
+  licences: unbuiltSeam("gate", "gateDeps.licences (cargo metadata on a fresh build pod)"),
 };
+
+/** `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. */
+export type PushDeps = { exec: Exec; root: string; live: Live };
+const realPushDeps = (db: Db): PushDeps => ({ exec, root: fixupDir(), live: liveOf(db, new Client(100)) });
+const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().slice(0, max);
+
+/**
+ * The push of a task's commit to its PR's branch (design 3.2 step 6), under the item core's grant (guardTaskPush, which reads the
+ * PR on GitHub at the task's starting head) and with git's lease on that head, through write.ts, which records it in own_pushes
+ * and push_outcomes. The commit is in AutoCraft's clone, where the harness made it. A branch that moved, or a push GitHub refuses
+ * for good (no access to the fork, a workflow file, a protected branch), pushes nothing and says why; a failure that passes is
+ * infra on the github layer.
+ */
+export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<{ ok: true; head: string } | { ok: false; detail: string }> {
+  const { repo, number } = input.task.item;
+  const action = TASK_PUSH_ACTION[input.task.kind];
+  if (!action) return { ok: false, detail: `a ${input.task.kind} task pushes no pull request branch` };
+  const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  if ("refused" in g) return { ok: false, detail: g.refused };
+  const row = (await loadItems(db, [{ repo, number }], "pr")).get(refKey(repo, number));
+  if (!row || row.kind !== "pr" || !row.head_repo || !row.head_ref) return { ok: false, detail: `${repo}#${number} has no head branch AutoCraft knows` };
+  const git = new Git(d.exec, d.root, repo);
+  await git.init();
+  const w: Writer = { db, login: "core" };
+  const changed = input.diff.reduce((n, f) => n + f.patch.split("\n").filter((l) => /^[+-](?![+-]{2} )/.test(l)).length, 0);
+  const r = await pushBranch(w, git, action, g, { remote: row.head_repo, branch: row.head_ref, sha: input.commit },
+    { task: input.task.id, from: input.base, to: input.commit, files: input.diff.map((f) => f.path), changed });
+  if (r.code === 0) return { ok: true, head: input.commit };
+  const f = pushFailure(r.stderr, "GitHub refused the push to the pull request's branch");
+  if (f.kind === "retry" && f.infra) throw new InfraError("github", oneLine(f.reason));
+  return { ok: false, detail: oneLine(f.reason) };
+}
 
 /**
  * Runs the steps in order. The harness steps (lease, mechanical, dependencies) all run, so a refusal there names every problem
@@ -68,7 +110,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     if (refused !== null) return { pass: false, step: refused, problems: found };
     for (const [s, run] of [["lint", deps.lint], ["push-check", deps.pushCheck]] as const) {
       step = s;
-      const problems = await run(input);
+      const problems = await run(input, db);
       if (problems.length) return { pass: false, step: s, problems };
     }
     // Lint and the push check take minutes: a person may have held, reopened or asked meanwhile.
@@ -76,7 +118,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     const late = await lease(db, input);
     if (late.length) return { pass: false, step, problems: late };
     step = "push";
-    const pushed = await deps.push(input);
+    const pushed = await deps.push(input, db);
     if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };
     return { pass: true, head: pushed.head, ...(pushed.pr !== undefined && { pr: pushed.pr }), steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
   } catch (e) {
@@ -98,7 +140,7 @@ export async function mergeGate(db: Db, input: GateInput, deps: Pick<GateDeps, "
     const refused = await lease(db, input);
     if (refused.length) return { pass: false, step, problems: refused };
     step = "push";
-    const pushed = await deps.push(input);
+    const pushed = await deps.push(input, db);
     if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };
     return { pass: true, head: pushed.head, steps: [{ step: "lease", ok: true }, { step: "push", ok: true }] };
   } catch (e) {

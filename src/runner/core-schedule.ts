@@ -6,7 +6,7 @@
 import type { Db } from "../db/index.ts";
 import { enqueueJobs, loadLastJobPerStep, loadLiveJobs, type NewJob } from "../data/jobs/index.ts";
 import { SWEEP_EVERY_MS } from "../item/sweep.ts";
-import { coreOn, effectsWork, itemWork, taskWork } from "./core-steps.ts";
+import { coreOn, effectsWork, itemWork, taskWork, unbuiltCoreSeams } from "./core-steps.ts";
 import { APPROVED_LANE } from "./steps.ts";
 
 /** Who the core's jobs are requested by: not the autopilot, so they run while the pipeline switch is off. */
@@ -14,9 +14,9 @@ export const CORE_USER = "core";
 /** Least time between two effects jobs that only poll the merge queues. */
 export const QUEUE_POLL_MS = 60_000;
 
-/** Queues the core's due jobs; returns how many were queued. */
+/** Queues the core's due jobs; returns how many were queued. None while a real seam of the core is not built (the `core` health check names it). */
 export async function scheduleCore(db: Db, nowMs: number = Date.now()): Promise<number> {
-  if (!(await coreOn(db))) return 0;
+  if (!(await coreOn(db)) || unbuiltCoreSeams().length) return 0;
   const now = new Date(nowMs).toISOString();
   const live = await loadLiveJobs(db);
   const has = (step: string) => live.some((j) => j.step === step);
