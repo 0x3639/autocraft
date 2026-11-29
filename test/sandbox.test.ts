@@ -1,18 +1,15 @@
-import { SAMPLE_CIFIX_PRS } from "../src/legacy/cifix/types.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { askClaude } from "../src/classify/run.ts";
+import { askClaude, type SessionAsk } from "../src/classify/run.ts";
 import { claudeArgs, claudeParts } from "../src/prompts/index.ts";
-import { SAMPLE_COMPARE_PRS, SAMPLE_FIXUP_PRS } from "../src/prompts/samples.ts";
-import { SAMPLE_FIXUP_CHECK } from "../src/legacy/patchcheck/types.ts";
+import { SAMPLE_COMPARE_PRS } from "../src/prompts/samples.ts";
 import { SAMPLE_VERIFY_PLAN } from "../src/security/types.ts";
 import { BatchReader, buildCheckout, holdCheckouts, pruneCheckouts, safePath } from "../src/sandbox/checkout.ts";
 import { REPO_PATH, sandboxCommand } from "../src/sandbox/command.ts";
-import type { SessionAsk } from "../src/task/lint/resume.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -64,8 +61,7 @@ describe("sandbox command", () => {
 
 describe("sandbox adoption", () => {
   const cases = [
-    ["fixup.patch", SAMPLE_FIXUP_PRS, 20], ["cifix.patch", SAMPLE_CIFIX_PRS, 20], ["verify.plan", SAMPLE_VERIFY_PLAN, 20],
-    ["fixup.check", SAMPLE_FIXUP_CHECK, 20],
+    ["dupes.compare-prs.opus", SAMPLE_COMPARE_PRS, 20], ["verify.plan", SAMPLE_VERIFY_PLAN, 20],
   ] as const;
   for (const [id, sample, turns] of cases) {
   }
@@ -214,12 +210,12 @@ describe("askClaude in tool mode", async () => {
     const runner = await fakeTaskRunner(db, (c) => ({ text: c.resume ? "second" : "first", sessionId: "s1", turns: 1 }));
     try {
       const session: SessionAsk = {};
-      assert.equal((await askClaude("fixup.patch", "sonnet", SAMPLE_FIXUP_PRS, db, { checkout, session }))!.text, "first");
+      assert.equal((await askClaude("dupes.compare-prs.opus", "sonnet", SAMPLE_COMPARE_PRS, db, { checkout, session }))!.text, "first");
       const kept = session.kept!;
       assert.equal(kept.checkout, checkout);
       assert.ok(!runner.calls[0]!.hints.claude!.args.includes("--no-session-persistence"), "the session is kept");
       const again: SessionAsk = { resume: { session: kept, message: "fix it" } };
-      assert.equal((await askClaude("fixup.patch", "sonnet", SAMPLE_FIXUP_PRS, db, { checkout, session: again }))!.text, "second");
+      assert.equal((await askClaude("dupes.compare-prs.opus", "sonnet", SAMPLE_COMPARE_PRS, db, { checkout, session: again }))!.text, "second");
       assert.equal(runner.calls[1]!.resume?.parentCallId, runner.calls[0]!.callId);
       assert.match(runner.calls[1]!.stdin, /fix it/);
     } finally {

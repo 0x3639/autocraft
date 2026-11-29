@@ -34,19 +34,19 @@ function seedPrompts(): Map<string, Rev[]> {
   const rev = (rev: number, kind: Rev["kind"], body: string, author: string, min: number, note: string, follows = false, fromRev: number | null = null): Rev =>
     ({ rev, kind, body, follows, author, at: ago(min), note, fromRev, active: false, version: versionOf(stripLocks(body)) });
   const m = new Map<string, Rev[]>();
-  const session = codeBody("fix.session");
-  m.set("fix.session", [
-    rev(3, "edit", variant("fix.session", "edit"), "kiri-n", 95, "Ask for the reference section checked"),
-    rev(2, "edit", variant("fix.session", "edit").replace("name the reference page section you checked.", "keep it short."), "ochre-fox", 2900, "Prefer small fixes"),
+  const session = codeBody("task.fix");
+  m.set("task.fix", [
+    rev(3, "edit", variant("task.fix", "edit"), "kiri-n", 95, "Ask for the reference section checked"),
+    rev(2, "edit", variant("task.fix", "edit").replace("name the reference page section you checked.", "keep it short."), "ochre-fox", 2900, "Prefer small fixes"),
     rev(1, "release", session, "release", 2900, "Release default", true),
   ]);
-  m.set("fixup.check", [
-    rev(2, "edit", variant("fixup.check", "edit"), "ochre-fox", 4300, "Prefer small fixes before merge"),
-    rev(1, "release", variant("fixup.check", "older"), "release", 4300, "Release default", true),
+  m.set("dupes.compare-prs.opus", [
+    rev(2, "edit", variant("dupes.compare-prs.opus", "edit"), "ochre-fox", 4300, "Prefer small fixes before merge"),
+    rev(1, "release", variant("dupes.compare-prs.opus", "older"), "release", 4300, "Release default", true),
   ]);
-  m.set("fixup.patch", [
-    rev(2, "edit", variant("fixup.patch", "relock"), "kiri-n", 7200, "Keep diffs minimal"),
-    rev(1, "release", codeBody("fixup.patch"), "release", 7200, "Release default", true),
+  m.set("classify.haiku", [
+    rev(2, "edit", variant("classify.haiku", "relock"), "kiri-n", 7200, "Keep diffs minimal"),
+    rev(1, "release", codeBody("classify.haiku"), "release", 7200, "Release default", true),
   ]);
   for (const list of m.values()) list[0]!.active = true;
   return m;

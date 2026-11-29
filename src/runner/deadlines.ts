@@ -3,7 +3,6 @@
 // times the items of the job. The registry's `maxMin` (src/stages/registry.ts) is the floor from the history of finished jobs;
 // the deadline is the larger of the two, so a job is never stopped while the code would still let it work.
 import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
-import { AREAS_MAX, FINDINGS_PER_AREA_MAX } from "../security/rules.ts";
 import { TRY_TURNS_MAX, TURN_CALL, TURN_QUEUE_WAIT_MS } from "../task/session.ts";
 import { stepMaxMin } from "../stages/registry.ts";
 
@@ -28,10 +27,6 @@ export const STEP_PLANS: Record<string, Plan> = {
   "dupes-compare": { calls: [item("dupes.compare-prs.opus"), item("dupes.compare-issues.sonnet")], items: 20 },
   "areas-propose": { calls: [item("areas.propose")], items: 1 },
   "areas-suggest": { calls: [item("areas.suggest")], items: 1 },
-  // One threat model, then per area an audit and a verify of each finding it may report, and a scan test of each (feature scan-tests).
-  "security-scan": { calls: [item("security.model"), ...Array.from({ length: AREAS_MAX }, () => item("security.area")), ...Array.from({ length: AREAS_MAX * FINDINGS_PER_AREA_MAX }, () => item("security.verify")), ...Array.from({ length: AREAS_MAX * FINDINGS_PER_AREA_MAX }, () => item("security.scantest"))], items: 1 },
-  // A job holds one round: the review of a passed build and the next patch, or one patch. The build runs between jobs.
-  "security-fix": { calls: [item("security.fix", true), item("security.fixcheck")], items: 1 },
 };
 
 /** Minutes one call can take: each attempt runs the first turn and the lint follow-ups at the prompt's time limit, and a patch call adds the check tool's wall time. */

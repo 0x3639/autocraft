@@ -6,7 +6,6 @@ import { startPodLauncher } from "../build/launcher.ts";
 import { acquireLock } from "../mirror.ts";
 import { audit } from "../dash/audit.ts";
 import { scopeToTracked } from "../repos.ts";
-import { linkRepeatedFindings } from "../security/scan.ts";
 import { execJob } from "./exec.ts";
 import { exitCodeOf } from "./lifecycle.ts";
 import { isDraining, isEnabled, LimitError, pipelineState, resetLimitCount, setEnabled, setLimit } from "./autopilot.ts";
@@ -102,8 +101,6 @@ async function serve(): Promise<void> {
   stalls.step("the startup clean-ups");
   const gone = await dropRetired(db);
   if (gone.length) console.log(`runner: dropped ${gone.join(", ")}`);
-  const linked = await linkRepeatedFindings(db);
-  if (linked) console.log(`runner: linked ${linked} security findings to the earlier findings they repeat`);
   stalls.step("the worker API start");
   const runner = new Runner({ db, lockFile: lock, maxJobs: Number(envVar("RUNNER_JOBS")) || DEFAULT_MAX_JOBS });
   // Fencing: a leader that lost its lease starts nothing more, kills its jobs and exits at once, so its container restarts

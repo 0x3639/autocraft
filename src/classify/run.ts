@@ -7,7 +7,6 @@ import { loadLiveConfig } from "../data/control/index.ts";
 import { askJevCloudflare, jevCloudflareConfig } from "../agents/jev-cloudflare.ts";
 import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
 import { allocation, itemRepos, NoTakerError, poolRoom, repoBatches, runAsUnit, type PoolRoom, type PoolUnit, startJevRun, isHalt } from "../agents/call.ts";
-import { type KeptSession, type SessionAsk } from "../task/lint/resume.ts";
 import { finishRun } from "../agents/runs.ts";
 import { fixTurnMessage, mergeFixFields, needsFixTurn, type Lint, type LintProblem } from "../replylint.ts";
 import { scrubError } from "../agents/text.ts";
@@ -43,6 +42,11 @@ import { saveJevChunk, saveVerdicts as saveVerdictRows, type JevFailed, type Ver
 import { ensurePrompts, guidanceOf } from "../data/prompts/index.ts";
 import { loadCallPrompt } from "../data/runners/index.ts";
 import { effect } from "../db/effects.ts";
+
+/** A model session a sandboxed call kept: its id, store directory, account and the checkout it worked in. */
+export type KeptSession = { id: string; dir: string; account: string; checkout: string };
+/** `resume`: continue a kept session with a message; `kept`: set by a sandboxed call to the session it kept. */
+export type SessionAsk = { resume?: { session: KeptSession; message: string }; kept?: KeptSession };
 
 export function loadRefs(file: string): { repo: string; number: number }[] {
   const out: { repo: string; number: number }[] = [];

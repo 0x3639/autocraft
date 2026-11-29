@@ -9,7 +9,7 @@ import { forHarness } from "../src/remote/calls.ts";
 import { agentsDefinition, MCP_PATH } from "../src/sandbox/agents.ts";
 import type { TaskBundle } from "../src/remote/protocol.ts";
 
-const BUNDLE: Omit<TaskBundle, "callId"> = { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "high", timeoutSeconds: 60, maxTurns: 20, stdin: "", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
+const BUNDLE: Omit<TaskBundle, "callId"> = { promptId: "dupes.compare-prs.opus", promptVersion: "1", tier: "top", effort: "high", timeoutSeconds: 60, maxTurns: 20, stdin: "", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
 
 /** Every way a call of each prompt is rendered: without a checkout, and sandboxed with the reference and docs flags. */
 function cases(): { name: string; id: ClaudePromptId; input: never; sandboxed: boolean; reference: boolean }[] {
@@ -61,7 +61,7 @@ test("a helper's path root moves only the marked sandbox paths and the path argu
   }
   assert.ok(paths > 0 && seen > 0);
 
-  const args = claudeArgs("fixup.patch", "sonnet", true, { config: MCP_PATH, servers: ["items"] }, null, false, true, true);
+  const args = claudeArgs("dupes.compare-prs.opus", "sonnet", true, { config: MCP_PATH, servers: ["items"] }, null, false, true, true);
   const agents = JSON.stringify(agentsDefinition(["items"]));
   const b = { ...BUNDLE, hints: { claude: { args, agents } } };
   // A Claude Code that takes every flag the arguments carry (the task budget included).

@@ -7,13 +7,10 @@
 // nothing a person types can reach a model's prompt or a shell.
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { featureOn } from "../build/features.ts";
 import { envVar } from "../env.ts";
 import { stageOfStep } from "../stages/registry.ts";
 import { byOfJob } from "../github/guard.ts";
 import { stepDeadlineMin } from "./deadlines.ts";
-import { jobRunId } from "./resuming.ts";
-import { findingKey, loadFindings, loadScans } from "../data/security/index.ts";
 import type { Db } from "../db/index.ts";
 
 /** `cliOnly`: set from the command line only; the dashboard's run-step form does not offer it and refuses it. */
@@ -127,29 +124,17 @@ export function modelsOf(step: StepDef | undefined, params: Params): string[] {
 /** Models that run on a Task Runner (everything but Jev). */
 export const usesClaude = (models: string[]): boolean => models.some((m) => m !== "jev");
 
-/** The nightly checks run only for repos whose build feature is switched on. */
-async function checkNightlyOn(db: Db, p: Params): Promise<string | null> {
-  return await featureOn(db, "nightly", String(p.repo)) ? null : `the Nightly checks feature is off for ${p.repo}`;
-}
+/** Why a frozen feature's steps refuse: the item core replaced the machinery they ran on. */
+const OFF = {
+  security: "security scans and fixes are off until they are rebuilt on the new core",
+  nightly: "the nightly checks are off until they are rebuilt on the new core",
+  areas: "areas are off until they are rebuilt on the new core",
+};
 
 const SECURITY_FINDING_PARAMS: ParamDef[] = [
   { name: "repo", label: "Repo", kind: "repo", required: true },
   { name: "number", label: "Finding", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the finding's number in the repo" },
 ];
-
-/** The finding exists and is in a state the step works on. */
-async function securityFindingCheck(db: Db, p: Params, states: string[]): Promise<string | null> {
-  const key = findingKey(String(p.repo), Number(p.number));
-  const row = (await loadFindings(db, [key], { internal: true })).get(key);
-  if (!row) return "no such finding";
-  return states.includes(row.state) ? null : `the finding is ${row.state}`;
-}
-
-async function securityLandDeps(ctx: StepContext): Promise<import("../security/land.ts").LandDeps> {
-  const { exec, fixupDir } = await import("../github/git.ts");
-  const { pipelineAccount } = await import("../github/pipeline-account.ts");
-  return { exec, root: fixupDir(), who: () => pipelineAccount(exec), log: ctx.log };
-}
 
 /** The run number a step records in agent_runs.stage: its stage's, from the registry. */
 function runStage(step: string): number {
@@ -325,19 +310,8 @@ export const STEPS: StepDef[] = [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "scan", label: "Scan", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the scan row the API created" },
     ],
-    check: async (db, p) => {
-      const row = (await loadScans(db, [Number(p.scan)])).get(Number(p.scan));
-      if (!row || row.repo !== p.repo) return "no such scan";
-      return ["modeling", "scanning", "verifying"].includes(row.state) ? null : `the scan already ended (${row.state})`;
-    },
-    run: async (ctx) => {
-      const { runScan } = await import("../security/scan.ts");
-      const { realDeps } = await import("../security/real.ts");
-      const { usageRunId } = await import("../security/real.ts");
-      ctx.usageRun(usageRunId(Number(ctx.params.scan)));
-      const deps = realDeps(ctx.db, Number(ctx.params.scan), { cancelled: ctx.cancelled, log: ctx.log, progress: ctx.progress, resumes: ctx.job.resumes });
-      return runScan(ctx.db, Number(ctx.params.scan), { ...deps, confirmed: async () => {} });
-    },
+    check: async () => OFF.security,
+    run: async () => { throw new Error(OFF.security); },
   },
   {
     name: "security-fix",
@@ -348,21 +322,8 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     models: ["opus"],
     params: SECURITY_FINDING_PARAMS,
-    check: async (db, p) => securityFindingCheck(db, p, ["fixing"]),
-    run: async (ctx) => {
-      const { runFix, defaultFixDeps } = await import("../security/fix.ts");
-      const { usageRunId } = await import("../security/real.ts");
-      const { rawFinding } = await import("../security/store.ts");
-      const repo = String(ctx.params.repo), n = Number(ctx.params.number);
-      const scan = (await rawFinding(ctx.db, repo, n))!.scan_id;
-      ctx.usageRun(usageRunId(scan));
-      const { leaseItem } = await import("./leases.ts");
-      const release = await leaseItem(ctx.db, `finding:${repo}#${n}`, ctx.log);
-      if (!release) return `${repo}#${n}: another job is working this finding`;
-      try {
-        return await runFix(ctx.db, repo, n, defaultFixDeps(ctx.db, scan, { cancelled: ctx.cancelled, log: ctx.log }));
-      } finally { await release(); }
-    },
+    check: async () => OFF.security,
+    run: async () => { throw new Error(OFF.security); },
   },
   {
     name: "security-land",
@@ -373,11 +334,8 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     exclusive: "security-write",
     params: SECURITY_FINDING_PARAMS,
-    check: async (db, p) => securityFindingCheck(db, p, ["landing"]),
-    run: async (ctx) => {
-      const { runLand } = await import("../security/land.ts");
-      return runLand(ctx.db, String(ctx.params.repo), Number(ctx.params.number), byOfJob(ctx.job.requestedBy), await securityLandDeps(ctx));
-    },
+    check: async () => OFF.security,
+    run: async () => { throw new Error(OFF.security); },
   },
   {
     name: "security-advisory",
@@ -388,11 +346,8 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     exclusive: "security-write",
     params: SECURITY_FINDING_PARAMS,
-    check: async (db, p) => securityFindingCheck(db, p, ["landing"]),
-    run: async (ctx) => {
-      const { runAdvisory } = await import("../security/land.ts");
-      return runAdvisory(ctx.db, String(ctx.params.repo), Number(ctx.params.number), byOfJob(ctx.job.requestedBy), await securityLandDeps(ctx));
-    },
+    check: async () => OFF.security,
+    run: async () => { throw new Error(OFF.security); },
   },
   {
     name: "security-publish",
@@ -403,11 +358,8 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     exclusive: "security-write",
     params: [...SECURITY_FINDING_PARAMS, { name: "cve", label: "CVE", kind: "int", min: 0, max: 1, default: 0, help: "1 to request a CVE" }],
-    check: async (db, p) => securityFindingCheck(db, p, ["landed", "advisory"]),
-    run: async (ctx) => {
-      const { runPublish } = await import("../security/land.ts");
-      return runPublish(ctx.db, String(ctx.params.repo), Number(ctx.params.number), byOfJob(ctx.job.requestedBy), Number(ctx.params.cve) === 1, await securityLandDeps(ctx));
-    },
+    check: async () => OFF.security,
+    run: async () => { throw new Error(OFF.security); },
   },
   {
     name: "rank",
@@ -448,15 +400,8 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     models: ["opus"],
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
-    run: async (ctx) => {
-      const { proposeAreas } = await import("../areas/propose.ts");
-      const { baseCheckout } = await import("../dupes/compare.ts");
-      const repo = String(ctx.params.repo), usageRun = jobRunId("areas", ctx.job);
-      ctx.usageRun(usageRun);
-      ctx.handled(1);
-      const id = await proposeAreas(ctx.db, repo, { by: ctx.job.requestedBy, checkout: (r) => baseCheckout(ctx.db, r), usageRun, log: ctx.log });
-      return id === null ? `${repo}: no usable proposal` : `${repo}: proposal ${id} is waiting for an operator`;
-    },
+    check: async () => OFF.areas,
+    run: async () => { throw new Error(OFF.areas); },
   },
   {
     name: "areas-suggest",
@@ -466,14 +411,8 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     models: ["sonnet"],
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
-    run: async (ctx) => {
-      const { suggestAreas } = await import("../areas/propose.ts");
-      const repo = String(ctx.params.repo), usageRun = jobRunId("areas", ctx.job);
-      ctx.usageRun(usageRun);
-      ctx.handled(1);
-      const id = await suggestAreas(ctx.db, repo, { by: ctx.job.requestedBy, usageRun, log: ctx.log });
-      return id === null ? `${repo}: no new area suggested` : `${repo}: suggestion ${id} is waiting for an operator`;
-    },
+    check: async () => OFF.areas,
+    run: async () => { throw new Error(OFF.areas); },
   },
   {
     name: "areas-rescan",
@@ -487,13 +426,8 @@ export const STEPS: StepDef[] = [
       { name: "repo", label: "Repo", kind: "repo", required: true },
       { name: "limit", label: "At most", kind: "int", min: 1, max: 30000, default: 5000, help: "items in this job" },
     ],
-    run: async (ctx) => {
-      const { assignAreas } = await import("../areas/assign.ts");
-      const usageRun = jobRunId("areas", ctx.job);
-      ctx.usageRun(usageRun);
-      const r = await assignAreas(ctx.db, { repo: String(ctx.params.repo), limit: Number(ctx.params.limit), rescan: true, usageRun, onSent: ctx.handled, cancelled: ctx.cancelled, progress: ctx.progress, log: ctx.log });
-      return `${ctx.params.repo}: ${r.due} items asked; Jev settled ${r.jev}, Haiku ${r.haiku}; ${r.none} fit none of the areas, ${r.left} unanswered`;
-    },
+    check: async () => OFF.areas,
+    run: async () => { throw new Error(OFF.areas); },
   },
   {
     name: "nightly",
@@ -502,15 +436,8 @@ export const STEPS: StepDef[] = [
     stage: runStage("nightly"),
     requires: "operator",
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true }],
-    check: async (db, p) => await checkNightlyOn(db, p),
-    run: async (ctx) => {
-      const { runNightly } = await import("../nightly/index.ts");
-      const refused = await checkNightlyOn(ctx.db, ctx.params);
-      if (refused) throw new Error(refused);
-      const r = await runNightly(ctx.db, { repo: String(ctx.params.repo), onHandled: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
-      ctx.acted(r.queued);
-      return `${r.repo}: queued ${r.queued}, skipped ${r.skipped}, collected ${r.collected}`;
-    },
+    check: async () => OFF.nightly,
+    run: async () => { throw new Error(OFF.nightly); },
   },
   {
     name: "eval",

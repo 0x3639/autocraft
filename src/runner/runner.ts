@@ -24,7 +24,6 @@ import { drainCommands, pruneCommands } from "../github/commands.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
 import { now, pruneJobs, scrub } from "./jobs.ts";
 import { endJob, recoverJobs } from "./lifecycle.ts";
-import { advanceScanTests, loadScanTestWork } from "../security/scantest.ts";
 import { OffThread } from "./offthread.ts";
 import { buildDiffFacts } from "../task/review/diff.ts";
 import { laneOf, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
@@ -321,13 +320,13 @@ export class Runner {
     const webhooksDue = !this.webhooking && at - this.webhookAt >= WEBHOOK_DRAIN_MS;
     if (webhooksDue) this.webhookAt = at;
     try {
-      const [start, staleTasks, scanTests, seqs, plan, webhooks] = await db.together(() => Promise.all([
-        this.loadStart(at), loadStaleTasks(db, at), loadScanTestWork(db), db.seqs(), this.planning ? null : loadPlanDue(db, at),
+      const [start, staleTasks, seqs, plan, webhooks] = await db.together(() => Promise.all([
+        this.loadStart(at), loadStaleTasks(db, at), db.seqs(), this.planning ? null : loadPlanDue(db, at),
         webhooksDue ? this.webhookWork() : null,
         refreshReadIdentity(db).catch((e: unknown) => this.o.log(`GitHub identity not refreshed: ${(e as Error).message}`)),
       ]));
       this.passed(READS);
-      return { at, wave: { ...start, staleTasks, scanTests, seqs, plan, webhooks }, webhooksDue, stale: false };
+      return { at, wave: { ...start, staleTasks, seqs, plan, webhooks }, webhooksDue, stale: false };
     } catch (e) {
       this.fault(READS, e, "fail");
       return { at, wave: null, webhooksDue, stale: true };
@@ -423,14 +422,6 @@ export class Runner {
     }
     // What a part reads while nothing wrote since the wave.
     const wave = (): TickReads["wave"] => (read.stale ? null : read.wave);
-    // The build task of a scan test is read here (database only); a finding whose test ended can then start its automatic fix.
-    try {
-      for (const t of await advanceScanTests(this.db, wave()?.scanTests)) {
-        read.stale = true;
-        this.o.log(`security: scan test of ${t.repo} finding ${t.number}: ${t.state}`);
-      }
-      this.passed("security scan tests");
-    } catch (e) { this.fault("security scan tests", e); }
     if (this.planning) return;
     try {
       const due = await planDue(this.db, read.at, wave()?.plan ?? undefined);

@@ -37,14 +37,14 @@ const rows = async () => await db.all(db.k.selectFrom("prompt_revisions").select
 const audits = async () => (await db.all(db.k.selectFrom("audit").select(["action", "target"]).where("action", "like", "prompt-%"))).length;
 
 test("saves are checked, rolled back and switched to the release, with their audit rows", async () => {
-  const id = "fixup.patch";
+  const id = "task.fix";
   const code = codeBody(id);
   const by = "maintainer";
   const add = (text: string, at = 0): string => `${code.slice(0, at)}${text}${code.slice(at)}`;
   const outputAt = code.indexOf("⟦locked:output⟧");
   const refused = [
-    { why: "a locked block changed", body: code.replace("Reply with ONLY one JSON object:", "Reply with one JSON object:") },
-    { why: "a placeholder dropped", body: code.replace("⟦locked:repo_access⟧{{repo_access}}⟦/locked⟧", "") },
+    { why: "a locked block changed", body: code.replace("Outcomes:", "Outcome:") },
+    { why: "a placeholder dropped", body: code.replace("{{task}}", "") },
     { why: "a placeholder added", body: add("Also see {{discussion}}.\n\n") },
     { why: "a credential", body: add("Use token abcdefghijklmnop1234 for the API.\n\n") },
     { why: "too large", body: add(`${"Look closer. ".repeat(4000)}\n\n`) },
@@ -83,7 +83,7 @@ test("saves are checked, rolled back and switched to the release, with their aud
   assert.deepEqual((await releaseFlag(db, id)).newerDefault, false);
 
   // An edit made against an older default (a release has changed the code since): the flag is raised and shows the change.
-  const older = codeDefault(id).body.replace("Make exactly those changes and nothing else.", "Make those changes.");
+  const older = codeDefault(id).body.replace("and nothing else", "only");
   assert.notEqual(older, codeDefault(id).body, "the older default differs from the code's");
   const old = { prompt_id: id, scope: "base", at: "2026-11-28T00:00:00Z", from_rev: null, author: "release", note: "older release" };
   await db.run(db.k.updateTable("prompt_revisions").set({ active: 0 }).where("prompt_id", "=", id));
@@ -94,7 +94,7 @@ test("saves are checked, rolled back and switched to the release, with their aud
   const flag = await releaseFlag(db, id);
   assert.equal(flag.newerDefault, true);
   assert.equal(flag.structureChanged, false);
-  assert.ok(flag.diff?.some((l) => l.kind === "add" && "text" in l && l.text.includes("Make exactly those changes")), "the diff shows what the release changed");
+  assert.ok(flag.diff?.some((l) => l.kind === "add" && "text" in l && l.text.includes("and nothing else")), "the diff shows what the release changed");
   assert.ok((await useRelease(db, { id, by, note: "take the new wording" })).ok);
   assert.equal((await releaseFlag(db, id)).newerDefault, false, "switching to the release clears the flag");
   await ensurePrompts(db);
