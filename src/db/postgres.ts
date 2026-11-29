@@ -11,6 +11,7 @@ import type { DB, DbRole, Row } from "./index.ts";
 import { bindParams, parseParams, rewriteForPostgres, rewriteScriptForPostgres, type ParsedParams } from "./params.ts";
 import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
 import { fenceSql } from "./fence.ts";
+import { AnswerTimeout, ConnectionLost, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
 import { COLUMNS } from "./types.ts";
 
 /**
@@ -165,11 +166,23 @@ export function writesRows(text: string): boolean {
   return head === "insert" || head === "update" || head === "delete" || head === "merge";
 }
 
+const READ_HEADS = new Set(["select", "with", "values", "show", "table"]);
+
+/**
+ * Whether a statement only reads, so running it again on a fresh connection is safe: one SELECT, WITH, VALUES, SHOW or TABLE
+ * statement that writes no rows (writesRows). A SELECT of a function with an effect is taken as a read: the ones the code sends
+ * outside transactions (pg_notify, setval) may run twice.
+ */
+export function readsOnly(text: string): boolean {
+  const head = STATEMENT_HEAD.exec(text)?.[1]?.toLowerCase();
+  return !!head && READ_HEADS.has(head) && !writesRows(text) && !/;\s*\S/.test(text);
+}
+
+/** Waits before each new try of a statement or transaction whose connection broke (retryLost); one try more than waits. */
+export const LOST_RETRY_MS = [200, 500, 1_000];
+
 /** `s` as an SQL string literal (standard_conforming_strings, the default: only quotes are doubled). */
 const quoteLiteral = (s: string): string => `'${s.replaceAll("'", "''")}'`;
-
-/** The error a statement fails with when its answer did not come within the limit (`answerWithin`). */
-export class AnswerTimeout extends Error {}
 
 /**
  * Bounds every round trip on `client`: an answer missing after `ms` fails the statement with an AnswerTimeout and closes
@@ -193,6 +206,19 @@ function answerWithin(client: Pg.PoolClient, ms: number): void {
     // The statement's own failure once the connection is closed is not the one the caller sees.
     void r.catch(() => undefined);
     return Promise.race([r, late]).finally(() => clearTimeout(t));
+  };
+}
+
+/**
+ * Ends `client` once a round trip fails because its connection broke (isConnectionLost), so the pool drops it at its release
+ * instead of handing it out again: a session the server ended (57P01) can still look usable until its socket closes.
+ */
+function dropWhenLost(client: Pg.PoolClient): void {
+  const query = client.query.bind(client) as (...a: unknown[]) => unknown;
+  (client as { query: unknown }).query = (...a: unknown[]): unknown => {
+    const r = query(...a);
+    if (r instanceof Promise) void r.catch((e: unknown) => { if (isConnectionLost(e)) void client.end().catch(() => undefined); });
+    return r;
   };
 }
 
@@ -267,6 +293,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   pool.on("connect", (client) => {
     answerWithin(client, answerMs);
     observeClient(client, ctx);
+    dropWhenLost(client);
     // The pool listens only while a connection is idle. One the server ends while it is checked out (an idle transaction
     // past its limit, a terminated backend) must not crash the process: its next statement fails, and the pool drops it.
     client.on("error", () => {});
@@ -290,6 +317,16 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   };
   /** Connections between their BEGIN and its COMMIT or ROLLBACK. */
   const inTransaction = new WeakSet<K.DatabaseConnection>();
+  /**
+   * Failures of a broken connection after which the work may run again on a fresh one (retryLost): nothing it did can have
+   * committed. Set where the failure happens, which alone knows: opening a connection, a transaction's BEGIN, and outside a
+   * transaction a read, a write's own BEGIN or statement before its COMMIT, or a statement the driver never sent.
+   */
+  const retrySafe = new WeakSet<object>();
+  const safeIf = (e: unknown, safe: boolean): unknown => {
+    if (safe && e instanceof Error && isConnectionLost(e) && !lostAfterWaiting(e)) retrySafe.add(e);
+    return e;
+  };
 
   /**
    * Every statement on `conn` passes here. Outside a transaction, a write runs as a transaction of its own under the writer
@@ -299,20 +336,40 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const lockWrites = (conn: K.DatabaseConnection): void => {
     const run = conn.executeQuery.bind(conn);
     conn.executeQuery = async <R>(q: K.CompiledQuery): Promise<K.QueryResult<R>> => {
-      if (inTransaction.has(conn) || !writesRows(q.sql) || (opts.rowWrites && !fenceSql())) return await run<R>(q);
+      const inTx = inTransaction.has(conn);
+      if (inTx || !writesRows(q.sql) || (opts.rowWrites && !fenceSql())) {
+        try {
+          return await run<R>(q);
+        } catch (e) {
+          // A lone write in autocommit may have committed before the connection broke.
+          throw safeIf(e, !inTx && (readsOnly(q.sql) || neverSent(e)));
+        }
+      }
+      let committing = false;
       try {
         await run(raw(beginWrite(undefined)));
         const r = await run<R>(q);
+        committing = true;
         await run(raw("COMMIT"));
         return r;
       } catch (e) {
         await run(raw("ROLLBACK")).catch(() => undefined);
-        throw e;
+        // The server rolls back the open transaction of a connection that broke; only a COMMIT that went out may have committed.
+        throw safeIf(e, !committing || neverSent(e));
       }
     };
   };
 
   class Driver extends k.PostgresDriver {
+    // Nothing was sent for the work that waits for the connection.
+    override async acquireConnection(o?: K.AbortableOperationOptions): Promise<K.DatabaseConnection> {
+      try {
+        return await super.acquireConnection(o);
+      } catch (e) {
+        throw safeIf(e, true);
+      }
+    }
+
     // One round trip opens the transaction: BEGIN, its settings and, for a write, the writer lock. A write runs READ
     // COMMITTED under the one writer lock, so writes see each other's commits in order as on SQLite; a read is one
     // REPEATABLE READ snapshot that refuses writes.
@@ -327,7 +384,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         // Kysely rolls back only a transaction that began; a failed lock wait leaves this one open on the connection.
         await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]).catch(() => undefined);
         inTransaction.delete(conn);
-        throw e;
+        // The transaction's callback has not run.
+        throw safeIf(e, true);
       }
     }
 
@@ -351,6 +409,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   }
 
   const kysely = new k.Kysely<DB>({ dialect: new Dialect({ pool }) });
+  retryLost(kysely.getExecutor(), retrySafe);
   const parsed = new Map<string, ParsedParams>();
   const parse = (text: string): ParsedParams => {
     let p = parsed.get(text);
@@ -423,6 +482,28 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     close: () => kysely.destroy(),
   };
   return engine;
+}
+
+/**
+ * Every use of a pool connection outside a transaction passes the root executor's provideConnection: a lone statement (Kysely's
+ * or the engine's raw ones) and a whole transaction. A failure of a broken connection is run again on a fresh one, after each
+ * of LOST_RETRY_MS, when `retrySafe` has it; the pool has dropped the broken one (dropWhenLost). Any other failure of a broken
+ * connection, or the last, surfaces as a ConnectionLost, which a job treats as transient. An executor Kysely derives from
+ * this one (withSchema, withPlugin) would not retry; the code uses none.
+ */
+function retryLost(executor: K.QueryExecutor, retrySafe: WeakSet<object>): void {
+  const provide = executor.provideConnection.bind(executor);
+  (executor as { provideConnection: unknown }).provideConnection = async <T>(consumer: (conn: K.DatabaseConnection) => Promise<T>, o?: K.AbortableOperationOptions): Promise<T> => {
+    for (let tries = 0; ; tries++) {
+      try {
+        return await provide(consumer, o);
+      } catch (e) {
+        if (e instanceof ConnectionLost || !isConnectionLost(e)) throw e;
+        if (!retrySafe.has(e as object) || tries >= LOST_RETRY_MS.length) throw new ConnectionLost(e);
+        await new Promise((r) => setTimeout(r, LOST_RETRY_MS[tries]));
+      }
+    }
+  };
 }
 
 /**

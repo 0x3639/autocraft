@@ -827,7 +827,7 @@ export class Runner {
 
   private async finish(id: number, code: number | null, signal: NodeJS.Signals | null, spawnError: string | null): Promise<void> {
     const r = await endJob(this.db, id, code, signal, spawnError, this.stopping);
-    if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume after the restart" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
+    if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
   }
 
   /** True when it recorded one. */

@@ -10,6 +10,7 @@ import { scopeToTracked } from "../repos.ts";
 import { linkRepeatedFindings } from "../security/scan.ts";
 import { autoFixConfirmed } from "../security/actions.ts";
 import { execJob } from "./exec.ts";
+import { exitCodeOf } from "./lifecycle.ts";
 import { DEFAULT_PER_DAY, isDraining, isEnabled, LimitError, pipelineState, resetLimitCount, setEnabled, setLimit } from "./autopilot.ts";
 import { enqueue, JobError, listJobs, requestCancel } from "./jobs.ts";
 import { MIN_INTERVAL_KEY, reviewMinInterval, setReviewMinInterval } from "../review/gate.ts";
@@ -202,7 +203,8 @@ async function exec(args: string[]): Promise<void> {
   const id = Number(args[0]);
   if (!Number.isInteger(id)) die(USAGE);
   setDbRole("job");
-  process.exit(await execJob(id));
+  // An error past the step (opening the database, storing the outcome) ends the process too; a broken connection resumes the job.
+  process.exit(await execJob(id).catch((e: unknown) => { console.error((e as Error).stack ?? e); return exitCodeOf(e); }));
 }
 
 async function steps(): Promise<void> {
