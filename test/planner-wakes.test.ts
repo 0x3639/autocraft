@@ -12,7 +12,6 @@ import { releaseHeld } from "../src/data/intake/index.ts";
 import { releaseLeases, takeLeases } from "../src/data/jobs/index.ts";
 import { noteMergeable } from "../src/data/merge/index.ts";
 import { bindAuthorIds, finishSyncRun, markGateFailures, saveAuthorPermissions, saveGates, saveSyncState, startSyncRun } from "../src/data/mirror/index.ts";
-import { markStale, recordReviewFailures } from "../src/data/review/index.ts";
 import { markHelperIdle } from "../src/data/runners/index.ts";
 import { addFindings, moveFindings } from "../src/data/security/index.ts";
 import { saveEmbeddings, markJevFailed } from "../src/data/triage/index.ts";
@@ -88,8 +87,6 @@ describe("a write to one planner input alone", async () => {
     ["a failed read of an author's permission", () => author(null), false],
     ["an author's permission", () => author("write"), true],
     ["the same permission again", () => author("write"), false],
-    ["a review marked stale", () => markStale(db, [{ repo: "app", number: 1 }], null), true],
-    ["a failed review", () => recordReviewFailures(db, [{ repo: "app", number: 1, head: "h", at: T }]), false],
     ["a failed gate read", () => markGateFailures(db, ["app#1"]), false],
     ["a first gate read", () => gate({ blocked: 1, by: "mia", at: ago(60_000) }), true],
     ["the gate read again", () => gate({ blocked: 1, by: "mia", at: ago(50_000) }), false],

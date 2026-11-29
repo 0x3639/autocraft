@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { askClaude, FIX_TURN_MAX_TURNS } from "../src/classify/run.ts";
-import { SAMPLE_OPUS_PRS } from "../src/prompts/samples.ts";
+import { SAMPLE_FIXUP_PRS } from "../src/prompts/samples.ts";
 import { mergeFixFields, type Lint } from "../src/replylint.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -23,7 +23,7 @@ describe("reply lint fix turn", async () => {
   const run = async (lint: Lint, fixReply: string) => {
     const runner = await fakeTaskRunner(db, (c) => ({ text: c.resume ? fixReply : first, sessionId: "s1", turns: 1 }));
     try {
-      const r = await askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db, { checkout, lint });
+      const r = await askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db, { checkout, lint });
       return { r: r!, calls: runner.calls.map((c) => ({ resume: c.resume, args: c.hints.claude!.args })), messages: runner.calls.map((c) => c.stdin) };
     } finally { await runner.stop(); }
   };

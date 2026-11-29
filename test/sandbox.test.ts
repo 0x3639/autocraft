@@ -7,9 +7,8 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { askClaude } from "../src/classify/run.ts";
 import { claudeArgs, claudeParts } from "../src/prompts/index.ts";
-import { SAMPLE_OPUS_PRS } from "../src/prompts/samples.ts";
-import { SAMPLE_FIXUP_CHECK } from "../src/legacy/patchcheck/types.ts";
 import { SAMPLE_FIXUP_PRS } from "../src/prompts/samples.ts";
+import { SAMPLE_FIXUP_CHECK } from "../src/legacy/patchcheck/types.ts";
 import { SAMPLE_VERIFY_PLAN } from "../src/security/types.ts";
 import { BatchReader, buildCheckout, holdCheckouts, pruneCheckouts, safePath } from "../src/sandbox/checkout.ts";
 import { REPO_PATH, sandboxCommand } from "../src/sandbox/command.ts";
@@ -181,7 +180,7 @@ describe("askClaude in tool mode", async () => {
     const leak = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4";
     const runner = await fakeTaskRunner(db, () => ({ text: `{"ref":"x","reason":"${leak}"}`, turns: 4 }));
     try {
-      const r = await askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db, { checkout });
+      const r = await askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db, { checkout });
       const [call] = runner.calls;
       assert.ok(call!.mounts.some((m) => m.path === REPO_PATH && "sha" in m && m.sha === "b".repeat(40)), "the checkout is mounted at the repo path");
       assert.ok(call!.hints.claude!.args.includes("--allowedTools") && call!.hints.claude!.args.includes("--no-session-persistence"), "tools on, and no session kept");
@@ -190,9 +189,9 @@ describe("askClaude in tool mode", async () => {
       const run = await db.get(db.k.selectFrom("agent_runs").select("summary").orderBy(rowid("agent_runs"), "desc").limit(1));
       assert.match(run?.summary ?? "", /4 turns/);
       // Without a checkout the same prompt runs tool-free.
-      await askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db);
+      await askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db);
       assert.deepEqual(runner.calls[1]!.mounts, []);
-      assert.deepEqual(runner.calls[1]!.hints.claude!.args, claudeArgs("review.opus", "opus", false, undefined, claudeParts("review.opus", SAMPLE_OPUS_PRS, false).system));
+      assert.deepEqual(runner.calls[1]!.hints.claude!.args, claudeArgs("fixup.patch", "opus", false, undefined, claudeParts("fixup.patch", SAMPLE_FIXUP_PRS, false).system));
     } finally {
       await runner.stop();
     }
@@ -202,7 +201,7 @@ describe("askClaude in tool mode", async () => {
     const reply = '{"ref":"x","reason":"token: aB3dE9fG2hJ5kL8mN4pQ and password=Zx9Yw8Vu7Ts6Rq5Po4 in the text"}';
     const runner = await fakeTaskRunner(db, () => ({ text: reply, turns: 2 }));
     try {
-      const r = await askClaude("review.opus", "opus", SAMPLE_OPUS_PRS, db, { checkout });
+      const r = await askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db, { checkout });
       assert.ok(r, "parsed");
       assert.ok(!r!.text.includes("aB3dE9") && !r!.text.includes("Zx9Yw8"), r!.text);
       assert.doesNotThrow(() => JSON.parse(r!.text));

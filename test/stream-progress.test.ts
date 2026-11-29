@@ -7,6 +7,7 @@ import { fakeTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
 import { askClaude, setWorkspace } from "../src/classify/run.ts";
 import { eventLines } from "../src/classify/progress.ts";
+import { SAMPLE_FIXUP_PRS } from "../src/prompts/samples.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -37,7 +38,7 @@ const EVENTS = [
 ];
 
 describe("a call's progress", () => {
-  const ask = (db: Db) => askClaude("conversation.turn", "opus", [{ ref: "app#1", item: "{}", turns: "" }], db, { checkout: dir });
+  const ask = (db: Db) => askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, db, { checkout: dir });
 
   test("the run shows the helper's latest progress line until the call ends, and the answer is its reply", async () => {
     const db = await fresh();

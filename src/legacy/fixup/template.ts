@@ -1,6 +1,6 @@
 // Texts the fix-up step writes on GitHub. No Node imports: the prompt registry
 // (also loaded by the web mockup) shows the comment templates on the Prompts page.
-import { cleanReason } from "../../act/templates.ts";
+import { cleanReason } from "../clean-reason.ts";
 
 /** The one comment posted on the PR after a push; `{{files}}` is the comma-separated list of changed paths. */
 export const COMMENT_TEMPLATE = "Pushed the small fixes from review: {{files}}.";
