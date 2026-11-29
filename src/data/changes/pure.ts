@@ -1,5 +1,5 @@
 // Pure functions over loaded patch facts; no handle. Rows arrive ordered by id; each helper applies the order its caller had before.
-import { PATCH_RETRY_DELAYS_MS, PATCH_RETRY_MAX, PATCH_RETRY_SPAN_MS, RETRY_STATE, PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, grantFixes, repeatAfter, unsentAsk } from "../../core/rules.ts";
+import { PATCH_RETRY_DELAYS_MS, PATCH_RETRY_MAX, PATCH_RETRY_SPAN_MS, RETRY_STATE, PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_CANCELLED_SKIP_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, grantFixes, repeatAfter, unsentAsk } from "../../core/rules.ts";
 import type {
   CifixFacts, CifixRow, ConflictBucket, PatchRetry, ConflictRow, FixupAtHead, FixupRow, LintFactOf, MadeBy, OutcomeRow, PatchFacts, PatchKind, PushEdge, TaskStates, UnsentAsk,
 } from "./types.ts";
@@ -113,16 +113,20 @@ export function conflictStopOf(rows: readonly ConflictRow[], p: { head: string; 
 /** The CI fix state at one head from the PR's rows and the already-loaded task states. No query inside. */
 export function cifixAt(rows: readonly CifixRow[], head: string, now: number, tasks: TaskStates): CifixFacts {
   // A failure log that could not be read was no try; older rows recorded it as a failed one.
-  const all = byCreated(rows).filter((x) => !(x.state === "failed" && x.reason === CIFIX_NO_LOG_REASON));
+  // Nor does a skip of a run that was only cancelled, which older code wrote: such a run is rerun now.
+  const all = byCreated(rows).filter((x) => !(x.state === "failed" && x.reason === CIFIX_NO_LOG_REASON) && !(x.state === "skipped" && x.reason === CIFIX_CANCELLED_SKIP_REASON));
   const prior = all.filter((x) => x.head === head);
   const formatting = prior.find((x) => x.state === "formatting");
-  const infra = prior.find((x) => x.state === "infra");
+  // Each rerun follows an `infra` row of the failure it answers; an `infra` row after the latest rerun is a failure read since, due the next one.
+  const reruns = prior.filter((x) => x.state === "rerun" || x.state === "rerunning");
+  const lastRerun = reruns.at(-1);
+  const infra = prior.slice(lastRerun ? prior.indexOf(lastRerun) + 1 : 0).filter((x) => x.state === "infra").at(-1);
   const isTry = (x: CifixRow): boolean => CIFIX_TRY_STATES.includes(x.state);
   const unread = prior.filter((x) => x.state === "unread").map((x) => Date.parse(x.createdAt));
   const readAgainAt = unread.length ? repeatAfter(Math.max(...unread), unread.length, CIFIX_UNREAD_DELAYS_MS) : 0;
   return {
     states: prior.map((x) => x.state), tries: prior.filter(isTry).length,
-    rerunAt: prior.find((x) => x.state === "rerun" || x.state === "rerunning")?.createdAt ?? null,
+    rerunAt: lastRerun?.createdAt ?? null, reruns: reruns.length, rerunRuns: lastRerun ? lastRerun.runs ?? [] : null,
     infraRuns: infra ? infra.runs ?? [] : null,
     formattingTask: formatting?.taskId ?? null, formatterEnded: taskEnded(tasks, formatting?.taskId ?? null),
     totalPushes: all.filter((x) => CIFIX_PUSH_STATES.includes(x.state)).length, totalTries: all.filter(isTry).length,

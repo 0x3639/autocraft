@@ -10,7 +10,7 @@ import { releaseHeld } from "../data/intake/index.ts";
 import { loadChecks, loadItems, loadRepoCiSignals, loadRepos } from "../data/mirror/index.ts";
 import { queueIssueReviews } from "../data/issuereview/index.ts";
 import { withdrawItemCalls, withdrawUnownedItemCalls } from "../data/runners/index.ts";
-import { adoptLegs, endFixupRequests, listWorkflowLegs, listWorkflows, loadActions, loadFixupRequests, loadLegs, queueActions, saveActions, type CloseAs, type Preapproval } from "../data/workflow/index.ts";
+import { adoptLegs, endFixupRequests, endParkedLegs, endParkedWorkflowLegs, listWorkflowLegs, listWorkflows, loadActions, loadFixupRequests, loadLegs, queueActions, saveActions, type CloseAs, type Preapproval } from "../data/workflow/index.ts";
 import { loadOwnLogins } from "../data/access/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { headRef, loadReviewsAt, type ReviewRow } from "../data/review/index.ts";
@@ -285,6 +285,8 @@ export async function stopAll(c: Ctx): Promise<string[]> {
       activeLeg(db, item), loadFixupRequests(db, { open: true, refs: one, anyMaker: true }), inActiveBatch(db, item.repo, item.number),
     ]));
     if (active !== null && !(batched && c.keepBatch)) await attempt(() => endLeg(c, item));
+    // A leg parked at a blocker carries the approval only while the work goes on.
+    await attempt(() => endParkedLegs(db, one, by, `cancelled by ${by}`, "person"));
     await endFixupRequests(db, requests.filter((r) => r.state === "queued").map((r) => ({ id: r.id, reason: why })));
     if (batched && !c.keepBatch && await inActiveBatch(db, item.repo, item.number)) await attempt(() => removeFromBatch(db, by, item.repo, item.number, c.exec));
   } else {
@@ -297,6 +299,7 @@ export async function stopAll(c: Ctx): Promise<string[]> {
     for (const p of await listWorkflowLegs(db, [c.workflowId])) {
       await attempt(() => endLeg(c, p));
     }
+    await attempt(() => endParkedWorkflowLegs(db, [c.workflowId!], by, `cancelled by ${by}`, "person"));
   }
   await withdrawItemCalls(db, ref(item), why);
   return failed;

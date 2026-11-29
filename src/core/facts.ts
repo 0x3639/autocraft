@@ -515,7 +515,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
    * on an older default branch, has them too: the conflict step updates its branch with the same merge of the base.
    */
   const conflictFacts = (): void => {
-    if ((base.mergeable !== "CONFLICTING" && !base.behind && !base.staleCi) || !i.base_ref) return;
+    if ((base.mergeable !== "CONFLICTING" && !base.behind && !base.staleCi && !base.failedAlone) || !i.base_ref) return;
     // The comment asks the author to resolve it: never a bot, AutoCraft itself, or a quiet PR's author. Our own merge of the base still goes.
     const askless = authorUnaskable({ login: i.author, type: i.author_type, quiet: !!base.quiet, own: d.ownLogins }) !== null;
     const bucket = conflictBucketOf(patch.conflicts, { head: qh, pushable: base.pushable, gone: qh === head && !pushedOff, uncapped: owned !== null }, { push: pushAllowed(base, "conflict") || (!!base.operator?.fix && pushAllowed(base, "conflict", true)), comment: writesOn(base) && !askless }, now);
@@ -617,6 +617,17 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
       if (premergeFixRunningIn(patch.fixups, qh, pushedOff)) base.premergeFixRunning = true;
     }
   }
+  base.batch = d.merge.batchStates.get(`${ref}@${qh}`) ?? null;
+  // A hand-over after a person answered past the batch failure: the merge is tried again. A leg that went on by itself (a resumed one) is no
+  // answer. The question about a failure is dated no earlier than the failure (ask.ts questionFor `showed`), so its answer has seen it.
+  const failedAt = d.merge.batchFailedAt.get(`${ref}@${qh}`) ?? "";
+  if (base.batch === "batch-failed" && handed && handed.updated_at > failedAt && (wfFact?.since ?? "") >= failedAt) base.batch = null;
+  // A batch that failed on CI with only this PR in it: the PR fails on the default branch as it was then (src/core/decide.ts baseUpdateDue).
+  // Only failures after its person last went on with it count: one at or before what they had seen when they answered, they chose to go on past.
+  const from = wfFact?.since ?? "";
+  const alone = base.batch === "batch-failed" ? d.merge.aloneFailures.get(ref)?.filter((x) => x.at > from) : undefined;
+  const here = alone?.findLast((x) => x.head === qh);
+  if (alone && here) base.failedAlone = { reason: here.reason, count: alone.length, batch: here.batch, at: here.at };
   conflictFacts();
   if (!mx && verdict === "take-fix") base.fixup = { fixes: parseFixes(JSON.stringify(fixes)).length, attempts: attemptsIn(patch.fixups, owned ?? undefined), ...fixupAtHead(patch.fixups, qh, now) };
   for (const l of lintAt(qh, base.brokeByUs || base.gateRed ? head ?? qh : qh)) if (l.source === "review" || l.source === "premerge") base.lint.push({ ...l, source: l.source });
@@ -625,9 +636,6 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     const cfHead = base.brokeByUs || base.gateRed || (head && head !== qh) ? head : qh;
     base.cifix = cifixOf(cfHead ?? qh);
   }
-  base.batch = d.merge.batchStates.get(`${ref}@${qh}`) ?? null;
-  // A hand-over after the batch failed (a person answered): the merge is tried again.
-  if (base.batch === "batch-failed" && handed && handed.updated_at > (d.merge.batchFailedAt.get(`${ref}@${qh}`) ?? "")) base.batch = null;
   base.mainFix = !!i.head_ref?.startsWith(MAIN_FIX_BRANCH_PREFIX) && ownHere;
   const g = d.gates.get(ref);
   const gate = g ? { blocked: g.blocked === 1, by: g.by_login ? g.by_login.split(",") : [], readAt: g.read_at ?? "", failures: g.failures } : undefined;

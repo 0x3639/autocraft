@@ -20,7 +20,7 @@
 import { COMMAND_TEXT_MAX } from "../workflow/types.ts";
 import type { Preapproval } from "../../web/src/api/types.ts";
 import { systemBlock } from "../conversations/store.ts";
-import type { Params, Stop, StopCode } from "../core/codes.ts";
+import { stopCodeOf, type Params, type Stop, type StopCode } from "../core/codes.ts";
 import { byHand, conflictPath, decidePr, fixAllowed, fixupOf, isDraft as draftPr, mergeOwned, notStarted, premergeFix } from "../core/decide.ts";
 import { pushRefusal } from "../core/gates.ts";
 import { draftOf, loadPrFact, loadPrFacts } from "../core/facts.ts";
@@ -57,7 +57,7 @@ import { permKey, standings, type Standing } from "../data/access/index.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { addTurns } from "../data/conversations/index.ts";
 import {
-  addFixupRequests, addLegs, adoptLegs, endFixupRequests, listWorkflows, loadFixupRequests, loadLegPass, loadLegs, loadWorkflowFacts, moveFixupRequests, moveLegs, relinkLegFix,
+  addFixupRequests, addLegs, adoptLegs, endFixupRequests, listWorkflows, loadFixupRequests, loadLegPass, loadLegs, loadWorkflowFacts, moveFixupRequests, moveLegs, relinkLegFix, resumeLeg,
   type LegContext, type LegMove, type LegPass, type LegRow, type LegState, type WorkflowFact,
 } from "../data/workflow/index.ts";
 import type { Db } from "../db/index.ts";
@@ -285,6 +285,23 @@ export async function checkFixup(db: Db, o: { repo: string; number: number; by: 
  * given, is the only head it may start at: the one the person saw (a command's comment-time head). `fromHead`: the head the person
  * approved, when pushes of ours lead from it to the PR's head.
  */
+/**
+ * A leg of the workflow that stopped while the approval stands, which goes on when the workflow does: parked at a blocker, ended by a stop of
+ * its own, or by an author's push the workflow's review round took in; and a leg an earlier release cancelled at a blocker other than the
+ * author's commits. A person's cancel, a lost approval or approver, and a closed PR end the approval with the leg.
+ */
+export function resumable(l: Pick<LegRow, "state" | "reason" | "reason_code" | "reason_params">): boolean {
+  if (l.state === "parked" || l.state === "failed") return true;
+  if (l.state !== "cancelled") return false;
+  const code = (l.reason_code as StopCode | null) ?? stopCodeOf(l.reason ?? "");
+  if (code === "author-push" || code === "head-back") return true;
+  // A cancel at a blocker, as an earlier release wrote it; one for a lost approver carries its own code and ends the approval.
+  if (code !== "blocked") return false;
+  let params: { blocker?: unknown } | null = null;
+  try { params = l.reason_params ? JSON.parse(l.reason_params) as { blocker?: unknown } : null; } catch { params = null; }
+  return l.reason === `cancelled by ${ACTOR}` && params?.blocker !== "author-commits";
+}
+
 export async function checkMergeLeg(db: Db, o: { repo: string; number: number; by: string; via?: string; head?: string; fromHead?: string }): Promise<CheckedStep> {
   const { repo, number, by, via } = o;
   const ref = refOf(repo, number);
@@ -297,6 +314,13 @@ export async function checkMergeLeg(db: Db, o: { repo: string; number: number; b
   if (await hasLeg(db, repo, number)) throw busy(ref);
   return {
     write: async (workflowId) => {
+      // The approval carries through what stopped the workflow's own leg: that leg goes on at the head, and no new one is made.
+      const last = (await loadLegs(db, [{ repo, number }], { latestOnly: true })).get(ref)?.at(-1);
+      if (last && last.workflow_id === workflowId && resumable(last)) {
+        if (!await resumeLeg(db, { id: last.id, repo, number, workflowId, from: last.state, head, fromHead: o.fromHead ?? head, by, via: via ?? "workflow" })) throw busy(ref);
+        await say(db, repo, number, `The pre-approved merge goes on at ${short(head)}: it merges once the review there says take, the pre-merge review is clean and CI is green.`);
+        return last.id;
+      }
       // The insert refuses a second active leg itself (the partial unique index).
       const made = (await addLegs(db, [{ repo, number, by, workflowId, head, ...(o.fromHead ? { fromHead: o.fromHead } : {}), state: "review", ...(via ? { via } : {}) }])).get(ref);
       if (made === undefined || made === "active") throw busy(ref);

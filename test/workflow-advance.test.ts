@@ -67,7 +67,7 @@ test("jobs of an approved PR's own lane that fail before they record a try stop 
   assert.match(String((await eventsOf(db, "app", 1)).at(-1)?.line), /closed without an answer/);
 });
 
-test("an approved PR that failed alone in a merge batch stays at its question until a yes: stopping its merge leg does not close it, and nothing goes back to the merge queue", async () => {
+test("an approved PR that failed alone in a merge batch, whose branch AutoCraft cannot update, stays at its question until a yes: parking its merge leg does not close it, and nothing goes back to the merge queue", async () => {
   const w = await (await (await world()).repo(false)).acting("mira", "ann");
   const db = w.db, by = { login: "mira", canWrite: async () => true };
   await w.pr(1, { label: "feature" });
@@ -99,7 +99,8 @@ test("an approved PR that failed alone in a merge batch stays at its question un
   await runCommand(db, by, "github", { parsed: parse("yes"), items: [{ repo: "app", number: 1 }] });
   await ticks(w);
   assert.equal((await liveWorkflow(db, "app", 1))!.state, "running");
-  assert.ok(await legs() > before, "a yes starts a new merge leg");
+  assert.equal(await legs(), before, "a yes resumes the same merge leg");
+  assert.notEqual(await legState(w), "parked", "and it works again");
   w.close();
 });
 
@@ -725,7 +726,8 @@ test("the other blockers stop an approved implementation too", async () => {
     await advanceWorkflows(w.db);
     const wf = (await liveWorkflow(w.db, "app", 7))!;
     assert.deepEqual([wf.state, wf.blocker, wf.approvedBy], ["blocked", blocker, MAINT], blocker);
-    assert.equal(await leg8(w), "cancelled", blocker);
+    // The author's commits end the approval with the leg; any other blocker parks the leg, and the approval carries through it.
+    assert.equal(await leg8(w), blocker === "author-commits" ? "cancelled" : "parked", blocker);
     w.close();
   }
 });

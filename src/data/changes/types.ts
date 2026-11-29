@@ -73,7 +73,8 @@ export type CheckShape = { command: ModelCheckCommand; crate?: string; testName?
 export type UnsentAsk = { until: number } | "final";
 /** The planner's CI fix facts at one head; the caller adds `checksAt` (when the checks were fetched). */
 export type CifixFacts = {
-  states: string[]; tries: number; rerunAt: string | null; infraRuns: number[] | null; formattingTask: number | null; formatterEnded: boolean;
+  /** `rerunAt`: the head's latest rerun of failed jobs; `reruns`: how many it had; `rerunRuns`: the runs that rerun covered; `infraRuns`: the runs of a transient failure read since, due a rerun. */
+  states: string[]; tries: number; rerunAt: string | null; reruns: number; rerunRuns: number[] | null; infraRuns: number[] | null; formattingTask: number | null; formatterEnded: boolean;
   totalPushes: number; totalTries: number; skipReason: string | null; unsent?: UnsentAsk;
   /** The reason of the head's latest try (or of the cap), or null. */
   lastTry: string | null;

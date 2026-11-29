@@ -359,7 +359,8 @@ export type PrFacts = {
   /** CI fix state at the reviewed head, loaded while CI fails. */
   cifix: {
     /** ci_fixes states at the head, oldest first. */
-    states: string[]; tries: number; rerunAt: string | null; infraRuns: number[] | null;
+    /** `rerunAt`: the head's latest rerun of failed jobs; `reruns`: how many it had (absent: none); `rerunRuns`: the runs it covered; `infraRuns`: the runs of a transient failure read since, due a rerun. */
+    states: string[]; tries: number; rerunAt: string | null; reruns?: number; rerunRuns?: number[] | null; infraRuns: number[] | null;
     formattingTask: number | null; formatterEnded: boolean;
     totalPushes: number; totalTries: number;
     /** The reason of the head's skipped CI fix (nothing to fix), or null. */
@@ -383,6 +384,12 @@ export type PrFacts = {
   postmerge: { mergedAt: string; head: string | null; why: LandedWhy | null; since: string; review: { at: string; error: string | null } | null } | null;
   /** The batch the reviewed head is in. */
   batch: "batch-checking" | "in-batch" | "batch-failed" | null;
+  /**
+   * The batch of the reviewed head failed on CI with only this PR in it, and no hand-over came after: the PR fails on the default branch as it
+   * was then. `reason`: the batch's summary; `count`: the batches it failed alone in that its person had not seen when they last went on with
+   * it (this one included).
+   */
+  failedAlone?: { reason: string; count: number; /** The failed batch at the head and when it failed (its row's `updated_at`). */ batch: number; at: string } | null;
   /** The PR is one AutoCraft opened to fix main CI. */
   mainFix: boolean;
   /**
