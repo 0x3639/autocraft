@@ -17,6 +17,7 @@ import { loadFacts } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
+import { unbuiltSeams, type SeamGroup } from "../item/not-built.ts";
 import { StoppedError } from "../agents/call.ts";
 import { HarnessFault } from "../task/session.ts";
 import { NotBuiltError } from "../item/not-built.ts";
@@ -56,6 +57,16 @@ const wall = () => new Date().toISOString();
 
 export async function coreOn(db: Db): Promise<boolean> {
   return (await freshConfig(db, [SETTINGS.coreV2.name])).coreV2;
+}
+
+/**
+ * The real seams the core would run on with `deps` that are not built yet (src/item/not-built.ts): the gate's when `deps` has no
+ * gate, the session's when it has no session. While any remains the task step claims nothing and the schedule queues no job, so
+ * the core cannot act in production on a seam that only throws.
+ */
+export function unbuiltCoreSeams(deps?: Partial<CoreDeps>): string[] {
+  const groups: SeamGroup[] = [...(deps?.gate ? [] : ["gate" as const]), ...(deps?.session ? [] : ["session" as const])];
+  return groups.length ? unbuiltSeams(groups) : [];
 }
 
 // ---- item ---------------------------------------------------------------------------------------------------------------
@@ -140,6 +151,8 @@ async function claimable(db: Db, now: string, queued: Task[]): Promise<{ task: T
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  const missing = unbuiltCoreSeams(deps);
+  if (missing.length) return { did: 0, note: `the core runs no task: not built: ${missing.join("; ")}` };
   const clock = deps?.now ?? wall;
   const log = o.log ?? (() => {});
   const work: { task: Task; run: TaskRun }[] = [];

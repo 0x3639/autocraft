@@ -1,15 +1,18 @@
 // The gate (design 3.2): a refusal names every problem the harness steps find, only a change they pass reaches lint, the push
-// check and the push, an exception holds only for what the instruction names, and a held, cancelled or goal-less item gets no push.
+// check and the push, an exception holds only for what the instruction names, a held, cancelled or goal-less item gets no push,
+// and the real push goes to the PR's branch with the lease on the task's head only under the item core's grant.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "./helpers/raw-db.ts";
+import { connectDb, type Db as RawDb } from "./helpers/raw-db.ts";
 import type { Db } from "../src/db/index.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
-import { changeContext, dependencies, gate, mechanical, type GateDeps } from "../src/task/gate.ts";
+import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
+import { writeSetting } from "../src/data/control/index.ts";
+import type { Exec } from "../src/fixup/git.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
 import type { By, ItemRow } from "../src/item/contract.ts";
@@ -150,4 +153,38 @@ test("a cancelled task, a held item or a goal nobody set gets no push", async ()
   const n = await gate(idle.db, input(idle.task, clean), deps(calls));
   assert.ok(!n.pass && codes(n.problems).includes("no-goal") && codes(n.problems).includes("head-not-accepted"), JSON.stringify(n));
   assert.deepEqual(calls, []);
+});
+
+test("the push goes to the PR's branch with the lease on the task's head, and a moved head, an ended task or the core off pushes nothing", async () => {
+  const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
+  const { db, task } = await world(BASE, "fix");
+  const raw = db as unknown as RawDb;
+  await raw.prepare("UPDATE items SET head_repo = 'someone/app', head_ref = 'feature' WHERE repo = 'app' AND number = 7").run();
+  await raw.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
+  const pushes: string[][] = [];
+  const exec: Exec = async (_cmd, args) => {
+    if (args.includes("push")) pushes.push(args);
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const root = mkdtempSync(join(SCRATCH, "gate-push-"));
+  const at = (head: string) => ({ exec, root, live: async () => ({ state: "OPEN" as const, head, draft: false, mergeable: "MERGEABLE" }) });
+
+  const off = await pushPrHead(db, input(task, clean), at(BASE));
+  assert.ok(!off.ok && /core is off/.test(off.detail), JSON.stringify(off));
+  await writeSetting(db, "core_v2", "1");
+  const moved = await pushPrHead(db, input(task, clean), at(MOVED));
+  assert.ok(!moved.ok && /moved/.test(moved.detail), JSON.stringify(moved));
+  assert.equal(pushes.length, 0);
+
+  const r = await pushPrHead(db, input(task, clean), at(BASE));
+  assert.deepEqual(r, { ok: true, head: PUSHED });
+  assert.equal(pushes.length, 1);
+  assert.ok(pushes[0]!.includes(`--force-with-lease=refs/heads/feature:${BASE}`) && pushes[0]!.includes(`${PUSHED}:refs/heads/feature`), pushes[0]!.join(" "));
+  const own = await raw.prepare("SELECT from_oid, to_oid, action FROM own_pushes WHERE repo = 'app' AND number = 7").all() as { from_oid: string; to_oid: string; action: string }[];
+  assert.deepEqual(own, [{ from_oid: BASE, to_oid: PUSHED, action: "fixup-push" }]);
+
+  await moveTask(db, task.id, ["running"], { state: "cancelled", at: AT });
+  const ended = await pushPrHead(db, input(task, clean), at(BASE));
+  assert.ok(!ended.ok && /cancelled/.test(ended.detail), JSON.stringify(ended));
+  assert.equal(pushes.length, 1);
 });

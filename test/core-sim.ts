@@ -71,8 +71,8 @@ export async function coreSimDeps(world: Sim): Promise<void> {
     gate: {
       ...world.deps.gate,
       // An implementation's push opens its PR: the stand-in kind names it.
-      push: async (input) => {
-        const r = await push(input);
+      push: async (input, db) => {
+        const r = await push(input, db);
         const issue = input.task.item;
         const pr = [...world.state.items.values()].find((i) => i.closes && itemId(i.closes) === itemId(issue));
         if (!pr || opened.has(itemId(issue))) return r;

@@ -14,6 +14,7 @@ import { interactiveSlotsOf } from "./remote/interactive-slots.ts";
 import { acceptedModels, familyOf } from "./remote/mode.ts";
 import { envVar } from "./env.ts";
 import type { Db } from "./db/index.ts";
+import { setting, SETTINGS } from "./data/control/index.ts";
 import { BEAT_MS } from "./db/leader.ts";
 import { RUNNER_FAILING_MS } from "./runner/deadlines.ts";
 import { capacityOf, capacityText } from "./runner/capacity.ts";
@@ -567,12 +568,25 @@ async function coreFaultsCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   return out.length ? out : [ok("core-faults", "/pipeline", { group: "steps" })];
 }
 
+/**
+ * The item core (core v2): fails while the core_v2 setting is on and a real seam it runs on is not built yet. The core runs no
+ * task and queues no job then (src/runner/core-steps.ts unbuiltCoreSeams), so switching it on would leave every item waiting.
+ */
+async function coreSeamsCheck({ db }: CheckCtx): Promise<Check[]> {
+  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return [ok("core-seams", "/pipeline")];
+  const { unbuiltCoreSeams } = await import("./runner/core-steps.ts");
+  const missing = unbuiltCoreSeams();
+  if (!missing.length) return [ok("core-seams", "/pipeline")];
+  const text = `The item core is on, but it runs nothing: ${missing.length === 1 ? "a part it needs is" : `${missing.length} parts it needs are`} not built: ${clip(missing.join("; "), 400)}`;
+  return [{ id: "core-seams", state: "fail", text, brief: "The item core is on but cannot run", since: null, count: missing.length, to: "/pipeline" }];
+}
+
 const splitRef = (ref: string): [string, number] => {
   const i = ref.lastIndexOf("#");
   return [ref.slice(0, i), Number(ref.slice(i + 1))];
 };
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [coreSeamsCheck, runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({
