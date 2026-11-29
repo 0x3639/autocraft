@@ -524,7 +524,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
   // Freshness reads git: before the transaction here, or, inside a caller's transaction (the migration), by that caller.
   const tried = db.inTransaction() ? [] : await d.prefetchFreshness(db, item, { mayMerge: event !== null && MAY_MERGE.includes(event.kind) });
   const missed: FreshWant[] = [];
-  const factsDeps = { ...(pins?.size ? { pins } : {}), freshMissed: (w: FreshWant) => { missed.push(w); } };
+  const factsDeps = { ...(pins?.size ? { pins } : {}), freshRead: tried, freshMissed: (w: FreshWant) => { missed.push(w); } };
   return await db.write(async () => {
     // After the commit, outside the transaction: an answer the facts missed is read, and once it lands the item is reduced again.
     db.afterCommit(async () => {
