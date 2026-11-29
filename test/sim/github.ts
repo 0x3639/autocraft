@@ -219,7 +219,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       // An implement task's push opens the issue's pull request.
       const pr = await newItem({ repo: k.repo, author: SIM_APP, kind: "pr", branch: `implement-${k.number}`, title: `Implement #${k.number}`, body: `Fixes #${k.number}`, closes: k });
       record({ item: pr.key, kind: "open-pr", as: null, head: pr.head ?? undefined, detail: itemId(k) });
-      return { ok: true, head: pr.head! };
+      return { ok: true, head: pr.head!, pr: pr.key.number };
     }
     {
       await q.run(q.k.insertInto("main.own_pushes").values({ repo: k.repo, number: k.number, from_oid: input.base, to_oid: input.commit, action: `${input.task.kind}-push`, at: now(), lines: 10, landed_at: now() }));
