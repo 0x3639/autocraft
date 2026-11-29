@@ -77,6 +77,12 @@ import { batchRemovePr, batchStop, queuePage } from "./queue-page.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { mainCiRepos, summarize } from "../../mainci/index.ts";
 import * as commands from "./commands.ts";
+import * as v2Items from "./v2/items.ts";
+import * as v2Item from "./v2/item.ts";
+import * as v2Home from "./v2/home.ts";
+import * as v2Queue from "./v2/queue.ts";
+import * as v2Agents from "./v2/agents.ts";
+import * as v2Request from "./v2/request.ts";
 import type { Db } from "../../db/index.ts";
 
 export type ApiOptions = {
@@ -374,6 +380,14 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/me", me),
     get("/api/repos", allVisibleRepos),
     get("/api/repos/owners", repoOwners),
+    // The new core's pages (src/dash/api/v2); request() refuses with core-off while the core_v2 setting is off.
+    get("/api/v2/enabled", v2Request.enabled),
+    scoped(get("/api/v2/items", v2Items.list)),
+    get("/api/v2/items/:repo/:n", v2Item.get),
+    scoped(get("/api/v2/home", v2Home.get)),
+    scoped(get("/api/v2/queue", v2Queue.get)),
+    scoped(get("/api/v2/agents", v2Agents.get)),
+    post("/api/v2/request", v2Request.send),
     // The maintainer workflow's commands and controls (src/workflow/apply.ts).
     post("/api/items/:repo/:n/command", commands.itemCommand),
     get("/api/mention", (db) => commands.mention(db)),

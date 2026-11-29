@@ -1,7 +1,7 @@
 // Response shapes of the dashboard API on the new core (design 8.3). Every state field comes from `view()` (src/item/view.ts), so
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
-import type { Command } from "../../../commands/contract.ts";
+import type { Command, RequestResult } from "../../../commands/contract.ts";
 import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, View, ViewLabel } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 
@@ -17,7 +17,12 @@ export type ItemFacts = { title: string; author: string | null; url: string | nu
 // ---- Items (list) ----------------------------------------------------------------------------------------------------------------
 
 /** `GET /api/v2/items?label=&repo=&kind=&mine=1&q=&cursor=&limit=` */
-export type ItemsQuery = { label?: ViewLabel; repo?: string; kind?: ItemKind; /** Items where the caller started, approved or has an open question. */ mine?: boolean; cursor?: string; limit?: number };
+export type ItemsQuery = {
+  label?: ViewLabel; repo?: string; kind?: ItemKind; /** Items where the caller started, approved or has an open question. */ mine?: boolean;
+  /** Search text. With item references in it (repo#n, owner/repo#n, GitHub links) the list is those items; otherwise items whose title contains it. */
+  q?: string;
+  cursor?: string; limit?: number;
+};
 
 export type ItemsRow = ItemFacts & StateFields & { item: ItemKey; kind: ItemKind; question: QuestionShape | null };
 export type ItemsResponse = {
@@ -112,5 +117,17 @@ export type AgentTask = {
 };
 /** `GET /api/v2/agents`: queued and running tasks, then the newest ended ones. */
 export type AgentsResponse = { queued: AgentTask[]; running: AgentTask[]; recent: AgentTask[]; byRunner: { login: string; running: number; cost24h: number }[] };
+
+// ---- Requests ----------------------------------------------------------------------------------------------------------------------
+
+/**
+ * `POST /api/v2/request`: the text a person typed (an answer, a command, free words) for the selected items; request() reads it as on
+ * every surface. `head` is the head of the pull request the page showed, `questionId` the question it showed.
+ */
+export type RequestBody = { items: ItemKey[]; text: string; head?: string; questionId?: number };
+export type RequestReply = { result: RequestResult; /** The item's view after the request, when the request named one item. */ item: ItemResponse | null };
+
+/** `GET /api/v2/enabled`: whether the new core is on (setting core_v2); the web shows the v2 pages only then. */
+export type V2Enabled = { on: boolean };
 
 export type { State, Goal };

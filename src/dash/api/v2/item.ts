@@ -4,7 +4,7 @@ import { questionsOf } from "../../../data/item/index.ts";
 import { runsOf, tasksOf } from "../../../data/task/index.ts";
 import { commandsText } from "../../../item/line.ts";
 import { view } from "../../../item/view.ts";
-import type { Question } from "../../../item/contract.ts";
+import type { ItemKey, Question } from "../../../item/contract.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
@@ -26,11 +26,15 @@ function questionOf(q: Question): ItemQuestionShape {
 }
 
 export async function get(db: Db, req: Req): Promise<ItemResponse> {
-  const repo = req.params.repo!;
   const number = Number(req.params.n);
   if (!Number.isInteger(number)) throw new HttpError(400, "not an item number");
+  return itemResponse(db, req, { repo: req.params.repo!, number });
+}
+
+/** The item page's response for the reader of `req`; 404 when the repo is not visible to them or the item is not on the core. */
+export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<ItemResponse> {
+  const { repo, number } = item;
   await needVisible(db, req, repo);
-  const item = { repo, number };
   const v = await view(db, item);
   if (!v) throw new HttpError(404, `no item ${repo}#${number} on the core`);
   const r = await reader(db, req);
