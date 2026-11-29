@@ -1,8 +1,9 @@
 // The outbox worker (design 3.6): sends due effects through src/github/write.ts, idempotently, retried by the infra rule. T1.7.
 import type { Db } from "../db/index.ts";
 import { claimEffect, dueEffects, hasEarlierPending, insertEffects, recordEffectFailed, settleEffect } from "../data/effects/index.ts";
-import { loadItemRow } from "../data/item/index.ts";
+import { loadItemRow, writeItemRow } from "../data/item/index.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
+import { onRegression } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 
 export type EffectSender = (db: Db, row: EffectRow) => Promise<EffectOutcome>;
@@ -47,7 +48,10 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       outcome = { ok: false, error: e instanceof Error ? e.message : String(e), retry: true };
     }
     if (outcome.ok) {
-      if (await settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result: outcome.result ?? null })) out.sent++;
+      if (await settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result: outcome.result ?? null })) {
+        out.sent++;
+        if (row.effect.kind === "open-issue") await afterIssueFiled(db, row.effect, outcome.result, now);
+      }
       continue;
     }
     const tries = row.tries + 1;
@@ -64,6 +68,21 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
     }
   }
   return out;
+}
+
+/** A filed follow-up: the part it was filed for records the issue number; a regression starts the automatic fix. Safe to repeat. */
+async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-issue" }>, result: unknown, now: string): Promise<void> {
+  const number = (result as { number?: unknown } | null)?.number;
+  if (typeof number !== "number") return;
+  if (effect.part !== undefined) {
+    for (let i = 0; i < 3; i++) {
+      const row = await loadItemRow(db, effect.item);
+      if (!row || row.parts.every((p) => p.n !== effect.part || p.filedAs === number)) break;
+      const next = { ...row, parts: row.parts.map((p) => (p.n === effect.part ? { ...p, filedAs: number } : p)) };
+      if (await writeItemRow(db, next, row.version)) break;
+    }
+  }
+  if (effect.regression) await onRegression(db, effect.item, number, now);
 }
 
 /**

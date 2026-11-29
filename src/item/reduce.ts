@@ -16,7 +16,7 @@ import { answer, ask, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { onMainCi } from "./red-main.ts";
-import { followUpEffects, postMergeReviewDue } from "../effects/followups.ts";
+import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 
 // ---- seams ----------------------------------------------------------------------------------------------------------------
@@ -340,7 +340,8 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     }
     case "replied": {
       done("replied", result);
-      addFindings(row, task, result);
+      // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row.
+      if (!(task.kind === "review" && task.scope === "post-merge")) addFindings(row, task, result);
       if (task.kind === "review" && task.scope === "delta") {
         if (result.accepted === true) row.acceptedHead = task.headAtStart;
         else if (result.accepted === false && !result.question) {
@@ -563,6 +564,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     // 4. The result's writes.
     let row2: ItemRow = { ...row1, version };
     const effects: Effect[] = [...it.effects];
+    if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
+      effects.push(...(await postMergeEffects(db, item, task.id, end.result)));
+    }
     let queued = row2.mergeQueued;
     let started = false;
     switch (n.type) {
