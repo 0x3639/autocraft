@@ -71,3 +71,16 @@ export async function saveMainFailures(db: Db, f: MainFailures): Promise<void> {
       .where((eb) => eb.not(eb.exists(eb.selectFrom("main_ci as m").select(eb.lit(1).as("one")).where("m.repo", "=", f.repo).whereRef("m.head_sha", "=", "main_ci_failures.head_sha")))));
   });
 }
+
+/** A failing test's id, or a failure's `file:line`: the same text whatever check reported it (design 4.3). */
+export const failureKey = (t: { id: string; location?: string }): string[] => (t.location ? [t.id, t.location] : [t.id]);
+
+/** The tests and locations a stored default-branch head fails at, flat: check and step names are dropped. */
+export function failureIds(keys: Record<string, CheckFailures>): Set<string> {
+  const out = new Set<string>();
+  for (const c of Object.values(keys)) {
+    for (const t of c.tests) out.add(t);
+    for (const s of c.steps) for (const k of s.keys) out.add(k.startsWith("test ") ? k.slice(5) : k);
+  }
+  return out;
+}

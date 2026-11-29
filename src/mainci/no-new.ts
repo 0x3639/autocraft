@@ -11,8 +11,8 @@ import { crashed, failedTargets, summaryTests, testLocations } from "../core/fai
 import type { CiState } from "../core/evidence.ts";
 import { CIFIX_UNREAD_DELAYS_MS, passesNote, repeatAfter } from "../core/rules.ts";
 import { optionalChecks } from "../optional-checks.ts";
-import { loadMainFailures, loadOwnIntegration, loadVsMain, loadVsMainAt, saveMainFailures, saveVsMain, type CheckFailures, type VsMainRow } from "../data/merge/index.ts";
-import { loadMainCiAt } from "../data/mirror/index.ts";
+import { failureIds, failureKey, loadMainFailures, loadOwnIntegration, loadVsMain, loadVsMainAt, saveMainFailures, saveVsMain, type CheckFailures, type VsMainRow } from "../data/merge/index.ts";
+import { loadLatestMainHeads, loadMainCiAt } from "../data/mirror/index.ts";
 import { redMainHeads } from "./index.ts";
 import type { PrChecks } from "../review/checks.ts";
 import type { KeySource } from "../data/keys.ts";
@@ -20,7 +20,6 @@ import type { Db } from "../db/index.ts";
 import { slugOf } from "../owners.ts";
 import { loadStartedRefs } from "../data/workflow/index.ts";
 import type { FailingTest } from "../item/contract.ts";
-import { notBuilt } from "../item/not-built.ts";
 
 /**
  * A red default-branch head a PR's failures are compared with: its sha, the checks that failed there, when it stops counting as red
@@ -283,10 +282,50 @@ export async function compareRepo(db: Db, gh: Gh, repo: string, prs: readonly Pr
   return read;
 }
 
+/** Stored failures of a head that stays unread this long count as new (design 4.3). */
+export const UNREAD_BOUND_MS = VS_MAIN_UNREAD_END_MS;
+
+/**
+ * Core v2 (design 4.3): reads the failing tests and locations of the default-branch head `sha` once and stores them (keyed by test id
+ * or location, whatever check reported them). The emitter calls it when a head settles red; a log that cannot be read is stored
+ * unread and read again when this runs again.
+ */
+export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: string, now: Date = new Date()): Promise<"read" | "unread" | "gone"> {
+  const r = await mainFailures(db, gh, repo, { sha, failing: [], until: null, redAt: null }, await optionalChecks(db, repo), now.toISOString());
+  if ("keys" in r) return "read";
+  return r.permanent ? "gone" : "unread";
+}
+
+/** What one default-branch head contributes: its failing set, nothing when it is green or its log is gone, `unknown` while unread. */
+async function setAt(db: Db, repo: string, sha: string, now: number): Promise<Set<string> | "unknown" | "late"> {
+  const head = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
+  if (head && head.state !== "red" && head.settled_state !== "red") return new Set();
+  const stored = await loadMainFailures(db, repo, sha);
+  if (stored?.state === "read") return failureIds(stored.keys);
+  if (stored?.state === "gone") return new Set();
+  const since = Date.parse(head?.state_changed_at ?? stored?.readAt ?? "");
+  return Number.isFinite(since) && now - since >= UNREAD_BOUND_MS ? "late" : "unknown";
+}
+
 /**
  * Core v2 (design 4.3, T1.11): whether every failing test or location of a PR's (or batch's) CI is in the stored set for the
- * default branch at the CI's base or at its current head; `unknown` while a log is unread.
+ * default branch at the CI's base, or at its current head; `unknown` while a log is unread (read again when the run settles), and
+ * new once it has stayed unread past UNREAD_BOUND_MS. Check names play no part. `targets` are a red-main PR's target failures
+ * (design 4.4): they count as red, never as not new.
  */
-export async function noNewFailures(db: Db, repo: string, at: { head: string; base: string | null }, failing: FailingTest[]): Promise<boolean | "unknown"> {
-  return notBuilt("noNewFailures");
+export async function noNewFailures(db: Db, repo: string, at: { head: string; base: string | null }, failing: FailingTest[], targets: FailingTest[] | null = null, now: number = Date.now()): Promise<boolean | "unknown"> {
+  if (!failing.length) return true;
+  const target = new Set((targets ?? []).flatMap(failureKey));
+  if (failing.some((f) => failureKey(f).some((k) => target.has(k)))) return false;
+  const shas = new Set<string>();
+  if (at.base) shas.add(at.base);
+  const current = (await loadLatestMainHeads(db, [repo])).get(repo);
+  if (current) shas.add(current.head_sha);
+  const sets = await Promise.all([...shas].map((s) => setAt(db, repo, s, now)));
+  const known = new Set<string>();
+  let unread = false;
+  for (const s of sets) { if (s === "unknown") unread = true; else if (s !== "late") for (const k of s) known.add(k); }
+  const outside = failing.some((f) => !failureKey(f).some((k) => known.has(k)));
+  if (!outside) return true;
+  return unread ? "unknown" : false;
 }
