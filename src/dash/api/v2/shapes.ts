@@ -57,6 +57,8 @@ export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "
 /** `GET /api/v2/items/:repo/:n` */
 export type ItemResponse = ItemFacts & StateFields & {
   item: ItemKey;
+  /** A pull request's head now; send it back as `head` with a request so the start accepts the head the page showed. */
+  head: string | null;
   kind: ItemKind;
   question: QuestionShape | null;
   parts: Part[];

@@ -4,7 +4,7 @@ import type { FeatureModule } from "../../../registry/types";
 import { lazyView } from "../../../registry/lazyView";
 import { t } from "../../../../../src/i18n/index.ts";
 
-const HomeView = lazyView(() => import("./views"), "HomeView");
+const HomeView = lazyView(() => import("../core/gate"), "HomeGate");
 
 export const maintainHomeModule: FeatureModule = {
   id: "maintain-home",

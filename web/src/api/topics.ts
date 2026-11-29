@@ -7,7 +7,7 @@
  */
 export type Topic =
   | "repos" | "sync" | "items" | "ranks" | "stages" | "checks" | "classify" | "dupes" | "reviews" | "queue" | "workflows" | "workflow-events" | "jobs" | "usage" | "agents"
-  | "envs" | "tasks" | "workspaces" | "actions" | "fixes" | "verify" | "postmerge" | "access" | "settings" | "trace" | "github" | "outside" | "plans" | "conversations" | "steps" | "mainci" | "limits" | "preapprovals" | "security" | "discord" | "discord-links" | "downloads" | "build-features" | "pr-builds" | "nightly" | "remote-helpers" | "remote-queue" | "chat" | "prompts";
+  | "envs" | "tasks" | "workspaces" | "actions" | "fixes" | "verify" | "postmerge" | "access" | "settings" | "trace" | "github" | "outside" | "plans" | "conversations" | "steps" | "mainci" | "limits" | "preapprovals" | "security" | "discord" | "discord-links" | "downloads" | "build-features" | "pr-builds" | "nightly" | "remote-helpers" | "remote-queue" | "chat" | "prompts" | "core";
 
 /** What moves an item's queue position (src/rank/position.ts), for every query that carries the badge. */
 const withSlot = (...topics: Topic[]): Topic[] => [...new Set<Topic>([...topics, "steps", "repos"])];
@@ -18,6 +18,9 @@ const ITEM: Topic[] = withSlot("discord", "items", "stages", "classify", "ranks"
 const TRACE: Topic[] = withSlot("items", "stages", "workflows", "workflow-events", "reviews", "verify", "fixes", "postmerge", "actions", "plans", "tasks", "conversations", "queue", "access", "checks", "trace", "preapprovals", "pr-builds", "build-features", "github");
 
 const RULES: [prefix: string, topics: Topic[]][] = [
+  // The new core's pages (src/dash/api/v2): item_state, questions, item_events, tasks and runs move the `core` topic; a list also follows the mirror's items.
+  ["v2:enabled", ["settings"]],
+  ["v2:", ["core", "items"]],
   ["health", ["jobs", "envs", "sync", "settings", "repos", "mainci", "limits", "access", "plans", "actions"]],
   ["progress", ["items", "stages", "repos", "mainci"]],
   ["main-ci", ["mainci", "repos"]],

@@ -52,6 +52,8 @@ export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "
 /** `GET /api/v2/items/:repo/:n` */
 export type ItemResponse = ItemFacts & StateFields & {
   item: ItemKey;
+  /** A pull request's head now; sent back with a request so a start accepts the head the page showed. */
+  head: string | null;
   kind: ItemKind;
   question: QuestionShape | null;
   parts: Part[];
@@ -117,7 +119,7 @@ export type AgentsResponse = { queued: AgentTask[]; running: AgentTask[]; recent
 // ---- Requests ----------------------------------------------------------------------------------------------------------------------
 
 /** `POST /api/v2/request`: the text a person typed (an answer, a command, free words) for one or more items. The reply is the confirmation line and the view. */
-export type RequestBody = { items: ItemKey[]; text: string };
+export type RequestBody = { items: ItemKey[]; text: string; head?: string; questionId?: number };
 export type RequestReply = { result: RequestResult; /** The item's view after the request, when one item was named. */ item: ItemResponse | null };
 
 /** `GET /api/v2/enabled`: whether the dashboard reads the new core (setting core_v2). */

@@ -1,9 +1,9 @@
 // The Items page on the new core: a filtered list of items, each with its label and state line. Quick views are the few labels people look at most;
 // every other label is in the filter menu. Pasted text only filters; a command goes to the selected rows through the same request call as everywhere.
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { t } from "../../../../../src/i18n/index.ts";
-import { useQuery } from "../../../api/client";
+import { useApi, useQuery } from "../../../api/client";
 import type { ItemKey, ItemsRow, ViewLabel } from "../../../api/v2";
 import type { ViewProps } from "../../../registry/types";
 import { Pending } from "../../../ui/atoms/Pending";
@@ -24,13 +24,41 @@ export function ItemsV2View(_: ViewProps) {
   const q = params.get("q") ?? "";
   const [text, setText] = useState(q);
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const { data, error, refetch } = useQuery(`v2:items:${label ?? ""}:${q}`, (a) => a.v2.items({ ...(label ? { label } : {}), ...(q ? { q } : {}) }));
+  const api = useApi();
+  const filter = { ...(label ? { label } : {}), ...(q ? { q } : {}) };
+  const { data, error, refetch } = useQuery(`v2:items:${label ?? ""}:${q}`, (a) => a.v2.items(filter));
+  // Later pages are fetched on request and kept beside the live first page; they restart when the filter changes.
+  const [more, setMore] = useState<{ rows: ItemsRow[]; next: string | null } | null>(null);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => { setMore(null); setPicked(new Set()); }, [label, q]);
+  const next = more ? more.next : data?.next ?? null;
+  const loadMore = async (all: boolean) => {
+    if (!next || loading) return;
+    setLoading(true);
+    try {
+      let rowsNow = more?.rows ?? [];
+      let cursor: string | null = next;
+      for (let i = 0; cursor && (all ? i < 40 : i < 1); i++) {
+        const r = await api.v2.items({ ...filter, cursor });
+        rowsNow = [...rowsNow, ...r.rows];
+        cursor = r.next;
+      }
+      setMore({ rows: rowsNow, next: cursor });
+      return rowsNow;
+    } finally {
+      setLoading(false);
+    }
+  };
+  const selectAll = async () => {
+    const extra = next ? (await loadMore(true)) ?? more?.rows ?? [] : more?.rows ?? [];
+    setPicked(new Set([...(data?.rows ?? []), ...extra].map((r) => keyOf(r.item))));
+  };
   const set = (patch: Record<string, string | null>) => {
     const next = new URLSearchParams(params);
     for (const [k, v] of Object.entries(patch)) v ? next.set(k, v) : next.delete(k);
     setParams(next, { replace: true });
   };
-  const rows = data?.rows ?? [];
+  const rows = useMemo(() => { const first = data?.rows ?? []; const seen = new Set(first.map((r) => keyOf(r.item))); return [...first, ...(more?.rows ?? []).filter((r) => !seen.has(keyOf(r.item)))]; }, [data, more]);
   const chosen = useMemo(() => rows.filter((r) => picked.has(keyOf(r.item))).map((r) => r.item), [rows, picked]);
   if (!data) return <Pending error={error} />;
   const chip = (l: ViewLabel) => (
@@ -56,6 +84,11 @@ export function ItemsV2View(_: ViewProps) {
       {rows.length === 0 ? (
         <p className="py-8 text-center text-sm text-ink/60">{t("No items match.")}</p>
       ) : (
+        <>
+        <div className="flex items-center gap-3 text-sm">
+          <button type="button" className="text-accent-ink underline" disabled={loading} onClick={() => void selectAll()}>{next ? t("Select all in this result") : t("Select all")}</button>
+          {picked.size > 0 && <button type="button" className="text-ink/70 underline" onClick={() => setPicked(new Set())}>{t("Clear selection")}</button>}
+        </div>
         <ul className="divide-y divide-line rounded border border-line bg-panel">
           {rows.map((r) => {
             const k = keyOf(r.item);
@@ -71,6 +104,8 @@ export function ItemsV2View(_: ViewProps) {
             );
           })}
         </ul>
+        {next && <button type="button" disabled={loading} onClick={() => void loadMore(false)} className="h-9 self-center rounded border border-line-strong px-4 text-sm hover:bg-ink/[0.06] max-md:h-11">{loading ? t("Loading") : t("Show more")}</button>}
+        </>
       )}
       <section aria-label={t("Command for selected items")} className="sticky bottom-0 border-t border-line bg-panel py-3">
         <p className="mb-2 text-xs text-ink/60">{chosen.length === 0 ? t("Select items to send them a command.") : t("{n} selected", { n: chosen.length })}</p>

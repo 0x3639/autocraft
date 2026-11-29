@@ -1,5 +1,6 @@
 // One item on the new core: view() plus the item's tasks, runs and questions. GET /api/v2/items/:repo/:n
 import { loadCards } from "../../../data/views/core-items.ts";
+import { loadItems } from "../../../data/mirror/index.ts";
 import { questionsOf } from "../../../data/item/index.ts";
 import { runsOf, tasksOf } from "../../../data/task/index.ts";
 import { commandsText } from "../../../item/line.ts";
@@ -41,6 +42,7 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   const quiet = veiled(r, item);
   const staff = r.staff && !quiet;
   const [cards, tasks, questions, canAct] = await Promise.all([loadCards(db, [item]), tasksOf(db, item, { limit: TASKS }), questionsOf(db, item), mayRunRepo(req.user, repo)]);
+  const head = v.kind === "pr" ? (await loadItems(db, [{ repo, number }], "pr")).get(`${repo}#${number}`)?.head_oid ?? null : null;
   const runs = await Promise.all(tasks.map((t) => runsOf(db, t.id)));
   const taskShapes: ItemTaskShape[] = tasks.map((t, i) => ({
     id: t.id, kind: t.kind, scope: t.scope, pushes: t.pushes, state: t.state, outcome: t.outcome, requestedBy: t.requestedBy?.login ?? null, createdAt: t.createdAt,
@@ -55,7 +57,7 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   const state = stateFields(v);
   const facts = factsOf(cards.get(refOf(item)));
   return {
-    item, kind: v.kind, ...(quiet ? veilFacts(facts) : facts), ...(quiet ? veilState(state) : state),
+    item, kind: v.kind, head, ...(quiet ? veilFacts(facts) : facts), ...(quiet ? veilState(state) : state),
     question: v.question && !quiet ? questionShape(v.question) : null,
     parts: quiet ? [] : v.parts, link: v.link, tasks: quiet ? [] : taskShapes,
     questions: quiet ? [] : questions.map(questionOf),
