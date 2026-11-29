@@ -148,7 +148,7 @@ const WAIT: Record<WaitCode, WaitClass | null> = {
   "pipeline-off": held("repo"), scope: unpicked, ended: { to: "ended" }, duplicate: ask, blocked: ask, "not-approved": ask, "unaccepted-head": ask,
   "not-handed-over": q("none", "merge"), "actor-gone": ask, "actor-unknown": ext("github-data"), "box-identity": held("instance"), "request-unnamed": ask,
   "repo-off": held("repo"), breaker: q("breaker"), "author-ask": author, untracked: unpicked, unplanned: unpicked, other: ask,
-  answer: ask, "not-started": unpicked, ci: ext("ci"), "mergeable-unknown": ext("github-data"), "mergeable-stuck": ask, premerge: q("timer", "premerge"),
+  answer: ask, "not-started": unpicked, ci: ext("ci"), "ci-unreported": ext("ci"), "mergeable-unknown": ext("github-data"), "mergeable-stuck": ask, premerge: q("timer", "premerge"),
   verification: q("capacity", "verify"), "verification-failed": ask, "verification-error": ask, "ci-approval": ext("ci"), "ci-approval-failed": ask, "ci-approval-denied": ask,
   batch: { to: "car" }, overlap: q("none", "merge"), "batch-failed": ask,
   // The repo's merge line (decide.ts lineHolds): a direct merge or branch update waits its turn behind the batch or the PR ahead of it.

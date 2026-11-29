@@ -72,6 +72,24 @@ export const OFF_DEFAULT_REASON = "its base is not the default branch";
 /** CI lets a head merge only once it passed, also where a person approved the merge and in a repo that has no CI. */
 export const ciAllows = (ci: string | null | undefined): boolean => ci === "success";
 
+/**
+ * How long a branch AutoCraft updated from the default branch may go with no CI reported at its new head before the repo's update line
+ * moves past it: CI_REPORT_FACTOR times the median time the repo's recent default-branch heads took from first seen to settled, within
+ * [CI_REPORT_MIN_MS, CI_REPORT_MAX_MS]; with fewer than CI_REPORT_HISTORY_MIN such heads, CI_REPORT_DEFAULT_MS.
+ */
+export const CI_REPORT_DEFAULT_MS = 30 * 60_000;
+export const CI_REPORT_FACTOR = 2;
+export const CI_REPORT_MIN_MS = 10 * 60_000;
+export const CI_REPORT_MAX_MS = 2 * 60 * 60_000;
+export const CI_REPORT_HISTORY_MIN = 5;
+export function ciReportBound(durations: readonly number[]): number {
+  if (durations.length < CI_REPORT_HISTORY_MIN) return CI_REPORT_DEFAULT_MS;
+  const sorted = [...durations].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  const median = sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  return Math.min(CI_REPORT_MAX_MS, Math.max(CI_REPORT_MIN_MS, CI_REPORT_FACTOR * median));
+}
+
 export type Size = "S" | "M" | "L";
 
 /**

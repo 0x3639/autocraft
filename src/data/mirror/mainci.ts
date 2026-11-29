@@ -111,3 +111,23 @@ export async function loadLatestMainHeads(db: Db, repos?: string[]): Promise<Map
   for (const r of rows) out.set(r.repo, { head_sha: r.head_sha, state: r.state, committed_at: r.committed_at, updated_at: r.updated_at });
   return out;
 }
+
+/** Default-branch heads per repo whose CI times tell how long the repo's CI takes (src/core/rules.ts ciReportBound). */
+const CI_TIME_HEADS = 20;
+
+/**
+ * Per repo, the time (ms) its newest settled default-branch heads took from first seen to their settled state; heads first seen
+ * already settled tell nothing and are left out.
+ */
+export async function loadMainCiTimes(db: Db): Promise<Map<string, number[]>> {
+  const q = queryDb(db);
+  const ranked = q.k.selectFrom("main.main_ci as m").where("m.state", "in", SETTLED).whereRef("m.state_changed_at", ">", "m.first_seen_at")
+    .select((eb) => ["m.repo", "m.first_seen_at", "m.state_changed_at", eb.fn.agg<number>("row_number").over((o) => o.partitionBy("m.repo").orderBy("m.first_seen_at", "desc")).as("rn")]);
+  const rows = await q.all(q.k.selectFrom(ranked.as("t")).select(["t.repo", "t.first_seen_at", "t.state_changed_at"]).where("t.rn", "<=", CI_TIME_HEADS), { label: "mirror.loadMainCiTimes" });
+  const out = new Map<string, number[]>();
+  for (const r of rows) {
+    const ms = Date.parse(r.state_changed_at) - Date.parse(r.first_seen_at);
+    if (Number.isFinite(ms) && ms > 0) out.set(r.repo, [...(out.get(r.repo) ?? []), ms]);
+  }
+  return out;
+}

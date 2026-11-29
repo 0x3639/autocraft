@@ -17,7 +17,7 @@ import type { Querier } from "../src/mirror.ts";
 import { gitWorld, premergeDeps, sh } from "./journeys-world.ts";
 import { runPremerge } from "../src/premerge/review.ts";
 import { refreshChecks } from "../src/review/checks.ts";
-import { prFacts } from "./world.ts";
+import { HEAD, prFacts } from "./world.ts";
 import { T1, untilQuiet, world, type World } from "./world-db.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
@@ -179,6 +179,12 @@ test("of the PRs behind the default branch only the first in merge order is upda
   const updated = (more = {}) => prFacts({ number: 5, score: 99, handOver: true, baseUpdates: 1, ...more });
   assert.match(decidePrs([updated({ ci: "pending" }), behind(6, 10)])[1]!.wait ?? "", /next after app#5/);
   assert.ok(updates(decidePrs([updated({ verification: { state: "running" } }), behind(6, 10)])[1]!));
+  // CI that never reports at the updated head holds the line only up to the repo's bound: then the next PR is updated, and the first
+  // waits on GitHub under its own name.
+  assert.match(decidePrs([updated({ ci: "unknown" }), behind(6, 10)])[1]!.wait ?? "", /next after app#5/);
+  const [silent, next] = decidePrs([updated({ ci: "unknown", ciUnreported: { head: HEAD, since: "2026-11-04T09:00:00.000Z" } }), behind(6, 10)]);
+  assert.ok(updates(next!), "the line moves past the PR whose CI never reported");
+  assert.match(silent!.wait ?? "", new RegExp(`CI has not reported on ${HEAD}`));
   const backoff = decidePrs([behind(1, 90), behind(2, 10)], { rereadPaceAt: 0, laneBackoff: new Set(["app#1"]) });
   assert.ok(backoff.every(updates), "the next PR is updated beside the one that backs off");
   // A fallback batch in flight (a member GitHub reported behind) holds the repo's updates and direct merges.

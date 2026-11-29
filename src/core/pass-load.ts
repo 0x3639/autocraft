@@ -15,7 +15,7 @@ import { loadIssueReviewFacts, type IssueReviewFact } from "../data/issuereview/
 import { loadHolds as loadOutsideHolds, type HoldInfo } from "../data/intake/index.ts";
 import { loadMergeFacts, loadOwnIntegration, loadVsMain, type MergeFacts, type VsMainRow } from "../data/merge/index.ts";
 import {
-  loadAuthorPermissions, loadComments, loadDiffFacts, loadFiles, loadFormalReviews, loadGates, loadItems, loadItemsWithHashes, loadOpenPrLinks, loadPrMirror, loadRepoCiSignals, loadRepos,
+  loadAuthorPermissions, loadComments, loadDiffFacts, loadFiles, loadFormalReviews, loadGates, loadItems, loadItemsWithHashes, loadMainCiTimes, loadOpenPrLinks, loadPrMirror, loadRepoCiSignals, loadRepos,
   type DiffFactsRow, type Gate, type PrMirror, type RepoCiSignals, type RepoRow, type ReviewFact,
 } from "../data/mirror/index.ts";
 import type { CommentOut, ItemHashes, ItemOf, OpenPrRow } from "../data/mirror/types.ts";
@@ -27,7 +27,7 @@ import { listWorkflows, loadActions, loadActionsDue, loadInScope, loadLandedAppr
 import type { ItemWorkflow } from "../workflow/types.ts";
 import { ACTION_WAITS } from "./may.ts";
 import { ownPushes, type HeadReview, type LandedApproval, type RecordedPush } from "./evidence.ts";
-import { PIPELINE_LOGIN_KEY } from "./rules.ts";
+import { ciReportBound, PIPELINE_LOGIN_KEY } from "./rules.ts";
 import { authorWritesIn } from "../fixup/author-permission.ts";
 import { longLivedAll } from "../fixup/pushable.ts";
 import type { Settled } from "../classify/settled.ts";
@@ -48,6 +48,8 @@ export type PrPassData = {
   mirror: Map<RefKey, PrMirror>;
   repos: Map<string, RepoRow>;
   ciSignals: Map<string, RepoCiSignals>;
+  /** Per repo, how long its CI may stay unreported at a head AutoCraft updated (src/core/rules.ts ciReportBound); absent repos take the default. */
+  ciReportMs: Map<string, number>;
   /** Diff facts keyed "repo#number@head", every head stored for the keyed PRs. */
   diff: Map<string, DiffFactsRow>;
   formal: Map<RefKey, ReviewFact[]>;
@@ -190,7 +192,7 @@ export async function loadPrPass(db: Db, keys: KeySource, o: PrPassOptions, endW
   const logins = [...o.base.own];
   const keyRepos = reposOf(keys);
   const dupeRepo = o.repo ?? (keyRepos?.length === 1 ? keyRepos[0] : undefined);
-  const [control, mirror, repos, ciSignals, diff, formal, gates, ranks, dupes, merge, patches, pushes, mainFixPrs, workflow, live, implement, review, assignments, outsideHolds, scoped, mergeActions, mainRed, quiet, longLived, authorPerms, holds, repins, made, landedApprovals, mergeEntryReviews, batchBackoff, vsMain] =
+  const [control, mirror, repos, ciSignals, diff, formal, gates, ranks, dupes, merge, patches, pushes, mainFixPrs, workflow, live, implement, review, assignments, outsideHolds, scoped, mergeActions, mainRed, quiet, longLived, authorPerms, holds, repins, made, landedApprovals, mergeEntryReviews, batchBackoff, vsMain, mainCiTimes] =
     await Promise.all([
       loadControl(db), loadPrMirror(db, keys), loadRepos(db, { all: true }), loadRepoCiSignals(db), loadDiffFacts(db, keys),
       loadFormalReviews(db, keys), loadGates(db, keys), loadRanks(db, keys), o.dupes?.() ?? loadDupeState(db, dupeRepo ? { repo: dupeRepo } : {}), loadMergeFacts(db, keys), loadPatchFacts(db, keys), loadPushFacts(db, keys),
@@ -198,12 +200,12 @@ export async function loadPrPass(db: Db, keys: KeySource, o: PrPassOptions, endW
       loadReviewFacts(db, keys, { now: o.now, own: logins }), loadAssignments(db, {}), loadOutsideHolds(db, keys),
       loadInScope(db, keys), loadActions(db, { kinds: ["merge"], states: ACTION_WAITS }),
       redMainHeads(db, o.now), listQuietPrs(db, { repo: o.repo }), longLivedAll(db, keyRepos), loadAuthorPermissions(db), loadHoldInputs(db, keys, o.now), loadRepinPushes(db, keys), loadMadePushes(db, keys), loadLandedApprovals(db, keys), loadMergeEntryReviews(db, keys),
-      publishBackoffs(db, new Date(o.now)), loadVsMain(db, keys),
+      publishBackoffs(db, new Date(o.now)), loadVsMain(db, keys), loadMainCiTimes(db),
     ]);
   const own = new Map<RefKey, RecordedPush[]>([...new Set([...made.keys(), ...patches.keys(), ...pushes.keys(), ...repins.keys()])]
     .map((key) => [key, ownPushes(made.get(key) ?? [], patches.get(key)?.pushes ?? [], pushes.get(key)?.moves ?? [], repins.get(key) ?? [])]));
   const data: PrPassData = {
-    now: o.now, control, mirror, repos, ciSignals, diff, formal, gates, ranks, duplicates: prDuplicates(dupes), merge, patches, pushes, ownPushes: own, landedApprovals, mergeEntryReviews, mainFixPrs, workflow,
+    now: o.now, control, mirror, repos, ciSignals, ciReportMs: new Map([...mainCiTimes].map(([repo, times]) => [repo, ciReportBound(times)])), diff, formal, gates, ranks, duplicates: prDuplicates(dupes), merge, patches, pushes, ownPushes: own, landedApprovals, mergeEntryReviews, mainFixPrs, workflow,
     workflowRows: new Map(live.map((w) => [w.id, w])), implement, review, assignments, outsideHolds, ownLogins: o.base.own,
     inScope: scoped, mergeActions, mainRed, vsMain, batchBackoff, quiet, longLived, authorWrites: authorWritesIn(control.settings.get(PIPELINE_LOGIN_KEY), authorPerms, o.now), holds,
     tasks: new Map(), ownCommits: new Set(), statements: new Map(), act: new Map(),

@@ -26,7 +26,7 @@ import { staleFrom } from "../review/discussion.ts";
 import { holdsFrom, MIN_INTERVAL_KEY, minIntervalOf, nextUtcMidnight, type HoldCheck } from "../review/gate.ts";
 import { personReviewSince, roundWaits } from "./author-round.ts";
 import { NOT_RUST_REASON, PRIVATE_REASON, cachedRust } from "../verify/candidates.ts";
-import { BASE_NAME, BEHIND_REFUSAL, STALE_CI_REFUSAL, FILING_LEASE_MS, FIXUP_MAX_ATTEMPTS, MAX_FAILURES, OFF_DEFAULT_REASON, PIPELINE_LOGIN_KEY, RULE_SIZES, pipelineWrites, sizeOf, unsentAsk, verifyRetryAt } from "./rules.ts";
+import { BASE_NAME, BEHIND_REFUSAL, CI_REPORT_DEFAULT_MS, STALE_CI_REFUSAL, FILING_LEASE_MS, FIXUP_MAX_ATTEMPTS, MAX_FAILURES, OFF_DEFAULT_REASON, PIPELINE_LOGIN_KEY, RULE_SIZES, pipelineWrites, sizeOf, unsentAsk, verifyRetryAt } from "./rules.ts";
 import { workScore } from "./work-score.ts";
 import { tripsOfRepo } from "./push-outcome.ts";
 import { personWork, pushAllowed } from "./gates.ts";
@@ -559,6 +559,13 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   base.behind = (ch?.head_oid === qh && ch.merge_state === "BEHIND") || (base.lastMerge?.outcome === "refused" && !!base.lastMerge.reason?.startsWith(BEHIND_REFUSAL));
   base.staleCi = base.lastMerge?.outcome === "refused" && !!base.lastMerge.reason?.startsWith(STALE_CI_REFUSAL);
   base.baseUpdates = baseMergesTo(patch.pushes, qh);
+  if (base.baseUpdates > 0 && base.ci === "unknown" && state === "OPEN") {
+    // Pushes are newest first: the base merge that made the head.
+    const update = patch.pushes.find((e) => e.kind === "conflict" && e.state === "merged" && e.to === qh);
+    const until = update ? Date.parse(update.at) + (d.ciReportMs.get(repo) ?? CI_REPORT_DEFAULT_MS) : NaN;
+    if (update && until <= now) base.ciUnreported = { head: qh, since: update.at };
+    else refresh.soon(ref, until);
+  }
   const v = d.merge.verifications.get(`${ref}@${qh}`);
   // The leg went to the queue over this result: the person had seen it when they answered (src/preapproval handOver).
   base.verifyOverride = !!handed && !!v?.finishedAt && (v.state === "failed" || v.state === "error") && v.finishedAt <= handed.updated_at;

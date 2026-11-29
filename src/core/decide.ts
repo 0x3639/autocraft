@@ -841,7 +841,8 @@ export function lineHolds(prs: readonly { facts: PrFacts; plan: Plan }[], pass: 
     const backoff = (p: { facts: PrFacts }) => !!pass.laneBackoff?.has(ref(p.facts));
     const due = list.filter((p) => lined(p) && !backoff(p));
     if (!due.length) continue;
-    // CI on the updated branch: running, or not yet reported at the new head.
+    // CI on the updated branch: running, or not yet reported at the new head. One that has not reported past the repo's bound waits
+    // under its own code (ci-unreported) and holds the line no longer.
     const ciOnUpdate = (p: { facts: PrFacts; plan: Plan }) => p.plan.state === "waiting-ci" && p.plan.waitCode === "ci" && (p.facts.ci === "pending" || p.facts.ci === "unknown");
     const inFlight = list.filter((p) => !updating(p.plan) && !direct(p.plan) && p.facts.baseUpdates > 0 && !p.facts.behind && !p.facts.inActiveBatch
       && p.facts.mergeable === "MERGEABLE" && ciOnUpdate(p));
@@ -1142,6 +1143,10 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold,
     if (baseUpdateDue(f)) return system("base-update", `the update of its branch from the default branch, ${updateWhy(f)}`);
     const alone = behindAloneWait(f);
     if (alone) return alone;
+    // Past the repo's bound with nothing reported, the PR leaves the update line (lineHolds reads only code "ci") and waits on GitHub alone.
+    if (st === "waiting-ci" && f.ciUnreported?.head === f.head) {
+      return system("ci-unreported", `CI has not reported on ${f.ciUnreported.head.slice(0, 7)}, its branch updated from the default branch at ${f.ciUnreported.since.slice(11, 16)} UTC`);
+    }
     if (st === "waiting-ci" && f.baseUpdates > 0 && f.mergeable === "MERGEABLE") return system("ci", "CI on its branch, updated from the default branch");
     if ((st === "in-batch" || st === "batch-checking") && (f.behind || f.staleCi)) {
       return system("batch", f.baseUpdates >= BASE_UPDATES_BEFORE_BATCH ? `its batch: the default branch moved before CI finished on the last ${f.baseUpdates} updates of its branch` : `its batch: ${f.behind ? "its branch is behind the default branch" : "its CI ran on an older default branch"} and AutoCraft cannot update it`);

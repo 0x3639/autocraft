@@ -10,7 +10,7 @@ export type RefusalCode =
 
 /** What an item waits on when nothing of it is due. */
 export type WaitCode = RefusalCode
-  | "answer" | "not-started" | "ci" | "mergeable-unknown" | "mergeable-stuck" | "premerge" | "verification" | "verification-failed" | "verification-error"
+  | "answer" | "not-started" | "ci" | "ci-unreported" | "mergeable-unknown" | "mergeable-stuck" | "premerge" | "verification" | "verification-failed" | "verification-error"
   | "ci-approval" | "ci-approval-failed" | "ci-approval-denied" | "batch" | "overlap" | "batch-wait" | "update-line" | "batch-failed" | "changes-requested" | "merge-refused" | "refusal-retry" | "base-update"
   | "sign-in" | "hand-over" | "followups" | "leg" | "base-off-default" | "no-ci" | "review-hold" | "review-failed" | "review-cap"
   | "fix-contributor" | "fix-running" | "fix-failed" | "conflict-contributor" | "conflict-person" | "update-contributor" | "conflict-cap" | "conflict-retry" | "fix-retry"
