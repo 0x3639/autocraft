@@ -26,7 +26,7 @@ import { PREMERGE_MAX_FINDINGS, PREMERGE_SCENARIO_CHARS, PREMERGE_TITLE_CHARS } 
 import { BLOCKING_CLASSES, BLOCKING_WHY_CHARS } from "../premerge/types.ts";
 import { BLOCKING_JEV_SURE, BLOCKING_LABELS, BLOCKING_MEANINGS, BLOCKING_QUESTION, BLOCKING_TEXT_CHARS, SAMPLE_BLOCKING, blockingState, type BlockingAsk } from "../postmerge/blocking-ask.ts";
 import { COMMENT_TEMPLATES } from "../act/templates.ts";
-import { ISSUE_TEMPLATE } from "../postmerge/template.ts";
+import { ISSUE_TEMPLATE } from "../effects/followup-template.ts";
 import { ASK_TEMPLATE, COMMENT_TEMPLATE, CONFLICT_ASK_TEMPLATE, CONFLICT_COMMENT_TEMPLATE, LATER_COMMENT_TEMPLATE } from "../legacy/fixup/template.ts";
 import { DIFF_CAP, MAX_CHANGED_LINES, type ConflictPr, type FixupPr } from "../legacy/fixup/patch.ts";
 import { ASK_TEMPLATE as CIFIX_ASK_TEMPLATE, COMMENT_TEMPLATE as CIFIX_COMMENT_TEMPLATE } from "../legacy/cifix/template.ts";

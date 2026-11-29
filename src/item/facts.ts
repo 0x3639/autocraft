@@ -4,7 +4,7 @@
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, itemId, refs, runsAs, type CiFacts, type CiState, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type ReviewFacts, type RunnerFacts, type CloseRefused,
+  type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused,
 } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
@@ -23,7 +23,7 @@ import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { redMainHead, redMainState } from "./red-main.ts";
-import { implementedCloseKey, type RepinsFacts } from "./next.ts";
+import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
@@ -517,7 +517,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
-    const repins: RepinsFacts = {};
+    const repins: Record<string, RepinFacts> = {};
     for (const text of repinTexts.get(key) ?? []) {
       const u = upstreamOf(text), m = u ? upstreams.get(keyOf(u)) : undefined;
       if (u && m) repins[text] = { item: u, state: prState(m.state) };

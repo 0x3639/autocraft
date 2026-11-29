@@ -2,7 +2,7 @@
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
   AUTO_RULE, INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
-  type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause,
+  type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type Question, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
@@ -297,18 +297,9 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   };
 }
 
-/** The mirror's state of the upstream pull request an autorepin follows. */
-export type RepinFacts = { item: ItemKey; state: "open" | "merged" | "closed" };
-/**
- * The upstream pull requests of the item's live and requested autorepins, keyed by the task's instruction (the target as
- * written); none for a target that names no tracked repository or no mirrored pull request, whose run answers why. The
- * facts carry it as `repins` (contract request T2.5 fix 2r: `FactsBase.repins`).
- */
-export type RepinsFacts = Record<string, RepinFacts>;
-
 function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined {
   if (task.kind !== "do" || task.trigger.preset !== "autorepin" || task.instruction === null) return undefined;
-  return (f as Facts & { repins?: RepinsFacts }).repins?.[task.instruction];
+  return f.repins[task.instruction];
 }
 
 /**

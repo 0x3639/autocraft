@@ -23,7 +23,7 @@ const ready = { first: "mira", ready: true };
 function pr(over: Partial<PrFacts> = {}): PrFacts {
   const base: PrFacts = {
     kind: "pr", item: { repo: REPO, number: 7 }, row: row(), now: NOW, question: null, live: { pushing: null, readOnly: [] },
-    tries: {}, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {},
+    tries: {}, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: "aaa1111", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     redMain: null,
@@ -37,7 +37,7 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
 function issue(over: Partial<IssueFacts> = {}): IssueFacts {
   const base: IssueFacts = {
     kind: "issue", item: { repo: REPO, number: 9 }, row: row({ item: { repo: REPO, number: 9 }, kind: "issue", acceptedHead: null }), now: NOW,
-    question: null, live: { pushing: null, readOnly: [] }, tries: {}, runner: { review: ready, implement: ready }, ownRunners: {},
+    question: null, live: { pushing: null, readOnly: [] }, tries: {}, runner: { review: ready, implement: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "fff0000" },
     reviewDone: false, review: null, implementationPr: null, closeRefused: null,

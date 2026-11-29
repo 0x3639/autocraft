@@ -12,7 +12,7 @@ import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
 import type { By, ItemRow } from "../src/item/contract.ts";

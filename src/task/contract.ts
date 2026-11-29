@@ -144,8 +144,12 @@ export type Task = {
 
 // ---- runs and their end (3.4, 3.5) ----------------------------------------------------------------------------------------
 
-/** The layer an infra failure came from, as the layer that raised it classes it: never by message text (design 3.5). */
-export const INFRA_LAYERS = ["workspace", "pod", "cluster", "runner", "call", "github", "network", "database", "lint"] as const;
+/**
+ * The layer an infra failure came from, as the layer that raised it classes it: never by message text (design 3.5).
+ * `harness`: AutoCraft's own fault (a HarnessFault, a seam not built); its health check fails while a fault recorded under
+ * the running deploy stands, so a deploy re-checks it.
+ */
+export const INFRA_LAYERS = ["workspace", "pod", "cluster", "runner", "call", "github", "network", "database", "lint", "harness"] as const;
 export type InfraLayer = (typeof INFRA_LAYERS)[number];
 
 /**

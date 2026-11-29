@@ -478,7 +478,15 @@ type FactsBase = {
   paused: Partial<Record<TaskKind | "merge", Pause>>;
   /** Unhealthy layers, with when they went unhealthy. */
   infra: Partial<Record<InfraLayer, string>>;
+  /**
+   * The upstream pull requests of the item's live and requested autorepins, keyed by the task's instruction (the target as
+   * written), as the mirror has them; none for a target that names no tracked repository or no mirrored pull request.
+   */
+  repins: Record<string, RepinFacts>;
 };
+
+/** The mirror's state of the upstream pull request an autorepin follows. */
+export type RepinFacts = { item: ItemKey; state: "open" | "merged" | "closed" };
 
 export type PrFacts = FactsBase & {
   kind: "pr";

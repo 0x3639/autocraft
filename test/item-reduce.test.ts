@@ -200,7 +200,7 @@ function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun> }): Partial<
         kind: "pr", item, row, now, question: await openQuestion(db, item),
         live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })) },
         tries: await triesAt(db, item, head, row.triesSince),
-        runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {},
+        runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
         github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         redMain: null,

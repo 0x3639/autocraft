@@ -11,7 +11,7 @@ import { itemId } from "../src/item/contract.ts";
 import { coreSimDeps } from "./core-sim.ts";
 import type { Db } from "../src/db/index.ts";
 import type { ItemKey } from "../src/item/contract.ts";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { effectsOf, ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";

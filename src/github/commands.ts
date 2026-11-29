@@ -237,8 +237,8 @@ export const pinsHead = (r: { pr: number; parsed: string | null }): boolean => {
   return p?.kind === "yes" || (p?.kind === "commands" && p.parts.some((x) => HEAD_WORDS.has(x.word)));
 };
 
-/** Under v2 request() reads the text itself (a free-form start or a `do` may run work), so every comment on a PR is pinned to the head it was written at. */
-const pinned = (r: { pr: number; parsed: string | null }, d: { v2: boolean }): boolean => pinsHead(r) || (d.v2 && !!r.pr);
+/** request() reads the text itself (a free-form start or a `do` may run work), so every comment on a PR is pinned to the head it was written at. */
+const pinned = (r: { pr: number; parsed: string | null }): boolean => pinsHead(r) || !!r.pr;
 
 /** The written item is the comment's own: `name#n` or `owner/name#n` for the tracked repo `repo`. */
 const isOwnItem = (i: ItemRef, repo: string, number: number): boolean => {
@@ -292,7 +292,7 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
     return "settled";
   }
   let head: string | null | undefined;
-  if (pinned(r, d)) {
+  if (pinned(r)) {
     let p: PrNow | null;
     try {
       p = await (deps.pr ?? prSince)(deps.querier, r.repo, r.number, r.created_at);
@@ -412,7 +412,7 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
     if (r.state === "queued") {
       if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) await expire(db, d, r, now);
       // No GitHub call while the PR waits for a read since the comment (see waitsForRead); a command that pins no head does not wait.
-      else if (pinned(r, d) && await waitsForRead(db, r, now)) continue;
+      else if (pinned(r) && await waitsForRead(db, r, now)) continue;
       else {
         calls++;
         const out = await carryOutAnswer(db, d, r, deps, now);

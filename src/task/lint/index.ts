@@ -10,7 +10,7 @@ import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
 import { formattingOnly } from "../test-guard.ts";
 import type { Git } from "../../github/git.ts";
 import { rustPlan } from "../../worker/rust.ts";
-import { ghCrates, type CratesFetcher } from "../../verify/crates.ts";
+import { ghCrates, type CratesFetcher } from "../../github/crates.ts";
 import { classifyTests, testFindings, testsFeatureCrates, testsStep, TESTS_ARTIFACT, TESTS_EXIT_ARTIFACT, TESTS_RERUN_ARTIFACT, TESTS_RERUN_EXIT_ARTIFACT, TESTS_STEP } from "./tests.ts";
 import type { Db } from "../../db/index.ts";
 

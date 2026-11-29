@@ -3,8 +3,8 @@
 // on the PR without our patch, and nothing here compares against the base).
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { LINT_MAX_ROUNDS } from "../../core/rules.ts";
-import { cachedCrates, type CratesFetcher } from "../../verify/crates.ts";
-import type { Crate } from "../../verify/types.ts";
+import { cachedCrates, type CratesFetcher } from "../../github/crates.ts";
+import type { Crate } from "../../security/types.ts";
 import { featureOn } from "../../build/features.ts";
 import type { Finding, LintJob } from "./index.ts";
 import type { Db } from "../../db/index.ts";

@@ -13,12 +13,12 @@ import { guardCoreEffect, guardCoreRuns } from "../github/guard.ts";
 import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, httpStatus, type CloseHow } from "../github/write.ts";
 import type { Note } from "../github/note.ts";
 import { writeStatusComment } from "../prstatus/write.ts";
-import { readLive } from "../act/live.ts";
+import { readLive } from "../github/live.ts";
 import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadRunApprovals, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
 import type { WaitingRun } from "../data/merge/types.ts";
-import { exec as realExec, type Exec, type ExecResult } from "../fixup/git.ts";
+import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { slugOf } from "../owners.ts";
 

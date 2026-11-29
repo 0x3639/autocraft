@@ -17,7 +17,7 @@ import { unbuiltSeam } from "../item/not-built.ts";
 import { InfraError } from "../effects/infra.ts";
 import { guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
 import { pushBranch, type Writer } from "../github/write.ts";
-import { pushFailure } from "../fixup/push-error.ts";
+import { pushFailure } from "../github/push-error.ts";
 import { Client } from "../mirror.ts";
 import { openImplementationPr } from "./kinds/implement.ts";
 

@@ -61,8 +61,6 @@ export type ItemResponse = ItemFacts & StateFields & {
   head: string | null;
   kind: ItemKind;
   question: QuestionShape | null;
-  /** The mirror head of a pull request, to send back as `head` of a request; null for an issue. */
-  head: string | null;
   parts: Part[];
   link: ItemKey | null;
   /** The item's tasks, oldest first (the latest 20). */

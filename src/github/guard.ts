@@ -2,7 +2,7 @@
 // before its write: the item core's grants read the item row (src/data/item), repo grants read the repo's switch and the global
 // switch, and merges read GitHub live so the head has not moved.
 import type { Querier } from "../mirror.ts";
-import { refreshChecks } from "../review/checks.ts";
+import { refreshChecks } from "./pr-checks.ts";
 import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botRepo } from "../discord/filing-repos.ts";

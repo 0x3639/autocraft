@@ -61,7 +61,7 @@ test("fork runs after a delta review accepted the author's change to .github/ wa
   const ready = { first: "mira", ready: true };
   const f: PrFacts = {
     kind: "pr", item: r.item, row: r, now: "2026-11-29T04:00:00Z", question: null, live: { pushing: null, readOnly: [] }, tries: {},
-    runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
+    runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: "b", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: true, maintainerCanModify: true },
     redMain: null, ci,
     review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: false, lastReviewTaskId: 3, recommendation: null },
