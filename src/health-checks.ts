@@ -581,7 +581,44 @@ async function infraStopsCheck({ db }: CheckCtx): Promise<Check[]> {
   }) satisfies Check);
 }
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, infraStopsCheck];
+/** Core faults shown this long after they happened; a deploy that fixes the code makes the next try pass. */
+const CORE_FAULT_SHOWN_MS = 24 * 3_600_000;
+
+/**
+ * The item core (while it is on): the last sweep's corrections (each an event the core missed, by wait kind) and invariant
+ * faults, and AutoCraft's own faults in tasks of the last day.
+ */
+async function coreChecks({ db, nowMs }: CheckCtx): Promise<Check[]> {
+  const { freshConfig, SETTINGS } = await import("./data/control/index.ts");
+  if (!(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return [];
+  const h = await (await import("./runner/core-health.ts")).loadCoreHealth(db);
+  const out: Check[] = [];
+  const s = h.sweep;
+  const missed = s ? Object.values(s.corrected).reduce((a, b) => a + b, 0) : 0;
+  if (s && missed) {
+    const kinds = Object.entries(s.corrected).map(([k, n]) => `${n} ${k}`).join(", ");
+    out.push({ id: "core-missed", state: "warn", group: "steps", since: s.at, count: missed, of: s.checked, to: "/pipeline",
+      text: `The last sweep moved ${missed} of ${s.checked} items that no event had moved (waits: ${kinds})`, brief: "The item core missed events" });
+  }
+  if (s && s.violations) {
+    const first = s.sample[0];
+    out.push({ id: "core-invariants", state: "fail", group: "steps", since: s.at, count: s.violations, to: first ? itemPath(...splitRef(first.item)) : "/pipeline",
+      text: `The last sweep found ${s.violations} invariant fault${s.violations === 1 ? "" : "s"}${first ? `, first ${first.item} ${first.invariant}: ${clip(first.detail, 160)}` : ""}`, brief: "The item core found invariant faults" });
+  }
+  for (const f of h.faults.filter((x) => nowMs - Date.parse(x.at) < CORE_FAULT_SHOWN_MS)) {
+    out.push({ id: `core-fault:${f.taskId}`, state: "warn", group: "steps", repo: f.item.split("#")[0], since: f.at, to: itemPath(...splitRef(f.item)),
+      text: `${f.item}: task ${f.taskId} (${f.kind}) stopped on AutoCraft's own fault: ${clip(f.error, 200)}`, brief: "A task stopped on AutoCraft's own fault" });
+  }
+  if (!out.length) out.push(ok("core", "/pipeline", { group: "steps" }));
+  return out;
+}
+
+const splitRef = (ref: string): [string, number] => {
+  const i = ref.lastIndexOf("#");
+  return [ref.slice(0, i), Number(ref.slice(i + 1))];
+};
+
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, infraStopsCheck, coreChecks];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

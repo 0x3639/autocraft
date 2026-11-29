@@ -335,7 +335,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     n++;
     await updateSession(db, session.id, { lastCallId: r.callId, addTurns: 1, addCost: r.cost });
     session.lastCallId = r.callId;
-    await noteRun(db, run.id, { callId: r.callId });
+    await noteRun(db, run.id, { callId: r.callId, addTurns: 1, addCost: r.cost });
     resume = r.callId;
     const report = r.report;
     if (!report) {

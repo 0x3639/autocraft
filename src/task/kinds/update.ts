@@ -6,6 +6,7 @@ import type { Db } from "../../db/index.ts";
 import { addGateRecord } from "../../data/task/index.ts";
 import { loadRepos } from "../../data/mirror/index.ts";
 import { InfraError, infraLayerOf } from "../../effects/infra.ts";
+import { NotBuiltError } from "../../item/not-built.ts";
 import { exec, fixupDir, Git } from "../../fixup/git.ts";
 import { commitIdentity } from "../../github/identity.ts";
 import { pipelineAccount } from "../../github/pipeline-account.ts";
@@ -97,8 +98,12 @@ export function reportEnd(r: SessionReport): RunEnd {
   return { end: "outcome", outcome: r.outcome, result };
 }
 
-/** A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try. */
+/**
+ * A run of a harness merge kind that ended before its end: an error a layer raised is infra; a seam that is not built
+ * (NotBuiltError) is rethrown, never a try; anything else fails the try.
+ */
 export function harnessError(e: unknown): RunEnd {
+  if (e instanceof NotBuiltError) throw e;
   const layer = infraLayerOf(e);
   if (layer) return { end: "infra", layer, error: (e as Error).message };
   return failed(`the harness failed: ${(e as Error).message}`);

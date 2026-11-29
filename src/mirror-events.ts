@@ -9,7 +9,7 @@ import { freshConfig, loadMadePushes, SETTINGS } from "./data/control/index.ts";
 import { loadItemRows } from "./data/item/index.ts";
 import { loadComments, loadItems } from "./data/mirror/index.ts";
 
-type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null };
+type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null };
 
 type CommentSeen = { id: string; author: string | null; at: string | null };
 /** What the mirror held before a write: each item's row and, for items written with their comments, the comments. */
@@ -24,7 +24,7 @@ async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>):
     const s = (c: string) => (typeof r[c] === "string" ? (r[c] as string) : null);
     items.set(itemId(k), {
       kind: String(r.kind), state: String(r.state), author: s("author"), head: s("head_oid"), draft: Number(r.is_draft ?? 0) === 1,
-      mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"),
+      mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"), reviewDecision: s("review_decision"),
     });
   }
   const full = keys.filter((k) => withComments.has(itemId(k)));
@@ -54,7 +54,10 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
     if (!now) continue;
     const was = before.items.get(id);
     const add = (e: ItemEvent) => events.push(e);
-    if (!was) add({ item, at, kind: "opened", itemKind: now.kind === "pr" ? "pr" : "issue" });
+    // An item seen for the first time opens only while it is open: a repo's history (first tracked, a backfill) makes no rows.
+    if (!was && now.state === "OPEN") add({ item, at, kind: "opened", itemKind: now.kind === "pr" ? "pr" : "issue" });
+    // An item that ends as it is first seen ends in the core only when the core holds it already.
+    const known = !!was || core.has(id);
     // An item the core holds as closed that GitHub shows open again.
     const reopened = now.state === "OPEN" && ((was && was.state !== "OPEN") || core.get(id)?.state === "closed");
     if (reopened) add({ item, at, key: `reopened:${now.updatedAt ?? at}`, kind: "reopened" });
@@ -67,11 +70,16 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
       if (was.draft !== now.draft) add({ item, at, key: `draft:${now.draft}:${now.head}`, kind: "draft-changed", draft: now.draft });
       if (was.mergeable !== now.mergeable) add({ item, at, key: `mergeable:${now.mergeable}:${now.head}`, kind: "mergeable-changed", mergeable: mergeableOf(now.mergeable) });
       if (was.ci !== now.ci) add({ item, at, key: `ci:${now.head}:${now.ci}`, kind: "checks-changed", head: now.head });
+      // GitHub's review decision, which a review changes: an approval clears a merge refusal that only a review clears.
+      // The mirror keeps the decision, not each review, so the reviewer is not named.
+      if (was.reviewDecision !== now.reviewDecision && now.reviewDecision) {
+        add({ item, at, key: `review:${now.reviewDecision}:${now.head}`, kind: "review-submitted", reviewer: "a reviewer", state: now.reviewDecision });
+      }
     }
     const seen = new Set((before.comments.get(id) ?? []).map((c) => c.id));
     if (was && before.comments.has(id)) for (const c of after.comments.get(id) ?? []) if (!seen.has(c.id)) add({ item, at: c.at ?? at, kind: "comment", author: c.author ?? "", commentId: c.id });
-    if (now.state === "MERGED" && was?.state !== "MERGED") add({ item, at, kind: "merged", by: now.mergedBy, sha: null });
-    if (now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });
+    if (known && now.state === "MERGED" && was?.state !== "MERGED") add({ item, at, kind: "merged", by: now.mergedBy, sha: null });
+    if (known && now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });
   }
   if (events.length) await emit(db, ...events);
 }

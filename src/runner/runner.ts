@@ -136,6 +136,11 @@ function numberOfParams(params: string): number | null {
   try { const n = (JSON.parse(params) as { number?: unknown }).number; return typeof n === "number" ? n : null; } catch { return null; }
 }
 
+/** The `task` param of a core task job (src/runner/core-schedule.ts), or null. */
+function taskOfParams(params: string): number | null {
+  try { const n = (JSON.parse(params) as { task?: unknown }).task; return typeof n === "number" ? n : null; } catch { return null; }
+}
+
 /** The calls a job makes as the start test reads them: its repo and step, and the item a lane job works on (its `number`). */
 export function jobCalls(step: string, repo: string | null, params: string): JobCalls {
   const number = repo && laneOf(params) ? numberOfParams(params) : null;
@@ -807,7 +812,7 @@ export class Runner {
     const deadlineMin = this.maxMin(stepName, q.limit ?? undefined, variant);
     const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
     // One guarded statement: a command-line run cannot take the step in between.
-    const claimed = await claimJob(this.db, { id, step: stepName, repo: q.repo, number: numberOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
+    const claimed = await claimJob(this.db, { id, step: stepName, repo: q.repo, number: numberOfParams(q.params), task: taskOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
     if (!claimed) return null;
     const fd = openSync(logPath, "a");
     let child: ChildProcess;

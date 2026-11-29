@@ -1,0 +1,200 @@
+// The item core's effect writers (design 3.6): each effect kind through src/github/write.ts, under the core's grant for the
+// item (src/core/guard.ts guardCoreEffect) and as the person `as` names, else the app. Installed once by the effects step
+// (src/runner/core-steps.ts) with installEffectWriters. A write GitHub refuses for good (4xx other than a rate limit) is an
+// Error; anything else an InfraError on the github layer; the outbox retries both on its series and lists the last failure.
+import type { Db } from "../db/index.ts";
+import type { Effect, EffectRow } from "./contract.ts";
+import type { EffectWriters } from "./outbox.ts";
+import { InfraError } from "./infra.ts";
+import { itemId, type ItemKey } from "../item/contract.ts";
+import { redMainWriters } from "../item/red-main-pr.ts";
+import { onRegression } from "./followups.ts";
+import { guardCoreEffect, guardCoreRuns } from "../core/guard.ts";
+import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, httpStatus, type CloseHow } from "../github/write.ts";
+import type { Note } from "../github/note.ts";
+import { writeStatusComment } from "../prstatus/write.ts";
+import { readLive } from "../act/live.ts";
+import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
+import { loadItems } from "../data/mirror/index.ts";
+import { loadRunApprovals, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
+import type { WaitingRun } from "../data/merge/types.ts";
+import { exec as realExec, type Exec, type ExecResult } from "../fixup/git.ts";
+import { Client, type Querier } from "../mirror.ts";
+import { slugOf } from "../owners.ts";
+
+/** The audit login of the core's writes. */
+export const ACTOR = "core";
+
+export type WriterDeps = { exec: Exec; querier: () => Querier };
+
+type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
+
+const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
+/** GitHub's answer for a run that waits for no approval any more. */
+const NOT_WAITING = /not waiting for approval/i;
+/** GitHub's answer when the identity may not approve runs: asking again changes nothing until the permission is granted. */
+const NO_PERMISSION = /Resource not accessible by integration|Must have admin rights/i;
+
+function failed(what: string, r: ExecResult): Error {
+  const why = `${what}: ${oneLine(r.stderr || r.stdout) || `exit code ${r.code}`}`;
+  const status = httpStatus(r);
+  return status !== null && status >= 400 && status < 500 && status !== 429 ? new Error(why) : new InfraError("github", why);
+}
+
+async function grants(db: Db, e: Effect) {
+  const g = await guardCoreEffect(db, e.item, e.as);
+  if ("refused" in g) throw new Error(g.refused);
+  return g;
+}
+
+/** Whether the item is a pull request, from the core's row (the mirror's when the row is gone). */
+async function isPr(db: Db, item: ItemKey): Promise<boolean> {
+  const row = await loadItemRow(db, item);
+  if (row) return row.kind === "pr";
+  return (await loadItems(db, [item], "ref")).get(itemId(item))?.kind === "pr";
+}
+
+async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Note, action: string, row: EffectRow): Promise<{ url: string | null }> {
+  const g = await grants(db, e);
+  const r = await ghComment({ db, login: ACTOR }, g.item, d.exec, action, { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item) }, note, body, { effect: row.id });
+  if (r.code !== 0) throw failed(`${itemId(e.item)}: the comment was not posted`, r);
+  return { url: r.stdout.trim().split("\n").pop() ?? null };
+}
+
+const noteOf = (e: Of<"comment">): Note => (e.note ? { by: "model", kind: e.note.kind, model: e.note.model } : { by: "fixed" });
+
+/** The waiting runs of a fork's PR at `head`: the checks sync's record, else read from GitHub. */
+async function waitingRuns(db: Db, d: WriterDeps, item: ItemKey, head: string): Promise<{ runs: WaitingRun[]; failed: Record<string, number> }> {
+  const stored = (await loadRunApprovals(db, [item])).get(`${item.repo}#${item.number}@${head}`);
+  if (stored && !stored.reread) return { runs: stored.runs, failed: stored.failed };
+  const r = await d.exec("gh", ["api", `repos/${slugOf(item.repo)}/actions/runs?head_sha=${head}&status=action_required&per_page=100`]);
+  if (r.code !== 0) throw failed(`${itemId(item)}: the runs waiting for approval could not be read`, r);
+  type Reply = { workflow_runs?: { id: number; name?: string | null; event?: string; head_sha?: string; head_repository?: { full_name?: string } | null; repository?: { full_name?: string } | null }[] };
+  const runs = ((JSON.parse(r.stdout) as Reply).workflow_runs ?? []).filter((w) => w.head_sha === head && w.head_repository?.full_name !== w.repository?.full_name)
+    .map((w) => ({ id: w.id, name: w.name ?? "", event: w.event ?? "" }));
+  return { runs, failed: stored?.failed ?? {} };
+}
+
+/** Approves the fork's runs waiting at the head. A refusal of the identity is stored (RUNS_DENIED), which the facts read as `forkApprovalRefused`. */
+async function approveRuns(db: Db, d: WriterDeps, e: Of<"approve-runs">, row: EffectRow): Promise<unknown> {
+  const g = await guardCoreRuns(db, e.item, "approve-ci", e.head, e.as);
+  if ("refused" in g) throw new Error(g.refused);
+  const { runs, failed: before } = await waitingRuns(db, d, e.item, e.head);
+  const done: number[] = [], left: WaitingRun[] = [];
+  const fails: Record<string, number> = { ...before };
+  let denied = false, other: string | null = null;
+  for (const run of runs) {
+    if (run.event !== "pull_request") { left.push(run); continue; }
+    const r = await ghApproveRun({ db, login: ACTOR }, d.exec, g, run.id, { head: e.head, workflow: run.name, effect: row.id });
+    const text = `${r.stderr} ${r.stdout}`;
+    if (r.code === 0 || NOT_WAITING.test(text)) done.push(run.id);
+    else if (NO_PERMISSION.test(text)) { denied = true; left.push(run); }
+    else { other = oneLine(text) || `exit code ${r.code}`; fails[String(run.id)] = (fails[String(run.id)] ?? 0) + 1; left.push(run); }
+  }
+  if (denied) fails[RUNS_DENIED] = 1;
+  await saveRunResults(db, [{ key: `${e.item.repo}#${e.item.number}@${e.head}`, runs: left, approved: done, failed: fails, approvedNow: done.length > 0 }]);
+  if (other) throw new InfraError("github", `${itemId(e.item)}: a run was not approved: ${other}`);
+  return { approved: done, ...(denied && { denied: true }) };
+}
+
+async function rerunFailed(db: Db, d: WriterDeps, e: Of<"rerun-failed">, row: EffectRow): Promise<unknown> {
+  const g = await guardCoreRuns(db, e.item, "cifix", e.head, e.as);
+  if ("refused" in g) throw new Error(g.refused);
+  const rerun: string[] = [];
+  for (const id of e.runIds) {
+    const r = await ghRerunFailed({ db, login: ACTOR }, d.exec, g, Number(id), { head: e.head, effect: row.id });
+    if (r.code !== 0) throw failed(`${itemId(e.item)}: run ${id} was not rerun`, r);
+    rerun.push(id);
+  }
+  return { rerun };
+}
+
+async function close(db: Db, d: WriterDeps, e: Of<"close">, row: EffectRow): Promise<unknown> {
+  const g = await grants(db, e);
+  const q = d.querier();
+  const live = await readLive(q, e.item.repo, e.item.number);
+  if (!live) throw new InfraError("github", `${itemId(e.item)}: GitHub returned no such item`);
+  if (live.state !== "OPEN") return { skipped: `already ${live.state.toLowerCase()}` };
+  if (e.comment) await comment(db, d, e, e.comment, { by: "fixed-operator" }, "core-close-comment", row);
+  let how: CloseHow = e.reason === "completed" ? "COMPLETED" : "NOT_PLANNED";
+  if (e.reason === "duplicate" && e.duplicateOf) {
+    const kept = await readLive(q, e.duplicateOf.repo, e.duplicateOf.number);
+    if (kept) how = duplicateClose({ id: kept.id, pr: kept.type === "PullRequest" }, itemId(e.duplicateOf));
+  }
+  await closeItem({ db, login: ACTOR }, g.item, q, { repo: e.item.repo, number: e.item.number, id: live.id, pr: live.type === "PullRequest" }, { effect: row.id, head: live.head }, how);
+  return { closed: true };
+}
+
+async function deleteBranch(db: Db, d: WriterDeps, e: Of<"delete-branch">, row: EffectRow): Promise<unknown> {
+  const g = await grants(db, e);
+  const pr = (await loadItems(db, [e.item], "pr")).get(itemId(e.item));
+  const remote = pr?.head_repo && /^[^/]+\/[^/]+$/.test(pr.head_repo) ? pr.head_repo : slugOf(e.item.repo);
+  const r = await ghDeleteOwnBranch({ db, login: ACTOR }, g.repo, d.exec, { repo: e.item.repo, remote, branch: e.branch }, { effect: row.id });
+  if (r.code !== 0) throw failed(`${e.item.repo}: the branch ${e.branch} was not deleted`, r);
+  return { deleted: r.stdout === "gone" ? "gone already" : e.branch };
+}
+
+/** Files a follow-up issue; a listed part records the issue as `filedAs`, and a regression starts its fix (src/effects/followups.ts). */
+async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<unknown> {
+  const g = await grants(db, e);
+  const made = await createIssue({ db, login: ACTOR }, g.repo, d.exec, { repo: e.item.repo, target: itemId(e.item), title: e.title, body: e.body, action: "core-followup" },
+    { by: "model", kind: "follow-up", model: null }, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
+  if (e.part !== undefined) await markFiled(db, e.item, e.part, made.number);
+  if (e.regression) await onRegression(db, e.item, made.number, new Date().toISOString());
+  return made;
+}
+
+async function markFiled(db: Db, item: ItemKey, part: number, issue: number): Promise<void> {
+  for (let i = 0; i < 3; i++) {
+    const done = await db.write(async () => {
+      const row = await lockItemRow(db, item);
+      if (!row || row.parts.every((p) => p.n !== part || p.filedAs === issue)) return true;
+      return await writeItemRow(db, { ...row, parts: row.parts.map((p) => (p.n === part ? { ...p, filedAs: issue } : p)) }, row.version);
+    });
+    if (done) return;
+  }
+}
+
+/**
+ * A reply on the surface that asked, beside the item's conversation (the reducer posts the reply there as a comment too).
+ * GitHub: a comment. The dashboard and an agent read the item's conversation, which holds it. A Discord reply needs the
+ * bot's channel, which an effect does not carry: that write fails with its reason.
+ */
+async function reply(db: Db, d: WriterDeps, e: Of<"reply">, row: EffectRow): Promise<unknown> {
+  if (e.via === "github") return await comment(db, d, e, e.body, { by: "fixed" }, "core-reply", row);
+  if (e.via === "dashboard" || e.via === "agent") return { shown: "in the item's conversation" };
+  throw new Error("a reply on Discord is not sent by the effects step: the effect names no Discord channel");
+}
+
+async function askAuthor(db: Db, d: WriterDeps, e: Of<"ask-author">, row: EffectRow): Promise<unknown> {
+  return await comment(db, d, e, `@${e.author} ${e.body}`, { by: "fixed" }, "core-ask-author", row);
+}
+
+async function editComment(db: Db, d: WriterDeps, e: Of<"comment-edit">, row: EffectRow): Promise<unknown> {
+  const g = await grants(db, e);
+  const r = await ghEditComment({ db, login: ACTOR }, g.item, d.exec, "core-comment-edit", { repo: e.item.repo, number: e.item.number, commentId: e.commentId }, { by: "fixed" }, e.body, { effect: row.id });
+  if (r.code !== 0) throw failed(`${itemId(e.item)}: comment ${e.commentId} was not edited`, r);
+  return { edited: e.commentId };
+}
+
+/**
+ * Every writer the core sends through. `notify` has none: no notice channel to a person exists yet, so a notify effect fails
+ * with "no writer for notify". `request-merge` never reaches a writer (the effects step runs the merge pass instead).
+ */
+export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
+  let client: Querier | undefined;
+  const d: WriterDeps = { exec: deps?.exec ?? realExec, querier: deps?.querier ?? (() => (client ??= new Client(1000))) };
+  return {
+    comment: (db, e, row) => comment(db, d, e, e.body, noteOf(e), "core-comment", row),
+    "comment-edit": (db, e, row) => editComment(db, d, e, row),
+    "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
+    reply: (db, e, row) => reply(db, d, e, row),
+    "approve-runs": (db, e, row) => approveRuns(db, d, e, row),
+    "rerun-failed": (db, e, row) => rerunFailed(db, d, e, row),
+    close: (db, e, row) => close(db, d, e, row),
+    "delete-branch": (db, e, row) => deleteBranch(db, d, e, row),
+    "open-issue": (db, e, row) => openIssue(db, d, e, row),
+    "ask-author": (db, e, row) => askAuthor(db, d, e, row),
+    ...redMainWriters(),
+  };
+}
