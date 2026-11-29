@@ -9,6 +9,9 @@ export const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const REFRESH_MS = 30_000;
 let cache = new Map<string, string>();
 let source: (() => OwnerRow[]) | null = null;
+// The async reader of a process on a database it reads asynchronously (Postgres): another process may track a repo.
+let asyncSource: (() => Promise<OwnerRow[]>) | null = null;
+let reloading = false;
 let loadedAt = 0;
 // Counts loads. An async reload stores its rows only when no load started after it, so a reload whose read finished
 // late never puts back an older owner list.
@@ -35,9 +38,20 @@ function setOwners(rows: OwnerRow[]): void {
   loadedAt = Date.now();
 }
 
+/** Reads the owners with the async `read` now, and again in the background once the cache is older than REFRESH_MS. */
+export async function watchOwners(read: () => Promise<OwnerRow[]>): Promise<void> {
+  asyncSource = read;
+  await reloadOwners(read);
+}
+
 export function ownerOf(repo: string): string {
   if (source && Date.now() - loadedAt > REFRESH_MS) {
     try { loadOwners(source); } catch { source = null; }
+  } else if (!source && asyncSource && !reloading && Date.now() - loadedAt > REFRESH_MS) {
+    // A failed read waits REFRESH_MS before the next try; the cache keeps its rows meanwhile.
+    reloading = true;
+    loadedAt = Date.now();
+    void reloadOwners(asyncSource).catch(() => undefined).finally(() => { reloading = false; });
   }
   return cache.get(repo) ?? DEFAULT_OWNER;
 }
@@ -61,5 +75,7 @@ export function splitSlug(s: string): { owner: string; name: string } {
 export function resetOwners(): void {
   cache = new Map();
   source = null;
+  asyncSource = null;
+  reloading = false;
   loadedAt = 0;
 }

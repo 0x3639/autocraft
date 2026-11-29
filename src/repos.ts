@@ -1,7 +1,7 @@
 // Tracked repos: the admin-chosen subset of the org that sync, the pipeline and
 // the dashboard work on. `repos` holds every org repo; `tracked_repos` selects.
 import { execFile } from "node:child_process";
-import { DEFAULT_OWNER, OWNER, reloadOwners, splitSlug } from "./owners.ts";
+import { DEFAULT_OWNER, OWNER, reloadOwners, splitSlug, watchOwners, type OwnerRow } from "./owners.ts";
 import { appCoverage, githubIdentity, setGithubIdentityChecked } from "./github/identity.ts";
 import { listRepoOwner, ownerAllowed } from "./github/allowed-owners.ts";
 import { readAppSecrets } from "./github/install-token.ts";
@@ -221,9 +221,16 @@ export const commands = {
   },
 };
 
+const ownerRowsOf = (db: Db) => async (): Promise<OwnerRow[]> => [...(await loadRepos(db, { all: true })).values()].map((r) => ({ name: r.name, owner: r.owner }));
+
 /** reloadOwners() from the `repos` table, after a write to it. */
 export async function reloadRepoOwners(db: Db): Promise<void> {
-  await reloadOwners(async () => [...(await loadRepos(db, { all: true })).values()].map((r) => ({ name: r.name, owner: r.owner })));
+  await reloadOwners(ownerRowsOf(db));
+}
+
+/** The process's owners from the `repos` table, read now and kept fresh (src/db/open.ts). */
+export async function watchRepoOwners(db: Db): Promise<void> {
+  await watchOwners(ownerRowsOf(db));
 }
 
 /** Every owner with a tracked repo, plus the default one. */
