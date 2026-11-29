@@ -1,37 +1,265 @@
 // Core v2 jobs (T2.7): the runner steps that run the reducer, tasks, the outbox and the sweep. Each does nothing while
-// the core_v2 setting is off. Registered as steps item, task, effects and sweep.
+// the core_v2 setting is off. Registered as steps item, task, effects and sweep (src/runner/steps.ts) and queued by the
+// core's schedule (src/runner/core-schedule.ts).
 import type { Db } from "../db/index.ts";
-import type { SessionDeps } from "../task/session.ts";
-import type { GateDeps } from "../task/gate.ts";
-import type { EffectSender } from "../effects/outbox.ts";
-import type { MergeAdapter } from "../merge/adapter.ts";
-import { notBuilt } from "../item/not-built.ts";
+import { sessionDeps as realSessionDeps, runTask, type SessionDeps } from "../task/session.ts";
+import { gate, gateDeps as realGateDeps, type GateDeps } from "../task/gate.ts";
+import { runOutbox, sendEffect, type EffectSender } from "../effects/outbox.ts";
+import { mergeAdapter, queueOf, type MergeAdapter, type MergeJob, type MergePass } from "../merge/adapter.ts";
+import { KINDS } from "../task/kinds/index.ts";
+import { HARNESS_KINDS, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
+import { itemId, refs, type Facts, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
+import { emit } from "../item/events.ts";
+import { reduce } from "../item/reduce.ts";
+import { loadFacts } from "../item/facts.ts";
+import { queuedHold } from "../item/next.ts";
+import { sweep } from "../item/sweep.ts";
+import { infraLayerOf } from "../effects/infra.ts";
+import { StoppedError } from "../agents/call.ts";
+import { loadItemRows } from "../data/item/index.ts";
+import { dueEffects } from "../data/effects/index.ts";
+import { endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
+import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
+import { loadBatchRun } from "../data/merge/index.ts";
+import { loadRouteView, pickRunner } from "./core-route.ts";
 
 export type StepReport = { did: number; note?: string };
 
 /**
  * The seams below the core steps: Task Runner turns and workspace pods (`session`), the gate's lint, push check and push
  * (`gate`), the effect sender (`send`) and the merge mechanics (`merge`). Each absent one is the real one (`sessionDeps`,
- * `gateDeps`, `sendEffect`, `mergeAdapter`); the simulator and the smoke scenario pass fakes.
+ * `gateDeps`, `sendEffect`, `mergeAdapter`); the simulator and the smoke scenario pass fakes. `now` is the clock the steps
+ * stamp what happens after their start with (a claim, a run's end, a merge pass's events); the wall clock when absent.
+ * `kinds` replaces task kinds (src/task/kinds) by name.
  */
-export type CoreDeps = { session: SessionDeps; gate: GateDeps; send: EffectSender; merge: MergeAdapter };
+export type CoreDeps = { session: SessionDeps; gate: GateDeps; send: EffectSender; merge: MergeAdapter; now?: () => string; kinds?: Partial<Record<TaskKind, KindModule>> };
 
-/** Applies pending events and re-checks (the reducer's job). */
-export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<StepReport> {
-  return notBuilt("itemStep");
+/** What a step's job adds: the job a merge pass runs in, the one task a task job works, and the job's log. */
+export type StepOptions = {
+  /** The runner job the step runs in (its id and resume count); a merge pass's started calls are checked by it. */
+  job?: MergeJob;
+  /** A task job's task; without it the task step claims and runs every task it may (the simulator's one lane). */
+  taskId?: number;
+  log?: (line: string) => void;
+};
+
+const OFF: StepReport = { did: 0, note: "the core is off" };
+const wall = () => new Date().toISOString();
+
+export async function coreOn(db: Db): Promise<boolean> {
+  return (await freshConfig(db, [SETTINGS.coreV2.name])).coreV2;
 }
 
-/** Dispatches queued tasks to Task Runners and the harness, and records run ends as events (`session`, `gate`). */
-export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<StepReport> {
-  return notBuilt("taskStep");
+// ---- item ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * The time-due re-check: every item whose wait comes due by time between the previous run's `now` and this one (a backoff,
+ * a limit's `until`, an infra wait's hourly mark) goes through the reducer again. Events themselves are applied where they
+ * are emitted (src/item/events.ts); this is the one time-driven re-check.
+ */
+export async function itemStep(db: Db, now: string, _deps?: Partial<CoreDeps>, _o?: StepOptions): Promise<StepReport> {
+  if (!(await coreOn(db))) return OFF;
+  const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
+  if (mark !== null && mark >= now) return { did: 0 };
+  const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
+  await writeSetting(db, SETTINGS.coreDueAt.name, now);
+  return { did: out.filter((r) => r.changed).length };
 }
 
-/** Sends due effects (src/effects/outbox.ts) through `send`; a `request-merge` wakes the pass through `merge`. */
-export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<StepReport> {
-  return notBuilt("effectsStep");
+/** Whether a time-due re-check has work: a wait comes due after the last one's mark. */
+export async function itemWork(db: Db, now: string): Promise<boolean> {
+  const { waitsDue } = await import("../data/item/index.ts");
+  const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
+  if (mark !== null && mark >= now) return false;
+  return (await waitsDue(db, now, { ...(mark !== null && { after: mark }), limit: 1 })).length > 0;
 }
 
-/** The 10-minute sweep (src/item/sweep.ts). */
-export async function sweepStep(db: Db, now: string): Promise<StepReport> {
-  return notBuilt("sweepStep");
+// ---- task ---------------------------------------------------------------------------------------------------------------
+
+/** Runs this process executes now: the task step neither claims nor reaps them. */
+const executing = new Set<number>();
+
+/**
+ * The queued tasks a Task Runner may claim now, each with the login it goes to, heaviest item first: a task whose hold
+ * (src/item/next.ts queuedHold) is the runner wait and for which src/runner/core-route.ts finds a runner. A pause, a
+ * backoff, an infra or a pod wait keeps a task queued. Harness tasks are claimed by the reducer itself.
+ */
+async function claimable(db: Db, now: string, queued: Task[]): Promise<{ task: Task; login: string }[]> {
+  const model = queued.filter((t) => !HARNESS_KINDS.includes(t.kind));
+  if (!model.length) return [];
+  const rows = await loadItemRows(db, model.map((t) => t.item));
+  model.sort((a, b) => (rows.get(itemId(b.item))?.weight ?? 0) - (rows.get(itemId(a.item))?.weight ?? 0) || a.id - b.id);
+  const view = await loadRouteView(db, Date.parse(now));
+  const facts = new Map<string, Facts | null>();
+  const out: { task: Task; login: string }[] = [];
+  for (const task of model) {
+    const id = itemId(task.item);
+    if (!facts.has(id)) facts.set(id, await loadFacts(db, task.item, now));
+    const f = facts.get(id), row = rows.get(id);
+    if (!f || !row) continue;
+    const hold = queuedHold(task, f);
+    if (hold === "harness" || hold.kind !== "runner") continue;
+    const runner = pickRunner(view, task, row, { redMain: f.kind === "pr" && f.redMain !== null });
+    if (runner) out.push({ task, login: runner.login });
+  }
+  return out;
+}
+
+/**
+ * Claims queued tasks for Task Runners and runs them, each to its end, at once beside each other. A harness task's run,
+ * which the reducer claimed in its own transaction, is run here too. A claimed run this process does not execute is lost
+ * (the job that ran it ended or restarted): it ends as infra on the runner layer, and the retry rule backs it off.
+ *
+ * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
+ * when a job before this one left it (a runner-claimed run, or any run when this job resumed: `o.job.resumes > 0`).
+ */
+export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
+  if (!(await coreOn(db))) return OFF;
+  const clock = deps?.now ?? wall;
+  const log = o.log ?? (() => {});
+  const work: { task: Task; run: TaskRun }[] = [];
+  let lost = 0;
+
+  for (const run of await liveRuns(db)) {
+    if (executing.has(run.id) || (o.taskId !== undefined && run.taskId !== o.taskId)) continue;
+    const task = await loadTask(db, run.taskId);
+    if (!task) continue;
+    const harness = run.runner === null && HARNESS_KINDS.includes(task.kind) && (o.job?.resumes ?? 0) === 0;
+    if (harness && task.state === "running") work.push({ task, run });
+    else if (await lose(db, task, run, clock(), "the job that ran it ended or restarted")) lost++;
+  }
+
+  const queued = o.taskId !== undefined
+    ? [await loadTask(db, o.taskId)].filter((t): t is Task => t?.state === "queued")
+    : await queuedTasks(db, { limit: 500 });
+  for (const { task, login } of await claimable(db, now, queued)) {
+    const claimed = await claim(db, task, login, clock());
+    if (claimed) work.push(claimed);
+  }
+
+  await Promise.all(work.map(async ({ task, run }) => {
+    try {
+      await execute(db, task, run, deps, clock, log);
+    } catch (e) {
+      log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }));
+  return { did: work.length + lost };
+}
+
+/** Binds a queued task to a runner: the task is running and its run claimed, then the claim's event (the item is working). */
+async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
+  const run = await db.write(async () => {
+    if (!(await moveTask(db, task.id, ["queued"], { state: "running", at }))) return null;
+    return await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
+  });
+  if (!run) return null;
+  await emit(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: run.id, runner: login });
+  return { task: { ...task, state: "running" }, run };
+}
+
+/** Runs one claimed run to its end through the item session and hands its end to the reducer. */
+async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps> | undefined, clock: () => string, log: (line: string) => void): Promise<void> {
+  executing.add(run.id);
+  let end: RunEnd;
+  try {
+    const g = deps?.gate ?? realGateDeps;
+    const session: SessionDeps = { gate: (d, input) => gate(d, input, g), ...(deps?.session ?? realSessionDeps), now: deps?.session?.now ?? clock };
+    end = await runTask(db, task, run, deps?.kinds?.[task.kind] ?? KINDS[task.kind], session);
+  } catch (e) {
+    // runTask ends every failure itself, except a stop of its job (StoppedError) and a fault before it ran.
+    end = { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${e.message}` : e instanceof Error ? e.message : String(e) };
+  } finally {
+    executing.delete(run.id);
+  }
+  const at = clock();
+  await endRun(db, run.id, end, { at, turns: 0, cost: 0 });
+  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.outcome}`);
+  await emit(db, endEvent(task, run.id, end, at));
+}
+
+/** A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. */
+async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
+  const end: RunEnd = { end: "infra", layer: "runner", error: why };
+  if (!(await endRun(db, run.id, end, { at, turns: run.turns, cost: run.cost }))) return false;
+  await emit(db, endEvent(task, run.id, end, at));
+  return true;
+}
+
+function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent {
+  return end.end === "infra"
+    ? { item: task.item, at, kind: "run-lost", taskId: task.id, runId, layer: end.layer, error: end.error }
+    : { item: task.item, at, kind: "run-ended", taskId: task.id, runId };
+}
+
+/** The tasks a task job is due for: queued tasks a runner may claim now, and tasks with an open run. */
+export async function taskWork(db: Db, now: string): Promise<{ claimable: Task[]; open: TaskRun[] }> {
+  return { claimable: (await claimable(db, now, await queuedTasks(db, { limit: 500 }))).map((c) => c.task), open: await liveRuns(db) };
+}
+
+// ---- effects ------------------------------------------------------------------------------------------------------------
+
+/**
+ * Sends due effects (src/effects/outbox.ts) through `send`, then runs a merge pass for each repo whose queue a
+ * `request-merge` woke, or that has a queue or an active batch (whose CI may have moved), through `merge`. What the merge
+ * mechanics did comes back as item events and batch re-checks.
+ */
+export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
+  if (!(await coreOn(db))) return OFF;
+  const clock = deps?.now ?? wall;
+  const send = deps?.send ?? sendEffect;
+  const woken = new Set<string>();
+  // A request-merge only wakes the repo's pass; its outcome never reports a refusal (design 3.6).
+  const wrapped: EffectSender = async (d, row) => {
+    if (row.effect.kind !== "request-merge") return await send(d, row);
+    woken.add(row.effect.item.repo);
+    return { ok: true, result: null };
+  };
+  const sent = await runOutbox(db, now, { send: wrapped });
+  let did = sent.sent + sent.failed + sent.retried;
+  const merge = deps?.merge ?? mergeAdapter;
+  const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
+  for (const repo of await queueRepos(db, woken)) {
+    const pass = await merge.run(db, await queueOf(db, repo), job);
+    did += pass.events.length + pass.batches.length;
+    await emitPass(db, pass, clock());
+  }
+  return { did };
+}
+
+/** The repos a merge pass is due for: those `woken`, and those with a queue or an active batch. */
+async function queueRepos(db: Db, woken: ReadonlySet<string>): Promise<string[]> {
+  const out: string[] = [];
+  for (const repo of [...(await loadTrackedRepos(db)).keys()].sort()) {
+    if (woken.has(repo) || (await queueOf(db, repo)).entries.length || (await loadBatchRun(db, repo)).active.length) out.push(repo);
+  }
+  return out;
+}
+
+/** A merge pass as events: each item's merge event, then each batch's move as a re-check of its members and the cars behind. */
+export async function emitPass(db: Db, pass: MergePass, at: string): Promise<void> {
+  for (const e of pass.events) await emit(db, { item: e.item, at, kind: "merge-event", event: e });
+  for (const b of pass.batches) {
+    const keys: RecheckKey[] = [{ kind: "ci", ref: refs.batch(b.batch) }, { kind: "item", ref: refs.batch(b.batch) }];
+    if (b.change === "formed") keys.push({ kind: "ci", ref: refs.queue(b.repo) });
+    const event: RecheckEvent = { kind: "batch-changed", repo: b.repo, batch: b.batch, change: b.change, at, keys };
+    await emit(db, event);
+  }
+}
+
+/** What the effects step is due for: effects due now, and repos with a merge queue or an active batch. */
+export async function effectsWork(db: Db, now: string): Promise<{ due: boolean; queues: boolean }> {
+  return { due: (await dueEffects(db, now, 1)).length > 0, queues: (await queueRepos(db, new Set())).length > 0 };
+}
+
+// ---- sweep --------------------------------------------------------------------------------------------------------------
+
+/** The 10-minute sweep (src/item/sweep.ts): a state it changes is a missed event, logged with its wait kind. */
+export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
+  if (!(await coreOn(db))) return OFF;
+  const r = await sweep(db, now);
+  const log = o.log ?? (() => {});
+  for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
+  for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
+  return { did: r.corrected.length, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults` };
 }
