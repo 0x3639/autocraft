@@ -7,7 +7,7 @@ import { effectsOf } from "../src/data/item/index.ts";
 import { settleEffect } from "../src/data/effects/index.ts";
 import { setMainFixApproval } from "../src/data/control/index.ts";
 import { onMainCi, openRedMainPr, redMainBranch, redMainHead, redMainRepoItem } from "../src/item/red-main.ts";
-import { writeRedMainOpen, type RedMainGithub } from "../src/item/red-main-pr.ts";
+import { writeRedMainClose, writeRedMainOpen, type RedMainGithub } from "../src/item/red-main-pr.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 
 const T = "2026-11-29T10:00:00.000Z";
@@ -81,4 +81,33 @@ test("the open is not written when main is green by the time it is sent", async 
   await head("red", "2026-11-29T10:20:00.000Z", sha("c"));
   await assert.rejects(writeRedMainOpen(db, effect, row, d), (e: Error & { layer?: string }) => e.layer === "github");
   assert.deepEqual(calls, ["open", "mirror"]);
+});
+
+test("a close skipped because main was red again does not stop the close of a later green head", async () => {
+  const db = await world();
+  await mainCi(db, R, true);
+  const [open] = await opens(db) as [EffectRow];
+  await settleEffect(db, open.id, { state: "done", tries: 1, doneAt: T, result: { number: 7, url: "" } });
+  await db.prepare("INSERT INTO items (repo, number, kind, state, head_ref, head_oid) VALUES (?, 7, 'pr', 'OPEN', ?, ?)").run(R, redMainBranch(R, sha("a")), sha("e"));
+  const head = (state: string, at: string, s: string) =>
+    db.prepare("INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES (?, ?, 'main', ?, '[]', '[]', ?, ?, ?, ?)").run(R, s, state, at, at, at, at);
+  const github: RedMainGithub = { open: async () => ({ number: 7, url: "" }), mirror: async () => true, close: async () => "closed" };
+  const d = { github, now: () => new Date("2026-11-29T10:30:00.000Z") };
+
+  // Green, then red again before the close is sent: the writer skips it.
+  await head("red", "2026-11-29T09:00:00.000Z", sha("a"));
+  await db.write(() => onMainCi(db, R, sha("b"), false, [], T));
+  const [first, ...rest] = await closes(db, 7);
+  assert.ok(first && rest.length === 0);
+  await head("green", "2026-11-29T10:05:00.000Z", sha("b"));
+  await head("red", "2026-11-29T10:10:00.000Z", sha("c"));
+  assert.deepEqual(await writeRedMainClose(db, first.effect as Parameters<typeof writeRedMainClose>[1], first, d), { skipped: "the default branch is red again" });
+  await settleEffect(db, first.id, { state: "done", tries: 1, doneAt: T, result: { skipped: "the default branch is red again" } });
+
+  // Green for good at a later head: a new close is queued.
+  await db.write(() => onMainCi(db, R, sha("c"), true, failing, T));
+  await db.write(() => onMainCi(db, R, sha("d"), false, [], T));
+  const after = await closes(db, 7);
+  assert.equal(after.length, 2, "the later green head queues its own close");
+  assert.ok(after.some((r) => r.state === "pending"), "the new close is still to be sent");
 });
