@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import type { Item, Progress, SearchHit, User } from "../web/src/api/types.ts";
+import type { Progress, SearchHit, User } from "../web/src/api/types.ts";
 import { addLogin } from "../src/access.ts";
 import { excluded } from "../src/db/kx.ts";
 import { scopeToTracked } from "../src/repos.ts";
@@ -37,7 +37,7 @@ before(async () => {
   await ins("untracked-repo", 6, "pr", "OPEN", "Add wave filter elsewhere", "f", "frank", now, now, null);
   await db.run(db.k.updateTable("items").set({ additions: 40, deletions: 3, changed_files: 7 }).where("repo", "=", "photocraft").where("number", "=", 1));
   await db.run(db.k.insertInto("comments").values({ repo: "photocraft", number: 1, id: "c1", kind: "comment", author: "alice", created_at: now, body: "looks good" }));
-  await db.prepare("INSERT INTO classifications (repo, number, classifier, run_id, at, type_label, want, reason) VALUES ('photocraft', 1, 'haiku', 'r1', ?, 'small extra', 'yes', 'adds a filter')").run(now);
+  await db.run(db.k.insertInto("item_state").values({ repo: "photocraft", number: 1, kind: "pr", state: "idle", updated_at: now } as never));
   await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "filmcraft", visibility: "public" }]);
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
@@ -106,7 +106,7 @@ describe("api", () => {
     assert.equal(r.status, 401);
     assert.deepEqual(await r.json(), { error: "sign-in required" });
     for (const path of ["/api/classifiers", "/api/classifiers/disagreements", "/api/cost", "/api/items/photocraft/1", "/api/search?q=wave"]) assert.equal((await c.req("GET", path)).status, 401, path);
-    assert.equal((await c.req("POST", "/api/commands", { body: { text: "review" }, csrf: "x" })).status, 401);
+    assert.equal((await c.req("POST", "/api/v2/request", { body: { text: "review" }, csrf: "x" })).status, 401);
   });
 
   test("the live board answers JSON on its own path while /api/live streams events", async () => {
@@ -127,31 +127,13 @@ describe("api", () => {
     assert.equal(me.role, "operator");
     assert.deepEqual(me.writeRepos, ["photocraft"]);
     assert.equal((await (await signedIn("maint")).get<User>("/api/me")).role, "maintainer");
-    const it = await boss.get<Item>("/api/items/photocraft/1");
-    assert.equal(it.body, "<script>x</script> body");
-    assert.deepEqual([it.changedFiles, it.additions, it.deletions], [7, 40, 3]);
-    assert.equal((await boss.get<Item>("/api/items/photocraft/4")).changedFiles, null);
-    assert.deepEqual([it.verification, it.fixups], [null, []]);
-    assert.equal(it.pipelineOn, false);
-    await db.run(db.k.updateTable("main.items").set({ head_oid: "h1" }).where("repo", "=", "photocraft").where("number", "=", 1));
-    await db.run(db.k.insertInto("verifications").values({
-      repo: "photocraft", number: 1, head_sha: "h1", kind: "tests", reason: "why", plan: '{"kind":"tests","crates":["codecs"],"tests":["png::"]}', state: "failed", summary: "test failed", created_at: "2026-01-01T00:00:00Z",
-    }));
-    await db.run(db.k.insertInto("fixups").values({ repo: "photocraft", number: 1, from_head: "h0", state: "refused", reason: "no", files: '["a.rs"]', attempt: 1, created_at: "2026-01-01T00:00:00Z" }));
-    const worked = await boss.get<Item>("/api/items/photocraft/1");
-    assert.deepEqual([worked.verification?.state, worked.verification?.current, worked.verification?.plan], ["failed", true, { crates: ["codecs"], tests: ["png::"], testLines: null }]);
-    assert.deepEqual([worked.fixups[0]?.files, worked.fixups[0]?.state], [["a.rs"], "refused"]);
-    assert.deepEqual(worked.premerge, []);
-    const finding = { severity: "defect", file: "a.rs", line: 3, title: "t", scenario: "s", fix: { file: "a.rs", change: "c" } };
-    await db.run(db.k.insertInto("premerge_reviews").values({ repo: "photocraft", number: 1, head_oid: "h0", at: "2026-01-01T00:00:00Z", model: "m", findings: JSON.stringify([finding]), searched: "looked", tries: 0 }));
-    await db.run(db.k.insertInto("premerge_reviews").values({ repo: "photocraft", number: 1, head_oid: "h1", at: "2026-01-02T00:00:00Z", error: "no JSON", tries: 2 }));
-    const pre = (await boss.get<Item>("/api/items/photocraft/1")).premerge!;
-    assert.deepEqual(pre.map((r) => [r.head, r.error, r.tries, r.findings.length]), [["h1", "no JSON", 2, 0], ["h0", null, 0, 1]]);
-    assert.deepEqual(pre[1]!.findings[0], finding);
-    assert.deepEqual(it.comments.map((c) => c.body), ["looks good"]);
-    assert.deepEqual(it.related.map((r) => [r.number, r.relation]), [[5, "fixes"]]);
-    assert.equal(it.classifications[0]!.typeLabel, "small extra");
-    assert.equal((await boss.req("GET", "/api/items/untracked-repo/6")).status, 404);
+    const page = await boss.get<{ title: string; author: string | null; state: string; history: unknown[] }>("/api/v2/items/photocraft/1");
+    assert.deepEqual([page.title, page.author], ["Add wave filter", "alice"]);
+    const peek = await boss.get<{ title: string; closes: unknown[] }>("/api/items/photocraft/1/peek");
+    assert.equal(peek.title, "Add wave filter");
+    assert.equal(peek.closes.length, 1);
+    assert.equal((await boss.req("GET", "/api/v2/items/photocraft/4")).status, 404, "an item the core has no row of");
+    assert.equal((await boss.req("GET", "/api/v2/items/untracked-repo/6")).status, 404);
     const byRef = await boss.get<SearchHit[]>("/api/search?q=photocraft%231");
     assert.deepEqual(byRef.map((h) => h.number), [1]);
     const byWords = await boss.get<SearchHit[]>("/api/search?q=wave%20filter");
@@ -168,11 +150,11 @@ describe("api", () => {
       { csrf: null }, { csrf: "wrong" }, { headers: { origin: "https://evil.example" } }, { headers: { "sec-fetch-site": "cross-site" } },
     ];
     for (const opts of refused) {
-      const r = await pal.req("POST", "/api/commands", { body: { text: "x" }, ...opts });
+      const r = await pal.req("POST", "/api/v2/request", { body: { text: "x" }, ...opts });
       assert.equal(r.status, 403, JSON.stringify(opts));
       assert.match(r.headers.get("content-type") ?? "", /application\/json/);
     }
-    const same = await pal.req("POST", "/api/commands", { body: { text: "same origin" }, headers: { origin: base } });
+    const same = await pal.req("POST", "/api/v2/request", { body: { text: "same origin" }, headers: { origin: base } });
     assert.equal(same.status, 200);
   });
 });

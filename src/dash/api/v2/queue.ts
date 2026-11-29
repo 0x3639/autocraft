@@ -7,7 +7,7 @@ import { queueOf } from "../../../merge/adapter.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
-import { factsOf, reader, refOf, veilFacts, veiled } from "./common.ts";
+import { factsOf, reader, refOf, stateFields, stateFor, veilFacts, veiled } from "./common.ts";
 import type { QueueEntryShape, QueueResponse } from "./shapes.ts";
 
 export async function get(db: Db, req: Req): Promise<QueueResponse> {
@@ -30,7 +30,7 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
       const facts = factsOf(cards.get(refOf(e.item)));
       entries.push({
         ...(quiet ? veilFacts(facts) : facts), item: e.item, place: i + 1, approver: e.approver, weight: e.rank.weight, head: e.head, mode: row?.mergeQueued?.mode ?? null,
-        fresh: e.fresh, batch: v.queue?.batch ?? null, redMain: e.rank.redMain, line: quiet ? v.label : v.line, label: v.label, delayed: v.delayed,
+        fresh: e.fresh, batch: v.queue?.batch ?? null, redMain: e.rank.redMain, line: stateFor(stateFields(v), r, quiet).line, label: v.label, delayed: v.delayed,
         refused: r.staff && !quiet ? row?.mergeRefused?.reason ?? null : null,
       });
     });

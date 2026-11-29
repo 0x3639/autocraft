@@ -7,7 +7,7 @@ import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { itemState } from "./shown.ts";
 import { readerOf, veiledFor } from "./reader.ts";
-import { needVisible, hiddenRepos } from "./visible.ts";
+import { blankIfHidden, needVisible, hiddenRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
 
 /** Top-bar search: `repo#n`, `#n` and bare numbers jump by number; a word may be an author's login; text goes through the full-text index. */
@@ -41,7 +41,7 @@ export async function peek(db: Db, req: Req): Promise<ItemPeek> {
   try { labels = (JSON.parse(r.labels ?? "[]") as unknown[]).filter((x): x is string => typeof x === "string"); } catch { /* none */ }
   const status: ItemStatus = {
     phase: v ? PHASE[v.label] : r.state === "MERGED" ? "Merged" : r.state === "CLOSED" ? "Closed" : "Triage",
-    waiting: v && !veiledFor(reader, repo, n) && v.label !== "Merged" && v.label !== "Closed" ? v.line : null,
+    waiting: v && !veiledFor(reader, repo, n) && v.label !== "Merged" && v.label !== "Closed" ? (blankIfHidden(v.line, reader.hidden) ? v.line : v.label) : null,
     next: null, since: r.updated_at ?? "",
   };
   return {

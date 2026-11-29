@@ -7,7 +7,7 @@ import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
-import { factsOf, headOf, questionShape, reader, refOf, stateFields, veilFacts, veiled, veilState } from "./common.ts";
+import { factsOf, headOf, questionShape, reader, refOf, stateFields, veilFacts, veiled, stateFor } from "./common.ts";
 import type { ItemsResponse, ItemsRow } from "./shapes.ts";
 
 const PAGE = 50;
@@ -68,7 +68,7 @@ export async function list(db: Db, req: Req): Promise<ItemsResponse> {
     if (quiet && search && "title" in search) continue;
     const state = stateFields(v);
     rows.push({
-      item, kind: v.kind, ...(quiet ? veilFacts(factsOf(cards.get(refOf(item)))) : factsOf(cards.get(refOf(item)))), ...(quiet ? veilState(state) : state),
+      item, kind: v.kind, ...(quiet ? veilFacts(factsOf(cards.get(refOf(item)))) : factsOf(cards.get(refOf(item)))), ...stateFor(state, r, quiet),
       question: v.question && !quiet ? questionShape(v.question) : null, head: headOf(cards.get(refOf(item)), quiet),
     });
   }
