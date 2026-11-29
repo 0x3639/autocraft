@@ -1,11 +1,8 @@
 // Which jobs may run together: one queued or running job per (step, repo), at most `step_parallel` repos per step (default none: no
 // limit), and the named mutexes of StepDef.exclusive. The planner, the command-line gate and the runner use the same rules.
 // A queued job that no Task Runner may take (untakenTest) holds no repo of the step.
-// Per-item steps (hasApprovedLane): each due item gets a job of its own, `{ repo, number, lane: "approved" }` for an item a person started
-// or approved for merge (ownLane in src/core/select.ts) and `{ repo, number, lane: "item" }` for the others. One live job per (step, repo,
-// number); such jobs neither count toward step_parallel nor wait for it, so no item waits for another item's job. A job of the step
-// without a lane (a command-line run) works the one item its `number` names, the same work as that item's job, or else the repo's
-// due items (src/runner/steps.ts APPROVED_LANE says which), the same work as their item jobs.
+// Per-item jobs (the item core's task jobs, `{ repo, number, lane: "approved" }`, src/runner/steps.ts APPROVED_LANE): one live job per
+// (step, repo, number); such jobs neither count toward step_parallel nor wait for it, so no item waits for another item's job.
 import { freshConfig, saveSettings } from "../data/control/index.ts";
 import { loadLiveJobs } from "../data/jobs/index.ts";
 import { taskOfStep, TASK_CHOICES } from "../remote/my-tasks.ts";
