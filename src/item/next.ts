@@ -2,7 +2,7 @@
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
   AUTO_RULE, INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
-  type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type Next, type Pause,
+  type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause,
   type PausedWait, type PrFacts, type Question, type ReviewFacts, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
@@ -26,9 +26,15 @@ function common(f: Facts): Next | null {
   }
   const live = liveDecision(f);
   if (live) return live;
+  // 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was
+  // asked at, so the session seeds that tree and the gate's head lease holds.
   const request = f.row.requests[0];
-  if (request) return startSpec(f, request, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
-  if (!f.row.goal) return { type: "done", state: "idle", why: "No goal" };
+  if (request) return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
+  if (!f.row.goal) {
+    // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
+    const chat = queuedChat(f);
+    return chat ? liveTask(f, chat, false) : { type: "done", state: "idle", why: "No goal" };
+  }
   const asked = f.row.authorAsk;
   if (asked && !(f.github.authorActiveAt && f.github.authorActiveAt > asked.at)) {
     const ref = refs.login(f.github.author);
@@ -39,7 +45,8 @@ function common(f: Facts): Next | null {
 
 /**
  * Check 4: the pushing task decides while it is live; then a merge call in flight; then read-only tasks (a claimed one
- * gives working, else the oldest queued one's hold).
+ * gives working, else the oldest queued one's hold). A queued chat (a read-only `do`) decides nothing: it waits for its
+ * asker's runner, which may be offline for hours, and an approved item goes on to merge while the answer arrives on its own.
  */
 function liveDecision(f: Facts): Next | null {
   const { pushing, readOnly } = f.live;
@@ -47,8 +54,19 @@ function liveDecision(f: Facts): Next | null {
   if (f.kind === "pr" && f.merge.inFlight) return { type: "done", state: "working", why: `Merge call in flight at ${short(f.merge.inFlight.head)}` };
   const claimed = readOnly.find((t) => t.claimed);
   if (claimed) return liveTask(f, claimed.task, true);
-  const oldest = [...readOnly].sort((a, b) => (a.task.createdAt === b.task.createdAt ? a.task.id - b.task.id : a.task.createdAt < b.task.createdAt ? -1 : 1))[0];
-  return oldest ? liveTask(f, oldest.task, false) : null;
+  const oldest = oldestQueued(readOnly.filter((t) => !isChat(t.task)));
+  return oldest ? liveTask(f, oldest, false) : null;
+}
+
+const isChat = (task: Task): boolean => task.kind === "do" && !task.pushes;
+
+function queuedChat(f: Facts): Task | null {
+  return oldestQueued(f.live.readOnly.filter((t) => !t.claimed && isChat(t.task)));
+}
+
+function oldestQueued(tasks: LiveTask[]): Task | null {
+  const first = [...tasks].sort((a, b) => (a.task.createdAt === b.task.createdAt ? a.task.id - b.task.id : a.task.createdAt < b.task.createdAt ? -1 : 1))[0];
+  return first?.task ?? null;
 }
 
 function liveTask(f: Facts, task: Task, claimed: boolean): Next {
@@ -83,14 +101,14 @@ export function nextPr(f: PrFacts): Next {
   // 9. A red-main PR's only code is AutoCraft's own gated pushes: its first task is ci-fix (design 3.3), not a review.
   const fullDue = goal === "review" || (goal === "merge" && f.row.fullReview);
   if (fullDue && !f.review.fullCovered && !f.redMain) return start(f, "review", "full", {}, "No full review covers an accepted head");
-  // 10
-  if (goal === "review" && f.review.reviewDone) return { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
+  // 10. Asked only once no part is planned: an answer such as `fix 1` keeps goal review, and its parts are made first (12).
+  const planned = f.row.parts.filter((p) => p.state === "planned").map((p) => p.n);
+  if (goal === "review" && f.review.reviewDone && !planned.length) return { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
   // 11
   if (goal === "merge" && !f.row.fullReview && !f.review.finalCovered && !f.redMain) {
     return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
   }
   // 12
-  const planned = f.row.parts.filter((p) => p.state === "planned").map((p) => p.n);
   if (planned.length) return start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
@@ -108,12 +126,13 @@ export function nextPr(f: PrFacts): Next {
     return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
   }
   // 15
-  if (ci.state === "pending" || ci.state === "unreported") return wait(ciWait(f), [], `CI at ${short(head)} is ${ci.state}`);
+  if (ci.state === "pending" || ci.state === "unreported") return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} is ${ci.state}`);
   if (ci.state === "red") {
     // 16. A red-main PR's targets count as red: it exists to fix them.
     const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
     if (!(ci.noNewFailures === true && !targetsFail)) {
       // 17
+      // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one.
       if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {
         const reruns = ci.rerunsAtHead + 1;
         const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
@@ -181,9 +200,12 @@ export function nextIssue(f: IssueFacts): Next {
     const ref = itemId(prKey);
     return wait({ kind: "item", ref, since: since(f, "item", ref), detail: { item: prKey, why: "implementation-pr" } }, [], `Implementation PR #${pr.number} is open`);
   }
-  // The PR merged and GitHub left the issue open: close it, and wait for the mirror to say so.
+  // The PR merged and GitHub left the issue open: close it, and wait for the mirror to say so. Once the close failed for
+  // good the item waits on GitHub with the reason and sends nothing again; it ends when the issue is closed.
   if (pr.state === "merged") {
-    const close: Effect = { item: f.item, as: runsAs(f.row), key: `close:${itemId(f.item)}:implemented:${pr.number}`, kind: "close", reason: "completed", comment: `Implemented in #${pr.number}.` };
+    const refused = closeRefusedOf(f);
+    if (refused) return githubWait(f, { what: "refused", reason: refused.reason }, `GitHub refused to close the issue after #${pr.number} merged`);
+    const close: Effect = { item: f.item, as: runsAs(f.row), key: implementedCloseKey(f.item, pr.number), kind: "close", reason: "completed", comment: `Implemented in #${pr.number}.` };
     return wait(githubHold(f, { what: "mirror", reason: `Closing after #${pr.number} merged` }), [close], `Implementation PR #${pr.number} merged`);
   }
   // 6
@@ -199,6 +221,17 @@ export function nextIssue(f: IssueFacts): Next {
     },
     why: `Implementation PR #${pr.number} was closed without a merge`,
   };
+}
+
+/** The key of the close effect after an issue's implementation PR merged; facts read its final failure by it. */
+export function implementedCloseKey(item: ItemKey, pr: number): string {
+  return `close:${itemId(item)}:implemented:${pr}`;
+}
+
+/** The close effect after the implementation PR merged failed past its last retry (contract-requests.md: `IssueFacts.closeRefused`). */
+export type CloseRefused = { at: string; reason: string };
+function closeRefusedOf(f: IssueFacts): CloseRefused | null {
+  return (f as IssueFacts & { closeRefused?: CloseRefused | null }).closeRefused ?? null;
 }
 
 // ---- holds ---------------------------------------------------------------------------------------------------------------
@@ -329,13 +362,29 @@ function recommendationCause(head: string | null, taskId: number | null, pr?: nu
   return pr === undefined ? { kind: "recommendation", head, taskId } : { kind: "recommendation", head, taskId, pr };
 }
 
+/**
+ * Goal review's one recommendation. Once a fix pushed the head, the review's own text describes code that changed, so the
+ * question is asked from the parts' state: the fixed parts, the listed ones, and a fix of the blocking listed parts or a merge.
+ */
 function recommendationAsk(f: PrFacts): Ask {
+  const cause = recommendationCause(f.github.head, f.review.lastReviewTaskId);
+  const parts = f.row.parts;
+  if (parts.some((p) => p.state === "fixed" && p.fixedAt === f.github.head)) {
+    const nums = (state: Part["state"], blocking?: true) => parts.filter((p) => p.state === state && (!blocking || p.blocking)).map((p) => p.n);
+    const fixed = nums("fixed"), listed = nums("listed"), blocking = nums("listed", true);
+    const text = [
+      `Fixed: part ${fixed.join(", ")}.`,
+      listed.length ? `Listed and not fixed: part ${listed.join(", ")}.` : "",
+      blocking.length ? `Fix the blocking part ${blocking.join(", ")}?` : "Merge?",
+    ].filter(Boolean).join(" ");
+    return { kind: "recommendation", text, recommendation: blocking.length ? [{ word: "fix", parts: blocking }] : [{ word: "merge", fullReview: false }], cause };
+  }
   const rec = f.review.recommendation;
   return {
     kind: "recommendation",
     text: rec?.text ?? "The review is done and the planned work is made. Merge?",
     recommendation: rec?.commands ?? [{ word: "merge", fullReview: false }],
-    cause: recommendationCause(f.github.head, f.review.lastReviewTaskId),
+    cause,
   };
 }
 
@@ -370,7 +419,7 @@ function workTries(t: Tries | undefined): number {
  * starts a third try (design 3.5).
  */
 function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskTrigger, why: string): Next {
-  const head = f.kind === "pr" ? f.github.head : f.github.defaultHead;
+  const head = headOf(f);
   const key = triesKey({ kind });
   const t = key ? f.tries[key] : undefined;
   if (t && workTries(t) >= WORK_TRIES_MAX) {
@@ -388,6 +437,10 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
     };
   }
   return startSpec(f, { item: f.item, kind, scope, pushes: pushesOf(kind, scope), instruction: null, trigger, requestedBy: null, headAtStart: head }, why);
+}
+
+function headOf(f: Facts): string | null {
+  return f.kind === "pr" ? f.github.head : f.github.defaultHead;
 }
 
 function startSpec(f: Facts, spec: TaskSpec, why: string): Next {

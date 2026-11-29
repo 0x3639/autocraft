@@ -23,6 +23,7 @@ import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../review/round-diff.ts";
 import { noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { redMainHead } from "./red-main.ts";
+import { implementedCloseKey, type CloseRefused } from "./next.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
@@ -242,15 +243,37 @@ export function failuresOf(keys: Record<string, CheckFailures>): FailingTest[] {
   return out;
 }
 
-/** Reruns asked at a head, and a fork-run approval GitHub refused there for good, from the outbox. */
-function ciEffects(effects: readonly EffectRow[], head: string): { reruns: number; refused: { at: string; reason: string } | null } {
-  let reruns = 0, refused: { at: string; reason: string } | null = null;
+/**
+ * Reruns asked at a head, whether one is in flight, and a fork-run approval GitHub refused there for good, from the outbox.
+ * A rerun that failed for good counts too: it used its turn, and its key cannot be sent again. A rerun is in flight while
+ * its effect is pending, or sent after the checks were last fetched: GitHub queued the jobs again and the mirror has not
+ * seen it, so the failure it still shows is the one already rerun.
+ */
+function ciEffects(effects: readonly EffectRow[], head: string, checksFetchedAt: string | null): { reruns: number; rerunInFlight: boolean; refused: { at: string; reason: string } | null } {
+  let reruns = 0, rerunInFlight = false, refused: { at: string; reason: string } | null = null;
+  const fetched = checksFetchedAt ? Date.parse(checksFetchedAt) : Number.NEGATIVE_INFINITY;
   for (const e of effects) {
     const x = e.effect;
-    if (x.kind === "rerun-failed" && x.head === head && e.state !== "failed") reruns++;
+    if (x.kind === "rerun-failed" && x.head === head) {
+      reruns++;
+      if (e.state === "pending" || (e.state === "done" && Date.parse(e.doneAt ?? e.createdAt) >= fetched)) rerunInFlight = true;
+    }
     if (x.kind === "approve-runs" && x.head === head && e.state === "failed") refused = { at: e.doneAt ?? e.createdAt, reason: e.error ?? "GitHub refused the approval" };
   }
-  return { reruns, refused };
+  return { reruns, rerunInFlight, refused };
+}
+
+/** CI with a rerun in flight reads as pending: the red the mirror still shows is the run already rerun (design 2.6). */
+function withRerun<T extends { state: CiFacts["state"] }>(sum: T, rerunInFlight: boolean): T {
+  return sum.state === "red" && rerunInFlight ? { ...sum, state: "pending" } : sum;
+}
+
+/** The final failure of the close effect sent after the issue's implementation PR merged. */
+function closeRefused(effects: readonly EffectRow[], item: ItemKey, pr: number | null): CloseRefused | null {
+  if (pr === null) return null;
+  const key = implementedCloseKey(item, pr);
+  const e = effects.find((x) => x.effect.key === key && x.state === "failed");
+  return e ? { at: e.doneAt ?? e.createdAt, reason: e.error ?? "GitHub refused to close the issue" } : null;
 }
 
 /** The fork-run facts at a head from ci_run_approvals: runs waiting, and the identity's approval refused (RUNS_DENIED). */
@@ -455,12 +478,13 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       const it = issues.get(key);
       if (!it) continue;
       const impl = row.prNumber === null ? undefined : impls.get(keyOf({ repo: k.repo, number: row.prNumber }));
-      const facts: IssueFacts = {
+      const facts: IssueFacts & { closeRefused: CloseRefused | null } = {
         ...base, kind: "issue",
         github: { state: it.state === "OPEN" ? "open" : "closed", author: it.author ?? "", authorActiveAt: commented, defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null },
         reviewDone: issueReviewDone(row, tasks),
         review: issueReview(tasks),
         implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
+        closeRefused: closeRefused(effects, k, row.prNumber),
       };
       out.set(key, facts);
       continue;
@@ -473,13 +497,13 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const stored = checks.get(key);
     const atHead = stored?.head_oid === head ? stored : undefined;
     const approval = approvals.get(headOf(k.repo, k.number, head));
-    const sum = ciSummary({
+    const { reruns, rerunInFlight, refused: refusedRun } = ciEffects(effects, head, atHead?.fetched_at ?? null);
+    const sum = withRerun(ciSummary({
       head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending: !!approval?.approved.length,
       stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
-    });
+    }), rerunInFlight);
     const fails = mainFails.get(key);
     const redMain = isRedMain ? (fails?.state === "read" ? failuresOf(fails.keys) : []) : null;
-    const { reruns, refused: refusedRun } = ciEffects(effects, head);
     const fork = forkRuns(approval, head);
     const accepted = reachedByOwn(edges, row.acceptedHead, head);
     // Check 14 reads it only for fork runs awaiting approval at an accepted head; elsewhere it is not read from git.
@@ -589,11 +613,11 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
   ]));
   const stored = checks.get(keyOf(item));
   const approval = approvals.get(headOf(item.repo, item.number, head));
-  const sum = ciSummary({
+  const { reruns, rerunInFlight, refused } = ciEffects(effects, head, stored?.head_oid === head ? stored.fetched_at : null);
+  const sum = withRerun(ciSummary({
     head, optional: optionalOf(item.repo), noCi: noCi.has(item.repo), approvedRunsPending: !!approval?.approved.length,
     stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
-  });
-  const { reruns, refused } = ciEffects(effects, head);
+  }), rerunInFlight);
   const fork = forkRuns(approval, head);
   return {
     ...sum, rerunsAtHead: reruns,
