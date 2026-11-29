@@ -6,9 +6,6 @@ import type { EvalCause, EvalCauseState, EvalEvidence, EvalFacts, EvalLoginRole,
 
 export type * from "./types.ts";
 
-const LIVE = ["running", "waiting", "blocked", "recommending"];
-const ANSWER_KINDS = ["answered", "approved", "started"];
-
 const iso = (ms: number): string => new Date(ms).toISOString();
 const refsOf = (s: string | null): { repo: string; number: number }[] => {
   try {
@@ -18,24 +15,19 @@ const refsOf = (s: string | null): { repo: string; number: number }[] => {
 };
 
 /**
- * Everything the detectors read, in one wave: live workflows, queued calls and the Task Runners, queued and running jobs,
- * jobs that ended since `sinceMs`, audit rows since then (only the error and step of their details), answers since then
- * with whether a job touched the item after them, and PRs merged since `mergedSinceMs` with their Claude calls by prompt.
+ * Everything the detectors read, in one wave: queued calls and the Task Runners, queued and running jobs, jobs that ended
+ * since `sinceMs`, audit rows since then (only the error and step of their details), and PRs merged since `mergedSinceMs`
+ * with their Claude calls by prompt.
  */
 export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs: number }): Promise<EvalFacts> {
   const q = queryDb(db);
   const since = iso(o.sinceMs);
-  const [wf, calls, runners, live, ended, audit, answers, merged] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("item_workflows").select(["id", "repo", "number", "state", "step", "blocker", "rec", "updated_at"]).where(kx.inList(db, "state", LIVE))),
+  const [calls, runners, live, ended, audit, merged] = await db.together(() => Promise.all([
     q.all(q.k.selectFrom("remote_calls").select(["id", "job_id", "step", "prompt_id", "repo", "queued_since", "no_taker_since", "items"]).where("state", "=", "queued")),
     q.all(q.k.selectFrom("remote_helpers").select(["readiness", "reported_at", "slots", "busy"])),
     q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "state", "requested_at", "started_at"]).where(kx.inList(db, "state", ["queued", "running"]))),
     q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "state", "error", "summary", "items", "acted", "ended_at"]).where(kx.inList(db, "state", ["done", "failed"])).where("ended_at", ">=", since)),
     q.all(q.k.selectFrom("audit").select([kx.rowid("audit").as("rowid"), "at", "action", "target", kx.jsonText(db, "details", "$.error").as("error"), kx.jsonText(db, "details", "$.step").as("step")]).where("at", ">=", since)),
-    q.all(q.k.selectFrom("workflow_events as e").select((eb) => ["e.id", "e.repo", "e.number", "e.kind", "e.at",
-      eb.exists(eb.selectFrom("item_workflows as w").select(eb.lit(1).as("one")).whereRef("w.repo", "=", "e.repo").whereRef("w.number", "=", "e.number").where(kx.inList(db, "w.state", LIVE))).as("live"),
-      eb.exists(eb.selectFrom("job_items as ji").select(eb.lit(1).as("one")).whereRef("ji.repo", "=", "e.repo").whereRef("ji.number", "=", "e.number").whereRef("ji.at", ">", "e.at")).as("touched")])
-      .where(kx.inList(db, "e.kind", ANSWER_KINDS)).where("e.at", ">=", since)),
     q.all(q.k.selectFrom("items as i").innerJoin("agent_run_items as ari", (j) => j.onRef("ari.repo", "=", "i.repo").onRef("ari.number", "=", "i.number"))
       .innerJoin("agent_runs as ar", "ar.id", "ari.run_id")
       .select((eb) => ["i.repo", "i.number", "i.merged_at", "ar.prompt_id", eb.fn.countAll<number>().as("calls"), eb.fn.sum<number | null>("ar.cost_usd").as("cost")])
@@ -49,13 +41,11 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
     m.calls += Number(r.calls); m.costUsd += Number(r.cost ?? 0); m.byPrompt[r.prompt_id] = Number(r.calls);
   }
   return {
-    workflows: wf.map((r) => ({ id: Number(r.id), repo: r.repo, number: Number(r.number), state: r.state, step: r.step, blocker: r.blocker, rec: r.rec, updatedAt: r.updated_at })),
     queuedCalls: calls.filter((r) => r.queued_since !== null).map((r) => ({ id: Number(r.id), jobId: r.job_id === null ? null : Number(r.job_id), step: r.step, promptId: r.prompt_id, repo: r.repo, queuedSince: Number(r.queued_since), noTakerSince: r.no_taker_since === null ? null : Number(r.no_taker_since), refs: refsOf(r.items) })),
     runners: runners.map((r) => ({ readiness: r.readiness, reportedAt: Number(r.reported_at), slots: r.slots === null ? null : Number(r.slots), busy: r.busy === null ? null : Number(r.busy) })),
     liveJobs: live.map((r) => ({ id: Number(r.id), step: r.step, repo: r.repo, state: r.state as "queued" | "running", requestedAt: r.requested_at, startedAt: r.started_at })),
     endedJobs: ended.map((r) => ({ id: Number(r.id), step: r.step, repo: r.repo, state: r.state, error: r.error, summary: r.summary, items: Number(r.items ?? 0), acted: Number(r.acted ?? 0), endedAt: r.ended_at ?? "" })),
     audit: audit.map((r) => ({ rowid: Number(r.rowid), at: r.at, action: r.action, target: r.target, error: r.error === null ? null : String(r.error), step: r.step === null ? null : String(r.step) })),
-    answers: answers.map((r) => ({ id: Number(r.id), repo: r.repo, number: Number(r.number), kind: r.kind, at: r.at, live: Boolean(Number(r.live)), touchedAfter: Boolean(Number(r.touched)) })),
     merged: [...byPr.values()],
   };
 }

@@ -22,18 +22,14 @@ import { canSeeInternals } from "./staff.ts";
 import { SECURITY_PREFIX, SECURITY_STEP } from "../../security/rules.ts";
 import { mapSeq } from "../../async-seq.ts";
 import type { Db } from "../../db/index.ts";
+import { stageOfStep, stagesInOrder } from "../../stages/registry.ts";
 
-// Stages of docs/pipeline.md. A stage with registered steps shows them; the
-// mirror also runs on its own timer.
-const STAGES: { n: number; name: string; automatic?: boolean }[] = [
-  { n: 1, name: "Mirror", automatic: true },
-  { n: 2, name: "Classify" },
-  { n: 3, name: "Duplicates and conversations" },
-  { n: 4, name: "Label" },
-  { n: 5, name: "Review" },
-  { n: 6, name: "Integrate" },
-  { n: 7, name: "Fix issues" },
-];
+/** The registry's stages in pipeline order (numbered by it), each with the steps it owns; the mirror also runs on its own timer. */
+const STAGES = stagesInOrder().map((st) => ({ n: st.order, name: st.title, automatic: st.mode === "auto", id: st.id }));
+const stageNOf = (step: string): number | undefined => {
+  const id = stageOfStep(step)?.id;
+  return STAGES.find((st) => st.id === id)?.n;
+};
 
 const RUNNER_ALIVE_MS = 30_000;
 
@@ -93,7 +89,7 @@ function stageState(fromJobs: PipelineStage["state"], syncFailed: boolean | null
 export async function overview(db: Db, req: Req): Promise<PipelineOverview> {
   const all = [...(await loadSteps()).values()].filter((s) => s.name !== SECURITY_STEP || canSeeInternals(req));
   const [repos, hidden] = await Promise.all([visibleRepos(db, req), hiddenRepos(db, req)]);
-  const stageSteps = STAGES.map((st) => ({ n: st.n, steps: all.filter((s) => s.stage === st.n).map((s) => s.name) }));
+  const stageSteps = STAGES.map((st) => ({ n: st.n, steps: all.filter((s) => stageNOf(s.name) === st.n).map((s) => s.name) }));
   const [facts, marks] = await db.together(() => Promise.all([
     loadPipelineOverview(db, { steps: all.map((s) => s.name), stages: stageSteps, hidden, syncRuns: 10, settingKeys: ["org_high_water"] }),
     loadLaneState(db, ["mark"]),
@@ -116,9 +112,9 @@ export async function overview(db: Db, req: Req): Promise<PipelineOverview> {
   const runs = raw.map((r) => ({ ...r, error: r.error && (canSeeInternals(req) ? blankIfHidden(r.error, hidden) || "failed" : "failed") }));
   const high = facts.settings.get("org_high_water") ?? null;
   const stages: PipelineStage[] = STAGES.map((st) => {
-    const names = steps.filter((s) => s.stage === st.n).map((s) => s.name);
-    const mode = st.automatic ? "automatic" : names.length ? "steps" : "planned";
-    return { n: st.n, name: st.name, mode, steps: names, state: mode === "planned" ? "planned" : stageState(facts.stageStates.get(st.n) ?? "idle", st.automatic ? (lastSync ? lastSync.error !== null : high ? false : null) : null) };
+    const names = steps.filter((s) => stageNOf(s.name) === st.n).map((s) => s.name);
+    const mode = st.automatic ? "automatic" : "steps";
+    return { n: st.n, name: st.name, mode, steps: names, state: stageState(facts.stageStates.get(st.n) ?? "idle", st.automatic ? (lastSync ? lastSync.error !== null : high ? false : null) : null) };
   });
   const beat = marks.get(`mark|${HEARTBEAT_MARK}|`)?.value ?? null;
   return {

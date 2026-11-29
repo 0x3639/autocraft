@@ -9,15 +9,12 @@ export const HOUR = 60 * MIN;
 
 /** Thresholds of the detectors. */
 export const EVAL_LIMITS = {
-  stalledMs: 2 * HOUR,
   callQueuedMs: 30 * MIN,
   jobQueuedMs: HOUR,
   callWaitMs: 10 * MIN,
   failuresPerDay: 3,
   idleJobsPerDay: 8,
-  blockedUnaskedMs: HOUR,
   churnPerDay: 10,
-  answerIdleMs: HOUR,
   writeFailuresPerDay: 3,
   retriesPerDay: 3,
   healthOnMs: HOUR,
@@ -25,20 +22,17 @@ export const EVAL_LIMITS = {
   callsPerMergeFactor: 3,
 };
 
-export type Detector = "stalled-item" | "queued-call-idle-runner" | "queued-job" | "jobs-wait-on-calls" | "step-failing" | "idle-repeat" | "blocked-unasked"
-  | "comment-churn" | "answer-ran-nothing" | "refused-write" | "retries" | "health-stays-on" | "calls-per-merge";
+export type Detector = "queued-call-idle-runner" | "queued-job" | "jobs-wait-on-calls" | "step-failing" | "idle-repeat"
+  | "comment-churn" | "refused-write" | "retries" | "health-stays-on" | "calls-per-merge";
 
 /** What each detector looks for, in one sentence (shown to the model and in the issue). */
 export const DETECTOR_RULES: Record<Detector, string> = {
-  "stalled-item": "A started item's workflow stays running or waiting for 2 hours or more with no change and no question open to anyone.",
   "queued-call-idle-runner": "A model call stays queued for 30 minutes or more while a ready Task Runner has a free slot.",
   "queued-job": "A job stays queued for an hour or more.",
   "jobs-wait-on-calls": "A job stays queued for an hour or more while every running job waits on a model call queued for 10 minutes or more.",
   "step-failing": "Jobs of one step fail 3 or more times in 24 hours with the same error.",
   "idle-repeat": "One step runs 8 or more jobs in 24 hours on one repo that handle and act on nothing.",
-  "blocked-unasked": "A workflow stopped at a blocker for an hour or more with no recommendation written, so nobody is asked.",
   "comment-churn": "One GitHub comment or status action is written 10 or more times on the same item in 24 hours.",
-  "answer-ran-nothing": "A person's answer or start is an hour old, its item is still live, and no job has touched the item since.",
   "refused-write": "One kind of GitHub write fails 3 or more times in 24 hours with the same error.",
   "retries": "One item gets 3 or more retry requests in 24 hours.",
   "health-stays-on": "A health check stays in warning or failure for an hour or more.",
@@ -92,16 +86,6 @@ export function detect(x: DetectInput): Group[] {
   const out = new Map<string, Group>();
   const day = now - 24 * HOUR;
 
-  for (const w of f.workflows) {
-    const age = now - Date.parse(w.updatedAt);
-    if ((w.state === "running" || w.state === "waiting") && age >= L.stalledMs) {
-      collect(out, `stalled-item:${w.state}:${w.step ?? "none"}`, "stalled-item", { id: `wf:${w.id}`, at: w.updatedAt, note: `${w.state} at step ${w.step ?? "none"} for ${mins(age)} min`, ref: { repo: w.repo, number: w.number } });
-    }
-    if (w.state === "blocked" && w.rec === null && age >= L.blockedUnaskedMs) {
-      collect(out, `blocked-unasked:${w.blocker ?? "none"}`, "blocked-unasked", { id: `wf:${w.id}`, at: w.updatedAt, note: `stopped at blocker ${w.blocker ?? "none"} for ${mins(age)} min with no recommendation`, ref: { repo: w.repo, number: w.number } });
-    }
-  }
-
   const idle = f.runners.filter((r) => r.readiness === "ready" && r.reportedAt >= now - x.runnerFreshMs && (r.busy ?? 0) < (r.slots ?? 1));
   const free = idle.reduce((n, r) => n + Math.max(0, (r.slots ?? 1) - (r.busy ?? 0)), 0);
   if (idle.length) {
@@ -152,11 +136,6 @@ export function detect(x: DetectInput): Group[] {
   for (const [, rows] of groupBy(audit.filter((a) => a.action === "retry" && a.target !== null), (a) => a.target!)) {
     if (rows.length < L.retriesPerDay) continue;
     for (const a of rows) collect(out, `retries:${a.step ?? "any"}`, "retries", { id: `audit:${a.rowid}`, at: a.at, note: `retry of ${a.step ?? "a step"} (${rows.length} on this item in 24 h)`, ...(refOf(a.target) && { ref: refOf(a.target)! }) });
-  }
-
-  for (const e of f.answers) {
-    if (!e.live || e.touchedAfter || now - Date.parse(e.at) < L.answerIdleMs) continue;
-    collect(out, "answer-ran-nothing", "answer-ran-nothing", { id: `answer:${e.id}`, at: e.at, note: `${e.kind} ${mins(now - Date.parse(e.at))} min ago; no job touched the item since`, ref: { repo: e.repo, number: e.number } });
   }
 
   for (const c of x.checks) {

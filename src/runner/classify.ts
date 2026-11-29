@@ -14,7 +14,7 @@ import { jevAvailable } from "../agents/jev.ts";
 import { haikuBatches, runHaiku, runJev, type JevExtraAnswers } from "../classify/run.ts";
 import { prioritizeAnswered } from "../priority/index.ts";
 import type { ClassifyExtras } from "../prompts/index.ts";
-import { AREAS, PRIORITY } from "../agents/steps.ts";
+import { PRIORITY } from "../agents/steps.ts";
 import { keepJevAnswers } from "../agents/step.ts";
 import { fillClassHashes } from "../itemhash.ts";
 import { byOfJob, CLI_BY, type By } from "../github/guard.ts";
@@ -24,22 +24,18 @@ import { keepEarlierUsage } from "../data/inference/index.ts";
 import { classifyRun, countVerdicts, markHaikuAlone, setClassifyRun } from "../data/triage/index.ts";
 import { loadStartedRefs } from "../data/control/index.ts";
 import type { StepContext } from "./steps.ts";
-import { areaListsDue, assignAreas, type AskedList, type AssignResult } from "../areas/assign.ts";
 import type { Db } from "../db/index.ts";
 
 export { inputHash } from "../itemhash.ts";
 
 // Jev's top probability from which its label stands without a second opinion.
 export const SURE = 0.9;
-// Area questions per classify job, not counted against its limit: bulk assignment is the areas-rescan step.
-const AREAS_PER_CLASSIFY_JOB = 100;
 const JEV_CHUNK = 40, HAIKU_PER_CALL = 25;
 
 
 /**
  * runJev and runHaiku write one token_usage row per agent name (`jev-<ref>`, and
- * `priority-jev-<ref>` and `areas-jev-<ref>` for the questions a classify request
- * carries for those steps; `haiku-NN`) with INSERT OR REPLACE. Rows from earlier passes with those
+ * `priority-jev-<ref>` for the question a classify request carries for that step; `haiku-NN`) with INSERT OR REPLACE. Rows from earlier passes with those
  * names are renamed first so their cost stays on record: for Haiku here, for Jev in runJev's own transaction.
  */
 const keepUsage = async (db: Db, run: string, agents: string[]): Promise<void> => void await keepEarlierUsage(db, run, agents);
@@ -66,7 +62,7 @@ const sliceGuard = (ctx: StepContext): (() => Promise<boolean>) => {
   };
 };
 
-/** What the Jev pass got: the items it classified, and the valid impact and area answers their requests carried. */
+/** What the Jev pass got: the items it classified, and the valid impact answers their requests carried. */
 export type JevPassResult = { done: Set<string> } & JevExtraAnswers;
 
 export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashes: Map<string, string>, t: Tally, more: () => Promise<boolean>, extras?: ReadonlyMap<string, ClassifyExtras>): Promise<JevPassResult> {
@@ -89,21 +85,21 @@ export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashe
 }
 
 /**
- * The questions of priority.jev and areas.jev that are due for the items of `todo`, to ask in their classify requests (one Jev
- * request per item), with the priority text hash of each item asked for its impact. Priority is due from the item's triage facts
- * (src/triage/select.ts holds back the prioritize step while this request is due); an area question rides along on an issue only.
+ * The priority.jev question where it is due for the items of `todo`, to ask in their classify requests (one Jev request per
+ * item), with the priority text hash of each item asked for its impact. Priority is due from the item's triage facts
+ * (src/triage/select.ts holds back the prioritize step while this request is due). No area question is asked: areas are off
+ * (OFF.areas in src/stages/registry.ts).
  */
-async function classifyExtras(db: Db, plans: ClassifyPlans, todo: readonly Item[]): Promise<{ extras: Map<string, ClassifyExtras>; priority: Map<string, string>; lists: Map<string, AskedList> }> {
+function classifyExtras(plans: ClassifyPlans, todo: readonly Item[]): { extras: Map<string, ClassifyExtras>; priority: Map<string, string> } {
   const facts = new Map(plans.items.map((p) => [`${p.facts.repo}#${p.facts.number}`, p.facts]));
-  const lists = await areaListsDue(db, todo);
   const extras = new Map<string, ClassifyExtras>(), priority = new Map<string, string>();
   for (const x of todo) {
-    const ref = refOf(x), f = facts.get(ref), list = lists.get(ref);
-    const impact = !!f && priorityDue(f);
-    if (impact) priority.set(ref, f.embedHash);
-    if (impact || list) extras.set(ref, { ...(impact && { impact }), ...(list && { areas: list.areas }) });
+    const ref = refOf(x), f = facts.get(ref);
+    if (!f || !priorityDue(f)) continue;
+    priority.set(ref, f.embedHash);
+    extras.set(ref, { impact: true });
   }
-  return { extras, priority, lists };
+  return { extras, priority };
 }
 
 /**
@@ -178,7 +174,7 @@ export async function jevItems(db: Db, _run: string, mode: "new" | "all", plans:
   return { open, due, hashes };
 }
 
-async function pass(ctx: StepContext, run: string, mode: "new" | "all"): Promise<{ areas: AssignResult; jev: number; due: number; haiku: number; haikuDue: number; haikuAlone: number; aloneDue: number; left: number; asked: number }> {
+async function pass(ctx: StepContext, run: string, mode: "new" | "all"): Promise<{ jev: number; due: number; haiku: number; haikuDue: number; haikuAlone: number; aloneDue: number; left: number; asked: number }> {
   const limit = Number(ctx.params.limit);
   ctx.usageRun(run);
   await ctx.progress("Finding items to classify");
@@ -188,7 +184,7 @@ async function pass(ctx: StepContext, run: string, mode: "new" | "all"): Promise
   const todo = (await takersFirst(ctx.db, due, (x) => [x.repo], (x) => [x])).slice(0, limit);
   ctx.log(`run ${run}: ${open} open items, ${due.length} due for Jev, taking ${todo.length}`);
   const t = tally(ctx), more = sliceGuard(ctx);
-  const ask = await classifyExtras(ctx.db, plans, todo);
+  const ask = classifyExtras(plans, todo);
   const jevRes = await jevPass(ctx, run, todo, hashes, t, more, ask.extras), jevDone = jevRes.done;
   // Items Jev did not answer because it is unavailable go to Haiku, which settles them.
   const alone = await ctx.cancelled() || await jevAvailable(ctx.db) ? [] : todo.filter((x) => !jevDone.has(refOf(x)));
@@ -200,18 +196,12 @@ async function pass(ctx: StepContext, run: string, mode: "new" | "all"): Promise
   const haiku = await haikuPass(ctx, run, unsure, t, "haiku", more);
   const jev = jevDone.size, left = due.length - jev - haikuAlone;
   // Past the slice (with items left) only the answers Jev is sure of are stored from the classify requests: an unsure one would
-  // need Haiku, so it is left to the prioritize step or the area pass.
+  // need Haiku, so it is left to the prioritize step.
   const late = left > 0 && await ctx.timeUp();
   const impact = late ? new Map([...jevRes.impact].filter(([, v]) => PRIORITY.sure(v))) : jevRes.impact;
   const prio = await ctx.cancelled() || !impact.size ? null : await prioritizeAnswered(ctx.db, todo.filter((x) => impact.has(refOf(x))).map((x) => ({ ...x, hash: ask.priority.get(refOf(x))! })), impact, { cancelled: ctx.cancelled, log: ctx.log });
   if (prio) ctx.log(`Priority from the classify requests: ${prio.saved} of ${prio.due} items saved (${prio.haiku} by Haiku where Jev was unsure)`);
-  // Items of repos with an area list that were not asked against its current version; Jev's answers share the job's limit with the type pass.
-  // Past the slice the areas wait for a job with time left, since the planner queues classify-new only while Jev has items due;
-  // the job that clears the last of them asks them whatever its time.
-  const given = new Map([...jevRes.area].filter(([, a]) => !late || AREAS.sure(a)).map(([ref, answer]) => [ref, { answer, version: ask.lists.get(ref)!.version }]));
-  const areaLimit = late ? 0 : Math.min(limit, AREAS_PER_CLASSIFY_JOB);
-  const areas = await ctx.cancelled() || (!areaLimit && !given.size) ? { due: 0, jev: 0, haiku: 0, none: 0, left: 0 } : await assignAreas(ctx.db, { limit: areaLimit, given, usageRun: run, cancelled: ctx.cancelled, progress: ctx.progress, log: ctx.log });
-  return { areas, jev, due: due.length, haiku, haikuDue: unsure.length, haikuAlone, aloneDue: alone.length, left, asked: t.asked() };
+  return { jev, due: due.length, haiku, haikuDue: unsure.length, haikuAlone, aloneDue: alone.length, left, asked: t.asked() };
 }
 
 /**
@@ -223,8 +213,6 @@ function failIfUnanswered(r: { jev: number; haiku: number; haikuAlone: number; a
   throw new Error(r.aloneDue ? `Haiku answered none of ${r.asked} items while Jev was unavailable (${r.left} left)` : `Jev answered none of ${r.asked} items (${r.left} left)`);
 }
 
-const areaNote = (r: { areas: AssignResult }): string => (r.areas.due ? ` Areas: ${r.areas.jev} by Jev, ${r.areas.haiku} by Haiku of ${r.areas.due} items asked.` : "");
-
 const aloneNote = (r: { haikuAlone: number; aloneDue: number }): string => (r.aloneDue ? `Jev unavailable: Haiku classified ${r.haikuAlone} items. ` : "");
 
 export async function classifyNew(ctx: StepContext): Promise<string> {
@@ -234,8 +222,8 @@ export async function classifyNew(ctx: StepContext): Promise<string> {
   // New verdicts can put idle PRs on the automatic merge rule (the item core; nothing while it is off).
   if (r.jev || r.haiku || r.haikuAlone) await (await import("../item/auto-rule.ts")).emitAutoEligible(ctx.db, new Date().toISOString()).catch(() => 0);
   failIfUnanswered(r);
-  if (!r.due && !r.haikuDue && !r.areas.due) return `Nothing to classify in run ${run}.`;
-  return `Run ${run}: ${aloneNote(r)}Jev classified ${r.jev} of ${r.due} new or changed items${r.left ? ` (${r.left} left for the next job)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.${areaNote(r)}`;
+  if (!r.due && !r.haikuDue) return `Nothing to classify in run ${run}.`;
+  return `Run ${run}: ${aloneNote(r)}Jev classified ${r.jev} of ${r.due} new or changed items${r.left ? ` (${r.left} left for the next job)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.`;
 }
 
 export async function classifyAll(ctx: StepContext): Promise<string> {
@@ -244,5 +232,5 @@ export async function classifyAll(ctx: StepContext): Promise<string> {
   failIfUnanswered(r);
   const complete = r.left === 0 && !await ctx.cancelled();
   if (complete) await setClassifyRun(ctx.db, run, "classify");
-  return `Run ${run}: ${aloneNote(r)}Jev classified ${r.jev} of ${r.due} items without a verdict${r.left ? ` (${r.left} left; start it again to continue)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.${areaNote(r)}${complete ? " The run is now the current one." : ""}`;
+  return `Run ${run}: ${aloneNote(r)}Jev classified ${r.jev} of ${r.due} items without a verdict${r.left ? ` (${r.left} left; start it again to continue)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.${complete ? " The run is now the current one." : ""}`;
 }

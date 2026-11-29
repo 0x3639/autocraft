@@ -7,11 +7,9 @@ import { Switch } from "../../ui/atoms/Switch";
 import { Block } from "../../ui/molecules/Block";
 import type { Write } from "./repoParts";
 
-/** The features the dashboard shows; the server still names the cut ones (screenshots, scan tests, nightly checks), which have no switch here. */
+/** The features the dashboard shows a switch for; the server lists only those an enabled environment can run. */
 const FEATURES: Partial<Record<BuildFeatureName, { name: string; line: string }>> = {
-  "push-tests": { name: "Tests before push", line: "Runs the repo's tests before AutoCraft pushes its own fix-up." },
   "batch-build": { name: "Build batches", line: "Builds a merge batch's branch before AutoCraft opens the batch PR." },
-  implement: { name: "Implement queued issues", line: "AutoCraft implements started issues in a workspace and opens the PR." },
   "pr-builds": { name: "Build pull requests", line: "Builds pull requests in a sandbox." },
 };
 

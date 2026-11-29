@@ -8,29 +8,26 @@ import { listEnvs } from "./envs.ts";
 import { NIGHTLY_CHECKS } from "../nightly/checks.ts";
 import type { Db } from "../db/index.ts";
 
-export const BUILD_FEATURES = ["screenshots", "push-tests", "batch-build", "scan-tests", "nightly", "pr-builds", "implement"] as const;
+export const BUILD_FEATURES = ["batch-build", "scan-tests", "nightly", "pr-builds"] as const;
 export type BuildFeature = (typeof BUILD_FEATURES)[number];
 
 /** Features switched per repo; the rest have one instance-wide switch. */
 export const REPO_SCOPED: Record<BuildFeature, boolean> = {
-  screenshots: true, "push-tests": true, "batch-build": true, "scan-tests": false, nightly: true, "pr-builds": true, implement: true,
+  "batch-build": true, "scan-tests": false, nightly: true, "pr-builds": true,
 };
 
-/** Features whose switches the dashboard always shows: their builds run on the cluster's build pods. */
-const ALWAYS_SHOWN: readonly BuildFeature[] = ["push-tests", "batch-build", "implement"];
 /** The toolchains the nightly checks run in; a check whose toolchain no environment has is skipped. */
 const NIGHTLY_TOOLCHAINS = new Set(NIGHTLY_CHECKS.map((c) => c.toolchain));
 
 /**
- * The features whose switches the dashboard shows, in BUILD_FEATURES order: those always shown, Screenshots while an enabled
- * environment reports a display, and Nightly checks while one reports a nightly check's toolchain. The others (PR builds wait
+ * The features whose switches the dashboard shows, in BUILD_FEATURES order: Build batches always (its builds run on the cluster's
+ * build pods), and Nightly checks while an enabled environment reports a nightly check's toolchain. The others (PR builds wait
  * while CI stays in GitHub Actions; scan tests need a confidential environment) keep their code and stored state.
  */
 export async function shownFeatures(db: Db): Promise<BuildFeature[]> {
   const caps = (await listEnvs(db)).filter((e) => e.enabled).map((e) => e.capabilities).filter((c) => c !== null);
-  const display = caps.some((c) => c.display);
   const nightly = caps.some((c) => c.toolchains.some((t) => NIGHTLY_TOOLCHAINS.has(t)));
-  return BUILD_FEATURES.filter((f) => ALWAYS_SHOWN.includes(f) || (f === "screenshots" && display) || (f === "nightly" && nightly));
+  return BUILD_FEATURES.filter((f) => f === "batch-build" || (f === "nightly" && nightly));
 }
 
 export const isFeature = (s: unknown): s is BuildFeature => typeof s === "string" && (BUILD_FEATURES as readonly string[]).includes(s);
@@ -73,14 +70,14 @@ export async function setFeature(db: Db, f: BuildFeature, on: boolean, by: strin
 }
 
 /** Build tasks of the features whose untrusted work is queued by the pipeline; a switch turned off stops them. */
-const FEATURE_STEP: Partial<Record<BuildFeature, string>> = { "pr-builds": "pr-build", nightly: "nightly", screenshots: "screenshot" };
+const FEATURE_STEP: Partial<Record<BuildFeature, string>> = { "pr-builds": "pr-build", nightly: "nightly" };
 
 /** Cancels the queued and running tasks of a feature that was switched off (for one repo, or every repo), and marks the PR builds stale. */
 async function stopQueuedTasks(db: Db, f: BuildFeature, by: string, repo?: string): Promise<void> {
   const step = FEATURE_STEP[f];
   if (!step) return;
   await cancelTasks(db, { step, repo }, by);
-  if (f === "screenshots" || f === "pr-builds") await skipQueuedFeatureRuns(db, f, repo);
+  if (f === "pr-builds") await skipQueuedFeatureRuns(db, f, repo);
 }
 
 export async function featureStates(db: Db): Promise<{ feature: BuildFeature; on: boolean; repos: string[] }[]> {

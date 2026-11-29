@@ -18,15 +18,10 @@ export type TaskChoice = { id: string; title: string; about: string; models: str
 const CLAUDE_MODELS = ["opus", "sonnet", "haiku"] as const;
 const firstSentence = (text: string): string => /^.*?\.(?=\s|$)/.exec(text)?.[0] ?? text;
 
-/** What a task's first description sentence leaves out of the steps it covers. */
-const ALSO: Record<string, string> = {
-  merge: "It also covers the Opus review of a PR's head commit before the PR goes into a batch or a pre-approved merge is handed to the queue.",
-};
-
-/** The tasks a user can tick, in pipeline order: each stage that makes model calls, then Other. */
+/** The tasks a user can tick, in pipeline order: each stage that is on and makes model calls, then Other. */
 export const TASK_CHOICES: readonly TaskChoice[] = [
-  ...[...STAGES].filter((s) => s.promptIds.length > 0).sort((a, b) => a.order - b.order).map((s) => ({
-    id: s.id, title: s.title, about: [firstSentence(s.description), ALSO[s.id]].filter(Boolean).join(" "),
+  ...[...STAGES].filter((s) => s.promptIds.length > 0 && s.off === undefined).sort((a, b) => a.order - b.order).map((s) => ({
+    id: s.id, title: s.title, about: firstSentence(s.description),
     models: CLAUDE_MODELS.filter((m) => s.models.some((x) => x.model === m)),
   })),
   {
