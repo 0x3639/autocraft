@@ -1,6 +1,6 @@
 // Git side of an integration batch, in the same locked-down bare cache repository as the fix-up step: merges
 // are computed in memory with `git merge-tree`, so no working tree exists and no hook, filter or repo code runs.
-import { Git } from "../fixup/git.ts";
+import { Git } from "../github/git.ts";
 
 export class BatchGit extends Git {
   /** Fetches the default branch and returns its head commit. */

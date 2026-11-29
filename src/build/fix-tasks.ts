@@ -3,7 +3,7 @@ import type { NewTask } from "./tasks.ts";
 import { warmKeyOf } from "./tasks.ts";
 import { rustPlan } from "../worker/rust.ts";
 import type { TaskStep } from "../worker/types.ts";
-import { changedRsFiles, lintSteps } from "../prepush/index.ts";
+import { changedRsFiles, lintSteps } from "../task/lint/index.ts";
 
 const REQUIRES = { os: "linux", toolchains: ["rust-stable"] } as const;
 

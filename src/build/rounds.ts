@@ -3,7 +3,7 @@
 // job waits on a build.
 import { TERMINAL, cloneTasks, createTask, getTask, type NewTask } from "./tasks.ts";
 import { tasksFor } from "./fix-tasks.ts";
-import { readLint } from "../prepush/index.ts";
+import { readLint } from "../task/lint/index.ts";
 import { loadLogTails } from "../data/build/index.ts";
 import { inRepoScope } from "../runner/scope.ts";
 import { queueWarmBuild } from "../verify/tasks.ts";

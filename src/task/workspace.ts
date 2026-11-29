@@ -19,7 +19,7 @@ import {
   type WorkspaceStateName,
 } from "../build/workspaces.ts";
 import { InfraError } from "../effects/infra.ts";
-import { exec, fixupDir, Git } from "../fixup/git.ts";
+import { exec, fixupDir, Git } from "../github/git.ts";
 import { commitIdentity } from "../github/identity.ts";
 import { pipelineAccount } from "../github/pipeline-account.ts";
 import { workspaceDiff } from "./diff.ts";

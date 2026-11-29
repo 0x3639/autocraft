@@ -30,7 +30,7 @@ import { carriedPremerges } from "../review/carry.ts";
 import { opusCandidateOf, type OpusCandidate } from "../review/opus-candidates.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForPr } from "../sandbox/index.ts";
-import { inReviewWorkspace } from "../fixsession/review.ts";
+import { inReviewWorkspace } from "../review/workspace.ts";
 import { type PremergeReview } from "./parse.ts";
 import { notBlocking } from "./types.ts";
 import { loadItems } from "../data/mirror/index.ts";

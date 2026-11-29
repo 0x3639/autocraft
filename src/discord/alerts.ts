@@ -15,7 +15,7 @@ import type { DiscordKeys } from "./keys.ts";
 import { loginOf } from "./links.ts";
 import type { Call, Interactions } from "./interactions.ts";
 import { RestError, type DiscordRest } from "./rest.ts";
-import { ghPermission, type PermissionReader } from "../fixup/author-permission.ts";
+import { ghPermission, type PermissionReader } from "../github/author-permission.ts";
 import { exclusive } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { isAsked, openQuestion } from "../workflow/asked.ts";

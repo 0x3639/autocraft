@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import type { Db, Dialect } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import { TEST_PG_URL, testDatabase } from "../test-db.ts";
-import { addTurn, endIdle, ensureSession, SESSION_IDLE_MS, SESSION_MAX_TURNS, updateSession } from "../../src/fixsession/store.ts";
+import { addTurn, endIdle, ensureSession, SESSION_IDLE_MS, SESSION_MAX_TURNS, updateSession } from "../../src/legacy/fixsession/store.ts";
 
 const NOW = Date.parse("2026-01-02T12:00:00.000Z");
 const T = new Date(NOW).toISOString();

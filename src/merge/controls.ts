@@ -3,7 +3,7 @@
 // the exec that runs `gh` is injectable.
 import { guardRepo } from "../github/guard.ts";
 import { repoInScope } from "../core/scope.ts";
-import { type Exec, exec as defaultExec } from "../fixup/git.ts";
+import { type Exec, exec as defaultExec } from "../github/git.ts";
 import { ghClosePr } from "../github/write.ts";
 import { ACTIVE_BATCH, cancelBuild } from "./batch-store.ts";
 import { slugOf } from "../owners.ts";

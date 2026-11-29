@@ -15,7 +15,7 @@ import { envVar } from "./env.ts";
 import { isLockTimeout } from "./db/errors.ts";
 import { newDbSeed } from "./db/role.ts";
 import { NO_CI_SAMPLE, noCiFrom } from "./merge/no-ci.ts";
-import { fixupEditable } from "./fixup/patch.ts";
+import { fixupEditable } from "./legacy/fixup/patch.ts";
 import { MENTION_KEY, SLUGS_KEY, namesOf, parseSlugs } from "./github/slugs.ts";
 import { SIM_THRESHOLD } from "./dupes/scan.ts";
 import { splitStageTripsSqlite } from "./db/trip-split.ts";

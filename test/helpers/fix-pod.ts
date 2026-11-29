@@ -12,8 +12,8 @@ import { WS_POD_PATH } from "../../src/build/workspace.ts";
 import { createWorkspace, moveWorkspace } from "../../src/build/workspaces.ts";
 import type { CheckRound } from "../../src/task/checks.ts";
 import type { Outcome } from "../../src/remote/calls.ts";
-import { ensureSession, loadSessions, updateSession, type FixSessionKind } from "../../src/fixsession/store.ts";
-import type { StepEnv } from "../../src/fixsession/turn.ts";
+import { ensureSession, loadSessions, updateSession, type FixSessionKind } from "../../src/legacy/fixsession/store.ts";
+import type { StepEnv } from "../../src/legacy/fixsession/turn.ts";
 
 const helper = new URL("../../deploy/container/ws", import.meta.url).pathname;
 /** The id of the n-th call queued (1-based). */

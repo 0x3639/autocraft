@@ -15,7 +15,7 @@ import { DEFAULT_PER_DAY, isDraining, isEnabled, LimitError, pipelineState, rese
 import { enqueue, JobError, listJobs, requestCancel } from "./jobs.ts";
 import { MIN_INTERVAL_KEY, reviewMinInterval, setReviewMinInterval } from "../review/gate.ts";
 import { PICK_MINUTES_KEY, pickMinutes, setPickMinutes } from "../remote/picks.ts";
-import { fixSessionsSetting, fixSessionsText, setFixSessions } from "../fixsession/switch.ts";
+import { fixSessionsSetting, fixSessionsText, setFixSessions } from "../legacy/fixsession/switch.ts";
 import { ParallelError, setStepParallel, stepParallelSetting } from "./concurrency.ts";
 import { DEFAULT_MAX_JOBS, JOB_CAPACITY_MARK, Runner, runnerLockPath } from "./runner.ts";
 import { capacityOf, capacityText } from "./capacity.ts";

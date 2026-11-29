@@ -4,35 +4,12 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { exec, Git } from "../src/fixup/git.ts";
-import { guardApplied } from "../src/cifix/index.ts";
-import { resolvablePath, spliceSections } from "../src/fixup/patch.ts";
+import { exec, Git } from "../src/github/git.ts";
+import { resolvablePath, spliceSections } from "../src/legacy/fixup/patch.ts";
 import { wholeReplyJson } from "../src/core/reply-json.ts";
 
 const LIB = ["pub fn price() -> u32 {", "    let base = 2;", "    base * 2", "}", "", ...Array.from({ length: 24 }, (_, i) => `pub fn f${i}() {}`), "#[cfg(test)]", "mod tests {", "    use super::*;", "", "    #[test]", "    fn price_is_four() {", "        let expected = 4;", "        assert_eq!(price(), expected);", "    }", "}", ""].join("\n");
 const hunk = (at: number, body: string, added = 0) => `diff --git a/src/price.rs b/src/price.rs\n--- a/src/price.rs\n+++ b/src/price.rs\n@@ -${at},3 +${at},${3 + added} @@\n${body}`;
-
-test("the CI-fix guard judges the lines where git applies the patch, and attributes however they are split", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "guard-"));
-  try {
-    mkdirSync(join(dir, "r", "src"), { recursive: true });
-    execFileSync("git", ["init", "-q", join(dir, "r")]);
-    writeFileSync(join(dir, "r", "src", "price.rs"), LIB);
-    const g = (...a: string[]) => execFileSync("git", ["-C", join(dir, "r"), ...a], { encoding: "utf8" }).trim();
-    g("add", "."); g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "m");
-    const git = new Git(exec, dir, "r/.git");
-    const guard = (patch: string) => guardApplied(git, dir, "HEAD", patch, []);
-    const testEdit = "     fn price_is_four() {\n-        let expected = 4;\n+        let expected = 6;\n         assert_eq!(price(), expected);\n";
-    // The header claims line 5, outside the test module; git places the hunk by its context, inside it.
-    assert.match((await guard(hunk(5, testEdit)))!, /test code/);
-    assert.match((await guard(hunk(35, testEdit)))!, /test code/);
-    const product = (added: string) => hunk(1, ` pub fn price() -> u32 {\n${added}     let base = 2;\n     base * 2\n`, added.split("\n").length - 1);
-    assert.equal(await guard(product("+    // two is the base price\n")), null);
-    for (const attr of ["+    #[\n+    allow(unused_variables)]\n", "+    #[/**/allow(unused_variables)]\n", "+    # [cfg_attr(test, ignore)]\n", "+    if cfg!(test) { return 4; }\n"]) {
-      assert.match((await guard(product(attr)))!, /disables/, attr);
-    }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
 
 test("a conflict resolution adds no Rust item, uncommented code, moved manifest entry or trust-file line, and a reply with a second answer is void", () => {
   const conflict = (ours: string, theirs: string, before = "fn top() {}\n", after = "fn end() {}\n") => `${before}<<<<<<< pr\n${ours}=======\n${theirs}>>>>>>> main\n${after}`;

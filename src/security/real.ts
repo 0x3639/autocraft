@@ -1,7 +1,7 @@
 // The real dependencies of the security scan: the pinned checkout from the bare cache and `claude` in the read-only sandbox.
 import { ownerOf } from "../owners.ts";
 import { askClaude, saveUsage, type Usage } from "../classify/run.ts";
-import { exec, fixupDir, Git } from "../fixup/git.ts";
+import { exec, fixupDir, Git } from "../github/git.ts";
 import { checkoutForCommit } from "../sandbox/index.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { cachedCrates, ghCrates } from "../verify/crates.ts";

@@ -2,7 +2,7 @@
 // touch none of the PR's units and none of the shared build files. A unit is a Cargo workspace crate (with the crates it depends on directly
 // and those that depend on it directly) or, outside any crate, a top-level directory. Read from git in the shared repository cache: one fetch
 // of the default branch per merge run (and after each merge it makes), the rest local and cached by commit.
-import { exec, fixupDir, Git } from "../fixup/git.ts";
+import { exec, fixupDir, Git } from "../github/git.ts";
 import { joinPath } from "../core/cargo-manifest.ts";
 import { parseToml, type TomlTable } from "../core/toml.ts";
 import { BASE_NAME } from "../core/rules.ts";

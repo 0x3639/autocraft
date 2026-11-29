@@ -17,7 +17,7 @@ import { loadQuiet } from "../data/security/index.ts";
 import { listWorkflows } from "../data/workflow/index.ts";
 import { cardWriteCount, needOf, queuedAhead, roomFor, type QueueArgs } from "./queue.ts";
 import { addLabels, assignTo, commentOn, createIssue, IssueError, removeLabel, reopenItem, requestReviewers, transferIssue, type Note, type Writer } from "../github/write.ts";
-import { exec as defaultExec, type Exec } from "../fixup/git.ts";
+import { exec as defaultExec, type Exec } from "../github/git.ts";
 import { repoLabels } from "../labels/github.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";

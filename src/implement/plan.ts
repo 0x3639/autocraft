@@ -3,7 +3,7 @@
 // (questions.ts). The reply is parsed strictly; an unusable reply, or an author question that the reference lint flags,
 // gets one follow-up turn in the same session. After the reply the tree is reset, so the session starts clean.
 import type { Db } from "../db/index.ts";
-import { exec } from "../fixup/git.ts";
+import { exec } from "../github/git.ts";
 import { guardItem } from "../core/guard.ts";
 import { byOfJob } from "../core/gates.ts";
 import { textHash } from "../core/open-prs.ts";

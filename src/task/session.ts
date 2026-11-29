@@ -22,7 +22,7 @@ import { relatedStatements } from "../memory/retrieve.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff } from "./review/diff.ts";
-import { exec, fixupDir, Git } from "../fixup/git.ts";
+import { exec, fixupDir, Git } from "../github/git.ts";
 import {
   GATE_REFUSALS_MAX, HARNESS_KINDS, OUTCOMES,
   type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type KindModule, type RunEnd, type SessionForm, type SessionInput,

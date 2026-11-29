@@ -45,7 +45,7 @@ import { loadToken, pruneTokens, type McpCaller } from "../mcp/tokens.ts";
 import { sha256hex } from "./crypto.ts";
 import * as remote from "../../remote/calls.ts";
 import { sweepTakers } from "../../remote/takers.ts";
-import { sweepFixSessions } from "../../fixsession/workspace.ts";
+import { sweepFixSessions } from "../../legacy/fixsession/workspace.ts";
 import { queuedStalls, stallNotices } from "../../core/runner-room.ts";
 import { loadView } from "../../remote/view.ts";
 import { withdrawGoneCalls } from "../../data/runners/index.ts";

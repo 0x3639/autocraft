@@ -9,7 +9,7 @@ import { jobItem } from "../runner/job-items.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
 import { guardRepo, type GuardedRepo } from "../core/guard.ts";
 import { audit } from "../dash/audit.ts";
-import { exec, type Exec } from "../fixup/git.ts";
+import { exec, type Exec } from "../github/git.ts";
 import { createIssue, IssueError, type Writer } from "../github/write.ts";
 import { pipelineLogin } from "../review/discussion.ts";
 import { ghFileExists, type FileChecker } from "../task/review/diff.ts";

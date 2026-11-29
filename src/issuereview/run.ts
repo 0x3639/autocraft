@@ -16,7 +16,7 @@ import { loadLatestIssueReview, saveIssueReview, type IssueReviewRow } from "../
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { loadDuplicatesOf } from "../data/triage/index.ts";
 import type { Db } from "../db/index.ts";
-import { exec as defaultExec, type Exec } from "../fixup/git.ts";
+import { exec as defaultExec, type Exec } from "../github/git.ts";
 import { isUnsent, rateLimited } from "../github/unsent.ts";
 import { ghComment, WritePacedError, type Writer } from "../github/write.ts";
 import { unsentAsk } from "../core/rules.ts";

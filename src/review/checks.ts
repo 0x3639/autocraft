@@ -8,7 +8,7 @@ import { resolvePushes } from "../data/control/index.ts";
 import { recordRuns } from "../data/merge/index.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { noteMergeable } from "../merge/mergeable.ts";
-import { settlePushing } from "../prepush/settle.ts";
+import { settlePushing } from "../task/lint/settle.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 
 /** PRs per query: 100 check contexts each keeps a query well under GitHub's node limit. */

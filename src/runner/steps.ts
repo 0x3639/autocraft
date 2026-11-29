@@ -185,7 +185,7 @@ async function securityFindingCheck(db: Db, p: Params, states: string[]): Promis
 }
 
 async function securityLandDeps(ctx: StepContext): Promise<import("../security/land.ts").LandDeps> {
-  const { exec, fixupDir } = await import("../fixup/git.ts");
+  const { exec, fixupDir } = await import("../github/git.ts");
   const { whoAmI } = await import("../fixup/index.ts");
   return { exec, root: fixupDir(), who: () => whoAmI(exec), log: ctx.log };
 }
@@ -1002,7 +1002,7 @@ export const STEPS: StepDef[] = [
     run: async (ctx) => {
       const { approveRuns } = await import("../merge/ci-approval.ts");
       const { ghExec } = await import("../merge/safe-merge.ts");
-      const { exec } = await import("../fixup/git.ts");
+      const { exec } = await import("../github/git.ts");
       const repo = String(ctx.params.repo);
       const r = await approveRuns(ctx.db, repo, { gh: ghExec, exec, limit: Number(ctx.params.limit), ...onlyPr(ctx.params), log: ctx.log, by: byOfJob(ctx.job.requestedBy) });
       ctx.handled(r.approved.length + r.failed.length);

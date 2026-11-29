@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { describe, test } from "node:test";
-import { recountHunks, validatePatch } from "../src/fixup/patch.ts";
+import { recountHunks, validatePatch } from "../src/legacy/fixup/patch.ts";
 import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });

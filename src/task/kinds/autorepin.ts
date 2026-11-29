@@ -8,7 +8,7 @@ import type { Db } from "../../db/index.ts";
 import type { ItemKey } from "../../item/contract.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
 import { InfraError } from "../../effects/infra.ts";
-import { exec, fixupDir, Git } from "../../fixup/git.ts";
+import { exec, fixupDir, Git } from "../../github/git.ts";
 import { t } from "../../i18n/index.ts";
 import { ownedBy, ownerOf, slugOf } from "../../owners.ts";
 import { gh } from "../review/diff.ts";

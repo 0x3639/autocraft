@@ -1210,7 +1210,7 @@ async function sync(args: string[]): Promise<void> {
       // Findings whose fix is landing: a merged pull request, or a fix that reached the default branch through an advisory.
       if (chores) {
         await chore("security", async () => {
-          const { exec, fixupDir } = await import("./fixup/git.ts");
+          const { exec, fixupDir } = await import("./github/git.ts");
           await (await import("./security/land.ts")).pollLandingIfDue(db, { exec, root: fixupDir(), log: (l) => console.log(l) });
         }, stuck, async () => `at ${(await import("./security/land.ts")).landingStage()}`);
       }

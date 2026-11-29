@@ -14,7 +14,7 @@ import { listItems, loadSyncRequests, queueSyncRequests, removeSyncRequests, sav
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { clearRunDenials } from "../data/merge/index.ts";
 import { clearHolds } from "../data/changes/index.ts";
-import { WORKFLOWS_REASON } from "../fixup/push-error.ts";
+import { WORKFLOWS_REASON } from "./push-error.ts";
 
 export const WEBHOOK_PATH = "/webhooks/github";
 export const WEBHOOK_BODY_LIMIT = 1024 * 1024;

@@ -18,7 +18,7 @@ import { sendRequest } from "./commands-request.ts";
 import { loadCommandWork, loadNudges, markQuestionShown, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
 import { guardRepo } from "./guard.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
-import { exec as defaultExec, type Exec } from "../fixup/git.ts";
+import { exec as defaultExec, type Exec } from "./git.ts";
 import type { Querier } from "../mirror.ts";
 import { LOGIN } from "../access.ts";
 import { ownedBy, ownerOf, slugOf } from "../owners.ts";

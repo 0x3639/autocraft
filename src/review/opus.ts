@@ -25,7 +25,7 @@ import { ourCommitsSince } from "./ours.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForPr } from "../sandbox/index.ts";
-import { defaultReviewWorkspace, inReviewWorkspace, type ReviewWorkspaceDeps } from "../fixsession/review.ts";
+import { defaultReviewWorkspace, inReviewWorkspace, type ReviewWorkspaceDeps } from "./workspace.ts";
 import { referenceDir } from "../reference.ts";
 import { defaultSemanticDeps, type SemanticDeps } from "../reference-lint.ts";
 import { jobItem } from "../runner/job-items.ts";

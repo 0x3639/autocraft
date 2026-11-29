@@ -21,7 +21,7 @@ import { followUpClaims, reviewFollowUps } from "../core/review-blocking.ts";
 import { partTitle } from "../workflow/work.ts";
 import { loadShown } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
-import { exec, type Exec } from "../fixup/git.ts";
+import { exec, type Exec } from "../github/git.ts";
 import { createIssue, ghFollowupComment, IssueError, type Writer } from "../github/write.ts";
 import { isUnsent, rateLimited } from "../github/unsent.ts";
 import { issueText, issueTitle, refusal } from "../postmerge/template.ts";

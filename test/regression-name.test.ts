@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { exec, Git } from "../src/fixup/git.ts";
+import { exec, Git } from "../src/github/git.ts";
 import { parsePlanReply, patchFor } from "../src/verify/plan.ts";
 import { tasksFor } from "../src/verify/tasks.ts";
 

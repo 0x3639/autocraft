@@ -19,7 +19,7 @@ import { ghComment, ghEditComment, WritePacedError, type Writer } from "../githu
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { appSlug, githubIdentity, ownLoginTest, plainLogin } from "../github/identity.ts";
 import { leaseItem } from "../runner/leases.ts";
-import { exec as realExec, type Exec } from "../fixup/git.ts";
+import { exec as realExec, type Exec } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { ownerOf } from "../owners.ts";
 import { envVar } from "../env.ts";

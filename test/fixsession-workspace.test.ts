@@ -11,8 +11,8 @@ import { createEnv } from "../src/build/envs.ts";
 import type { KubeApi } from "../src/build/kube-api.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { ensureSession, loadSessions, updateSession } from "../src/fixsession/store.ts";
-import { ensureWorkspace, restorePatch } from "../src/fixsession/workspace.ts";
+import { ensureSession, loadSessions, updateSession } from "../src/legacy/fixsession/store.ts";
+import { ensureWorkspace, restorePatch } from "../src/legacy/fixsession/workspace.ts";
 
 const top = join(SCRATCH, "fix-ws");
 process.env.AUTOCRAFT_FIXUP_DIR = join(top, "fixups");

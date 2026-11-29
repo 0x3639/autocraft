@@ -9,7 +9,7 @@ import { setFeature } from "../src/build/features.ts";
 import { rustPlan } from "../src/worker/rust.ts";
 import { resolveI18nRev } from "../src/worker/gate.ts";
 import { crateFilesOf } from "../src/worker/cache.ts";
-import { editable } from "../src/fixup/patch.ts";
+import { editable } from "../src/legacy/fixup/patch.ts";
 import { buildScripts } from "../src/task/protected.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";

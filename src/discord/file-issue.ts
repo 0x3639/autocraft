@@ -7,7 +7,7 @@ import { envVar } from "../env.ts";
 import { TokenBox } from "../dash/server/crypto.ts";
 import { readSecrets } from "../dash/server/config.ts";
 import { GitHubProvider, type Provider } from "../dash/server/provider.ts";
-import { exec as defaultExec, type Exec } from "../fixup/git.ts";
+import { exec as defaultExec, type Exec } from "../github/git.ts";
 import { createBotIssue, createReporterIssue, IssueError, labelBotIssue, labelReporterIssue, type FiledIssue, type Note } from "../github/write.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { guardBotFiling } from "../github/guard.ts";

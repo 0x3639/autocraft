@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { CheckTool } from "../src/checktool/index.ts";
+import { CheckTool } from "../src/remote/checktool/index.ts";
 
 describe("check tool", () => {
   test("a command outside fmt, clippy, check and test is refused before anything is queued", async () => {

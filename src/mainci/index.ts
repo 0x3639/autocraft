@@ -9,7 +9,7 @@ import { loadTrips, resumeTripsIf, tripMergeBreakers } from "../data/control/ind
 import type { TripRow } from "../data/control/types.ts";
 import { tripKey } from "../core/push-outcome.ts";
 import { loadMergedInfo } from "../data/merge/index.ts";
-import { autocraftTexts } from "../mainfix/status.ts";
+import { autocraftTexts } from "./fix-status.ts";
 import { classify, derive, type Culprit, type HeadRow, type MainCheck, type MainCiState } from "./classify.ts";
 import { knownOwner, ownerOf } from "../owners.ts";
 import type { HiddenRepos } from "../hidden-sql.ts";

@@ -1,7 +1,7 @@
 // Whether a repo's default branch requires branches to be up to date before merging: its rules (a required-checks rule with the strict
 // policy) or its classic protection (strict required status checks). Read through gh; the merge step keeps one reading per repo for a while.
 import { slugOf } from "../owners.ts";
-import { exec as defaultExec, type Exec } from "../fixup/git.ts";
+import { exec as defaultExec, type Exec } from "../github/git.ts";
 
 /**
  * What the default branch says about up-to-date branches: its rules (true: a required-checks rule asks for up-to-date branches), its

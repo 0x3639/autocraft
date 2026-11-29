@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pipelineAccount, pipelineMe, setPipelineLogin } from "../src/github/pipeline-account.ts";
 import { ensurePipelineLogin, pipelineLogin } from "../src/review/discussion.ts";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "../src/db/open.ts";

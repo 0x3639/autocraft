@@ -8,7 +8,7 @@
 import { HELD_STUCK_MS } from "../conversations/held.ts";
 import type { By } from "../github/guard.ts";
 import { guardRepo, type GuardedRepo } from "../github/guard.ts";
-import { exec as realExec, type Exec } from "../fixup/git.ts";
+import { exec as realExec, type Exec } from "../github/git.ts";
 import { createIssue, ensureLabel, ghComment, IssueError, unclearWrite, type Writer } from "../github/write.ts";
 import type { Db } from "../db/index.ts";
 import { listAudit } from "../data/control/index.ts";

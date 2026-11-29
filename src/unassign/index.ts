@@ -9,7 +9,7 @@ import { issueInfo, pullRequestInfo, releaseItem } from "../github/claim.ts";
 import type { Writer } from "../github/write.ts";
 import { pipelineMe, setPipelineLogin } from "../github/pipeline-account.ts";
 import { Client, type Querier } from "../mirror.ts";
-import type { Exec } from "../fixup/git.ts";
+import type { Exec } from "../github/git.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { leaseItem } from "../runner/leases.ts";
 import { ownerOf } from "../owners.ts";
