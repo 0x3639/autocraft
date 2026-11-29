@@ -104,6 +104,8 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     postMergeReviewDue: async () => false,
     onMainCi: async () => {},
     emit: async () => {},
+    prefetchFreshness: async () => [],
+    fetchFreshness: async () => false,
   };
   return { s, deps };
 }
