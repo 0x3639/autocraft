@@ -40,8 +40,12 @@ export async function itemsInStates(db: Db, states: readonly State[], o?: { repo
   return notBuilt("itemsInStates");
 }
 
-/** Waits that come due by `now` (backoff, paused with a limit). */
-export async function waitsDue(db: Db, now: string, limit?: number): Promise<ItemKey[]> {
+/**
+ * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, and infra waits at each
+ * INFRA_RECHECK_MS mark after their `wait_since`. `after` is the previous call's `now`; without it only `until` waits due by
+ * `now` are returned.
+ */
+export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
   return notBuilt("waitsDue");
 }
 

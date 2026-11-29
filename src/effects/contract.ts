@@ -12,7 +12,8 @@ export const EFFECT_KINDS = [
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
 /**
- * One write. `as` is the login it runs as (a close, a merge-related write made as the person), null for the app.
+ * One write. `as` is the login it runs as (a close, a merge-related write made as the person), null for the app. A write
+ * made as the approver takes `runsAs(row)` (src/item/contract.ts): null for an item the automatic merge rule approved.
  * `key` makes it the same write: a second effect with the key is not added (effects.effect_key).
  */
 export type Effect = { item: ItemKey; as: string | null; key: string | null } & (

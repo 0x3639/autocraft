@@ -1,6 +1,6 @@
 // Reads and writes of tasks and task_runs (design 8.1), on SQLite and Postgres. T1.2. Sessions: ./sessions.ts (T1.5).
 import type { Db } from "../../db/index.ts";
-import type { ItemKey, Tries } from "../../item/contract.ts";
+import type { ItemKey, Tries, TriesKey } from "../../item/contract.ts";
 import type { RunEnd, Task, TaskKind, TaskResult, TaskRun, TaskSpec, TaskState, GateRecord } from "../../task/contract.ts";
 import { notBuilt } from "../../item/not-built.ts";
 
@@ -39,8 +39,11 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
   return notBuilt("moveTask");
 }
 
-/** Retry counts by kind at a head, from the item's tasks (design 3.5). */
-export async function triesAt(db: Db, item: ItemKey, head: string | null): Promise<Partial<Record<TaskKind, Tries>>> {
+/**
+ * Retry counts at a head, from the item's tasks created at or after `since` (`ItemRow.triesSince`; null counts every task
+ * at the head), keyed by `triesKey`: by kind, and each do task on its own (design 3.5).
+ */
+export async function triesAt(db: Db, item: ItemKey, head: string | null, since: string | null): Promise<Partial<Record<TriesKey, Tries>>> {
   return notBuilt("triesAt");
 }
 

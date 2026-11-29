@@ -8,8 +8,8 @@ import type { FailingTest, ItemKey } from "../item/contract.ts";
 export type MergeQueueEntry = {
   item: ItemKey;
   head: string;
-  /** The login the merge runs as. */
-  approver: string;
+  /** The login the merge runs as (`runsAs(row)`); null: the app identity, for an item the automatic merge rule approved. */
+  approver: string | null;
   /** Ordered by rank: a red-main PR first, then weight (higher first), then start order. */
   rank: { redMain: boolean; weight: number; startedAt: string };
   /** next()'s mode `direct`: CI at the head is fresh (src/merge/fresh.ts), merge at once; otherwise the next batch. */

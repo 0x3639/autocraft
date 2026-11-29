@@ -12,7 +12,7 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | { end: "trig
   return notBuilt("retryRule");
 }
 
-/** Counts after a new head, a new instruction or an answer: both reset. */
-export function resetTries(head: string | null): Tries {
-  return { head, work: 0, infra: 0 };
+/** Counts after a new head, a new instruction or an answer at `since`: both reset. */
+export function resetTries(head: string | null, since: string | null): Tries {
+  return { head, since, work: 0, infra: 0 };
 }

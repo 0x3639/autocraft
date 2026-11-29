@@ -3419,6 +3419,10 @@ CREATE TABLE IF NOT EXISTS item_state (
   merge_head TEXT,                    -- in the merge queue: next() last returned merge at this head (the queue is these rows)
   merge_mode TEXT CHECK (merge_mode IN ('direct', 'batch')),
   merge_queued_at TEXT,
+  merge_started_head TEXT,            -- a merge call in flight (MergeEvent merge-started, no result yet): the item is working
+  merge_started_at TEXT,
+  merge_refused TEXT,                 -- JSON {head, at, reason, canClear, missingToken}: the last merge call the mechanics refused
+  tries_since TEXT,                   -- the retry counts' reset point: the last head move, answer or person's command
   wait_kind TEXT CHECK (wait_kind IN ('ci', 'runner', 'pod', 'github', 'author', 'item', 'access', 'paused', 'backoff', 'infra')),
   wait_ref TEXT,
   wait_since TEXT,
@@ -3430,17 +3434,19 @@ CREATE TABLE IF NOT EXISTS item_state (
   version INTEGER NOT NULL DEFAULT 0, -- bumped by every write of the row
   updated_at TEXT NOT NULL,
   PRIMARY KEY (repo, number),
-  CHECK ((state = 'waiting') = (wait_kind IS NOT NULL AND wait_ref IS NOT NULL AND wait_since IS NOT NULL)),
+  CHECK ((state = 'waiting') = (wait_kind IS NOT NULL)),
+  CHECK ((wait_kind IS NULL) = (wait_ref IS NULL) AND (wait_kind IS NULL) = (wait_since IS NULL) AND (wait_kind IS NOT NULL OR (wait_until IS NULL AND wait_detail IS NULL))),
   CHECK (wait_until IS NULL OR wait_kind IN ('backoff', 'paused')),
   CHECK (wait_kind <> 'backoff' OR wait_until IS NOT NULL),
   CHECK ((state = 'parked') = (parked_kind IS NOT NULL AND parked_by IS NOT NULL AND parked_at IS NOT NULL)),
   CHECK (state <> 'idle' OR goal IS NULL),
   CHECK ((author_ask_by IS NULL) = (author_ask_at IS NULL)),
   CHECK ((merge_head IS NULL) = (merge_mode IS NULL) AND (merge_head IS NULL) = (merge_queued_at IS NULL)),
-  CHECK (merge_head IS NULL OR state IN ('waiting', 'working'))
+  CHECK (merge_head IS NULL OR state IN ('waiting', 'working')),
+  CHECK ((merge_started_head IS NULL) = (merge_started_at IS NULL))
 ) WITHOUT ROWID;
 -- The re-check index: an event that carries a (kind, ref) key re-runs exactly the items waiting on it.
-CREATE INDEX IF NOT EXISTS item_state_wait ON item_state(wait_kind, wait_ref) WHERE wait_kind IS NOT NULL;
+CREATE INDEX IF NOT EXISTS item_state_wait ON item_state(wait_kind, wait_ref) WHERE state = 'waiting';
 CREATE INDEX IF NOT EXISTS item_state_state ON item_state(state);
 
 -- A piece of work on an item. kind: review | fix | ci-fix | conflict | update | implement | do. scope: a review's scope

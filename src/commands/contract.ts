@@ -10,6 +10,7 @@ export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate
  */
 export type Command =
   | { word: "yes" }
+  /** Goal review: the work comes back to the person. "don't merge" and "review only" read as this. */
   | { word: "review" }
   /** `merge`: approved, no full review. `review and merge`: approved, a full review first. */
   | { word: "merge"; fullReview: boolean }
@@ -29,7 +30,7 @@ export type Command =
   | { word: "weight"; weight: number }
   | { word: "autorepin" }
   | { word: "take" }
-  /** "don't merge" and "review only" read as `review`: goal review, so the work comes back to the person. */
+  /** Clears the goal; the item is idle (design 7.1). */
   | { word: "release" };
 
 export type CommandWord = Command["word"];

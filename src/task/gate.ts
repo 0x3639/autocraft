@@ -13,6 +13,13 @@ export type GateDeps = {
   push(input: GateInput): Promise<{ ok: true; head: string } | { ok: false; detail: string }>;
 };
 
+/** The real seam: lint on a build pod, the push check call, the push through src/github/write.ts. */
+export const gateDeps: GateDeps = {
+  lint: async () => notBuilt("gateDeps.lint"),
+  pushCheck: async () => notBuilt("gateDeps.pushCheck"),
+  push: async () => notBuilt("gateDeps.push"),
+};
+
 export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<GateResult> {
   return notBuilt("gate");
 }

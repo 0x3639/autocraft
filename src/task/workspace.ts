@@ -24,3 +24,7 @@ export async function readChange(db: Db, ws: WorkspaceRef, base: string): Promis
 export async function releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void> {
   return notBuilt("releaseWorkspace");
 }
+
+/** The workspace pod seam: the real pods by default; a fake in the simulator and the smoke scenario. */
+export type WorkspaceDeps = { workspaceFor: typeof workspaceFor; placeInputs: typeof placeInputs; readChange: typeof readChange; releaseWorkspace: typeof releaseWorkspace };
+export const workspaceDeps: WorkspaceDeps = { workspaceFor, placeInputs, readChange, releaseWorkspace };
