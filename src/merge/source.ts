@@ -5,6 +5,7 @@
 import type { BatchMember, BatchView } from "../data/merge/types.ts";
 import type { Guarded, Live, Refused } from "../core/guard.ts";
 import type { Identity } from "../github/identity.ts";
+import type { FailingTest } from "../item/contract.ts";
 
 /** A PR to merge directly, in the source's order. */
 export type MergePick = {
@@ -60,6 +61,11 @@ export type MergeSource = {
   grant(ref: { number: number; head: string }, live: Live, o?: { batch?: boolean }): Promise<Guarded<"merge"> | Refused>;
   /** The grant for the merge of a batch PR at its tip: every member still at its batched head. */
   batchGrant(batch: { number: number; head: string }, members: { number: number; head: string }[], live: Live): Promise<Guarded<"merge"> | Refused>;
+  /**
+   * A red-main PR's target failures (design 4.4), or null for any other PR. Their checks are never excused as failing only where the
+   * default branch fails: the PR merges when its CI shows them fixed. Absent: the source has no red-main PRs.
+   */
+  redMain?(number: number): readonly FailingTest[] | null;
   /** A refusal of the source's own, read right before the merge call (after the live read), or null. */
   atMerge?(pick: MergePick): Promise<string | null>;
   /** Told how the approver's sign-in stands for a merge made as them: a source that shows it records it. */

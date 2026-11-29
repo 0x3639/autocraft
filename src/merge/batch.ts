@@ -43,9 +43,10 @@ import { combineOverlap, type CombineDeps } from "./overlap.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
 import { baseRefusal, recordLiveBase } from "./base.ts";
-import { allowFailedArgs, ciNow, commandNote, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
+import { allowFailedArgs, ciNow, commandNote, excusable, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
 import { liveGateChecked } from "../review/discussion.ts";
-import { baseRed, judgeHead, vsMainStatus } from "../mainci/no-new.ts";
+import { baseRed, headFailures, judgeHead, vsMainStatus } from "../mainci/no-new.ts";
+import type { FailingTest } from "../item/contract.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import type { BatchCand, MemberInfo, MergeSource } from "./source.ts";
 import { envVar } from "../env.ts";
@@ -113,15 +114,32 @@ export type BatchParams = {
   dayLeft?: (landed: number) => Promise<number>;
   /** Who asked; default: an operator at the command line. */
   by?: By;
+  /** Told, and awaited, right before a batch's merge call is made: the members' merge is in flight from then on. */
+  onLanding?: (batch: BatchView, members: readonly BatchMember[]) => Promise<void>;
 };
 
 /**
- * `alone`: members that failed alone in a red batch, with the failing checks; `landing`: batches whose merge call this run made.
+ * `alone`: members that failed alone in a red batch, with the failing tests and locations (a check by its name when its log named
+ * none or was not read); `landing`: batches whose merge call this run made.
  */
 export type BatchSummary = {
   runId: string; repo: string; started: string[]; published: string[]; merged: number[]; failed: number[]; split: string[]; superseded: string[]; waiting: string[];
-  alone: { number: number; batch: number; failing: string[] }[]; landing: number[];
+  alone: { number: number; batch: number; failing: FailingTest[] }[]; landing: number[];
 };
+
+/**
+ * The failing tests and locations of the failed checks `names` (design 4.3), from the batch tip's log when it was read; a check whose
+ * log was not read or named nothing stands as itself.
+ */
+export function failingTests(failure: CiFailure | null, names: readonly string[]): FailingTest[] {
+  const per = failure ? headFailures(failure) : {};
+  return names.flatMap((check): FailingTest[] => {
+    const f = per[check];
+    const tests = f ? f.tests.map((id): FailingTest => ({ id, check })) : [];
+    const places = f ? [...new Set(f.steps.flatMap((x) => x.keys.filter((k) => !k.startsWith("test "))))].map((l): FailingTest => ({ id: l, location: l, check })) : [];
+    return tests.length || places.length ? [...tests, ...places] : [{ id: check, check }];
+  });
+}
 
 const short = (sha: string) => sha.slice(0, 7);
 const oneLine = (s: string, n = 200) => s.replace(/\s+/g, " ").trim().slice(0, n);
@@ -237,6 +255,11 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
 
   const w: Writer = { db, login: ACTOR };
   const by = params.by ?? CLI_BY;
+  /** The red-main targets of a car's members (a red-main PR rides alone), or null when none of them is a red-main PR. */
+  const targetsOf = (members: readonly { number: number }[]): FailingTest[] | null => {
+    const ts = members.map((m) => source.redMain?.(m.number) ?? null).filter((t): t is readonly FailingTest[] => t !== null);
+    return ts.length ? ts.flat() : null;
+  };
   const liveRead = liveOf(db, d.querier);
   const refOf = (n: number) => `${repo}#${n}`;
   const branch = await branchOf(db, repo);
@@ -620,7 +643,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
   }
 
   /** A failed batch: several PRs split in half and each half retried; one PR goes on hold. */
-  async function fail(b: BatchView, why: string, failing: string[] = []): Promise<void> {
+  async function fail(b: BatchView, why: string, failing: FailingTest[] = []): Promise<void> {
     const members = b.members;
     await closePr(b, "Closing: the batch failed. Its PRs are retried in smaller batches or held.");
     if (members.length === 1) {
@@ -741,7 +764,9 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     // branch under its train.
     const root = rootOf(b);
     const atBase = vs?.state === "new" ? null : await redOnMainAt(root);
-    if (atBase && failing.length && failing.every((n) => atBase.has(n))) {
+    // A red-main PR's targets failing at the base too are its own failure to fix, not the base's.
+    const excused = excusable(failing, targetsOf(members));
+    if (atBase && failing.length && failing.every((n) => atBase.has(n) && excused.includes(n))) {
       const head = await d.mainHead(repo, branch);
       if (head && head !== root) return supersede(b, members, `${failing.join(", ")} failed on ${branch} at the base too; rebuilt on ${short(head)}`);
       const note = `${failing.join(", ")} failed on ${branch} at the base too; waits for ${branch} to change`;
@@ -750,6 +775,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       return;
     }
     const failure = await readBatchFailure(b);
+    const tests = failingTests(failure, failing);
     if (b.ci_reruns && b.ci_rerun_at) {
       // Only results from after the rerun say it failed again; older ones are what the rerun replaces. Results that cannot
       // be read are not fresh either: a GitHub hiccup must not split or hold before the wait is over.
@@ -782,13 +808,13 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
         await audit("batch-rerun", `${repo}:${b.branch}`, { run: runId, runs, refused });
         log(`  ${b.branch}: ${why}; no PR traced, reran ${runs.length} failed run${runs.length === 1 ? "" : "s"} once${refused ? ` (${refused} refused)` : ""}`);
         // Every call refused: no rerun is under way, so there is nothing to wait for.
-        if (runs.length && refused === runs.length) return await active() ? fail(b, why, failing) : undefined;
+        if (runs.length && refused === runs.length) return await active() ? fail(b, why, tests) : undefined;
         s.waiting.push(b.branch);
         return;
       }
     }
     if (!await active()) return;
-    return fail(b, why, failing);
+    return fail(b, why, tests);
   }
 
   /** Whether any of the Actions runs is known to be not completed. A run that cannot be read counts as completed: the rerun is refused if it is not. */
@@ -940,14 +966,16 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     }
     const live = members.filter((m) => checks.some((c) => c.number === m.number && c.state === "OPEN" && !c.is_draft && c.head_oid === m.head_oid));
     if (live.length < members.length) return supersede(b, live, "a PR in the batch was closed, merged, pushed to or turned into a draft");
-    let ci = await ciNow(db, repo, ch, rootOf(b));
+    // A red-main PR's targets count as red: main failing them too excuses nothing (design 4.4 step 3).
+    const targets = targetsOf(members);
+    let ci = await ciNow(db, repo, ch, rootOf(b), targets);
     let vs: VsMainRow | null = null;
     if (ci === "failure") {
       // While main is red, the batch PR's failing checks are compared with main's: failures only where main fails let it merge.
       const judged = await vsMain(b, ch);
       if (judged === "wait") { s.waiting.push(b.branch); return; }
       vs = judged;
-      if (vs?.state === "not-new") ci = await ciNow(db, repo, ch, rootOf(b));
+      if (vs?.state === "not-new") ci = await ciNow(db, repo, ch, rootOf(b), targets);
     }
     if (ci === "failure") return red(b, members, ch.checks.filter((c) => c.state === "failure").map((c) => c.name), vs);
     if (ch.mergeable === "CONFLICTING") return supersede(b, members, `the batch PR conflicts with ${branch}`);
@@ -1046,15 +1074,17 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       // Every member must still hold at its batched head, and the batch PR at the batch tip.
       const g = await source.batchGrant({ number: b.pr_number!, head: b.commit_sha }, members.map((m) => ({ number: m.number, head: m.head_oid })), liveRead);
       if ("refused" in g) { log(`  ${b.branch}: not merged: ${g.refused}`); s.waiting.push(b.branch); return; }
+      const extra = await allowFailedArgs(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b), targets });
       s.landing.push(b.id);
-      const r = await mergeViaCommand(w, d.run, d.mergeCommand, g, { method: "merge", extra: await allowFailedArgs(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b) }) }, { run: runId, head: b.commit_sha, batch: b.branch }, async () => {
+      await params.onLanding?.(b, members);
+      const r = await mergeViaCommand(w, d.run, d.mergeCommand, g, { method: "merge", extra }, { run: runId, head: b.commit_sha, batch: b.branch }, async () => {
         after = (await refreshChecks(db, d.querier, repo, [b.pr_number!]))[0];
         return after?.state === "MERGED";
       });
       if (r.code !== 0) {
         // The merge may have gone through although the command failed afterwards.
         if (after?.state === "MERGED") return await bookLanded(b, members, q);
-        const why = (oneLine(r.stderr) || oneLine(r.stdout) || `exit code ${r.code}`) + await commandNote(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b) });
+        const why = (oneLine(r.stderr) || oneLine(r.stdout) || `exit code ${r.code}`) + await commandNote(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b), targets });
         await updateBatch(db, b.id, at(), { summary: `${d.mergeCommand}: ${why}`.slice(0, 400) });
         log(`  ${b.branch}: refused: ${why}`);
         s.waiting.push(b.branch);
