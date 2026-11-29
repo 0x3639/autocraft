@@ -9,7 +9,6 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Db } from "./index.ts";
 import { liveSql } from "./live.ts";
 import { dbTarget, isPgUrl, loadPg } from "./open.ts";
-import { planChangesSql } from "./plan-triggers.ts";
 import { PIN_SEARCH_PATH, withMigrationLock, readCatalog, type MigrationOpts, type PgClient } from "./pg-migrate.ts";
 import { PG_COLUMNS_SQL, pgColumns, pgTriggerParts } from "./pg-triggers.ts";
 import { pgConnectionString } from "./postgres.ts";
@@ -135,7 +134,6 @@ function dropSqlite(db: DatabaseSync): string[] {
       out.push(t);
     }
     db.exec(liveSql(db));
-    db.exec(planChangesSql(db));
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");

@@ -1442,6 +1442,10 @@ CREATE TABLE IF NOT EXISTS duplicate_pairs (
   PRIMARY KEY (repo, a, b, a_hash, b_hash)
 );
 CREATE INDEX IF NOT EXISTS duplicate_pairs_open ON duplicate_pairs(verdict, similarity);
+-- The pairs of an item as either item, with the verdict: covering, so SQLite looks them up instead of scanning a repo's range
+-- of the primary key (it has no statistics to tell the two apart).
+CREATE INDEX IF NOT EXISTS duplicate_pairs_a ON duplicate_pairs(repo, a, b, verdict);
+CREATE INDEX IF NOT EXISTS duplicate_pairs_b ON duplicate_pairs(repo, b, a, verdict);
 -- The text hash each open item had when its neighbours were last looked up.
 CREATE TABLE IF NOT EXISTS duplicate_scans (
   repo TEXT NOT NULL, number INTEGER NOT NULL,

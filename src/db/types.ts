@@ -1244,12 +1244,6 @@ export interface ItemAreas {
   at: string;
 }
 
-export interface ItemChanges {
-  seq: Generated<number>;
-  repo: string;
-  number: number;
-}
-
 export interface ItemEmbeddings {
   repo: string;
   number: number;
@@ -2019,21 +2013,6 @@ export interface PatchChecks {
   created_at: string;
 }
 
-export interface PlanBulk {
-  id: Generated<number>;
-}
-
-export interface PlanFull {
-  id: Generated<number>;
-  seq: number;
-}
-
-export interface PlanFullCauses {
-  source: string;
-  n: number;
-  last_seq: number;
-}
-
 export interface PlanHistory {
   id: Generated<number>;
   repo: string;
@@ -2058,23 +2037,6 @@ export interface PlanPassHours {
   db_statements: Generated<number>;
   db_round_trips: Generated<number>;
   db_ms: Generated<number>;
-}
-
-export interface PlanPassStats {
-  kind: string;
-  passes: number;
-  refs: number;
-  last_at: string;
-  ms: Generated<number>;
-  max_ms: Generated<number>;
-}
-
-export interface PlanShadowDiffs {
-  at: string;
-  ref: string;
-  side: string;
-  fields: string;
-  detail: string;
 }
 
 export interface PostmergeFollowups {
@@ -2497,14 +2459,6 @@ export interface Repos {
   synced_at: string | null;
   high_water: string | null;
   reconciled_at: string | null;
-}
-
-export interface ReviewBlockers {
-  b_repo: string;
-  b_number: number;
-  repo: string;
-  number: number;
-  head_oid: string;
 }
 
 export interface ReviewFollowups {
@@ -3186,7 +3140,6 @@ export interface DB {
   issue_reviews: IssueReviews;
   item_activity: ItemActivity;
   item_areas: ItemAreas;
-  item_changes: ItemChanges;
   item_embeddings: ItemEmbeddings;
   item_events: ItemEvents;
   item_plans: ItemPlans;
@@ -3243,13 +3196,8 @@ export interface DB {
   own_pushes: OwnPushes;
   owner_statements: OwnerStatements;
   patch_checks: PatchChecks;
-  plan_bulk: PlanBulk;
-  plan_full: PlanFull;
-  plan_full_causes: PlanFullCauses;
   plan_history: PlanHistory;
   plan_pass_hours: PlanPassHours;
-  plan_pass_stats: PlanPassStats;
-  plan_shadow_diffs: PlanShadowDiffs;
   postmerge_followups: PostmergeFollowups;
   postmerge_reviews: PostmergeReviews;
   pr_builds: PrBuilds;
@@ -3281,7 +3229,6 @@ export interface DB {
   reporter_states: ReporterStates;
   reporter_tokens: ReporterTokens;
   repos: Repos;
-  review_blockers: ReviewBlockers;
   review_followups: ReviewFollowups;
   review_gates: ReviewGates;
   review_posts: ReviewPosts;
@@ -3424,7 +3371,6 @@ export interface DB {
   "main.issue_reviews": IssueReviews;
   "main.item_activity": ItemActivity;
   "main.item_areas": ItemAreas;
-  "main.item_changes": ItemChanges;
   "main.item_embeddings": ItemEmbeddings;
   "main.item_events": ItemEvents;
   "main.item_plans": ItemPlans;
@@ -3481,13 +3427,8 @@ export interface DB {
   "main.own_pushes": OwnPushes;
   "main.owner_statements": OwnerStatements;
   "main.patch_checks": PatchChecks;
-  "main.plan_bulk": PlanBulk;
-  "main.plan_full": PlanFull;
-  "main.plan_full_causes": PlanFullCauses;
   "main.plan_history": PlanHistory;
   "main.plan_pass_hours": PlanPassHours;
-  "main.plan_pass_stats": PlanPassStats;
-  "main.plan_shadow_diffs": PlanShadowDiffs;
   "main.postmerge_followups": PostmergeFollowups;
   "main.postmerge_reviews": PostmergeReviews;
   "main.pr_builds": PrBuilds;
@@ -3519,7 +3460,6 @@ export interface DB {
   "main.reporter_states": ReporterStates;
   "main.reporter_tokens": ReporterTokens;
   "main.repos": Repos;
-  "main.review_blockers": ReviewBlockers;
   "main.review_followups": ReviewFollowups;
   "main.review_gates": ReviewGates;
   "main.review_posts": ReviewPosts;
@@ -3666,7 +3606,6 @@ export const COLUMNS = {
   issue_reviews: ["id", "workflow_id", "repo", "number", "requested_by", "requested_at", "then_implement", "state", "tries", "tried_at", "error", "commit_sha", "model", "review", "reviewed_at", "comment_url", "post_tries", "question", "asked_at", "job_id"],
   item_activity: ["repo", "number", "id", "kind", "at", "actor", "label", "before_oid", "after_oid"],
   item_areas: ["repo", "number", "area", "source", "confidence", "list_version", "at"],
-  item_changes: ["seq", "repo", "number"],
   item_embeddings: ["repo", "number", "model", "hash", "vec", "at"],
   item_events: ["id", "repo", "number", "at", "kind", "event_key", "actor", "via", "data", "state_before", "state_after", "line"],
   item_plans: ["repo", "number", "kind", "head", "state", "item_state", "actions", "wait", "reasons", "note", "view", "planned_at"],
@@ -3723,13 +3662,8 @@ export const COLUMNS = {
   own_pushes: ["repo", "number", "from_oid", "to_oid", "action", "at", "lines", "landed_at"],
   owner_statements: ["id", "source_kind", "source_id", "repo", "number", "item_title", "author", "text", "at", "embedding", "model", "ignored"],
   patch_checks: ["id", "kind", "repo", "number", "subject", "patch_hash", "round", "verdict", "reasons", "problems", "model", "created_at"],
-  plan_bulk: ["id"],
-  plan_full: ["id", "seq"],
-  plan_full_causes: ["source", "n", "last_seq"],
   plan_history: ["id", "repo", "number", "head", "old_state", "new_state", "old_wait", "wait", "reasons", "at"],
   plan_pass_hours: ["kind", "hour", "passes", "refs", "last_at", "ms", "max_ms", "db_statements", "db_round_trips", "db_ms"],
-  plan_pass_stats: ["kind", "passes", "refs", "last_at", "ms", "max_ms"],
-  plan_shadow_diffs: ["at", "ref", "side", "fields", "detail"],
   postmerge_followups: ["repo", "number", "review_at", "finding", "title", "issue_number", "url", "state", "at", "duplicate_of", "attempts", "note"],
   postmerge_reviews: ["repo", "number", "merge_sha", "at", "model", "run_id", "findings", "error", "tries"],
   pr_builds: ["repo", "number", "head_sha", "base_sha", "scope", "task_id", "retried", "state", "summary", "ci_overall", "disagree", "created_at", "finished_at"],
@@ -3761,7 +3695,6 @@ export const COLUMNS = {
   reporter_states: ["state_hash", "reporter", "expires_at", "verifier"],
   reporter_tokens: ["reporter", "github_id", "login", "token_enc", "version", "updated_at", "status"],
   repos: ["name", "owner", "visibility", "default_branch", "open_prs", "open_issues", "synced_at", "high_water", "reconciled_at"],
-  review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],
   review_followups: ["repo", "number", "head_oid", "issue_number", "url", "state", "at", "note"],
   review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures"],
   review_posts: ["repo", "number", "review_id", "head_oid", "posted_at", "edited_at", "posted_as", "opus_at"],
