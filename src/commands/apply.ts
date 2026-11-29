@@ -1,7 +1,7 @@
 // Commands to intent (design 7.1): a command sets intent on the item row, queues a task, or both. An answer is the same
 // commands, applied against the open question: a yes runs its recommendation (design 6.3). Pure; the reducer writes the result.
 import { t } from "../i18n/index.ts";
-import { AUTO_RULE, WEIGHT_MAX, WEIGHT_MIN, type By, type Goal, type ItemRow, type LiveTasks, type Part, type Question } from "../item/contract.ts";
+import { AUTO_RULE, itemId, WEIGHT_MAX, WEIGHT_MIN, type By, type Goal, type ItemRow, type LiveTasks, type Part, type Question } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { pushesOf, type TaskSpec } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
@@ -27,10 +27,24 @@ export type Applied = {
 export type ApplyContext = {
   question: Question | null;
   head: string | null;
+  /**
+   * The pull request's head the person saw when they wrote the command (the comment's head, the dashboard's view). A start
+   * accepts this head, so commits after it get a delta review (next() 8). Absent: the head in the facts.
+   */
+  seenHead?: string | null;
   live: LiveTasks;
   /** The item's author (facts.github.author): who `ask author` posts to. Without it no ask-author effect is made. */
   author?: string | null;
 };
+
+/**
+ * The head the person saw, which a request and its command or answer event carry as `head` (contract request T1.8: `Request.head`,
+ * `CommandEvent.head`, `AnswerEvent.head`). Null when the surface did not give one.
+ */
+export function seenHeadOf(x: object): string | null {
+  const head = (x as { head?: unknown }).head;
+  return typeof head === "string" && head ? head : null;
+}
 
 /** Commands that leave an open question open: they change the priority, park the item, take it over, or only ask about it. */
 const ASIDE: ReadonlySet<Command["word"]> = new Set(["weight", "hold", "backlog", "take"]);
@@ -131,12 +145,15 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
 
   // A fix-up with nothing listed yet needs a review to find what to fix: a full review before the merge, or a review on its own.
   const fixUpBlind = list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
-  const keepApproval = (): By => (r.approved && r.approved.login !== AUTO_RULE ? r.approved : by);
+  // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again.
+  const reapproves = o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access";
+  const keepApproval = (): By => (r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
   const start = (goal: Goal): void => {
     if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;
     r.goal = goal;
     r.parked = null;
-    if (o.head) r.acceptedHead = o.head;
+    const accepted = o.seenHead ?? o.head;
+    if (accepted) r.acceptedHead = accepted;
   };
   let pushingPlaced = false;
   const placePushing = (spec: TaskSpec, what: string): void => {
@@ -241,7 +258,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         r.authorAsk = { by, at: by.at, ...(c.words ? { text: c.words } : {}) };
         if (o.author) {
           effects.push({
-            item: row.item, as: null, key: `ask-author:${by.login}:${by.at}`, kind: "ask-author", author: o.author,
+            item: row.item, as: null, key: `ask-author:${itemId(row.item)}:${by.login}:${by.at}`, kind: "ask-author", author: o.author,
             body: c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply."),
           });
         }
@@ -265,7 +282,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
       case "close": {
         const reason = c.reason?.as ?? "completed";
         effects.push({
-          item: row.item, as: by.login, key: `close:${by.login}:${by.at}`, kind: "close", reason,
+          item: row.item, as: by.login, key: `close:${itemId(row.item)}:${by.login}:${by.at}`, kind: "close", reason,
           ...(c.reason?.as === "duplicate" ? { duplicateOf: c.reason.of } : {}),
         });
         clearWork();

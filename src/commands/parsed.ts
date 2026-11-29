@@ -15,6 +15,12 @@ export type WeightWord = keyof typeof WEIGHT_WORDS;
 
 export type ItemRef = { repo: string; number: number };
 
+/** Where a person starts an item's work: the entry words of the vocabulary. */
+export type Entry = "review" | "fixup" | "implement" | "merge";
+
+/** A registered control: a state change a panel needs that is not one of the command words. */
+export type Control = "resume-breaker" | "release-outside" | "set-automatic" | "runner-settings";
+
 /** Why a close command closes the item. `of`: the item it duplicates; a null repo is the closed item's own. */
 export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate"; of: { repo: string | null; number: number } };
 

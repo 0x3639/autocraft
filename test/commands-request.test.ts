@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyCommands } from "../src/commands/apply.ts";
+import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
 import { request, type RequestStore } from "../src/commands/request.ts";
 import type { Request } from "../src/commands/contract.ts";
 import type { Facts, ItemEvent, ItemRow, Part, Question, Reduced, View } from "../src/item/contract.ts";
@@ -44,7 +44,7 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
       events.push(e);
       if ((e.kind === "command" || e.kind === "answer") && e.commands) {
         const q = e.kind === "answer" ? state.question : null;
-        state = { row: applyCommands(state.row, e.commands, e.by, { question: q, head: "h1", live: { pushing: null, readOnly: [] } }).row, question: e.kind === "answer" ? null : state.question };
+        state = { row: applyCommands(state.row, e.commands, e.by, { question: q, head: "h1", seenHead: seenHeadOf(e), live: { pushing: null, readOnly: [] } }).row, question: e.kind === "answer" ? null : state.question };
       }
       return {} as Reduced;
     },
@@ -102,4 +102,29 @@ test("a second answer to an answered question is refused", async () => {
   const bare = await send("drop 1", w, { questionId: 7 });
   assert.equal(bare.kind === "refused" && bare.code, "already-answered");
   assert.equal(w.events.length, 0);
+});
+
+test("a merge accepts the head the person saw, so a later push is reviewed", async () => {
+  const w = world(rowOf(), null);
+  await send("merge", w, { head: "h0" } as Partial<Request>);
+  assert.equal(seenHeadOf(w.events[0]!), "h0");
+  assert.equal(w.now().row.acceptedHead, "h0");
+});
+
+test("a yes to the approver's lost access approves in the answerer's name", async () => {
+  const lost: Question = {
+    id: 9, item: ITEM, kind: "cannot", text: "ola no longer has write access.", recommendation: [{ word: "merge", fullReview: false }], options: [],
+    cause: { kind: "cannot", head: "h1", rule: "approver-access" }, taskId: null, askedAt: AT, inbox: ["mira"], state: "open",
+  };
+  const ola = { login: "ola", at: AT, via: "discord" as const };
+  const w = world(rowOf({ goal: "merge", state: "asking", started: ola, approved: ola }), lost);
+  await send("yes", w);
+  assert.equal(w.now().row.approved?.login, "mira");
+});
+
+test("close on several items makes one effect per item", () => {
+  const by = { login: "mira", at: AT, via: "dashboard" as const };
+  const keys = [12, 13].map((number) =>
+    applyCommands(rowOf({ item: { repo: "photocraft", number } }), [{ word: "close" }, { word: "ask-author" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] }, author: "dev" }).effects.map((e) => e.key));
+  assert.equal(new Set(keys.flat()).size, 4);
 });

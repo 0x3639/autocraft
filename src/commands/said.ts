@@ -19,7 +19,7 @@ import type { Db } from "../db/index.ts";
 import { ownedBy } from "../owners.ts";
 import type { CommandResult } from "../workflow/apply.ts";
 import { listForm, parse } from "./parse.ts";
-import type { ItemRef } from "../workflow/types.ts";
+import type { ItemRef } from "./parsed.ts";
 
 /** A stored message and the item it is on. */
 export type Said = { id: number; repo: string; number: number };
