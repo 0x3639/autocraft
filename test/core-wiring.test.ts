@@ -17,6 +17,7 @@ import { effectsOf, ensureItemRow, writeItemRow } from "../src/data/item/index.t
 import { endRun, insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
 import { enqueue, installEffectWriters } from "../src/effects/outbox.ts";
 import { coreWriters } from "../src/effects/writers.ts";
+import { replyRef } from "../src/discord/request-v2.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { effectsStep, taskStep } from "../src/runner/core-steps.ts";
@@ -103,6 +104,23 @@ test("a run whose end was written but whose event was lost still ends its task",
     await taskStep(db, START, {}, { taskId: task.id });
     assert.notEqual((await loadTask(db, task.id))?.state, "running");
   } finally {
+    await t.close();
+  }
+});
+
+test("a Discord-sent reply effect reaches the Discord writer through installEffectWriters", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const sent: { channel: string; body: any }[] = [];
+    installEffectWriters(coreWriters({ discord: () => ({ createMessage: async (channel: string, body: any) => { sent.push({ channel, body }); return { id: "1" } as never; } }) }));
+    await enqueue(db, [{ item, as: null, key: "reply:d1", kind: "reply", via: "discord", ref: replyRef({ guildId: "11", channelId: "22", messageId: "33" }), body: "Answer." }], START);
+    await effectsStep(db, START);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]!.channel, "22");
+    assert.deepEqual((await effectsOf(db, item)).filter((e) => e.effect.key === "reply:d1").map((e) => e.state), ["done"]);
+  } finally {
+    installEffectWriters({});
     await t.close();
   }
 });

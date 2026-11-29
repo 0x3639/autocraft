@@ -21,11 +21,15 @@ import type { WaitingRun } from "../data/merge/types.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { slugOf } from "../owners.ts";
+import { envVar } from "../env.ts";
+import { readTokenFile } from "../discord/keys.ts";
+import { RestClient, type DiscordRest } from "../discord/rest.ts";
+import { discordReplyWriter } from "../discord/reply-v2.ts";
 
 /** The audit login of the core's writes. */
 export const ACTOR = "core";
 
-export type WriterDeps = { exec: Exec; querier: () => Querier };
+export type WriterDeps = { exec: Exec; querier: () => Querier; discord: () => Pick<DiscordRest, "createMessage"> | null };
 
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 
@@ -157,13 +161,16 @@ async function markFiled(db: Db, item: ItemKey, part: number, issue: number): Pr
 
 /**
  * A reply on the surface that asked, beside the item's conversation (the reducer posts the reply there as a comment too).
- * GitHub: a comment. The dashboard and an agent read the item's conversation, which holds it. A Discord reply needs the
- * bot's channel, which an effect does not carry: that write fails with its reason.
+ * GitHub: a comment. The dashboard and an agent read the item's conversation, which holds it. Discord: the answer is posted
+ * in the channel the request named (src/discord/reply-v2.ts) through the bot's REST client; without a bot configured the
+ * write fails with its reason.
  */
 async function reply(db: Db, d: WriterDeps, e: Of<"reply">, row: EffectRow): Promise<unknown> {
   if (e.via === "github") return await comment(db, d, e, e.body, { by: "fixed" }, "core-reply", row);
   if (e.via === "dashboard" || e.via === "agent") return { shown: "in the item's conversation" };
-  throw new Error("a reply on Discord is not sent by the effects step: the effect names no Discord channel");
+  const rest = d.discord();
+  if (!rest) throw new Error("a reply on Discord is not sent: no Discord bot is configured in this process");
+  return await discordReplyWriter(rest)(db, e);
 }
 
 async function askAuthor(db: Db, d: WriterDeps, e: Of<"ask-author">, row: EffectRow): Promise<unknown> {
@@ -183,7 +190,15 @@ async function editComment(db: Db, d: WriterDeps, e: Of<"comment-edit">, row: Ef
  */
 export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   let client: Querier | undefined;
-  const d: WriterDeps = { exec: deps?.exec ?? realExec, querier: deps?.querier ?? (() => (client ??= new Client(1000))) };
+  let rest: RestClient | undefined;
+  const d: WriterDeps = {
+    exec: deps?.exec ?? realExec,
+    querier: deps?.querier ?? (() => (client ??= new Client(1000))),
+    discord: deps?.discord ?? (() => {
+      const file = envVar("DISCORD_TOKEN_FILE");
+      return file ? (rest ??= new RestClient({ token: readTokenFile(file) })) : null;
+    }),
+  };
   return {
     comment: (db, e, row) => comment(db, d, e, e.body, noteOf(e), "core-comment", row),
     "comment-edit": (db, e, row) => editComment(db, d, e, row),
