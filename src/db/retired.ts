@@ -16,7 +16,7 @@ import { pgConnectionString } from "./postgres.ts";
 import { queryDb } from "./query-db.ts";
 import { pgScopeViews, SCOPED_SCHEMA } from "./scoped.ts";
 import { COPIED_SETTINGS } from "./state-copy.ts";
-import { archiveActions, archiveDecisions, SWITCH_KEY, type SwitchReport } from "./switch-over.ts";
+import { archiveActions, archiveDecisions, SWITCH_KEY, type ArchiveReport } from "./switch-over.ts";
 import { DROP_RETIRED, RETIRED_COLUMNS, RETIRED_TABLES } from "./retired-names.ts";
 
 /** Tables keyed by a retired column: the key they get, and the rows that have none go with it. */
@@ -48,7 +48,7 @@ export async function dropRetired(db: Db, o: { force?: boolean; target?: string;
   if (!marker) return [];
   const now = o.now ?? new Date().toISOString();
   const sweep = async (left: Set<string>): Promise<void> => {
-    const r: Pick<SwitchReport, "archived"> = { archived: { answered: 0, withdrawn: 0, actions: 0, withoutItem: 0 } };
+    const r: ArchiveReport = { archived: { answered: 0, withdrawn: 0, actions: 0, withoutItem: 0 } };
     // `decisions` goes last, so while it is there nothing it explains is lost.
     if (left.has("decisions") && left.has("actions")) await archiveActions(db, r);
     if (left.has("decisions")) await archiveDecisions(db, r, now, true);

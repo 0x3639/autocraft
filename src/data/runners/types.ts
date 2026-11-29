@@ -64,10 +64,13 @@ export type RunnerRow = {
 };
 /** Rows of the workflow module's started-work load: live workflows and the PR each implement workflow works on. */
 export type StartedWork = {
-  /** `taken_by`: the lowercase logins whose Task Runners were taken onto the workflow (src/data/workflow/item-runners.ts). */
-  live: { repo: string; number: number; entry: string; state: string; started_by: string; approved_by: string | null; taken_by?: string[] }[];
+  /**
+   * Items with started work (src/data/control/started.ts loadStartedWork): the goal and state of their item core row. `taken_by`: the
+   * lowercase logins whose Task Runners took the work, which the item core does not record (always empty from it).
+   */
+  live: { repo: string; number: number; goal: string; state: string; started_by: string; approved_by: string | null; taken_by?: string[] }[];
   prs: { repo: string; prNumber: number; started_by: string; approved_by: string | null; taken_by?: string[] }[];
-  /** Merged PRs whose workflow ended done through the merge lately: only their post-merge review calls are its work (src/remote/started.ts). */
+  /** Merged PRs whose post-merge review calls are their people's work (src/remote/started.ts); the item core reviews after a merge as a task, so none from it. */
   merged: { repo: string; prNumber: number; started_by: string; approved_by: string | null }[];
   /** Repos approved for Fix red main and who approved each: the main-fix step's calls in the repo are that person's work (src/remote/started.ts). */
   mainfix: { repo: string; by: string }[];

@@ -4,10 +4,7 @@ import type { Db, Param } from "../../db/index.ts";
 import type { DB } from "../../db/types.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import * as control from "../control/index.ts";
-import * as mirror from "../mirror/index.ts";
-import * as workflow from "../workflow/index.ts";
-import type { DueHeld, HeldInput, HeldPatch, HeldRow, HeldState, NewHeld, RefKey } from "./types.ts";
+import type { HeldPatch, HeldRow, HeldState, NewHeld, RefKey } from "./types.ts";
 
 /** `held_followups` as the module reads and writes it: bound to a workflow and its merge approval (`workflow_id`, `approved_at`) instead of a decision. */
 type HeldTable = Omit<DB["held_followups"], "id" | "state" | "attempts"> & { id: number; state: string; attempts: number; workflow_id: number | null; approved_at: string | null };
@@ -40,33 +37,6 @@ export async function loadHeld(db: Db, refs: RefKey[]): Promise<Map<RefKey, Held
   for (const r of await queryDb(db).all(selectHeld(db).where(kx.refIn(db, "h", refs)).orderBy("h.id"))) {
     const row = heldOf(r), k = `${row.repo}#${row.number}`;
     (out.get(k) ?? out.set(k, []).get(k)!).push(row);
-  }
-  return out;
-}
-
-/**
- * The open rows (`held`, `filing`; of the PRs of `repo` when given), oldest first, each with what the verdict needs: the PR's state and merge time,
- * how the merge path it was bound to ended (`workflow.loadPathEnds`, for rows with a workflow), and for rows in `filing` the audit row of the create.
- * 4 statements in two waves, whatever the number of rows; the verdict itself is pure code.
- */
-export async function loadDueHeld(db: Db, o: { repo?: string; now: Date }): Promise<DueHeld> {
-  const q = queryDb(db);
-  const rows = (await q.all(selectHeld(db).where("h.state", "in", ["held", "filing"]).$if(!!o.repo, (b) => b.where("h.repo", "=", o.repo!)).orderBy("h.id"))).map(heldOf);
-  const out: DueHeld = { rows: [], byRepo: new Map() };
-  if (!rows.length) return out;
-  const refs = [...new Set(rows.map((r) => `${r.repo}#${r.number}`))].map((k) => ({ repo: k.slice(0, k.lastIndexOf("#")), number: Number(k.slice(k.lastIndexOf("#") + 1)) }));
-  const bound = rows.filter((r) => r.workflow_id !== null && r.approved_at !== null).map((r) => ({ workflowId: r.workflow_id!, approvedAt: r.approved_at! }));
-  const filing = rows.filter((r) => r.state === "filing").map((r) => ({ id: r.id, since: r.updated_at }));
-  const [items, ends, audits] = await db.together(() => Promise.all([
-    mirror.loadItems(db, refs, "card"),
-    bound.length ? workflow.loadPathEnds(db, bound) : Promise.resolve(new Map<number, "merged" | "closed" | "stopped" | null>()),
-    filing.length ? control.loadHeldIssueAudits(db, filing) : Promise.resolve(new Map<number, { issue: { number: number; url: string } | null }>()),
-  ]));
-  for (const r of rows) {
-    const it = items.get(`${r.repo}#${r.number}`);
-    const input: HeldInput = { ...r, item: it ? { state: it.state, merged_at: it.merged_at } : null, path: r.workflow_id === null ? null : ends.get(r.workflow_id) ?? null, filingAudit: audits.get(r.id) ?? null };
-    out.rows.push(input);
-    (out.byRepo.get(r.repo) ?? out.byRepo.set(r.repo, []).get(r.repo)!).push(input);
   }
   return out;
 }

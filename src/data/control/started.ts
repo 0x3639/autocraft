@@ -59,6 +59,28 @@ export async function loadStartedRefs(db: Db, o: { repos?: readonly string[]; pe
   return out;
 }
 
+/** One person's started work as the Task Runner routing reads it: `goal` and `state` of the item core's row. */
+export type StartedRow = { repo: string; number: number; goal: string; state: string; startedBy: string; approvedBy: string | null };
+
+/**
+ * The Task Runner routing's started work (src/remote/started.ts): every row with started work (`live`), and the implementation PRs of
+ * started issues (`prs`, under the issue's people). A row's starter is its approver when no starter is kept. 1 statement.
+ */
+export async function loadStartedWork(db: Db): Promise<{ live: StartedRow[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }> {
+  const q = queryDb(db);
+  const rows = await q.all((q.k as any).selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.kind", "s.goal", "s.state", "s.pr_number", "s.started_by", "s.approved_by"])
+    .where("s.goal", "is not", null).where("s.state", "not in", [...TERMINAL_STATES])
+    .where((eb: any) => eb.or([eb("s.started_by", "is not", null), eb("s.approved_by", "is not", null)])).orderBy("s.repo").orderBy("s.number"), { label: "control.loadStartedWork" }) as
+    { repo: string; number: number; kind: string; goal: string; state: string; pr_number: number | null; started_by: string | null; approved_by: string | null }[];
+  const live: StartedRow[] = [], prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] = [];
+  for (const r of rows) {
+    const startedBy = (r.started_by ?? r.approved_by)!;
+    live.push({ repo: r.repo, number: Number(r.number), goal: r.goal, state: r.state, startedBy, approvedBy: r.approved_by });
+    if (r.kind === "issue" && r.pr_number !== null) prs.push({ repo: r.repo, pr: Number(r.pr_number), startedBy, approvedBy: r.approved_by });
+  }
+  return { live, prs };
+}
+
 /** The refs of `keys` that are in scope (`inScopeExpr`), whatever their kind or state. 1 statement. */
 export async function loadInScope(db: Db, keys: KeySource): Promise<Set<string>> {
   if (Array.isArray(keys) && keys.length === 0) return new Set();

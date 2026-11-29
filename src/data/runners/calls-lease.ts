@@ -48,9 +48,9 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
         .where((eb) => eb.or([eb("picked_by", "is", null), eb("picked_by", "=", login), pickLapsedExpr(db, eb, now)]))
         // The runner whose model declined the call does not take it again (another process's queue cache may still offer it).
         .where((eb) => eb.or([eb("refused_token", "is", null), eb("refused_token", "!=", caller.tokenId)]))
-        // Only the user a call is bound to takes it, or for an item workflow's bound work a person who took it while that user's runners cannot (boundTakeAllows).
+        // Only the user a call is bound to takes it, or a follow-up of an item's bound work the session's Task Runner holds (boundTakeAllows).
         // A Manual only caller takes only follow-ups, its own picks, bound calls it may take and calls for work it started or approved.
-        .where((eb) => eb.or([eb("for_login", "is", null), eb("for_login", "=", login), boundTakeAllows(db, eb, login, { now, tierTokens: req.tierTokens ?? [] })]))
+        .where((eb) => eb.or([eb("for_login", "is", null), eb("for_login", "=", login), boundTakeAllows(db, eb, login)]))
         // A call whose items all merged or closed meanwhile is no one's work any more (sync withdraws it).
         .where((eb) => eb.not(itemsGoneExpr(eb, "remote_calls.id", { promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login", step: "remote_calls.step" })))
         .where((eb) => (req.started ? startedWorkAllows(db, eb, login, "remote_calls.id", { stepRef: "remote_calls.step", repoRef: "remote_calls.repo", now, tierTokens: req.tierTokens ?? [] })

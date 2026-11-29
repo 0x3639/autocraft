@@ -1,11 +1,11 @@
 // The removal of the retired tables, columns and settings rows (off in this release): on a database an older release wrote and
-// the switch moved, it archives what is left, drops everything and leaves a database that works.
+// the switch to the maintainer workflow marked, it archives what is left, drops everything and leaves a database that works.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { dropRetired } from "../src/db/retired.ts";
 import { DROP_RETIRED, RETIRED_COLUMNS, RETIRED_TABLES } from "../src/db/retired-names.ts";
-import { switchOver } from "../src/db/switch-over.ts";
+import { SWITCH_KEY } from "../src/db/switch-over.ts";
 import { TEST_PG_URL } from "./test-db.ts";
 
 const columns = async (db: Db, table: string): Promise<string[]> => (await db.prepare(db.dialect === "postgres"
@@ -33,7 +33,7 @@ test("the removal is off in this release, and drops everything retired once it i
 
   assert.deepEqual(await dropRetired(db, { target }), [], "off");
   assert.deepEqual(await dropRetired(db, { target, force: true }), [], "not before the switch");
-  await switchOver(db);
+  await db.prepare("INSERT INTO main.settings (key, value) VALUES (?, ?)").run(SWITCH_KEY, JSON.stringify({ at: "a", heartbeat: "h" }));
   // An answer an older dashboard stored after the switch.
   await db.prepare("INSERT INTO main.decisions (id, kind, repo, number, question, options, asked_at, answer, answered_at) VALUES ('e', 'merge', 'photocraft', 1, 'Late?', '[]', 'a', 'take', 'b')").run();
   const dropped = new Set(await dropRetired(db, { target, force: true }));
@@ -61,6 +61,6 @@ test("the removal is off in this release, and drops everything retired once it i
   await db.prepare("INSERT INTO main.mcp_tokens (login, token_hash, label, created_at, expires_at) VALUES ('a', 'h', 'l', 'x', 'y')").run();
 
   assert.deepEqual(await dropRetired(db, { target, force: true }), [], "nothing is left");
-  assert.equal(await switchOver(db), null, "the switch stays done");
+  assert.deepEqual(JSON.parse((await db.prepare("SELECT value FROM main.settings WHERE key = ?").get(SWITCH_KEY))!.value as string), { at: "a", heartbeat: null }, "the switch stays done");
   await db.close();
 });

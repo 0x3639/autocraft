@@ -3,7 +3,6 @@
 // Reads the stored priority, the settled classification and the changed lines; calls no model. The rank step
 // writes the item_rank row of an open item in a tracked repo only when it is new or its score or breakdown changed
 // (computed_at is the time the score last changed) and removes the rows of the others.
-import { BULK_ROWS, bulkWrites } from "../core/plan-changes.ts";
 import { currentRunReady, loadRankInputs, loadRanks, saveRanks, type RankPut } from "../data/triage/index.ts";
 import { rankOf, sizeOfLines, type RankBreakdown, type RankInput, type Size } from "./score.ts";
 import type { Db } from "../db/index.ts";
@@ -32,9 +31,7 @@ export async function runRank(db: Db, nowMs: number = Date.now()): Promise<{ ite
     puts.push({ repo: r.repo, number: r.number, score, breakdown, computedAt: at });
   }
   const dels = [...old.keys()].filter((k) => !keep.has(k)).map((k) => { const i = k.lastIndexOf("#"); return { repo: k.slice(0, i), number: Number(k.slice(i + 1)) }; });
-  // Many changed rows (a first ranking, a new formula): one full-pass mark instead of a log row per item.
-  const write = () => saveRanks(db, puts, dels);
-  if (puts.length + dels.length >= BULK_ROWS) await bulkWrites(db, "rank", write); else await write();
+  await saveRanks(db, puts, dels);
   return { items: items.length, changed: puts.length, removed: dels.length };
 }
 

@@ -7,9 +7,11 @@
 // (src/db/pg-triggers.ts); a database at the current stamp is not migrated. `chatBackfill` runs it on an open database of either engine.
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { commentDatabaseId } from "../data/conversations/statements.ts";
-import { CHAT_AUTHOR, conversationTitle, parsedText, recommendedMessage } from "../workflow/chat.ts";
-import { ASKING_STATES, RULE_STARTER, type Parsed, type PlanPart, type Recommendation } from "../workflow/types.ts";
-import { ENTRY_LABEL } from "../commands/vocab.ts";
+import { describe } from "../commands/parse.ts";
+import type { Parsed } from "../commands/parsed.ts";
+import { ENTRY_LABEL, weightWord } from "../commands/vocab.ts";
+import { t, tk } from "../i18n/index.ts";
+import { AUTO_RULE } from "../item/contract.ts";
 import type { Db } from "./index.ts";
 import type { PgClient } from "./pg-triggers.ts";
 import { queryDb } from "./query-db.ts";
@@ -22,6 +24,37 @@ const PAGE = 500;
 const SURFACES = ["dashboard", "discord", "agent", "cli"];
 /** The workflow events a person's command writes. */
 const PERSON_KINDS = ["started", "approved", "answered", "ambiguous", "stopped", "resumed", "weighted", "closed", "backlog"];
+
+// The maintainer workflow's rows as it stored them (item_workflows, workflow_events), read here and nowhere else.
+
+/** The author and surface of AutoCraft's own messages. */
+const CHAT_AUTHOR = "autocraft";
+/** The title of a conversation of an item that never had a workflow. */
+const UNTITLED = tk("Conversation");
+/** Workflow states in which the recommendation was open. */
+const ASKING_STATES = ["recommending", "blocked"];
+/** A workflow's recommendation: `stop` is why the automatic merge rule stopped, on a row it started. */
+type Recommendation = { text: string; stop?: string };
+
+/** The canonical words of a parsed command (`fix 1, merge`, `yes, urgent`); `fallback` when there is no parse. */
+function parsedText(p: Parsed | null, fallback: string): string {
+  if (!p) return fallback;
+  const refs = (items: readonly { repo: string; number: number }[] | undefined): string => (items?.length ? `: ${items.map((i) => `${i.repo}#${i.number}`).join(" ")}` : "");
+  switch (p.kind) {
+    case "yes": return `${["yes", weightWord(p.weight)].filter(Boolean).join(", ")}${refs(p.items)}`;
+    case "commands": { const text = describe(p.parts, p.items); return p.yes ? `yes, ${text}` : text || fallback; }
+    case "ambiguous": return p.understood || p.rest || fallback;
+  }
+}
+
+/** The recommended message of a workflow: its sentence, or for a row only the automatic merge rule started (it asked nobody) why it stopped. */
+function recommendedMessage(w: { id: number; startedBy: string; approvedBy: string | null; plan: unknown[] }, rec: Recommendation): { body: string; payload: Record<string, unknown> } {
+  const asked: string[] = [];
+  for (const l of [w.startedBy, w.approvedBy]) if (l && l !== AUTO_RULE && !asked.some((o) => o.toLowerCase() === l.toLowerCase())) asked.push(l);
+  const rule = asked.length === 0;
+  const body = rule && rec.stop ? t("Stopped: {reason}. AutoCraft would: {recommendation}", { reason: rec.stop, recommendation: rec.text }) : rec.text;
+  return { body, payload: { workflowId: w.id, rec, parts: w.plan, asked, ...(rule ? { rule: true } : {}) } };
+}
 
 type Row = Record<string, unknown>;
 type Query = { sql: string; args: SQLInputValue[] };
@@ -72,7 +105,7 @@ function* steps(m: string): Steps {
   const title = `CASE w.entry ${Object.entries(ENTRY_LABEL).map(([k, v]) => `WHEN ${lit(k)} THEN ${lit(v)}`).join(" ")} END`;
   yield {
     sql: `INSERT INTO ${m}chat_conversations (repo, number, is_main, title, created_at, created_by)
-      SELECT x.repo, x.number, 1, COALESCE((SELECT ${title} FROM ${m}item_workflows w WHERE w.repo = x.repo AND w.number = x.number ORDER BY w.id LIMIT 1), ${lit(conversationTitle(null))}),
+      SELECT x.repo, x.number, 1, COALESCE((SELECT ${title} FROM ${m}item_workflows w WHERE w.repo = x.repo AND w.number = x.number ORDER BY w.id LIMIT 1), ${lit(UNTITLED)}),
         MIN(x.at), ${lit(CHAT_AUTHOR)}
       FROM (SELECT repo, number, started_at AS at FROM ${m}item_workflows
         UNION ALL SELECT repo, number, at FROM ${m}conversation_turns
@@ -127,7 +160,7 @@ function* steps(m: string): Steps {
   }
   // One command can write several events at one moment: the first stands for it.
   yield* paged(m, `SELECT x.id AS cursor, x.login, x.via, x.kind, x.parsed, x.at, c.id AS conv FROM ${m}workflow_events x ${MAIN(m)}
-      WHERE x.via IN ${list(SURFACES)} AND x.kind IN ${list(PERSON_KINDS)} AND x.login <> ${lit(RULE_STARTER)}
+      WHERE x.via IN ${list(SURFACES)} AND x.kind IN ${list(PERSON_KINDS)} AND x.login <> ${lit(AUTO_RULE)}
         AND NOT EXISTS (SELECT 1 FROM ${m}workflow_events o WHERE o.repo = x.repo AND o.number = x.number AND o.id < x.id AND o.login = x.login AND o.via = x.via AND o.at = x.at
           AND o.kind IN ${list(PERSON_KINDS)})
         AND NOT EXISTS (SELECT 1 FROM ${m}chat_messages h WHERE h.workflow_event_id = x.id) AND x.id > ? ORDER BY x.id LIMIT ${PAGE}`,
@@ -140,7 +173,7 @@ function* steps(m: string): Steps {
     (rows) => rows.flatMap((r) => {
       const rec = json<Recommendation | null>(r.rec, null);
       if (!rec) return [];
-      const msg = recommendedMessage({ id: Number(r.cursor), startedBy: String(r.started_by), approvedBy: str(r.approved_by), plan: json<PlanPart[]>(r.plan, []) }, rec);
+      const msg = recommendedMessage({ id: Number(r.cursor), startedBy: String(r.started_by), approvedBy: str(r.approved_by), plan: json<unknown[]>(r.plan, []) }, rec);
       return [{ ...said(r.conv, CHAT_AUTHOR, "autocraft", msg.body, r.rec_at ?? r.updated_at), kind: "recommended", payload: JSON.stringify(msg.payload), workflow_id: Number(r.cursor) }];
     }));
 }

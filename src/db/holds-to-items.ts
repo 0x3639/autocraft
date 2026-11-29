@@ -1,4 +1,4 @@
-// Every merge hold (`merge_holds`) of an open pull request becomes a held item, as the command `hold` leaves one (src/workflow/apply.ts):
+// Every merge hold (`merge_holds`) of an open pull request becomes a held item, as the command `hold` leaves one, in the maintainer workflow's form:
 // its live workflow, or the one of the issue it implements, is held with what a resume goes back to; a pull request nobody started gets
 // a held row. One that a person already took out of the pipeline stays as it is. The converted rows go; the table stays for a release before
 // this (src/db/retired-names.ts), which may write more of them (a rollout's old pods, a rollback): whatever rows there are get converted.
@@ -6,7 +6,6 @@
 // Runs on SQLite with the value migrations of connect() (src/db.ts), on Postgres inside migratePg's transaction (src/db/pg-triggers.ts), and
 // on both when the runner starts to lead (src/runner/index.ts): a database at the current stamp is not migrated.
 import type { DatabaseSync } from "node:sqlite";
-import type { HeldWork } from "../workflow/types.ts";
 import type { Db } from "./index.ts";
 import type { PgClient } from "./pg-triggers.ts";
 import { queryDb } from "./query-db.ts";
@@ -15,6 +14,8 @@ import { queryDb } from "./query-db.ts";
 export const HOLDS_TO_ITEMS_VERSION = 1;
 
 const LIVE = "('running', 'waiting', 'blocked', 'recommending')";
+/** What a held workflow goes back to on a resume, as `item_workflows.blocker_params.held` stores it: the open question and its blocker. */
+type HeldWork = { unstarted?: true; rec?: unknown; blocker?: string; params?: unknown };
 type HoldRow = {
   repo: string; number: number | string; held_by: string; held_at: string; item: number | string | null; head: string | null;
   id: number | string | null; state: string | null; rec: string | null; blocker: string | null; blocker_params: string | null; last: string | null;
@@ -47,7 +48,7 @@ function json(text: string | null): unknown {
   }
 }
 
-/** The held work of a live row, as holdPatch (src/workflow/apply.ts) makes it. */
+/** The held work of a live row, in the form the hold command of the maintainer workflow wrote. */
 function heldWork(r: HoldRow): HeldWork {
   const rec = r.state === "recommending" || r.state === "blocked" ? json(r.rec) : null;
   if (!rec) return {};
