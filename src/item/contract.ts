@@ -381,6 +381,8 @@ export type ReviewFacts = {
   recommendation: Recommendation | null;
   /** The accepted head is our push the mirror has not seen yet: reached from the mirror's head by our own pushes alone (next() waits github "mirror"). */
   aheadOfMirror?: boolean;
+  /** Our push someone removed: the mirror read the PR after our push of the accepted head was done and its head is still under it (an author force-pushing an older branch). That push; next() check 8 reviews the head as the author's move. */
+  ownPushUndone?: string | null;
 };
 
 /**
