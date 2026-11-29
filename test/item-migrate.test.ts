@@ -46,7 +46,7 @@ async function seed(db: Db): Promise<void> {
   };
   const part = { n: 1, title: "Null check", source: "review", major: true, state: "planned" };
 
-  for (const n of [1, 2, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 17, 18, 19]) await item(APP, n, "pr");
+  for (const n of [1, 2, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 17, 18, 19, 21]) await item(APP, n, "pr");
   for (const n of [10, 11, 16]) await item(APP, n, "issue");
   await item(APP, 20, "pr", "CLOSED");
   await item(LIB, 3, "pr");
@@ -73,6 +73,8 @@ async function seed(db: Db): Promise<void> {
   await status(APP, 17, "running", false);
   // 18: the automatic rule stopped for a person.
   await wf(18, { state: "recommending", startedBy: AUTO_RULE, startedVia: "cli", rec: { text: "Unsure: merge?", merges: true } });
+  // 21: the bulk CLI start, recorded under the rule's name.
+  await wf(21, { state: "recommending", entry: "review", startedBy: AUTO_RULE, startedVia: "cli", startedAt: "2026-11-28T01:00:00.000Z", rec: { text: "Merge." } });
   // 19: approved, and the old core reviewed its head cleanly since.
   await wf(19, { state: "running", approved: true });
   await run("INSERT INTO opus_reviews (repo, number, head_oid, at, mode, verdict) VALUES (?, 19, 'h19', ?, 'full', 'take')", APP, "2026-11-28T22:00:00.000Z");
@@ -113,7 +115,7 @@ test("core migrate maps every row of the 10.4 table through next(), once, and th
     assert.equal(((await db.prepare("SELECT state FROM fix_sessions").get()) as { state: string }).state, "ended");
 
     // Open items of tracked repos only, each with one row.
-    assert.equal(await countOf(db, "item_state"), 19);
+    assert.equal(await countOf(db, "item_state"), 20);
     assert.equal(await stateOf(db, 20), null);
 
     const live: readonly State[] = ["working", "waiting"];
@@ -133,7 +135,8 @@ test("core migrate maps every row of the 10.4 table through next(), once, and th
     // A person's recommendation, and the session's question of an implementation: asking.
     for (const k of [8, 11]) assert.equal((await stateOf(db, k))?.state, "asking", `#${k}`);
     // The bulk CLI start: idle. A stuck implementation: derived again.
-    assert.equal((await stateOf(db, 9))?.state, "idle");
+    for (const k of [9, 21]) assert.equal((await stateOf(db, k))?.state, "idle", `#${k}`);
+    assert.equal((await stateOf(db, 18))?.state, "asking");
     assert.equal((await stateOf(db, 10))?.goal, "implement");
     assert.notEqual((await stateOf(db, 10))?.state, "asking");
     assert.equal((await stateOf(db, 12))?.state, "waiting");

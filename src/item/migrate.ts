@@ -158,7 +158,10 @@ function baseRow(o: OldItem, w: OldWorkflow, goal: { goal: Goal | null; fullRevi
 
 const NONE: Intent["row"] = { goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, weight: WEIGHT_DEFAULT, parts: [], authorAsk: null, parked: null, prNumber: null };
 
-const inBulkStart = (w: OldWorkflow): boolean => w.startedVia === BULK_START.via && w.startedAt >= BULK_START.from && w.startedAt < BULK_START.to && !w.approvedBy;
+// The bulk start recorded its rows under the automatic rule's name (started_by), via cli, entry review, never approved, on
+// days 11-26 to 11-28; a person's start from the CLI counts only inside BULK_START's window. A real rule stop has entry merge.
+const inBulkStart = (w: OldWorkflow): boolean => w.startedVia === BULK_START.via && !w.approvedBy
+  && (w.startedBy === RULE_STARTER ? w.entry === "review" : w.startedAt >= BULK_START.from && w.startedAt < BULK_START.to);
 
 /** The open question a recommending row keeps, as an ask. */
 function recommendationAsk(o: OldItem, w: OldWorkflow, kind: "recommendation" | "decision", recommendation: Command[]): Ask {
@@ -207,6 +210,7 @@ export function intentOf(o: OldItem): Intent | null {
         if (w.rec.answer || !w.rec.question) return make("recommending, implement stuck", baseRow(o, w, goalOf(w)));
         return make("recommending, implement asked", baseRow(o, w, goalOf(w)), recommendationAsk(o, w, "decision", [{ word: "implement", thenMerge: approved }]));
       }
+      if (inBulkStart(w)) return make("recommending, bulk CLI start", NONE);
       if (w.startedBy === RULE_STARTER) {
         // The automatic rule stopped for a person's judgement (an unsure review): a person's answer decides the merge, so the
         // rule's approval is not copied. Goal review keeps the recommendation; an author push withdraws it and the review goes on.
@@ -215,7 +219,6 @@ export function intentOf(o: OldItem): Intent | null {
       }
       // An approved item asks only at a hard blocker: next() derives what is due.
       if (approved) return make("recommending, approved", baseRow(o, w, goalOf(w)));
-      if (inBulkStart(w)) return make("recommending, bulk CLI start", NONE);
       return make("recommending", baseRow(o, w, { goal: "review", fullReview: false }), recommendationAsk(o, w, "recommendation", commandsOfRec(w.rec, o.item)));
     }
   }
