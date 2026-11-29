@@ -739,6 +739,25 @@ export async function ghClosePr(w: Writer, g: Grant, exec: Exec, o: { repo: stri
     ["pr", "close", String(o.number), "--repo", `${slugOf(o.repo)}`, "--comment", comment], undefined, onceKey(comment));
 }
 
+/**
+ * Deletes one of the pipeline's own branches (`autocraft/…`) of `remote`: the base repository on the app identity, else the
+ * pipeline account's fork. A branch that is gone already counts as deleted.
+ */
+export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; remote: string; branch: string }, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo);
+  if (!/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote)) throw new Error("the branch's repository is not owner/name");
+  exec = await laneExec(w, g, exec);
+  const gone: ExecResult = { code: 0, stdout: "gone", stderr: "" };
+  return recorded(w, idOf(w, g), "branch-delete", `${o.repo}:${o.branch}`, { ...details, branch: o.branch, remote: o.remote },
+    async () => {
+      const r = await exec("gh", ["api", "-X", "DELETE", `repos/${o.remote}/git/refs/heads/${o.branch}`]);
+      return r.code !== 0 && /HTTP 404|HTTP 422|Reference does not exist/i.test(`${r.stderr} ${r.stdout}`) ? gone : r;
+    },
+    (r) => (r.stdout === "gone" ? { gone: true } : {}),
+    (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`));
+}
+
 /** Creates the pipeline account's fork of `repo` when it has none. */
 export async function ghFork(w: Writer, g: GuardedRepo, exec: Exec, repo: string, details: Details = {}): Promise<ExecResult> {
   covers(g, repo);

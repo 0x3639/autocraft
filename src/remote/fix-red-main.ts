@@ -1,6 +1,6 @@
 // Each user's "Fix red main" opt-in for their Task Runners (runners user settings, `fix_red_main` and `fix_red_main_repos`): the runners
 // take the main-fix step's calls (src/mainfix) on the chosen repos, or on every repo when none is chosen, also under Manual only and
-// whatever their My repos and tasks, and nothing else through it. A repo still needs Fix red main approved (src/mainfix/approval.ts),
+// whatever their My repos and tasks, and nothing else through it. A repo still needs Fix red main approved (src/data/control/mainfix-approval.ts),
 // and the user write permission there. The approver's runners take the repo's calls first; an opted-in runner takes them while none of
 // the approver's is ready with room (started.ts approvedFix; the lease's side is fixRedMainAllows in src/data/runners/cross.ts). The
 // approver counts as opted in on the repos they approved. No row means off.

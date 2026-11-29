@@ -26,7 +26,7 @@ import { takerTest } from "../src/remote/takers.ts";
 import { insertWorkflow, updateWorkflow } from "../src/workflow/store.ts";
 import { releaseItemRunner, takeItemRunner } from "../src/data/workflow/index.ts";
 import { STARTED_HOLD_MS } from "../src/remote/started.ts";
-import { setMainFixApproval } from "../src/mainfix/approval.ts";
+import { setMainFixApproval } from "../src/data/control/index.ts";
 import { allocation, poolRoom, repoBatches } from "../src/agents/call.ts";
 import { pool } from "../src/classify/run.ts";
 import { SCRATCH } from "./scratch.ts";
