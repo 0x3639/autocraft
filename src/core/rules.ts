@@ -172,6 +172,7 @@ export function conflictNote(bucket: string, base: string): string | null {
     case "retry": return `conflict: merging ${base} again`;
     case "permission": return "conflict: the push waits for the Workflows permission";
     case "infra": return "conflict: held on the infrastructure";
+    case "infra-stop": return "conflict: stopped, the infrastructure kept failing";
     default: return null;
   }
 }
@@ -218,18 +219,33 @@ export const PATCH_RETRY_MAX = PATCH_RETRY_DELAYS_MS.length;
 export const PATCH_RETRY_SPAN_MS = 2 * 60 * 60_000;
 /** The row state of such a failure. */
 export const RETRY_STATE = "retry";
+/** The infrastructure layer a failure is proven to come from (src/fixup/push-error.ts infraOf): a workspace's pod or exec, or GitHub, the network or a model call nobody took. */
+export type InfraKind = "workspace" | "service";
 /**
  * The reason prefix of the `retry` row a fix-up, conflict merge or CI fix records when its retries at a head are spent and the failure
- * is the infrastructure's (a workspace, a Task Runner call that ended without a reply, GitHub or the network): no try, and no person is
- * asked; the step runs once more when a workspace gets ready (src/build/workspace-launch.ts supersedes the row) or INFRA_HOLD_MS after
- * the row, whichever comes first.
+ * is the infrastructure's: no try, and no person is asked. The step runs once more INFRA_HOLD_MS after the row, or, for a workspace
+ * failure (`(workspace)`), when a workspace of the repo gets ready at least INFRA_RELEASE_MIN_MS after it (src/build/workspace-launch.ts
+ * releases the row). The released row keeps its reason, in state RELEASED_STATE.
  */
 export const INFRA_HOLD = "the infrastructure failed";
-/** The failure backoff of such a hold: the step runs again this long after it, also when no workspace got ready meanwhile. */
 export const INFRA_HOLD_MS = 60 * 60_000;
-/** The text of such a row's reason: the hold, how many times the step was tried, and the last failure. */
-export const infraHoldReason = (spent: string, last: string): string => `${INFRA_HOLD} (${spent}; last: ${last})`;
-export const infraHeld = (reason: string | null | undefined): boolean => !!reason?.startsWith(INFRA_HOLD);
+export const INFRA_RELEASE_MIN_MS = 5 * 60_000;
+/** The reason of such a row: the layer, how many times the step was tried, and the last failure. */
+export const infraHoldReason = (kind: InfraKind, spent: string, last: string): string => `${INFRA_HOLD} (${kind}): ${spent}; last: ${last}`;
+export const WORKSPACE_HOLD = `${INFRA_HOLD} (workspace)`;
+export const infraHeld = (reason: string | null | undefined): boolean => !!reason?.startsWith(`${INFRA_HOLD} (`);
+/**
+ * Past INFRA_HOLD_CYCLES holds at a head, or INFRA_STOP_MS after its first retry, the next infrastructure failure there stops the step
+ * with a `retry` row of reason INFRA_STOP: named in the item's status and the health checks, asking no maintainer. It is released once
+ * on each runner start (a deploy) and by a person's go-on command; a new head starts anew.
+ */
+export const INFRA_HOLD_CYCLES = 6;
+export const INFRA_STOP_MS = 24 * 3600_000;
+export const INFRA_STOP = `${INFRA_HOLD} for`;
+export const infraStopReason = (hours: number, last: string): string => `${INFRA_STOP} ${hours} h at this head (${last})`;
+export const infraStopped = (reason: string | null | undefined): boolean => !!reason?.startsWith(`${INFRA_STOP} `);
+/** The state a released hold or stop row takes: no try, and the retry series at its head goes on through it. */
+export const RELEASED_STATE = "released";
 
 /** When the next try after the `n`th (1-based) of a series is due: `delays` in turn, then the last one again for every further try. */
 export const repeatAfter = (lastMs: number, n: number, delays: readonly number[]): number => lastMs + delays[Math.min(Math.max(n, 1), delays.length) - 1]!;

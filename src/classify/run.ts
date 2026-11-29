@@ -349,7 +349,7 @@ export type AskOptions = {
   /** User-local mode: the call failed because the model's safety filter declined it, after its retry elsewhere (src/remote/calls.ts); the ask returns null. */
   onRefused?: (error: string) => void;
   /** Called with the error of each remote call that failed (src/data/jobs lostCallError tells a lost one). */
-  onFailed?: (error: string) => void;
+  onFailed?: (error: string, spent: boolean) => void;
   /** User-local mode, for a prompt with a sandbox: the call works in this workspace instead of a checkout (WorkspaceAsk). */
   workspace?: WorkspaceAsk;
 };
@@ -569,7 +569,7 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
       if (o.state === "failed") {
         if (o.runId !== null) await finishRun(db, o.runId, { state: "failed", ...(o.tokens && { tokens: o.tokens }), error: scrubError(o.error), summary: "failed" });
         if (o.error.startsWith(REFUSED_PREFIX)) opts.onRefused?.(o.error);
-        opts.onFailed?.(o.error);
+        opts.onFailed?.(o.error, !!o.tokens && o.tokens.input + o.tokens.output + o.tokens.cacheRead + o.tokens.cacheWrite > 0);
         return "failed";
       }
       const { usage, all: tokens } = remoteUsage(o, model);

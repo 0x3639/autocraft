@@ -66,7 +66,8 @@ export type WorkspaceWait = {
   stuck?: true;
 };
 /** The session's workspace failed to start FIX_START_FAILURES times at the commit: the step fails. */
-export type WorkspaceFailed = { kind: "failed"; reason: string };
+/** `cluster`: the pod could not be created or started (a cluster failure), not a seeding failure that the commit causes. */
+export type WorkspaceFailed = { kind: "failed"; reason: string; cluster: boolean };
 /**
  * created: a new workspace; kept: the live one, already at the commit, tree as it was (keepTree); resumed: a parked one brought back
  * at the commit with its tree (keepTree); reseeded: a live one moved to the commit, or started anew at it; remade: a new one for one
@@ -155,7 +156,7 @@ export async function ensureWorkspace(session: FixSession, at: string, env: FixW
     if (cur?.state === "failed" && cur.base_sha === at && cur.fail_kind !== "capacity") {
       if (!await updateSession(db, session.id, { workspaceId: null }, now())) throw gone();
       env.log(`fix session ${session.id}: workspace ${cur.id} failed to start, start failure ${failures} at ${short(at)}; the step fails`);
-      return { kind: "failed", reason: `the fix session's workspace failed to start ${failures} times at ${short(at)}${cur.error ? `: ${cur.error}` : ""}` };
+      return { kind: "failed", reason: `the fix session's workspace failed to start ${failures} times at ${short(at)}${cur.error ? `: ${cur.error}` : ""}`, cluster: /^The workspace pod/.test(cur.error ?? "") };
     }
     return { ...pending(`the fix session's workspace failed to start ${failures} times at ${short(at)}; a new one starts on a new head or once a build environment is enabled or edited`), stuck: true };
   };

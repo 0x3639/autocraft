@@ -787,9 +787,11 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
   const gone = { entry: w.entry, startedAt: w.startedAt, since, reviewAskedAt: w.reviewAskedAt };
   const needed = neededReview(gone, pass.moves.get(ref) ?? [], head, pass.reviews.get(ref) ?? []);
   const stored = reviewAt(pass, ref, head);
-  // The question the workflow stood at was made at an earlier head, and the push past it is reviewed: the workflow went on past that
-  // question, so a later one is not the one after the push (ask). A question of this pass still reads the head it stood at.
-  if (w.recHead !== null && w.rec === null && stored && w.recHead !== head && !ownChain(pass, ref, w.recHead, head)) patch.recHead = null;
+  // The question the workflow stood at was made at an earlier head, and the push past it is reviewed (or, at a merge entry, which has no
+  // review, accepted as the head the workflow works on): the workflow went on past that question, so a later one is not the one after
+  // the push (ask). A question of this pass still reads the head it stood at.
+  const actedOn = !!stored || (w.entry === "merge" && (patch.acceptedHead ?? w.acceptedHead) === head);
+  if (w.recHead !== null && w.rec === null && actedOn && w.recHead !== head && !ownChain(pass, ref, w.recHead, head)) patch.recHead = null;
   const review = stored && needed && (needed.from === null || stored.at > needed.from) ? stored : null;
   const read = pass.facts.get(ref);
   // Where a new review failed for good, the question also names what an earlier one of the head asks.

@@ -164,9 +164,9 @@ export function capJson(v: unknown, depth = 0): unknown {
 // ---- exec ----------------------------------------------------------------------
 
 /**
- * A failure of a workspace's infrastructure, not of what runs in it: the workspace or its pod is gone or not running, or the exec
- * connection to the pod failed before the command's exit status (ExecResult.transport). Steps read it as no try of their own work
- * (src/fixup/push-error.ts infraFailure).
+ * A failure of a workspace's infrastructure, not of what runs in it: the workspace or its pod is gone or not running (but not killed by
+ * its own workload, such as out of memory), or the exec connection to the pod failed before the command's exit status
+ * (ExecResult.transport). Steps read it as no try of their own work (src/fixup/push-error.ts infraOf).
  */
 export class WorkspaceInfraError extends BuildError {}
 
@@ -181,9 +181,12 @@ export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ 
   const pods = (await api.listPods(ns, workspaceSelector(id))).filter((p) => !p.metadata.deletionTimestamp);
   const pod = pods.find((p) => p.metadata.name === row.pod);
   if (pods.length !== 1 || !pod || pod.metadata.labels?.["craft.build/workspace"] !== String(id)) {
-    throw new WorkspaceInfraError(409, `workspace ${id}: the pod labelled with its id is not ${row.pod}`);
+    throw new BuildError(409, `workspace ${id}: the pod labelled with its id is not ${row.pod}`);
   }
-  if (pod.status?.phase !== "Running") throw new WorkspaceInfraError(409, `workspace ${id}: its pod is not running`);
+  if (pod.status?.phase !== "Running") {
+    const oom = [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])].some((s) => s.state?.terminated?.reason === "OOMKilled");
+    throw oom ? new BuildError(409, `workspace ${id}: its pod ran out of memory (OOMKilled)`) : new WorkspaceInfraError(409, `workspace ${id}: its pod is not running`);
+  }
   return { ns, pod: row.pod, row };
 }
 

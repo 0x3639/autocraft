@@ -11,6 +11,7 @@
 //
 // Without --apply it is a dry run: local tables only, nothing called or written.
 // The checkout is untrusted data: nothing from it is ever run (see git.ts).
+import { CALL_WAIT_LIMIT, lostCallError } from "../data/jobs/index.ts";
 import { queuedOperatorFix } from "../preapproval/state.ts";
 import { commitIdentity, ownLogins, type CommitIdentity } from "../github/identity.ts";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -25,7 +26,7 @@ import { CLI_BY, type By, type Want } from "../core/gates.ts";
 import { guard, guardClaim, guardRepo, liveOf } from "../core/guard.ts";
 import { ghAskComment, ghComment, ghEditComment, pushBranch, type Note, type Writer } from "../github/write.ts";
 import { loadAuditActions } from "../data/control/index.ts";
-import { finishPatch, loadPatchFacts, recordPushing, retriesSpent, retryPatch, storePatch } from "../data/changes/index.ts";
+import { finishPatch, loadPatchFacts, recordPushing, retryOutcome, retryPatch, storePatch } from "../data/changes/index.ts";
 import { applyLocal, loadItems, loadPrMirror } from "../data/mirror/index.ts";
 import { loadReviewsAt } from "../data/review/index.ts";
 import { dropUnlistedPatches } from "../prepush/drop.ts";
@@ -66,8 +67,8 @@ import { diffFiles, type DiffFile } from "../fixsession/gates.ts";
 import { fixSessionsOn } from "../fixsession/switch.ts";
 import { inCheckWorkspace, workspacePatch } from "../fixsession/check.ts";
 import { endStepPod } from "../fixsession/park.ts";
-import { pushFailure, transientError } from "./push-error.ts";
-import { infraHoldReason, RETRY_STATE } from "../core/rules.ts";
+import { CallNotTaken, diffInfra, infraOf, pushFailure, transientError } from "./push-error.ts";
+import { RETRY_STATE, type InfraKind } from "../core/rules.ts";
 import { defaultSessionDeps, sessionFixup, sessionPatch, storedSessionPatch, type FixSessionDeps } from "./session.ts";
 
 export { MAX_ATTEMPTS, type FixCandidate, type FixSelection } from "./candidates.ts";
@@ -104,12 +105,24 @@ export type FixupDeps = {
   fixSession?: (db: Db) => FixSessionDeps | null;
 };
 
+/**
+ * A model call's text, or null when it gave none; a call that failed before the model spent a token (no Task Runner took it, its lease
+ * was lost) throws CallNotTaken, the infrastructure's failure. One that ran and spent tokens (max turns, a timeout, a refusal) is null.
+ */
+async function replyOf(ask: (onFailed: (error: string, spent: boolean) => void) => Promise<{ text: string } | null>): Promise<string | null> {
+  let notTaken: string | null = null;
+  const r = await ask((error, spent) => { notTaken = !spent && (lostCallError(error) || error === CALL_WAIT_LIMIT) ? error : null; });
+  if (r) return r.text;
+  if (notTaken !== null) throw new CallNotTaken(`the model call ended before it ran: ${notTaken}`);
+  return null;
+}
+
 export function defaultDeps(): FixupDeps {
   return {
     querier: new Client(1000), exec, fetchDiff: ghDiff, now: () => new Date(), root: fixupDir(),
-    ask: async (db, input, checkout, tool, session) => (await askClaude("fixup.patch", PROMPT.models[0]!, input, db, { checkout, check: tool, session }))?.text ?? null,
-    check: async (db, input, checkout, workspace) => (await askClaude("fixup.check", CHECK.models[0]!, input, db, { checkout, ...(workspace && { workspace }) }))?.text ?? null,
-    resolve: async (db, input, checkout, session) => (await askClaude("fixup.conflict", CONFLICT.models[0]!, input, db, { checkout, session }))?.text ?? null,
+    ask: (db, input, checkout, tool, session) => replyOf((onFailed) => askClaude("fixup.patch", PROMPT.models[0]!, input, db, { checkout, check: tool, session, onFailed })),
+    check: (db, input, checkout, workspace) => replyOf((onFailed) => askClaude("fixup.check", CHECK.models[0]!, input, db, { checkout, ...(workspace && { workspace }), onFailed })),
+    resolve: (db, input, checkout, session) => replyOf((onFailed) => askClaude("fixup.conflict", CONFLICT.models[0]!, input, db, { checkout, session, onFailed })),
     checkout: (r, n, h) => checkoutForPr(r, n, h, console.log),
   };
 }
@@ -419,12 +432,13 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
      * first). Once the retries at the head are spent (retriesSpent) the failure is a failed try, unless it is the infrastructure's
      * (`infra`): then the fix-up holds, asking nobody, until a workspace gets ready or INFRA_HOLD_MS pass.
      */
-    const retry = async (raw: string, relint = false, infra = false) => {
+    const retry = async (raw: string, relint = false, infra: InfraKind | null = null) => {
       const source = c.source ?? "review";
       const rows = (await loadPatchFacts(db, [{ repo, number: c.number }])).get(`${repo}#${c.number}`)?.fixups.filter((r) => (r.source ?? "review") === source) ?? [];
-      const spent = retriesSpent(rows, c.head, Date.parse(at()));
-      if (spent && !infra) { await fail("failed", `${raw} (${spent})`); return; }
-      const reason = scrubReason(spent ? infraHoldReason(spent, raw) : raw, d.root);
+      const out = retryOutcome(rows, c.head, Date.parse(at()), raw, infra);
+      if (out.state === "failed") { await fail("failed", out.reason); return; }
+      const spent = out.held;
+      const reason = scrubReason(out.reason, d.root);
       await rec.retry(c, reason, files, true, relint);
       const why = spent ? `held on the infrastructure: ${reason}` : `tried again later: ${reason}`;
       summary.held.push({ ref, reason: why });
@@ -461,7 +475,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
       if (files.some((f) => !fixupEditable(f, scripts))) { await hold("too-large", "the fixes name files a fix-up may not edit"); return; }
 
       const diff = await cachedDiff(db, repo, c.number, head, d.fetchDiff);
-      if (!diff.ok) { await retry(`no diff: ${oneLine(diff.error)}`, false, true); return; }
+      if (!diff.ok) { await retry(`no diff: ${oneLine(diff.error)}`, false, diff.tooLarge ? null : diffInfra(diff.error)); return; }
       // An operator's fix-up may edit any file of the repository a fix-up may touch: the instructions name no file. The PR's own files are the ones shown.
       if (c.operator) {
         files = [...new Set([...diff.text.matchAll(DIFF_FILE)].map((m) => m[1]!))].filter((p) => operatorEditable(p, scripts));
@@ -507,9 +521,9 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
         if (res.kind === "pending") { log(`  ${ref}: the lint task is still running`); return; }
         onSession = c.lint.sessionTurn !== null;
         if (res.kind === "infra-failed") {
-          if (c.lint.state === "requeued") { await retry(`lint: ${res.reason}`, true, true); return; }
+          if (c.lint.state === "requeued") { await retry(`lint: ${res.reason}`, true, res.infra ?? null); return; }
           const again = await queueLintFor(db, { step: "fixup", repo, number: c.number, head, base: pr.baseRefOid ?? null, patch: c.lint.patch });
-          if (again === null) { await retry(`lint: ${res.reason}`, false, true); return; }
+          if (again === null) { await retry(`lint: ${res.reason}`, false, res.infra ?? null); return; }
           await rec.linting(c, c.lint.patch, files, again, "requeued", c.lint.round, c.lint.session, c.lint.changes, c.lint.sessionTurn);
           log(`  ${ref}: lint task failed (${res.reason}); queued again as task ${again}`);
           return;
@@ -554,7 +568,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
             log(`  ${ref}: waiting: ${got.reason}`);
             return;
           }
-          if (got.kind === "retry") { await retry(got.reason, false, !!got.infra); return; }
+          if (got.kind === "retry") { await retry(got.reason, false, got.infra ?? null); return; }
           if (got.kind !== "ok") { await fail(got.kind, got.reason); return; }
           v = got;
           split = { diff: got.patch, changes: got.changes };
@@ -570,7 +584,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
           new CheckTool({ db, step: "fixup", repo, number: c.number, head, base: pr.baseRefOid ?? null, applies: applyCheck(git, d.root, head, (p) => refusal(c.operator ? validatePatch(splitChanges(p).diff, null, (x) => operatorEditable(x, scripts)) : validatePatch(p, files, (x) => fixupEditable(x, scripts)))) }), ses);
         ledger.hold(ses.kept);
         if (c.lint && folded === null) dropSessions(c.lint.session, ses.kept ? { "": ses.kept } : {});
-        if (raw === null) { await retry("the model gave no answer", false, true); return; }
+        if (raw === null) { await retry("the model gave no answer"); return; }
         // An operator fix-up's reply ends with the model's list of what it changed; a stored patch keeps the list in its row.
         split = c.operator && folded === null ? splitChanges(raw, c.operator.instructions) : { diff: raw, changes: c.lint?.changes ?? [] };
         const reply = split.diff;
@@ -614,7 +628,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
           : await inCheckWorkspace(sessionEnv && { ...sessionEnv, db, log }, { kind: "pr", repo, number: c.number }, { head, diff: madeInSession },
             async (place) => ("why" in place ? await inline(place.why) : await d.check(db, [{ ...input, ...workspacePatch(place) }], undefined, place.ws)));
         if (checkReply !== null && typeof checkReply === "object") { await fail("refused", checkReply.refused); return; }
-        if (checkReply === null) { await retry("the patch check gave no answer", false, true); return; }
+        if (checkReply === null) { await retry("the patch check gave no answer"); return; }
         const verdict = parseCheck(checkReply);
         if (!verdict.ok) { await retry(`the patch check gave no valid answer: ${verdict.error}`); return; }
         await recordCheck(db, { kind: "fixup", repo, number: c.number, subject: head, patch: v.patch, round: c.attempt, model: CHECK.models[0]!, check: verdict.check, at: at() });
@@ -653,7 +667,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
         // or its workflow files (held, with the cause), or the branch moved or GitHub failed (no try; again after a fresh read).
         const p = pushFailure(scrubReason(push.stderr, d.root), HOLD_CANNOT_PUSH);
         if (p.kind === "superseded") await fail("superseded", p.reason);
-        else if (p.kind === "retry") await retry(p.reason, false, !!p.infra);
+        else if (p.kind === "retry") await retry(p.reason, false, p.infra ?? null);
         else if (p.kind === "failed") await fail("failed", p.reason);
         else await hold("push-denied", p.reason);
         return;
@@ -678,7 +692,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
       if (isHalt(e)) { halted = true; throw e; }
       if (pushed) { log(`  ${ref}: after the push: ${scrubReason(oneLine(String((e as Error).message ?? e)), d.root)}`); return; }
       const msg = oneLine(String((e as Error).message ?? e));
-      if (transientError(e)) await retry(msg, false, true);
+      if (transientError(e)) await retry(msg, false, infraOf(e));
       else await fail("failed", msg);
     } finally {
       try {

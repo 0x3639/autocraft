@@ -2,6 +2,7 @@
 // PR head and the base as parents under a ref of ours (so it is not pruned), the PR's fix session works in its workspace seeded
 // from that commit, and the files the session resolved come back as each section's answer (answersFromFile). The answers then take
 // the patch path's way: spliceSections, the quiet check, the per-file patch check, the lint task and the merge commit.
+import type { InfraKind } from "../core/rules.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Db } from "../db/index.ts";
@@ -103,7 +104,7 @@ export type ConflictSessionResult =
   | { kind: "ok"; answers: Map<string, Map<number, string>>; whole: Map<string, string>; turnId: number }
   | { kind: "failed" | "refused"; reason: string }
   /** A failure of AutoCraft's own or the Task Runner's: no try, the step runs again after its backoff. `infra`: the infrastructure's. */
-  | { kind: "retry"; reason: string; infra?: true }
+  | { kind: "retry"; reason: string; infra?: InfraKind }
   /** Nothing recorded and no try (as SessionPatch's wait). */
   | { kind: "wait"; reason: string };
 
@@ -140,7 +141,7 @@ export async function sessionResolution(r: { db: Db; deps: FixSessionDeps; git: 
       return { kind: "wait", reason: out.reason };
     }
     case "failed":
-      return out.startFailed || out.transient ? { kind: "retry", reason: `fix session: ${out.reason}`, ...(out.infra && { infra: true as const }) } : { kind: "failed", reason: `fix session: ${out.reason}` };
+      return out.startFailed || out.transient ? { kind: "retry", reason: `fix session: ${out.reason}`, ...(out.infra && { infra: out.infra }) } : { kind: "failed", reason: `fix session: ${out.reason}` };
     case "report":
       return { kind: "failed", reason: out.report.status === "blocked" ? `the fix session is blocked: ${out.report.blocked_reason ?? out.report.summary}` : `the fix session resolved nothing: ${out.report.summary}` };
     case "empty":

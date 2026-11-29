@@ -2,6 +2,7 @@
 // instructions, go to the PR's fix session as a turn; the session edits and checks the tree in its workspace, and the change read
 // back and passed by the step's gate is what the fix-up step applies, checks, lints and pushes as for a patch reply. Lint findings
 // on a stored change go back to the session that wrote it, on the tree as head plus that change.
+import type { InfraKind } from "../core/rules.ts";
 import { assertFence } from "../db/fence.ts";
 import type { Db } from "../db/index.ts";
 import { guardedApi, inClusterApi } from "../build/kube-api.ts";
@@ -51,7 +52,7 @@ export type SessionPatch =
   /** Recorded as today's shapes: refused (the gates refused the change after its undo turn), failed (no change to push). */
   | { kind: "failed" | "refused"; reason: string }
   /** A failure of AutoCraft's own or the Task Runner's: recorded as `retry`, no try; the fix-up runs again after its backoff. `infra`: the infrastructure's. */
-  | { kind: "retry"; reason: string; infra?: true }
+  | { kind: "retry"; reason: string; infra?: InfraKind }
   /**
    * Nothing recorded, and the item is no try: another job works the session (runStep left a skip on the session's lease), the
    * workspace is starting or cannot be had now (registry wait FIX_WORKSPACE_WAIT), or its tree is at another head (the lane's planner
@@ -103,7 +104,7 @@ export async function sessionPatch(r: SessionRun, c: FixCandidate, t: SessionFix
       return { kind: "wait", reason: out.reason };
     }
     case "failed":
-      return out.startFailed || out.transient ? { kind: "retry", reason: `fix session: ${out.reason}`, ...(out.infra && { infra: true as const }) } : { kind: "failed", reason: `fix session: ${out.reason}` };
+      return out.startFailed || out.transient ? { kind: "retry", reason: `fix session: ${out.reason}`, ...(out.infra && { infra: out.infra }) } : { kind: "failed", reason: `fix session: ${out.reason}` };
     case "report":
       return { kind: "failed", reason: out.report.status === "blocked" ? `the fix session is blocked: ${out.report.blocked_reason ?? out.report.summary}` : `the fix session made no change: ${out.report.summary}` };
     case "empty":
