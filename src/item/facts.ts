@@ -53,7 +53,15 @@ export type FactsDeps = {
    * or null once it can run. An autorepin with none keeps the reading its wait holds.
    */
   pins: ReadonlyMap<string, string | null>;
+  /**
+   * Called for each freshness answer the merge rule wanted inside a transaction and the cache did not hold: the reducer
+   * reads it after the commit (`fetchFreshness`) and re-checks the item once it lands.
+   */
+  freshMissed?: (want: FreshWant) => void;
 };
+
+/** A freshness answer the merge rule reads: PR `item` at `head` against `branch` at the mirrored default head `mainHead`. */
+export type FreshWant = { item: ItemKey; head: string; branch: string; mainHead: string };
 
 let realFreshness: FreshnessRead | null = null;
 let installed: Partial<FactsDeps> = {};
@@ -71,9 +79,57 @@ export function installFactsDeps(d: Partial<FactsDeps>): void {
 /** Whether the workflow files changed between two heads, by `<repo>#<n>@<from>@<to>`: both are commits, so the answer holds. */
 const workflowCache = new Map<string, boolean>();
 
-/** Freshness answers by `<repo>#<n>@<head>@<default head>`: the rule reads git, and its answer holds while both heads stay. */
+/**
+ * Freshness answers by `<repo>#<n>@<head>@<default head>`: the rule reads git, and its answer holds while both heads stay.
+ * Git and the network never run inside a transaction: the reducer fills this before its transaction (`prefetchFreshness`)
+ * and after it (`fetchFreshness`), and the loader reads only this inside one.
+ */
 const freshCache = new Map<string, boolean>();
 const FRESH_CACHE_MAX = 5_000;
+const freshKey = (w: FreshWant): string => `${keyOf(w.item)}@${w.head}@${w.mainHead}`;
+
+/** Reads one answer from git into the cache; false when it could not be read. Call it outside any transaction. */
+async function readFresh(read: FreshnessRead, w: FreshWant): Promise<boolean> {
+  const r = await read(w.item.repo, w.item.number, w.head, w.branch, 0);
+  if ("unknown" in r) return false;
+  if (freshCache.size >= FRESH_CACHE_MAX) { const oldest = freshCache.keys().next().value; if (oldest !== undefined) freshCache.delete(oldest); }
+  freshCache.set(freshKey(w), r.fresh);
+  return true;
+}
+
+/**
+ * Reads freshness into the cache for a PR the merge rule may read it for, before the reducer's transaction: an open-goal
+ * merge, or `mayMerge` when the step itself can set that goal (a command, an answer, the automatic rule, the migration).
+ * Returns the answers it tried, landed or not, so the step does not read a failing one twice.
+ */
+export async function prefetchFreshness(db: Db, item: ItemKey, o: { mayMerge?: boolean; deps?: Partial<FactsDeps> } = {}): Promise<FreshWant[]> {
+  const [rows, prs, repos, mains] = await db.together(() => Promise.all([
+    loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRepos(db, { names: [item.repo] }), loadLatestMainHeads(db, [item.repo]),
+  ]));
+  const row = rows.get(keyOf(item));
+  if (!o.mayMerge && row?.goal !== "merge") return [];
+  if (row && row.kind !== "pr") return [];
+  const head = prs.get(keyOf(item))?.item.head_oid, branch = repos.get(item.repo)?.default_branch, mainHead = mains.get(item.repo)?.head_sha;
+  if (!head || !branch || !mainHead) return [];
+  const w: FreshWant = { item, head, branch, mainHead };
+  if (!freshCache.has(freshKey(w))) await readFresh({ ...realDeps(), ...o.deps }.freshness, w);
+  return [w];
+}
+
+/**
+ * Reads the answers a transaction missed (`FactsDeps.freshMissed`), outside it, leaving out those in `tried`. Whether any
+ * landed: the item is then reduced again to read it.
+ */
+export async function fetchFreshness(wants: readonly FreshWant[], tried: readonly FreshWant[] = [], deps?: Partial<FactsDeps>): Promise<boolean> {
+  const read = { ...realDeps(), ...deps }.freshness;
+  const skip = new Set(tried.map(freshKey));
+  let landed = false;
+  for (const w of new Map(wants.map((x) => [freshKey(x), x])).values()) {
+    if (skip.has(freshKey(w)) || freshCache.has(freshKey(w))) continue;
+    if (await readFresh(read, w)) landed = true;
+  }
+  return landed;
+}
 
 // ---- pure: accepted heads ---------------------------------------------------------------------------------------------------
 
@@ -631,7 +687,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     };
     // Freshness reads git: only where the merge rule can use it.
     if (row.goal === "merge" && defaultBranch && (ci.state === "green" || (ci.state === "red" && ci.noNewFailures === true)))
-      ci.fresh = await freshAt(deps.freshness, k, head, defaultBranch, latestMain.get(k.repo)?.head_sha ?? null);
+      ci.fresh = await freshAt(db, deps, k, head, defaultBranch, latestMain.get(k.repo)?.head_sha ?? null);
 
     const membership = batches.get(key);
     const car = membership ? below.get(batchRows.get(membership.batchId)?.below_id ?? -1) : undefined;
@@ -672,17 +728,24 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   return out;
 }
 
-async function freshAt(read: FreshnessRead, k: ItemKey, head: string, branch: string, mainHead: string | null): Promise<boolean | "unknown"> {
-  const key = `${keyOf(k)}@${head}@${mainHead ?? ""}`;
-  const known = mainHead ? freshCache.get(key) : undefined;
-  if (known !== undefined) return known;
-  const r = await read(k.repo, k.number, head, branch, 0);
-  if ("unknown" in r) return "unknown";
-  if (mainHead) {
-    if (freshCache.size >= FRESH_CACHE_MAX) { const oldest = freshCache.keys().next().value; if (oldest !== undefined) freshCache.delete(oldest); }
-    freshCache.set(key, r.fresh);
+/**
+ * The rule's answer from the cache; outside a transaction a miss is read from git. Inside one a miss is unknown and is
+ * reported to `freshMissed`, so no git or network call holds the transaction's locks.
+ */
+async function freshAt(db: Db, deps: FactsDeps, k: ItemKey, head: string, branch: string, mainHead: string | null): Promise<boolean | "unknown"> {
+  if (!mainHead) {
+    if (db.inTransaction()) return "unknown";
+    const r = await deps.freshness(k.repo, k.number, head, branch, 0);
+    return "unknown" in r ? "unknown" : r.fresh;
   }
-  return r.fresh;
+  const w: FreshWant = { item: k, head, branch, mainHead };
+  const known = freshCache.get(freshKey(w));
+  if (known !== undefined) return known;
+  if (db.inTransaction()) {
+    deps.freshMissed?.(w);
+    return "unknown";
+  }
+  return (await readFresh(deps.freshness, w)) ? freshCache.get(freshKey(w))! : "unknown";
 }
 
 /**
