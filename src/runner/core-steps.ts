@@ -30,19 +30,23 @@ import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/c
 import { loadBatchRun } from "../data/merge/index.ts";
 import { loadLaneState, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
 import { loadRouteView, pickRunner } from "./core-route.ts";
+import { Client, type Querier } from "../mirror.ts";
+import { ciReadWork, readCi } from "../item/ci-poll.ts";
+import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
 
 export type StepReport = { did: number; note?: string };
 
 /**
  * The seams below the core steps: Task Runner turns and workspace pods (`session`), the gate's lint, push check and push
- * (`gate`), the effect sender (`send`), the merge mechanics (`merge`) and the layers' health checks (`probe`). Each absent
- * one is the real one (`sessionDeps`, `gateDeps`, `sendEffect`, `mergeAdapter`, `probeLayers`), except `probe` when a fake
- * `session` is given: the simulator and the smoke scenario check no real layer. `now` is the clock the steps stamp what
+ * (`gate`), the effect sender (`send`), the merge mechanics (`merge`), the layers' health checks (`probe`) and the GitHub
+ * reader of the CI read (`querier`). Each absent one is the real one (`sessionDeps`, `gateDeps`, `sendEffect`, `mergeAdapter`,
+ * `probeLayers`, a GraphQL `Client`), except `probe` when a fake `session` is given and `querier` when a fake `send` is given:
+ * the simulator and the smoke scenario check no real layer and read no real GitHub. `querier` null reads no CI. `now` is the clock the steps stamp what
  * happens after their start with (a claim, a run's end, a merge pass's events); the wall clock when absent. `kinds` replaces
  * task kinds (src/task/kinds) by name. `codeVersion` is the version of the running code (codeVersion when absent).
  */
 export type CoreDeps = {
-  session: SessionDeps; gate: GateDeps; send: EffectSender; merge: MergeAdapter; probe?: typeof probeLayers;
+  session: SessionDeps; gate: GateDeps; send: EffectSender; merge: MergeAdapter; probe?: typeof probeLayers; querier?: Querier | null;
   now?: () => string; kinds?: Partial<Record<TaskKind, KindModule>>; codeVersion?: string;
 };
 
@@ -292,9 +296,11 @@ function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent
 }
 
 /**
- * The tasks a task job may be due for, read cheaply for the schedule: queued model tasks of items that wait for a Task
- * Runner (or work on another task) and for which a runner is free, harness tasks the reducer claimed, and tasks with an open
- * run. The job itself decides (taskStep with its task), so a job queued for a task that cannot run ends having done nothing.
+ * The tasks a task job may be due for, read cheaply for the schedule: queued model tasks for which a runner is free, of items
+ * that wait for a Task Runner (or work on another task), and read-only ones (a chat) whatever the item waits on, since an item
+ * with a goal goes on while its chat runs beside it (src/item/next.ts liveDecision); harness tasks the reducer claimed; and
+ * tasks with an open run. The job itself decides (taskStep with its task), so a job queued for a task that cannot run ends
+ * having done nothing.
  */
 export async function taskWork(db: Db, now: string): Promise<Task[]> {
   const out = new Map<number, Task>();
@@ -304,7 +310,7 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
     const view = await loadRouteView(db, Date.parse(now));
     for (const task of queued) {
       const row = rows.get(itemId(task.item));
-      if (!row || !(row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner"))) continue;
+      if (!row || !(!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner"))) continue;
       if (pickRunner(view, task, row, { redMain: row.redMain !== null })) out.set(task.id, task);
     }
   }
@@ -319,9 +325,11 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
 // ---- effects ------------------------------------------------------------------------------------------------------------
 
 /**
- * Sends due effects (src/effects/outbox.ts) through `send`, then runs a merge pass for each repo whose queue a
- * `request-merge` woke, or that has a queue or an active batch (whose CI may have moved), through `merge`. What the merge
- * mechanics did comes back as item events and batch re-checks.
+ * Sends due effects (src/effects/outbox.ts) through `send`, reads the CI of PRs with a goal that is due (src/item/ci-poll.ts)
+ * through `querier`, then runs a merge pass for each repo whose queue a `request-merge` woke, or that has a queue or an active
+ * batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
+ * re-checks. A repo whose CI read or merge pass fails is logged and listed on health until that pass succeeds there
+ * (src/runner/core-pass-faults.ts); the other repos and the status comments go on.
  */
 export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -344,13 +352,24 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   // The status comments of the items whose rows changed since the last pass (STATUS_MARK; all candidates on the first pass).
   // A caller that brings its own sender (the simulator, tests) gets no comments.
   let queued = 0;
+  const marks = await loadLaneState(db, ["mark"]);
   if (!deps?.send) {
-    const since = (await loadLaneState(db, ["mark"])).get(`mark|${STATUS_MARK}|`)?.value || undefined;
+    const since = marks.get(`mark|${STATUS_MARK}|`)?.value || undefined;
     queued += await queueStatusEffects(db, now, since !== undefined ? { changedSince: since } : {});
     await saveLaneState(db, [{ kind: "mark", step: STATUS_MARK, value: now }]);
   }
   const sent = await runOutbox(db, now, { send: wrapped });
   let did = queued + sent.sent + sent.failed + sent.retried;
+  const faults = await loadPassFaults(db, marks);
+  const passes: { pass: PassKind; repo: string; error: string }[] = [];
+  const ran = new Set<PassKind>(["merge"]);
+  const querier = deps?.querier !== undefined ? deps.querier : deps?.send ? null : undefined;
+  if (querier !== null) {
+    ran.add("ci");
+    const read = await readCi(db, () => querier ?? new Client(1000), now, log);
+    for (const r of read) if (r.error !== undefined) passes.push({ pass: "ci", repo: r.repo, error: r.error });
+    did += read.reduce((n, r) => n + r.read, 0);
+  }
   const merge = deps?.merge ?? mergeAdapter;
   const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
   let applied = 0;
@@ -361,14 +380,32 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
     await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e });
   };
   for (const repo of await queueRepos(db, woken)) {
-    const pass = await merge.run(db, await queueOf(db, repo), job, apply);
-    did += pass.events.length + pass.batches.length;
-    for (const e of pass.events) touch(e.item);
-    await emitPass(db, pass, clock());
+    try {
+      const pass = await merge.run(db, await queueOf(db, repo), job, apply);
+      did += pass.events.length + pass.batches.length;
+      for (const e of pass.events) touch(e.item);
+      await emitPass(db, pass, clock());
+    } catch (e) {
+      // A stop of the job ends the job; any other failure is this repo's alone.
+      if (e instanceof StoppedError) throw e;
+      const error = e instanceof Error ? e.message : String(e);
+      log(`merge pass: ${repo}: ${error}`);
+      passes.push({ pass: "merge", repo, error });
+    }
   }
+  await notePasses(db, faults, passes, ran, clock()).catch((e) => log(`pass faults: ${e instanceof Error ? e.message : String(e)}`));
   // Rows the pass itself changed (a batch's members, the cars behind it) and the items it touched.
   await queueStatusEffects(db, clock(), { changedSince: now, items: [...touched.values()] }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
   return { did: did + applied };
+}
+
+/**
+ * Stores the passes that failed, and clears the stored failures of the passes that ran in this job and did not fail on their
+ * repo: they succeeded there, or the repo had nothing left for them.
+ */
+async function notePasses(db: Db, known: Awaited<ReturnType<typeof loadPassFaults>>, failed: readonly { pass: PassKind; repo: string; error: string }[], ran: ReadonlySet<PassKind>, at: string): Promise<void> {
+  for (const p of failed) await recordPassFault(db, { pass: p.pass, repo: p.repo, at, error: p.error });
+  await clearPassFaults(db, known.filter((f) => ran.has(f.pass) && !failed.some((p) => p.pass === f.pass && p.repo === f.repo)));
 }
 
 /** The lane_state mark of the effects step's status-comment pass: the `now` of the last pass. */
@@ -394,9 +431,9 @@ export async function emitPass(db: Db, pass: MergePass, at: string): Promise<voi
   }
 }
 
-/** What the effects step is due for: effects due now, and repos with a merge queue or an active batch. */
-export async function effectsWork(db: Db, now: string): Promise<{ due: boolean; queues: boolean }> {
-  return { due: (await dueEffects(db, now, 1)).length > 0, queues: (await queueRepos(db, new Set())).length > 0 };
+/** What the effects step is due for: effects due now, repos with a merge queue or an active batch, and PRs whose CI read is due. */
+export async function effectsWork(db: Db, now: string): Promise<{ due: boolean; queues: boolean; ci: boolean }> {
+  return { due: (await dueEffects(db, now, 1)).length > 0, queues: (await queueRepos(db, new Set())).length > 0, ci: await ciReadWork(db, now) };
 }
 
 // ---- sweep --------------------------------------------------------------------------------------------------------------

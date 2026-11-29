@@ -567,12 +567,24 @@ async function coreFaultsCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   return out.length ? out : [ok("core-faults", "/pipeline", { group: "steps" })];
 }
 
+/** A repo's merge pass or CI read in the core's effects job that failed, until that pass succeeds there (src/runner/core-pass-faults.ts). */
+async function corePassChecks({ db, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const faults = await (await import("./runner/core-pass-faults.ts")).loadPassFaults(db);
+  const out: Check[] = faults.map((x) => ({
+    id: `core-pass:${x.pass}:${x.repo}`, state: "warn", group: "steps", repo: x.repo, since: x.at, to: "/pipeline",
+    text: `${x.pass === "merge" ? "The merge pass" : "The CI read"} on ${x.repo} failed at ${x.at.slice(11, 16)} UTC: ${clip(x.error, 200)}`,
+    brief: x.pass === "merge" ? "A merge pass failed" : "Reading CI failed",
+  }) satisfies Check);
+  return out.length ? out : [ok("core-passes", "/pipeline", { group: "steps" })];
+}
+
 const splitRef = (ref: string): [string, number] => {
   const i = ref.lastIndexOf("#");
   return [ref.slice(0, i), Number(ref.slice(i + 1))];
 };
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

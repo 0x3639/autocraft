@@ -84,7 +84,7 @@ test("an effect the reducer queued reaches GitHub through the core's writers", a
     };
     installEffectWriters(coreWriters({ exec }));
     await enqueue(db, [{ item, as: null, key: "reply:1", kind: "comment", body: "The fix is in.", note: { kind: "reply", model: null } }], START);
-    await effectsStep(db, START);
+    await effectsStep(db, START, { querier: null });
     const post = calls.find((c) => c.args.includes("comment") && c.args.includes("1"));
     assert.ok(post, `no comment was posted: ${JSON.stringify(calls.map((c) => c.args))} ${JSON.stringify(await effectsOf(db, item))}`);
     assert.match(post.input ?? "", /The fix is in\./);
@@ -232,7 +232,7 @@ test("a Discord-sent reply effect reaches the Discord writer through installEffe
     const sent: { channel: string; body: any }[] = [];
     installEffectWriters(coreWriters({ discord: () => ({ createMessage: async (channel: string, body: any) => { sent.push({ channel, body }); return { id: "1" } as never; } }) }));
     await enqueue(db, [{ item, as: null, key: "reply:d1", kind: "reply", via: "discord", ref: replyRef({ guildId: "11", channelId: "22", messageId: "33" }), body: "Answer." }], START);
-    await effectsStep(db, START);
+    await effectsStep(db, START, { querier: null });
     assert.equal(sent.length, 1);
     assert.equal(sent[0]!.channel, "22");
     assert.deepEqual((await effectsOf(db, item)).filter((e) => e.effect.key === "reply:d1").map((e) => e.state), ["done"]);
