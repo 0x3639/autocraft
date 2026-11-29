@@ -250,7 +250,10 @@ export async function cutoverBlockers(db: Db): Promise<string[]> {
     q.all(q.k.selectFrom("jobs").select(["id", "step", "repo"]).where("state", "=", "running").where(kx.inList(db, "step", OLD_WORK_STEPS)).orderBy("id")),
     q.all(q.k.selectFrom("merge_batches").select(["id", "repo", "state"]).where(kx.inList(db, "state", ["checking", "open"])).orderBy("id")),
     q.all(q.k.selectFrom("fix_session_turns as t").innerJoin("fix_sessions as s", "s.id", "t.session_id").select(["s.id", "s.repo", "s.number", "t.step"])
-      .where("s.state", "=", "live").where("t.outcome", "=", "queued").orderBy("s.id")),
+      .where("s.state", "=", "live").where("t.outcome", "=", "queued")
+      // A queued turn is in flight only while its call is live; the running jobs of old work are listed above.
+      .where((eb) => eb.exists(eb.selectFrom("remote_calls as c").select(eb.lit(1).as("one")).whereRef("c.id", "=", "t.call_id").where(kx.inList(db, "c.state", ["queued", "leased"]))))
+      .orderBy("s.id")),
   ]));
   return [
     ...jobs.map((j) => `job ${j.id} (${j.step}${j.repo ? `, ${j.repo}` : ""}) is running`),
@@ -260,12 +263,17 @@ export async function cutoverBlockers(db: Db): Promise<string[]> {
 }
 
 /** A live fix session of the old core, which the migration ends with its workspace (design 10.4). */
-export type OldFixSession = { id: number; kind: string; repo: string; number: number; workspaceId: number | null };
+export type OldFixSession = { id: number; kind: string; repo: string; number: number; workspaceId: number | null; /** Queued turns no call runs: a real run marks them withdrawn. */ withdrawnTurns: { id: number; step: string }[] };
 
 export async function liveFixSessions(db: Db): Promise<OldFixSession[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("fix_sessions").select(["id", "kind", "repo", "number", "workspace_id"]).where("state", "=", "live").orderBy("id"));
-  return rows.map((r) => ({ id: Number(r.id), kind: String(r.kind), repo: r.repo, number: Number(r.number), workspaceId: r.workspace_id === null ? null : Number(r.workspace_id) }));
+  const turns = await q.all(q.k.selectFrom("fix_session_turns as t").innerJoin("fix_sessions as s", "s.id", "t.session_id").select(["t.id", "t.session_id", "t.step"])
+    .where("s.state", "=", "live").where("t.outcome", "=", "queued").orderBy("t.id"));
+  return rows.map((r) => ({
+    id: Number(r.id), kind: String(r.kind), repo: r.repo, number: Number(r.number), workspaceId: r.workspace_id === null ? null : Number(r.workspace_id),
+    withdrawnTurns: turns.filter((t) => Number(t.session_id) === Number(r.id)).map((t) => ({ id: Number(t.id), step: String(t.step) })),
+  }));
 }
 
 /** Ends the old fix sessions `ids` that are still live; returns the ids it ended. */
@@ -275,7 +283,10 @@ export async function endFixSessionRows(db: Db, ids: readonly number[], at: stri
   return await db.write(async () => {
     const rows = await q.all(q.k.updateTable("fix_sessions").set({ state: "ended", end_reason: "core-v2", ended_at: at, updated_at: at })
       .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "live").returning("id"));
-    return rows.map((r) => Number(r.id));
+    const ended = rows.map((r) => Number(r.id));
+    // The drain ends jobs, not turns: a turn still queued when its session ends is withdrawn with it (cutoverBlockers lets only live calls through).
+    if (ended.length) await q.run(q.k.updateTable("fix_session_turns").set({ outcome: "withdrawn", settled_at: at }).where(kx.inList(db, "session_id", ended, "bigint")).where("outcome", "=", "queued"));
+    return ended;
   });
 }
 
