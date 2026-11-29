@@ -55,7 +55,8 @@ export type PublicStatusRow = {
   /** The item core's state; null when the core has no row. */
   core: string | null; waitKind: string | null; /** The core has a merge queued for the item. */ queued: boolean;
 };
-export type QueueMember = { repo: string; number: number; queuedAt: string };
+/** A PR in the item core's merge queue, with its rank there (src/merge/rank.ts orders by it). */
+export type QueueMember = { repo: string; number: number; rank: { redMain: boolean; weight: number; startedAt: string } };
 export type PublicStatsFacts = {
   open: { repo: string; kind: "pr" | "issue"; n: number }[]; merged: { repo: string; number: number; ours: boolean; mergedAt: string; openedAt: string | null }[];
   reviews: { repo: string; n: number }[]; queues: { repo: string; n: number }[];
