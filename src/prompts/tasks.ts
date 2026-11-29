@@ -268,10 +268,10 @@ Outcomes for this task:
 - \`replied\`: you answered in words (\`reply\`).
 - \`pushed\`: you changed the tree as asked (a change only); \`reply\` is optional.
 - \`nothing-to-do\`: what the instructions ask is already so; say why in \`summary\`.
-- \`needs-decision\`: the maintainer must choose before you can go on; one \`question\` with its options.
+- \`needs-decision\`: the maintainer must choose before you can go on (or the instructions ask you to let them choose); \`"question": {"text": "...", "options": [{"label": "...", "commands": [{"word": "do", "form": "push", "instructions": "..."}]}]}\`. The text asks the question in full, with the choices in words; the maintainer answers in words. Options are optional: give them when the choices are clear, the one you recommend first, each with the do command that carries it out.
 - \`failed\`: it cannot be done; say why in \`summary\`.${GUIDED}`,
   output: "One JSON object: the report (outcome, summary, and reply, question, followUps or cannot by outcome).",
-  validation: `${RESULT} The report is read by the do kind (src/task/kinds/do.ts): a question task that reports pushed fails the try; a reply is posted on the item's conversation and on the surface that asked; a decision needs a readable question. A pushed report counts only when the tree holds a change, which passes the gate with the maintainer's instructions as its scope sentence (item.session).`,
+  validation: `${RESULT} The report is read by the do kind (src/task/kinds/do.ts): a question task that reports pushed fails the try; a reply is posted on the item's conversation and on the surface that asked; a decision needs a readable question (its text, or the question as plain text; options only when their commands read as plain commands). A pushed report counts only when the tree holds a change, which passes the gate with the maintainer's instructions as its scope sentence (item.session).`,
 });
 
 // ---- the push check ----------------------------------------------------------------------------------------------------------
