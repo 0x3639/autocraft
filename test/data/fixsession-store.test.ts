@@ -1,5 +1,5 @@
 // Fix sessions: which live sessions the sweep ends and why, a step never continuing one past its idle time or turn cap, and no
-// session for an item a person stopped (SQLite; Postgres when AUTOCRAFT_TEST_PG_URL is set).
+// session for an item a person held (SQLite; Postgres when AUTOCRAFT_TEST_PG_URL is set).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db, Dialect } from "../../src/db/index.ts";
@@ -15,7 +15,7 @@ async function withDb(dialect: Dialect, fn: (db: Db) => Promise<unknown>): Promi
   try { return await fn(await t.open({ app: true })); } finally { await t.close(); }
 }
 
-test("the sweep ends sessions of closed or merged PRs, stopped workflows, idle and over-turned sessions, and keeps the rest and those with a queued turn", async () => {
+test("the sweep ends sessions of closed or merged PRs, held items, idle and over-turned sessions, and keeps the rest and those with a queued turn", async () => {
   const run = async (db: Db) => {
     const k = queryDb(db).k as any;
     const pr = (number: number, state: string) => ({ repo: "app", number, kind: "pr", state, author: "a", head_oid: `h${number}` });
@@ -30,7 +30,7 @@ test("the sweep ends sessions of closed or merged PRs, stopped workflows, idle a
     for (const [name, kind, number] of [["open", "pr", 1], ["merged", "pr", 2], ["closed", "pr", 3], ["stopped", "pr", 4], ["idle", "pr", 5], ["turns", "pr", 6], ["unmirrored", "pr", 7], ["queued", "pr", 8], ["leftover", "pr", 9], ["security", "security", 2]] as const) {
       ids[name] = (await sessionOf(kind, number, name === "idle" || name === "leftover" ? NOW - SESSION_IDLE_MS - 1 : NOW)).id;
     }
-    await queryDb(db).run(k.insertInto("main.item_workflows").values({ repo: "app", number: 4, kind: "pr", entry: "review", state: "stopped", started_by: "ann", started_at: T, started_via: "cli", updated_at: T }));
+    await queryDb(db).run(k.insertInto("main.item_state").values({ repo: "app", number: 4, kind: "pr", state: "parked", goal: "review", started_by: "ann", started_at: T, started_via: "cli", parked_kind: "hold", parked_by: "ann", parked_at: T, updated_at: T }));
     await updateSession(db, ids.turns!, { addTurns: SESSION_MAX_TURNS + 1 }, NOW);
     // A turn queued lately may still be running: its over-turned session stays. One queued a day ago is a leftover.
     await updateSession(db, ids.queued!, { addTurns: SESSION_MAX_TURNS + 1 }, NOW);
@@ -47,7 +47,7 @@ test("the sweep ends sessions of closed or merged PRs, stopped workflows, idle a
     assert.equal(same.created, false);
 
     const ended = await endIdle(db, NOW);
-    // The stopped PR's session ended; a step on it gets no new one.
+    // The held PR's session ended; a step on it gets no new one.
     assert.deepEqual(await ensureSession(db, "pr", "app", 4, { nowMs: NOW }), { refused: "stopped", ended: null });
     const byId = new Map(Object.entries(ids).map(([name, id]) => [id, name]));
     return ended.map((e) => `${byId.get(e.id) ?? "new"}:${e.reason}`).sort();

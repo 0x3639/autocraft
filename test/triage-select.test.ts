@@ -19,7 +19,7 @@ test("triage follows the repo switch, a person's start and the backlog", async (
   const w = await (await (await (await world()).repo(false)).issue(1)).issue(2);
   assert.deepEqual(await kinds(w.db, 1), ["embed"], "off and unstarted: embedded only");
 
-  await setRow(w.db, 1, { goal: "review", started: { login: "bob", at: T0, via: "github" } });
+  await setRow(w.db, 1, { state: "working", goal: "review", started: { login: "bob", at: T0, via: "github" } });
   assert.ok((await kinds(w.db, 1)).includes("label"), "a person's start puts the item in scope");
   const [started] = await loadTriage(w.db, { refs: ["app#1"], run: "r1" });
   assert.equal(triageRefusal(started!.facts, { kind: "label" }, "pipeline"), null, "its labels go on in a repo that is off");

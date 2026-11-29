@@ -1,17 +1,20 @@
-// Started work as the item core holds it (item_state): an item with a goal a person set, not yet merged or closed. An issue's
-// implementation PR is started work too while the issue is (item_state.pr_number). The query fragments the kept modules use to
+// Started work as the item core holds it (item_state): an item with a goal a person set, not parked, merged or closed. A parked row
+// keeps its goal for a resume (design 2.4), but nothing runs on it. An issue's implementation PR is started work too while the issue
+// is (item_state.pr_number). The query fragments the kept modules use to
 // tell started work from automatic work: started work runs whatever the repo's switch says.
 import type { AliasableExpression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { AUTO_RULE, TERMINAL_STATES } from "../../item/contract.ts";
+import { AUTO_RULE, TERMINAL_STATES, type State } from "../../item/contract.ts";
 import * as control from "./fragments.ts";
 import * as intake from "../intake/fragments.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 
 const one = (eb: kx.AnyEb) => eb.lit(1).as("one");
-const live = (x: any, a: string) => x.where(`${a}.goal`, "is not", null).where(`${a}.state`, "not in", [...TERMINAL_STATES]);
+/** The states in which a row with a goal holds no started work. */
+export const NOT_STARTED_STATES: readonly State[] = [...TERMINAL_STATES, "parked"];
+const live = (x: any, a: string) => x.where(`${a}.goal`, "is not", null).where(`${a}.state`, "not in", [...NOT_STARTED_STATES]);
 
 /** The item holds started work, or it is the implementation PR of an issue that does. One probe per arm, each on its index. */
 export function startedExpr(eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> {
@@ -48,7 +51,7 @@ export const queuedAtExpr = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex, head: kx.
 export async function loadStartedRefs(db: Db, o: { repos?: readonly string[]; people?: boolean } = {}): Promise<Set<string>> {
   const q = queryDb(db);
   const rows = await q.all((q.k as any).selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.pr_number", "s.kind"])
-    .where("s.goal", "is not", null).where("s.state", "not in", [...TERMINAL_STATES])
+    .where("s.goal", "is not", null).where("s.state", "not in", [...NOT_STARTED_STATES])
     .$if(!!o.repos, (b: any) => b.where(kx.inList(db, "s.repo", [...o.repos!])))
     .$if(!!o.people, (b: any) => b.where((eb: any) => eb.or([eb("s.started_by", "<>", AUTO_RULE), eb.and([eb("s.approved_by", "is not", null), eb("s.approved_by", "<>", AUTO_RULE)])]))), { label: "control.loadStartedRefs" }) as { repo: string; number: number; pr_number: number | null; kind: string }[];
   const out = new Set<string>();
@@ -69,7 +72,7 @@ export type StartedRow = { repo: string; number: number; goal: string; state: st
 export async function loadStartedWork(db: Db): Promise<{ live: StartedRow[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }> {
   const q = queryDb(db);
   const rows = await q.all((q.k as any).selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.kind", "s.goal", "s.state", "s.pr_number", "s.started_by", "s.approved_by"])
-    .where("s.goal", "is not", null).where("s.state", "not in", [...TERMINAL_STATES])
+    .where("s.goal", "is not", null).where("s.state", "not in", [...NOT_STARTED_STATES])
     .where((eb: any) => eb.or([eb("s.started_by", "is not", null), eb("s.approved_by", "is not", null)])).orderBy("s.repo").orderBy("s.number"), { label: "control.loadStartedWork" }) as
     { repo: string; number: number; kind: string; goal: string; state: string; pr_number: number | null; started_by: string | null; approved_by: string | null }[];
   const live: StartedRow[] = [], prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] = [];

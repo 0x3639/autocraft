@@ -1,16 +1,16 @@
 // What decides a tracked repo's scope (src/core/scope.ts repoInScope): its switch, and whether a person started work in it, which
-// runs whatever the switch says. Started work is an item the item core holds with a goal, not yet merged or closed.
+// runs whatever the switch says. Started work is an item the item core holds with a goal, not parked, merged or closed.
 import type { AliasableExpression, SqlBool } from "kysely";
 import type { RepoScope } from "../../core/scope.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { TERMINAL_STATES } from "../../item/contract.ts";
+import { NOT_STARTED_STATES } from "./started.ts";
 
-/** An item of the repo holds a goal a person set (started, approved or commanded work), and is not merged or closed. */
+/** An item of the repo holds a goal a person set (started, approved or commanded work), and is not parked, merged or closed. */
 export const startedRepo = (eb: kx.AnyEb, repoCol: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.item_state as sr").select(eb.lit(1).as("one")).where("sr.repo", "=", kx.exprOf(eb, repoCol))
-    .where("sr.goal", "is not", null).where("sr.state", "not in", [...TERMINAL_STATES]));
+    .where("sr.goal", "is not", null).where("sr.state", "not in", [...NOT_STARTED_STATES]));
 
 /** The columns of a repo's scope facts over `t` (an alias of `tracked_repos`). A close is a command on an item, so `close` is `live`. */
 export const repoScopeCols = (eb: kx.AnyEb, t: string) =>
