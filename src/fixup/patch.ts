@@ -7,7 +7,7 @@ import { joinPath, packageBuild } from "../core/cargo-manifest.ts";
 import { QUOTE_WORDS } from "../replylint.ts";
 import type { ShownFile } from "./excerpt.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
-import { rustTokens, rustTokenSpans } from "../cifix/guard.ts";
+import { rustTokens, rustTokenSpans } from "../task/test-guard.ts";
 
 export const MAX_CHANGED_LINES = 300;
 /** Characters of a PR's diff a fix-up shows the model (src/fixup/index.ts holds a PR over it without a checkout, and trims it with one); a fix session's task message is held to it too. */

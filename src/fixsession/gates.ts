@@ -1,7 +1,7 @@
 // The gates of a fix session's change, per step: what the diff read from the workspace may touch before anything of it reaches a
 // clone of ours. Session diffs have no line cap (fix-sessions plan §4) except a security fix's, which validateFixPatch keeps. Each
 // gate names every file it refuses, so the one undo turn can take them all back.
-import { TEST_PATH } from "../cifix/guard.ts";
+import { TEST_PATH } from "../task/test-guard.ts";
 import { fixupEditable, hasMarkers, operatorEditable, editable, resolvablePath, validatePatch, type BuildScripts, type PatchRules } from "../fixup/patch.ts";
 import { validateFixPatch } from "../security/patch.ts";
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL, quietProblem } from "../security/rules.ts";

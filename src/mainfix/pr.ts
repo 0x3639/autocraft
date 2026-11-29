@@ -25,7 +25,7 @@ import { fixSessionsOn } from "../fixsession/switch.ts";
 import { lintParent, prStep, runStep, type StepEnv, type StepOutcome } from "../fixsession/turn.ts";
 import { openSession, WorkspaceUnavailable } from "../fixsession/workspace.ts";
 import { CHECK_PATCH_CAP } from "../patchcheck/types.ts";
-import { isTestLine } from "../cifix/guard.ts";
+import { isTestLine } from "../task/test-guard.ts";
 import { testLocations } from "../core/failure-locations.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { readFailure } from "../cifix/logs.ts";

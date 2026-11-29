@@ -7,7 +7,7 @@ import { absolute } from "../build/artifacts.ts";
 import { createTask, warmKeyOf, type Warm } from "../build/tasks.ts";
 import { loadArtifactFiles, loadTasks } from "../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "../cifix/index.ts";
-import { formattingOnly } from "../cifix/guard.ts";
+import { formattingOnly } from "../task/test-guard.ts";
 import type { Git } from "../fixup/git.ts";
 import { rustPlan } from "../worker/rust.ts";
 import { ghCrates, type CratesFetcher } from "../verify/crates.ts";

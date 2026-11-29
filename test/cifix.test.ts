@@ -6,7 +6,7 @@ import { describe, mock, test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { FORMAT_ARTIFACT, gitFormatDiff, runCifix, type CifixDeps } from "../src/cifix/index.ts";
-import { formattingOnly, guardPatch } from "../src/cifix/guard.ts";
+import { formattingOnly, guardPatch } from "../src/task/test-guard.ts";
 import { ASK_PATCH_MAX, ASK_TOO_LARGE_REASON, diffLineCounts } from "../src/cifix/template.ts";
 import { parseFailedLog, parseJobLog, readFailure } from "../src/cifix/logs.ts";
 import { triage, unrelatedTests } from "../src/cifix/triage.ts";

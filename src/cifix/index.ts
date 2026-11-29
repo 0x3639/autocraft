@@ -51,7 +51,7 @@ import { checkoutForPr } from "../sandbox/index.ts";
 import { checkoutDiff } from "../fixup/diff-view.ts";
 import { MAX_PUSHES_PER_PR, MAX_TRIES_PER_PR, type CifixCandidate } from "./candidates.ts";
 import { selectCifix } from "./select.ts";
-import { formattingOnly, guardPatch, TEST_PATH } from "./guard.ts";
+import { formattingOnly, guardPatch, TEST_PATH } from "../task/test-guard.ts";
 import { ownFailure } from "../mainci/no-new.ts";
 import { ASK_TOO_LARGE_REASON, askCiText, askText, commentText, commitMessage } from "./template.ts";
 import { formatDiffPaths, matchPrFiles, triage, unrelatedTests, type Triage } from "./triage.ts";
