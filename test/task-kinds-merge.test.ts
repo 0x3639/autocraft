@@ -184,7 +184,7 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
-        merge: { batch: null, behind: null, mergeable: "conflicting", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
+        merge: { batch: null, behind: null, mergeable: "conflicting", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
       } satisfies Facts;
     },
   };

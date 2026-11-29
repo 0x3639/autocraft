@@ -10,7 +10,7 @@
 // worked out without a model, cheapest first: checks that were red on the default branch at the base too blame no PR
 // (the batch is rebuilt on a newer head, or waits); a failure the log traces to members (batch-blame.ts) tests those
 // alone and rebuilds the rest without them; otherwise the failed runs are rerun once (a flake); then the batch is
-// split in half and each half retried. A single PR still red goes on hold. When the default branch moves, the batch
+// split in half and each half retried. A single PR still red goes to its CI fix. When the default branch moves, the batch
 // is rebuilt on the new head. Every rebuild also takes the PRs a new batch would take now, and a batch whose CI
 // started less than TOPUP_WINDOW_MS ago is rebuilt once to take those that became eligible since. Every GitHub write
 // goes through `exec` / `run`.
@@ -572,22 +572,21 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     return `${branch} moved to ${short(head)} and conflicts with the batch`;
   }
 
-  /** A failed batch: several PRs split in half and each half retried; one PR goes on hold. */
+  /** A failed batch: several PRs split in half and each half retried; one PR that fails alone goes to its CI fix. */
   async function fail(b: BatchView, why: string, failing: FailingTest[] = []): Promise<void> {
     const members = b.members;
     await closePr(b, "Closing: the batch failed. Its PRs are retried in smaller batches or held.");
     if (members.length === 1) {
       const m = members[0]!;
       const summary = why;
-      // The batch row, the repo's smaller batch size, the hold stage row and the audit row in one write.
+      // The batch row, the repo's smaller batch size and the audit row in one write.
       await db.write(async () => {
         await updateBatches(db, [{ id: b.id, at: at(), set: { state: "failed", summary: oneLine(summary, 400) }, size: "shrink" }]);
-        await addStageEvents(db, [stageRow(m.number, "hold", `batch failed at ${short(m.head_oid)}: ${oneLine(summary, 200)}`)]);
         await audit("batch-hold", refOf(m.number), { run: runId, batch: b.branch, summary: oneLine(summary, 200) });
       });
       s.failed.push(m.number);
       s.alone.push({ number: m.number, batch: b.id, failing });
-      log(`  ${b.branch}: ${refOf(m.number)} failed alone; on hold: ${oneLine(summary, 120)}`);
+      log(`  ${b.branch}: ${refOf(m.number)} failed alone; it goes to its CI fix: ${oneLine(summary, 120)}`);
       return;
     }
     await updateBatches(db, [{ id: b.id, at: at(), set: { state: "split", summary: oneLine(why, 400) }, size: "shrink" }]);

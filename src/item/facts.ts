@@ -1,21 +1,24 @@
 // Facts (design 2.1, 2.7): everything next() reads, loaded from the mirror, checks, merges, own_pushes, tasks and
 // questions. Reads only kept tables and the core's own, through the data modules: one wave of reads per kind of fact for
-// many items. The pure parts (accepted heads, the CI summary, review cover, runner routes, pauses) are exported. T1.4.
+// many items. The pure parts (accepted heads, the CI summary, review cover, pauses, pods) are exported; runner routes are
+// in src/runner/core-route.ts. T1.4.
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, itemId, refs, runsAs, type CiFacts, type CiState, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, itemId, refs, runsAs, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused,
 } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
-import { effectsOf, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { effectsOf, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveTasksMany, tasksOf, triesAt } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItems, loadLatestMainHeads, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
-import { countMerges, loadBatches, loadBatchMembership, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
+import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissionDenials, loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
-import { loadRunnerSnapshot, STATUS_FRESH_MS, type RunnerSnapshot, type UserSettings } from "../data/runners/index.ts";
-import { loadEnvs } from "../data/build/index.ts";
+import { loadRunnerSnapshot } from "../data/runners/index.ts";
+import { loadEnvs, type EnvRecord } from "../data/build/index.ts";
+import { envSettings } from "../build/envs.ts";
+import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
@@ -24,11 +27,11 @@ import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { redMainHead, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
-import { repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
+import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
+import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { harnessHealthy } from "../runner/core-health.ts";
-import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
-import { fixRedMainCovers } from "../remote/fix-red-main.ts";
+import { ownRunner, runnerRoute } from "../runner/core-route.ts";
 import { knownOwner } from "../owners.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
@@ -46,12 +49,14 @@ export type FactsDeps = {
   ownDiffs: OwnDiffReader;
   /** Reads a PR head's failed check logs (the no-new-failures rule turns failing checks into tests with it). */
   readHead: HeadRead;
+  /** An autorepin's pin as GitHub has it now (src/task/kinds/autorepin.ts). */
+  repinPin: (db: Db, target: RepinTarget) => Promise<RepinPin>;
 };
 
 let realFreshness: FreshnessRead | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => (layer === "harness" ? harnessHealthy(db) : layerHealthy(layer));
-const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, ...installed });
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, repinPin: (db, target) => repinPin(db, target), ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -307,82 +312,85 @@ export function liveOf(tasks: readonly Task[]): LiveTasks {
   };
 }
 
-// ---- resources: runners, pauses ---------------------------------------------------------------------------------------------
+// ---- resources: pauses, pods -----------------------------------------------------------------------------------------------
 
-/** The Task Runner task choice (src/remote/my-tasks.ts) each model kind falls under, for a runner's unticked tasks. */
-const TASK_CHOICE: Partial<Record<TaskKind, string>> = { review: "review", fix: "fixup", "ci-fix": "fixup", conflict: "fixup", implement: "fix" };
 /** The circuit breaker stage (stage_trips) that covers each pushing kind and the merge. */
 const BREAKER: Partial<Record<TaskKind | "merge", string>> = { fix: "fixup", "ci-fix": "cifix", conflict: "fixup", update: "fixup", implement: "fixissue", merge: "merge" };
 const MODEL_KINDS = TASK_KINDS.filter((k) => !HARNESS_KINDS.includes(k));
 const WRITE = new Set(["write", "maintain", "admin"]);
 
-/** The person whose runner an item's model tasks go to first: the approver, else the starter; never the automatic rule. */
-const firstLogin = (row: ItemRow): string | null => [row.approved?.login, row.started?.login].find((l): l is string => !!l && l !== AUTO_RULE) ?? null;
-/** Work the automatic rule took up: the only work a switch or the surge breaker pauses (owner, 11-28). */
-const automatic = (row: ItemRow): boolean => row.approved?.login === AUTO_RULE || (row.approved === null && row.started?.login === AUTO_RULE);
-
-/** Whether one person's own runner can take a task of the repo now, and why not. */
-export function ownRunner(s: RunnerSnapshot, login: string, repo: string, now: number): RunnerFacts {
-  const mine = s.runners.filter((r) => r.login.toLowerCase() === login.toLowerCase());
-  if (mine.some((r) => freshReady(s, r, now)) && canWriteOf(s)(login, repo)) return { first: login, ready: true };
-  if (mine.some((r) => r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS)) return { first: login, ready: false, why: "busy" };
-  const seen = mine.flatMap((r) => (r.reportedAt ? [r.reportedAt] : []));
-  return { first: login, ready: false, why: "offline", ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) };
-}
-
-/** A user's Task Runner settings let their runners take `kind` tasks of the repo that nobody asked them for. */
-function optsIn(st: UserSettings, repo: string, kind: TaskKind): boolean {
-  const choice = TASK_CHOICE[kind];
-  return !st.manualOnly && (st.repos.length === 0 || st.repos.includes(repo)) && !(choice && st.skipTasks.includes(choice));
-}
+/**
+ * Work the automatic rule took up and no person started or approved: the only work a switch or the surge breaker pauses
+ * (owner, 11-28). A person's start, approval or `take` (which moves the rule's approval to the taker) makes it theirs.
+ */
+const automatic = (row: ItemRow): boolean => {
+  const by = [row.started, row.approved].filter((b) => b !== null);
+  return by.length > 0 && by.every((b) => b.login === AUTO_RULE);
+};
 
 /**
- * Whether some Task Runner, online or not, has opted in for the repo's `kind` tasks: the condition of the automatic merge
- * rule (design 2.4), whose work goes only to opted-in runners.
+ * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switch pause only automatic
+ * work, and the outside-surge breaker only automatic work on an outside author's item; a step's breaker (per repo or for
+ * every repo) and the merge's daily limit pause any. A task a person asked for passes the switch and surge pauses of its
+ * kind (queuedHold). The global switch's ref is `switch:*`.
  */
-export function optedInFor(s: RunnerSnapshot, repo: string, kind: TaskKind): boolean {
-  const canWrite = canWriteOf(s);
-  return s.runners.some((r) => canWrite(r.login, repo) && optsIn(settingsOf(s, r.login), repo, kind));
-}
-
-/**
- * The route of one model kind: the approver's or starter's runner first, then the runners whose users opted in for the repo
- * and that task; a red-main PR's ci-fix also takes runners opted in for Fix red main, Manual only or not (owner, 11-28).
- */
-export function runnerRoute(s: RunnerSnapshot, o: { row: ItemRow; repo: string; kind: TaskKind; redMain: boolean; now: number }): RunnerFacts {
-  const first = firstLogin(o.row);
-  const own = first ? ownRunner(s, first, o.repo, o.now) : null;
-  if (own?.ready) return own;
-  const canWrite = canWriteOf(s);
-  const ready = s.runners.filter((r) => freshReady(s, r, o.now) && canWrite(r.login, o.repo));
-  const takes = ready.some((r) => {
-    const st = settingsOf(s, r.login);
-    if (o.redMain && o.kind === "ci-fix" && st.fixRedMain && fixRedMainCovers(st, [o.repo])) return true;
-    return optsIn(st, o.repo, o.kind);
-  });
-  if (takes) return { first, ready: true };
-  if (own) return own;
-  return { first: null, ready: false, why: ready.some((r) => settingsOf(s, r.login).manualOnly) ? "manual-only" : "not-opted-in" };
-}
-
-/**
- * The pause covering each step (design 5.1 paused). The global pipeline switch, the repo's switch and the outside-surge
- * breaker pause only automatic work; a step's breaker (per repo or for every repo) and the merge's daily limit pause any.
- * A task a person asked for passes the switch and surge pauses of its kind (queuedHold). The global switch's ref is `switch:*`.
- */
-export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
+export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; outside: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
   const out: Partial<Record<TaskKind | "merge", Pause>> = {};
   const auto = automatic(o.row);
   for (const step of [...TASK_KINDS, "merge"] as const) {
     const stage = BREAKER[step];
     if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.repoOn) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
-    else if (auto && o.trips.has(OUTSIDE_SURGE_KEY)) out[step] = { ref: "surge", by: "surge", step };
+    else if (auto && o.outside && o.trips.has(OUTSIDE_SURGE_KEY)) out[step] = { ref: "surge", by: "surge", step };
     else if (stage && o.trips.has(`${stage}:${o.repo}`)) out[step] = { ref: refs.breaker(stage, o.repo), by: "breaker", step };
     else if (stage && o.trips.has(stage)) out[step] = { ref: refs.breaker(stage), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
   }
   return out;
+}
+
+/**
+ * Why an autorepin still waits on its upstream pull request, or null once it can run (design 7.1). The mirror decides
+ * while it has the pull request open, closed, or merged with no `via`. GitHub decides when the mirror does not have it, or
+ * it merged and the commit must reach a `via` branch first: no event marks that, so the sweep's re-run reads it again. A
+ * GitHub read that fails lets the task run, whose own read then fails as infra.
+ */
+async function repinWaits(db: Db, deps: FactsDeps, text: string, mirrored: string | null | undefined): Promise<string | null> {
+  if (mirrored === "OPEN") return "the upstream pull request is open";
+  const target = repinTarget(text);
+  if (!target || target === "off" || (mirrored !== undefined && (mirrored !== "MERGED" || target.via === null))) return null;
+  const pin = await deps.repinPin(db, target).catch(() => null);
+  return pin?.state === "wait" ? pin.why : null;
+}
+
+/** How far back the item's history is read for a failed-alone event's tests. */
+const ALONE_LINES = 200;
+
+/** The tests a failed-alone merge event of `batch` names, newest event first; none when the history no longer holds it. */
+function failingAlone(lines: readonly EventLine[], batch: number): FailingTest[] {
+  for (const l of [...lines].reverse()) {
+    const d = l.data as { kind?: string; event?: { kind?: string; batch?: number; failing?: FailingTest[] } } | null;
+    if (d?.kind === "merge-event" && d.event?.kind === "failed-alone" && d.event.batch === batch) return d.event.failing ?? [];
+  }
+  return [];
+}
+
+/**
+ * Whether pods can start. Every repo's workspace runs in the one environment item sessions use (src/task/workspace.ts
+ * sessionEnv: enabled, kubernetes, neither confidential nor a warm producer): ready while it is the only one and its health
+ * check does not fail. A build pod (lint) runs on any enabled environment that takes PR code.
+ */
+export function podsOf(envs: readonly EnvRecord[]): PodFacts {
+  const ok = (e: EnvRecord): boolean => e.enabled && e.health?.state !== "fail";
+  const session = envs.filter((e) => e.enabled && e.kind === "kubernetes" && !e.confidential && !envSettings(e).warmWriter);
+  return { workspace: session.length === 1 && ok(session[0]!), build: envs.some((e) => !e.confidential && ok(e)) };
+}
+
+/** The items among `keys` whose author is outside (src/data/intake isOutsideAuthor), by `<repo>#<n>`. */
+async function outsideItems(db: Db, keys: ItemKey[]): Promise<Set<string>> {
+  if (!keys.length) return new Set();
+  const [items, insiders] = await db.together(() => Promise.all([loadItems(db, keys, "text"), loadInsiders(db)]));
+  return new Set([...items].filter(([, r]) => isOutsideAuthor(r, insiders)).map(([key]) => key));
 }
 
 // ---- loading ------------------------------------------------------------------------------------------------------------------
@@ -458,9 +466,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner snapshot reads no started work:
   // v2 routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, tokens, snapshot, envs, merged, own] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, tokens, snapshot, envs, merged, own] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
-    loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
+    loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys), loadFailedBatches(db, prKeys),
     loadPermissions(db, permPairs), loadUserTokenStatus(db, [...new Set(permPairs.map((p) => p.login))]),
     loadRunnerSnapshot(db, nowMs, { started: async () => ({ live: [], prs: [] }), denials: loadPermissionDenials }),
     loadEnvs(db, { enabled: true, nowMs }),
@@ -483,18 +491,29 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const redHeads = redMainPrs(prKeys.flatMap((k) => { const it = prs.get(keyOf(k))?.item; return it ? [{ item: k, headRef: it.head_ref, headRepo: it.head_repo }] : []; }),
     redStates, cfg.pipelineLogin);
   const headOfItem = (k: ItemKey): string | null => (rowOf(k).kind === "pr" ? prs.get(keyOf(k))?.item.head_oid ?? null : null);
-  const [commentStats, batchRows, mainFails, tries] = await db.together(() => Promise.all([
+  // The surge breaker pauses automatic work on outside authors' items only: who is outside is read only while it is tripped.
+  const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
+  const [commentStats, batchRows, mainFails, tries, outside] = await db.together(() => Promise.all([
     Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...redHeads].map(async ([key, sha]) => [key, await loadMainFailures(db, key.slice(0, key.lastIndexOf("#")), sha)] as const)).then((xs) => new Map(xs)),
     Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince)] as const)).then((xs) => new Map(xs)),
+    surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
   ]));
+  // A batch that failed with this PR alone at its head; a person's close or requested changes is a refusal, not a CI failure.
+  const aloneOf = new Map(prKeys.flatMap((k) => {
+    const head = headOfItem(k), b = head ? failedBatches.get(headOf(k.repo, k.number, head)) : undefined;
+    return b && b.summary !== CLOSED_BY_PERSON && b.summary !== BLOCKED_BY_REVIEW ? [[keyOf(k), b.id] as const] : [];
+  }));
+  const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set(aloneOf.values())]) : new Map<number, never>();
+  const failedAlone = new Map(await db.together(() => Promise.all([...aloneOf].map(async ([key, batch]) => {
+    const k = present.find((x) => keyOf(x) === key)!;
+    return [key, { batch, commit: aloneBatches.get(batch)?.commit_sha ?? null, failing: failingAlone(await eventLines(db, k, { limit: ALONE_LINES }), batch) }] as const;
+  }))));
   const belowIds = [...new Set([...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])))];
   const below = belowIds.length ? await loadBatches(db, belowIds) : new Map<number, never>();
 
-  // Whether a pod can start: an enabled environment whose health check does not fail. Environments are not per repo.
-  const usable = envs.some((e) => e.health?.state !== "fail");
-  const pods: PodFacts = { workspace: usable, build: usable };
+  const pods = podsOf(envs);
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
   const health = new Map<InfraLayer, Promise<boolean>>();
@@ -517,13 +536,13 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const isRedMain = redHeads.has(key);
     const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
     for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, now: nowMs });
-    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit });
+    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};
     for (const text of repinTexts.get(key) ?? []) {
-      const u = upstreamOf(text), m = u ? upstreams.get(keyOf(u)) : undefined;
-      if (u && m) repins[text] = { item: u, state: prState(m.state) };
+      const u = upstreamOf(text);
+      if (u) repins[text] = { item: u, waits: await repinWaits(db, deps, text, upstreams.get(keyOf(u))?.state) };
     }
     const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, repins };
 
@@ -594,6 +613,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
       approverToken: tokenOk,
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear && !r.missingToken ? "human-review" : null,
+      failedAlone: failedAlone.get(key) ?? null,
     };
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const facts: PrFacts = {

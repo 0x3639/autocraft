@@ -24,7 +24,7 @@ import { loadRunnerSnapshot } from "../data/runners/index.ts";
 import { insertTask, moveTask } from "../data/task/index.ts";
 import type { Command } from "../commands/contract.ts";
 import { AUTO_RULE, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, itemId, type Ask, type AuthorAsk, type By, type Goal, type ItemKey, type ItemKind, type ItemRow, type Parked, type Part, type Reduced, type State, type Surface, type Via } from "./contract.ts";
-import { optedInFor } from "./facts.ts";
+import { optedInFor } from "../runner/core-route.ts";
 import { reduceItem } from "./reduce.ts";
 import { ask } from "./questions.ts";
 import { view } from "./view.ts";
