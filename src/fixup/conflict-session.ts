@@ -17,7 +17,7 @@ import type { FixSessionDeps } from "./session.ts";
 /** A conflicted file as the merge tree holds it: its sections, its text with LF line ends, its mode and whether it had CRLF ones. */
 export type ConflictShown = {
   view: ConflictFile; content: string; mode: string; crlf: boolean;
-  /** Generated output (generatedBy on either side): resolved by running its generator in the session, never by hand; `command` from its header. */
+  /** Generated output (generatedBy on the default branch's side): resolved by running its generator in the session, never by hand; `command` from its header. */
   generated?: { command: string | null };
 };
 

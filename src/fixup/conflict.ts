@@ -64,6 +64,25 @@ export const checkSections = (shown: ConflictFile[], answer: (s: ConflictSection
   shown.map((f) => ({ path: f.path, sections: f.sections.map((s) => ({ id: s.id, line: s.line, before: lastLines(s.before, CHECK_CONTEXT), ours: s.ours, theirs: s.theirs, resolved: answer(s), after: s.after.split(/(?<=\n)/).slice(0, CHECK_CONTEXT).join("") })) }));
 const checkSize = (files: CheckSections): number => untrustedJson({ files }).length;
 
+/**
+ * The check's view of a generated file its generator rewrote in the session: no sections, since generated output may reorder them, and
+ * its change from the pull request's version as a diff (`tree`: the merge with the resolutions).
+ */
+export async function generatedCheckFile(git: Git, head: string, tree: string, t: ConflictShown): Promise<CheckSections[number]> {
+  const diff = await git.must(["diff-tree", "-p", "-r", "--no-renames", "--no-ext-diff", "--no-textconv", head, tree, "--", t.view.path]);
+  return { path: t.view.path, sections: [], generated: { command: t.generated?.command ?? null, diff } };
+}
+
+/** On a quiet pull request, the giveaway among the lines a resolution of `path` wrote that neither side has, or null. */
+function writtenGiveaway(path: string, written: readonly string[]): string | null {
+  return written.length ? patchGiveaway(`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n${written.map((l) => `+${l}`).join("\n")}\n`) : null;
+}
+/** The lines a generated file's diff adds that are in neither side of the merge (`t.content` holds both, with the markers). */
+const generatedWritten = (t: ConflictShown, diff: string): string[] => {
+  const sides = new Set(t.content.split("\n"));
+  return diff.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1)).filter((l) => l !== "" && !sides.has(l));
+};
+
 
 export type ConflictRun = {
   ledger: SessionLedger;
@@ -189,9 +208,11 @@ const countRefusal = (files: readonly string[]): string | null =>
 
 /**
  * The conflicted files of a merge tree as the resolver and the fix session get them: each file's sections (numbered across the
- * files) with their context, within the size caps. `hold`: refused for the same reason at every run for this head.
+ * files) with their context, within the size caps. `hold`: refused for the same reason at every run for this head. A file is
+ * generated output only when its version at `trusted` (a default-branch commit; default `baseSha`) says so: the PR's own header is
+ * its author's to write.
  */
-export async function conflictShown(git: Git, tree: string, head: string, baseSha: string, files: string[], scripts: BuildScripts): Promise<{ ok: true; shown: ConflictShown[] } | { ok: false; reason: string; hold: boolean }> {
+export async function conflictShown(git: Git, tree: string, head: string, baseSha: string, files: string[], scripts: BuildScripts, trusted: string = baseSha): Promise<{ ok: true; shown: ConflictShown[] } | { ok: false; reason: string; hold: boolean }> {
   const hold = (reason: string) => ({ ok: false as const, reason, hold: true });
   const count = countRefusal(files);
   if (count) return hold(count);
@@ -216,7 +237,8 @@ export async function conflictShown(git: Git, tree: string, head: string, baseSh
     if (headFile.ok) locateInHead(view, headFile.content.replace(/\r\n/g, "\n"));
     nextId += view.sections.length;
     // Generated output is rewritten by its generator in a fix session, never shown to a model to merge: no size limit of the views applies.
-    const generated = (headFile.ok ? generatedBy(headFile.content) : null) ?? (baseFile.ok ? generatedBy(baseFile.content) : null);
+    const trustedFile = trusted === baseSha ? baseFile : await git.file(trusted, path);
+    const generated = trustedFile.ok ? generatedBy(trustedFile.content) : null;
     if (generated) { shown.push({ view, content, mode: f.mode, crlf, generated }); continue; }
     const size = view.sections.reduce((n, s) => n + s.before.length + s.ours.length + s.theirs.length + s.after.length, 0);
     if (size > SECTIONS_CAP || view.sections.some((s) => s.ours.length + s.theirs.length > SECTION_CAP)) return hold(`the conflict sections of ${path} are over the size limit`);
@@ -401,7 +423,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       for (const t of shown) {
         const f = t.view;
         if (t.generated) {
-          // As its generator wrote it in the session: CI checks it, as it checks every generated file of the repo.
+          // As its generator wrote it in the session; it is checked below, once the merge tree holds it.
           const text = sessionWhole.get(f.path);
           if (text === undefined) { await fail("refused", `${f.path} is generated, and the fix session's change does not rewrite it`); return; }
           resFiles.push({ path: f.path, mode: t.mode, content: text });
@@ -418,8 +440,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
             const sides = new Set(`${sec.ours}${sec.theirs}`.split("\n"));
             return answerText(res.sections.get(sec.id)!).split("\n").filter((l) => l !== "" && !sides.has(l));
           });
-          const word = written.length ? patchGiveaway(`diff --git a/${f.path} b/${f.path}\n--- a/${f.path}\n+++ b/${f.path}\n@@ -1 +1 @@\n${written.map((l) => `+${l}`).join("\n")}\n`) : null;
-          if (word) { await fail("refused", QUIET_PATCH_REFUSAL); return; }
+          if (writtenGiveaway(f.path, written)) { await fail("refused", QUIET_PATCH_REFUSAL); return; }
         }
         resFiles.push({ path: f.path, mode: t.mode, content });
         const sections = checkSections([f], (s) => answerText(res.sections.get(s.id)!));
@@ -437,6 +458,19 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
         tree = await git.withFiles(merge.tree, resFiles, join(scratch, "index"));
       } finally {
         rmSync(scratch, { recursive: true, force: true });
+      }
+      // A generated file's whole text is the generator's: the check reads its change from the PR's version, as the quiet filter does.
+      for (const t of shown.filter((v) => v.generated)) {
+        const file = await generatedCheckFile(git, head, tree, t);
+        if (quiet && writtenGiveaway(t.view.path, generatedWritten(t, file.generated!.diff))) { await fail("refused", QUIET_PATCH_REFUSAL); return; }
+        if (checkSize([file]) > CHECK_PATCH_CAP) { await fail("refused", `the generated ${t.view.path} changes over the ${CHECK_PATCH_CAP} character limit for the check`); return; }
+        const checkReply = await x.d.check(db, [{ ref, title: c.title, review_reason: c.reason, fixes: [], diff: prDiff.text.slice(0, CHECK_DIFF_CAP), patch: "", conflict: { base: c.base, files: [file] }, ...repoDir }], checkout);
+        if (checkReply === null) { await retry(`the patch check of ${t.view.path} gave no answer`); return; }
+        const verdict = parseCheck(checkReply);
+        if (!verdict.ok) { await retry(`the patch check of ${t.view.path} gave no valid answer: ${verdict.error}`); return; }
+        await recordCheck(db, { kind: "fixup", repo: x.repo, number: c.number, subject: head, patch: JSON.stringify([file]), round: c.attempt, model: CHECK.models[0]!, check: verdict.check, at: x.at() });
+        await audit(db, "fixup", "fixup-check", ref, { run: x.runId, head, verdict: verdict.check.verdict, reasons: verdict.check.reasons, conflict: true, path: t.view.path });
+        if (verdict.check.verdict === "reject") { await fail("rejected", `Opus rejected the generated ${t.view.path}: ${checkLine(verdict.check)}`); return; }
       }
       const changes = await git.rawChanges(merge.tree, tree);
       if (changes.some((ch) => !files.includes(ch[3]!) || ch[0] !== ch[1])) { await fail("refused", "the resolution would change files or modes outside the conflicted files"); return; }
