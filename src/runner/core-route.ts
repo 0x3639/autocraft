@@ -12,9 +12,10 @@ import type { RunnerSnapshot } from "../data/runners/types.ts";
 import { liveRuns } from "../data/task/index.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
+import { skipsIn } from "../remote/my-tasks.ts";
 
-/** The Task Runner task choice (src/remote/my-tasks.ts) each model kind falls under, for a runner's unticked tasks. */
-const TASK_CHOICE: Partial<Record<TaskKind, string>> = { review: "review", fix: "fixup", "ci-fix": "fixup", conflict: "fixup", implement: "fix" };
+/** The Task Runner task choice (src/remote/my-tasks.ts, the `core` stage "Item work") every model kind of a core task falls under. */
+const TASK_CHOICE = "core";
 
 const lower = (s: string) => s.toLowerCase();
 
@@ -27,8 +28,7 @@ const firstLogin = (row: ItemRow): string | null => [row.approved?.login, row.st
  */
 function takesUnasked(st: UserSettings, repo: string, kind: TaskKind, redMain: boolean): boolean {
   if (redMain && kind === "ci-fix" && st.fixRedMain && fixRedMainCovers(st, [repo])) return true;
-  const choice = TASK_CHOICE[kind];
-  return !st.manualOnly && (st.repos.length === 0 || st.repos.includes(repo)) && !(choice && st.skipTasks.includes(choice));
+  return !st.manualOnly && (st.repos.length === 0 || st.repos.includes(repo)) && !skipsIn(st.skipTasks).has(TASK_CHOICE);
 }
 
 /** A fresh, ready runner of the login, which may write to the repo. */

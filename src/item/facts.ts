@@ -385,8 +385,6 @@ export function liveOf(tasks: readonly Task[]): LiveTasks {
 
 // ---- resources: pauses, pods -----------------------------------------------------------------------------------------------
 
-/** The circuit breaker stage (stage_trips) that covers each pushing kind and the merge. */
-const BREAKER: Partial<Record<TaskKind | "merge", string>> = { fix: "fixup", "ci-fix": "cifix", conflict: "fixup", update: "fixup", implement: "fixissue", merge: "merge" };
 const MODEL_KINDS = TASK_KINDS.filter((k) => !HARNESS_KINDS.includes(k));
 const WRITE = new Set(["write", "maintain", "admin"]);
 
@@ -401,20 +399,16 @@ const automatic = (row: ItemRow): boolean => {
 
 /**
  * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switch pause only automatic
- * work, and the outside-surge breaker only automatic work on an outside author's item; a step's breaker (per repo or for
- * every repo) and the merge's daily limit pause any. A task a person asked for passes the switch and surge pauses of its
- * kind (queuedHold). The global switch's ref is `switch:*`.
+ * work, and the outside-surge breaker only automatic work on an outside author's item; the merge's daily limit pauses any.
+ * A task a person asked for passes the switch and surge pauses of its kind (queuedHold). The global switch's ref is `switch:*`.
  */
 export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; outside: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
   const out: Partial<Record<TaskKind | "merge", Pause>> = {};
   const auto = automatic(o.row);
   for (const step of [...TASK_KINDS, "merge"] as const) {
-    const stage = BREAKER[step];
     if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.repoOn) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
     else if (auto && o.outside && o.trips.has(OUTSIDE_SURGE_KEY)) out[step] = { ref: "surge", by: "surge", step };
-    else if (stage && o.trips.has(`${stage}:${o.repo}`)) out[step] = { ref: refs.breaker(stage, o.repo), by: "breaker", step };
-    else if (stage && o.trips.has(stage)) out[step] = { ref: refs.breaker(stage), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
   }
   return out;

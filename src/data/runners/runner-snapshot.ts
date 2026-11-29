@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { loadPermissionDenials } from "../access/index.ts";
-import { loadMainFixApprovals, loadTrackedRepos } from "../control/index.ts";
+import { loadTrackedRepos } from "../control/index.ts";
 import { loadStartedWork } from "../control/started.ts";
 import { loadQueue } from "./calls-read.ts";
 import { FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, INTERACTIVE_PROMPTS } from "./calls-shared.ts";
@@ -20,29 +20,21 @@ const INTERACTIVE_LIKE = INTERACTIVE_PROMPTS.map((p) => `${p}%`);
 
 /** The reads of other modules the snapshot embeds; tests may pass fixed answers in their place. */
 export type SnapshotDeps = {
-  started: (db: Db, now: number) => Promise<{ live: { repo: string; number: number; goal: string; startedBy: string; approvedBy: string | null; state: string; takenBy?: string[] }[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null; takenBy?: string[] }[]; merged?: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }>;
+  started: (db: Db, now: number) => Promise<{ live: { repo: string; number: number; goal: string; startedBy: string; approvedBy: string | null; state: string }[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }>;
   /** Non-write permission checks of every login with a live runner credential, by "login\nrepo", with when each was checked. */
   denials: (db: Db, logins: { runners: true }, now: number) => Promise<Map<string, { checkedAt: string }>>;
-  /** The repos approved for Fix red main, with who approved each (its calls are their work); left out, the control module's rows. */
-  mainFix?: (db: Db) => Promise<{ repo: string; by: string }[]>;
 };
-const mainFixApprovers = async (db: Db): Promise<{ repo: string; by: string }[]> => {
-  const [tracked, approvals] = await db.together(() => Promise.all([loadTrackedRepos(db), loadMainFixApprovals(db, "all")]));
-  return [...approvals].flatMap(([repo, a]) => (tracked.has(repo) ? [{ repo, by: a.by }] : []));
-};
-const REAL: SnapshotDeps = { started: loadStartedWork, denials: loadPermissionDenials, mainFix: mainFixApprovers };
+const REAL: SnapshotDeps = { started: loadStartedWork, denials: loadPermissionDenials };
 
-/** The item core's started-work rows and the Fix red main approvals in the shape the pure builder reads. */
-const startedOf = (w: Awaited<ReturnType<SnapshotDeps["started"]>>, mainfix: { repo: string; by: string }[] = []): StartedWork => ({
-  live: w.live.map((r) => ({ repo: r.repo, number: r.number, goal: r.goal, state: r.state, started_by: r.startedBy, approved_by: r.approvedBy, ...(r.takenBy && { taken_by: r.takenBy }) })),
-  prs: w.prs.map((r) => ({ repo: r.repo, prNumber: r.pr, started_by: r.startedBy, approved_by: r.approvedBy, ...(r.takenBy && { taken_by: r.takenBy }) })),
-  merged: (w.merged ?? []).map((r) => ({ repo: r.repo, prNumber: r.pr, started_by: r.startedBy, approved_by: r.approvedBy })),
-  mainfix,
+/** The item core's started-work rows in the shape the pure builder reads. */
+const startedOf = (w: Awaited<ReturnType<SnapshotDeps["started"]>>): StartedWork => ({
+  live: w.live.map((r) => ({ repo: r.repo, number: r.number, goal: r.goal, state: r.state, started_by: r.startedBy, approved_by: r.approvedBy })),
+  prs: w.prs.map((r) => ({ repo: r.repo, prNumber: r.pr, started_by: r.startedBy, approved_by: r.approvedBy })),
 });
 
 /**
  * Every live Task Runner credential with its status, the settings of their users, live cool-offs, lease counts, permission denials and
- * started work (with the Fix red main approvals), in one wave whatever the number of runners, repos and calls (`access` reads the denials of live runner logins itself).
+ * started work, in one wave whatever the number of runners, repos and calls (`access` reads the denials of live runner logins itself).
  * Cached 2 s per `Db` (`snapshot-cache.ts`), dropped by the writers of runner state.
  */
 export function loadRunnerSnapshot(db: Db, now: number, deps?: SnapshotDeps): Promise<RunnerSnapshot> {
@@ -53,7 +45,7 @@ export function loadRunnerSnapshot(db: Db, now: number, deps?: SnapshotDeps): Pr
 async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<RunnerSnapshot> {
   const q = queryDb(db);
   const iso = new Date(now).toISOString();
-  const [creds, settingRows, cooled, leases, started, denials, mainfix] = await db.together(() => Promise.all([
+  const [creds, settingRows, cooled, leases, started, denials] = await db.together(() => Promise.all([
     q.all(runnerCredentials(db, now).orderBy("t.id")),
     q.all(q.k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
       .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso))),
@@ -64,7 +56,6 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
       .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"])),
     deps.started(db, now),
     deps.denials(db, { runners: true }, now),
-    (deps.mainFix ?? mainFixApprovers)(db),
   ]));
   const logins = [...new Set(creds.map((r) => r.login))];
 
@@ -94,7 +85,7 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
   return {
     at: now, runners, settings: settingsByLogin(settingRows, logins),
     cooled: new Map(cooled.map((c) => [c.login.toLowerCase(), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
-    denied: new Set(denials.keys()), leasedByLogin, started: startedOf(started, mainfix),
+    denied: new Set(denials.keys()), leasedByLogin, started: startedOf(started),
   };
 }
 

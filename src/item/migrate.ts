@@ -11,7 +11,8 @@
 //
 // A real run refuses while the item core is on, and while old work is still in flight (a running job of an old work step, an
 // open merge batch, a fix-session turn): the drain (10.3 step 2) ends those. It ends the old core's live fix sessions and
-// releases their workspaces, and resumes the merge breakers the old core tripped only because a default branch was red.
+// releases their workspaces, and retires the old core's breakers of its push stages and of the merge, which nothing in the new
+// core trips or reads.
 import type { Db } from "../db/index.ts";
 import {
   cutoverBlockers, endFixSessionRows, liveFixSessions, loadOldItems, oldReviews, openItemsPage,
@@ -19,8 +20,7 @@ import {
 } from "../db/core-v2-cutover.ts";
 import { endWorkspace } from "../build/workspaces.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
-import { loadTrackedRepos, loadTrips, readConfig, resumeTripsIf, SETTINGS } from "../data/control/index.ts";
-import type { TripRow } from "../data/control/types.ts";
+import { loadTrackedRepos, loadTrips, readConfig, resumeTrips, SETTINGS } from "../data/control/index.ts";
 import { ensureItemRow, ensureItemRows, eventApplied, insertEventLine, loadItemRows, writeItemRow } from "../data/item/index.ts";
 import { loadRunnerSnapshot } from "../data/runners/index.ts";
 import { insertTask, moveTask } from "../data/task/index.ts";
@@ -92,8 +92,8 @@ export type MigrationReport = {
   fixSessions: OldFixSession[];
   /** Why a real run refused to run (old work in flight, the core on); a dry run lists what a real run would refuse on. */
   refused: string[];
-  /** Merge breakers only a red main tripped: resumed by a real run (design 4.3), listed by a dry run. */
-  breakers: string[];
+  /** The old core's live breakers of its push stages and of the merge, with their reasons: retired by a real run, listed by a dry run. */
+  breakers: { key: string; reason: string }[];
   /** Items whose migration failed, in a dry run; a real run stops at the first one instead. */
   failed: { item: ItemKey; error: string }[];
   dryRun: boolean;
@@ -306,15 +306,13 @@ function interimState(i: Intent): State {
   return i.row.goal === null ? "idle" : "working";
 }
 
-/**
- * Whether every cause on a trip is a red main after one of AutoCraft's merges (`main-ci:<repo>#<n>@<sha>`, the old core's marker).
- * The new core never trips a breaker on red main (design 4.3), so the cut-over resumes these; a trip with any other cause stays.
- */
-export function redMainTrip(t: Pick<TripRow, "stage" | "evidence">): boolean {
-  const repo = /^merge:(.+)$/.exec(t.stage)?.[1];
-  if (!repo) return false;
-  const mark = `main-ci:${repo}#`;
-  return t.evidence.length > 0 && t.evidence.every((e) => e.startsWith(mark) && /^\d+@[0-9a-f]+$/.test(e.slice(mark.length)));
+/** The stage_trips stages of the old core's push steps and its merge; only the outside-surge breaker has a writer in the new core. */
+const OLD_STAGES = ["fixup", "cifix", "implement", "fixissue", "merge"];
+
+/** Whether a stage_trips key (`<stage>` or `<stage>:<repo>`) is a breaker of the old core's push stages or merge. */
+export function oldStageTrip(key: string): boolean {
+  const i = key.indexOf(":");
+  return OLD_STAGES.includes(i < 0 ? key : key.slice(0, i));
 }
 
 // ---- the run ------------------------------------------------------------------------------------------------------------------
@@ -380,9 +378,10 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
     for (const x of report.fixSessions) if (ended.has(x.id) && x.workspaceId !== null) await deps.endWorkspace(db, x.workspaceId);
   }
 
-  // 2b. Red main pauses no merge in the new core: the merge breakers the old core tripped only for a red main are resumed.
-  const redMain = [...(await loadTrips(db)).values()].filter(redMainTrip);
-  report.breakers = o.dryRun ? redMain.map((t) => t.stage) : (await resumeTripsIf(db, redMain.map((t) => t.stage), "migration", redMainTrip)).map((t) => t.key);
+  // 2b. The new core trips and reads no breaker of the old push stages or the merge (design 4.3: no pause on red main), so their
+  // live trips are retired; each is named in the report with its reason.
+  const oldTrips = [...(await loadTrips(db)).values()].filter((t) => oldStageTrip(t.stage));
+  report.breakers = o.dryRun ? oldTrips.map((t) => ({ key: t.stage, reason: t.reason })) : await resumeTrips(db, oldTrips.map((t) => t.stage), "migration");
 
   // 3. Every item with intent.
   const old = await loadOldItems(db, RULE_STATUSES);
