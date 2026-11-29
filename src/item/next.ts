@@ -157,6 +157,9 @@ export function nextPr(f: PrFacts): Next {
   }
   // 15
   if (ci.state === "pending" || ci.state === "unreported") return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} is ${ci.state}`);
+  // GitHub marks CI red when one job fails, while others still run: it serves no log of a run in progress and refuses to rerun it,
+  // so the comparison, a rerun and a CI fix wait until every check at the head ended (the checks' results end the wait).
+  if (ci.state === "red" && ci.running > 0) return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} failed in ${ci.failingChecks.join(", ") || "a check"}; ${ci.running} of ${ci.total} checks still run`);
   if (ci.state === "red") {
     // 16. A red-main PR's targets count as red: it exists to fix them.
     const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
@@ -167,6 +170,12 @@ export function nextPr(f: PrFacts): Next {
         const reruns = ci.rerunsAtHead + 1;
         const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
         return wait(ciWait(f, reruns), [rerun], "CI failed transiently: rerun the failed jobs");
+      }
+      // Failed tests nothing in the log ties to the PR's changes look flaky: the failed jobs are rerun once before a CI fix.
+      if (ci.flakyTests?.length && ci.rerunsAtHead === 0 && ci.failingRunIds.length > 0) {
+        const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:1`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
+        const shown = ci.flakyTests.slice(0, 3).join(", ") + (ci.flakyTests.length > 3 ? ", …" : "");
+        return wait(ciWait(f, 1), [rerun], `The failing tests (${shown}) are outside the PR's changes: rerun the failed jobs once`);
       }
       // Whether the failures are new is unknown while a log is unread (design 4.3).
       if (ci.noNewFailures === "unknown" && !targetsFail) return githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet");
@@ -407,6 +416,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
         case "human-review": return f.merge.humanRule === "human-review";
         case "protected-file": return true;
+        // Until the head moves, or the author's fork now allows the edits the refusal named.
+        case "cannot-push": return f.github.head === c.head && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""));
       }
   }
 }

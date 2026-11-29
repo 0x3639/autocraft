@@ -243,10 +243,19 @@ function withModel(end: RunEnd, model: string | undefined): RunEnd {
  * failure of the work, so it is not `failed`: nothing was pushed, and the work is done again at the new head, whose head-moved
  * event resets the tries. A refusal at an unchanged head makes the trigger still hold, so the reducer counts it as a try.
  */
-const superseded = (g: Extract<GateResult, { pass: false }>): RunEnd => ({
+const superseded = (g: Extract<GateResult, { pass: false }>): RunEnd => g.problems.some((p) => p.code === "push-denied") ? pushDenied(g) : ({
   end: "outcome", outcome: "nothing-to-do",
   result: { summary: `Nothing was pushed: the gate refused the push at ${g.step}: ${g.problems.map((p) => p.detail).join("; ") || "no reason given"}.` },
 });
+
+/**
+ * A push GitHub refuses for good (no access to the branch, a workflow file): another try would be refused the same way, so the
+ * try ends with `cannot-push`, which asks a person at once (the author allows edits, or a person pushes) instead of a retry.
+ */
+const pushDenied = (g: Extract<GateResult, { pass: false }>): RunEnd => {
+  const detail = g.problems.filter((p) => p.code === "push-denied").map((p) => p.detail).join("; ");
+  return failed(`Nothing was pushed: ${detail}`, { rule: "cannot-push", detail });
+};
 
 /**
  * The task stopped being `running` while its try ran: cancelled (hold, backlog, close, a reopen, a person's request that replaced

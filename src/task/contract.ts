@@ -217,7 +217,7 @@ export type GateStep = (typeof GATE_STEPS)[number];
 
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
-  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "out-of-scope" | "blocking" | "push-refused"
+  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "out-of-scope" | "blocking" | "push-refused" | "push-denied"
   | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
 

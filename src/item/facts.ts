@@ -26,7 +26,8 @@ import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
-import { headReadKey, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
+import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
+import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
 import type { Reading } from "../task/ci-logs.ts";
 import { redMainHead, redMainIntentKey, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
@@ -518,6 +519,20 @@ async function noNew(db: Db, repo: string, head: string, failing: FailingTest[],
   return await noNewFailures(db, repo, { head, base: null }, failing, null, Date.now(), read, inTx);
 }
 
+/**
+ * The log triage of a red head whose checks all ended (src/task/ci-triage.ts), from the head's read the no-new-failures reading
+ * made: a network or runner error with no error in the code makes it transient, and failed tests nothing ties to the PR's changed
+ * files (`prFiles`) are flaky. Nothing while no read of the head exists yet: the reading after it comes back here.
+ */
+async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[]): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests">>> {
+  if (sum.state !== "red" || sum.running > 0 || sum.transient) return {};
+  const read = await knownHeadRead(db, repo, sum.head);
+  if (!read) return {};
+  if (infraOnly(read, sum.failingChecks)) return { transient: true };
+  const flaky = unrelatedTests(read, sum.failingChecks, prFiles);
+  return flaky.length ? { flakyTests: flaky } : {};
+}
+
 // ---- pure: live tasks ---------------------------------------------------------------------------------------------------------
 
 export function liveOf(tasks: readonly Task[]): LiveTasks {
@@ -900,10 +915,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
-      noNewFailures: sum.state !== "red" ? true : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
+      // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
+      noNewFailures: sum.state !== "red" ? true : sum.running > 0 ? "unknown" : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
         given: deps.headRead,
         missed: () => deps.readLater!(`logs:${headReadKey(k.repo, head)}`, () => noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead)),
       } : {}),
+      ...(await triageAt(db, k.repo, sum, (files.get(key) ?? []).map((f) => f.path))),
       fresh: "unknown",
       forkRunsAwaiting: fork.awaiting,
       forkApprovalRefused: refusedRun ?? fork.denied,
@@ -1052,7 +1069,7 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
   const fork = forkRuns(approval, head);
   return {
     ...sum, rerunsAtHead: reruns,
-    noNewFailures: sum.state !== "red" ? true : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain, read),
+    noNewFailures: sum.state !== "red" ? true : sum.running > 0 ? "unknown" : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain, read),
     fresh: "unknown", forkRunsAwaiting: fork.awaiting, forkApprovalRefused: refused ?? fork.denied, touchesWorkflows: false,
   };
 }

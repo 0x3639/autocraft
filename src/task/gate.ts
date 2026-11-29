@@ -1,5 +1,6 @@
 // The gate (design 3.2): one for every push. Head lease, mechanical checks, dependency rule, lint on a fresh build pod,
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
+import { slugOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type TaskKind } from "./contract.ts";
@@ -33,7 +34,8 @@ export type GateDeps = {
    * The push with the head lease, recorded in own_pushes. A refusal that says the branch moved or cannot take the push is
    * `ok: false`; GitHub or the network failing for a moment throws InfraError("github").
    */
-  push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string }>;
+  /** `denied`: GitHub refuses the push for good (no access to the branch, a workflow file); only a person can change that. */
+  push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string; denied?: true }>;
   /**
    * The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none.
    * `failed`: Cargo could not resolve the change's dependencies.
@@ -72,7 +74,7 @@ const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().
  * for good (no access to the fork, a workflow file, a protected branch), pushes nothing and says why; a failure that passes is
  * infra on the github layer.
  */
-export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<{ ok: true; head: string } | { ok: false; detail: string }> {
+export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<{ ok: true; head: string } | { ok: false; detail: string; denied?: true }> {
   const { repo, number } = input.task.item;
   const action = TASK_PUSH_ACTION[input.task.kind];
   if (!action) return { ok: false, detail: `a ${input.task.kind} task pushes no pull request branch` };
@@ -89,6 +91,10 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   if (r.code === 0) return { ok: true, head: input.commit };
   const f = pushFailure(r.stderr, "GitHub refused the push to the pull request's branch");
   if (f.kind === "retry" && f.infra) throw new InfraError("github", oneLine(f.reason));
+  if (f.kind === "denied" || f.kind === "workflows") {
+    const noEdits = row.head_repo.toLowerCase() !== slugOf(repo).toLowerCase() && !row.maintainer_can_modify;
+    return { ok: false, denied: true, detail: oneLine(`${f.reason}${noEdits ? ": the branch is on the author's fork, which does not allow edits by maintainers" : ""}`) };
+  }
   return { ok: false, detail: oneLine(f.reason) };
 }
 
@@ -125,7 +131,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     if (late.length) return { pass: false, step, problems: late };
     step = "push";
     const pushed = await deps.push(input, db);
-    if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };
+    if (!pushed.ok) return { pass: false, step, problems: [problem(step, pushed.denied ? "push-denied" : "push-refused", pushed.detail)] };
     return { pass: true, head: pushed.head, ...(pushed.pr !== undefined && { pr: pushed.pr }), steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
   } catch (e) {
     const layer = infraLayerOf(e);
@@ -147,7 +153,7 @@ export async function mergeGate(db: Db, input: GateInput, deps: Pick<GateDeps, "
     if (refused.length) return { pass: false, step, problems: refused };
     step = "push";
     const pushed = await deps.push(input, db);
-    if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };
+    if (!pushed.ok) return { pass: false, step, problems: [problem(step, pushed.denied ? "push-denied" : "push-refused", pushed.detail)] };
     return { pass: true, head: pushed.head, steps: [{ step: "lease", ok: true }, { step: "push", ok: true }] };
   } catch (e) {
     const layer = infraLayerOf(e);

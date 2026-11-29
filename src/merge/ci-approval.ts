@@ -5,9 +5,20 @@
 import { ciAt } from "./ci-state.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { loadChecks } from "../data/mirror/index.ts";
-import { loadRunApprovals, markRereads, recordRuns as saveRuns } from "../data/merge/index.ts";
+import { loadRunApprovals, markRereads, recordRuns as saveRuns, RUNS_DENIED, runsSig, saveRunResults } from "../data/merge/index.ts";
 import type { RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
+import { guardBatchRuns, type Live } from "../github/guard.ts";
+import { ghApproveRun, type Writer } from "../github/write.ts";
+import type { Exec } from "../github/git.ts";
+import { slugOf } from "../owners.ts";
+
+/** GitHub's answer for a run that waits for no approval any more. */
+export const NOT_WAITING = /not waiting for approval/i;
+/** GitHub's answer when the identity may not approve runs: asking again changes nothing until the permission is granted. */
+export const NO_PERMISSION = /Resource not accessible by integration|Must have admin rights/i;
+/** Refusals of one run before AutoCraft leaves it to a person. */
+const MAX_RUN_FAILURES = 3;
 
 export type { Suite, WaitingRun };
 
@@ -50,4 +61,50 @@ export async function overallsAt(db: Db, prs: readonly { repo: string; number: n
     const row = checks?.get(key);
     return [key, ciAt({ head_oid: p.head, overall: p.overall, checks: row?.head_oid === p.head ? row.checks : null }, p.head, { optional: optionalOf.get(p.repo) ?? [], approvedRuns: r?.approved.length ?? 0 })];
   }));
+}
+
+/**
+ * Approves the runs GitHub holds for approval on a batch PR (it comes from the pipeline account's fork): its code is its members'
+ * code, each reviewed at the head it was batched at (guardBatchRuns). Runs of other events are left alone. A refusal of the
+ * identity's permission is stored (RUNS_DENIED), so the batch's note says a person approves them, until the installation's
+ * permissions change (clearRunDenials) or other runs wait; a run GitHub refused MAX_RUN_FAILURES times is left to a person too.
+ * The batch pass calls it each time it finds runs waiting at the tip. Returns what it did, for the pass's log.
+ */
+export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live: Live }, batch: { repo: string; number: number; head: string }, members: { number: number; head: string }[]): Promise<string> {
+  const key = headOf(batch.repo, batch.number, batch.head);
+  const stored = (await loadRunApprovals(db, [{ repo: batch.repo, number: batch.number }])).get(key);
+  if (!stored || RUNS_DENIED in stored.failed) return stored ? "the identity may not approve its runs" : "no runs wait";
+  let runs = stored.runs;
+  if (stored.reread) {
+    const r = await d.exec("gh", ["api", `repos/${slugOf(batch.repo)}/actions/runs?head_sha=${batch.head}&status=action_required&per_page=100`]);
+    if (r.code !== 0) return "the runs waiting for approval could not be read";
+    type Reply = { workflow_runs?: { id: number; name?: string | null; event?: string; head_sha?: string; head_repository?: { full_name?: string } | null; repository?: { full_name?: string } | null }[] };
+    runs = ((JSON.parse(r.stdout) as Reply).workflow_runs ?? []).filter((x) => x.head_sha === batch.head && x.head_repository?.full_name !== x.repository?.full_name)
+      .map((x) => ({ id: x.id, name: x.name ?? "", event: x.event ?? "" }));
+  }
+  const todo = runs.filter((r) => r.event === "pull_request" && (stored.failed[String(r.id)] ?? 0) < MAX_RUN_FAILURES);
+  if (!todo.length) {
+    if (stored.reread) await saveRunResults(db, [{ key, runs, approved: [], failed: stored.failed, approvedNow: false }]);
+    return runs.length ? "no run AutoCraft may approve" : "no runs wait";
+  }
+  const g = await guardBatchRuns(db, batch, members, d.live);
+  if ("refused" in g) return `not approved: ${g.refused}`;
+  const done: number[] = [];
+  const failed: Record<string, number> = { ...stored.failed };
+  let denied = false, stopped: string | null = null;
+  for (const run of todo) {
+    let r;
+    // A paced write budget or a write that could not go out ends this pass's approvals; the next batch pass tries again.
+    try { r = await ghApproveRun(d.w, d.exec, g, run.id, { head: batch.head, workflow: run.name }); }
+    catch (e) { stopped = String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200); break; }
+    const text = `${r.stderr} ${r.stdout}`;
+    if (r.code === 0 || NOT_WAITING.test(text)) done.push(run.id);
+    else if (NO_PERMISSION.test(text)) { denied = true; break; }
+    else failed[String(run.id)] = (failed[String(run.id)] ?? 0) + 1;
+  }
+  const left = runs.filter((r) => !done.includes(r.id));
+  if (denied) failed[RUNS_DENIED] = runsSig(left);
+  await saveRunResults(db, [{ key, runs: left, approved: done, failed, approvedNow: done.length > 0 }]);
+  if (denied) return "GitHub refused the identity the approval of runs";
+  return `approved ${done.length} of ${todo.length} runs${stopped ? `; stopped: ${stopped}` : ""}`;
 }

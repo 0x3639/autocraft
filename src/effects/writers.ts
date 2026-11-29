@@ -19,6 +19,7 @@ import { readLive } from "../github/live.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadRunApprovals, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
+import { NOT_WAITING, NO_PERMISSION } from "../merge/ci-approval.ts";
 import type { WaitingRun } from "../data/merge/types.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -41,10 +42,6 @@ export type WriterDeps = {
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
-/** GitHub's answer for a run that waits for no approval any more. */
-const NOT_WAITING = /not waiting for approval/i;
-/** GitHub's answer when the identity may not approve runs: asking again changes nothing until the permission is granted. */
-const NO_PERMISSION = /Resource not accessible by integration|Must have admin rights/i;
 
 function failed(what: string, r: ExecResult): Error {
   const why = `${what}: ${oneLine(r.stderr || r.stdout) || `exit code ${r.code}`}`;

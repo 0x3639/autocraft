@@ -224,6 +224,7 @@ function cannotWhy(rule: string | null): string {
     case "protected-file": return t("The fix needs a protected file only a person can change");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
+    case "cannot-push": return t("AutoCraft cannot push to the PR's branch");
     default: return t("Only a person can do the next step");
   }
 }

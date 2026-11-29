@@ -189,7 +189,8 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * What a `cannot` question says only a person can do: the four rules of design 5.2 and nothing else. `protected-file` comes
  * from a task's end (`FailedEnd.cannot`, src/task/contract.ts); the other three from the merge facts.
  */
-export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default";
+/** `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a workflow file). */
+export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
@@ -352,8 +353,17 @@ export type CiFacts = {
   failingChecks: string[];
   /** The failed workflow runs at the head (ids from the checks' links), what a `rerun-failed` effect reruns (check 17). */
   failingRunIds: string[];
-  /** Every failure is a time-out, a cancel or a lost runner (design 2.7 check 17). */
+  /**
+   * Every failure is a time-out, a cancel or a lost runner, or its log shows a network or runner error and no error in the code
+   * (design 2.7 check 17).
+   */
   transient: boolean;
+  /**
+   * The failed tests, when the failure is tests only and nothing in the log ties them to the PR's changed files (no build or lint
+   * error, no failed test in a changed module, no panic or backtrace location in a changed file): a flaky test, rerun once before a
+   * CI fix (src/task/ci-triage.ts). Absent or empty otherwise.
+   */
+  flakyTests?: string[];
   rerunsAtHead: number;
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";

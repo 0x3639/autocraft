@@ -6,7 +6,16 @@ import { queryDb } from "../../db/query-db.ts";
 /** One failed check of a head as a comparison reads it (src/mainci/no-new.ts). */
 export type CheckFailures = {
   steps: { step: string; keys: string[]; targets: string[]; crash: boolean }[]; tests: string[]; summary: string[] | null; bad: string | null; runId: number | null;
+  /**
+   * What the log text says beside its failures (src/task/ci-triage.ts): `infra`, a network or runner error and no error in the code;
+   * `build`, a compile, build or lint error; `places`, the source paths of panics and backtraces. Absent in reads made before they existed.
+   */
+  signals?: { infra: boolean; build: boolean; places: string[] };
+  /** The workflow run of the check (a PR head's read only): null when it is no `pull_request` run or GitHub did not say when it was made. */
+  run?: CheckRun | null;
 };
+/** A check's workflow run: its attempt and when GitHub made it, which fixes the default-branch head its merge commit holds. */
+export type CheckRun = { attempt: number; createdAt: string };
 /** The failures of a red default-branch head, per failed check (`keys`); unread while a log could not be read, gone when GitHub no longer serves one. */
 export type MainFailures = { repo: string; headSha: string; state: "read" | "unread" | "gone"; keys: Record<string, CheckFailures>; reason: string | null; readAt: string };
 

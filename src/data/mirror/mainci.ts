@@ -87,6 +87,12 @@ export async function loadDecidingHeads(db: Db, hidden: HiddenRepos): Promise<Ma
   return out;
 }
 
+/** When each kept default-branch head of `repo` was first seen and committed, oldest first, tracked or not (the no-new-failures rule's run bases). */
+export async function loadMainHeadTimes(db: Db, repo: string): Promise<{ head_sha: string; first_seen_at: string; committed_at: string | null }[]> {
+  const q = queryDb(db);
+  return await q.all(q.k.selectFrom("main.main_ci as m").select(["m.head_sha", "m.first_seen_at", "m.committed_at"]).where("m.repo", "=", repo).orderBy("m.first_seen_at"));
+}
+
 /** Heads keyed "repo@sha" (missing ones have no entry). */
 export async function loadMainCiAt(db: Db, pairs: { repo: string; sha: string }[]): Promise<Map<string, MainHeadRow>> {
   const out = new Map<string, MainHeadRow>();
