@@ -1,7 +1,6 @@
 // What the merge mechanics ask of the core that drives them: which PRs merge directly and which a batch may take, in order;
 // whether each may still merge at its head, and as whom; and the write grants. The mechanics judge no approval of their own.
-// The item core supplies one (src/merge/adapter.ts, from the queue next() keeps); the planner supplies the other
-// (src/core/merge-legacy.ts) until it is deleted.
+// The item core supplies it (src/merge/adapter.ts, from the queue next() keeps).
 import type { BatchMember, BatchView } from "../data/merge/types.ts";
 import type { Guarded, Live, Refused } from "../github/guard.ts";
 import type { Identity } from "../github/identity.ts";

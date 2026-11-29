@@ -116,7 +116,7 @@ export const hhmm = (ms: number): string => new Date(ms).toISOString().slice(11,
 
 /**
  * The line of work that waits for one person's Task Runner (waitingOnIn, or loginWaitIn's renewal), in the words of the item's state
- * line (src/workflow/waits.ts). `shown`: the reader may see whose runner it is and why it cannot claim (operators and maintainers);
+ * line. `shown`: the reader may see whose runner it is and why it cannot claim (operators and maintainers);
  * others read the person by role (hiddenWaitText).
  */
 export function runnerWaitText(w: RunnerWait | { login: string; renewsAt: number }, shown: boolean): string {
@@ -254,7 +254,7 @@ export async function noTakerFor(db: Db, repo: string, step: string, nowMs: numb
  * that counts and is not held for the user who started its work (started.ts) gets the same mark (no_taker_since), and is withdrawn once
  * the mark is NO_TAKER_MS old. Before that, queued calls whose items all merged or closed are withdrawn (withdrawGoneCalls), so one the sync
  * did not see close (queued before that rule, say) ends here; their jobs skip the item. One statement, one read wave and one write transaction.
- * Then `stalled` gets the calls that cannot run now (StalledHook; src/core/runner-room.ts stallNotices tells the people whose work they are). Returns the
+ * Then `stalled` gets the calls that cannot run now (StalledHook). Returns the
  * number of calls withdrawn.
  */
 export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stalled?: StalledHook } = {}): Promise<number> {

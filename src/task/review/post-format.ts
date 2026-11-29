@@ -1,6 +1,6 @@
 // The post format of reviews on GitHub: model names, cleaned lines and links, and the Markdown review the review-post step
 // posts (fixed layout: the verdict wording, the review's own text, cleaned because it is untrusted model output, and the short
-// head commit). No Node imports: the Prompts page lists the template through src/act/templates.ts.
+// head commit). No Node imports: the Prompts page lists the template.
 
 import { dropMarkup, outsideCode, scrubMarkdown, type ScrubOptions } from "./public-text.ts";
 
@@ -99,7 +99,7 @@ export type RecommendInput = {
   verdict: string;
   /** The PR's merge queue entry (take and take-fix reviews only), or null when it has none. */
   queue: { path: MergePath; state: string } | null;
-  /** A person or the repo approved the merge (src/core/may.ts). */
+  /** A person or the repo approved the merge. */
   mergeApproved: boolean;
   /** Our pushes to the PR are approved and its branch accepts them. */
   canPush: boolean;

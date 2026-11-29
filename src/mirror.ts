@@ -322,7 +322,7 @@ const mentions = (body: unknown, names: string[]): number => {
 };
 
 function commentRows(repo: string, kind: Kind, n: Node, own: string[]): CommentInsert[] {
-  // `counted`: whether the entry counts as new discussion for the review stage (src/review/discussion.ts).
+  // `counted`: whether the entry counts as new discussion for a review.
   const counted = (c: Node) => Number(isCounted({ author: login(c.author), association: c.authorAssociation, bot: c.author?.__typename === "Bot", prAuthor: login(n.author), state: c.state, body: c.body, inline: c.comments?.totalCount }));
   const rows: CommentInsert[] = (n.comments?.nodes ?? []).filter(Boolean).map((c: Node) =>
     ({ repo, number: n.number, id: c.id, kind: "comment", author: login(c.author), created_at: c.createdAt, body: c.body, review_state: null, commit_oid: null, counted: counted(c), author_association: c.authorAssociation ?? null, mentions_pipeline: mentions(c.body, own), url: c.url ?? null }));

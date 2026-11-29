@@ -44,11 +44,7 @@ export const POD_STATES: WorkspaceStateName[] = ["starting", "seeding", "ready"]
  */
 export const SECURITY_WORKSPACE_OWNER = "security fix session";
 export const isSecurityWorkspace = (w: { owner: string | null }): boolean => w.owner?.startsWith(`${SECURITY_WORKSPACE_OWNER} `) === true;
-/** The owner prefix of the workspaces of PR fix sessions (`<prefix> <session id>`). */
-export const FIX_SESSION_WORKSPACE_OWNER = "fix session";
-/** A PR fix session's workspace: the work its steps keep is stored with them, so its volume is only a warm cache. */
-export const isPrFixSessionWorkspace = (w: { owner: string | null }): boolean => w.owner?.startsWith(`${FIX_SESSION_WORKSPACE_OWNER} `) === true;
-/** The owner prefix of a review's own workspace (`<prefix> <job id, or - and a nonce> <repo>#<n>`, src/fixsession/review.ts). */
+/** The owner prefix of a review's own workspace (`<prefix> <job id, or - and a nonce> <repo>#<n>`). */
 export const REVIEW_WORKSPACE_OWNER = "review";
 /**
  * A review workspace's owner: the job that made it, or outside a job `-` and `nonce` (one per review, so two reviews of one PR

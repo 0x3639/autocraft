@@ -211,8 +211,8 @@ export function decideAct(facts: ActFacts, write: "yes" | "no" | "unknown" | "ca
 
 /**
  * Whether an approval a person gave, or work they started, still counts for the repo: the act rule (an operator's or maintainer's AutoCraft
- * role, write access, the app identity) over what GitHub last answered. The write permission is the pipeline's to keep fresh
- * (src/preapproval/permissions.ts). "unknown" when GitHub has not confirmed it within HOLD_MAX, or never answered: the caller keeps the
+ * role, write access, the app identity) over what GitHub last answered. The write permission is the pipeline's to keep fresh.
+ * "unknown" when GitHub has not confirmed it within HOLD_MAX, or never answered: the caller keeps the
  * state, carries nothing out and waits for the read; also while writes go out as the box account, which the act rule lets nobody use. "no"
  * only on the role or on GitHub's own answer within PERM_READ_TTL.
  */

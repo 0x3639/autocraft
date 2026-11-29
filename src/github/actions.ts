@@ -1,4 +1,4 @@
-// Kept apart from write.ts so src/live.ts can use it without loading the database module.
+// Kept apart from write.ts so src/db/live.ts can use it without loading the database module.
 /** Audit actions that are writes on GitHub, with the label the GitHub activity page shows. */
 export const GITHUB_ACTIONS: Record<string, string> = {
   "labels-apply": "Labelled",

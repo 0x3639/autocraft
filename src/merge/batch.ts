@@ -95,7 +95,6 @@ export type BatchDeps = {
   root: string;
   /** Reads a maintainer's write permission through the GitHub App (default `appPermission`). */
   permission?: RefreshDeps["permission"];
-  /** What combining overlapping members runs on: their fix sessions and the patch check (src/merge/overlap.ts). */
 };
 
 export type BatchParams = {

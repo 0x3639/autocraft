@@ -1,7 +1,7 @@
 // The item session (design 3.1): one model session per item, in a workspace pod at the item's head, resumed across its
 // pushing tasks; the read-only form for reviews and replies, in a workspace of its own that ends with its task. A try runs
 // turns until the session reports an outcome; a pushing try reads the change from the pod, passes it through the gate and
-// sends a refusal back as a follow-up turn, at most twice. Rebuilt from src/fixsession and src/implement/session.ts.
+// sends a refusal back as a follow-up turn, at most twice.
 import type { Db } from "../db/index.ts";
 import type { ItemKey, Part, Question } from "../item/contract.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";

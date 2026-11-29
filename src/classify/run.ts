@@ -725,7 +725,6 @@ export async function runJev(db: Db, runId: string, items: Item[], width?: numbe
       }
     }), width);
   } finally {
-    // The Plan stops holding the prioritize step for the failed items until their input changes (src/core/decide-item.ts).
     const kept = await db.write(async () => {
       if (o.keepEarlier) await keepEarlierUsage(db, runId, sinkUsage.map((r) => r.agent));
       await recordUsage(db, sinkUsage);

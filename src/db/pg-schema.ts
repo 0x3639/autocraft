@@ -72,7 +72,7 @@ const ever = (name: string, table: string) => `${fn(name, `  INSERT INTO ever_tr
 CREATE OR REPLACE TRIGGER ${name} AFTER INSERT ON ${table} FOR EACH ROW WHEN (NEW.repo IS NOT NULL) EXECUTE FUNCTION trg_${name}();`;
 const FTS_NONE = { none: "the generated fts column keeps the search vector current" };
 // item_plans_rev moves once per writing transaction, at its first write to item_plans: the row stays locked to commit,
-// so a read later in the same transaction sees the moved counter (src/core/plan-cache.ts keeps that value).
+// so a read later in the same transaction sees the moved counter (the old core's plan cache keeps that value).
 const planRev = (name: string, op: string) => `CREATE OR REPLACE TRIGGER ${name} AFTER ${op} ON item_plans FOR EACH ROW EXECUTE FUNCTION trg_item_plans_rev();`;
 const PLAN_REV_FN = fn("item_plans_rev", `  IF current_setting('autocraft.item_plans_rev', true) IS DISTINCT FROM '1' THEN
     PERFORM set_config('autocraft.item_plans_rev', '1', true);

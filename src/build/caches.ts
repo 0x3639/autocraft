@@ -2,7 +2,7 @@
 // state per repository and the crate mirror's git allowlist (hand-kept and derived) (GET /api/envs/caches, `autocraft-server envs caches`).
 // Only the runner reads the Kubernetes API, so its pod launcher stores what it read in the settings row CACHE_REPORT_KEY
 // (CacheReporter); the dashboard and the CLI combine that with the warm tasks and settings in the database (cacheReport).
-// The row is bookkeeping for the planner and bumps only the `envs` topic (src/live.ts).
+// The row is bookkeeping for the planner and bumps only the `envs` topic (src/db/live.ts).
 import type { CacheHeld, CacheNode, CachePlaced, CacheRepo, CacheReport, TaskState } from "../../web/src/api/types.ts";
 import { normalizeRepo } from "../cratemirror/git.ts";
 import type { Db } from "../db/index.ts";

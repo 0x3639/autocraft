@@ -89,7 +89,7 @@ export async function freshWrite(db: Db, login: string, repo: string, permission
   return await cached(PERM_READ_TTL) ?? { kind: "no" };
 }
 
-/** `canWrite` and `writeError` of a command actor (src/workflow/apply.ts Actor) from `freshWrite`, one check per repo. */
+/** `canWrite` and `writeError` of a command actor from `freshWrite`, one check per repo. */
 export function writeAccess(db: Db, login: string, permission?: PermissionFn): { canWrite: (repo: string) => Promise<boolean>; writeError: (repo: string) => Promise<string | null> } {
   const memo = new Map<string, Promise<WriteCheck>>();
   const check = (repo: string): Promise<WriteCheck> => {

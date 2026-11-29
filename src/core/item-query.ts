@@ -1,4 +1,4 @@
-// The Items browser's search grammar, shared by the server (src/data/views/items-browse.ts), the web page and its mock.
+// The Items browser's search grammar, shared by the server, the web page and its mock.
 // A query is words and qualifiers, GitHub style: `is:pr is:open label:bug sort:updated crash`. A qualifier is `key:value`, a
 // comma list of values matches any of them, a leading `-` negates it, and `"quoted text"` keeps spaces in a value or a phrase.
 // Words that are no qualifier are the full-text search; `#123` matches the number. `items:craft-libs/3217,designcraft/12` lists
@@ -16,7 +16,7 @@ export type ItemQuery = { terms: QueryTerm[]; text: string; numbers: number[]; s
 export const SORTS: readonly SortKey[] = ["updated", "created", "comments", "priority", "discord"];
 export const DEFAULT_SORT: SortKey = "updated";
 
-/** `is:` flags beyond type and state. `draft`: an open draft pull request; `ready`: an open pull request that is not a draft (`draft:true` and `draft:false` are the same terms); `outside`: the author is not an owner, member or collaborator; `mine`: I started, approved, held or answered it; `stuck` and `stale`: the liveness check's verdicts (src/liveness.ts). */
+/** `is:` flags beyond type and state. `draft`: an open draft pull request; `ready`: an open pull request that is not a draft (`draft:true` and `draft:false` are the same terms); `outside`: the author is not an owner, member or collaborator; `mine`: I started, approved, held or answered it; `stuck` and `stale`: the liveness check's verdicts. */
 export const FLAGS = ["draft", "ready", "outside", "mine", "asked", "approved", "duplicate", "security", "stuck", "stale", "outside-held"] as const;
 /** Flags only operators and maintainers may filter by. */
 export const STAFF_FLAGS: readonly string[] = ["security", "stuck", "stale"];

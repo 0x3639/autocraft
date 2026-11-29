@@ -166,7 +166,7 @@ export function capJson(v: unknown, depth = 0): unknown {
 /**
  * A failure of a workspace's infrastructure, not of what runs in it: the workspace or its pod is gone or not running (but not killed by
  * its own workload, such as out of memory), or the exec connection to the pod failed before the command's exit status
- * (ExecResult.transport). Steps read it as no try of their own work (src/fixup/push-error.ts infraOf).
+ * (ExecResult.transport). Steps read it as no try of their own work (src/github/push-error.ts infraOf).
  */
 export class WorkspaceInfraError extends BuildError {}
 

@@ -1,6 +1,6 @@
 /**
  * Which server topics each query reads. The server bumps a topic when a table
- * behind it changes (src/live.ts: TOPIC_TABLES); a query is refetched when one of
+ * behind it changes (src/db/live.ts); a query is refetched when one of
  * its topics changes. The first matching prefix wins, longest prefix first.
  * A key that matches nothing is refetched on every change, so a new query is
  * correct before it is listed here.

@@ -1,7 +1,7 @@
 // Filing-only repos: public repos of any owner that the Discord issue bot offers without tracking them. Where the GitHub
 // App covers the repo the bot files into it as the app ("Submit for me"); elsewhere the draft offers only the prefilled
 // GitHub link. Coverage is read when it is needed (appCovers), never stored. Sync, the pipeline and the bot's search never
-// read this table. The one write such a repo gets is the bot's new issue and its label (guardBotFiling in src/core/guard.ts).
+// read this table. The one write such a repo gets is the bot's new issue and its label (guardBotFiling in src/github/guard.ts).
 import { execFile } from "node:child_process";
 import { OWNER } from "../owners.ts";
 import { listRepoOwner, ownerAllowed } from "../github/allowed-owners.ts";

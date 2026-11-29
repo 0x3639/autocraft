@@ -1,5 +1,5 @@
 // Help: an index and short pages. Commands, controls, entries, blockers and weights are drawn
-// from src/commands/vocab.ts and src/workflow/status.ts, the same lists every surface uses.
+// from src/commands/vocab.ts, the same lists every surface uses.
 import type { FeatureModule } from "../../registry/types";
 import { lazyView } from "../../registry/lazyView";
 import { t } from "../../../../src/i18n/index.ts";

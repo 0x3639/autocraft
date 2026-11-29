@@ -2,7 +2,7 @@
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { batches, greatest, inList, least, schemaEb, tupleIn, valuesTable, ciEq, ref, type Eb } from "../../db/kx.ts";
+import { batches, greatest, inList, least, schemaEb, tupleIn, valuesTable, ref, type Eb } from "../../db/kx.ts";
 import { approvedLaneJob, resumingJobs } from "../jobs/fragments.ts";
 import { loadJobs } from "../jobs/index.ts";
 import { adoptableCall } from "./fragments.ts";
@@ -216,14 +216,6 @@ export async function withdrawGoneCalls(db: Db, now: number = Date.now()): Promi
 const withdrawGone = async (db: Db, now: number, more: (eb: Eb) => Expression<SqlBool> | null): Promise<number[]> =>
   await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed`, now, (eb) => eb.and([eb("state", "=", "queued"), ...[more(eb)].filter((x) => x !== null),
     itemsGoneExpr(eb, "remote_calls.id", { promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]));
-
-/** Withdraws queued or leased conversation turn calls (`conversation.turn`, `interactive.conversation-turn`) bound to `forLogin` that name `ref`. */
-export async function withdrawTurnCalls(db: Db, a: { ref: string; forLogin: string; reason: string }): Promise<number> {
-  const it = splitRef(a.ref);
-  return (await withdrawWhere(db, a.reason, Date.now(), (eb) => eb.and([eb("prompt_id", "in", ["conversation.turn", "interactive.conversation-turn"]), eb("repo", "=", it.repo), eb("state", "in", ["queued", "leased"]),
-    ciEq(db, "for_login", eb.val(a.forLogin)),
-    eb.exists(schemaEb(eb).selectFrom("main.remote_call_items as ci").select(eb.lit(1).as("one")).where("ci.call_id", "=", ref<number>("remote_calls.id")).where("ci.repo", "=", it.repo).where("ci.number", "=", it.number))]))).length;
-}
 
 /** Sets the claim level of the queued calls of each item (the highest level named when a call has several items). */
 export async function setCallLevels(db: Db, rows: { ref: string; level: number }[]): Promise<number> {

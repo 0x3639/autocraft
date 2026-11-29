@@ -577,7 +577,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     attempt,
     // An idle helper, with what it takes (the user's picks narrowed by the helper's list): an author's claim gives way to it
     // (idleOthers). The fast lane and the own lane say nothing about the helper's other slots.
-    // A claim that left calls for want of login room says when the login renews (the wait lines of the items, src/workflow/waits.ts).
+    // A claim that left calls for want of login room says when the login renews (the wait lines of the items).
     idle: async (now) => {
       if (tooLong) await runners.markLoginRenewal(db, caller.tokenId, nowMs + claim.maxTimeoutSeconds! * 1000 + LOGIN_ROOM_SLACK_MS);
       else if (!fast && !own && !oldHelper) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers], repos: repos ? [...repos] : null });

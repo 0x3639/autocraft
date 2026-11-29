@@ -1,4 +1,4 @@
-// The PR's own diff at two of its heads, for a review of the commits after an accepted head (src/task/kinds/review.ts, src/review/opus.ts): each head diffed against
+// The PR's own diff at two of its heads, for a review of the commits after an accepted head (src/task/kinds/review.ts): each head diffed against
 // its merge base with the base branch, as GitHub shows a PR's diff. Read from git in the shared repository cache, GitHub's compare when git
 // cannot say; never from a cache that a new runner process lacks.
 import { BASE_NAME } from "../../core/rules.ts";
@@ -28,7 +28,7 @@ export async function ownDiffsAt(git: Git, from: string, to: string, baseTip: st
 }
 
 /**
- * The own diffs from git: the base branch, the PR's head ref and each commit fetched into the shared bare cache (src/fixup/git.ts), which the
+ * The own diffs from git: the base branch, the PR's head ref and each commit fetched into the shared bare cache, which the
  * review's checkout uses too. A head the PR no longer has (a force-push) is fetched by its id. No size limit: the diff is computed locally.
  */
 export async function gitOwnDiffs(repo: string, number: number, baseRef: string, from: string, to: string, git = new Git(exec, fixupDir(), repo)): Promise<OwnDiffs> {

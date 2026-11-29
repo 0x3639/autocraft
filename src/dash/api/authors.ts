@@ -1,5 +1,5 @@
 // GET /api/authors/:login: an author's item counts in the repos the reader may see, for the author page and the hover card on
-// author names. The team mark follows the Items rows (src/data/views/items-browse.ts): a repo association of owner, member or
+// author names. The team mark follows the Items rows: a repo association of owner, member or
 // collaborator, and for operators and maintainers also AutoCraft's operators, maintainers and own logins; bots have none.
 import type { AuthorStats } from "../../../web/src/api/types.ts";
 import { loadAuthorCounts } from "../../data/views/author-counts.ts";

@@ -50,7 +50,7 @@ export async function repoLabels(client: Querier, repo: string, wait: Wait = sle
 
 /**
  * Creates the missing labels of the set, or of `only` (lower-case names) when given. Returns the names missing (created when apply).
- * `members`: the verdicts of the items the labels are for (src/core/guard.ts guardRepo).
+ * `members`: the verdicts of the items the labels are for (src/github/guard.ts guardRepo).
  */
 export async function ensureLabels(client: Querier, repo: string, apply: boolean, w: Writer, wait: Wait = sleepMs as Wait, by: By = CLI_BY, o: { only?: ReadonlySet<string>; members?: readonly { ok: boolean }[] } = {}): Promise<LabelDef[]> {
   const have = await repoLabels(client, repo, wait);

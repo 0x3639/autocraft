@@ -1,6 +1,6 @@
 // Long-polling claims (protocol 4): a claim that finds nothing to take and has no reason to give waits up to its hold time
 // for a call. Calls are queued by job processes, not by the dashboard, so a waiting claim cannot be woken in-process: while
-// any claim waits, one timer reads the `remote-queue` topic's change counter (src/live.ts) and, when it moved, tries the
+// any claim waits, one timer reads the `remote-queue` topic's change counter (src/db/live.ts) and, when it moved, tries the
 // waiting claims one at a time, oldest first. Each claim is also tried in full every RETRY_MS and once at its deadline.
 import { isBusy } from "../db.ts";
 import type { ClaimReply } from "./protocol.ts";

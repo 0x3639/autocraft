@@ -26,8 +26,8 @@ export async function saveStatusComments(db: Db, rows: StatusRow[]): Promise<voi
 }
 
 /**
- * Records that a command's reply on the item showed the question `key` (`<workflow id>:<rec_at>`): the status comment pings nobody about it
- * (src/prstatus/ping.ts). An item without a status comment row gets one that holds only this.
+ * Records that a command's reply on the item showed the question `key` (`<workflow id>:<rec_at>`): the status comment pings nobody about it.
+ * An item without a status comment row gets one that holds only this.
  */
 export async function markQuestionShown(db: Db, repo: string, number: number, key: string, at: string): Promise<void> {
   const q = queryDb(db);

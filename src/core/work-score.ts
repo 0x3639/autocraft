@@ -1,5 +1,5 @@
 // The one order of work, in every queue: started items of weight 3 and up by weight, then the older workflow; then items nobody started,
-// by rank; then started items of weight 2 and below. The SQL form is workScore (src/data/workflow/fragments.ts).
+// by rank; then started items of weight 2 and below.
 
 /** Started work of at most this weight comes after unstarted work. */
 export const LOW_WEIGHT = 2;

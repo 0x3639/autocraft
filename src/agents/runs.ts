@@ -61,7 +61,7 @@ export async function finishCallRun(db: Db, o: Outcome, summary?: string): Promi
   });
 }
 
-/** The latest progress line of a running call (src/classify/progress.ts). */
+/** The latest progress line of a running call. */
 export async function setRunProgress(db: Db, id: number, line: string): Promise<void> {
   await inference.setRunProgress(db, [{ id, line }]);
 }

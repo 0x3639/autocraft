@@ -9,7 +9,7 @@ registerTriggerSource("sync",
   { table: "sync_runs" },
 );
 
-// A PR's changed files decide which approved PRs land together (src/core/decide.ts overlapHolds).
+// A PR's changed files decide which approved PRs land together.
 registerTriggerSource("items",
   { table: "items" },
   { table: "comments" },

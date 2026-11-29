@@ -1,5 +1,5 @@
 // Server-sent events for GET /api/live. One watcher reads the `change_seq` markers
-// (src/live.ts) and tells every connected browser which topics changed. The stream
+// (src/db/live.ts) and tells every connected browser which topics changed. The stream
 // carries topic names and counters only, never data: browsers refetch through the API.
 import type { ServerResponse } from "node:http";
 import { exclusive } from "../../async-seq.ts";

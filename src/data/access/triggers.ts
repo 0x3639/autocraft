@@ -17,7 +17,7 @@ registerTriggerSource("access",
   { table: "sessions", ops: ["INSERT","DELETE"] },
 );
 
-// Who is an operator decides whose words become owner statements (src/data/conversations/statements.ts).
+// Who is an operator decides whose words become owner statements (src/data/memory/statements.ts).
 registerTriggerSource("statement-sources",
   { table: "access", ops: ["INSERT", "DELETE"] },
   { table: "access", ops: ["UPDATE"], when: "old.login IS NOT new.login OR old.role IS NOT new.role" },

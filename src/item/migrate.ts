@@ -57,7 +57,7 @@ export type Intent = {
   ask: Ask | null;
   /** `auto-eligible` for the automatic rule's work, checked eligible (ruleWhy): that event's own transition sets the goal. */
   event: "migrated" | "auto-eligible";
-  /** The old row had no accepted_head: the accepted head is its base_head, as the old evidence read it (src/core/evidence.ts acceptedHeads). */
+  /** The old row had no accepted_head: the accepted head is its base_head, as the old core read it. */
   acceptedFromBase?: true;
 };
 
