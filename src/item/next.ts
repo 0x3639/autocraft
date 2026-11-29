@@ -14,7 +14,22 @@ import type { Effect } from "../effects/contract.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
-  return facts.kind === "pr" ? nextPr(facts) : nextIssue(facts);
+  return pacedHold(facts, facts.kind === "pr" ? nextPr(facts) : nextIssue(facts));
+}
+
+/**
+ * A wait whose own write (a fork-run approval, a close) GitHub's write budget or rate limit holds back waits on that limit
+ * (design 5.1 `github`): it names the limit and when the write is tried again, and ends with `github-budget` once a held write
+ * of the limit went through (src/effects/outbox.ts).
+ */
+function pacedHold(f: Facts, n: Next): Next {
+  if (n.type !== "wait" || !f.paced?.length) return n;
+  const held = f.paced.find((p) => n.effects.some((e) => e.key === p.key));
+  if (!held) return n;
+  const at = held.until.slice(11, 16);
+  const reason = held.ref === "rate-limit" ? `GitHub's rate limit: retry at ${at} UTC` : `GitHub write budget: retry at ${at} UTC`;
+  const wait: Wait = { kind: "github", ref: held.ref, since: since(f, "github", held.ref), detail: { what: held.ref === "rate-limit" ? "rate-limit" : "budget", reason } };
+  return { type: "wait", wait, effects: n.effects, why: `${n.why}; ${reason}` };
 }
 
 // ---- checks a PR and an issue share (2.7 checks 2–6a; 2.8 check 2) -------------------------------------------------------

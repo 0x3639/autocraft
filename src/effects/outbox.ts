@@ -6,6 +6,8 @@ import { itemId, type ItemKey } from "../item/contract.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { onRegression } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
+import { pacedBy, pacedResultOf } from "./paced.ts";
+import { emit } from "../item/events.ts";
 
 export type EffectSender = (db: Db, row: EffectRow) => Promise<EffectOutcome>;
 
@@ -23,12 +25,13 @@ const ORDERED_KINDS: readonly EffectKind[] = ["status-comment", "comment-edit"];
 const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed"];
 
 /**
- * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. A thrown error is retried
- * on the series; only the writer's explicit `retry: false` is final. A failure past the last retry is an `effect-failed`
+ * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. A write GitHub's budget
+ * or rate limit held back stays pending until the limit frees and counts no try. A thrown error is retried on the series; only
+ * the writer's explicit `retry: false` is final. A failure past the last retry is an `effect-failed`
  * history line; it never changes the item's state. Does nothing while core_v2 is off.
  */
-export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender }): Promise<{ sent: number; failed: number; retried: number }> {
-  const out = { sent: 0, failed: 0, retried: 0 };
+export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender }): Promise<{ sent: number; failed: number; retried: number; paced: number }> {
+  const out = { sent: 0, failed: 0, retried: 0, paced: 0 };
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return out;
   const send = o?.send ?? sendEffect;
   for (const row of await dueEffects(db, now, o?.limit ?? 50)) {
@@ -46,6 +49,18 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
     try {
       outcome = await send(db, row);
     } catch (e) {
+      // GitHub's write budget or rate limit held it back: no try counted, pending until the limit frees, and the limit named
+      // for the items whose next step waits on it (src/item/next.ts pacedHold).
+      const paced = pacedBy(e, Date.parse(now));
+      if (paced) {
+        const nextAt = new Date(paced.until).toISOString();
+        if (await settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt, error: paced.reason, result: { paced: { ref: paced.ref, reason: paced.reason } } })) {
+          out.paced++;
+          // The item's step reads the limit now: its wait names it instead of the step it holds back.
+          if (!wasPaced(row)) await recheckHeld(db, row, now);
+        }
+        continue;
+      }
       outcome = { ok: false, error: e instanceof Error ? e.message : String(e), retry: true };
     }
     // What a filed issue starts is done before the row settles: a send that stops in between is sent again, finds the issue
@@ -58,23 +73,49 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       }
     }
     if (outcome.ok) {
-      if (await settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result: outcome.result ?? null })) out.sent++;
+      if (await settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result: outcome.result ?? null })) {
+        out.sent++;
+        // A write the limit held went through: the limit freed, so every item waiting on it is re-checked.
+        const held = pacedResultOf(row.result);
+        if (held) await emit(db, { kind: "github-budget", ref: held.ref, at: now, keys: [{ kind: "github", ref: held.ref }] });
+      }
       continue;
     }
     const tries = row.tries + 1;
     if (outcome.retry && tries <= EFFECT_BACKOFF_MS.length) {
       const nextAt = new Date(Date.parse(now) + EFFECT_BACKOFF_MS[tries - 1]).toISOString();
-      if (await settleEffect(db, row.id, { state: "pending", tries, nextAt, error: outcome.error })) out.retried++;
+      if (await settleEffect(db, row.id, { state: "pending", tries, nextAt, error: outcome.error, ...(wasPaced(row) ? { result: null } : {}) })) {
+        out.retried++;
+        if (wasPaced(row)) await recheckHeld(db, row, now);
+      }
     } else {
       const failed = await db.write(async () => {
         if (!(await settleEffect(db, row.id, { state: "failed", tries, doneAt: now, error: outcome.error }))) return false;
         await recordEffectFailed(db, row, outcome.error, now);
         return true;
       });
-      if (failed) out.failed++;
+      if (failed) {
+        out.failed++;
+        if (wasPaced(row)) await recheckHeld(db, row, now);
+      }
     }
   }
   return out;
+}
+
+const wasPaced = (row: EffectRow): boolean => pacedResultOf(row.result) !== null;
+
+/** Kinds no next() wait sends (bookkeeping, often in bulk): their holding back changes no item's step. */
+const NOT_WAITED_ON: readonly EffectKind[] = ["status-comment", "comment-edit", "notify", "assignment"];
+
+/**
+ * The item of an effect that GitHub's limit began or stopped holding back: a waiting item's step reads the change at once
+ * (src/item/next.ts pacedHold). A write no wait sends, or an item that is not waiting, needs no step.
+ */
+async function recheckHeld(db: Db, row: EffectRow, now: string): Promise<void> {
+  if (NOT_WAITED_ON.includes(row.effect.kind) || (await loadItemRow(db, row.effect.item))?.state !== "waiting") return;
+  const { recheckItem } = await import("../item/reduce.ts");
+  await recheckItem(db, row.effect.item, now, "recheck", { event: "github-budget" }).catch((e) => console.error(`core: ${itemId(row.effect.item)} not re-checked after a GitHub limit: ${e instanceof Error ? e.message : String(e)}`));
 }
 
 /**

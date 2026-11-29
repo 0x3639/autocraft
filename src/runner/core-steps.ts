@@ -11,7 +11,8 @@ import { queueStatusEffects } from "../prstatus/write.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
-import { emit } from "../item/events.ts";
+import { drainInbox, emit } from "../item/events.ts";
+import { inboxDue, releaseFailedInbox } from "../data/item/inbox.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
 import { loadFacts, prefetchFreshness, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
@@ -79,11 +80,13 @@ export const LAYER_PROBE_MS = 5 * 60_000;
 export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o?: StepOptions): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
   const flips = await healthFlips(db, now, deps);
+  // Events a commit stored and never applied (a crash, a failed reduce whose retry came due).
+  const drained = await drainInbox(db, now);
   const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
-  if (mark !== null && mark >= now) return { did: flips };
+  if (mark !== null && mark >= now) return { did: flips + drained };
   const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
   await writeSetting(db, SETTINGS.coreDueAt.name, now);
-  return { did: out.filter((r) => r.changed).length + flips };
+  return { did: out.filter((r) => r.changed).length + flips + drained };
 }
 
 /**
@@ -95,6 +98,8 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o
 async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<number> {
   let n = 0;
   if (await releaseFaults(db, deps?.codeVersion ?? codeVersion(), now)) {
+    // Events the reducer failed on to the end of the retry series: new code may apply them.
+    await releaseFailedInbox(db, now);
     await emit(db, { kind: "health-changed", layer: "harness", healthy: true, at: now, keys: [{ kind: "infra", ref: "harness" }] });
     n++;
   }
@@ -123,10 +128,11 @@ async function layersToProbe(db: Db, nowMs: number): Promise<InfraLayer[]> {
   });
 }
 
-/** Whether an item step has work: a wait comes due after the last one's mark, new code to release faults, or a health check due. */
+/** Whether an item step has work: a wait comes due after the last one's mark, new code to release faults, a health check or a stored event due. */
 export async function itemWork(db: Db, now: string): Promise<boolean> {
   if ((await loadCoreHealth(db)).releasedFor !== codeVersion()) return true;
   if ((await layersToProbe(db, Date.parse(now))).length) return true;
+  if (await inboxDue(db, now)) return true;
   const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
   if (mark !== null && mark >= now) return false;
   return (await waitsDue(db, now, { ...(mark !== null && { after: mark }), limit: 1 })).length > 0;

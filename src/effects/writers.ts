@@ -28,6 +28,10 @@ import { readKeyFile, readTokenFile } from "../discord/keys.ts";
 import { noticeSenderOf } from "../discord/alerts.ts";
 import { RestClient, type DiscordRest } from "../discord/rest.ts";
 import { discordReplyWriter } from "../discord/reply-v2.ts";
+import { claimForWork, issueInfo, pullRequestInfo, releaseItem } from "../github/claim.ts";
+import { pipelineMe } from "../github/pipeline-account.ts";
+import { ownerOf } from "../owners.ts";
+import { forPerson, worked } from "./assignment.ts";
 
 /** The audit login of the core's writes. */
 export const ACTOR = "core";
@@ -219,6 +223,26 @@ async function notify(db: Db, d: WriterDeps, e: Of<"notify">): Promise<unknown> 
   return r.sent ? { notified: e.login } : { notified: null, why: r.why };
 }
 
+/**
+ * Assigns the pipeline's account while AutoCraft works the item, or takes its own assignment back once the item waits on a
+ * person, read from the item's row when sent: an item that moved back since is left as it is. An instance whose GitHub
+ * writes have no user account (the app alone) assigns nobody.
+ */
+async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: EffectRow): Promise<unknown> {
+  const it = await loadItemRow(db, e.item);
+  if (!it) return { skipped: "the item core holds no row" };
+  if (e.assign ? !worked(it) : !forPerson(it)) return { skipped: `the item is ${it.state} now` };
+  const me = await pipelineMe((line) => console.log(line), d.exec);
+  if (!me) return { skipped: "no user account to assign" };
+  const g = await grants(db, e);
+  const q = d.querier();
+  const w = { db, login: ACTOR };
+  const { repo, number } = e.item;
+  if (e.assign) return { assigned: await claimForWork(w, g.item, q, repo, number, it.kind, me, { effect: row.id }, (line) => console.log(line)) };
+  const info = await (it.kind === "pr" ? pullRequestInfo(q, ownerOf(repo), repo, number) : issueInfo(q, ownerOf(repo), repo, number));
+  return { unassigned: await releaseItem(w, g.item, q, repo, number, info, me, { effect: row.id }) };
+}
+
 /** Every writer the core sends through. `request-merge` never reaches a writer (the effects step runs the merge pass instead). */
 export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   let client: Querier | undefined;
@@ -252,6 +276,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     "open-issue": (db, e, row) => openIssue(db, d, e, row),
     "ask-author": (db, e, row) => askAuthor(db, d, e, row),
     notify: (db, e) => notify(db, d, e),
+    assignment: (db, e, row) => assignment(db, d, e, row),
     ...redMainWriters(),
   };
 }

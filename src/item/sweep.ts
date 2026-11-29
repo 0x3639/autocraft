@@ -1,8 +1,9 @@
-// The sweep (design 2.6): every 10 minutes re-run the reducer for every item that is not idle, parked or terminal, and
-// check invariants I1–I5. A sweep that changes an item's state counts in health as a missed event. T1.3.
+// The sweep (design 2.6): every 10 minutes re-run the reducer for every item that is not idle, parked or terminal, apply the
+// end or reopening the mirror shows for a row in any state, and check invariants I1–I5. A sweep that changes an item's state
+// counts in health as a missed event. T1.3.
 import type { Db } from "../db/index.ts";
 import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId } from "./contract.ts";
-import type { ItemKey, ItemRow, State, WaitKind } from "./contract.ts";
+import type { ItemEvent, ItemKey, ItemRow, State, WaitKind } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import type { Question } from "./contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -10,7 +11,7 @@ import * as taskData from "../data/task/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadOpenNumbers } from "../data/mirror/index.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
-import { recheckItem, stateOf } from "./reduce.ts";
+import { recheckItem, reduceItem, stateOf } from "./reduce.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
 
@@ -33,6 +34,8 @@ export type SweepDeps = {
   mergeCallLive: typeof mergeCallLive;
   /** Open mirror items of tracked repos, by kind: what I1 says has a row. */
   openItems: (db: Db) => Promise<{ item: ItemKey; kind: ItemRow["kind"] }[]>;
+  rowsOffMirror: typeof itemData.rowsOffMirror;
+  reduceItem: (db: Db, event: ItemEvent) => ReturnType<typeof reduceItem>;
 };
 
 async function openItems(db: Db): Promise<{ item: ItemKey; kind: ItemRow["kind"] }[]> {
@@ -48,16 +51,27 @@ export const SWEEP_DEPS: SweepDeps = {
   ensureItemRow: itemData.ensureItemRow, openQuestionsOf: itemData.openQuestionsOf,
   liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
   recheckItem: (db, item, at) => recheckItem(db, item, at, "sweep"),
-  mergeCallLive, openItems,
+  mergeCallLive, openItems, rowsOffMirror: itemData.rowsOffMirror,
+  reduceItem: (db, event) => reduceItem(db, event),
 };
 
 /**
- * Re-runs every working, waiting and asking item (a state or wait it changes is a missed event, `corrected`), then checks
+ * Applies the end or reopening the mirror shows for a row it contradicts, in any state, then re-runs every working, waiting
+ * and asking item (a state or wait either changes is a missed event, `corrected`), then checks
  * I1–I5 and I10 on every open row. An open mirror item with no row gets one (state idle) and is reported under I1.
  */
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
   const report: SweepReport = { checked: 0, corrected: [], violations: [] };
+
+  // Rows in any state whose end or reopening on GitHub never reached the core (a lost event, a write that sent none): the
+  // event the mirror shows, applied first so the re-runs below see the result.
+  for (const r of await d.rowsOffMirror(db)) {
+    const event: ItemEvent = r.github === "OPEN" ? { item: r.item, at: now, key: `reopened:${r.updatedAt ?? now}`, kind: "reopened" }
+      : r.github === "MERGED" ? { item: r.item, at: now, kind: "merged", by: r.mergedBy, sha: null } : { item: r.item, at: now, kind: "closed", by: null };
+    const done = await d.reduceItem(db, event);
+    if (done.after !== r.state) report.corrected.push({ item: r.item, waitKind: null });
+  }
 
   for await (const page of pages(db, d, SWEPT_STATES)) {
     for (const item of page) {

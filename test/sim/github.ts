@@ -273,7 +273,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
         record({ item: e.item, kind: e.kind, as, detail: e.reason });
         if (it && it.state === "open") await ended(it, "closed", as ?? SIM_APP, null);
         return { ok: true, result: null };
-      case "delete-branch": case "notify":
+      case "delete-branch": case "notify": case "assignment":
         record({ item: e.item, kind: e.kind, as });
         return { ok: true, result: null };
       case "open-issue": {

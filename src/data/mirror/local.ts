@@ -43,7 +43,8 @@ const keyedCols = ({ repo, number, ...rest }: Parameters<typeof kx.valuesTable>[
  * The one writer for local state after a GitHub write: one `db.write`, one statement per patch kind present, the audit rows of base changes
  * through `control.addAudit`, the stage rows of label patches through `planner.addStageEvents`, and a `diff_facts` delete for a `base` patch
  * without `keepDiff`, and the withdrawal of the queued model calls whose items it merged or closed (runners withdrawGoneItemCalls). Each patch writes only while its guard holds (`merged`, `state`: the item is OPEN; `live`: the PR's head); `changed`
- * lists the items a statement matched. A patch of an item given twice in one kind: the last wins.
+ * lists the items a statement matched. A patch of an item given twice in one kind: the last wins. The items a `state` patch ended
+ * and the PRs a `base` patch moved send their item events in the same transaction (src/mirror-events.ts emitLocal).
  */
 export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ changed: RefKey[] }> {
   if (!patches.length) return { changed: [] };
@@ -56,10 +57,12 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
     const open = (eb: kx.AnyEb) => [eb("it.state", "=", "OPEN")];
 
     const ended: RefKey[] = [];
+    const based: { item: { repo: string; number: number }; base: string; head: string }[] = [];
     if (merged.length) ended.push(...await updateItemsFrom(db, merged.map((p) => ({ repo: p.repo, number: p.number, at: p.at })), { ...ONE, at: "text" },
       (eb) => ({ state: eb.val("MERGED"), merged_at: eb.fn.coalesce("it.merged_at", eb.ref("v.at")), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.at")) }), open));
-    if (state.length) ended.push(...await updateItemsFrom(db, state.map((p) => ({ repo: p.repo, number: p.number, state: p.state, at: p.at ?? null })), { ...ONE, state: "text", at: "text" },
-      (eb) => ({ state: eb.ref("v.state"), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.at")) }), open));
+    const stated = state.length ? await updateItemsFrom(db, state.map((p) => ({ repo: p.repo, number: p.number, state: p.state, at: p.at ?? null })), { ...ONE, state: "text", at: "text" },
+      (eb) => ({ state: eb.ref("v.state"), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.at")) }), open) : [];
+    ended.push(...stated);
     add(ended);
     // The queued model calls of items that left the pipeline go with them.
     await withdrawGoneItemCalls(db, ended.map(splitKey));
@@ -84,6 +87,7 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
         add(await updateItemsFrom(db, moved.map((p) => ({ repo: p.repo, number: p.number, base: p.baseRef })), { ...ONE, base: "text" }, (eb) => ({ base_ref: eb.ref("v.base") })));
         await addAudit(db, moved.map((p) => ({ login: p.by ?? "merge", action: "base-changed", target: refKey(p.repo, p.number), details: { head: p.head, from: was.get(refKey(p.repo, p.number)) ?? null, base: p.baseRef } })));
       }
+      based.push(...moved.map((p) => ({ item: { repo: p.repo, number: p.number }, base: p.baseRef, head: p.head })));
     }
 
     if (live.length) {
@@ -114,11 +118,16 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
         add(hit.map((r) => refKey(r.repo, r.number)));
       }
     }
+    // The item core hears of what a sync would not see as a change any more: a close found by a live read, a base we moved.
+    // A merge we made reaches it as the merge mechanics' event.
+    const byRef = new Map(state.map((p) => [refKey(p.repo, p.number), p.state] as const));
+    const { emitLocal } = await import("../../mirror-events.ts");
+    await emitLocal(db, { ended: stated.map((r) => ({ item: splitKey(r), state: byRef.get(r)! })), based });
     return { changed: [...changed] };
   });
 }
 
-/** Items GitHub no longer returns: CLOSED (closed_at kept when set) with an `item-gone` audit row for each item that was still OPEN, and their queued model calls withdrawn. Returns the items closed. */
+/** Items GitHub no longer returns: CLOSED (closed_at kept when set) with an `item-gone` audit row for each item that was still OPEN, their queued model calls withdrawn, and a `closed` item event in the same transaction. Returns the items closed. */
 export async function closeGoneItems(db: Db, refs: RefKey[], now: string): Promise<number> {
   if (!refs.length) return 0;
   return await db.write(async () => {
@@ -126,6 +135,8 @@ export async function closeGoneItems(db: Db, refs: RefKey[], now: string): Promi
       (eb) => ({ state: eb.val("CLOSED"), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.now")) }), (eb) => [eb("it.state", "=", "OPEN")]);
     await addAudit(db, closed.map((target) => ({ login: "sync", action: "item-gone", target, details: { reason: "not found or transferred on GitHub; marked CLOSED" }, at: now })));
     await withdrawGoneItemCalls(db, closed.map(splitKey));
+    const { emitLocal } = await import("../../mirror-events.ts");
+    await emitLocal(db, { ended: closed.map((r) => ({ item: splitKey(r), state: "CLOSED" as const })) });
     return closed.length;
   });
 }

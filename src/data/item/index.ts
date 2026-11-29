@@ -216,6 +216,21 @@ export async function itemsInStates(db: Db, states: readonly State[], o?: { repo
   return (await q.all(sel)).map((r) => ({ repo: r.repo, number: Number(r.number) }));
 }
 
+/**
+ * Rows whose state the mirror contradicts (design 2.6 sweep): an open row whose mirror item merged or closed, and a closed
+ * row whose mirror item is open again. At most `limit`, by repo and number.
+ */
+export async function rowsOffMirror(db: Db, limit = 500): Promise<{ item: ItemKey; state: State; github: "OPEN" | "CLOSED" | "MERGED"; mergedBy: string | null; updatedAt: string | null }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_state as s").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
+    .select(["s.repo", "s.number", "s.state", "i.state as github", "i.merged_by", "i.updated_at"])
+    .where((eb) => eb.or([
+      eb.and([kx.inList(db, "s.state", ["idle", "working", "waiting", "asking", "parked"]), kx.inList(db, "i.state", ["CLOSED", "MERGED"])]),
+      eb.and([eb("s.state", "=", "closed"), eb("i.state", "=", "OPEN")]),
+    ])).orderBy("s.repo").orderBy("s.number").limit(limit));
+  return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, state: r.state as State, github: r.github as "OPEN" | "CLOSED" | "MERGED", mergedBy: r.merged_by ?? null, updatedAt: r.updated_at ?? null }));
+}
+
 /** What the status-comment pass (src/prstatus/write.ts) may render for: an item and the line its comment shows (null before the first post). */
 export type StatusCandidate = { item: ItemKey; line: string | null };
 

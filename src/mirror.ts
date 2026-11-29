@@ -372,12 +372,13 @@ async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: b
   }));
   if (!entries.length && !opts.inside) return;
   const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
-  const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
+  // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
   await db.write(async () => {
+    const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
     if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });
     if (opts.inside) await opts.inside();
+    await emitMirrorChanges(db, keys, before);
   });
-  await emitMirrorChanges(db, keys, before);
 }
 
 // `repositoryOwner` serves organizations and users alike.

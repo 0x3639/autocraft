@@ -7,6 +7,11 @@ import { WORKFLOWS_REASON, WORKFLOWS_REFUSAL, type InfraKind } from "../core/rul
 
 export { WORKFLOWS_REASON, WORKFLOWS_REFUSAL };
 
+/** What a push GitHub refused for the identity's permissions says (pushFailure `denied` from the gate, `workflows`). */
+export const PUSH_DENIED = "GitHub refused the push to the pull request's branch";
+/** The refusals a change of the app's permissions can end (an installation webhook). */
+export const PERMISSION_REFUSALS: readonly string[] = [PUSH_DENIED, WORKFLOWS_REASON];
+
 export type PushFailure =
   /** The lease saw another push first: the new head gets its own try. */
   | { kind: "superseded"; reason: string }

@@ -45,3 +45,13 @@ export async function loadStatusCommentIds(db: Db, refs: readonly RefKey[]): Pro
     { label: "workflow.loadStatusCommentIds" });
   return new Map(rows.map((r) => [`${r.repo}#${Number(r.number)}` as RefKey, String(r.comment_id)]));
 }
+
+/** Items with a status-comment effect still pending and no comment posted yet: first posts on their way. */
+export async function countPendingFirstPosts(db: Db): Promise<number> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.effects as e")
+    .leftJoin(`${T} as c`, (j) => j.onRef("c.repo", "=", "e.repo").onRef("c.number", "=", "e.number"))
+    .select(["e.repo", "e.number"]).distinct()
+    .where("e.kind", "=", "status-comment").where("e.state", "=", "pending").where("c.comment_id", "is", null));
+  return rows.length;
+}

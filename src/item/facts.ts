@@ -5,10 +5,12 @@
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, itemId, refs, runsAs, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type Wait,
+  type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
+import { retired } from "../data/effects/index.ts";
+import { pacedResultOf } from "../effects/paced.ts";
 import { effectsOf, eventApplied, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
@@ -464,7 +466,7 @@ function ciEffects(effects: readonly EffectRow[], head: string, checksFetchedAt:
       reruns++;
       if (e.state === "pending" || (e.state === "done" && Date.parse(e.doneAt ?? e.createdAt) >= fetched)) rerunInFlight = true;
     }
-    if (x.kind === "approve-runs" && x.head === head && e.state === "failed") refused = { at: e.doneAt ?? e.createdAt, reason: e.error ?? "GitHub refused the approval" };
+    if (x.kind === "approve-runs" && x.head === head && e.state === "failed" && !retired(e)) refused = { at: e.doneAt ?? e.createdAt, reason: e.error ?? "GitHub refused the approval" };
   }
   return { reruns, rerunInFlight, refused };
 }
@@ -472,6 +474,16 @@ function ciEffects(effects: readonly EffectRow[], head: string, checksFetchedAt:
 /** CI with a rerun in flight reads as pending: the red the mirror still shows is the run already rerun (design 2.6). */
 function withRerun<T extends { state: CiFacts["state"] }>(sum: T, rerunInFlight: boolean): T {
   return sum.state === "red" && rerunInFlight ? { ...sum, state: "pending" } : sum;
+}
+
+/** The pending effects GitHub's limit held back (src/effects/outbox.ts pacedResult). */
+function pacedOf(effects: readonly EffectRow[]): PacedEffect[] {
+  const out: PacedEffect[] = [];
+  for (const e of effects) {
+    const p = e.state === "pending" && e.effect.key ? pacedResultOf(e.result) : null;
+    if (p && e.effect.key) out.push({ key: e.effect.key, ref: p.ref, until: e.nextAt });
+  }
+  return out;
 }
 
 /** The final failure of the close effect sent after the issue's implementation PR merged. */
@@ -859,7 +871,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       if (u) repins[text] = { item: u, ...repinWaits(deps, text, upstreams.get(keyOf(u))?.state, row.wait, u) };
     }
     const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key) });
-    const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, repins };
+    const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, repins, paced: pacedOf(effects) };
 
     if (row.kind === "issue") {
       const it = issues.get(key);

@@ -7,6 +7,7 @@
 // item limit left for the day. A job that handled nothing is not queued again until the input it saw changes (its
 // fingerprint); a failed job is retried after a short, growing backoff. A failure in one lane does not stop the others.
 // Turned off, no new jobs are queued and running jobs finish.
+import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "../prstatus/limit.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { PipelineState, StageLimit } from "../../web/src/api/types.ts";
 import { TOPICS } from "../db/live.ts";
@@ -298,8 +299,14 @@ const nextUtcMidnight = (ms: number): number => Date.parse(dayStart(ms)) + 86_40
 
 type LimitRow = { step: string; perDay: number | null };
 
-/** Limits of steps the item core owns (the registry has no step for them): the merge limit its facts read (src/item/facts.ts). */
-export const CORE_LIMITS: readonly { step: string; label: string; perDay: number }[] = [{ step: "merge", label: "Merge", perDay: 2_000 }];
+/**
+ * Limits of steps the item core owns (the registry has no step for them): the merge limit its facts read (src/item/facts.ts)
+ * and the first status comments of a day (src/prstatus/write.ts).
+ */
+export const CORE_LIMITS: readonly { step: string; label: string; perDay: number }[] = [
+  { step: "merge", label: "Merge", perDay: 2_000 },
+  { step: PR_STATUS_STEP, label: "PR status comments", perDay: PR_STATUS_PER_DAY },
+];
 
 /** Daily limits that apply until an operator sets one. */
 export const DEFAULT_PER_DAY: Record<string, number> = { ...defaultPerDay(), ...Object.fromEntries(CORE_LIMITS.map((l) => [l.step, l.perDay])) };

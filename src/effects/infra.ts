@@ -16,7 +16,10 @@ export class InfraError extends Error {
 
 /** The layer of a failure, or null for a work failure. */
 export function infraLayerOf(error: unknown): InfraLayer | null {
-  return error instanceof InfraError ? error.layer : null;
+  if (error instanceof InfraError) return error.layer;
+  // A write GitHub's write budget held back (src/github/write.ts WritePacedError, named so this module loads no writer): the
+  // github layer's, never a failed try of the work.
+  return error instanceof Error && error.name === "WritePacedError" ? "github" : null;
 }
 
 /** A layer's health check: true when the layer works now. A throw, or no answer within PROBE_TIMEOUT_MS, counts as failing. */
