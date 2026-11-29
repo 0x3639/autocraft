@@ -4,7 +4,7 @@ import type { By, CannotRule, ItemKey, ItemRow, Part, Question } from "../item/c
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
-import type { SessionDeps } from "./session.ts";
+import type { InputDeps, SessionDeps } from "./session.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
@@ -349,8 +349,8 @@ export type KindModule = {
   scopeSentence(task: Task): string | null;
   /** The run's end from the session's report and the harness's own reading of the pod; `input`: the try's inputs, when a session ran. */
   end(task: Task, report: SessionReport, input?: SessionInput): RunEnd;
-  /** Reads what the prompt needs before the seed (runTask calls it first): a `task` replaces the one run, an `end` is the run's end. */
-  beforeRun?(db: Db, task: Task): Promise<{ task: Task } | { end: RunEnd }>;
+  /** Reads what the prompt needs before the seed (runTask calls it first, with the session's inputs): a `task` replaces the one run, an `end` is the run's end. */
+  beforeRun?(db: Db, task: Task, inputs: InputDeps): Promise<{ task: Task } | { end: RunEnd }>;
   /** The kind's context for its prompt (sessionInput calls it). */
   context?(db: Db, task: Task): Promise<KindContext>;
   /**

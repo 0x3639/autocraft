@@ -87,7 +87,7 @@ test("a stubbed runner drives a pushing turn through a gate refusal, a resumed t
       item: async () => ({ title: "Crash on empty input", body: "", comments: [] }),
       parts: async () => [],
       question: async () => null,
-      prDiff: async () => "diff --git a/src/lib.rs b/src/lib.rs\n",
+      prDiff: async () => ({ ok: true, text: "diff --git a/src/lib.rs b/src/lib.rs\n" }),
       ciLogs: async () => [{ check: "test (ubuntu)", text: "thread panicked" }],
       ownerStatements: async () => [],
       quiet: async () => false,
@@ -157,7 +157,7 @@ test("an issue's task gets no PR diff, and a delta review of an unchanged own di
   const inputs = {
     item: async () => ({ title: "Crash", body: "", comments: [] }), parts: async () => [], question: async () => null,
     ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false, isPr: async () => false,
-    prDiff: async (): Promise<string> => { throw new Error("an issue has no PR diff"); },
+    prDiff: async (): Promise<null> => { throw new Error("an issue has no PR diff"); },
   };
   const session = await sessionFor(db, item, "read-only", "2026-01-01T00:00:00Z");
   // An issue review and a do task on an issue both start at the default branch head.
@@ -273,7 +273,7 @@ test("a review reads the discussion maintainers first, gets the default branch's
     taskState: async () => "running",
     inputs: {
       item: async () => ({ title: "Add YAML config", body: "", comments: fitted }), parts: async () => [], question: async () => null,
-      isPr: async () => true, prDiff: async () => "diff --git a/src/lib.rs b/src/lib.rs\n", ciLogs: async () => [], quiet: async () => false,
+      isPr: async () => true, prDiff: async () => ({ ok: true, text: "diff --git a/src/lib.rs b/src/lib.rs\n" }), ciLogs: async () => [], quiet: async () => false,
       ownerStatements: async () => ["demo#3 (2026-01-01): We will not add a second config format."],
       standing: async () => ({ goal: "merge", started: null, approved: { login: "mira", at: at(1), via: "github" } }),
       repoDocs: async () => [{ name: "AGENTS.txt", text: "Use tabs." }],

@@ -133,7 +133,7 @@ test("an implement try whose push failed is pushed again by the next try with no
     },
     inputs: {
       item: async () => ({ title: "Add a greeting", body: "Say hello.", comments: [] }),
-      parts: async () => [], question: async () => null, prDiff: async () => "", ciLogs: async () => [], ownerStatements: async () => [],
+      parts: async () => [], question: async () => null, prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [],
       defaultHead: async () => SEED,
     },
   };

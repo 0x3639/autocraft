@@ -21,8 +21,8 @@ export type ReviewContextDeps = {
   merged: MergedFetcher;
   /** The PR's base branch, as the mirror has it. */
   baseRef(db: Db, task: Task): Promise<string | null>;
-  /** The PR's diff at a head (the same cached read the session places). */
-  prDiff(repo: string, number: number, head: string): Promise<DiffResult>;
+  /** The PR's diff at the task's head, null when it names none: the session's own read (InputDeps.prDiff), so the size judged is the diff placed. */
+  prDiff(db: Db, task: Task): Promise<DiffResult | null>;
 };
 
 export const reviewContextDeps: ReviewContextDeps = {
@@ -32,7 +32,7 @@ export const reviewContextDeps: ReviewContextDeps = {
     const row = (await loadItems(db, [task.item], "pr")).get(refKey(task.item.repo, task.item.number));
     return row?.base_ref ?? null;
   },
-  prDiff: (repo, number, head) => cachedDiff(repo, number, head, ghDiff),
+  prDiff: async (_db, task) => task.headAtStart ? await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff) : null,
 };
 
 const short = (sha: string): string => sha.slice(0, 8);
@@ -71,9 +71,9 @@ function tooLarge(what: string, why: string): RunEnd {
 }
 
 /** A review's change too large for the review: `null` when it fits or its size cannot be read yet (the session's read then fails on its own layer). */
-async function fullTooLarge(task: Task, deps: ReviewContextDeps, what: string): Promise<RunEnd | null> {
-  if (!task.headAtStart) return null;
-  const why = tooLargeWhy(await deps.prDiff(task.item.repo, task.item.number, task.headAtStart));
+async function fullTooLarge(db: Db, task: Task, deps: ReviewContextDeps, what: string): Promise<RunEnd | null> {
+  const d = await deps.prDiff(db, task);
+  const why = d ? tooLargeWhy(d) : null;
   return why ? tooLarge(what, why) : null;
 }
 
@@ -86,7 +86,7 @@ async function fullTooLarge(task: Task, deps: ReviewContextDeps, what: string): 
 export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<{ task: Task } | { end: RunEnd }> {
   const done = (end: RunEnd | null): { task: Task } | { end: RunEnd } => (end ? { end } : { task });
   switch (task.scope) {
-    case "full": case "final": return done(await fullTooLarge(task, deps, `${refOf(task)} is`));
+    case "full": case "final": return done(await fullTooLarge(db, task, deps, `${refOf(task)} is`));
     case "post-merge": {
       const m = await deps.merged(task.item.repo, task.item.number);
       const why = m.ok ? tooLargeWhy(m.text) : m.tooLarge ? `GitHub does not serve its diff (${m.error})` : null;
@@ -95,8 +95,8 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
     }
     case "delta": {
       const d = await deltaOf(db, task, deps);
-      if (!d) return done(await fullTooLarge(task, deps, `${refOf(task)} is`));
-      if ("unseparated" in d) return done(await fullTooLarge(task, deps, `The commits of ${refOf(task)} after ${short(d.from)} cannot be told apart from the rest of the pull request (${d.unseparated}), and the whole pull request is`));
+      if (!d) return done(await fullTooLarge(db, task, deps, `${refOf(task)} is`));
+      if ("unseparated" in d) return done(await fullTooLarge(db, task, deps, `The commits of ${refOf(task)} after ${short(d.from)} cannot be told apart from the rest of the pull request (${d.unseparated}), and the whole pull request is`));
       if (d.delta) {
         const why = tooLargeWhy(d.delta);
         return why ? { end: tooLarge(`The commits of ${refOf(task)} after ${short(d.from)} are`, why) } : { task };

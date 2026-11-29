@@ -126,7 +126,7 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
       recordGate: async () => {},
       inputs: {
         item: async () => ({ title: "Spanish numbers", body: "", comments: [] }), parts: async () => [], question: async () => null,
-        prDiff: async () => "diff --git a/a.txt b/a.txt\n", ciLogs: async () => [], ownerStatements: async () => [],
+        prDiff: async () => ({ ok: true, text: "diff --git a/a.txt b/a.txt\n" }), ciLogs: async () => [], ownerStatements: async () => [],
       },
     };
     const checked: GateInput[] = [], pushed: GateInput[] = [];

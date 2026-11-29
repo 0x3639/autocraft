@@ -107,7 +107,7 @@ function sessionDeps(replies: SessionReport[], prompts: string[], gates: GateInp
       item: async () => ({ title: "Decode 16-bit PNGs", body: "", comments: [] }),
       parts: async () => structuredClone(PARTS),
       question: async () => null,
-      prDiff: async () => "diff --git a/src/png.rs b/src/png.rs\n",
+      prDiff: async () => ({ ok: true, text: "diff --git a/src/png.rs b/src/png.rs\n" }),
       ciLogs: async () => [{ check: "gate / test", text: "thread 'decode_empty' panicked at src/png.rs:3" }],
       ownerStatements: async () => [],
     },
