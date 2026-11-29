@@ -1,30 +1,615 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import type { Event, ItemEvent, ItemKey, ItemRow, Next, Reduced, State, Wait } from "./contract.ts";
-import { notBuilt } from "./not-built.ts";
+import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
+import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
+import type { FailedEnd, InfraEnd, RetryDecision, RunEnd, Task, TaskResult, TaskSpec, TaskState } from "../task/contract.ts";
+import type { Effect } from "../effects/contract.ts";
+import type { Command } from "../commands/contract.ts";
+import * as itemData from "../data/item/index.ts";
+import * as taskData from "../data/task/index.ts";
+import { loadItems } from "../data/mirror/items.ts";
+import { loadFacts } from "./facts.ts";
+import { next } from "./next.ts";
+import { applyCommands } from "../commands/apply.ts";
+import { answer, ask, withdraw } from "./questions.ts";
+import { resetTries, retryRule } from "../task/retry.ts";
+import { enqueue } from "../effects/outbox.ts";
+import { onMainCi } from "./red-main.ts";
+import { followUpEffects, postMergeReviewDue } from "../effects/followups.ts";
+import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 
-/** Applies one event: an item event to its item, a re-check event to every item waiting on one of its keys. */
-export async function reduce(db: Db, event: Event): Promise<Reduced[]> {
-  return notBuilt("reduce");
+// ---- seams ----------------------------------------------------------------------------------------------------------------
+
+/**
+ * Everything the reducer reads and writes, so a test or the simulator can run it over fakes. Each absent entry is the real
+ * one; every call runs inside the reducer's write transaction.
+ */
+export type ReduceDeps = {
+  lockItemRow: typeof itemData.lockItemRow;
+  ensureItemRow: typeof itemData.ensureItemRow;
+  writeItemRow: typeof itemData.writeItemRow;
+  itemsWaitingOn: typeof itemData.itemsWaitingOn;
+  waitsDue: typeof itemData.waitsDue;
+  eventApplied: typeof itemData.eventApplied;
+  insertEventLine: typeof itemData.insertEventLine;
+  insertTask: typeof taskData.insertTask;
+  loadTask: typeof taskData.loadTask;
+  loadRun: typeof taskData.loadRun;
+  moveTask: typeof taskData.moveTask;
+  insertRun: typeof taskData.insertRun;
+  /** The mirror's kind of an item the core has no row for yet; null when the mirror does not have it. */
+  itemKindOf: (db: Db, item: ItemKey) => Promise<ItemKind | null>;
+  loadFacts: typeof loadFacts;
+  next: typeof next;
+  applyCommands: typeof applyCommands;
+  answer: typeof answer;
+  ask: typeof ask;
+  withdraw: typeof withdraw;
+  retryRule: typeof retryRule;
+  enqueue: typeof enqueue;
+  onMainCi: typeof onMainCi;
+  followUpEffects: typeof followUpEffects;
+  postMergeReviewDue: typeof postMergeReviewDue;
+  emit: typeof emit;
+};
+
+async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
+  const row = (await loadItems(db, [item], "ref")).get(itemId(item));
+  return row?.kind === "pr" || row?.kind === "issue" ? row.kind : null;
+}
+
+export const REDUCE_DEPS: ReduceDeps = {
+  lockItemRow: itemData.lockItemRow, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
+  itemsWaitingOn: itemData.itemsWaitingOn, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
+  insertEventLine: itemData.insertEventLine,
+  insertTask: taskData.insertTask, loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
+  itemKindOf: mirrorKind,
+  loadFacts, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  // Through a wrapper: events.ts imports this module, so its binding is read at call time.
+  emit: (db, ...events) => emit(db, ...events),
+};
+
+const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
+
+// ---- entry points ---------------------------------------------------------------------------------------------------------
+
+/**
+ * Applies one event: an item event to its item, a re-check event to every item waiting on one of its keys. `after` is the
+ * previous time-due call's time, so infra waits come due at each hourly mark (`waitsDue`).
+ */
+export async function reduce(db: Db, event: Event, o?: { after?: string; deps?: Partial<ReduceDeps> }): Promise<Reduced[]> {
+  const d = depsOf(o?.deps);
+  if (isItemEvent(event)) return [await reduceItem(db, event, d)];
+  return await recheck(db, event, d, o?.after);
+}
+
+async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string): Promise<Reduced[]> {
+  if (event.kind === "main-ci") await db.write(() => d.onMainCi(db, event.repo, event.head, event.red, event.failing, event.at));
+  const items = event.kind === "time-due" ? await d.waitsDue(db, event.at, { after }) : event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
+  const seen = new Set<string>();
+  const out: Reduced[] = [];
+  for (const item of items) {
+    const id = itemId(item);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(await step(db, item, event.at, null, event.kind, d));
+  }
+  return out;
 }
 
 /** Applies one item event to its item in one transaction. An event whose key was applied before changes nothing. */
-export async function reduceItem(db: Db, event: ItemEvent): Promise<Reduced> {
-  return notBuilt("reduceItem");
+export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>): Promise<Reduced> {
+  return await step(db, event.item, event.at, event, event.kind, depsOf(deps));
 }
 
-/** Re-runs next() for one item with no new event (re-checks and the sweep). */
-export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "recheck" | "sweep"): Promise<Reduced> {
-  return notBuilt("recheckItem");
+/** Re-runs next() for one item with no new event (re-checks and the sweep). `event` names the re-check in the history line. */
+export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "recheck" | "sweep", o?: { event?: EventKind; deps?: Partial<ReduceDeps> }): Promise<Reduced> {
+  return await step(db, item, at, null, cause === "sweep" ? "sweep" : (o?.event ?? "time-due"), depsOf(o?.deps));
 }
+
+// ---- the pure part --------------------------------------------------------------------------------------------------------
+
+const LIVE: TaskState[] = ["queued", "running"];
+
+type TaskMove = { id: number; from: TaskState[]; patch: Parameters<typeof taskData.moveTask>[3] };
+
+/** What an event does before next() runs: the row's new intent and the writes that go with it. */
+export type Intent = {
+  row: ItemRow;
+  /** Tasks to insert (a person's do, ask, autorepin). */
+  tasks: TaskSpec[];
+  /** `all`: every live task except a post-merge review; else these task ids. */
+  cancel: "all" | number[];
+  moves: TaskMove[];
+  /** Questions a task's end opens (needs-decision, failed-twice, cannot); the first is asked. */
+  asks: Ask[];
+  effects: Effect[];
+  /** The history line, when the event has one of its own (a command's confirmation). */
+  line: string | null;
+  /** The merge call returned merged, with this commit: the item is merged whatever the mirror says yet. */
+  merged: string | null;
+  /** The event was refused or read as nothing (an answer to a question that is not open, an ambiguous answer): it changes nothing. */
+  refused: string | null;
+};
+
+/** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
+export type ApplyCtx = { facts: Facts | null; task?: Task | null; end?: RunEnd | null; fns?: PureFns };
+
+/** The pure functions of other modules applyIntent calls (the real ones unless a test passes its own). */
+type PureFns = Pick<ReduceDeps, "applyCommands" | "retryRule">;
+
+const blank = (row: ItemRow): Intent => ({ row, tasks: [], cancel: [], moves: [], asks: [], effects: [], line: null, merged: null, refused: null });
 
 /** The intent an event changes on the row (commands, answers, outcomes, pushes), before next() runs. Pure. */
-export function applyEvent(row: ItemRow, event: ItemEvent): ItemRow {
-  return notBuilt("applyEvent");
+export function applyEvent(row: ItemRow, event: ItemEvent, ctx: ApplyCtx = { facts: null }): ItemRow {
+  return applyIntent(row, event, ctx).row;
 }
 
-/** The state and wait the row takes for a next() result. Pure. */
-export function stateOf(next: Next, row: ItemRow): { state: State; wait: Wait | null } {
-  return notBuilt("stateOf");
+/** The row's new intent and the task, question and effect writes one event makes. Pure. */
+export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
+  const it = blank({ ...row0 });
+  const row = it.row;
+  const f = ctx.facts;
+  const fns = ctx.fns ?? REDUCE_DEPS;
+  const author = f?.github.author ?? null;
+  const clearable = () => { if (row.mergeRefused?.canClear) row.mergeRefused = null; };
+  switch (event.kind) {
+    case "opened": case "draft-changed": case "run-claimed": case "sweep": case "migrated": case "effect-failed":
+      break;
+    case "head-moved": {
+      row.triesSince = event.at;
+      if (row.mergeRefused && row.mergeRefused.head !== event.head) row.mergeRefused = null;
+      if (row.mergeStarted && row.mergeStarted.head !== event.head) row.mergeStarted = null;
+      if (!event.own) {
+        if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
+        // Someone else's push: a pushing task works from a head that is gone, and a review of the old head says nothing of the new.
+        for (const t of liveList(f)) {
+          if (t.headAtStart === event.head) continue;
+          if (t.pushes || (t.kind === "review" && t.scope !== "post-merge")) it.moves.push(cancelMove(t.id, event.at));
+        }
+      }
+      clearable();
+      break;
+    }
+    case "checks-changed": case "mergeable-changed": case "review-submitted":
+      clearable();
+      break;
+    case "comment":
+      if (row.authorAsk && event.author === author && event.at > row.authorAsk.at) row.authorAsk = null;
+      break;
+    case "merged":
+      row.mergeStarted = null;
+      row.requests = [];
+      break;
+    case "closed":
+      row.requests = [];
+      break;
+    case "reopened":
+      Object.assign(row, { goal: null, fullReview: false, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, triesSince: event.at });
+      it.cancel = "all";
+      break;
+    case "auto-eligible":
+      if (row.state === "idle" && row.goal === null && row.parked === null) {
+        const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
+        Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by });
+      }
+      break;
+    case "command": {
+      const applied = fns.applyCommands(row, event.commands, event.by, { question: f?.question ?? null, head: headOf(f), live: f?.live ?? { pushing: null, readOnly: [] } });
+      return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`);
+    }
+    case "answer": {
+      const q = f?.question ?? null;
+      if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
+      if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)` };
+      const applied = fns.applyCommands(row, event.commands, event.by, { question: q, head: headOf(f), live: f?.live ?? { pushing: null, readOnly: [] } });
+      return commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`);
+    }
+    case "run-ended": {
+      const task = ctx.task;
+      const end = ctx.end;
+      if (!task || !end || !LIVE.includes(task.state)) break;
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns);
+      break;
+    }
+    case "run-lost": {
+      const task = ctx.task;
+      if (!task || !LIVE.includes(task.state)) break;
+      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns);
+      break;
+    }
+    case "merge-event": {
+      const m = event.event;
+      switch (m.kind) {
+        case "merge-started":
+          row.mergeStarted = { head: m.head, at: event.at, call: m.call };
+          row.mergeRefused = null;
+          break;
+        case "merged":
+          row.mergeStarted = null;
+          row.mergeQueued = null;
+          row.mergeRefused = null;
+          row.requests = [];
+          it.merged = m.sha;
+          break;
+        case "refused":
+          row.mergeStarted = null;
+          row.mergeRefused = { head: m.head, at: event.at, reason: m.reason, canClear: m.canClear, missingToken: !!m.missingToken };
+          break;
+        case "left-batch": case "failed-alone":
+          if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.batch) row.mergeStarted = null;
+          break;
+        case "joined-batch": case "behind-car":
+          break;
+      }
+      break;
+    }
+  }
+  return it;
+}
+
+function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at: string, line: string): Intent {
+  const row = { ...applied.row, triesSince: at };
+  if (applied.cancel === "all") row.requests = [];
+  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line };
+}
+
+const headOf = (f: Facts | null): string | null => (f ? (f.kind === "pr" ? f.github.head : f.github.defaultHead) : null);
+
+function liveList(f: Facts | null): Task[] {
+  if (!f) return [];
+  return [...(f.live.pushing ? [f.live.pushing.task] : []), ...f.live.readOnly.map((l) => l.task)];
+}
+
+const cancelMove = (id: number, at: string): TaskMove => ({ id, from: LIVE, patch: { state: "cancelled", at } });
+
+function triesOf(f: Facts | null, task: Task): Tries {
+  const key = triesKey(task);
+  return (key && f?.tries[key]) || resetTries(task.headAtStart, f?.row.triesSince ?? null);
+}
+
+const KIND_WORDS: Record<Task["kind"], string> = {
+  review: "Review", fix: "Fix", "ci-fix": "CI fix", conflict: "Conflict fix", update: "Update from the default branch", implement: "Implementation", do: "The requested change",
+};
+
+const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "the head");
+
+/** What a yes runs on a failed-twice question: try once more (an answer resets the counts); a do task is asked again. */
+function failedTwiceAsk(task: Task, why: string): Ask {
+  const again: Command[] = task.kind === "do" && task.instruction ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }] : [];
+  return {
+    kind: "failed-twice",
+    text: `${KIND_WORDS[task.kind]} failed twice at ${short(task.headAtStart)}: ${why}. Try again, or answer with instructions?`,
+    recommendation: again,
+    cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId: task.id, trigger: task.trigger.failingChecks?.join(", ") },
+  };
+}
+
+function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns): void {
+  const row = it.row;
+  const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null) =>
+    it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead } });
+  if (end.end === "infra" || end.outcome === "failed") {
+    if (end.end === "outcome" && end.cannot) {
+      done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot });
+      it.asks.push({ kind: "cannot", text: end.cannot.detail, recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
+      return;
+    }
+    retry(it, task, end, tries, at, fns);
+    return;
+  }
+  const result = end.result;
+  switch (end.outcome) {
+    case "pushed": {
+      const head = end.pushedHead ?? null;
+      done("pushed", result, head);
+      if (head && row.kind === "pr" && task.kind !== "implement") row.acceptedHead = head;
+      if (result.fixedParts?.length) {
+        const fixed = new Set(result.fixedParts);
+        row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
+      }
+      if (result.openedPr !== undefined && row.kind === "issue") row.prNumber = result.openedPr;
+      break;
+    }
+    case "replied": {
+      done("replied", result);
+      addFindings(row, task, result);
+      if (task.kind === "review" && task.scope === "delta") {
+        if (result.accepted === true) row.acceptedHead = task.headAtStart;
+        else if (result.accepted === false && !result.question) {
+          it.asks.push({
+            kind: "author-work",
+            text: `The commits after ${short(row.acceptedHead)} were not accepted: ${result.summary}`,
+            recommendation: [{ word: "ask-author" }],
+            cause: { kind: "author-work", head: task.headAtStart ?? "", from: task.trigger.from ?? row.acceptedHead ?? "", taskId: task.id },
+          });
+        }
+      }
+      if (result.reply) {
+        it.effects.push({ item: row.item, as: null, key: `task-reply:${itemId(row.item)}:${task.id}`, kind: "comment", body: result.reply });
+        const to = task.trigger.replyTo;
+        if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
+          it.effects.push({ item: row.item, as: null, key: `task-reply-to:${itemId(row.item)}:${task.id}`, kind: "reply", via: to.via, ref: to.ref ?? null, body: result.reply });
+        }
+      }
+      break;
+    }
+    case "nothing-to-do":
+      done("nothing-to-do", result);
+      break;
+    case "needs-decision": {
+      done("needs-decision", result);
+      addFindings(row, task, result);
+      const q = result.question;
+      const text = q?.text ?? result.summary;
+      const cause = q?.kind === "author-work"
+        ? { kind: "author-work" as const, head: task.headAtStart ?? "", from: task.trigger.from ?? row.acceptedHead ?? "", taskId: task.id }
+        : { kind: "decision" as const, head: task.headAtStart, taskId: task.id };
+      it.asks.push({ kind: q?.kind ?? "decision", text, recommendation: q?.recommendation ?? [], options: q?.options, cause });
+      break;
+    }
+  }
+}
+
+/** The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. */
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, at: string, fns: PureFns): void {
+  const d: RetryDecision = fns.retryRule(tries, end, at);
+  const work = end.end === "outcome";
+  const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, sessionId: null, ...patch } });
+  switch (d.type) {
+    case "retry-now":
+      requeue({ tries: task.tries + (work ? 1 : 0), notBefore: null });
+      break;
+    case "backoff":
+      requeue({ infraFailures: d.infraFailures, notBefore: d.until });
+      break;
+    case "infra":
+      requeue({ infraFailures: d.infraFailures, notBefore: null });
+      break;
+    case "failed-twice":
+      it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: work ? (end.result ?? { summary: end.why }) : { summary: end.error } } });
+      it.asks.push(failedTwiceAsk(task, d.why));
+      break;
+  }
+}
+
+/** A review's findings become numbered parts: blocking ones of an item approved for merge are planned, the rest listed. */
+function addFindings(row: ItemRow, task: Task, result: TaskResult): void {
+  if (!result.findings?.length) return;
+  const known = new Set(row.parts.filter((p) => p.state !== "dropped").map((p) => `${p.title}\u0000${p.file ?? ""}\u0000${p.line ?? ""}`));
+  let n = row.parts.reduce((m, p) => Math.max(m, p.n), 0);
+  const added: Part[] = [];
+  for (const f of result.findings) {
+    const k = `${f.title}\u0000${f.file ?? ""}\u0000${f.line ?? ""}`;
+    if (known.has(k)) continue;
+    known.add(k);
+    const planned = f.blocking && row.goal === "merge" && row.approved !== null;
+    added.push({ n: ++n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, file: f.file, line: f.line, taskId: task.id, state: planned ? "planned" : "listed" });
+  }
+  if (added.length) row.parts = [...row.parts, ...added];
+}
+
+/** The state and wait the row takes for a next() result. A wait on the same kind and ref keeps its `since`. Pure. */
+export function stateOf(n: Next, row: ItemRow): { state: State; wait: Wait | null } {
+  switch (n.type) {
+    case "start-task": return n.hold === "harness" ? { state: "working", wait: null } : { state: "waiting", wait: keepSince(n.hold, row.wait) };
+    case "merge": return { state: "waiting", wait: keepSince(n.hold, row.wait) };
+    case "wait": return { state: "waiting", wait: keepSince(n.wait, row.wait) };
+    case "ask": return { state: "asking", wait: null };
+    case "done": return { state: n.state, wait: null };
+  }
+}
+
+function keepSince(w: Wait, prev: Wait | null): Wait {
+  return prev && prev.kind === w.kind && prev.ref === w.ref ? ({ ...w, since: prev.since } as Wait) : w;
+}
+
+/** The Next a row's current state stands for, for a step that changes nothing. */
+function nextOfRow(row: ItemRow, why: string): Next {
+  if (row.state === "waiting" && row.wait) return { type: "wait", wait: row.wait, effects: [], why };
+  const state = row.state === "waiting" ? "idle" : row.state;
+  return { type: "done", state, why };
+}
+
+const sameWait = (a: Wait | null, b: Wait | null) => (a === null || b === null ? a === b : a.kind === b.kind && a.ref === b.ref);
+
+function sameRow(a: ItemRow, b: ItemRow): boolean {
+  const strip = ({ version: _v, updatedAt: _u, ...rest }: ItemRow) => rest;
+  return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
+}
+
+const sameSpec = (a: TaskSpec, b: TaskSpec) =>
+  a.kind === b.kind && a.scope === b.scope && a.instruction === b.instruction && a.requestedBy?.login === b.requestedBy?.login && a.requestedBy?.at === b.requestedBy?.at;
+
+function viaOf(event: ItemEvent | null): Via | null {
+  if (!event) return null;
+  if (event.kind === "command" || event.kind === "answer") return event.by.via;
+  if (event.kind === "auto-eligible") return "auto";
+  if (event.kind === "migrated") return "migration";
+  return null;
+}
+
+// ---- the transaction ------------------------------------------------------------------------------------------------------
+
+/**
+ * One reducer step for one item: lock the row, load its facts, apply the event (none for a re-check), call next(), and
+ * write the state, the event line and the effects, all in one write transaction (I2, I9). A state change sends
+ * `item-moved` for the items that wait on this one, after the commit.
+ */
+async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps): Promise<Reduced> {
+  return await db.write(async () => {
+    const key = event ? eventKeyOf(event) : null;
+    let row = await d.lockItemRow(db, item);
+    let created = false;
+    if (!row) {
+      if (!event) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the item has no row" }, changed: false, line: null };
+      const kind = event.kind === "opened" ? event.itemKind : await d.itemKindOf(db, item);
+      if (!kind) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the mirror does not have the item" }, changed: false, line: null };
+      await d.ensureItemRow(db, item, kind, at);
+      row = await d.lockItemRow(db, item);
+      if (!row) throw new Error(`core: no item_state row for ${itemId(item)} after creating it`);
+      created = true;
+    }
+    const original = row;
+    const unchanged = (why: string): Reduced => ({ item, before: original.state, after: original.state, next: nextOfRow(original, why), changed: false, line: null });
+    if (key && (await d.eventApplied(db, item, key))) return unchanged("the event was applied before");
+    const facts0 = await d.loadFacts(db, item, at);
+    if (!facts0) return unchanged("the item is not in the mirror or its repo is not tracked");
+
+    // 1. The event's intent.
+    let task: Task | null = null;
+    let end: RunEnd | null = null;
+    if (event?.kind === "run-ended" || event?.kind === "run-lost") task = await d.loadTask(db, event.taskId);
+    if (event?.kind === "run-ended") end = (await d.loadRun(db, event.runId))?.end ?? null;
+    let it = event ? applyIntent(original, event, { facts: facts0, task, end, fns: d }) : blank(original);
+    let wrote = false;
+    if (event?.kind === "answer" && !it.refused) {
+      const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
+      if (answered) wrote = true;
+      else it = { ...blank(original), refused: `${event.by.login} answered a question that was answered already: ${event.text}` };
+    }
+    const notes: string[] = [];
+    let row1 = it.row;
+    // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
+    if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
+      row1 = { ...row1, mergeStarted: null };
+      notes.push("the merge call was lost; back in the merge queue");
+    }
+
+    // 2. Its writes, before next() reads the facts again.
+    const live = liveList(facts0);
+    const cancelIds = it.cancel === "all" ? live.filter((t) => !(t.kind === "review" && t.scope === "post-merge")).map((t) => t.id) : it.cancel;
+    for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) wrote = true;
+    for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) wrote = true;
+    for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
+    let asked: Question | null = null;
+    if (it.asks.length) {
+      if (facts0.question && facts0.question.state === "open") await d.withdraw(db, facts0.question, "a newer question replaces it", at);
+      asked = await d.ask(db, item, it.asks[0]!, at);
+      wrote = true;
+    }
+    let version = original.version;
+    let stored = original;
+    if (!sameRow(row1, original)) {
+      stored = { ...row1, updatedAt: at };
+      await writeRow(db, d, stored, version);
+      version++;
+      wrote = true;
+    }
+    const facts1 = wrote ? await d.loadFacts(db, item, at) : facts0;
+    const facts: Facts = facts1 ?? { ...facts0, row: row1 };
+
+    // 3. next().
+    let n = d.next(facts);
+    if (it.merged !== null) n = { type: "done", state: "merged", why: "the merge call returned merged" };
+    if (task && end?.end === "outcome" && end.outcome === "nothing-to-do" && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
+      // The task found nothing to do, yet its trigger still holds: that counts as a failed try (design 3.4).
+      const r = d.retryRule(triesOf(facts0, task), { end: "trigger-holds" }, at);
+      if (r.type === "failed-twice") n = { type: "ask", ask: failedTwiceAsk(task, r.why), why: "nothing-to-do twice while its trigger holds" };
+    }
+
+    // 4. The result's writes.
+    let row2: ItemRow = { ...row1, version };
+    const effects: Effect[] = [...it.effects];
+    let queued = row2.mergeQueued;
+    let started = false;
+    switch (n.type) {
+      case "start-task": {
+        const spec = n.task;
+        const same = spec.taskId === undefined ? liveList(facts).find((t) => t.kind === spec.kind && t.scope === spec.scope && t.headAtStart === spec.headAtStart && t.state === "queued") : undefined;
+        let id = spec.taskId ?? same?.id;
+        let tries = same?.tries ?? 0;
+        if (id === undefined) {
+          const inserted = await d.insertTask(db, spec, at);
+          id = inserted.id;
+          tries = inserted.tries;
+          if (spec.requestedBy) {
+            const i = row2.requests.findIndex((r) => sameSpec(r, spec));
+            if (i >= 0) row2 = { ...row2, requests: row2.requests.filter((_, j) => j !== i) };
+          }
+          started = true;
+        } else if (spec.taskId !== undefined && n.hold === "harness") {
+          tries = (await d.loadTask(db, id))?.tries ?? 0;
+        }
+        if (n.hold === "harness") {
+          await d.insertRun(db, { taskId: id, try: tries + 1, runner: null, callId: null, workspaceId: null, claimedAt: at });
+          await d.moveTask(db, id, ["queued"], { state: "running", at });
+          started = true;
+        }
+        queued = null;
+        break;
+      }
+      case "merge": {
+        const fresh = !queued || queued.head !== n.head || queued.mode !== n.mode;
+        if (fresh) {
+          queued = { head: n.head, mode: n.mode, at };
+          effects.push({ item, as: null, key: `request-merge:${itemId(item)}:${n.head}:${n.mode}:${at}`, kind: "request-merge", head: n.head, mode: n.mode });
+        }
+        break;
+      }
+      case "ask": {
+        if (facts.question && facts.question.state === "open") await d.withdraw(db, facts.question, n.why, at);
+        asked = await d.ask(db, item, n.ask, at);
+        queued = null;
+        break;
+      }
+      case "wait":
+        effects.push(...n.effects);
+        queued = null;
+        break;
+      case "done":
+        queued = null;
+        break;
+    }
+    const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
+    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking") {
+      await d.withdraw(db, facts.question, n.why, at);
+      notes.push(`question withdrawn: ${n.why}`);
+    }
+    const entering = (s: State) => state === s && original.state !== s;
+    if (entering("merged") || entering("closed")) {
+      for (const t of liveList(facts)) {
+        if (t.kind === "review" && t.scope === "post-merge") continue;
+        await d.moveTask(db, t.id, LIVE, { state: "cancelled", at });
+      }
+      row2 = { ...row2, requests: [] };
+    }
+    if (entering("merged")) {
+      effects.push(...(await d.followUpEffects(db, item, at)));
+      const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
+      if (sha && (await d.postMergeReviewDue(db, original, sha))) {
+        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: sha }, at);
+        started = true;
+      }
+    }
+    // I4: no merge is requested while a question is open.
+    const send = state === "asking" ? effects.filter((e) => e.kind !== "request-merge") : effects;
+    if (send.length) await d.enqueue(db, send, at);
+
+    const final: ItemRow = { ...row2, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, updatedAt: at };
+    const rowWritten = !sameRow(final, stored);
+    if (rowWritten) await writeRow(db, d, final, version);
+
+    // 5. The history line (I9).
+    const before = created ? null : original.state;
+    const moved = before !== state || !sameWait(original.wait, wait);
+    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null;
+    const refused = it.refused;
+    const lineDue = moved || (event !== null && LINE_KINDS.includes(event.kind)) || (event !== null && key !== null && changedAny) || refused !== null;
+    let line: string | null = null;
+    if (lineDue) {
+      const base = refused ?? it.line ?? (event ? eventLine(event, before, state) : recheckLine(lineKind, before, state, wait));
+      const extra = [...notes, ...(asked ? [`asks: ${asked.text}`] : [])];
+      line = extra.length ? `${base}; ${extra.join("; ")}` : base;
+      const id = await d.insertEventLine(db, { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind }, before, after: state, line }, refused ? null : key);
+      if (id === null && key !== null && !refused) throw new Error(`core: event ${key} on ${itemId(item)} was applied by another step`);
+    }
+    if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
+    return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
+  });
+}
+
+async function writeRow(db: Db, d: ReduceDeps, row: ItemRow, version: number): Promise<void> {
+  if (!(await d.writeItemRow(db, row, version))) throw new Error(`core: item_state ${itemId(row.item)} changed under the row lock (version ${version})`);
 }
