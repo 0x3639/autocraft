@@ -19,7 +19,6 @@ const AccessView = lazyView(() => import("./accessViews"), "AccessView");
 const DiscordView = lazyView(() => import("./discordViews"), "DiscordView");
 const GithubAppView = lazyView(() => import("./githubAppViews"), "GithubAppView");
 const InferenceView = lazyView(() => import("../inference/views"), "InferenceView");
-const NightlyView = lazyView(() => import("../nightly/views"), "NightlyView");
 const StorageView = lazyView(() => import("./storageViews"), "StorageView");
 
 interface AdminPage {
@@ -108,7 +107,6 @@ function LimitsView(_: ViewProps) {
 const PAGES: AdminPage[] = [
   { id: "users", label: tk("Users and access"), view: (p) => <AccessView {...p} /> },
   { id: "health", label: tk("Health"), view: (p) => <HealthView {...p} /> },
-  { id: "sweeps", label: tk("Sweeps"), view: (p) => <NightlyView {...p} /> },
   { id: "settings", label: tk("Instance settings"), view: (p) => <SettingsView {...p} /> },
   { id: "inference", label: tk("Inference"), view: (p) => <InferenceView {...p} /> },
   { id: "storage", label: tk("Storage"), view: (p) => <StorageView {...p} /> },

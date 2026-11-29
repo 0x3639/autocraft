@@ -46,13 +46,11 @@ const REFERENCE: Page[] = [
   { to: "/prompts", label: tk("Prompts") },
   { to: "/envs", label: tk("Environments"), also: ["/workspaces"] },
   { to: "/repos", label: tk("Repos") },
-  { to: "/scans", label: tk("Scans"), also: ["/security"] },
   { to: "/audit", label: tk("Audit log") },
 ];
 const ADMIN: Page[] = [
   { to: "/admin/users", label: tk("Users and access"), also: ["/contributors"] },
   { to: "/admin/health", label: tk("Health") },
-  { to: "/admin/sweeps", label: tk("Sweeps") },
   { to: "/admin/settings", label: tk("Instance settings"), also: ["/pipeline"] },
   { to: "/admin/inference", label: tk("Inference") },
   { to: "/admin/storage", label: tk("Storage") },

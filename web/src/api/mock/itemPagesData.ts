@@ -1,5 +1,5 @@
 // Mock content for the redesign: the curated items, their status lines, reviews, results, history and GitHub sides, and findings.
-import type { FixRound, GithubEvent, ItemBar, ItemBarStep, GithubSide, HistoryEntry, ItemImplementation, ItemKind, ItemPageData, ItemPageHeader, ItemPeek, ItemPhase, ItemStatus, OpusReviewEntry, ScreenshotRun, TimelineEntry } from "../types";
+import type { GithubEvent, ItemBar, ItemBarStep, GithubSide, HistoryEntry, ItemImplementation, ItemKind, ItemPageData, ItemPageHeader, ItemPeek, ItemPhase, ItemStatus, OpusReviewEntry, ScreenshotRun, TimelineEntry } from "../types";
 import { withTimeline, type MockPage, type ResultCard } from "./storyMock";
 import { NOW } from "./fixtures";
 
@@ -88,17 +88,6 @@ export const barFromStatus = (s: ItemStatus): ItemBar => ({
   headline: { tone: TONE_OF[s.phase] ?? "idle", text: s.waiting ? (s.phase === "Waiting for a person" ? `Waiting for ${s.waiting}` : `${s.phase} · waiting for ${s.waiting}`) : s.phase, next: s.next, model: null, startedAt: null, jobId: null },
   steps: [],
 });
-
-export const findingStatus = (state: string, attempts: number, note: string | null): ItemStatus => {
-  if (state === "new" && attempts > 0) return status("Waiting for a person", 40, `a decision: ${note ?? "see the rounds"}`, "Fix again with a note, Backlog or Dismiss");
-  if (state === "new") return status("Waiting for a person", 9 * D, "a decision to fix", "Fix opens a private fix");
-  if (state === "fixing") return status("Fixing", 25, "round 2 of 3 building", "Opus review of the patch");
-  if (state === "ready") return status("Waiting for a person", 3 * H, "Land or an advisory", "Land opens a quiet pull request");
-  if (state === "landing") return status("In queue", 2 * H, "the pull request's checks", "merge by rule");
-  if (state === "awaiting-admin") return status("Waiting for a person", 5 * H, "a repository admin", "publish the advisory");
-  if (state === "backlog") return status("Held", 3 * D, null, null);
-  return status("Closed", 3 * D, null, null);
-};
 
 /** What the hover card of a mock item shows. */
 export type PeekRow = Omit<ItemPeek, "createdAt" | "labels">;
@@ -431,26 +420,3 @@ export function itemPageFor(repo: string, number: number): ItemPageData | null {
     github: { description: s.title, url: `https://github.com/storytold/${repo}/${s.kind === "pr" ? "pull" : "issues"}/${number}`, events: [gh("g1", "opened", s.updated + 60, s.author, s.title)], checks: [], commits: [], files: [], syncedAt: at(3) },
   });
 }
-
-export const FIX_ROUNDS_11: FixRound[] = [
-  { round: 1, outcome: "failed", why: "The patch does not compile: fs::metadata returns a Result that is not handled.", at: at(3 * H), costUsd: 1.84 },
-  { round: 2, outcome: "failed", why: "Opus review: the check runs after the path is opened, so the defect remains.", at: at(2 * H), costUsd: 2.1 },
-  { round: 3, outcome: "failed", why: "The regression test passes without the fix, so it does not show the defect.", at: at(40), costUsd: 2.4 },
-];
-
-/** A fix that failed twice and passed on the third round. */
-export const FIX_ROUNDS_4: FixRound[] = [
-  { round: 1, outcome: "failed", why: "The new test did not run: the module is not part of the test target.", at: at(2 * D), costUsd: 1.52 },
-  { round: 2, outcome: "failed", why: "Opus review: redirects to the same host are still refused, which breaks updates behind a proxy.", at: at(2 * D - 50), costUsd: 1.97 },
-  { round: 3, outcome: "passed", why: "The regression test fails before the fix and passes after; Opus review found nothing.", at: at(3 * H), costUsd: 2.05 },
-];
-
-export const FINDING_HISTORY_11: HistoryEntry[] = [
-  hist("f1", 9 * D, "Deep scan", "Found in scan 1, area ipc", "Opus", 1.34, "model"),
-  hist("f2", 9 * D - 40, "Verification", "Reasoning confirms, score 8", "Opus", 0.61, "model"),
-  hist("f3", 3 * H + 10, "Fix started", "Pressed by ochre-fox", null, null, "decision"),
-  hist("f4", 3 * H, "Fix round 1", "Failed: patch does not compile", "Opus", 1.84, "model", [{ label: "Edit crates/ipc/src/recent.rs", kind: "tool", costUsd: null }, { label: "cargo check", kind: "tool", costUsd: null }, { label: "Opus, 44k tokens", kind: "model", costUsd: 1.84 }]),
-  hist("f5", 2 * H, "Fix round 2", "Failed: review says the check runs too late", "Opus", 2.1, "model", [{ label: "Opus, 51k tokens", kind: "model", costUsd: 2.1 }]),
-  hist("f6", 40, "Fix round 3", "Failed: regression test passes without the fix", "Opus", 2.4, "model", [{ label: "Opus, 55k tokens", kind: "model", costUsd: 2.4 }]),
-  hist("f7", 40, "Gave up", "Back to a decision for a person", null, null, "event"),
-];

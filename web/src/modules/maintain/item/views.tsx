@@ -225,11 +225,9 @@ function Header({ m, d, status, state, next, onDuplicates, toggle }: { m: Mainta
             )}
             {m.outside && <Badge tone="warn">{t("Held: outside author")}</Badge>}
             {worst && (
-              <Link to={`/security/${encodeURIComponent(m.repo)}/${worst.number}`} className={HIT}>
-                <Badge tone={SEVERITY_TONE[worst.severity]} icon={<ShieldWarningIcon aria-hidden weight="bold" />}>
-                  {m.security.length === 1 ? t("Security: {severity}", { severity: worst.severity }) : t("{n} security findings", { n: m.security.length })}
-                </Badge>
-              </Link>
+              <Badge tone={SEVERITY_TONE[worst.severity]} icon={<ShieldWarningIcon aria-hidden weight="bold" />}>
+                {m.security.length === 1 ? t("Security: {severity}", { severity: worst.severity }) : t("{n} security findings", { n: m.security.length })}
+              </Badge>
             )}
           </div>
           <GithubLinkButton href={d.github.url} />

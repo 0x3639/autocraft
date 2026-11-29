@@ -1724,35 +1724,9 @@ export type BuildFeatures = { features: BuildFeatureState[]; repos: string[]; ma
 /** `on` switches the feature for `repo` (scan-tests: instance-wide, no repo); `scope` (with `repo`, pr-builds only) and `perDay` (pr-builds only) set the build scope and the daily cap. At least one of the three. */
 export type BuildFeatureInput = { feature: BuildFeatureName; on?: boolean; repo?: string; scope?: PrBuildScope; perDay?: number };
 
-/** Validator of one screenshot command parameter: a fixed set of values, an integer range, or an anchored regular expression. */
-export type ScreenshotParam = { enum: string[] } | { int: [number, number] } | { chars: string; min: number; max: number };
-export type ScreenshotCommand = { doc: string; params: Record<string, ScreenshotParam>; argv?: string[]; line?: Record<string, string | number | boolean>; capture?: boolean };
-/** The operator-edited setup of one repo; also the body of PUT /api/build/screenshots/:repo. */
-export type ScreenshotConfigJson = { package: string; example: string; driver: "args" | "jsonl"; commands: Record<string, ScreenshotCommand>; ui_paths: string[]; size?: string };
-export type ScreenshotSetup = { repo: string; config: ScreenshotConfigJson; updatedBy: string; updatedAt: string };
-/** `manageable`: the repos whose setup the caller may change (an operator, or a maintainer with write access). */
-export type ScreenshotSetups = { setups: ScreenshotSetup[]; manageable: string[] };
 // ---- Nightly page (/api/nightly) ---------------------------------------------
 
-export type NightlyState = "queued" | "pass" | "fail" | "error" | "skipped" | "warn";
-/** One check on one night; `taskId` links to the build task, null while nothing ran (skipped). */
-export type NightlyCell = { state: NightlyState; taskId: number | null; summary: string | null; issueNumber: number | null };
-/** `cells` align with the repo's `nights`, newest first; null where the check had no result that night. */
-export type NightlyCheckRow = {
-  id: string; label: string; enabled: boolean; experimental: boolean; needs: "fuzz-dir" | "benches" | null;
-  /** Which selection inputs the check takes. */
-  takes: "crates" | "targets" | null;
-  crates: string[]; targets: string[]; cells: (NightlyCell | null)[];
-  /** The issue opened for the failing streak the check is in. */
-  issue: number | null;
-  /** The caller may open an issue for the failing streak. */
-  canOpenIssue: boolean;
-};
 export type NightlyBench = { name: string; unit: string; latest: number; /** Latest against the median of the 7 nights before it, in percent (positive = slower); null with too little history. */ deltaPct: number | null; points: number[]; at: string };
-export type NightlyRepo = { repo: string; on: boolean; /** The caller may change the repo's nightly checks. */ canSelect: boolean; nights: { runId: number; startedAt: string; sha: string }[]; checks: NightlyCheckRow[]; benches: NightlyBench[] };
-export type NightlyGrid = { repos: NightlyRepo[] };
-export type NightlySeries = { repo: string; bench: string; unit: string; points: { sha: string; at: string; value: number }[] };
-export type NightlySelectInput = { repo: string; check: string; enabled: boolean; crates?: string[]; targets?: string[] };
 
 export type BuildSummary = { queued: number; running: number; slots: number; free: number; online: number };
 
@@ -1979,28 +1953,6 @@ export interface AreaProposal {
   createdAt: string;
   createdBy: string | null;
 }
-export interface RepoAreas {
-  repo: RepoName;
-  /** null until a list is saved. */
-  version: number | null;
-  areas: AreaDef[];
-  savedAt: string | null;
-  savedBy: string | null;
-  /** Open items without an area (never asked, none of these, or unassigned by a removed area). */
-  unassigned: number;
-  /** Open items per area, most first; areas without open items are left out. */
-  counts: { area: string; open: number }[];
-  versions: { version: number; at: string; by: string | null; note: string | null }[];
-  proposals: AreaProposal[];
-}
-export type AreaEditBody =
-  | { op: "add"; name: string; description: string }
-  | { op: "rename"; from: string; to: string }
-  | { op: "merge"; from: string; into: string }
-  | { op: "remove"; name: string }
-  | { op: "describe"; name: string; description: string };
-/** Which model step to queue: propose a list, suggest new areas, or re-scan the unassigned items. */
-export type AreaStep = "propose" | "suggest" | "rescan";
 
 // ---- Item trace ----------------------------------------------------------------
 
@@ -2713,12 +2665,7 @@ export type ItemChecks = Pick<QueueRow, "verdict" | "ci" | "mergeable" | "verify
 
 /** A finding's status line, on the shape items use. */
 export interface FindingRow { repo: RepoName; number: number; title: string; severity: FindingSeverity; state: FindingState; urgent: boolean; area: string; status: ItemStatus; attempts: number; updatedAt: string }
-export type SecurityGroup = "Needs a person" | "Fixing" | "Ready to land" | "Landing" | "Landed or published" | "Dismissed or backlog";
-export interface SecurityList { groups: { group: SecurityGroup; rows: FindingRow[] }[] }
 export interface FixRound { round: number; outcome: "passed" | "failed"; why: string; at: string; costUsd: number }
-/** What a person can do with a finding in its state. `canAct`: the viewer may (they run the repo). A press with `writes` writes to GitHub; `note` says whether it takes a reason. */
-export interface FindingQuestion { text: string; canAct: boolean; actions: { action: FindingAction; label: string; does: string; writes: boolean; note: "required" | "optional" }[] }
-export interface FindingPageData { finding: FindingView; question: FindingQuestion | null; status: ItemStatus; /** Fix attempts so far. */ attempts: number; rounds: FixRound[]; history: HistoryEntry[]; costUsd: number }
 
 export type DownloadsRange = "all" | "today" | "yesterday" | "7d" | "30d" | "90d" | "12m" | "1h" | "3h" | "6h" | "12h";
 

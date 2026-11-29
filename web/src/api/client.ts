@@ -36,8 +36,6 @@ import type {
   ItemPeek,
   AuthorStats,
   LiveBoard,
-  SecurityList,
-  FindingPageData,
   NextPage,
   AccessOverview,
   McpTokenCreated,
@@ -71,7 +69,6 @@ import type {
   CostReport,
   DownloadsReport,
   DownloadsRange,
-  RepoAreas,
   DisagreementFilter,
   DisagreementList,
   Item,
@@ -97,11 +94,6 @@ import type {
   SimilarHit,
   TrackedRepo,
   RepoSwitch,
-  FindingAction,
-  FindingView,
-  ScanDetail,
-  ScanView,
-  SecurityOverview,
   User,
   WhitelistRule,
   Job,
@@ -116,20 +108,12 @@ import type {
   BuildFeatureInput,
   BuildFeatureName,
   BuildFeatures,
-  ScreenshotConfigJson,
-  ScreenshotSetups,
-  NightlyGrid,
-  NightlySeries,
-  NightlySelectInput,
   BuildTask,
   BuildTaskDetail,
   EnvCreate,
   EnvInput,
   TaskFilter,
   TaskPage,
-  AreaDef,
-  AreaEditBody,
-  AreaStep,
 } from "./types";
 
 /** The dashboard API as the frontend sees it. The mock and the HTTP client both implement it. */
@@ -145,17 +129,6 @@ export interface Api {
   repos(): Promise<RepoName[]>;
   /** Owners of the visible repos that are not storytold's, by repo name. */
   repoOwners(): Promise<Record<string, string>>;
-  /** A repo's area list. Reading is for everyone who sees the repo; every write is for whoever runs the repo (operator, or maintainer with write). */
-  areas: {
-    get(repo: RepoName): Promise<RepoAreas>;
-    /** Each edit saves a new list version and returns the repo's areas. Adding or removing an area also queues a re-scan. */
-    edit(repo: RepoName, edit: AreaEditBody): Promise<RepoAreas>;
-    /** Queues the model step; returns the job id. */
-    run(repo: RepoName, step: AreaStep): Promise<{ jobId: number }>;
-    /** A "propose" proposal: accepts the stored list or the edited `areas`. A "suggest" proposal: accepts the named areas and ignores the others in `ignore`. Starts a re-scan when a version was saved. */
-    accept(id: number, body?: { areas?: AreaDef[]; accept?: string[]; ignore?: string[] }): Promise<RepoAreas>;
-    dismiss(id: number): Promise<void>;
-  };
   /** What needs attention on the instance. */
   health(): Promise<Health>;
   /** Running and queued work and what ended lately, on one time axis with estimates (the Live board on Home). */
@@ -231,10 +204,6 @@ export interface Api {
   itemPeek(repo: RepoName, number: number): Promise<ItemPeek>;
   /** An author's item counts in the repos the reader may see, for their page and the hover card on their name. */
   authorStats(login: string): Promise<AuthorStats>;
-  /** Staff: all findings grouped by what they need. */
-  securityList(): Promise<SecurityList>;
-  /** Staff: a finding with its status, fix rounds and history. */
-  findingPage(repo: RepoName, number: number): Promise<FindingPageData>;
   /** CI on the default branch of every synced repo the viewer may see. */
   mainCi(): Promise<MainCi>;
   /** Anyone signed in reads; writes and the preview are for operators. Override notes come only to operators. */
@@ -243,19 +212,6 @@ export interface Api {
     previewRule(rule: WhitelistRule): Promise<RulePreview>;
     setRule(rule: WhitelistRule): Promise<WhitelistRule>;
     override(login: string, input: OverrideInput): Promise<Contributor>;
-  };
-  /** Security deep scan. Reading is for operators and maintainers (viewers get 404); the writes are operator only and may answer with the server's error message. */
-  security: {
-    overview(repo: RepoName): Promise<SecurityOverview>;
-    startScan(repo: RepoName, capUsd: number | null): Promise<ScanView>;
-    stopScan(id: number): Promise<ScanView>;
-    /** Continues a scan that stopped at its cap, with a new cap (null = none) above what it has spent. */
-    continueScan(id: number, capUsd: number | null): Promise<ScanView>;
-    /** Scans newest first, of one repo or all the reader can see. */
-    scans(repo?: RepoName): Promise<ScanView[]>;
-    scan(id: number): Promise<ScanDetail>;
-    finding(repo: RepoName, number: number): Promise<FindingView>;
-    act(repo: RepoName, number: number, action: FindingAction, reason?: string): Promise<FindingView>;
   };
   /** A tracked repo's one switch; everyone reads it, operators and maintainers with write access flip it. */
   repoSwitch: {
@@ -426,20 +382,6 @@ export interface Api {
   buildFeatures: {
     list(): Promise<BuildFeatures>;
     set(input: BuildFeatureInput): Promise<BuildFeatures>;
-  };
-  /** Nightly checks: the grid, one benchmark series, and (operators) the per-repo selection. */
-  nightly: {
-    grid(): Promise<NightlyGrid>;
-    series(repo: string, bench: string): Promise<NightlySeries>;
-    select(input: NightlySelectInput): Promise<NightlyGrid>;
-    /** Opens the issue of a failing check. */
-    openIssue(input: { repo: string; check: string }): Promise<NightlyGrid>;
-  };
-  /** The per-repo screenshot setup. Anyone who sees internals reads; operators write. */
-  screenshotSetup: {
-    list(): Promise<ScreenshotSetups>;
-    put(repo: string, config: ScreenshotConfigJson): Promise<ScreenshotSetups>;
-    remove(repo: string): Promise<ScreenshotSetups>;
   };
   tasks: {
     list(filter: TaskFilter): Promise<TaskPage>;

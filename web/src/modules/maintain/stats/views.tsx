@@ -1,4 +1,4 @@
-// Stats: what the pipeline got done, how main and the nightly checks stand, what it cost; the rest in folds.
+// Stats: what the pipeline got done, how main stands, what it cost; the rest in folds.
 // Maintainers and viewers see it as well as operators. Hosted views drop their own frame and heading (Embedded).
 import { useEffect, useRef, type ReactNode } from "react";
 import { useLocation } from "react-router-dom";
@@ -9,7 +9,6 @@ import { Embedded } from "../../../ui/organisms/Page";
 import { Fold } from "../../connect/Fold";
 import { Overview } from "../../progress/views";
 import { MainCiView } from "../../mainci/views";
-import { NightlyView } from "../../nightly/views";
 import { Cost } from "../../cost/views";
 import { ActivityView } from "../../activity/views";
 import { Classifiers } from "../../classifiers/views";
@@ -45,9 +44,6 @@ export function StatsView(props: ViewProps) {
             </Details>
             <Details id="main-ci" title={t("Main CI")}>
               <MainCiView {...props} />
-            </Details>
-            <Details id="nightly" title={t("Nightly")}>
-              <NightlyView />
             </Details>
             <Details id="cost" title={t("Cost")}>
               <Cost {...props} />

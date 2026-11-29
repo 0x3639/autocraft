@@ -5,7 +5,6 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { reviewItemAgain } from "../src/dash/api/operator.ts";
 import { batchRemovePr } from "../src/dash/api/queue-page.ts";
 import { release, releaseAll } from "../src/dash/api/outside.ts";
-import { edit } from "../src/dash/api/areas.ts";
 import { putRepos } from "./helpers/repos.ts";
 
 const t = "2026-11-01T00:00:00.000Z";
@@ -23,14 +22,13 @@ async function world() {
   return db;
 }
 
-test("a maintainer with write runs one action per area; without write, or as a viewer, every one is refused", async () => {
+test("a maintainer with write runs one action per kind; without write, or as a viewer, every one is refused", async () => {
   const db = await world();
   const item = { repo: "app", n: "1" };
   const actions: [string, (req: never) => Promise<unknown>, Record<string, string>, unknown?][] = [
     ["review again", (r) => reviewItemAgain(db, r), item],
     ["remove from batch", (r) => batchRemovePr(db, r), {}, { item: "app#1" }],
     ["release outside", (r) => release(db, r), item],
-    ["area edit", (r) => edit(db, r), { repo: "app" }, { op: "add", name: "Canvas", description: "drawing" }],
   ];
   for (const [what, run, params, json] of actions) {
     await assert.rejects(run(as("maintainer", [], params, json)), { status: 403 }, `${what}: maintainer without write`);

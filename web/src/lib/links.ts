@@ -1,4 +1,4 @@
-// Readable URLs for items, batches, scans and findings. No framework imports: the server and the tests load this file directly.
+// Readable URLs for items, batches. No framework imports: the server and the tests load this file directly.
 import type { ItemKind } from "../api/types.ts";
 
 // Owner of each visible repo, from `/api/repos/owners`, set before the app renders and after a repo is tracked. Repo names are
@@ -61,8 +61,3 @@ export function decisionItem(id: string): { repo: string; number: number } | nul
 export const githubBlobUrl = (repo: string, sha: string, path: string, line?: number): string | null => ownerOfRepo(repo) === null ? null :
   `https://github.com/${encodeURIComponent(ownerOfRepo(repo)!)}/${encodeURIComponent(shortRepo(repo))}/blob/${encodeURIComponent(sha)}/${path.split("/").map(encodeURIComponent).join("/")}${line ? `#L${line}` : ""}`;
 
-/** `/security/scans` or `/security/scans/<id>`: the deep scan list and one scan. */
-export const scanPath = (id?: number): string => (id === undefined ? "/security/scans" : `/security/scans/${id}`);
-
-/** `/security/<repo>/<n>`: the page of one security finding. */
-export const findingPath = (repo: string, number: number): string => `/security/${encodeURIComponent(shortRepo(repo))}/${number}`;
