@@ -48,8 +48,12 @@ export function commandsText(commands: Command[]): string {
   return commands.length ? commands.map(commandText).join(", then ") : "nothing";
 }
 
-/** What a task is doing, as a phrase; `runner` is the login whose Task Runner has it. */
-function taskPhrase(task: Task, runner: string | null): string {
+/**
+ * What a task is doing, as a phrase; `runner` is the login whose Task Runner has it. `held`: why the task's call waits for a Task
+ * Runner to take it (view.ts heldCallOf), which the phrase says instead of naming the runner as running it.
+ */
+function taskPhrase(task: Task, runner: string | null, held: string | null): string {
+  if (held && task.kind !== "update") return t("{why}; ends when a Task Runner takes the {task} task's call.", { why: held, task: task.kind });
   const what = (() => {
     switch (task.kind) {
       case "review":
@@ -72,7 +76,7 @@ function taskPhrase(task: Task, runner: string | null): string {
   return t("{what} ({who}); ends when the run finishes.", { what, who });
 }
 
-export function stateLine(row: ItemRow, o: { question: Question | null; task: Task | null; runner: string | null; locale?: string }): string {
+export function stateLine(row: ItemRow, o: { question: Question | null; task: Task | null; runner: string | null; held?: string | null; locale?: string }): string {
   return inLocale(o.locale, () => {
     switch (row.state) {
       case "idle":
@@ -80,7 +84,7 @@ export function stateLine(row: ItemRow, o: { question: Question | null; task: Ta
           ? t("Not started; begins when a maintainer gives a command.")
           : t("Done for now; the next step starts when a maintainer gives a command.");
       case "working":
-        if (o.task) return taskPhrase(o.task, o.runner);
+        if (o.task) return taskPhrase(o.task, o.runner, o.held ?? null);
         if (row.mergeStarted) return t("Merging at {head}; ends when GitHub reports the merge.", { head: short(row.mergeStarted.head) });
         return t("Working; ends when the current step finishes.");
       case "waiting":

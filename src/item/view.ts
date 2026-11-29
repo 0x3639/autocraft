@@ -5,6 +5,11 @@ import { itemId } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import { ciMedianMsOf, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
 import { liveTasks, runsOf } from "../data/task/index.ts";
+import { loadWorkspaces } from "../data/build/index.ts";
+import { loadCalls, loadQueue } from "../data/runners/index.ts";
+import { queueViewIn } from "../remote/queue-view.ts";
+import { loadView } from "../remote/view.ts";
+import { t } from "../i18n/index.ts";
 import { queueOf } from "../merge/adapter.ts";
 import { commandsText, delayed, stateLine } from "./line.ts";
 
@@ -18,6 +23,24 @@ async function runnerOf(db: Db, task: Task | null): Promise<string | null> {
   if (!task || task.state !== "running") return null;
   const runs = await runsOf(db, task.id);
   return runs.find((r) => r.endedAt === null)?.runner?.login ?? null;
+}
+
+/**
+ * Why the running task's call waits, while its run's workspace is bound to a call no Task Runner took yet (a claimed task whose
+ * turn waits in the model queue, as for a runner's login renewal): the model queue's own reason (queue-view.ts whyWaiting). Null
+ * when the task runs no queued call.
+ */
+async function heldCallOf(db: Db, row: ItemRow, task: Task | null): Promise<string | null> {
+  if (!task || task.state !== "running") return null;
+  const run = (await runsOf(db, task.id)).find((r) => r.endedAt === null);
+  if (!run?.workspaceId) return null;
+  const ws = (await loadWorkspaces(db, { ids: [Number(run.workspaceId)] })).get(Number(run.workspaceId));
+  const callId = ws?.remote_call_id == null ? null : Number(ws.remote_call_id);
+  if (callId === null || (await loadCalls(db, [callId])).get(callId)?.state !== "queued") return null;
+  const nowMs = Date.now();
+  const [v, queue] = await db.together(() => Promise.all([loadView(db, nowMs), loadQueue(db, nowMs)]));
+  const why = queueViewIn(v, queue, true, { about: new Set([`${row.item.repo}#${row.item.number}`]) }).calls.find((c) => c.id === callId)?.why.text;
+  return why ?? (run.runner ? t("Waiting for {login}'s Task Runner to take the call", { login: run.runner.login }) : t("Waiting for a Task Runner to take the call"));
 }
 
 async function queueFor(db: Db, row: ItemRow): Promise<View["queue"]> {
@@ -38,6 +61,7 @@ async function assemble(db: Db, row: ItemRow, o: { ciMedianMs?: number | null; n
     question,
     task,
     runner: await runnerOf(db, task),
+    held: await heldCallOf(db, row, task),
     queue,
     link: row.kind === "issue" ? (row.prNumber !== null ? { repo: row.item.repo, number: row.prNumber } : null) : await issueOfPr(db, row.item),
     history,
@@ -59,7 +83,7 @@ export async function views(db: Db, items: ItemKey[], o: { ciMedianMs?: number |
 }
 
 /** The view from loaded rows. Pure. */
-export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; now: string; ciMedianMs: number | null }): View {
+export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; now: string; ciMedianMs: number | null }): View {
   const { row, question, task } = o;
   const history = [...o.history].sort((a, b) => a.id - b.id);
   const answered = [...history].reverse().find((h) => h.kind === "answer");
@@ -69,7 +93,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     kind: row.kind,
     state: row.state,
     label: labelOf(row),
-    line: stateLine(row, { question, task, runner: o.runner }),
+    line: stateLine(row, { question, task, runner: o.runner, held: o.held ?? null }),
     delayed: row.state === "waiting" && row.wait ? delayed(row.wait, o.now, o.ciMedianMs) : false,
     goal: row.goal,
     fullReview: row.fullReview,
