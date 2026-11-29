@@ -1,6 +1,7 @@
 // The lint task (design 3.2 step 4): one build task runs rustfmt on the `.rs` files a change touches and clippy on the
 // changed tree. A formatter diff, a clippy diagnostic on a line the change added, and a step the change made fail are
-// findings that go back to the model; only a task that could not run its steps is the lint layer's failure.
+// findings that go back to the model; a task that could not run its steps, or a dependency fetch the change did not break,
+// is an infra failure.
 import { readFileSync } from "node:fs";
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { absolute } from "../../build/artifacts.ts";
@@ -44,9 +45,10 @@ export function lintSteps(files: string[]): TaskStep[] {
 export type Finding = { level: "warning" | "error"; code: string | null; message: string; file: string; line: number; rendered: string };
 /**
  * `infra-failed`: the task could not run its steps (gone, cancelled, lost, stopped outside a step, a step killed for time or
- * memory, no clippy output); `infra` "workspace" when no step ran at all (its pod was lost or never ran).
+ * memory, no clippy output); `infra` "workspace" when no step ran at all (its pod was lost or never ran), "network" when the
+ * dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
  */
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network" } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
 
 /** Lines each file's patch adds or changes, by new-side line number. */
 export function patchLines(patch: string): Map<string, Set<number>> {
@@ -129,11 +131,20 @@ export const artifactText = async (db: Db, taskId: number, name: string): Promis
 
 /** Characters of a failed step's log kept for the model. */
 const STEP_TAIL_BYTES = 4000;
+const FETCH_STEP = rustPlan({ test: false })[0]!.name;
+/** Cargo's refusal under `--locked` to rewrite a lock file that no longer matches the manifests. */
+const LOCKED_REFUSAL = /--locked was passed|needs to be updated but --locked|cannot update the lock file/i;
+
+/** Whether the patch adds, changes or deletes a `Cargo.toml` or `Cargo.lock`. */
+export function touchesCargoFiles(patch: string): boolean {
+  return /^(?:\+\+\+ b|--- a)\/(?:\S*\/)?Cargo\.(?:toml|lock)$/m.test(patch);
+}
 
 /**
  * The lint task's state, and once it ended the formatter diff (git format) and the findings on the change's own lines. A step
- * that exited non-zero (a lockfile the change left stale, a file it broke) is the change's failure: one finding with the step's
- * log tail, which goes back to the model.
+ * that exited non-zero is the change's failure (one finding with the step's log tail, which goes back to the model), except
+ * the dependency fetch: it fails on the change only when cargo refused a stale lock file and the patch changed a manifest or
+ * the lock file; any other fetch failure is infra on the network layer, which the session cannot fix.
  */
 export async function readLint(db: Db, taskId: number, o: { /** A diff whose added lines count; default: the task's own patch. */ against?: string } = {}): Promise<LintRead> {
   const t = (await loadTasks(db, [taskId])).get(taskId);
@@ -145,6 +156,13 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   const failedStep = t.results.find((r) => r.exitCode !== 0);
   if (failedStep) {
     const tail = ((await loadLogTails(db, [{ id: taskId, step: failedStep.step }], { maxBytes: STEP_TAIL_BYTES })).get(taskId)?.text ?? "").slice(-STEP_TAIL_BYTES).trim();
+    if (failedStep.step === FETCH_STEP) {
+      const patch = (await loadTasks(db, [taskId], { patch: true })).get(taskId)?.patch ?? "";
+      if (!(LOCKED_REFUSAL.test(tail) && touchesCargoFiles(patch))) {
+        const last = tail.split("\n").filter((l) => l.trim()).slice(-3).join(" / ").slice(0, 300);
+        return { kind: "infra-failed", reason: `the dependency fetch failed (exit ${failedStep.exitCode ?? "unknown"})${last ? `: ${last}` : ""}`, infra: "network" };
+      }
+    }
     const message = `the ${failedStep.step} step failed (exit ${failedStep.exitCode ?? "unknown"})`;
     return { kind: "result", formatDiff: null, findings: [{ level: "error", code: null, message, file: "", line: 0, rendered: trimRendered(`${message} on the changed tree:\n${tail || "(no output)"}`) }] };
   }
