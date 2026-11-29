@@ -205,6 +205,20 @@ export async function withdrawItemCalls(db: Db, refStr: string, reason: string):
 }
 
 /**
+ * Withdraws the open (queued or leased) calls of one task's work, whose task ended: the calls `ids`, and the calls of `promptIds`
+ * whose only item is `item`. A leased call's Task Runner is answered 410 at its next heartbeat and stops it, freeing its slot.
+ * The caller's await sees the call failed with `reason`. Returns the ids withdrawn.
+ */
+export async function withdrawWorkCalls(db: Db, a: { ids: readonly number[]; item?: { repo: string; number: number }; promptIds?: readonly string[]; reason: string }): Promise<number[]> {
+  const prompts = a.item && a.promptIds?.length ? { item: a.item, ids: [...a.promptIds] } : null;
+  if (!a.ids.length && !prompts) return [];
+  return await withdrawWhere(db, a.reason, Date.now(), (eb) => eb.and([eb("state", "in", ["queued", "leased"]), eb.or([
+    ...(a.ids.length ? [inList(db, "remote_calls.id", [...a.ids], "bigint")] : []),
+    ...(prompts ? [eb.and([inList(db, "remote_calls.prompt_id", prompts.ids), onlyItem(eb, prompts.item)])] : []),
+  ])]));
+}
+
+/**
  * Withdraws the queued calls of the automatic path whose only item is `ref`, once a person started or approved its workflow: calls of jobs of
  * `steps` (the steps with an approved lane) outside that lane, not bound to a person. The person's lane works the item from then on.
  */

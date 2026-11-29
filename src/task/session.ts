@@ -5,10 +5,10 @@
 // model call it had queued, in the same session and tree (cutOff).
 import type { Db } from "../db/index.ts";
 import type { ItemKey, Part, Question } from "../item/contract.ts";
-import { loadItemRow, openQuestion } from "../data/item/index.ts";
+import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { loadComments, loadItems, refKey } from "../data/mirror/index.ts";
 import {
-  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, loadTask, noteRun, sessionsOf, updateSession,
+  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadTask, noteRun, sessionsOf, updateSession,
 } from "../data/task/index.ts";
 import { adoptCall, loadCalls } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -36,6 +36,7 @@ import { ensurePrompts } from "../data/prompts/index.ts";
 import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
 import { taskPromptId } from "./kinds/prompt-text.ts";
 import { slugOf } from "../owners.ts";
+import { endItemSessions, withdrawIfStopped } from "./stop.ts";
 import { ciLogPath, PR_DIFF_PATH, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 
 /** Turns one try sends at most, whatever they are (the task, report requests, gate follow-ups); past it the try fails. */
@@ -120,6 +121,52 @@ export async function sessionFor(db: Db, item: ItemKey, form: SessionForm, at: s
 export async function endSession(db: Db, session: ItemSession, at: string, workspace: WorkspaceDeps = workspaceDeps): Promise<void> {
   if (!await endSessionRow(db, session.id, at)) return;
   if (session.workspaceId !== null) await workspace.releaseWorkspace(db, { id: session.workspaceId, repo: session.item.repo, head: session.head ?? "" });
+}
+
+/** Item states whose sessions end (endItemSessions). */
+const STOPPED_STATES: readonly string[] = ["parked", "merged", "closed"];
+
+/**
+ * The session sweep, beside the item sweep: ends the live sessions that nothing will use again, with their workspaces, so the
+ * live set stays as large as the work. Of an item that stopped (parked, merged, closed) or has no row; a read-only session no
+ * live task runs in (its job ended before its run's own end); a pushing session past SESSION_TURNS_MAX or SESSION_AGE_MS, which
+ * the item's next task would end anyway. A session a live task runs in, or of an item with a running task, stays. Returns how
+ * many it ended.
+ */
+export async function sweepSessions(db: Db, now: string): Promise<number> {
+  const live = await liveSessions(db);
+  if (!live.length) return 0;
+  const items = [...new Map(live.map((s) => [`${s.item.repo}#${s.item.number}`, s.item])).values()];
+  const [rows, tasks] = await db.together(() => Promise.all([loadItemRows(db, items), liveTasksMany(db, items)]));
+  const due = new Map<string, { item: ItemKey; why: string }>();
+  for (const s of live) {
+    const key = `${s.item.repo}#${s.item.number}`;
+    const row = rows.get(key);
+    const t = tasks.get(key) ?? [];
+    if (t.some((x) => x.sessionId === s.id) || !sweepable(s, t, row?.state, now)) continue;
+    const why = !row || STOPPED_STATES.includes(row.state) ? `${key} is ${row?.state ?? "not tracked"}`
+      : s.form === "read-only" ? "its task ended" : "the session is past its turn or age limit";
+    if (!due.has(key)) due.set(key, { item: s.item, why });
+  }
+  let n = 0;
+  for (const { item, why } of due.values()) {
+    // One item at a time in its own transaction; a failure leaves the rest for the next sweep.
+    n += await db.write(async () => await endItemSessions(db, item, now, why, { only: (s, t) => sweepable(s, t, rows.get(`${item.repo}#${item.number}`)?.state, now) })).catch((e: unknown) => {
+      console.error(`item sessions of ${item.repo}#${item.number} not ended: ${e instanceof Error ? e.message : String(e)}`);
+      return 0;
+    });
+  }
+  return n;
+}
+
+/**
+ * Whether the sweep ends `s`, of an item in `state` with live tasks `t` (endItemSessions already skips a session a live task
+ * runs in): a running task of an open item may be between making its session and binding it, so that item's sessions stay.
+ */
+function sweepable(s: ItemSession, t: readonly Task[], state: string | undefined, now: string): boolean {
+  if (state === undefined || STOPPED_STATES.includes(state)) return true;
+  if (t.some((x) => x.state === "running")) return false;
+  return s.form === "read-only" || s.turns > SESSION_TURNS_MAX || ageMs(s, now) > SESSION_AGE_MS;
 }
 
 // ---- inputs -----------------------------------------------------------------------------------------------------------
@@ -334,7 +381,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const seed = await seedOf(db, task, kind, d);
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
-    ws = await w.workspaceFor(db, session, seed);
+    ws = await w.workspaceFor(db, session, seed, stopIfEnded);
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
     await w.placeInputs(db, ws, input, files);
@@ -345,8 +392,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded });
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
+    // A stop withdraws the run's calls and ends a read-only workspace, which the layers raise as their failure: it is the stop.
     const layer = infraLayerOf(e);
-    if (layer) return { end: "infra", layer, error: (e as Error).message };
+    if (layer) {
+      // A failed read of the task leaves the layer's failure as it is.
+      await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
+      return { end: "infra", layer, error: (e as Error).message };
+    }
     // An error raced by a stop (the session ended because the task was cancelled) is the stop, not a fault.
     await stopIfEnded();
     throw new HarnessFault(`task ${task.id} (${task.kind}): ${(e as Error).message}`, { cause: e });
@@ -447,7 +499,11 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     await c.record(db, run.id, { at: c.now(), turn: n, commit: input.commit, result: g });
     // A push that opened a PR (an implementation's own branch) names it on the result, so the issue moves to it.
     if (g.pass) return { ...end, pushedHead: g.head, ...(g.pr !== undefined && end.end === "outcome" && { result: { ...end.result, openedPr: g.pr } }) };
-    if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
+    if (g.infra) {
+      // A cancel ends the gate's build tasks, which the gate reports as the lint layer's failure.
+      await c.stopIfEnded();
+      return { end: "infra", layer: g.infra.layer, error: g.infra.error };
+    }
     if (g.step === "lease" || g.step === "push") {
       await c.stopIfEnded();
       return superseded(g);
@@ -479,8 +535,8 @@ async function harnessRun(db: Db, c: HarnessCtx): Promise<RunEnd> {
   const g = await c.mergeOf(db, { task, repo: task.item.repo, base, commit: seed.ref, diff: [], scopeSentence: "" });
   await c.record(db, c.run.id, { at: c.now(), turn: 0, result: g });
   if (g.pass) return { ...end, pushedHead: g.head };
-  if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
   await c.stopIfEnded();
+  if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
   return superseded(g);
 }
 
@@ -529,12 +585,17 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   if (!login) throw new InfraError("runner", `run ${o.run.id} has no Task Runner`);
   const own = o.task.kind === "do" && o.task.requestedBy?.login === login;
   const tier: Tier = tierOfModel(p.model);
-  const queue = async (parent: string | null): Promise<number> => await queueWorkspaceCall(db, {
+  const queue = async (parent: string | null): Promise<number> => await checked(await queueWorkspaceCall(db, {
     workspaceId: Number(o.workspace.id), promptId: p.id, promptVersion: p.version, model: p.model, tier, effort: p.effort, stdin: o.prompt, system: p.system,
     timeoutSeconds: TURN_CALL.timeoutSeconds, maxTurns: TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
     servers: [ITEM_SERVER], keepSession: true, forLogin: login, boundSlot: !own, maxAttempts: 2,
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
-  });
+  }));
+  // A cancel between the try's last check and this queue did not see the call: it is withdrawn here, and the try stops.
+  const checked = async (id: number): Promise<number> => {
+    if (await withdrawIfStopped(db, o.task.id, id)) throw new TaskStoppedError(o.task.id, (await loadTask(db, o.task.id))?.state ?? null);
+    return id;
+  };
   const queued = async (parent: string | null): Promise<number> => {
     const n = await queue(parent);
     await o.queued?.(String(n));

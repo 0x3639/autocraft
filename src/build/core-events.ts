@@ -1,6 +1,7 @@
 // The item core's re-checks for pods (design 5.1, waits `pod` and `infra` on the workspace layer): an environment whose
 // health check stopped failing, or that an operator changed, lets workspace and build pods start again for every repo
-// (environments are not per repo); a workspace that leaves its slot lets the next waiting one start; an environment whose
+// (environments are not per repo); a workspace that gets ready ends the infra waits of its repo's tasks on the workspace and
+// pod layers; a workspace that leaves its slot lets the next waiting one start; an environment whose
 // health check starts failing re-runs the items with queued tasks, so their hold names the failing layer.
 import type { Db } from "../db/index.ts";
 import { refs, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
@@ -23,6 +24,22 @@ export async function podsReady(db: Db): Promise<void> {
     if (events.length) await emit(db, ...events);
   } catch (e) {
     note("pod re-check", e);
+  }
+}
+
+/**
+ * A workspace of `repo` got ready: workspaces work there again, so the items of the repo whose tasks wait `infra` on the
+ * workspace or pod layer try again (src/item/next.ts readySince, at least INFRA_READY_MIN_MS after their failure), and those
+ * waiting for a workspace pod of the repo are re-run. The infra keys name no repo: items of other repos re-run and keep waiting.
+ */
+export async function workspaceReady(db: Db, repo: string): Promise<void> {
+  try {
+    await emit(db, {
+      kind: "pod-ready", repo, pool: "workspace", at: new Date().toISOString(),
+      keys: [{ kind: "pod", ref: refs.pool("workspace", repo) }, { kind: "infra", ref: "workspace" }, { kind: "infra", ref: "pod" }],
+    });
+  } catch (e) {
+    note("workspace ready re-check", e);
   }
 }
 

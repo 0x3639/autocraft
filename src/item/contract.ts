@@ -332,7 +332,13 @@ export type RunnerFacts = {
  * Whether a pod of each pool can start now (`podsOf`, src/item/facts.ts); a pod wait until one can. `misconfigured`: why no
  * workspace can start whatever the capacity (not exactly one session environment), an infra wait on layer workspace.
  */
-export type PodFacts = { workspace: boolean; build: boolean; misconfigured?: string; unhealthy?: string };
+export type PodFacts = {
+  workspace: boolean; build: boolean; misconfigured?: string; unhealthy?: string;
+  /** Whether a read-only task (a review, a reply) may take a workspace: only while one slot stays free for pushing tasks. Absent: as `workspace`. */
+  readOnly?: boolean;
+  /** When a workspace of the item's repo last got ready (while it still is): it ends an infra wait on the workspace or pod layer. */
+  readyAt?: string;
+};
 
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
 export type Pause =

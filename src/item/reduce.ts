@@ -17,6 +17,7 @@ import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { onMainCi } from "./red-main.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
+import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 
 // ---- seams ----------------------------------------------------------------------------------------------------------------
@@ -58,6 +59,10 @@ export type ReduceDeps = {
   emit: typeof emit;
   /** Sets aside the failed batch a PR failed alone in, when it still holds the head (Intent.release). */
   releaseFailedBatch: typeof releaseFailedBatch;
+  /** Ends what the tasks this step cancelled hold outside their rows: calls, a read-only session, gate build tasks (src/task/stop.ts). */
+  stopTasks: typeof stopTasks;
+  /** Ends the sessions and workspaces of an item that stopped (parked, merged, closed). */
+  endItemSessions: typeof endItemSessions;
   /** An item's autorepin pins from GitHub, for the registered poll; called outside the transaction. */
   readPins: typeof readPins;
   /** Freshness read from git into the loader's cache, before the transaction; called outside it. */
@@ -85,6 +90,9 @@ export const REDUCE_DEPS: ReduceDeps = {
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive, prefetchReads,
+  // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
+  stopTasks: (db, ids, at) => stopTasks(db, ids, at),
+  endItemSessions: (db, item, at, why) => endItemSessions(db, item, at, why),
 };
 
 const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
@@ -644,8 +652,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     // 2. Its writes, before next() reads the facts again.
     const live = liveList(facts0);
     const cancelIds = it.cancel === "all" ? live.filter((t) => !(t.kind === "review" && t.scope === "post-merge")).map((t) => t.id) : it.cancel;
-    for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) wrote = true;
-    for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) wrote = true;
+    const cancelled: number[] = [];
+    for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
+    for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); }
     for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
     if (it.release && (await d.releaseFailedBatch(db, it.release.by, { ...item, head: it.release.head }, it.release.batch, it.release.why))) {
       wrote = true;
@@ -743,7 +752,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     if (entering("merged") || entering("closed")) {
       for (const t of liveList(facts)) {
         if (t.kind === "review" && t.scope === "post-merge") continue;
-        await d.moveTask(db, t.id, LIVE, { state: "cancelled", at });
+        if (await d.moveTask(db, t.id, LIVE, { state: "cancelled", at })) cancelled.push(t.id);
       }
       row2 = { ...row2, requests: [] };
     }
@@ -755,6 +764,8 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
         started = true;
       }
     }
+    if (cancelled.length) await d.stopTasks(db, cancelled, at);
+    if (entering("parked") || entering("merged") || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
     // I4: no merge is requested while a question is open.
     const send = state === "asking" ? effects.filter((e) => e.kind !== "request-merge") : effects;
     // Effect keys are unique across items: a key that does not name its item would drop the same write on every other item.

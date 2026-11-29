@@ -15,6 +15,7 @@ import { finishCallRun } from "../agents/runs.ts";
 import { NoTakerError, WaitLimitError } from "../agents/call.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError } from "../effects/infra.ts";
+import { withdrawIfStopped } from "./stop.ts";
 
 export const PUSH_CHECK_ID = "task.push-check";
 /** The most a push check waits in the call queue for its Task Runner. */
@@ -80,6 +81,8 @@ export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]
         hints: { claude: { args: withoutTaskBudget(args) } },
       },
     });
+    // A cancel since the try's last check did not see this call: withdrawn here; the try reads its task and stops.
+    if (await withdrawIfStopped(db, task.id, id)) throw new InfraError("call", `task ${task.id} ended; its push check call ${id} was withdrawn`);
     out = await awaitCall(db, id, { log: () => {}, maxWaitMs: PUSH_CHECK_QUEUE_WAIT_MS });
   } catch (e) {
     if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", (e as Error).message, { cause: e });
