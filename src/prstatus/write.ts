@@ -13,7 +13,7 @@ import { appSlug } from "../github/identity.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { ghComment, ghEditComment, type Writer } from "../github/write.ts";
 import { envVar } from "../env.ts";
-import { itemId, type ItemKey, type View } from "../item/contract.ts";
+import { AUTO_RULE, itemId, type ItemKey, type View } from "../item/contract.ts";
 import { view } from "../item/view.ts";
 import { statusText } from "./status.ts";
 
@@ -58,6 +58,8 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
   return effects.length ? (await enqueue(db, effects, at)).length : 0;
 }
 
+const byPerson = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
+
 /** The sender of the `status-comment` effect (install it with installEffectWriters). */
 export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; runId?: string } = {}): Promise<{ commentId: string | null }> {
   const { repo, number } = e.item;
@@ -66,8 +68,8 @@ export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow
   if (prev?.final && prev.comment_id === null && prev.line !== null) return { commentId: null };
   const at = (o.now?.() ?? new Date()).toISOString();
   const v = await view(db, e.item);
-  // An item a person started or approved needs no repo switch for its comment: their start is its approval.
-  const g = await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: !!(v?.people.startedBy || v?.people.approvedBy) }] });
+  // An item a person started or approved needs neither switch for its comment: their start is its approval. The automatic rule is not a person.
+  const g = await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(v?.people.startedBy) || byPerson(v?.people.approvedBy) }] });
   if ("refused" in g) throw new Error(g.refused);
   const issue = v?.kind === "issue";
   const w: Writer = { db, login: ACTOR, ...(o.mint ? { mint: o.mint } : {}) };

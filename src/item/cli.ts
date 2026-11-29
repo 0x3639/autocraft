@@ -2,15 +2,31 @@
 import { openDb } from "../db/open.ts";
 import { migrate } from "./migrate.ts";
 import { exportIntent } from "./export-intent.ts";
+import { SETTINGS, readConfig, saveSettings } from "../data/control/index.ts";
 
-const USAGE = "usage: core migrate [--dry-run] | core export-intent --since <iso time> [--dry-run]";
+const USAGE = "usage: core on | core migrate [--dry-run] | core export-intent --since <iso time> [--dry-run]";
 
 export const commands = {
   core: {
-    summary: "core migrate [--dry-run] | core export-intent --since <iso> [--dry-run]: core v2 cut-over migration and rollback export",
+    summary: "core on | core migrate [--dry-run] | core export-intent --since <iso> [--dry-run]: core v2 cut-over migration and rollback export",
     run: async (args: string[]) => {
       const [what, ...rest] = args;
       const dryRun = rest.includes("--dry-run");
+      if (what === "on") {
+        // The migration runs before the reducer is on (and refuses once it is), so the switch comes after it.
+        const db = await openDb();
+        if ((await readConfig(db, [SETTINGS.coreV2.name])).coreV2) { console.log("core_v2 is already on"); return; }
+        const now = new Date().toISOString();
+        const dry = await migrate(db, { dryRun: true, now });
+        console.log(JSON.stringify(dry, null, 2));
+        if (dry.refused.length) process.exit(1);
+        const report = await migrate(db, { dryRun: false, now: new Date().toISOString() });
+        console.log(JSON.stringify(report, null, 2));
+        if (report.refused.length) process.exit(1);
+        await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "cli", { action: "core-on", target: "core_v2" });
+        console.log("core_v2 is on");
+        return;
+      }
       if (what === "migrate") {
         const report = await migrate(await openDb(), { dryRun, now: new Date().toISOString() });
         console.log(JSON.stringify(report, null, 2));

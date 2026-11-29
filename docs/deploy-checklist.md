@@ -161,3 +161,5 @@ Check after the move: sign in, open the GitHub App page, and confirm the item pa
 - Runner settings on the real cluster (see above): untested.
 - Off-volume backup copy: mechanism not chosen (on a VPS, see the migration runbook for an example).
 - `jev` is not in the image; Cloudflare Workers AI serves it when configured, otherwise Haiku does its work (see "Not in the image").
+
+For an installation that ran the old core, the item core is switched on once with `autocraft-server core on` (it runs the item migration first); see the migration runbook, cut-over step 11.

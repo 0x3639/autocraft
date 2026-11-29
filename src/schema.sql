@@ -598,7 +598,7 @@ CREATE TABLE IF NOT EXISTS stage_limits (
 );
 INSERT OR IGNORE INTO stage_limits (step, per_day) VALUES
   ('embed', NULL), ('decide', 100), ('checks', NULL),
-  ('labels-apply', NULL), ('merge', 10), ('act', 20), ('fixup', 20), ('verify', 30), ('opus-review', 40);
+  ('labels-apply', NULL), ('merge', 2000), ('act', 20), ('fixup', 20), ('verify', 30), ('opus-review', 40);
 
 -- One row per `autocraft-server sync` run, kept for two days, for the Pipeline page.
 CREATE TABLE IF NOT EXISTS sync_runs (
