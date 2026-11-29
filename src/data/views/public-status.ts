@@ -65,14 +65,14 @@ export async function loadPublicStatusRows(db: Db, refs: readonly { repo: string
       .leftJoin("main.item_state as s", (j) => j.onRef("s.repo", "=", "i.repo").onRef("s.number", "=", "i.number"))
       .select((eb) => ["i.repo", "i.number", "i.kind", "i.title", "i.url", "i.state", "s.state as core", "s.wait_kind", "s.merge_head",
         hidden(db, eb, "i.repo", "i.number", "i.labels").as("hidden")])) : Promise.resolve([]),
-    wantQueue ? q.all(queuedPrs(db, repos, o.withHidden).select(["s.repo", "s.number", "s.merge_queued_at"])) : Promise.resolve([]),
+    wantQueue ? q.all(queuedPrs(db, repos, o.withHidden).select(["s.repo", "s.number", "s.merge_queued_at", "s.red_main", "s.weight", "s.started_at"])) : Promise.resolve([]),
   ]));
   return {
     rows: rows.map((r) => ({
       repo: r.repo, number: r.number, kind: r.kind === "pr" ? "pr" : "issue", title: r.title ?? "", url: r.url, state: r.state, core: r.core, waitKind: r.wait_kind,
       queued: r.merge_head !== null, hidden: !!r.hidden,
     })),
-    queue: members.map((m) => ({ repo: m.repo, number: m.number, queuedAt: m.merge_queued_at ?? "" })),
+    queue: members.map((m) => ({ repo: m.repo, number: m.number, rank: { redMain: m.red_main !== null, weight: Number(m.weight), startedAt: m.started_at ?? m.merge_queued_at ?? "" } })),
   };
 }
 

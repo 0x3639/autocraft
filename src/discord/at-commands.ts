@@ -111,10 +111,13 @@ function discordCode(e: unknown): string {
   return /\b(\d{5})\b/.exec(msg)?.[1] ?? String((e as { status?: number }).status ?? "error");
 }
 
-/** An item picked out of the conversation (context.ts) is named in the reply, which for one item request() leaves out. */
+/**
+ * An item the text does not name (taken from the replied-to message or the thread, or picked out of the conversation by
+ * context.ts) is named in the reply, which for one item request() leaves out.
+ */
 function named(d: DoText, shown: Shown): Shown {
   const one = shown.items.length === 1 ? shown.items[0]! : null;
-  if (!d.picked || !one || shown.lines.length !== 1 || shown.lines[0]!.includes(`#${one.number}`)) return shown;
+  if ((!d.picked && d.named.length > 0) || !one || shown.lines.length !== 1 || shown.lines[0]!.includes(`#${one.number}`)) return shown;
   return { ...shown, lines: [t("{ref}: {line}", { ref: refOf(one), line: shown.lines[0]! })] };
 }
 

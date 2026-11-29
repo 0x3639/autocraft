@@ -17,6 +17,7 @@ import { countOf } from "../src/discord/store.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { coreOn, coreRows, startedItems } from "./helpers/core.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-optout-"));
@@ -54,16 +55,17 @@ const slash = async (id: string, sub: string, user: string): Promise<string> => 
   for (let k = 0; k < 1000 && rest.edits.length === seen; k++) await new Promise((r) => setTimeout(r, 5));
   return rest.edits.at(-1)!.content ?? "";
 };
-const started = async (): Promise<string[]> =>
-  (await db.all(db.k.selectFrom("main.item_workflows").select(["repo", "number"]))).map((r) => `${r.repo}#${r.number}`).sort();
+const started = (): Promise<string[]> => startedItems(db);
 
 before(async () => {
+  await coreOn(db);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
   await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }]);
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1 }]));
   for (const n of [4, 7]) {
-    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", url: `https://github.com/storytold/photocraft/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/photocraft/pull/${n}` }));
   }
+  await coreRows(db);
   await db.run(db.k.insertInto("main.access").values({ login: "nora", role: "maintainer" }).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));

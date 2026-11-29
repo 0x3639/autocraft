@@ -9,6 +9,7 @@ import { sizeOf } from "../core/rules.ts";
 import type { Identity } from "../github/identity.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { mergeQueueRows } from "../data/item/index.ts";
+import { compareQueueRank } from "./rank.ts";
 import { getBatch, loadBatchRun, loadBatches } from "../data/merge/index.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, type BatchView } from "../data/merge/types.ts";
 import type { ItemRow } from "../item/contract.ts";
@@ -313,7 +314,6 @@ function rankQueue(repo: string, rows: readonly ItemRow[]): MergeQueue {
     rank: { redMain: r.redMain !== null, weight: r.weight, startedAt: r.started?.at ?? r.mergeQueued!.at },
     fresh: r.mergeQueued!.mode === "direct", redMain: r.redMain,
   }));
-  entries.sort((a, b) => Number(b.rank.redMain) - Number(a.rank.redMain) || b.rank.weight - a.rank.weight
-    || a.rank.startedAt.localeCompare(b.rank.startedAt) || a.item.number - b.item.number);
+  entries.sort((a, b) => compareQueueRank({ rank: a.rank, number: a.item.number }, { rank: b.rank, number: b.item.number }));
   return { repo, entries };
 }

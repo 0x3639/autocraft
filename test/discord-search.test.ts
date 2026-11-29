@@ -24,6 +24,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
 import { sqliteOnly } from "./test-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { coreOn, coreRows, startedItems } from "./helpers/core.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-search-"));
@@ -237,15 +238,22 @@ describe("commands", () => {
 });
 
 describe("/autocraft do", () => {
+  const ix = new Interactions(rest, (l) => assert.fail(l));
+  installAccountCommands(ix, { db, keys });
+  const run = async (id: string, user: string, text: string) => {
+    const seen = rest.edits.length;
+    ix.dispatch("INTERACTION_CREATE", { id, token: "t", type: 2, application_id: "app1", channel_id: "c1", member: { user: { id: user } }, data: { name: "autocraft", type: 1, options: [{ name: "do", type: 1, options: [{ name: "text", type: 3, value: text }] }] } });
+    return (await editAfter(seen)).content!;
+  };
+  before(async () => {
+    await coreOn(db);
+    await db.run(db.k.updateTable("main.items").set({ head_oid: "sha4" }).where("repo", "=", "photocraft").where("number", "=", 4));
+    await coreRows(db);
+  });
+  after(async () => await coreOn(db, false));
+
   test("an unlinked user and a linked user without write access are refused; write access runs it", async () => {
-    const ix = new Interactions(rest, (l) => assert.fail(l));
-    installAccountCommands(ix, { db, keys });
-    const run = async (id: string, user: string, text: string) => {
-      const seen = rest.edits.length;
-      ix.dispatch("INTERACTION_CREATE", { id, token: "t", type: 2, application_id: "app1", channel_id: "c1", member: { user: { id: user } }, data: { name: "autocraft", type: 1, options: [{ name: "do", type: 1, options: [{ name: "text", type: 3, value: text }] }] } });
-      return (await editAfter(seen)).content!;
-    };
-    const workflows = async () => Number((await db.get(db.k.selectFrom("main.item_workflows").select((eb) => eb.fn.countAll<number>().as("n"))))!.n);
+    const workflows = async () => (await startedItems(db)).length;
     assert.match(await run("d1", "u70", "review: photocraft#4"), /Link your account/);
     const { code } = await createLinkCode(db, keys, "nora");
     const linked = rest.edits.length;
@@ -258,8 +266,9 @@ describe("/autocraft do", () => {
     await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
     await run("d5", "u70", "review: photocraft#4");
     assert.equal(await workflows(), 1);
+  });
 
-    // An answer is for the question the person's alert showed; the refusal shows the one that took its place, as an alert does.
+  test("an answer is for the question the person's alert showed; the refusal shows the one that took its place, as an alert does", async () => {
     const rec = JSON.stringify({ text: "Review it again.", parts: { fix: [], drop: [] }, merges: false, again: "review" });
     await db.run(db.k.updateTable("main.item_workflows").set({ state: "recommending", rec, rec_at: "2026-11-02T00:00:00.000Z" }));
     const id = Number((await db.get(db.k.selectFrom("main.item_workflows").select("id")))!.id);

@@ -17,6 +17,8 @@ import { follow, resultAad, threadTarget } from "../src/discord/threads.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { coreOn, coreRows, startedItems } from "./helpers/core.ts";
+import { eventLines, insertQuestion, loadItemRow, openQuestion, withdrawQuestion, writeItemRow } from "../src/data/item/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-context-"));
@@ -55,15 +57,24 @@ const say = async (id: string, user: string, content: string, o: { channel?: str
   await pings.idle();
   return rest.sent.slice(sent).map((s) => s.body.content ?? "").join("\n");
 };
-const started = async (): Promise<string[]> =>
-  (await db.all(db.k.selectFrom("main.item_workflows").select(["repo", "number"]))).map((r) => `${r.repo}#${r.number}`).sort();
-const workflow = async (repo: string, number: number, state: string, rec: object | null): Promise<void> => {
+const started = (): Promise<string[]> => startedItems(db);
+/** Puts the item in review, working or asking its open recommendation `rec`. */
+const workflow = async (repo: string, number: number, state: "working" | "asking", rec: string | null): Promise<void> => {
   const at = new Date().toISOString();
-  await db.run(db.k.deleteFrom("main.item_workflows").where("repo", "=", repo).where("number", "=", number));
-  await db.run(db.k.insertInto("item_workflows").values({ repo, number, kind: "pr", entry: "review", weight: 5, state, started_by: "nora", started_at: at, started_via: "discord", plan: "[]", rec: rec && JSON.stringify(rec), rec_at: rec && at, rec_head: rec && `sha${number}`, updated_at: at } as never));
+  const item = { repo, number };
+  const row = (await loadItemRow(db, item))!;
+  const parts = [1, 2].map((n) => ({ n, title: `Part ${n}`, source: "review" as const, blocking: false, state: "listed" as const }));
+  assert.ok(await writeItemRow(db, { ...row, state, goal: "review", started: { login: "nora", at, via: "discord" }, wait: null, parked: null, parts }, row.version));
+  const open = await openQuestion(db, item);
+  if (open) await withdrawQuestion(db, open.id, "reseeded", at);
+  if (rec) await insertQuestion(db, {
+    item, kind: "recommendation", text: rec, recommendation: [{ word: "fix", parts: [1, 2] }, { word: "merge", fullReview: false }], options: [],
+    cause: { kind: "recommendation", head: `sha${number}`, taskId: null }, taskId: null, askedAt: at, inbox: ["nora"],
+  });
 };
 
 before(async () => {
+  await coreOn(db);
   for (const name of ["texturecraft", "photocraft"]) {
     await db.run(db.k.insertInto("tracked_repos").values([{ name }]).onConflict((oc) => oc.doNothing()));
     await putRepos(db, [{ name, owner: "storytold", visibility: "public" }]);
@@ -72,6 +83,7 @@ before(async () => {
   for (const [repo, n] of [["texturecraft", 850], ["texturecraft", 854], ["photocraft", 12], ["photocraft", 850]] as const) {
     await db.run(db.k.insertInto("items").values({ repo, number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/${repo}/pull/${n}` }));
   }
+  await coreRows(db);
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1 }, { channel_id: "c2", guild_id: "g1", guild_name: "G", name: "art", watched: 1 }]));
   await db.run(db.k.insertInto("discord_channels").values({ channel_id: "th1", guild_id: "g1", guild_name: "G", name: "work", watched: 0, parent_id: "c2" } as never));
   await db.run(db.k.insertInto("main.access").values({ login: "nora", role: "maintainer" }).onConflict((oc) => oc.doNothing()));
@@ -100,20 +112,23 @@ test("a yes in a thread with two items answers only the item whose question it i
   const targetHash = threadTarget(keys, "th1");
   const items = [{ repo: "texturecraft", number: 850 }, { repo: "texturecraft", number: 854 }];
   await follow(db, keys, { targetHash, channelHash: keys.hash("channel", "c2"), target: { kind: "thread", guildId: "g1", channelId: "th1", messageId: "cmd" }, author: keys.hash("author", "u70"), items, command: "review", login: "nora", at });
-  const rec = { text: "Fix 1 and 2, then merge.", parts: { fix: [1, 2], drop: [] }, merges: true };
+  const rec = "Fix 1 and 2, then merge.";
   const post = { targetHash, repo: "texturecraft", number: 854 };
   await saveFollowPosts(db, [{ ...post, statusHash: "s", resultKey: "k", resultHash: "h", linkHash: "l", sealed: keys.seal({ guildId: "g1", channelId: "th1", messageId: "bot-854", at }, resultAad(post)), at }]);
   const blocker = { id: "bot-854", author: "100", content: "**texturecraft#854** Stopped at a blocker. Reply yes to fix 1 and 2, then merge." };
-  const about850 = async () => (await db.all(db.k.selectFrom("main.workflow_events").select("kind").where("repo", "=", "texturecraft").where("number", "=", 850).where("kind", "=", "answered"))).length;
+  const about850 = async () => (await eventLines(db, { repo: "texturecraft", number: 850 })).filter((e) => /\/y-\d$/.test((e.data as { key?: string } | null)?.key ?? "")).length;
+  const answered854 = async () => (await eventLines(db, { repo: "texturecraft", number: 854 })).filter((e) => e.kind === "answer").length;
 
   // A reply to the blocker post, and a yes to the bot that replies to nothing, each answer #854 and say nothing of #850.
   for (const [id, text, repliesTo] of [["y-1", "Yes", blocker], ["y-2", "<@100> yes", undefined]] as const) {
-    await workflow("texturecraft", 850, "running", null);
-    await workflow("texturecraft", 854, "recommending", rec);
+    await workflow("texturecraft", 850, "working", null);
+    await workflow("texturecraft", 854, "asking", rec);
+    const answers = await answered854();
     const reply = await say(id, "u70", text, { channel: "th1", ...(repliesTo ? { repliesTo } : {}) });
     assert.ok(reply.includes("texturecraft#854"), reply);
     assert.ok(!reply.includes("#850"), reply);
     assert.doesNotMatch(reply, /no open recommendation/);
     assert.equal(await about850(), 0);
+    assert.equal(await answered854(), answers + 1);
   }
 });

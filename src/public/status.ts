@@ -4,6 +4,7 @@
 import type { Db } from "../db/index.ts";
 import { loadPublicRepoNames, loadPublicStats, loadPublicStatusRows } from "../data/views/public-status.ts";
 import type { PublicStatusRow, QueueMember } from "../data/views/types.ts";
+import { compareQueueRank } from "../merge/rank.ts";
 
 export const STEPS = ["New", "Triaged", "In review", "Waiting for CI", "Fix-up in progress", "Needs a maintainer decision", "In the merge queue", "Merged", "Closed"] as const;
 export type PublicStep = (typeof STEPS)[number];
@@ -22,7 +23,7 @@ export type PublicStatus = {
 //   core state asking (a person must answer)                      -> Needs a maintainer decision
 //   issue: no core row, or idle                                   -> New
 //   issue: any other                                              -> Triaged
-//   PR with a merge queued                                        -> In the merge queue (#n of m)
+//   PR with a merge queued                                        -> In the merge queue (#n of m, in the queue's rank order)
 //   PR waiting on checks (wait kind ci)                           -> Waiting for CI
 //   PR with no core row                                           -> New
 //   PR idle                                                       -> Triaged
@@ -82,9 +83,8 @@ export async function commentStatuses(db: Db, refs: readonly { repo: string; num
   return out;
 }
 
-/** Open PRs of a repo that are queued to merge, in the order they were queued. */
-const queueOrder = (queue: QueueMember[]): number[] =>
-  [...queue].sort((a, b) => a.queuedAt.localeCompare(b.queuedAt) || a.number - b.number).map((m) => m.number);
+/** Open PRs of a repo that are queued to merge, in the order the merge queue takes them. */
+const queueOrder = (queue: QueueMember[]): number[] => [...queue].sort(compareQueueRank).map((m) => m.number);
 
 const queuePlace = (order: number[], number: number): { position: number; of: number } | null => {
   const at = order.indexOf(number);

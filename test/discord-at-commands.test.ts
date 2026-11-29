@@ -16,6 +16,8 @@ import { followOf, threadTarget } from "../src/discord/threads.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { coreOn, coreRows, startedItems } from "./helpers/core.ts";
+import { ensureItemRow, eventLines, insertQuestion, writeItemRow } from "../src/data/item/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-at-"));
@@ -49,21 +51,22 @@ const say = async (id: string, user: string, content: string, repliesTo?: { id: 
   await pings.dispatch("MESSAGE_CREATE", m);
   await pings.idle();
 };
-const started = async (): Promise<string[]> =>
-  (await db.all(db.k.selectFrom("main.item_workflows").select(["repo", "number"]))).map((r) => `${r.repo}#${r.number}`).sort();
+const started = (): Promise<string[]> => startedItems(db);
 
 before(async () => {
+  await coreOn(db);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
   await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }]);
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1 }]));
   for (const n of [4, 7]) {
-    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", url: `https://github.com/storytold/photocraft/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/photocraft/pull/${n}` }));
   }
   await db.run(db.k.insertInto("main.access").values({ login: "nora", role: "maintainer" }).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
   const { code } = await createLinkCode(db, keys, "nora");
   assert.equal(await redeemLinkCode(db, keys, code, "u70"), "nora");
+  await coreRows(db);
   await pings.dispatch("READY", { user: { id: "100" } });
   await say("m1", "u2", "both of these: photocraft#4 and photocraft#7");
 });
@@ -83,15 +86,12 @@ test("a reply to a message that names items runs on the one named, then on all o
   assert.equal(posted.length, 1);
   assert.deepEqual(posted[0]!.body.allowed_mentions, { parse: [] });
   assert.ok((await followOf(db, keys, threadTarget(keys, thread.id)))!.items.some((i) => i.number === 4));
-  // The command is a message in each item's chat, linked to the event it wrote, and keyed so the chat leaves out its mention line.
-  const said = await db.all(db.k.selectFrom("main.chat_messages as m").innerJoin("main.chat_conversations as c", "c.id", "m.conversation_id")
-    .select(["c.number", "m.author", "m.via", "m.body", "m.payload", "m.workflow_event_id"]).where("m.body", "=", "review all"));
-  assert.deepEqual(said.map((m) => Number(m.number)).sort(), [4, 7]);
-  for (const m of said) {
-    assert.equal(m.author, "nora");
-    assert.equal(m.via, "discord");
-    assert.ok(m.workflow_event_id);
-    assert.equal(JSON.parse(String(m.payload)).msgHash, keys.hash("message", "c-all"));
+  // The command is an event in each item's history, by the linked login, from Discord, keyed by the message it came in.
+  for (const n of [4, 7]) {
+    const said = (await eventLines(db, { repo: "photocraft", number: n })).filter((e) => e.kind === "command" && (e.data as { key?: string }).key?.endsWith("/c-all"));
+    assert.equal(said.length, 1, `photocraft#${n}`);
+    assert.equal(said[0]!.actor, "nora");
+    assert.equal(said[0]!.via, "discord");
   }
 });
 
@@ -108,11 +108,16 @@ test("a sender with no linked login gets one short reply and nothing runs", asyn
 test("an item of a private repo shows a status line and its link, never the recommendation", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "hidden" }]).onConflict((oc) => oc.doNothing()));
   await putRepos(db, [{ name: "hidden", owner: "storytold", visibility: "private" }]);
-  await db.run(db.k.insertInto("items").values({ repo: "hidden", number: 3, kind: "pr", state: "OPEN", title: "Fix 3", body: "", url: "https://github.com/storytold/hidden/pull/3" }));
+  await db.run(db.k.insertInto("items").values({ repo: "hidden", number: 3, kind: "pr", state: "OPEN", title: "Fix 3", body: "", head_oid: "sha1", url: "https://github.com/storytold/hidden/pull/3" }));
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "hidden", permission: "write", checked_at: new Date().toISOString() }));
   const at = new Date().toISOString();
-  const rec = JSON.stringify({ text: "SECRETPLAN rewrite the vault code.", parts: { fix: [1], drop: [] }, merges: false });
-  await db.run(db.k.insertInto("item_workflows").values({ repo: "hidden", number: 3, kind: "pr", entry: "review", weight: 5, state: "recommending", started_by: "nora", started_at: at, started_via: "github", plan: "[]", rec, rec_at: at, rec_head: "sha1", updated_at: at } as never));
+  const item = { repo: "hidden", number: 3 };
+  const row = await ensureItemRow(db, item, "pr", at);
+  assert.ok(await writeItemRow(db, { ...row, state: "asking", goal: "review", started: { login: "nora", at, via: "github" } }, row.version));
+  await insertQuestion(db, {
+    item, kind: "recommendation", text: "SECRETPLAN rewrite the vault code.", recommendation: [{ word: "merge", fullReview: false }], options: [],
+    cause: { kind: "recommendation", head: "sha1", taskId: 1 }, taskId: null, askedAt: at, inbox: ["nora"],
+  });
   const sent = rest.sent.length;
   await say("p-1", "u70", "<@100> merge hidden#3");
   const posted = rest.sent.slice(sent).map((s) => s.body.content ?? "").join("\n");
@@ -147,8 +152,9 @@ test("a write permission cached over a minute ago is read again through the GitH
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "texturecraft" }]).onConflict((oc) => oc.doNothing()));
   await putRepos(db, [{ name: "texturecraft", owner: "storytold", visibility: "public" }]);
   for (const n of [1, 2]) {
-    await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", url: `https://github.com/storytold/texturecraft/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/texturecraft/pull/${n}` }));
   }
+  await coreRows(db);
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "texturecraft", permission: "admin", checked_at: new Date(Date.now() - 2 * 3_600_000).toISOString() }));
   let answer = "admin";
   const asked: string[] = [];
@@ -200,6 +206,7 @@ test("`fix and merge <item>` to the bot's role starts the fix-up with the merge 
   for (const n of [850, 851]) {
     await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/texturecraft/pull/${n}` }));
   }
+  await coreRows(db);
   // No Task Runner reads the text: the parser alone must read it.
   const own = new Pings({ db, keys, rest, search: {} as Search, log: (l) => assert.fail(l), commands: new AtCommands({ db, keys, rest, log: (l) => assert.fail(l), read: { translate: async () => null }, permission: async () => ({ kind: "ok", permission: "write" }) }) });
   await own.dispatch("READY", { user: { id: "100" } });
@@ -211,10 +218,10 @@ test("`fix and merge <item>` to the bot's role starts the fix-up with the merge 
     const sent = rest.sent.length;
     await own.dispatch("MESSAGE_CREATE", m);
     await own.idle();
-    const wf = await db.get(db.k.selectFrom("main.item_workflows").select(["entry", "approved_by"]).where("repo", "=", "texturecraft").where("number", "=", n));
+    const wf = await db.get(db.k.selectFrom("main.item_state").select(["goal", "approved_by"]).where("repo", "=", "texturecraft").where("number", "=", n));
     const reply = rest.sent.slice(sent).map((s) => s.body.content ?? "").join("\n").replaceAll(String(n), "N");
-    outcome.push(JSON.stringify([wf?.entry, wf?.approved_by, reply]));
+    outcome.push(JSON.stringify([wf?.goal, wf?.approved_by, reply]));
   }
-  assert.deepEqual(JSON.parse(outcome[0]!).slice(0, 2), ["fixup", "nora"]);
+  assert.deepEqual(JSON.parse(outcome[0]!).slice(0, 2), ["merge", "nora"]);
   assert.equal(outcome[1], outcome[0]);
 });
