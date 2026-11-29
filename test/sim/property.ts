@@ -163,8 +163,13 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
       findings.push({ seed, at: now(), lastMoves: applied.slice(-8).reverse(), lastLines: [], ...f });
     };
 
-    // The invariants across tables, on the second connection: what the app connection last committed.
+    // The invariants across tables, on the second connection: what the app connection last committed. I1 compares the rows
+    // with the simulated GitHub, which changes before the mirror writes and emits (an implementation PR the task step opens,
+    // an item an act closes), so it is checked only when no other act or step is in flight; a row that stays missing or
+    // wrong is still found at the next quiet check.
+    let busy = 0, tasking = 0;
     const crossCheck = (): void => {
+      const quiet = busy + tasking <= 1;
       const rows = rdb.prepare(`SELECT ${ROW_COLS.join(", ")} FROM item_state`).all() as Row[];
       const byId = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r]));
       const live = rdb.prepare("SELECT id, repo, number, pushes FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; pushes: number }[];
@@ -180,13 +185,13 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
         const id = itemId(it.key);
         const r = byId.get(id);
         if (!r) {
-          if (it.state === "open") add({ check: "I1", item: id, detail: "an open item of a tracked repo has no row" });
+          if (quiet && it.state === "open") add({ check: "I1", item: id, detail: "an open item of a tracked repo has no row" });
           continue;
         }
         seen.add(r.state === "waiting" ? `waiting:${r.wait_kind}` : r.state);
         const isOpen = r.state !== "merged" && r.state !== "closed";
         if (!isOpen) {
-          if (it.state === "open") add({ check: "I1", item: id, detail: `row ${r.state} while GitHub has the item open` });
+          if (quiet && it.state === "open") add({ check: "I1", item: id, detail: `row ${r.state} while GitHub has the item open` });
           continue;
         }
         const cl = claimedBy.get(id) ?? 0, qs = openBy.get(id) ?? 0;
@@ -194,22 +199,23 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
         if ((r.state === "asking") !== (qs === 1)) add({ check: "I4", item: id, detail: `${r.state} with ${qs} open questions` });
         if (r.state === "idle" && ((liveBy.get(id) ?? 0) > 0 || qs > 0)) add({ check: "I5", item: id, detail: `idle with ${liveBy.get(id) ?? 0} live tasks and ${qs} open questions` });
         if ((pushingBy.get(id) ?? 0) > 1) add({ check: "I10", item: id, detail: `${pushingBy.get(id)} live pushing tasks` });
-        if (it.state !== "open") add({ check: "I1", item: id, detail: `row ${r.state} while GitHub has the item ${it.state}` });
+        if (quiet && it.state !== "open") add({ check: "I1", item: id, detail: `row ${r.state} while GitHub has the item ${it.state}` });
       }
     };
 
     // The task step runs beside the acts and the other steps. An act or step that is mid-await may be between an emitter's
     // commit and the reducer's (GitHub closed an item the mirror has not read yet, events.ts emit), so the task step's end is
     // checked only when none is; the act or step checks once it ends.
-    let busy = 0;
     const wrap = (k: keyof CoreSteps): CoreSteps[typeof k] => async (...a: Parameters<CoreSteps["item"]>) => {
       if (k !== "task") busy++;
+      else tasking++;
       try {
         const r = await (realSteps[k] as CoreSteps["item"])(...a);
         if (k !== "task" || busy === 0) crossCheck();
         return r;
       } finally {
         if (k !== "task") busy--;
+        else tasking--;
       }
     };
     const steps: CoreSteps = { item: wrap("item"), task: wrap("task"), effects: wrap("effects"), sweep: wrap("sweep") as CoreSteps["sweep"] };
