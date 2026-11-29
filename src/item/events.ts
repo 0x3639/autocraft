@@ -3,7 +3,6 @@
 import type { Db } from "../db/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import type { Event, EventKind, ItemEvent, RecheckEvent, State, Wait } from "./contract.ts";
-import { reduce } from "./reduce.ts";
 
 /**
  * Hands events to the reducer: at once outside a transaction; inside a write transaction once it has committed, so an
@@ -13,6 +12,9 @@ import { reduce } from "./reduce.ts";
 export async function emit(db: Db, ...events: Event[]): Promise<void> {
   if (!events.length || !(await coreOn(db))) return;
   const apply = async () => {
+    // Loaded when an event is applied: emitters (the mirror, runners, the GitHub writer) sit below the item core, and a static
+    // import would make every module that reads them load the whole core (an import cycle).
+    const { reduce } = await import("./reduce.ts");
     for (const e of events) {
       try {
         await reduce(db, e);

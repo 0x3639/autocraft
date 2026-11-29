@@ -32,6 +32,7 @@ const DECIDES: Record<Kind, readonly string[]> = {
     "src/item/migrate.ts",
     "src/item/next.ts",
     "src/item/reduce.ts",
+    "src/task/gate.ts",
   ],
 };
 /** The files that only read for showing, on a page, in a command's output, a comment or a model's context. */
@@ -42,8 +43,11 @@ const SHOWS: Record<Kind, readonly string[]> = {
     "src/dash/api/maintain-item.ts",
     "src/dash/api/maintain.ts",
     "src/dash/mcp/index.ts",
+    "src/dash/mcp/v2.ts",
     "src/discord/alerts.ts",
     "src/eval/detect.ts",
+    "src/prstatus/status.ts",
+    "src/prstatus/write.ts",
     "src/workflow/asked.ts",
     "src/workflow/cli.ts",
     "src/workflow/recommend.ts",

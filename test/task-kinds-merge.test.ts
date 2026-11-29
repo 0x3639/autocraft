@@ -104,6 +104,7 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
     const turns: TurnRequest[] = [];
     const session: SessionDeps = {
       async turn(o) { turns.push(o); return { callId: String(turns.length), report: { outcome: "pushed", summary: "Resolve a.txt" } satisfies SessionReport, cost: 0 }; },
+      taskState: async () => "running",
       workspace,
       recordGate: async () => {},
       inputs: {

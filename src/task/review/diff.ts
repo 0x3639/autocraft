@@ -18,7 +18,7 @@ import { loadAllDiffFacts, loadDiffFacts, markDiffRead, removeDiffFacts, saveDif
 import { loadLatestReviews } from "../../data/review/index.ts";
 
 // gh picks its account from the working directory, so it runs in this repo.
-const REPO_DIR = fileURLToPath(new URL("../..", import.meta.url));
+const REPO_DIR = fileURLToPath(new URL("../../..", import.meta.url));
 
 export function diffCacheDir(): string {
   return envVar("DIFF_CACHE") ?? join(homedir(), ".cache/autocraft/diffs");
@@ -352,8 +352,8 @@ export async function recordDiffFacts(db: Db, repo: string, number: number, head
  * change to any of them computes the stored facts again at the next runner start, as the in-process memo did before the
  * facts were stored. A module these come to import belongs on this list.
  */
-const FACT_SOURCES = ["./diff.ts", "../core/sensitive.ts", "../core/trust-paths.ts", "../core/cargo-manifest.ts", "../core/toml.ts", "../core/lockfiles.ts",
-  "../core/workflow-runs.ts", "../sandbox/instruction-paths.ts"];
+const FACT_SOURCES = ["./diff.ts", "../../core/sensitive.ts", "../../core/trust-paths.ts", "../../core/cargo-manifest.ts", "../../core/toml.ts", "../../core/lockfiles.ts",
+  "../../core/workflow-runs.ts", "../../sandbox/instruction-paths.ts"];
 export const DIFF_FACTS_KEY = "diff_facts_built";
 
 export function diffFactsRules(): string {

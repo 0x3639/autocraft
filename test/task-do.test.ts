@@ -43,6 +43,7 @@ test("an ask cannot push; a do push goes through the gate against the instructio
   let call = 0, refuse = 1;
   const deps: SessionDeps = {
     async turn(o) { turns.push(o); return { callId: String(++call), report: replies.shift()!, cost: 0 }; },
+    taskState: async () => "running",
     workspace,
     async gate(_db, input): Promise<GateResult> {
       gates.push(input);

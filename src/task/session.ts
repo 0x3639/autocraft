@@ -288,8 +288,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   const form: SessionForm = task.pushes ? "push" : "read-only";
   let session: ItemSession | null = null, ws: WorkspaceRef | null = null;
   try {
-    if (kind.prepare) {
-      const p = await kind.prepare(db, task);
+    if (kind.beforeRun) {
+      const p = await kind.beforeRun(db, task);
       if ("end" in p) return p.end;
       task = p.task;
     }

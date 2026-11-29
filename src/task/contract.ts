@@ -293,7 +293,7 @@ export type KindModule = {
   /** The run's end from the session's report and the harness's own reading of the pod. */
   end(task: Task, report: SessionReport): RunEnd;
   /** Reads what the prompt needs before the seed (runTask calls it first): a `task` replaces the one run, an `end` is the run's end. */
-  prepare?(db: Db, task: Task): Promise<{ task: Task } | { end: RunEnd }>;
+  beforeRun?(db: Db, task: Task): Promise<{ task: Task } | { end: RunEnd }>;
   /** The kind's context for its prompt (sessionInput calls it). */
   context?(db: Db, task: Task): Promise<KindContext>;
   /** The kind's own run when it is more than a seed and a prompt (`update`, `conflict`); the task step dispatches `run ?? runTask`. */

@@ -93,6 +93,7 @@ function sessionDeps(replies: SessionReport[], prompts: string[], gates: GateInp
   let call = 0;
   return {
     async turn(o) { prompts.push(o.prompt); return { callId: String(++call), report: replies.shift()!, cost: 0 }; },
+    taskState: async () => "running",
     workspace: {
       workspaceFor: async (_db, s, seed) => ({ id: String(s.id), repo: s.item.repo, head: seed.ref! }),
       placeInputs: async () => {},
