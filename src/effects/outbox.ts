@@ -10,7 +10,7 @@ export async function enqueue(db: Db, effects: Effect[], at: string): Promise<nu
   return notBuilt("enqueue");
 }
 
-/** Sends the due effects; a refused merge or a missing token comes back to the item as an event. */
+/** Sends the due effects. A failure past the last retry is an `effect-failed` history line; it never changes the item's state. */
 export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender }): Promise<{ sent: number; failed: number; retried: number }> {
   return notBuilt("runOutbox");
 }

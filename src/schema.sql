@@ -3412,8 +3412,13 @@ CREATE TABLE IF NOT EXISTS item_state (
   approved_by TEXT, approved_at TEXT, approved_via TEXT, -- the merge approval; it carries through AutoCraft's own pushes
   accepted_head TEXT,                 -- the last head a person accepted, moved by our own pushes and accepted author commits
   weight INTEGER NOT NULL DEFAULT 5 CHECK (weight BETWEEN 1 AND 10),
-  red_main TEXT,                      -- a red-main PR (design 4.4): JSON FailingTest[] it exists to fix; NULL for any other item
   parts TEXT NOT NULL DEFAULT '[]',   -- JSON Part[]
+  author_ask_by TEXT, author_ask_at TEXT, author_ask_via TEXT, -- a pending `ask author`: wait author until their push or comment after it
+  author_ask_text TEXT,
+  requests TEXT NOT NULL DEFAULT '[]', -- JSON TaskSpec[]: a person's pushing tasks behind the live pushing task (I10), oldest first
+  merge_head TEXT,                    -- in the merge queue: next() last returned merge at this head (the queue is these rows)
+  merge_mode TEXT CHECK (merge_mode IN ('direct', 'batch')),
+  merge_queued_at TEXT,
   wait_kind TEXT CHECK (wait_kind IN ('ci', 'runner', 'pod', 'github', 'author', 'item', 'access', 'paused', 'backoff', 'infra')),
   wait_ref TEXT,
   wait_since TEXT,
@@ -3429,7 +3434,10 @@ CREATE TABLE IF NOT EXISTS item_state (
   CHECK (wait_until IS NULL OR wait_kind IN ('backoff', 'paused')),
   CHECK (wait_kind <> 'backoff' OR wait_until IS NOT NULL),
   CHECK ((state = 'parked') = (parked_kind IS NOT NULL AND parked_by IS NOT NULL AND parked_at IS NOT NULL)),
-  CHECK (state <> 'idle' OR goal IS NULL)
+  CHECK (state <> 'idle' OR goal IS NULL),
+  CHECK ((author_ask_by IS NULL) = (author_ask_at IS NULL)),
+  CHECK ((merge_head IS NULL) = (merge_mode IS NULL) AND (merge_head IS NULL) = (merge_queued_at IS NULL)),
+  CHECK (merge_head IS NULL OR state IN ('waiting', 'working'))
 ) WITHOUT ROWID;
 -- The re-check index: an event that carries a (kind, ref) key re-runs exactly the items waiting on it.
 CREATE INDEX IF NOT EXISTS item_state_wait ON item_state(wait_kind, wait_ref) WHERE wait_kind IS NOT NULL;
@@ -3455,6 +3463,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   pushed_head TEXT,
   tries INTEGER NOT NULL DEFAULT 0,   -- work tries at head_at_start (design 3.5)
   infra_failures INTEGER NOT NULL DEFAULT 0, -- infra failures at head_at_start
+  not_before TEXT,                    -- the retry rule's backoff: not claimed before this time
   session_id INTEGER,                 -- item_sessions.id
   created_at TEXT NOT NULL,
   ended_at TEXT,
@@ -3463,11 +3472,11 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_item ON tasks(repo, number, id);
 CREATE INDEX IF NOT EXISTS tasks_live ON tasks(state, created_at) WHERE state IN ('queued', 'running');
--- Invariant I10: one live pushing task per item.
+-- Invariant I10: one live pushing task per item. A person's pushing task behind a live one waits in item_state.requests.
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_one_pushing ON tasks(repo, number) WHERE pushes = 1 AND state IN ('queued', 'running');
 
 -- A try of a task: claimed by a Task Runner (or the harness, for update) and ended once.
--- end_kind: outcome (the session reported one), work-failed, infra (the layer in `layer`).
+-- end_kind: outcome (one of the five; outcome failed is a work failure and counts as a try), infra (the layer in `layer`; not a try).
 CREATE TABLE IF NOT EXISTS task_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id INTEGER NOT NULL,
@@ -3478,7 +3487,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
   workspace_id TEXT,
   claimed_at TEXT NOT NULL,
   ended_at TEXT,
-  end_kind TEXT CHECK (end_kind IN ('outcome', 'work-failed', 'infra')),
+  end_kind TEXT CHECK (end_kind IN ('outcome', 'infra')),
   outcome TEXT CHECK (outcome IN ('pushed', 'replied', 'nothing-to-do', 'needs-decision', 'failed')),
   layer TEXT,                         -- end_kind infra: the InfraLayer that raised it
   error TEXT,
@@ -3486,7 +3495,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
   turns INTEGER NOT NULL DEFAULT 0,
   cost REAL NOT NULL DEFAULT 0,
   transcript TEXT,                    -- reference into the transcript store
-  CHECK ((ended_at IS NULL) = (end_kind IS NULL))
+  CHECK ((ended_at IS NULL) = (end_kind IS NULL)),
+  CHECK ((end_kind = 'outcome') = (outcome IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS task_runs_task ON task_runs(task_id, id);
 CREATE INDEX IF NOT EXISTS task_runs_live ON task_runs(claimed_at) WHERE ended_at IS NULL;

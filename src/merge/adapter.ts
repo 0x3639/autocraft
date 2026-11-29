@@ -4,7 +4,7 @@
 import type { Db } from "../db/index.ts";
 import type { FailingTest, ItemKey } from "../item/contract.ts";
 
-/** A ready item: approved for merge, at an accepted head, nothing live, no question, CI green or with no new failures. */
+/** A queued item, as next() put it in the queue (`ItemRow.mergeQueued`) with the row's approver and rank. */
 export type MergeQueueEntry = {
   item: ItemKey;
   head: string;
@@ -12,7 +12,7 @@ export type MergeQueueEntry = {
   approver: string;
   /** Ordered by rank: a red-main PR first, then weight (higher first), then start order. */
   rank: { redMain: boolean; weight: number; startedAt: string };
-  /** CI at the head is fresh (src/merge/fresh.ts): merge directly; otherwise the item goes into the next batch. */
+  /** next()'s mode `direct`: CI at the head is fresh (src/merge/fresh.ts), merge at once; otherwise the next batch. */
   fresh: boolean;
   /** A red-main PR's targets: its CI merges when these are fixed and nothing new fails. */
   redMain: FailingTest[] | null;
@@ -21,7 +21,10 @@ export type MergeQueueEntry = {
 /** One repo's queue, in rank order. Items left out since the last queue leave any batch at its next safe point. */
 export type MergeQueue = { repo: string; entries: MergeQueueEntry[] };
 
-/** What the merge mechanics did with an item. The reducer applies each as an item event (`merge-event`). */
+/**
+ * What the merge mechanics did with an item. The reducer applies each as an item event (`merge-event`). This is the one
+ * channel for a refused merge and a missing token (design 3.6); the `request-merge` effect never reports them.
+ */
 export type MergeEvent =
   | { kind: "merged"; item: ItemKey; head: string; sha: string; by: string }
   /** `canClear`: the reason can clear by itself (wait github); otherwise only a person can satisfy it (ask cannot). */
@@ -34,19 +37,28 @@ export type MergeEvent =
   /** Failed alone in a red batch: the member goes to ci-fix with its approval kept. */
   | { kind: "failed-alone"; item: ItemKey; batch: number; failing: FailingTest[] };
 
+/** A batch's step in the train. Each is sent as a `batch-changed` re-check event, keyed `ci`/`item` on `batch:<id>`. */
+export type BatchChange = "formed" | "ci-started" | "green" | "red" | "landed" | "dissolved";
+
+/** One pass: what happened to each item, and each batch that moved. */
+export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: number; change: BatchChange }[] };
+
 export interface MergeAdapter {
   /** Hands the repo's current queue to the merge mechanics; returns what they did in this pass. */
-  run(db: Db, queue: MergeQueue): Promise<MergeEvent[]>;
+  run(db: Db, queue: MergeQueue): Promise<MergePass>;
 }
 
 /** The adapter over src/merge (T1.10). */
 export const mergeAdapter: MergeAdapter = {
-  run(_db: Db, _queue: MergeQueue): Promise<MergeEvent[]> {
+  run(_db: Db, _queue: MergeQueue): Promise<MergePass> {
     throw new Error("core v2: mergeAdapter.run is not built");
   },
 };
 
-/** The repo's queue of ready items, from item_state and the facts that make an item ready (design 4.1), in rank order (T1.10). */
+/**
+ * The repo's queue: the rows whose last next() was `merge` (`item_state.merge_head` set), ranked (T1.10). A projection of
+ * next()'s results; it judges no readiness of its own (design 4.1 lives in next() only).
+ */
 export async function queueOf(_db: Db, _repo: string): Promise<MergeQueue> {
   throw new Error("core v2: queueOf is not built");
 }

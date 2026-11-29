@@ -1,7 +1,9 @@
 // Core v2 contract: effects (design 3.6). Writes that are not pushes go to an outbox in the reducer's transaction; a worker
 // sends them through src/github/write.ts, idempotently. A failed effect is retried by the infra rule and never changes the
-// item's state, except a refused merge and a missing token, which next() reads as facts.
+// item's state. The two exceptions of design 3.6, a refused merge and a missing token, come from the merge mechanics as
+// MergeEvents (src/merge/adapter.ts), never from an effect's outcome.
 import type { ItemKey } from "../item/contract.ts";
+import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "reply", "approve-runs", "rerun-failed", "close", "delete-branch",
@@ -31,7 +33,10 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   | { kind: "ask-author"; author: string; body: string }
   /** A notice to a person (an overdue wait's holder, at most daily). */
   | { kind: "notify"; login: string; text: string }
-  /** The item joins its repo's merge queue (src/merge/adapter.ts): direct when its CI is fresh, else the next batch. */
+  /**
+   * Runs a pass of the repo's merge queue now (src/merge/adapter.ts). The queue itself is the rows `queueOf` reads
+   * (`ItemRow.mergeQueued`); this effect only wakes the pass, and its outcome never reports a refusal.
+   */
   | { kind: "request-merge"; head: string; mode: "direct" | "batch" }
 );
 
@@ -50,10 +55,10 @@ export type EffectRow = {
   result: unknown;
 };
 
-/** How one send ended: done with what the write returned, or failed with the infra class it gives. */
+/** How one send ended: done with what the write returned, or failed, and whether a retry can help. */
 export type EffectOutcome =
   | { ok: true; result: unknown }
-  | { ok: false; error: string; retry: boolean; refusedMerge?: { reason: string; canClear: boolean }; missingToken?: string };
+  | { ok: false; error: string; retry: boolean };
 
-/** Effect retries follow the infra rule's times (design 3.6); after the last the row is failed and health lists it. */
-export const EFFECT_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+/** Effect retries follow the infra rule's series (design 3.6); the failure after the last is final: the row is failed and health lists it. */
+export const EFFECT_BACKOFF_MS: readonly number[] = INFRA_BACKOFF_MS;

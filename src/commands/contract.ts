@@ -29,9 +29,8 @@ export type Command =
   | { word: "weight"; weight: number }
   | { word: "autorepin" }
   | { word: "take" }
-  | { word: "release" }
-  /** "don't merge", "review only" beside instructions: the work comes back to the person instead of merging. */
-  | { word: "no-merge" };
+  /** "don't merge" and "review only" read as `review`: goal review, so the work comes back to the person. */
+  | { word: "release" };
 
 export type CommandWord = Command["word"];
 

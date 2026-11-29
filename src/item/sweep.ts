@@ -15,7 +15,10 @@ export async function sweep(db: Db, now: string): Promise<SweepReport> {
   return notBuilt("sweep");
 }
 
-/** I1–I5 and I10 for one row and what is live on it. Pure. */
+/**
+ * I1–I5 and I10 for one row and what is live on it. Pure. I2–I5 are checked on open rows only: a post-merge review's claimed
+ * run on a `merged` row is no violation (SWEPT_STATES).
+ */
 export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: number; mergeInFlight: boolean; questions: Question[] }): Violation[] {
   return notBuilt("invariants");
 }

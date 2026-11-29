@@ -14,7 +14,12 @@ export async function openRedMainPr(db: Db, repo: string): Promise<ItemKey | nul
   return notBuilt("openRedMainPr");
 }
 
-/** The branch name a red-main PR uses. */
+/** The branch name a red-main PR uses; it names the default-branch head the PR was cut from. */
 export function redMainBranch(repo: string, head: string): string {
   return notBuilt("redMainBranch");
+}
+
+/** The default-branch head a red-main PR's branch was cut from; null for any other branch. Its targets are that head's stored failures. */
+export function redMainHead(branch: string): string | null {
+  return notBuilt("redMainHead");
 }

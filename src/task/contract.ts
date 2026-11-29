@@ -48,7 +48,11 @@ export type TaskSpec = {
   item: ItemKey;
   kind: TaskKind;
   scope: TaskScope | null;
-  /** The task may push (or open a PR). One such task is live per item (I10). */
+  /**
+   * The task may push (or open a PR). One such task is live per item (I10). A person's pushing task meets a live one so:
+   * a queued pushing task next() started (requestedBy null) is cancelled and the person's takes its place; behind a running
+   * one, or one another person queued, it waits on the row (`ItemRow.requests`) and next() check 5 starts it after.
+   */
   pushes: boolean;
   instruction: string | null;
   trigger: TaskTrigger;
@@ -109,6 +113,8 @@ export type Task = {
   pushedHead: string | null;
   tries: number;
   infraFailures: number;
+  /** Set by the retry rule's backoff: the task is not claimed before this time (the item waits `backoff`). */
+  notBefore: string | null;
   sessionId: number | null;
   createdAt: string;
   endedAt: string | null;
@@ -120,11 +126,14 @@ export type Task = {
 export const INFRA_LAYERS = ["workspace", "pod", "cluster", "runner", "call", "github", "network", "database", "lint"] as const;
 export type InfraLayer = (typeof INFRA_LAYERS)[number];
 
-/** How a run ended: with an outcome, a work failure (counts as a try), or an infra failure (does not). */
-export type RunEnd =
-  | { end: "outcome"; outcome: Outcome; result: TaskResult; pushedHead?: string }
-  | { end: "work-failed"; why: string; result?: TaskResult }
-  | { end: "infra"; layer: InfraLayer; error: string };
+/**
+ * How a run ended: with one of the five outcomes (design 3.4), or an infra failure (no outcome, not a try). Outcome
+ * `failed` is the one encoding of a work failure: it counts as a try and goes to the retry rule.
+ */
+export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; result: TaskResult; pushedHead?: string };
+export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult };
+export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd;
 
 export type TaskRun = {
   id: number;
@@ -142,16 +151,20 @@ export type TaskRun = {
   transcript: string | null;
 };
 
-/** The retry rule's answer for a run that ended without an outcome (design 3.5). */
+/** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
   | { type: "retry-now"; try: number; note: string }
   | { type: "backoff"; until: string; infraFailures: number }
   | { type: "infra"; layer: InfraLayer; infraFailures: number }
   | { type: "failed-twice"; tries: number; why: string };
 
-/** Infra retries: 1, 5, then 15 minutes; the third infra failure at one head is wait infra. */
+/**
+ * Infra retries: infra failures 1, 2 and 3 at one head retry after 1, 5 and 15 minutes (wait backoff); the fourth is wait
+ * infra, naming the layer. Effects retry on the same series (design 3.6).
+ */
 export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
-export const INFRA_FAILURES_MAX = 3;
+/** The infra failure at one head that finds no retry left and gives wait infra. */
+export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
 /** Two failed work tries of one kind at one head ask failed-twice. */
 export const WORK_TRIES_MAX = 2;
 

@@ -4,7 +4,10 @@ import type { ItemKey, Tries } from "../../item/contract.ts";
 import type { RunEnd, Task, TaskKind, TaskResult, TaskRun, TaskSpec, TaskState, GateRecord } from "../../task/contract.ts";
 import { notBuilt } from "../../item/not-built.ts";
 
-/** Inserts a queued task; the unique index refuses a second live pushing task for the item (I10). */
+/**
+ * Inserts a queued task; the unique index refuses a second live pushing task for the item (I10). Callers never rely on the
+ * refusal: a person's pushing task behind a live one waits on the row (`ItemRow.requests`, src/commands/apply.ts).
+ */
 export async function insertTask(db: Db, spec: TaskSpec, at: string): Promise<Task> {
   return notBuilt("insertTask");
 }
@@ -32,7 +35,7 @@ export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number }): Pr
 }
 
 /** Moves a task's state; false when it was not in `from`. */
-export async function moveTask(db: Db, id: number, from: TaskState[], patch: { state: TaskState; at: string; outcome?: Task["outcome"]; result?: TaskResult | null; pushedHead?: string | null; tries?: number; infraFailures?: number; sessionId?: number | null }): Promise<boolean> {
+export async function moveTask(db: Db, id: number, from: TaskState[], patch: { state: TaskState; at: string; outcome?: Task["outcome"]; result?: TaskResult | null; pushedHead?: string | null; tries?: number; infraFailures?: number; notBefore?: string | null; sessionId?: number | null }): Promise<boolean> {
   return notBuilt("moveTask");
 }
 
