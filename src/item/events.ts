@@ -94,6 +94,7 @@ function what(event: ItemEvent): string {
     case "head-moved": return event.own ? `AutoCraft pushed ${short(event.head)}` : `${event.pusher ?? "Someone"} pushed ${short(event.head)}`;
     case "checks-changed": return `Checks changed at ${short(event.head)}`;
     case "draft-changed": return event.draft ? "Marked as draft" : "Marked ready for review";
+    case "base-changed": return `Base changed to ${event.base}`;
     case "mergeable-changed": return event.mergeable === "mergeable" ? "GitHub reports the branch can merge" : event.mergeable === "conflicting" ? "GitHub reports a conflict" : "GitHub has no merge state yet";
     case "comment": return `${event.author} commented`;
     case "review-submitted": return `${event.reviewer} reviewed (${event.state.toLowerCase().replace(/_/g, " ")})`;

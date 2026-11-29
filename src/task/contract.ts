@@ -119,6 +119,8 @@ export type TaskResult = {
   model?: string;
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
+  /** Outcome `failed` on a decision that could not be read: the question as the model reported it, so the history shows what it asked. */
+  unreadQuestion?: unknown;
   /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
   cannot?: CannotBlock;
 };

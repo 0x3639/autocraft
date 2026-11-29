@@ -9,7 +9,7 @@ import { freshConfig, loadMadePushes, SETTINGS } from "./data/control/index.ts";
 import { loadItemRows } from "./data/item/index.ts";
 import { loadComments, loadItems } from "./data/mirror/index.ts";
 
-type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null };
+type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; base: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null };
 
 type CommentSeen = { id: string; author: string | null; at: string | null };
 /** What the mirror held before a write: each item's row and, for items written with their comments, the comments. */
@@ -23,7 +23,7 @@ async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>):
     if (!r) continue;
     const s = (c: string) => (typeof r[c] === "string" ? (r[c] as string) : null);
     items.set(itemId(k), {
-      kind: String(r.kind), state: String(r.state), author: s("author"), head: s("head_oid"), draft: Number(r.is_draft ?? 0) === 1,
+      kind: String(r.kind), state: String(r.state), author: s("author"), head: s("head_oid"), base: s("base_ref"), draft: Number(r.is_draft ?? 0) === 1,
       mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"), reviewDecision: s("review_decision"),
     });
   }
@@ -67,6 +67,7 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
       add({ item, at, kind: "head-moved", head: now.head, own, pusher: own ? null : now.author });
     }
     if (was && now.kind === "pr" && now.head) {
+      if (now.base && was.base !== now.base) add({ item, at, key: `base:${now.base}:${now.head}`, kind: "base-changed", base: now.base });
       if (was.draft !== now.draft) add({ item, at, key: `draft:${now.draft}:${now.head}`, kind: "draft-changed", draft: now.draft });
       if (was.mergeable !== now.mergeable) add({ item, at, key: `mergeable:${now.mergeable}:${now.head}`, kind: "mergeable-changed", mergeable: mergeableOf(now.mergeable) });
       if (was.ci !== now.ci) add({ item, at, key: `ci:${now.head}:${now.ci}`, kind: "checks-changed", head: now.head });
