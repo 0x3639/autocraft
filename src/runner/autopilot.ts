@@ -10,6 +10,7 @@
 //
 // The planner reads the database, writes only its Plan cache (item_plans) and queues jobs; the runner starts them.
 // Each lane's `detect` reads the Plans of the pass (src/core/plan-set.ts).
+import { switchesChanged } from "../data/control/index.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { REFEREE_RETRY_MS } from "../core/item-rules.ts";
@@ -1372,6 +1373,8 @@ export async function setEnabled(db: Db, enabled: boolean, by: string, mode: "of
     // Turning on plans at once; the sync that already happened is not new.
     if (enabled) await removeLaneState(db, [{ kind: "mark", step: MARK_PLANNED_AT }]);
   });
+  // The item core's automatic work is paused on the global switch (`switch:*`).
+  await switchesChanged(db, [null]);
 }
 
 /** Jobs the runner stopped for running past their step's limit that nobody has acknowledged and no later job of the step has beaten. */

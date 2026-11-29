@@ -4,6 +4,7 @@
 // and the user write permission there. The approver's runners take the repo's calls first; an opted-in runner takes them while none of
 // the approver's is ready with room (started.ts approvedFix; the lease's side is fixRedMainAllows in src/data/runners/cross.ts). The
 // approver counts as opted in on the repos they approved. No row means off.
+import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
 import { loadUserSettings, saveUserSettings, type UserSettings } from "../data/runners/index.ts";
 
@@ -28,5 +29,7 @@ export function parseFixRedMain(raw: unknown): boolean {
 
 /** Stores the user's switch and repos (checked with parseRepos); a change is audited. */
 export async function setUserFixRedMain(db: Db, login: string, patch: { on?: boolean; repos?: string[] }): Promise<FixRedMain> {
-  return of(await saveUserSettings(db, login, { fixRedMain: patch.on, fixRedMainRepos: patch.repos }, login));
+  const saved = await saveUserSettings(db, login, { fixRedMain: patch.on, fixRedMainRepos: patch.repos }, login);
+  await runnerChanged(db, login);
+  return of(saved);
 }

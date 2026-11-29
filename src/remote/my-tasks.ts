@@ -2,6 +2,7 @@
 // in `user_settings` under `skip_tasks` as a JSON list of the tasks the user unticked, so no row means every task, and a task
 // added later starts ticked. Picks ("Run on my Task Runner") and follow-ups of the user's own sessions do not go by it, as with
 // My repos (my-repos.ts).
+import { runnerChanged } from "./core-events.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { STAGES, stageOfStep } from "../stages/registry.ts";
 import type { Db } from "../db/index.ts";
@@ -78,5 +79,6 @@ export function parseTasks(raw: unknown): string[] {
 export async function setUserTasks(db: Db, login: string, tasks: readonly string[]): Promise<string[]> {
   const on = new Set(tasks);
   const skip = skipsIn((await saveUserSettings(db, login, { skipTasks: TASK_CHOICES.map((t) => t.id).filter((id) => !on.has(id)) }, login)).skipTasks);
+  await runnerChanged(db, login);
   return TASK_CHOICES.map((t) => t.id).filter((id) => !skip.has(id));
 }

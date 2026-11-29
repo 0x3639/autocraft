@@ -18,6 +18,7 @@ import { homeOwner, knownOwner, ownerOf, UnknownOwnerError } from "./owners.ts";
 import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-errors.ts";
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
+import { emitMirrorChanges, mirrorBefore } from "./mirror-events.ts";
 import type { Db } from "./db/index.ts";
 import { closeDb, dbLockName, openDb, setDbRole } from "./db/open.ts";
 import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./data/control/index.ts";
@@ -360,10 +361,13 @@ async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: b
     repo: w.repo, kind: w.kind, detail: w.detail, row: toRow(w.repo, w.kind, w.n, w.detail), comments: w.detail === "full" ? commentRows(w.repo, w.kind, w.n, own) : [], ...(w.readAt !== undefined && { readAt: w.readAt }),
   }));
   if (!entries.length && !opts.inside) return;
+  const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
+  const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
   await db.write(async () => {
     if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });
     if (opts.inside) await opts.inside();
   });
+  await emitMirrorChanges(db, keys, before);
 }
 
 // `repositoryOwner` serves organizations and users alike.

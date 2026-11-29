@@ -1,5 +1,6 @@
 // Each user's own repo picks for their user-local helpers (runners user settings, `repos`). Empty means every repo. The
 // per-repo Pipeline switch stays the operators' control: a picked repo whose pipeline is off has no calls.
+import { runnerChanged } from "./core-events.ts";
 import { trackedNames } from "../repos.ts";
 import type { Db } from "../db/index.ts";
 import { loadUserSettings, saveUserSettings } from "../data/runners/index.ts";
@@ -35,7 +36,9 @@ export async function parseRepos(db: Db, raw: unknown): Promise<string[]> {
 
 /** Stores the user's picks; a change is audited. */
 export async function setUserRepos(db: Db, login: string, repos: string[]): Promise<string[]> {
-  return (await saveUserSettings(db, login, { repos }, login)).repos;
+  const saved = await saveUserSettings(db, login, { repos }, login);
+  await runnerChanged(db, login);
+  return saved.repos;
 }
 
 /**

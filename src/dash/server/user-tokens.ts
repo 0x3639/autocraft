@@ -8,12 +8,16 @@ import type { Tokens } from "./provider.ts";
 import * as access from "../../data/access/index.ts";
 import type { Sealed } from "../../data/access/index.ts";
 import type { Db } from "../../db/index.ts";
+import { emit } from "../../item/events.ts";
 
 const aad = (login: string): string => `user_tokens:${login.toLowerCase()}`;
 const sealTokens = (box: TokenBox, login: string, tokens: Tokens): Sealed => box.seal(JSON.stringify(tokens), aad(login)) as Sealed;
 
 export async function saveUserTokens(db: Db, box: TokenBox, login: string, githubId: number, tokens: Tokens): Promise<void> {
-  await access.saveUserToken(db, { login, githubId, sealed: sealTokens(box, login, tokens), now: new Date().toISOString() });
+  const now = new Date().toISOString();
+  await access.saveUserToken(db, { login, githubId, sealed: sealTokens(box, login, tokens), now });
+  // The item core's writes made as this person (wait `access`) can run now.
+  await emit(db, { kind: "signed-in", login, at: now, keys: [{ kind: "access", ref: `login:${login}` }] }).catch((e: unknown) => console.error(`core: sign-in of ${login} not sent: ${e instanceof Error ? e.message : String(e)}`));
 }
 
 export async function loadUserTokens(db: Db, box: TokenBox, login: string): Promise<Tokens | null> {

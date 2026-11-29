@@ -1,0 +1,95 @@
+// The mirror's events for the item core (design 2.6): what a mirror write changed on an item, as the item events the
+// reducer applies. The sync reads the items it is about to write (`mirrorBefore`) and, once the write committed, compares
+// them with what it stored (`emitMirrorChanges`). Nothing is read or sent while core_v2 is off. Each event carries a key
+// that names the change, so a change seen twice (a webhook and a poll) applies once.
+import type { Db } from "./db/index.ts";
+import { itemId, type ItemEvent, type ItemKey } from "./item/contract.ts";
+import { emit } from "./item/events.ts";
+import { freshConfig, loadMadePushes, SETTINGS } from "./data/control/index.ts";
+import { loadItemRows } from "./data/item/index.ts";
+import { loadComments, loadItems } from "./data/mirror/index.ts";
+
+type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null };
+
+type CommentSeen = { id: string; author: string | null; at: string | null };
+/** What the mirror held before a write: each item's row and, for items written with their comments, the comments. */
+export type MirrorBefore = { items: Map<string, ItemSeen>; comments: Map<string, CommentSeen[]>; withComments: ReadonlySet<string> };
+
+async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>): Promise<Omit<MirrorBefore, "withComments">> {
+  const rows = await loadItems(db, keys, "full");
+  const items = new Map<string, ItemSeen>();
+  for (const k of keys) {
+    const r = rows.get(itemId(k)) as Record<string, unknown> | undefined;
+    if (!r) continue;
+    const s = (c: string) => (typeof r[c] === "string" ? (r[c] as string) : null);
+    items.set(itemId(k), {
+      kind: String(r.kind), state: String(r.state), author: s("author"), head: s("head_oid"), draft: Number(r.is_draft ?? 0) === 1,
+      mergeable: s("mergeable"), ci: s("ci_state"), closedAt: s("closed_at"), mergedBy: s("merged_by"), updatedAt: s("updated_at"),
+    });
+  }
+  const full = keys.filter((k) => withComments.has(itemId(k)));
+  const comments = new Map<string, CommentSeen[]>(full.map((k) => [itemId(k), []]));
+  if (full.length) for (const [ref, list] of await loadComments(db, full)) comments.set(ref, list.map((c) => ({ id: c.id, author: c.author ?? null, at: c.created_at ?? null })));
+  return { items, comments };
+}
+
+/** Reads what a write of `keys` changes, before the write; null while the core is off. `withComments`: items written with their comments. */
+export async function mirrorBefore(db: Db, keys: ItemKey[], withComments: ItemKey[] = []): Promise<MirrorBefore | null> {
+  if (!keys.length || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return null;
+  const w = new Set(withComments.map(itemId));
+  return { ...(await read(db, keys, w)), withComments: w };
+}
+
+/** After the write: the item events for what changed since `before`, handed to the reducer. */
+export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorBefore | null): Promise<void> {
+  if (!before || !keys.length) return;
+  const after = await read(db, keys, before.withComments);
+  const at = new Date().toISOString();
+  const prs = keys.filter((k) => after.items.get(itemId(k))?.kind === "pr");
+  const [pushes, core] = await Promise.all([prs.length ? loadMadePushes(db, prs) : Promise.resolve(new Map()), loadItemRows(db, keys)]);
+  const events: ItemEvent[] = [];
+  for (const item of keys) {
+    const id = itemId(item);
+    const now = after.items.get(id);
+    if (!now) continue;
+    const was = before.items.get(id);
+    const add = (e: ItemEvent) => events.push(e);
+    if (!was) add({ item, at, kind: "opened", itemKind: now.kind === "pr" ? "pr" : "issue" });
+    // An item the core holds as closed that GitHub shows open again.
+    const reopened = now.state === "OPEN" && ((was && was.state !== "OPEN") || core.get(id)?.state === "closed");
+    if (reopened) add({ item, at, key: `reopened:${now.updatedAt ?? at}`, kind: "reopened" });
+    if (now.kind === "pr" && now.head && was?.head !== now.head && was) {
+      const own = (pushes.get(id) ?? []).some((p: { to: string }) => p.to === now.head);
+      // The mirror does not say who pushed: someone other than AutoCraft is taken to be the author.
+      add({ item, at, kind: "head-moved", head: now.head, own, pusher: own ? null : now.author });
+    }
+    if (was && now.kind === "pr" && now.head) {
+      if (was.draft !== now.draft) add({ item, at, key: `draft:${now.draft}:${now.head}`, kind: "draft-changed", draft: now.draft });
+      if (was.mergeable !== now.mergeable) add({ item, at, key: `mergeable:${now.mergeable}:${now.head}`, kind: "mergeable-changed", mergeable: mergeableOf(now.mergeable) });
+      if (was.ci !== now.ci) add({ item, at, key: `ci:${now.head}:${now.ci}`, kind: "checks-changed", head: now.head });
+    }
+    const seen = new Set((before.comments.get(id) ?? []).map((c) => c.id));
+    if (was && before.comments.has(id)) for (const c of after.comments.get(id) ?? []) if (!seen.has(c.id)) add({ item, at: c.at ?? at, kind: "comment", author: c.author ?? "", commentId: c.id });
+    if (now.state === "MERGED" && was?.state !== "MERGED") add({ item, at, kind: "merged", by: now.mergedBy, sha: null });
+    if (now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });
+  }
+  if (events.length) await emit(db, ...events);
+}
+
+const mergeableOf = (m: string | null): "mergeable" | "conflicting" | "unknown" => (m === "MERGEABLE" ? "mergeable" : m === "CONFLICTING" ? "conflicting" : "unknown");
+
+/**
+ * The CI of pull requests as the checks reader stored it (src/review/checks.ts): one `checks-changed` per reading, keyed by
+ * the head and the checks, so an unchanged reading applies nothing.
+ */
+export async function emitChecks(db: Db, rows: { repo: string; number: number; head_oid: string; overall: string; checks: string }[]): Promise<void> {
+  if (!rows.length || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
+  const at = new Date().toISOString();
+  await emit(db, ...rows.map((r): ItemEvent => ({ item: { repo: r.repo, number: r.number }, at, key: `checks:${r.head_oid}:${r.overall}:${hash(r.checks)}`, kind: "checks-changed", head: r.head_oid })));
+}
+
+function hash(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(16);
+}

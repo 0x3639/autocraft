@@ -1,4 +1,5 @@
 // Stage limits (M06 control-b).
+import { limitsChanged } from "./core-events.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -32,7 +33,7 @@ export async function setStageLimit(db: Db, step: string, perDay: number | null,
     await q.run(q.k.insertInto("main.stage_limits").values({ step, per_day: perDay, updated_by: by, updated_at: at, limit_set: 1 })
       .onConflict((oc) => oc.column("step").doUpdateSet(kx.excluded(["per_day", "updated_by", "updated_at", "limit_set"]))));
     await addAudit(db, [{ login: by, action: "stage-limit", target: `step:${step}`, details: { perDay }, at }]);
-  });
+  });  await limitsChanged(db, [step]);
 }
 
 /**
@@ -46,7 +47,7 @@ export async function resetLimitCounts(db: Db, steps: string[], at: string, defa
     await q.run(q.k.insertInto("main.stage_limits").values(steps.map((step) => ({ step, per_day: defaults[step] ?? null, reset_at: at, limit_set: 0 })))
       .onConflict((oc) => oc.column("step").doUpdateSet(kx.excluded(["reset_at"]))));
     await addAudit(db, [{ login: by, action: "limit-reset", target: steps.length === 1 ? `step:${steps[0]}` : "step:all", details: { steps }, at }]);
-  });
+  });  await limitsChanged(db, steps);
 }
 
 /** `per_day` of `act`, the step default when nobody set one. */

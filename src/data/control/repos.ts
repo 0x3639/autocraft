@@ -1,4 +1,5 @@
 // Tracked repos (M05 control-a).
+import { switchesChanged } from "./core-events.ts";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
@@ -55,7 +56,7 @@ export async function setRepoSwitches(db: Db, rows: { repo: string; on: boolean 
   const want = new Map(rows.map((r) => [r.repo, r.on]));
   if (!want.size) return { changed: [] };
   const q = queryDb(db);
-  return await db.write(async () => {
+  const r = await db.write(async () => {
     const names = [...want.keys()];
     const known = new Set((await q.all(q.k.selectFrom("main.tracked_repos").select("name").where(kx.inList(db, "name", names)))).map((r) => r.name));
     for (const n of names) if (!NAME.test(n) || !known.has(n)) throw new RepoSwitchError(`${n} is not tracked`);
@@ -71,6 +72,8 @@ export async function setRepoSwitches(db: Db, rows: { repo: string; on: boolean 
     if (out.length) await addAudit(db, out.map((n) => ({ login: by, action: "repo-pipeline", target: n, at, details: { on: want.get(n) } })));
     return { changed: out };
   });
+  await switchesChanged(db, r.changed);
+  return r;
 }
 
 /** Validates a repo name; the name itself, or null. */

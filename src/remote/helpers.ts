@@ -2,6 +2,7 @@
 // least every STATUS_EVERY_S while it runs; the last one is kept per runner credential, with its slots and busy count. The
 // planner's room counts only runners whose last status is `ready` and fresh, by their free slots (room.ts); the Connect
 // page (GET /api/runners) and my_work list the user's own.
+import { runnerChanged } from "./core-events.ts";
 import { HttpError } from "../dash/server/util.ts";
 import { isTier } from "./mode.ts";
 import { READINESS, type HarnessId, type HelperInfo, type HelperStatus, type Machine, type Readiness, type Tier, type UsageReading, type UsageWindow } from "./protocol.ts";
@@ -75,7 +76,11 @@ export function parseStatus(raw: unknown): HelperStatus {
 
 /** Keeps a helper's status as the last one of its credential, with the machine it names. Rows of deleted credentials go with the dashboard's minute maintenance (pruneRemote). */
 export async function storeStatus(db: Db, tokenId: number, login: string, s: HelperStatus, nowMs: number = Date.now()): Promise<void> {
+  const ready = async () => (await runners.hasFreshRunners(db, [login], nowMs)).has(login.toLowerCase()) && s.readiness === "ready";
+  const was = await ready();
   await runners.saveHelperStatus(db, tokenId, login, s, nowMs);
+  // The item core re-checks the items waiting on this runner when it comes online or goes offline, not on every report.
+  if (was !== (await ready())) await runnerChanged(db, login);
 }
 
 /** Whether the login has a Task Runner whose last status is fresh (the MCP Connector then offers the task tools). */
