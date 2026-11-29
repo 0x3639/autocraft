@@ -11,6 +11,7 @@ import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
 import type { HeadRead } from "../src/mainci/no-new.ts";
+import type { FreshnessRead } from "../src/merge/fresh.ts";
 
 /**
  * Stand-ins for the task kinds: each seeds at the item's head (an issue at the default branch), and its end is the
@@ -57,7 +58,8 @@ function simHeadRead(world: Sim): HeadRead {
   };
 }
 
-export async function coreSimDeps(world: Sim): Promise<void> {
+/** `freshness` replaces the rule that counts every head's CI as fresh (the simulated day's stale CI). */
+export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead } = {}): Promise<void> {
   const { q, clock } = world.state;
   const opened = new Map<ItemId, number>();
   const push = world.deps.gate.push;
@@ -88,7 +90,7 @@ export async function coreSimDeps(world: Sim): Promise<void> {
     now: () => clock.now(),
     kinds: standIns(opened),
   };
-  installFactsDeps({ freshness: async () => ({ fresh: true }), readHead: simHeadRead(world) });
+  installFactsDeps({ freshness: o.freshness ?? (async () => ({ fresh: true })), readHead: simHeadRead(world) });
   await saveSettings(world.db, [{ key: "github_identity", value: "app" }], "test");
   await q.run(q.k.insertInto("main.build_envs").values({ id: "sim", label: "sim", kind: "kubernetes", enabled: 1, slots: 8, key_hash: "sim", created_at: clock.now() }));
   // A connected Task Runner reports its status every few minutes; the fake writes it only on connect and disconnect.
