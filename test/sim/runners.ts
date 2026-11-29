@@ -12,11 +12,14 @@ import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contrac
 import type { FakeRunners } from "./contract.ts";
 import type { SimPods } from "./pods.ts";
 import { TURN_CALL } from "../../src/task/session.ts";
-import { claudeLoginRoom, claudeLoginToken } from "../../worker/autocraft.mjs";
+import { LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS } from "../../src/remote/calls.ts";
+import { GIVE_BACK_AFTER_MS } from "../../src/runner/core-route.ts";
+import { markLoginRenewal } from "../../src/data/runners/index.ts";
+import { claudeLoginRoom } from "../../worker/autocraft.mjs";
 import { send, type SimState } from "./world.ts";
 
-/** A Claude login that expires (`lifetimeMs` after each refresh), as the Task Runner's harness login. */
-export type LoginSim = { expiresAt: number; lifetimeMs: number };
+/** A Claude login that expires (`lifetimeMs` after each refresh), as the Task Runner's harness login; `gen` counts its schedules. */
+export type LoginSim = { expiresAt: number; lifetimeMs: number; gen: number };
 
 export type RunnerSim = { login: string; tokenId: number; slots: number; online: boolean; optIn: { repos: string[] | "all"; kinds?: TaskKind[] } | null; claude: LoginSim | null; busy: number };
 
@@ -28,9 +31,9 @@ export type SimRunners = FakeRunners & {
   /** Replaces what the next turns of `kind` on `item` return. */
   rescript(item: ItemKey, kind: TaskKind, ends: (SessionReport | InfraLayer)[]): void;
   /**
-   * The runner's Claude login ends in `inMs` and lasts `lifetimeMs` after each refresh (G10). The runner then decides as the
-   * worker does (worker/autocraft.mjs): it takes no call whose timeout would outlive the login's refresh point, and has the
-   * login refreshed only at that point.
+   * The runner's Claude login ends in `inMs` and lasts `lifetimeMs` after each refresh (G10). The runner, the claim and the
+   * routing then go as in production: the claim cuts a call to the login's room, the runner's claims note the renewal once
+   * that room is under LOGIN_CUT_MIN_MS (the routing goes around it), and the login is refreshed only at its refresh point.
    */
   claudeLogin(login: string, inMs: number, lifetimeMs: number): void;
 };
@@ -67,21 +70,48 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     await q.run(q.k.insertInto("main.remote_helpers").values(row).onConflict((oc) => oc.column("token_id").doUpdateSet(set)));
   };
 
+  const creds = (c: LoginSim) => ({ claudeAiOauth: { accessToken: "sim", expiresAt: c.expiresAt } });
+  /** Milliseconds of the login's room at `atMs` (worker/autocraft.mjs claudeLoginRoom), the most its claims let a call take. */
+  const roomMs = (c: LoginSim, atMs: number): number => claudeLoginRoom(creds(c), atMs)!.room * 1000;
+
   /**
-   * The worker's rule for an expiring login: a call whose timeout would outlive the login's refresh point is not taken, and the
-   * login is refreshed at that point. A call that waits for it is recorded with the runner's free slots meanwhile.
+   * The renewal the server notes from the runner's claims (src/remote/calls.ts noteLoginRoom), which the routing reads: from
+   * the first claim whose room is under LOGIN_CUT_MIN_MS (the runner claims all the time) until the refresh, which the worker
+   * has run at the login's refresh point; each change re-checks the items that wait on the runner, as runnerChanged does.
+   */
+  const scheduleLogin = (r: RunnerSim): void => {
+    const c = r.claude!, gen = ++c.gen;
+    const refreshAt = claudeLoginRoom(creds(c), clock.ms())!.refreshAt;
+    // The room at the refresh point is less the worker's slack for preparing and ending a call.
+    const slack = -roomMs(c, refreshAt);
+    const note = async (at: number | null): Promise<void> => {
+      await markLoginRenewal(state.db, r.tokenId, at);
+      await send(state, { kind: "runner-changed", at: clock.now(), login: r.login, keys: keysOf(r) });
+    };
+    clock.at(Math.max(clock.ms(), refreshAt - slack - LOGIN_CUT_MIN_MS + 1000), async () => {
+      if (c.gen === gen) await note(refreshAt - slack + LOGIN_ROOM_SLACK_MS);
+    });
+    clock.at(refreshAt, async () => {
+      if (c.gen !== gen) return;
+      c.expiresAt = clock.ms() + c.lifetimeMs;
+      await note(null);
+      scheduleLogin(r);
+    });
+  };
+
+  /**
+   * A turn on a runner whose login expires, as the claim and the core take it: while the login's room is at least
+   * LOGIN_CUT_MIN_MS the claim cuts the call to it and it starts at once; with less the call stays queued, and unless the
+   * refresh comes first the core gives it back after GIVE_BACK_AFTER_MS (src/runner/core-route.ts giveBackCheck), as infra on
+   * the runner layer. A call that waited is recorded with the runner's free slots meanwhile.
    */
   const loginWait = async (r: RunnerSim, item: ItemKey): Promise<void> => {
-    const c = r.claude!;
-    const creds = () => ({ claudeAiOauth: { accessToken: "sim", expiresAt: c.expiresAt } });
-    const from = clock.ms();
-    for (let n = 0; n < 4 && "problem" in claudeLoginToken(creds(), TURN_CALL.timeoutSeconds, clock.ms()); n++) {
-      const room = claudeLoginRoom(creds(), clock.ms());
-      if (room && room.refreshAt > clock.ms()) await clock.sleep(room.refreshAt - clock.ms());
-      c.expiresAt = clock.ms() + c.lifetimeMs;
-    }
-    const ms = clock.ms() - from;
-    if (ms > 0) state.classEvents.push({ kind: "idle", at: new Date(from).toISOString(), item, login: r.login, ms, why: `the call waited for the Claude login's refresh with ${r.slots - r.busy} of ${r.slots} slots free` });
+    const c = r.claude!, from = clock.ms();
+    const fits = () => roomMs(c, clock.ms()) >= Math.min(TURN_CALL.timeoutSeconds * 1000, LOGIN_CUT_MIN_MS);
+    if (fits()) return;
+    await clock.sleep(Math.min(claudeLoginRoom(creds(c), from)!.refreshAt, from + GIVE_BACK_AFTER_MS) - from);
+    state.classEvents.push({ kind: "idle", at: new Date(from).toISOString(), item, login: r.login, ms: clock.ms() - from, why: `the call waited for the Claude login's refresh with ${r.slots - r.busy} of ${r.slots} slots free` });
+    if (!fits()) throw new InfraError("runner", `call given back: ${r.login}'s Task Runner can no longer take it (login-refresh)`);
   };
 
   const sim: SimRunners = {
@@ -124,7 +154,9 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     },
     claudeLogin(login, inMs, lifetimeMs) {
       const r = runners.get(login);
-      if (r) r.claude = { expiresAt: clock.ms() + inMs, lifetimeMs };
+      if (!r) return;
+      r.claude = { expiresAt: clock.ms() + inMs, lifetimeMs, gen: r.claude?.gen ?? 0 };
+      scheduleLogin(r);
     },
     runner: (login) => runners.get(login),
     turns: () => ({ ...taken }),

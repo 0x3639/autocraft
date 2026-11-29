@@ -85,7 +85,7 @@ export const LOGIN_CUT_MIN_MS = 20 * 60_000;
  * What a Task Runner keeps back from the login room it claims with, beyond the call's timeout (the helper's LOGIN_CALL_SLACK_S and
  * LOGIN_PREPARE_S): the login renews this long after the room ends.
  */
-const LOGIN_ROOM_SLACK_MS = 120_000;
+export const LOGIN_ROOM_SLACK_MS = 120_000;
 /** A failure this close to a cut lease's time limit, or later, is the cut running out: the run is not the call's fault. */
 const CUT_END_MARGIN_MS = 30_000;
 /**

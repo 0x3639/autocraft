@@ -24,7 +24,8 @@ async function seed(db: Db): Promise<void> {
   const run = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).run(...args);
   await run("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)", APP, T);
   await run("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)", LIB, T);
-  // One Task Runner, opted in for acme/app only.
+  // One Task Runner of a maintainer, opted in for acme/app only.
+  await run("INSERT INTO access (login, role) VALUES ('rob', 'maintainer')");
   await run("INSERT INTO mcp_tokens (login, token_hash, created_at, expires_at, kind, can_run) VALUES ('rob', 'hash-rob', ?, '2027-11-29T00:00:00.000Z', 'runner', 1)", DAY_AGO);
   await run("INSERT INTO user_settings (login, key, value, updated_at) VALUES ('rob', 'repos', ?, ?)", JSON.stringify([APP]), DAY_AGO);
   const token = (await db.prepare("SELECT id FROM mcp_tokens WHERE login = 'rob'").get()) as { id: number };
