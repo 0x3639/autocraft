@@ -210,12 +210,12 @@ describe("askClaude in tool mode", async () => {
     const runner = await fakeTaskRunner(db, (c) => ({ text: c.resume ? "second" : "first", sessionId: "s1", turns: 1 }));
     try {
       const session: SessionAsk = {};
-      assert.equal((await askClaude("dupes.compare-prs.opus", "sonnet", SAMPLE_COMPARE_PRS, db, { checkout, session }))!.text, "first");
+      assert.equal((await askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { checkout, session }))!.text, "first");
       const kept = session.kept!;
       assert.equal(kept.checkout, checkout);
       assert.ok(!runner.calls[0]!.hints.claude!.args.includes("--no-session-persistence"), "the session is kept");
       const again: SessionAsk = { resume: { session: kept, message: "fix it" } };
-      assert.equal((await askClaude("dupes.compare-prs.opus", "sonnet", SAMPLE_COMPARE_PRS, db, { checkout, session: again }))!.text, "second");
+      assert.equal((await askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { checkout, session: again }))!.text, "second");
       assert.equal(runner.calls[1]!.resume?.parentCallId, runner.calls[0]!.callId);
       assert.match(runner.calls[1]!.stdin, /fix it/);
     } finally {

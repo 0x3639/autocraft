@@ -61,19 +61,25 @@ test("a helper's path root moves only the marked sandbox paths and the path argu
   }
   assert.ok(paths > 0 && seen > 0);
 
-  const args = claudeArgs("dupes.compare-prs.opus", "sonnet", true, { config: MCP_PATH, servers: ["items"] }, null, false, true, true);
+  const args = claudeArgs("dupes.compare-prs.opus", "opus", true, { config: MCP_PATH, servers: ["items"] }, null, false, true, true);
   const agents = JSON.stringify(agentsDefinition(["items"]));
   const b = { ...BUNDLE, hints: { claude: { args, agents } } };
   // A Claude Code that takes every flag the arguments carry (the task budget included).
   assert.deepEqual(forHarness(b, "claude", "", TASK_BUDGET_CLAUDE), b);
   const h = forHarness(b, "claude", root, TASK_BUDGET_CLAUDE).hints.claude!;
   const value = (flag: string) => h.args.flatMap((a, i) => (h.args[i - 1] === flag ? [a] : []));
-  assert.deepEqual(value("--add-dir"), [`${root}/repo`, `${root}/repos`, `${root}/repo-docs`]);
+  assert.deepEqual(value("--add-dir"), [`${root}/repo`, `${root}/repos`]);
   assert.deepEqual(value("--mcp-config"), [`${root}/mcp.json`]);
   assert.deepEqual(value("--agents"), [`${root}/agents.json`]);
-  assert.deepEqual(value("--allowedTools")[0]!.split(",").filter((t) => t.startsWith("Read(")), [`Read(/${root}/repo/**)`, `Read(/${root}/repos/**)`, `Read(/${root}/repo-docs/**)`]);
+  assert.deepEqual(value("--allowedTools")[0]!.split(",").filter((t) => t.startsWith("Read(")), [`Read(/${root}/repo/**)`, `Read(/${root}/repos/**)`]);
   assert.deepEqual(value("--disallowedTools"), args.flatMap((a, i) => (args[i - 1] === "--disallowedTools" ? [a] : [])));
-  assert.equal(h.args.filter((a, i) => a !== args[i]).length, 6);
+  assert.equal(h.args.filter((a, i) => a !== args[i]).length, 5);
   assert.ok(h.agents!.includes(`Search ${root}/repo (`) && h.agents!.includes(`${root}/repos/*`));
   assert.equal(h.agents!.split(root).join(""), agents);
+
+  // The prompt with the repo docs (no workspace) roots its /repo-docs mount the same way.
+  const docsArgs = claudeArgs("eval.investigate", "opus", true, undefined, null, false, false, true);
+  const d = forHarness({ ...BUNDLE, hints: { claude: { args: docsArgs } } }, "claude", root, TASK_BUDGET_CLAUDE).hints.claude!;
+  const dirs = d.args.flatMap((a, i) => (d.args[i - 1] === "--add-dir" ? [a] : []));
+  assert.deepEqual(dirs, [`${root}/repo`, `${root}/repo-docs`]);
 });

@@ -40,8 +40,8 @@ test("an active edit reaches the Task Runner; versions and the system prompt fol
   const runner = await fakeTaskRunner(db, () => "{}");
   const pr = (repo: string) => SAMPLE_ITEMS.map((p) => ({ ...p, repo }));
   try {
-    await askClaude("classify.haiku", "sonnet", pr("alpha"), db);
-    await askClaude("classify.haiku", "sonnet", pr("beta"), db);
+    await askClaude("classify.haiku", "haiku", pr("alpha"), db);
+    await askClaude("classify.haiku", "haiku", pr("beta"), db);
   } finally {
     await runner.stop();
   }
