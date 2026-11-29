@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { writePlanCache } from "../src/core/plan-cache.ts";
-import { MARKER, onlyWaitFlip, runPrStatus, withoutPosition } from "../src/prstatus/index.ts";
+import { MARKER, isNext, onlyWaitFlip, runPrStatus, withoutPosition } from "../src/prstatus/index.ts";
 import type { Exec } from "../src/fixup/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { runCommand } from "../src/workflow/apply.ts";
@@ -133,4 +133,7 @@ test("a status comment is not edited when only its place in line changed", () =>
   assert.equal(withoutPosition(at(7)), withoutPosition(at(6)));
   assert.equal(withoutPosition("In the merge queue, next in line"), withoutPosition("In the merge queue, #3 in line"));
   assert.notEqual(withoutPosition(at(7)), withoutPosition(at(7, "Fix-up in progress")));
+  assert.equal(isNext("In the merge queue, next in line"), true);
+  assert.equal(isNext(at(1)), true);
+  assert.equal(isNext(at(2)), false);
 });

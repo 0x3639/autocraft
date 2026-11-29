@@ -184,6 +184,11 @@ export function onlyWaitFlip(prev: string, line: string): boolean {
 /** A comment text with its place in the merge line replaced by a fixed mark: the place moves with every PR that enters or leaves the line. */
 export const withoutPosition = (s: string): string => s.replace(/#\d+ in line|next in line|\d+ or more (?:PRs|items) ahead/gi, "<place>");
 
+/** How long a posted place in line stays unedited while only the place changes. */
+export const POSITION_STALE_MS = 60 * 60_000;
+/** Whether the text says its item is next in the merge line. */
+export const isNext = (s: string): boolean => /next in line|#1 in line/i.test(s);
+
 const parseSteps = (s: string): HistoryStep[] => {
   try {
     const v: unknown = JSON.parse(s);
@@ -261,8 +266,8 @@ export async function statusDueIn(db: Db, repos: readonly string[], now: number 
     const first = facts.workflow ? !ended : !NO_FIRST_POST.has(status.step);
     const by = commander(w);
     const flip = prev?.line != null && prev.line !== line && onlyWaitFlip(prev.line, line) && Date.parse(prev.updated_at) > now - WAIT_FLIP_MS;
-    // A change of the place in line alone never edits; an edit for another reason carries the current place.
-    const edit = !flip && (prev?.line != null ? withoutPosition(prev.line) !== withoutPosition(line) : first);
+    // A change of the place in line alone edits only when the item becomes next in line or the last edit is over an hour old; an edit for another reason carries the current place.
+    const edit = !flip && (prev?.line != null ? (prev.line !== line && (withoutPosition(prev.line) !== withoutPosition(line) || (isNext(line) && !isNext(prev.line)) || Date.parse(prev.updated_at) <= now - POSITION_STALE_MS)) : first);
     // A question shown in the comment pings its asked people once; on an implementation's PR, not again after its issue (ping.ts).
     const wf = facts.workflow && !ended && !facts.workflow.quiet && facts.workflow.implementation === undefined ? facts.workflow.wf : null;
     const ping = wf ? pingDue(wf, [prev?.pinged, wf.number !== n ? prevOf.get(`${repo}#${wf.number}`)?.pinged : null]) : null;
