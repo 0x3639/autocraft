@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { baseRefusal } from "../src/merge/base.ts";
 import { cachedDiff, diffCacheDir, type DiffFetcher } from "../src/task/review/diff.ts";
 import { decidePr } from "../src/core/decide.ts";
-import { authorWrites, ensureAuthorWrites } from "../src/fixup/author-permission.ts";
+import { authorWrites, ensureAuthorWrites } from "../src/github/author-permission.ts";
 import { prFacts } from "./world.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";

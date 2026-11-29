@@ -12,7 +12,7 @@ import { githubIdentity } from "./identity.ts";
 import { openVault, type Vault } from "./vault.ts";
 import { envVar } from "../env.ts";
 import { appChildEnv } from "./install-token.ts";
-import { exec as defaultExec, type Exec } from "../fixup/git.ts";
+import { exec as defaultExec, type Exec } from "./git.ts";
 import { Client, GithubError, Transient, type Querier } from "../mirror.ts";
 import { ACTION_WAITS } from "../core/may.ts";
 import { slugOf } from "../owners.ts";

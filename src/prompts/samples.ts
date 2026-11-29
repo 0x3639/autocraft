@@ -1,6 +1,6 @@
 // Made-up items for the Prompts page's rendered examples. Not mirror data.
 import type { Item } from "../classify/parse.ts";
-import type { ConflictPr, FixupPr } from "../fixup/patch.ts";
+import type { ConflictPr, FixupPr } from "../legacy/fixup/patch.ts";
 import type { CompareIssues, ComparePrs } from "../dupes/group.ts";
 import type { DupePair } from "../dupes/pair.ts";
 import type { OpusPr } from "../review/opus-parse.ts";

@@ -15,7 +15,7 @@ import { branchOf, forkOf } from "../../github/fork.ts";
 import { githubIdentity } from "../../github/identity.ts";
 import { pipelineAccount, setPipelineLogin } from "../../github/pipeline-account.ts";
 import { ghOpenPr, pushOwnBranch, type Writer } from "../../github/write.ts";
-import { exec as realExec, fixupDir, Git, type Exec } from "../../fixup/git.ts";
+import { exec as realExec, fixupDir, Git, type Exec } from "../../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../../mirror.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { reduceItem, type ReduceDeps } from "../../item/reduce.ts";

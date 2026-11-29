@@ -2,7 +2,7 @@
 // its merge base with the base branch, as GitHub shows a PR's diff. Read from git in the shared repository cache, GitHub's compare when git
 // cannot say; never from a cache that a new runner process lacks.
 import { BASE_NAME } from "../../core/rules.ts";
-import { exec, fixupDir, Git } from "../../fixup/git.ts";
+import { exec, fixupDir, Git } from "../../github/git.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { SHARED_NAME } from "../../sandbox/command.ts";
 import { gh, type DiffResult } from "./diff.ts";

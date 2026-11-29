@@ -18,7 +18,7 @@ import { authorAskComment } from "../act/templates.ts";
 import { REFERENCE_LEAK } from "../review/opus-parse.ts";
 import { clipText, firstSentence } from "../prose.ts";
 import type { Db } from "../db/index.ts";
-import type { Exec } from "../fixup/git.ts";
+import type { Exec } from "../github/git.ts";
 import { queueLaneActions } from "../github/user-lane.ts";
 import { t } from "../i18n/index.ts";
 import { removeFromBatch } from "../merge/controls.ts";

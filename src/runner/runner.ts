@@ -40,7 +40,7 @@ import { TRY_STEP } from "../build/workspace-session.ts";
 import { pruneWorkspaceImages } from "../build/workspace-relay.ts";
 import { noTakerFor } from "../remote/takers.ts";
 import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, SESSION_VARIANT_STEPS, stepDeadlineMin, stepNoProgressMin, type StepVariant } from "./deadlines.ts";
-import { fixSessionsOn } from "../fixsession/switch.ts";
+import { fixSessionsOn } from "../legacy/fixsession/switch.ts";
 import { envVar } from "../env.ts";
 import { anyRepinDue } from "../repin/due.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";

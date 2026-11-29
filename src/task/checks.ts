@@ -8,8 +8,8 @@ import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { describeHeader, execHelper, execWs, WorkspaceInfraError } from "../build/workspaces.ts";
 import { SRC_ROOT, WORK_ROOT } from "../build/workspace-tool-specs.ts";
 import { DIFF_FLAGS } from "./diff.ts";
-import { findingsOf, patchLines, type Finding } from "../prepush/index.ts";
-import { classifyTests, testFindings } from "../prepush/tests.ts";
+import { findingsOf, patchLines, type Finding } from "./lint/index.ts";
+import { classifyTests, testFindings } from "./lint/tests.ts";
 
 /** A workspace crate: its package name and its directory below the checkout. */
 export type Crate = { name: string; dir: string };

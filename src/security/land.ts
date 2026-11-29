@@ -4,7 +4,7 @@
 import { ownPrSelect } from "../github/adopt.ts";
 import { guardRepo } from "../core/guard.ts";
 import type { By } from "../core/gates.ts";
-import { Git, type Exec } from "../fixup/git.ts";
+import { Git, type Exec } from "../github/git.ts";
 import { branchOf, forkOf } from "../github/fork.ts";
 import { slugOf, ownerOf } from "../owners.ts";
 import { githubIdentity } from "../github/identity.ts";
@@ -17,7 +17,7 @@ import { cachedCratesOf } from "../verify/crates.ts";
 import { scanRow } from "./store.ts";
 import { findingKey, advance, rawFinding, type FindingRow } from "./store.ts";
 import { giveaway, landBody, nameGiveaway } from "./rules.ts";
-import type { ExecResult } from "../fixup/git.ts";
+import type { ExecResult } from "../github/git.ts";
 import { addAudit } from "../data/control/index.ts";
 import { claimMark } from "../data/jobs/index.ts";
 import { listMerges } from "../data/merge/index.ts";

@@ -15,7 +15,7 @@ import { READY_LIMIT_MS } from "../build/workspace-launch.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import type { By } from "../core/gates.ts";
 import { assertFence } from "../db/fence.ts";
-import { fixupDir, Git, exec as realExec } from "../fixup/git.ts";
+import { fixupDir, Git, exec as realExec } from "../github/git.ts";
 import { buildScriptsAt } from "../task/protected.ts";
 import { awaitTurn, queueTurn, realCalls, settleOrphan, type CallDeps } from "../build/session-turns.ts";
 import { validateImplementation, workspaceDiff } from "../task/diff.ts";

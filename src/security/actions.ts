@@ -10,8 +10,8 @@ import { securityRepo, SECURITY_STEP, REASON_MAX, MIN_VERIFY_SCORE } from "./rul
 import { activeScan, ACTIVE_STATES, advance, clearRounds, finishScan, findingKey, findingRow, moveFinding, reconcile, scanRow, toFinding, toScan, type FindingRow } from "./store.ts";
 import type { Db } from "../db/index.ts";
 import type { FixSessionsSetting } from "../data/control/index.ts";
-import { fixSessionsSetting } from "../fixsession/switch.ts";
-import { fixSessionEnv } from "../fixsession/workspace.ts";
+import { fixSessionsSetting } from "../legacy/fixsession/switch.ts";
+import { fixSessionEnv } from "../legacy/fixsession/workspace.ts";
 
 export class SecurityError extends Error {
   readonly status: number;

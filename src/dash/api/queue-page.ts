@@ -9,7 +9,7 @@ import { loadPrBuildViews, type PrBuildView } from "../../data/merge/index.ts";
 import { loadOpenPrLinks } from "../../data/mirror/index.ts";
 import { featureOn } from "../../build/features.ts";
 import { ownedBy } from "../../owners.ts";
-import type { Exec } from "../../fixup/git.ts";
+import type { Exec } from "../../github/git.ts";
 import { ControlError } from "../../merge/controls.ts";
 import { holdBatched, stopBatch } from "../../workflow/batch.ts";
 import { actorOf } from "./commands.ts";

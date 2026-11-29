@@ -2,7 +2,7 @@
 // marks its past comments. It is always asked of GitHub as the box account (`gh api user` with this process's own
 // environment). A GraphQL `viewer` or a read or write lane answers as the app's bot under `github_identity = app`, and an
 // app has no user and cannot be assigned.
-import { exec, type Exec } from "../fixup/git.ts";
+import { exec, type Exec } from "./git.ts";
 import type { Db } from "../db/index.ts";
 import * as control from "../data/control/index.ts";
 

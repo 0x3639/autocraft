@@ -9,7 +9,7 @@ import { MAX_FAILURES, RUNS_PERMISSION } from "../core/rules.ts";
 import { ciAt } from "../core/evidence.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { planned, runnable } from "../core/select.ts";
-import type { Exec } from "../fixup/git.ts";
+import type { Exec } from "../github/git.ts";
 import { guard } from "../core/guard.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
 import { budgetLine, ghApproveRun, pacedAt, WritePacedError, type Writer } from "../github/write.ts";

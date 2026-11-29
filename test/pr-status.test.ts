@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { writePlanCache } from "../src/core/plan-cache.ts";
 import { MARKER, isNext, onlyWaitFlip, runPrStatus, withoutPosition } from "../src/prstatus/index.ts";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { runCommand } from "../src/workflow/apply.ts";
 import { parse } from "../src/commands/parse.ts";

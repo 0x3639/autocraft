@@ -9,7 +9,7 @@ import { recordSteps, startAttempt } from "../src/data/implement/index.ts";
 import { drainCommands, readingsDone, type CommandDeps, type CommentNow } from "../src/github/commands.ts";
 import { handleDelivery, signatureOf } from "../src/github/webhooks.ts";
 import { runPrStatus, statusDue } from "../src/prstatus/index.ts";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { recordPlan } from "../src/implement/plan.ts";
 import type { PlanReply } from "../src/implement/types.ts";

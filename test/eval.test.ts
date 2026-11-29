@@ -7,7 +7,7 @@ import { runEvalFiling } from "../src/eval/file.ts";
 import type { EvalFinding } from "../src/eval/prompt.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 

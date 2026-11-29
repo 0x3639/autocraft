@@ -4,7 +4,7 @@
 // runs them on the CheckTool. Polling only: both sides use the model queue's poll interval.
 import { allocation } from "../agents/call.ts";
 import { scaled } from "./time-scale.ts";
-import type { CheckResult, CheckTool } from "../checktool/index.ts";
+import type { CheckResult, CheckTool } from "./checktool/index.ts";
 import type { Db } from "../db/index.ts";
 import { finishChecks, loadCheckResult, loadRequestedChecks, refuseChecks, requestCheck, takeRequestedChecks } from "../data/runners/index.ts";
 

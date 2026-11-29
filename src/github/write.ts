@@ -11,7 +11,7 @@ import { auditIdentity, githubIdentity, identityFor, isOwnLogin, type WriteKind 
 export type AskKind = "fixup" | "conflict" | "cifix" | "lint";
 /** What a comment write takes: a PR step's grant for its own kinds, or an item or repo grant (never a merge or CI grant). */
 export type CommentGrant = Guarded<AskKind> | GuardedItem | GuardedRepo;
-import type { Exec, ExecResult, Git } from "../fixup/git.ts";
+import type { Exec, ExecResult, Git } from "./git.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { appChildEnv, AppNotInstalledError, installationToken, RepoNotInInstallationError, type TokenScope } from "./install-token.ts";
 import { type Note, withNote } from "./note.ts";

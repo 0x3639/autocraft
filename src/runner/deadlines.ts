@@ -6,7 +6,7 @@ import { CHECK_MAX_WALL_MS, LINT_MAX_ROUNDS, REVIEW_WORKSPACE_BUILD_MS, REVIEW_W
 import { FETCH_CALL_MS } from "../build/workspace-fetch.ts";
 import { SEED_LIMIT_MS } from "../build/workspace-launch.ts";
 import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
-import { CHECK_FOLLOW_UPS, FIX_FOLLOW_UP_CALL, FIX_SESSION_CALL } from "../fixsession/report.ts";
+import { CHECK_FOLLOW_UPS, FIX_FOLLOW_UP_CALL, FIX_SESSION_CALL } from "../legacy/fixsession/report.ts";
 import type { FixStep } from "../data/fixsession/types.ts";
 import { AREAS_MAX, FINDINGS_PER_AREA_MAX, FIX_ROUNDS } from "../security/rules.ts";
 import { TRY_TURNS_MAX, TURN_CALL, TURN_QUEUE_WAIT_MS } from "../task/session.ts";

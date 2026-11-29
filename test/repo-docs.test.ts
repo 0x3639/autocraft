@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { exec, Git } from "../src/fixup/git.ts";
+import { exec, Git } from "../src/github/git.ts";
 import { claudeArgs, claudeParts } from "../src/prompts/index.ts";
 import { SAMPLE_OPUS_PRS } from "../src/prompts/samples.ts";
 import { docsAt, repoDocsFor } from "../src/sandbox/repo-docs.ts";

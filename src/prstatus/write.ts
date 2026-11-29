@@ -8,7 +8,7 @@ import { loadStatusComments, saveStatusComments, type StatusRow } from "../data/
 import { itemsInStates } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
-import { exec as realExec, type Exec } from "../fixup/git.ts";
+import { exec as realExec, type Exec } from "../github/git.ts";
 import { appSlug } from "../github/identity.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { ghComment, ghEditComment, type Writer } from "../github/write.ts";

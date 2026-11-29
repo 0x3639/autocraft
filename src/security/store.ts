@@ -1,5 +1,5 @@
 // Rows of the security deep scan and their views for the API (web/src/api/types.ts), composed from the security data module.
-import { dropSessions } from "../prepush/resume.ts";
+import { dropSessions } from "../task/lint/resume.ts";
 import { knownOwner } from "../owners.ts";
 import { securityRepo } from "./rules.ts";
 import type { FindingCall, FindingRef, FindingSeverity, FindingState, FindingSummary, FindingVerification, FindingView, ScanArea, ScanCall, ScanDetail, ScanEntryPoint, ScanTestState, FindingScanTest, ScanView, SecurityOverview } from "../../web/src/api/types.ts";

@@ -7,7 +7,7 @@
 // filed again and the item page says the outcome is unknown. Only a refusal from GitHub (no issue can exist) returns the row to `held`.
 import { guardRepo } from "../core/guard.ts";
 import { loadActRoom, loadDueHeld, loadHeld, addHeld, addTurns, markHeld, type HeldInput, type HeldPatch, type HeldRow, type HeldState, type NewHeld } from "../data/conversations/index.ts";
-import { exec as defaultExec, type Exec } from "../fixup/git.ts";
+import { exec as defaultExec, type Exec } from "../github/git.ts";
 import { createIssue, IssueError, PACE_MAX_WAIT_MS, type Note, type Writer } from "../github/write.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { loadQuiet } from "../data/security/index.ts";

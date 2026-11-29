@@ -5,7 +5,7 @@
 // working directory, mounted read-only at /repo-docs.
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { exec, fixupDir, Git } from "../fixup/git.ts";
+import { exec, fixupDir, Git } from "../github/git.ts";
 import { checkoutRoot, pruneCheckouts, touchCheckout } from "./checkout.ts";
 import { SHARED_NAME } from "./command.ts";
 import { ownerOf } from "../owners.ts";

@@ -3,8 +3,8 @@
 //
 //   autocraft-server hold <repo#n>             autocraft-server resume <repo#n>
 //   autocraft-server batch-remove <repo#n>     autocraft-server batch-stop <id>
-import type { Exec } from "../fixup/git.ts";
-import { exec as defaultExec } from "../fixup/git.ts";
+import type { Exec } from "../github/git.ts";
+import { exec as defaultExec } from "../github/git.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";

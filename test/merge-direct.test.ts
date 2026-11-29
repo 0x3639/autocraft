@@ -8,7 +8,6 @@ import { afterEach, test } from "node:test";
 import { decidePr, decidePrs } from "../src/core/decide.ts";
 import { BASE_UPDATES_BEFORE_BATCH, BEHIND_REBUILDS, BEHIND_REBUILT, BEHIND_REFUSAL, STALE_CI_REFUSAL } from "../src/core/rules.ts";
 import { openBatch, updateBatches } from "../src/data/merge/index.ts";
-import { runFixup } from "../src/fixup/index.ts";
 import { runCarry } from "../src/review/carry-step.ts";
 import { runSingles } from "../src/core/merge-legacy.ts";
 import type { MergeDeps } from "../src/merge/index.ts";
@@ -77,46 +76,6 @@ test("while the repo's batch holds a PR GitHub reports behind, direct merges wai
   await updateBatches(w.db, [{ id, at: T1, set: { summary: `${BEHIND_REBUILT} main, rebuilt ${BEHIND_REBUILDS} times in a row as main moved before its CI ended; rebuilt again after 12:30 UTC` } }]);
   const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(w, new Set(), true));
   assert.deepEqual(s?.merged, ["app#1"]);
-});
-
-test("a PR behind a branch that must be up to date is updated from the base before Verify, carries its reviews, is verified once and merges", async () => {
-  const git = gitWorld(1);
-  // The default branch gained a commit the PR's branch lacks, in a file the PR does not touch.
-  const work = join(git.fork, "..", "work");
-  sh(work, "checkout", "-q", "-b", "main");
-  writeFileSync(join(work, "README.md"), "app\n");
-  sh(work, "add", "-A");
-  sh(work, "commit", "-q", "-m", "base change");
-  sh(work, "push", "-q", git.fork, "main");
-  sh(work, "checkout", "-q", "fix-1");
-
-  // The checks read finds the approved PR behind: its branch is updated first, and nothing verifies or merges the old head.
-  const w = await ready({ n: 1, head: git.head, unverified: true });
-  w.gh.live(1, { mergeState: "BEHIND" });
-  await refreshChecks(w.db, w.gh.querier, "app", [1]);
-  assert.deepEqual(await actionsOf(w, 1), ["conflict:merge:update"]);
-  assert.match((await w.prPlan(1)).wait ?? "", /update of its branch/);
-
-  const f = await runFixup(w.db, { repo: "app", dryRun: false, by: "pipeline" }, quiet, git.deps(w));
-  assert.deepEqual(f.pushed, ["app#1"]);
-  const updated = git.branchHead();
-  assert.equal(sh(git.fork, "rev-parse", `${updated}^1`), git.head, "a merge commit on the PR's head");
-  // An update of a branch that was only behind posts nothing.
-  assert.deepEqual(w.gh.writesOf("comment"), []);
-
-  // CI is green on the updated head. The review and the pre-merge review carry over our merge of the base with no model call.
-  await w.synced(1, updated);
-  assert.ok(!(await actionsOf(w, 1)).includes("review"));
-  await runCarry(w.db, "app", quiet, "pipeline");
-  const pm = await runPremerge(w.db, { repo: "app", dryRun: false, by: "pipeline" }, quiet, premergeDeps);
-  assert.deepEqual([pm.carried, pm.reviewed], [1, 0]);
-  await untilQuiet(w.db, [() => advanceWorkflows(w.db), () => advancePreapprovals(w.db)], 6);
-  assert.ok((await actionsOf(w, 1)).includes("verify:plan"));
-  await w.verified(1);
-  await untilQuiet(w.db, [() => advanceWorkflows(w.db), () => advancePreapprovals(w.db)], 6);
-  const s = await runSingles(w.db, { repo: "app", by: "pipeline" }, quiet, mergeDeps(w, new Set(), true));
-  assert.deepEqual(s?.merged, ["app#1"]);
-  assert.deepEqual((await w.rows("SELECT head_sha FROM verifications")).map((r) => r.head_sha), [updated], "verified once, on the head that merged");
 });
 
 test("the merge step refuses a PR it finds behind where branches must be up to date, which plans the update; elsewhere it merges as is", async () => {

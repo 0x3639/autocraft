@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { exec, Git } from "../src/fixup/git.ts";
+import { exec, Git } from "../src/github/git.ts";
 import { diffCacheDir } from "../src/task/review/diff.ts";
 import { prepareOpusInput, runOpusReview, type OpusDeps } from "../src/review/opus.ts";
 import { ownDiffsAt } from "../src/task/review/own-diffs.ts";

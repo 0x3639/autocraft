@@ -14,7 +14,7 @@ import { SCRATCH } from "./scratch.ts";
 import { world } from "./world-db.ts";
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { setFeature } from "../src/build/features.ts";
-import { exec as realExec, type Exec, type ExecResult } from "../src/fixup/git.ts";
+import { exec as realExec, type Exec, type ExecResult } from "../src/github/git.ts";
 import { DIFF_FLAGS, workspaceDiff } from "../src/task/diff.ts";
 import type { KubeApi } from "../src/build/kube-api.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";

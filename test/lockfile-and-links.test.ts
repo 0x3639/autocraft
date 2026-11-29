@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spliceSections } from "../src/fixup/patch.ts";
+import { spliceSections } from "../src/legacy/fixup/patch.ts";
 import { reviewBody, stripLinks } from "../src/task/review/post-format.ts";
 
 const conflicted = (a: string[], b: string[]) => `top\n<<<<<<< ours\n${a.join("\n")}\n=======\n${b.join("\n")}\n>>>>>>> theirs\nbottom\n`;

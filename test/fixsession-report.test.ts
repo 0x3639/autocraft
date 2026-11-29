@@ -2,7 +2,7 @@
 // format is refused (and asked for again) rather than guessed at.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseFixReport, parseSecurityReport } from "../src/fixsession/report.ts";
+import { parseFixReport, parseSecurityReport } from "../src/legacy/fixsession/report.ts";
 
 const ok = { status: "done", summary: "Checked the stride.", changes: ["Use checked_mul"], tests_run: [{ command: "cargo test -p codecs", exit: 0 }] };
 const read = (v: unknown) => parseFixReport(typeof v === "string" ? v : JSON.stringify(v));

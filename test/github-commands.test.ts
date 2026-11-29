@@ -4,7 +4,7 @@ import { afterEach, describe, test } from "node:test";
 import { safeEqual } from "../src/dash/server/crypto.ts";
 import { drainCommands, prSince, STALE_MS, type CommandDeps, type CommentNow, type PrNow } from "../src/github/commands.ts";
 import { handleDelivery, signatureOf } from "../src/github/webhooks.ts";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import { parseComment } from "../src/commands/parse.ts";
 import { insertWorkflow, liveWorkflow } from "../src/workflow/store.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";

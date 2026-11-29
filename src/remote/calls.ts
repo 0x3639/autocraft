@@ -43,7 +43,7 @@ import { orderedOf, releaseSkip, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
 import { itemFilterIn, settingsOf, type RemoteView } from "./view.ts";
-import type { CheckTool } from "../checktool/index.ts";
+import type { CheckTool } from "./checktool/index.ts";
 import type { Db } from "../db/index.ts";
 
 export { judges, roleFits, runnerTakes };

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { before, describe, test } from "node:test";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import { GITHUB_ACTIONS } from "../src/github/actions.ts";
 import { createEnv, hello } from "../src/build/envs.ts";
 import { claim, createTask } from "../src/build/tasks.ts";
@@ -17,7 +17,7 @@ import { loadQuiet } from "../src/data/security/index.ts";
 
 const isQuiet = async (db: Parameters<typeof loadQuiet>[0], repo: string, n: number): Promise<boolean> => (await loadQuiet(db, [`${repo}#${n}`])).has(`${repo}#${n}`);
 import { rawFinding } from "../src/security/store.ts";
-import { Git } from "../src/fixup/git.ts";
+import { Git } from "../src/github/git.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 

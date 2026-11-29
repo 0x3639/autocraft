@@ -12,10 +12,10 @@ import { fixPod } from "./helpers/fix-pod.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { bindWorkspaceCall } from "../src/data/build/workspaces.ts";
 import { loadCalls } from "../src/data/runners/index.ts";
-import { runGate, type StepGate } from "../src/fixsession/gates.ts";
-import type { StepTurn } from "../src/fixsession/messages.ts";
-import { loadSessions, turnsOf, type FixSessionKind } from "../src/fixsession/store.ts";
-import { prStep, runStep, type StepEnv, type StepSpec } from "../src/fixsession/turn.ts";
+import { runGate, type StepGate } from "../src/legacy/fixsession/gates.ts";
+import type { StepTurn } from "../src/legacy/fixsession/messages.ts";
+import { loadSessions, turnsOf, type FixSessionKind } from "../src/legacy/fixsession/store.ts";
+import { prStep, runStep, type StepEnv, type StepSpec } from "../src/legacy/fixsession/turn.ts";
 
 const top = join(SCRATCH, "fix-turn");
 process.env.AUTOCRAFT_FIXUP_DIR = join(top, "fixups");

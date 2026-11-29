@@ -2,7 +2,7 @@
 // with its recommendation, which a yes carries out; `review and implement` goes on to implement without a question.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import type { IssueReview } from "../src/issuereview/prompt.ts";
 import { runIssueReviews } from "../src/issuereview/run.ts";
 import { dropSnapshotCache } from "../src/data/runners/index.ts";

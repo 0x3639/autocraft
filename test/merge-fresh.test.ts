@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { exec, Git } from "../src/fixup/git.ts";
+import { exec, Git } from "../src/github/git.ts";
 import { freshnessAt } from "../src/merge/fresh.ts";
 import { sh } from "./journeys-world.ts";
 import { tmpdir } from "./world-db.ts";

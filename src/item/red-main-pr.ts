@@ -17,7 +17,7 @@ import { forkOf } from "../github/fork.ts";
 import { ownPrSelect } from "../github/adopt.ts";
 import { commitIdentity } from "../github/identity.ts";
 import { pipelineAccount } from "../github/pipeline-account.ts";
-import { exec as realExec, fixupDir, Git, type Exec, type ExecResult } from "../fixup/git.ts";
+import { exec as realExec, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../mirror.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 

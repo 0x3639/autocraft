@@ -3,9 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach } from "node:test";
-import { exec, type Exec, type ExecResult } from "../src/fixup/git.ts";
-import { type CifixDeps } from "../src/cifix/index.ts";
-import { type FixupDeps } from "../src/fixup/index.ts";
+import { exec, type Exec, type ExecResult } from "../src/github/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { type PremergeDeps } from "../src/premerge/review.ts";
@@ -76,52 +74,5 @@ export function gitWorld(n: number, lib = "fn a() {}\nfn main() { a(); }\n", con
   return {
     head, pushes, fork, patch,
     branchHead: () => sh(fork, "rev-parse", `refs/heads/fix-${n}`),
-    deps(w: World): FixupDeps {
-      const querier: Querier = {
-        ...w.gh.querier,
-        query: async (query: string, vars: object) => query.includes("headRefName")
-          ? { repository: { pullRequest: { id: `P${n}`, state: "OPEN", isDraft: false, headRefOid: head, headRefName: `fix-${n}`, maintainerCanModify: true, mergeable: conflict ? "CONFLICTING" : "MERGEABLE", headRepository: { nameWithOwner: "contrib/app" }, assignees: { nodes: [] } } } }
-          : w.gh.querier.query(query, vars),
-      } as Querier;
-      const run: Exec = async (cmd, args, o = {}): Promise<ExecResult> => {
-        if (cmd === "gh") {
-          if (args[0] === "api") return { code: 0, stdout: JSON.stringify({ login: "pipeline-bot", id: 42, node_id: "U42" }), stderr: "" };
-          w.gh.writes.push({ kind: "comment", number: n, detail: o.input });
-          return { code: 0, stdout: "", stderr: "" };
-        }
-        // GitHub's URLs point at the fork on disk, which needs the file protocol.
-        const toFork = args.map((a) => (a.startsWith("https://github.com/") ? fork : a));
-        const local = toFork.filter((a, i) => a !== "protocol.file.allow=never" && !(a === "-c" && toFork[i + 1] === "protocol.file.allow=never"));
-        if (args.includes("push")) {
-          const lease = args.find((a) => a.startsWith("--force-with-lease="))!.split(":")[1]!;
-          const to = args.find((a) => /^[0-9a-f]{40}:/.test(a))!.split(":")[0]!;
-          pushes.push({ lease, to });
-          w.gh.writes.push({ kind: "push", number: n, head: to });
-        }
-        return exec("git", local, { ...o });
-      };
-      return {
-        querier, exec: run, now: () => new Date(T1), root: join(root, "cache"),
-        fetchDiff: async () => ({ ok: true, text: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-x\n+fn a() {}\n" }),
-        ask: async () => patch,
-        check: async () => JSON.stringify({ verdict: "approve", reasons: "matches the listed fix", problems: [] }),
-        lane: appLane(querier),
-      };
-    },
-    /** The CI fix step's deps: the failed check's log names src/lib.rs. */
-    cifixDeps(w: World): CifixDeps {
-      const base = this.deps(w);
-      const log = "test\tcargo test\t2026-01-01T00:00:00Z error[E0425]: cannot find value `b` in this scope\ntest\tcargo test\t2026-01-01T00:00:01Z  --> src/lib.rs:2:20\n";
-      return {
-        ...base,
-        ask: base.ask as unknown as CifixDeps["ask"],
-        gh: async (args) => {
-          if (args[0] === "api" && args[1]!.includes("/pulls/")) return `${"b".repeat(40)}\n`;
-          if (args[0] === "api") return JSON.stringify({ check_runs: [{ name: CHECK, status: "completed", conclusion: "failure", completed_at: "2026-01-03T12:00:00Z", details_url: "https://github.com/storytold/app/actions/runs/11/job/5" }] });
-          return log;
-        },
-        check: async () => JSON.stringify({ verdict: "approve", reasons: "fixes the compile error only", problems: [] }),
-      };
-    },
   };
 }

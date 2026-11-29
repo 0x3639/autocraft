@@ -25,7 +25,7 @@ import {
 } from "../data/workflow/index.ts";
 import { guardRepo } from "../core/guard.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
-import { exec as defaultExec, type Exec } from "../fixup/git.ts";
+import { exec as defaultExec, type Exec } from "./git.ts";
 import type { Querier } from "../mirror.ts";
 import { LOGIN } from "../access.ts";
 import { ownedBy, ownerOf, slugOf } from "../owners.ts";

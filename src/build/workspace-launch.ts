@@ -25,7 +25,7 @@
 // while seeding also copies in the gate's craft-fonts / craft-i18n checkouts and sets the checkout's mtimes.
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
-import { exec, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../fixup/git.ts";
+import { exec, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
 import { ownerOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { failStuckCalls, isPrFixSessionWorkspace, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reviewWorkspaceJob } from "../data/build/index.ts";

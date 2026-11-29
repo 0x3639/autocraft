@@ -1,10 +1,10 @@
 // Model verdicts are read only from a reply that is one JSON value, and the formatter fold checks every diff section.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseCheck } from "../src/patchcheck/index.ts";
+import { parseCheck } from "../src/legacy/patchcheck/index.ts";
 import { parsePlanReply } from "../src/verify/plan.ts";
 import { wholeReplyJson } from "../src/core/reply-json.ts";
-import { checkFormat } from "../src/prepush/index.ts";
+import { checkFormat } from "../src/task/lint/index.ts";
 
 test("a verdict is read from one JSON value only", () => {
   const ok = '{"verdict":"reject","reasons":"adds a dependency","problems":[]}';

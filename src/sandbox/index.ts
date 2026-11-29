@@ -3,7 +3,7 @@
 // a pull request's head commit from the cached bare clone.
 import { accessSync, constants, existsSync, realpathSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import { exec, fixupDir, Git } from "../fixup/git.ts";
+import { exec, fixupDir, Git } from "../github/git.ts";
 import { SHARED_NAME } from "./command.ts";
 import { pruneSessionStores } from "./session-store.ts";
 import { buildCheckout, checkoutRoot, pruneCheckouts } from "./checkout.ts";

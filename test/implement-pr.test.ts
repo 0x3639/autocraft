@@ -16,7 +16,7 @@ import type { Implementation } from "../src/implement/types.ts";
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { listWorkflows, loadLinks } from "../src/data/workflow/index.ts";
 import { setFeature } from "../src/build/features.ts";
-import { exec as realExec, type Exec, type ExecResult } from "../src/fixup/git.ts";
+import { exec as realExec, type Exec, type ExecResult } from "../src/github/git.ts";
 import { ghOpenPr, pushOwnBranch } from "../src/github/write.ts";
 import type { GuardedItem } from "../src/core/guard.ts";
 import { world } from "./world-db.ts";

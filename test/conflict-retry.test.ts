@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cifixAt, conflictBucketOf, conflictStopOf, retriesSpent, retryOutcome } from "../src/data/changes/index.ts";
 import type { CifixRow, ConflictRow } from "../src/data/changes/types.ts";
-import { CallNotTaken, infraOf, pushFailure, transientError } from "../src/fixup/push-error.ts";
+import { CallNotTaken, infraOf, pushFailure, transientError } from "../src/github/push-error.ts";
 import { KubeError } from "../src/build/kube-api.ts";
 import { WorkspaceInfraError } from "../src/build/workspaces.ts";
 import { WORKSPACE_HOLD } from "../src/core/rules.ts";

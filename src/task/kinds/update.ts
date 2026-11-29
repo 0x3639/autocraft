@@ -6,7 +6,7 @@ import type { Db } from "../../db/index.ts";
 import { addGateRecord } from "../../data/task/index.ts";
 import { loadRepos } from "../../data/mirror/index.ts";
 import { InfraError, infraLayerOf } from "../../effects/infra.ts";
-import { exec, fixupDir, Git } from "../../fixup/git.ts";
+import { exec, fixupDir, Git } from "../../github/git.ts";
 import { commitIdentity } from "../../github/identity.ts";
 import { pipelineAccount } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";

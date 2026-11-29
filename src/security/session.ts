@@ -9,12 +9,12 @@ import { isHalt } from "../agents/call.ts";
 import type { Db } from "../db/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { loadLiveFixSession } from "../data/fixsession/index.ts";
-import type { SecurityGate } from "../fixsession/gates.ts";
-import { roundFailedMessage, securityRetryMessage, securityTakeoverMessage, securityTaskMessage } from "../fixsession/messages.ts";
-import { endSession } from "../fixsession/store.ts";
-import { lintParent, runStep, type StepEnv, type StepOutcome, type StepSpec } from "../fixsession/turn.ts";
-import { endSessionWorkspaces, openSession, parkSession, WorkspaceUnavailable } from "../fixsession/workspace.ts";
-import type { FixSessionDeps } from "../fixup/session.ts";
+import type { SecurityGate } from "../legacy/fixsession/gates.ts";
+import { roundFailedMessage, securityRetryMessage, securityTakeoverMessage, securityTaskMessage } from "../legacy/fixsession/messages.ts";
+import { endSession } from "../legacy/fixsession/store.ts";
+import { lintParent, runStep, type StepEnv, type StepOutcome, type StepSpec } from "../legacy/fixsession/turn.ts";
+import { endSessionWorkspaces, openSession, parkSession, WorkspaceUnavailable } from "../legacy/fixsession/workspace.ts";
+import type { FixSessionDeps } from "../legacy/fixup/session.ts";
 import { claudeParts } from "../prompts/index.ts";
 import type { SecurityFixInput } from "./rules.ts";
 

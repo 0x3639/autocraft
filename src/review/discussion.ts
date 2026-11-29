@@ -9,7 +9,7 @@ import type { Querier } from "../mirror.ts";
 import { FORMAL_REVIEWS, recordGate, recordGateFailure, type ReviewFact } from "../merge/changes-requested.ts";
 import { ENTRY_LIMIT, MAINT_ENTRY_LIMIT, MUST_LIMIT, TOTAL_LIMIT, type DiscussionEntry } from "./parse.ts";
 import { ownerOf } from "../owners.ts";
-import type { Exec } from "../fixup/git.ts";
+import type { Exec } from "../github/git.ts";
 import { pipelineMe, setPipelineLogin } from "../github/pipeline-account.ts";
 import { isOwnLogin, ownLogins } from "../github/identity.ts";
 import { mergeApprovedIn, mergeApprovedOf } from "../core/author-round.ts";

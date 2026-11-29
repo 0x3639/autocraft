@@ -26,7 +26,7 @@ import { loadOwnPushes } from "../data/views/own-pushes.ts";
 import { connectUrl, loadRunnerRoom } from "../core/runner-room.ts";
 import type { Tier } from "../remote/protocol.ts";
 import type { Db } from "../db/index.ts";
-import type { Exec } from "../fixup/git.ts";
+import type { Exec } from "../github/git.ts";
 import { knownOwner, ownedBy, slugOf } from "../owners.ts";
 import { claimLevels } from "../remote/level.ts";
 import { actRefusal } from "../github/identity.ts";

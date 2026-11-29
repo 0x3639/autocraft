@@ -27,7 +27,7 @@ import { chainsOwn } from "../core/evidence.ts";
 import { loadOwnPushes } from "../data/views/own-pushes.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
-import type { Exec } from "../fixup/git.ts";
+import type { Exec } from "../github/git.ts";
 import { authFailure, laneForAction, noWriteReason, setExecState, SIGN_IN_REASON, type LaneDeps } from "../github/user-lane.ts";
 import { closeItem, commentOn, duplicateClose, UnsettledError, WritePacedError, type CloseHow, type Writer } from "../github/write.ts";
 import { Client, Transient, type Querier } from "../mirror.ts";

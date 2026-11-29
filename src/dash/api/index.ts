@@ -16,7 +16,7 @@ import type { VerificationView } from "../../data/merge/index.ts";
 import { loadPatchTimeline } from "../../data/changes/index.ts";
 import { loadLatestVerification } from "../../data/merge/index.ts";
 import { loadStatementViews } from "../../data/conversations/index.ts";
-import { checksOf } from "../../patchcheck/index.ts";
+import { checksOf } from "../../legacy/patchcheck/index.ts";
 import { priorityOf } from "../../priority/read.ts";
 import { preapprovalOf } from "../../preapproval/index.ts";
 import type {
@@ -71,7 +71,7 @@ import { itemState } from "./shown.ts";
 import * as sim from "./similar.ts";
 import * as inference from "./inference.ts";
 import { localEmbedder, type Embedder } from "../../embed/model.ts";
-import type { Exec } from "../../fixup/git.ts";
+import type { Exec } from "../../github/git.ts";
 import { batchOne } from "./batch-page.ts";
 import { batchRemovePr, batchStop, queuePage } from "./queue-page.ts";
 import { VectorIndex } from "../../embed/vectors.ts";

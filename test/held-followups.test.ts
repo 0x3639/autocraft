@@ -7,7 +7,7 @@ import { doCard } from "../src/conversations/act.ts";
 import { parseReply, storedCard } from "../src/conversations/cards.ts";
 import { filingOutcome, heldOf, heldVerdict, holdFollowup, HELD_STUCK_MS } from "../src/conversations/held.ts";
 import { loadDueHeld } from "../src/data/conversations/index.ts";
-import type { Exec } from "../src/fixup/git.ts";
+import type { Exec } from "../src/github/git.ts";
 import { liveWorkflow } from "../src/workflow/store.ts";
 import { parse } from "../src/commands/parse.ts";
 import { runCommand } from "../src/workflow/apply.ts";

@@ -1,9 +1,9 @@
 // Who settles a PR's conflict with its base branch once its merge is approved, asked before the approval.
 import { loadChecks, loadItems } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
-import { authorWrites } from "../fixup/author-permission.ts";
+import { authorWrites } from "../github/author-permission.ts";
 import { conflictBucket } from "../fixup/conflict-state.ts";
-import { longLivedOf, pushable } from "../fixup/pushable.ts";
+import { longLivedOf, pushable } from "../github/pushable.ts";
 import { conflictPath, settlesConflict, writesOn, type ConflictPath } from "./decide.ts";
 import { loadPrFact } from "./facts.ts";
 import type { PrFacts } from "./plan.ts";

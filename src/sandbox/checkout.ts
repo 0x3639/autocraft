@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { GIT_ENV, HARDENING, gitDirEnv } from "../fixup/git.ts";
+import { GIT_ENV, HARDENING, gitDirEnv } from "../github/git.ts";
 import { envVar } from "../env.ts";
 import { limiter } from "../async-seq.ts";
 import { isInstructionPath } from "./instruction-paths.ts";

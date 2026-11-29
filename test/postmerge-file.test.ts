@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { HELD_STUCK_MS } from "../src/conversations/held.ts";
 import { savePostmerge } from "../src/data/review/index.ts";
-import type { Exec, ExecResult } from "../src/fixup/git.ts";
+import type { Exec, ExecResult } from "../src/github/git.ts";
 import { runPostmergeFile } from "../src/postmerge/file.ts";
 import { LANES } from "../src/runner/autopilot.ts";
 import { failsBegin } from "./helpers/fails-begin.ts";

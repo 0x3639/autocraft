@@ -5,8 +5,7 @@ import { describe, test } from "node:test";
 import { parseAreaReply } from "../src/areas/parse.ts";
 import { parsePairReply } from "../src/dupes/pair.ts";
 import { parseIssueComparison, parsePrComparison } from "../src/dupes/group.ts";
-import { parseVerdicts } from "../src/mainfix/index.ts";
-import { parseCheck } from "../src/patchcheck/index.ts";
+import { parseCheck } from "../src/legacy/patchcheck/index.ts";
 import { parseFindings } from "../src/postmerge/parse.ts";
 import { parseHaikuImpacts } from "../src/priority/score.ts";
 import { parseChecks } from "../src/review/checks.ts";
@@ -18,13 +17,6 @@ import { parseGateCall } from "../src/worker/gate.ts";
 const fence = (o: unknown) => "Here is my answer.\n```json\n" + JSON.stringify(o) + "\n```\n";
 
 describe("model replies", () => {
-
-  test("main-fix verdicts: a check the reply leaves out or mislabels is code; a reply without checks is no reply", () => {
-    const v = parseVerdicts(fence({ checks: [{ check: "lint", verdict: "flaky", reason: "timeout" }, { check: "test", verdict: "banana" }] }), ["lint", "test", "build"])!;
-    assert.deepEqual(v.map((x) => [x.check, x.verdict]), [["lint", "flaky"], ["test", "code"], ["build", "code"]]);
-    assert.equal(parseVerdicts("nothing", ["lint"]), null);
-    assert.equal(parseVerdicts(fence({ other: 1 }), ["lint"]), null);
-  });
 
   test("duplicate pair answers: one per asked pair, unknown verdicts and refs dropped, the rest listed as missing", () => {
     const text = fence([

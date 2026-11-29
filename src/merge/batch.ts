@@ -25,21 +25,19 @@ import { scrub } from "../runner/scrub.ts";
 import { rustPlan } from "../worker/rust.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../core/guard.ts";
-import { otherLinesChanged } from "../task/review/own-diff.ts";
 import { claimForWork } from "../github/claim.ts";
 import { ghClosePr, ghOpenPr, ghRerunMainFailed, mergeViaCommand, pushOwnBranch, type Writer } from "../github/write.ts";
 import { readFailure, type CiFailure } from "../task/ci-logs.ts";
 import { MAX_LOCATIONS, MAX_SUSPECTS, suspects } from "./batch-blame.ts";
 import { failureLocations } from "../core/failure-locations.ts";
-import { type Exec, exec, fixupDir } from "../fixup/git.ts";
-import { whoAmI } from "../fixup/index.ts";
+import { type Exec, exec, fixupDir } from "../github/git.ts";
+import { pipelineAccount as whoAmI } from "../github/pipeline-account.ts";
 import { setPipelineLogin } from "../github/pipeline-account.ts";
 import { commitIdentity, type Identity } from "../github/identity.ts";
 import { branchOf, forkOf, mainHeadOf } from "../github/fork.ts";
 import type { Querier } from "../mirror.ts";
 import { refreshChecks, type PrChecks } from "../review/checks.ts";
 import { BatchGit } from "./batch-git.ts";
-import { combineOverlap, type CombineDeps } from "./overlap.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
 import { baseRefusal, recordLiveBase } from "./base.ts";
@@ -54,7 +52,6 @@ import { jobItem } from "../runner/job-items.ts";
 import { leaseItem } from "../runner/leases.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { addAudit } from "../data/control/index.ts";
-import { loadResolution, markCombinedBefore, recordOverlapTry } from "../data/merge/index.ts";
 import { loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTrains, loadVsMainAt, MAX_TRAIN_DEPTH, openBatch, recordLanded as saveLanded, saveTrainDepth, saveTrainNote, updateBatches, type VsMainRow } from "../data/merge/index.ts";
 import type { BatchRow, StageRow } from "../data/merge/types.ts";
 import { loadChecks, loadItems, loadMainCiAt } from "../data/mirror/index.ts";
@@ -101,7 +98,6 @@ export type BatchDeps = {
   /** Reads a maintainer's write permission through the GitHub App (default `appPermission`). */
   permission?: RefreshDeps["permission"];
   /** What combining overlapping members runs on: their fix sessions and the patch check (src/merge/overlap.ts). */
-  combine?: CombineDeps;
 };
 
 export type BatchParams = {
@@ -213,10 +209,9 @@ export function groupsTogether<T extends { overlap?: string }>(cands: readonly T
 
 export async function defaultBatchDeps(): Promise<BatchDeps> {
   const { Client } = await import("../mirror.ts");
-  const { defaultDeps } = await import("../fixup/index.ts");
   return {
     exec, querier: new Client(1000), run: mergeRun, mergeCommand: envVar("MERGE_CMD") || DEFAULT_MERGE_COMMAND,
-    mainHead: mainHeadOf, now: () => new Date(), root: fixupDir(), combine: { check: defaultDeps().check },
+    mainHead: mainHeadOf, now: () => new Date(), root: fixupDir(),
   };
 }
 
@@ -321,69 +316,6 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     return built.chain.length ? openChain(built, parentId, opts) : null;
   }
 
-  /**
-   * The batch's merge commit of candidate `c` at `sha` onto `onto`, the members `before` merged on `base`, which it conflicts with
-   * (src/merge/overlap.ts); null when it waits for a later batch. Each try is recorded: two real failures at its head and the plan lands it
-   * on its own (src/core/decide.ts overlapHolds). A rebuild onto the same tree as the last combination that worked at the head reuses its
-   * resolution: no fix session runs and no try is counted.
-   */
-  async function combine(c: Cand, sha: string, onto: string, base: string, before: Cand[], author: { name: string; email: string }): Promise<string | null> {
-    const ref = refOf(c.number);
-    const withList = before.map((m) => m.number);
-    const named = withList.map((n) => `#${n}`).join(", ");
-    const ontoTree = await git.treeOf(onto);
-    const kept = await loadResolution(db, repo, c.number, sha);
-    if (kept && kept.ontoTree === ontoTree && await git.hasTree(kept.tree) && await mayReuse(c.number, sha)) {
-      const commit = await git.mergeCommit(kept.tree, [onto, sha], `Merge pull request #${c.number}`, author);
-      await audit("overlap-combine", ref, { run: runId, head: sha, outcome: "reused", ownLines: kept.changed, with: withList });
-      log(`  ${ref}: combined with ${named} as at the last build onto the same tree`);
-      if (kept.changed > 0) await markBefore(ref, sha, onto, commit, base, before);
-      return commit;
-    }
-    const title = (await loadItems(db, [{ repo, number: c.number }], "card")).get(ref)?.title ?? "";
-    const r = await combineOverlap(db, git, {
-      repo, number: c.number, title, head: sha, onto, base: `${branch} with ${named} merged`, author, by, root: d.root, log, scrub,
-      notFixable: await source.notFixable(c.number, sha),
-    }, d.combine ?? { check: async () => null });
-    if (r.kind === "skip" || r.kind === "wait") { log(`  ${ref}: conflicts with the batch so far and is not combined now (${oneLine(r.reason)}); waits for the next one`); return null; }
-    if (r.kind === "failed") {
-      const reason = oneLine(scrub(r.reason));
-      await recordOverlapTry(db, { repo, number: c.number, head: sha, failed: true, count: r.count, reason, at: at() });
-      await audit("overlap-combine", ref, { run: runId, head: sha, outcome: "failed", reason, with: withList });
-      log(`  ${ref}: combining it with ${named} failed: ${reason}; waits for the next one`);
-      return null;
-    }
-    await recordOverlapTry(db, { repo, number: c.number, head: sha, failed: false, changed: r.ownLines, ontoTree, tree: await git.treeOf(r.commit), reason: null, at: at() });
-    await audit("overlap-combine", ref, { run: runId, head: sha, outcome: "combined", files: r.files, ownLines: r.ownLines, checked: r.checked, with: withList });
-    log(`  ${ref}: combined with ${named}${r.files.length ? `, resolved ${r.files.join(", ")}` : ""}${r.ownLines ? `; ${r.ownLines} of its own lines changed, read by the patch check` : ""}`);
-    // A combination that kept the diff of its PR as it applies on its own changed no line of the PRs before it either.
-    if (r.ownLines > 0) await markBefore(ref, sha, onto, r.commit, base, before);
-    return r.commit;
-  }
-
-  /** A stored resolution is spliced in again only while the PR's own lines may still be changed (as combineOverlap). */
-  async function mayReuse(number: number, head: string): Promise<boolean> {
-    return await source.notFixable(number, head) === null;
-  }
-
-  /**
-   * The members before a combination (`commit`, made onto `onto`) whose own lines it changed: their heads are marked, so their merge is
-   * reviewed after it lands as the combined PR's is (src/core/facts.ts landedOf).
-   */
-  async function markBefore(ref: string, sha: string, onto: string, commit: string, base: string, before: Cand[]): Promise<void> {
-    const own = await git.diffText((await git.must(["merge-base", sha, onto])).trim(), sha);
-    const combined = await git.diffText(onto, commit);
-    const changed: { number: number; head: string; changed: number }[] = [];
-    for (const m of before) {
-      const other = await git.diffText((await git.must(["merge-base", m.head, base])).trim(), m.head);
-      const n = otherLinesChanged(own, combined, other);
-      if (n > 0) changed.push({ number: m.number, head: m.head, changed: n });
-    }
-    if (!changed.length) return;
-    await markCombinedBefore(db, repo, changed, at());
-    log(`  ${ref}: its combination changed lines of ${changed.map((m) => `#${m.number}`).join(", ")}, whose merge is reviewed after it lands too`);
-  }
-
   /** The merge commits of the candidates that go into a batch, in order, on `base`; `extra` marks a PR from `opts.extra`. Writes nothing but the cache. */
   async function chainOf(cands: Cand[], max: number, opts: { onBase?: string; extra?: Extra; place?: Place } = {}): Promise<Chain> {
     const place = opts.place ?? ON_MAIN;
@@ -430,11 +362,9 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       let next: string;
       if (tree) next = await git.mergeCommit(tree, [cur, sha], `Merge pull request #${c.number}`, { name: author.name, email: author.email });
       else {
-        // One that merges cleanly on the base conflicts only with the members taken before it: it overlaps them, and is combined with them.
-        if (!chain.length || !await git.mergeTree(base, sha)) { log(`  ${refOf(c.number)}: conflicts with the batch so far; waits for the next one`); continue; }
-        const combined = await combine(c, sha, cur, base, chain.map((x) => x.cand), { name: author.name, email: author.email });
-        if (!combined) continue;
-        next = combined;
+        // A pull request that conflicts with the members before it waits for the next car; once they land, its conflict with the default branch is the conflict task's.
+        log(`  ${refOf(c.number)}: conflicts with the batch so far; waits for the next one`);
+        continue;
       }
       if (mainNow && !await git.mergeTree(mainNow, next)) { log(`  ${refOf(c.number)}: conflicts with ${branch} at ${short(mainNow)} on top of the car below; waits for a later car`); continue; }
       cur = next;
