@@ -289,18 +289,26 @@ function asking(i: StateInput, ex: ExecIndex, base: Base, step: Step | null, cod
   return core("asking", { ...base, step, waitCode: code, detail: i.wait, who: named.length ? named.join(",") : null, delivered, evidenceAt: listed ? view?.recAt ?? null : null });
 }
 
+/**
+ * The holder prefix of queued work no Task Runner may take, followed by the step whose calls it waits to place: the item's state line
+ * names the runners it waits for (src/workflow/waits.ts), and the people whose work it is are told (src/core/runner-room.ts).
+ */
+export const TAKERS = "takers:";
+
 /** A due action that may run: the job that carries it, or what holds it back. */
 function dueState(i: StateInput, ex: ExecIndex, kind: ActionKind, base: Base): Core {
   const ref = `${i.repo}#${i.number}`, step = STEP_OF[kind];
   const { job, other } = carrier(ex, i, fitsKind(ex, kind));
+  const mark = ex.lanes?.get(ref)?.find((m) => m.kind === kind);
   if (job?.state === "running") return core("running", { ...base, step, executor: "job", executorId: job.id, detail: job.step, evidenceAt: job.startedAt });
+  // A queued job no Task Runner may take waits for the takers, not for room: it does not start until one may (src/runner/runner.ts startJobs).
+  if (job?.state === "queued" && mark?.why === "capacity") return core("queued", { ...base, step, on: "capacity", holder: `${TAKERS}${job.step}`, detail: `${mark.blocked}; ${job.step} job ${job.id} queued`, evidenceAt: job.requestedAt });
   if (job?.state === "queued") return core("queued", { ...base, step, on: "capacity", holder: `job:${job.id}`, detail: `${job.step} queued`, evidenceAt: job.requestedAt });
   if (job) return core("queued", { ...base, step, on: "none", holder: `proposed:${job.step}`, detail: `${job.step} proposed this pass` });
-  const mark = ex.lanes?.get(ref)?.find((m) => m.kind === kind);
   if (mark?.why === "outside") return base.live ? core("queued", { ...base, step, on: "none", detail: mark.blocked }) : core("unpicked", { ...base, detail: mark.blocked });
   if (mark?.why === "refused" && mark.refusal) return fromClass(i, ex, classOf(mark.refusal as WaitCode, refusalWho(mark.refusal as RefusalCode), !!i.workflow?.approved), base, step, mark.refusal as WaitCode);
-  if (mark?.why === "capacity") return core("queued", { ...base, step, on: "capacity", holder: "takers", detail: mark.blocked });
   const steps = ex.stepsOfKind(kind);
+  if (mark?.why === "capacity") return core("queued", { ...base, step, on: "capacity", holder: `${TAKERS}${steps[0] ?? kind}`, detail: mark.blocked });
   // The item's own hold (its own backoff, its PR's batch waiting to be published) holds it also while a job of the repo goes on.
   const own = steps.map((s) => ex.gates?.[gateKey(s, i.repo, i.number)]).find((n) => n !== undefined);
   if (own) return gateState(base, step, steps, own);

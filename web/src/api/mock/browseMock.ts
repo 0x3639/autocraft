@@ -13,7 +13,7 @@ const SEEDS: Seed[] = [
   s({ repo: "photocraft", number: 8538, step: { name: "recommend", state: "stopped" }, kind: "pr", title: "Keep the brush preview inside the canvas bounds", author: "quietgrid", labels: ["bug"], priority: "P2", size: "S", classified: "bug", area: "Brushes", comments: 1, ci: "green", autocraft: "stopped", updated: 0.8 } as Seed),
   s({ repo: "photocraft", number: 8540, step: { name: "fix-up", state: "running" }, kind: "pr", title: "Guard the TIFF strip reader against a zero row count", author: "kiri-n", labels: ["bug"], priority: "P0", size: "S", classified: "bug", area: "Import", comments: 2, linked: 8533, ci: "green", autocraft: "running", updated: 0.6 } as Seed),
   s({ repo: "photocraft", number: 8521, step: { name: "merge", state: "stopped" }, kind: "pr", title: "Crop handles snap past the canvas edge", author: "larkspur-dev", outside: true, labels: ["bug", "canvas"], priority: "P1", size: "M", classified: "bug", area: "Canvas", comments: 5, ci: "green", autocraft: "waiting", asksYou: true, approved: true, mine: true, updated: 1.1 } as Seed),
-  s({ repo: "photocraft", number: 8519, step: { name: "merge", state: "waiting" }, kind: "pr", title: "Layer panel keeps the selection after undo", author: "quietgrid", labels: ["bug"], priority: "P1", size: "S", classified: "bug", area: "Layers", comments: 3, ci: "green", autocraft: "running", approved: true, updated: 1.5, ready: true } as Seed),
+  s({ repo: "photocraft", number: 8519, step: { name: "merge", state: "waiting" }, kind: "pr", title: "Layer panel keeps the selection after undo", author: "quietgrid", labels: ["bug"], priority: "P1", size: "S", classified: "bug", area: "Layers", comments: 3, ci: "green", autocraft: "running", approved: true, updated: 1.5, ready: true, waitsForRunner: true, mine: true } as Seed),
   s({ repo: "photocraft", number: 8517, kind: "issue", title: "Exported PNG loses the colour profile", author: "night-owl-77", outside: true, labels: [], priority: "P2", classified: "bug", area: "Export", comments: 0, updated: 2 } as Seed),
   s({ repo: "photocraft", number: 8516, kind: "issue", title: "Exported PNG drops the embedded colour profile", author: "palette-jo", outside: true, labels: [], priority: "P2", classified: "bug", area: "Export", comments: 1, duplicate: true, updated: 2.2 } as Seed),
   s({ repo: "photocraft", number: 8510, kind: "issue", title: "Brush size slider jumps on high-DPI screens", author: "brushstroke42", outside: true, labels: ["bug", "hidpi"], priority: "P1", classified: "bug", area: "Canvas", comments: 12, reactions: 9, discord: 5, replied: true, updated: 3 } as Seed),
@@ -73,7 +73,7 @@ const ROWS: (BrowseRow & Extra)[] = SEEDS.map((x) => {
   const h = r.updated ?? 10;
   return {
     kind: "issue", state: "open", draft: false, author: null, outside: false, team: !r.outside && !!r.author && !r.author.endsWith("-bot"), labels: [], priority: null, size: null, classified: null, area: null,
-    comments: 0, reactions: 0, discord: 0, linked: null, ci: null, autocraft: "none", step: null, asksYou: false, approved: false, duplicate: false,
+    comments: 0, reactions: 0, discord: 0, linked: null, ci: null, autocraft: "none", step: null, asksYou: false, waitsForRunner: false, approved: false, duplicate: false,
     ...r, createdAt: ago(h * 3 + r.number % 17), updatedAt: ago(h), mine: !!r.mine, replied: !!r.replied, ready: !!r.ready, held: !!r.held, verdict: r.verdict ?? null,
   } as BrowseRow & Extra;
 });
@@ -103,7 +103,7 @@ function termHolds(r: Row, t: QueryTerm): boolean {
     });
     case "has": return any((v) => v === "pr" ? r.linked !== null : v === "label" ? r.labels.length > 0 : v === "priority" ? r.priority !== null : v === "area" ? r.area !== null
       : v === "kind" ? r.classified !== null : v === "discord" ? r.discord > 0 : r.replied);
-    case "flag": return t.values.every((v) => v === "draft" ? r.kind === "pr" && r.state === "open" && r.draft : v === "ready" ? r.kind === "pr" && r.state === "open" && !r.draft : v === "outside" ? r.outside : v === "mine" ? r.mine : v === "asked" ? r.asksYou
+    case "flag": return t.values.every((v) => v === "draft" ? r.kind === "pr" && r.state === "open" && r.draft : v === "ready" ? r.kind === "pr" && r.state === "open" && !r.draft : v === "outside" ? r.outside : v === "mine" ? r.mine : v === "asked" ? r.asksYou || r.waitsForRunner
       : v === "approved" ? r.approved : v === "duplicate" ? r.duplicate : v === "security" ? r.labels.includes("security") : v === "outside-held" ? r.held : v === "stuck" || v === "stale" ? r.verdict === v : false);
   }
 }

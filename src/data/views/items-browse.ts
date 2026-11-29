@@ -17,6 +17,7 @@ import { stuckItem } from "../planner/fragments.ts";
 import { quietPrExpr } from "../security/fragments.ts";
 import { hasSecurityVerdict, isDuplicateClose } from "../triage/fragments.ts";
 import { LIVE_STATES } from "../workflow/fragments.ts";
+import { TAKERS } from "../../core/status/derive.ts";
 import { ASKING_STATES, RULE_STARTER, type Entry } from "../../workflow/types.ts";
 import { ROUND_STEP, stepsFor } from "../../workflow/status.ts";
 
@@ -32,7 +33,7 @@ export type BrowseItem = {
   repo: string; number: number; kind: string; state: string; is_draft: number | null; title: string | null; author: string | null; outside: number; team: number;
   labels: string | null; priority: string | null; size: string | null; classified: string | null; area: string | null;
   comments: number; reactions: number; discord: number; linked: number | null; ci_state: string | null;
-  autocraft: string; step: string | null; step_state: string | null; asks_me: number; approved: number; duplicate: number; created_at: string | null; updated_at: string | null;
+  autocraft: string; step: string | null; step_state: string | null; asks_me: number; runner_wait: number; approved: number; duplicate: number; created_at: string | null; updated_at: string | null;
 };
 
 export type BrowsePage = { rows: BrowseItem[]; total: number };
@@ -113,6 +114,9 @@ function facts(db: Db, scope: BrowseScope, inner: (eb: kx.AnyEb) => Expression<S
         .when("w.state", "=", "recommending").then("answer")
         .when("w.state", "=", "blocked").then("stopped")
         .when("w.state", "=", "waiting").then("waiting")
+        // Running only while work of the item runs: its state row says the due step waits to start, for CI or for GitHub.
+        .when(eb.exists(k.selectFrom("main.item_status as s0").select(one(eb)).whereRef("s0.repo", "=", "i.repo").whereRef("s0.number", "=", "i.number")
+          .where("s0.state", "in", ["queued", "external"]))).then("waiting")
         .else("running").end().as("step_state"),
       // In the reader's inbox: the people the question names (src/workflow/asked.ts) and whoever wrote in the item's conversation.
       eb.case().when(eb.and([
@@ -123,6 +127,17 @@ function facts(db: Db, scope: BrowseScope, inner: (eb: kx.AnyEb) => Expression<S
             .whereRef("cc.repo", "=", "i.repo").whereRef("cc.number", "=", "i.number").where("cm.kind", "=", "said").where(kx.ciEq(db, "cm.author", eb.val(me)))),
         ]),
       ])).then(1).else(0).end().as("asks_me"),
+      // The reader's started or approved work that no Task Runner may take (src/core/status/derive.ts TAKERS): a notice to them, not a
+      // question; it goes once a Task Runner of theirs or one that opted in to the repo is ready and the next planner pass sees it.
+      eb.case().when(eb.and([
+        eb("w.state", "=", "running"),
+        eb.or([
+          kx.ciEq(db, eb.fn.coalesce("w.approved_by", eb.val("")), eb.val(me)), kx.ciEq(db, eb.fn.coalesce("w.taken_by", eb.val("")), eb.val(me)),
+          eb.and([eb("w.approved_by", "is", null), kx.ciEq(db, "w.started_by", eb.val(me)), eb("w.started_by", "<>", RULE_STARTER)]),
+        ]),
+        eb.exists(k.selectFrom("main.item_status as s").select(one(eb)).whereRef("s.repo", "=", "i.repo").whereRef("s.number", "=", "i.number")
+          .where("s.state", "=", "queued").where("s.holder", "like", `${TAKERS}%`)),
+      ])).then(1).else(0).end().as("runner_wait"),
       eb.case().when("w.approved_by", "is not", null).then(1).else(0).end().as("approved"),
       eb.case().when(isDuplicateClose(db, eb, "i.repo", "i.number")).then(1).else(0).end().as("duplicate"),
     ]);
@@ -220,7 +235,7 @@ function termExpr(db: Db, eb: kx.AnyEb, scope: BrowseScope, t: QueryTerm): Expre
         case "ready": return eb.and([eb("x.kind", "=", "pr"), eb("x.state", "=", ITEM_STATE.open!), eb.or([eb("x.is_draft", "is", null), eb("x.is_draft", "!=", 1)])]);
         case "outside": return eb("x.outside", "=", 1);
         case "mine": return mine(db, eb, scope.login);
-        case "asked": return eb("x.asks_me", "=", 1);
+        case "asked": return eb.or([eb("x.asks_me", "=", 1), eb("x.runner_wait", "=", 1)]);
         case "approved": return eb("x.approved", "=", 1);
         case "duplicate": return eb("x.duplicate", "=", 1);
         case "outside-held": return heldExpr(eb, "x.repo", "x.number");
@@ -254,7 +269,7 @@ function ordered(b: any, q: ItemQuery, normalWeight: number) {
 }
 
 const ROW_COLS = ["repo", "number", "kind", "state", "is_draft", "title", "author", "outside", "team", "labels", "priority", "size", "classified", "area",
-  "comments", "reactions", "discord", "linked", "ci_state", "autocraft", "step", "step_state", "asks_me", "approved", "duplicate", "created_at", "updated_at"].map((c) => `x.${c}`);
+  "comments", "reactions", "discord", "linked", "ci_state", "autocraft", "step", "step_state", "asks_me", "runner_wait", "approved", "duplicate", "created_at", "updated_at"].map((c) => `x.${c}`);
 
 /** The items of the query's plain `items:` term as repo name and number, in the written order; null without one. */
 function listed(q: ItemQuery): (readonly [string, number])[] | null {
