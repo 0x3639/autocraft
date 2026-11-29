@@ -327,6 +327,5 @@ async function pipeline(args: string[]): Promise<void> {
   if (cap) console.log(capacityText(cap));
   for (const l of s.limits) {
     console.log(`${l.step.padEnd(14)} ${String(l.usedToday).padStart(5)} / ${l.perDay === null ? "no limit" : l.perDay}${l.pausedReason ? `  ${l.pausedReason}` : ""}`);
-    for (const t of l.trips ?? []) console.log(`${"".padEnd(14)} tripped ${t.repo ? `in ${t.repo}` : "on every repo"}: ${t.reason} (resume ${t.key})`);
   }
 }

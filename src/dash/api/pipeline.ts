@@ -37,13 +37,10 @@ function requireOperator(req: Req, step?: StepDef): void {
   if (req.user.role !== "operator" || (step && step.requires !== "operator")) throw new HttpError(403, "only operators run or cancel pipeline steps and change the pipeline switch and limits");
 }
 
-/** The pipeline state for the requester: reasons that name a hidden repo and trips on one are left out. */
+/** The pipeline state for the requester: reasons that name a hidden repo are left out. */
 async function pipelineState(db: Db, req: Req): Promise<PipelineState> {
   const [s, hidden, outside] = await Promise.all([rawPipelineState(db), hiddenRepos(db, req), hiddenRepos(db, req).then((h) => outsideState(db, h))]);
-  const limits = await mapSeq(s.limits, async ({ trips, ...l }) => {
-    const shown = await mapSeq((trips ?? []).filter((t) => t.repo === null || !isHiddenRepo(hidden, t.repo)), async (t) => ({ ...t, reason: blankIfHidden(t.reason, hidden), canResume: await mayResumeTrip(db, req.user, t.key) }));
-    return { ...l, pausedReason: blankIfHidden(l.pausedReason, hidden) || null, status: blankIfHidden(l.status, hidden) || null, ...(shown.length ? { trips: shown } : {}) };
-  });
+  const limits = s.limits.map((l) => ({ ...l, pausedReason: blankIfHidden(l.pausedReason, hidden) || null, status: blankIfHidden(l.status, hidden) || null }));
   return { ...s, outside, limits };
 }
 
@@ -218,9 +215,9 @@ export async function putLimit(db: Db, req: Req) {
   return (await pipelineState(db, req)).limits.find((l) => l.step === req.params.step)!;
 }
 
-/** An operator, or a maintainer with write access to the trip's repo, clears a breaker (`<stage>:<repo>`, or outside-surge). */
+/** An operator clears the outside-author surge breaker. */
 export async function resumeTrip(db: Db, req: Req) {
-  if (!await mayResumeTrip(db, req.user, req.params.stage!)) throw new HttpError(403, "only an operator, or a maintainer with write access to the breaker's repo, resumes it");
+  if (!mayResumeTrip(req.user)) throw new HttpError(403, "only an operator resumes the breaker");
   try {
     await resumeStage(db, req.params.stage, req.user.login);
   } catch (e) {

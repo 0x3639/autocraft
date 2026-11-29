@@ -43,7 +43,7 @@ const taskOf = (r: TaskDbRow): Task => ({
 export async function insertTask(db: Db, spec: TaskSpec, at: string): Promise<Task> {
   const q = queryDb(db);
   return db.write(async () => {
-    const r = await q.get(q.k.insertInto("tasks").values({
+    const r = await q.get(q.k.insertInto("main.tasks").values({
       repo: spec.item.repo, number: spec.item.number, kind: spec.kind, scope: spec.scope, pushes: spec.pushes ? 1 : 0, instruction: spec.instruction,
       trigger: json(spec.trigger), requested_by: spec.requestedBy?.login ?? null, requested_via: spec.requestedBy?.via ?? null,
       head_at_start: spec.headAtStart, state: "queued", created_at: at,
@@ -118,7 +118,7 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
   if (patch.infraFailures !== undefined) set.infra_failures = patch.infraFailures;
   if (patch.notBefore !== undefined) set.not_before = patch.notBefore;
   if (patch.sessionId !== undefined) set.session_id = patch.sessionId;
-  return db.write(async () => (await q.run(q.k.updateTable("tasks").set(set as never).where("id", "=", id).where("state", "in", from))).changes === 1);
+  return db.write(async () => (await q.run(q.k.updateTable("main.tasks").set(set as never).where("id", "=", id).where("state", "in", from))).changes === 1);
 }
 
 /**

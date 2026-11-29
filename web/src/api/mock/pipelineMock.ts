@@ -198,7 +198,6 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
       async resumeTrip(stage) {
         requireOperator();
         if (stage === "outside-surge") resumeSurge();
-        for (const l of limits) if (l.trips) { if (l.step === stage) l.pausedReason = null; l.trips = l.trips.filter((t) => t.key !== stage); if (!l.trips.length) delete l.trips; }
         changed();
         return wait(state(), 30);
       },

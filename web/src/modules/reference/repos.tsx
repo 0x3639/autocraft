@@ -1,4 +1,4 @@
-// Repos: each repository with its counts and its switch for automatic work; a repository page with paused steps and, folded, its settings.
+// Repos: each repository with its counts and its switch for automatic work; a repository page with, folded, its settings.
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { t } from "../../../../src/i18n/index.ts";
@@ -17,30 +17,6 @@ import { RepoGuidanceSection } from "./guidance";
 import { Fold, List, Loading, RefPage } from "./parts";
 
 const counts = (r: MaintainRepo) => t("{open} open · {started} started · {waiting} waiting · {merged} merged this week", { open: r.open, started: r.started, waiting: r.waiting, merged: r.mergedWeek });
-
-/** The breakers of a repository, through the workflow controls. */
-function useRepoActions(refetch: () => void) {
-  const api = useApi();
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const run = async (key: string, f: () => Promise<unknown>) => {
-    setBusy(key);
-    setError(null);
-    try {
-      const r = (await f()) as { ok?: boolean; line?: string } | null;
-      if (r && r.ok === false) setError(r.line ?? "");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(null);
-      refetch();
-    }
-  };
-  return {
-    error, busy,
-    resume: (key: string) => run(`resume:${key}`, () => api.pipeline.resumeTrip(key)),
-  };
-}
 
 function OnOff({ r, flip, label }: { r: MaintainRepo; flip: ReturnType<typeof useRepoFlip>; label?: string }) {
   return <RepoOnOff repo={r.name} on={r.on} mayFlip={r.canRun} label={label} onFlip={(on) => void flip.flip(r.name, on)} />;
@@ -77,11 +53,10 @@ function TrackRepo({ onDone }: { onDone: () => void }) {
 function ReposList() {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
-  const act = useRepoActions(q.refetch);
   const flip = useRepoFlip();
   return (
     <RefPage title={t("Repos")}>
-      <ErrorLine error={flip.error ?? act.error ?? q.error?.message} />
+      <ErrorLine error={flip.error ?? q.error?.message} />
       {user.role === "operator" && <TrackRepo onDone={q.refetch} />}
       {!q.data ? (
         <Loading />
@@ -92,7 +67,6 @@ function ReposList() {
               <div className="min-w-0 flex-1">
                 <Link to={`/repos/${r.name}`} className="code rounded text-md font-semibold hover:underline">{r.name}</Link>
                 <p className="text-sm text-ink/70">{counts(r)}</p>
-                {r.trips.length > 0 && <p className="text-sm text-warn">{t("{n} paused", { n: r.trips.length })}</p>}
               </div>
               <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
             </li>
@@ -124,12 +98,11 @@ function Settings({ name }: { name: string }) {
 function RepoPage({ name }: { name: string }) {
   const user = useUser();
   const q = useQuery("maintain-repos", (a) => a.maintain.repos());
-  const act = useRepoActions(q.refetch);
   const flip = useRepoFlip();
   const r = q.data?.find((x) => x.name === name);
   return (
     <RefPage title={<span className="code text-xl">{name}</span>} back={{ to: "/repos", label: t("Repos") }}>
-      <ErrorLine error={flip.error ?? act.error ?? q.error?.message} />
+      <ErrorLine error={flip.error ?? q.error?.message} />
       {!q.data ? (
         <Loading />
       ) : !r ? (
@@ -146,19 +119,6 @@ function RepoPage({ name }: { name: string }) {
             </span>
             <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
           </div>
-          {r.trips.length > 0 && (
-            <section aria-label={t("Paused")} className="flex flex-col gap-2 border-t border-line pt-4">
-              <h2 className="text-md font-semibold">{t("Paused")}</h2>
-              {r.trips.map((p) => (
-                <div key={p.key} className="flex flex-wrap items-center gap-2 text-sm">
-                  <span className="min-w-0 flex-1">{p.text}</span>
-                  {p.canResume && (
-                    <Button className="h-11" loading={act.busy === `resume:${p.key}`} onClick={() => void act.resume(p.key)}>{t("Resume")}</Button>
-                  )}
-                </div>
-              ))}
-            </section>
-          )}
           <Fold title={t("Unattended fixes")} className="border-t border-line pt-3">
             <p className="py-2 text-sm">
               {t("Small and medium bug fixes from listed authors run without a maintainer. The rule and the author lists are on")}{" "}

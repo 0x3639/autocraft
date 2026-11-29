@@ -634,14 +634,7 @@ export interface JobFilter {
   offset?: number;
 }
 
-/**
- * A stage's circuit breaker that tripped: on one repo (the stage works no item there until an operator, or a maintainer with write
- * access to the repo, resumes it), or on every repo (`repo` null: broken pushes on several repos; an operator resumes it).
- */
-export type StageTrip = { /** The breaker as resume takes it: `<stage>:<repo>` (implement:deckcraft), or `<stage>` for every repo. */ key: string; repo: RepoName | null; reason: string; since: string; /** Whether the viewer may resume it. */ canResume: boolean };
 export type StageLimit = { step: string; title: string; perDay: number | null; usedToday: number; pausedReason: string | null;
-  /** Where the step's push stage (fixup, cifix, implement, merge) tripped, oldest first: per repo (the step goes on for every other repo), or on every repo. */
-  trips?: StageTrip[];
   /** What the stage is doing when nothing pauses it: "running", "queued", or why it is not starting ("nothing to do", "waiting for CI on 3 PRs in x"). */
   status?: string | null };
 export type PipelineState = { enabled: boolean; /** Switched to drain: no new jobs, jobs already running keep their writes; shown as "Draining". Never true with enabled. */ draining: boolean; changedBy: string | null; changedAt: string | null; heartbeat: string | null; limits: StageLimit[]; outside: OutsideState };
@@ -1497,5 +1490,4 @@ export interface MaintainRepo {
   started: number;
   waiting: number;
   mergedWeek: number;
-  trips: { key: string; text: string; since: string; canResume: boolean }[];
 }

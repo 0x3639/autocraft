@@ -1,9 +1,8 @@
-// Circuit breakers (M06 control-b). The pure rules stay in `src/core/push-outcome.ts`.
+// Circuit breakers: the outside-author surge breaker (src/data/intake/writers.ts) trips and an operator resumes it.
 import { breakersChanged } from "./core-events.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { parseTripKey, TRIP_STAGES, tripOf } from "../../core/push-outcome.ts";
 import { addAudit } from "./audit.ts";
 import type { TripRow } from "./types.ts";
 
@@ -44,7 +43,7 @@ export async function loadTrip(db: Db, key: string): Promise<TripRow | undefined
 }
 
 /** Joins the reasons of one trip: a trip that gained a cause while active lists every cause. */
-export const TRIP_REASON_SEPARATOR = "; ";
+const TRIP_REASON_SEPARATOR = "; ";
 
 /** Tries of a compare-and-set on a trip row that another writer changes in between. */
 const CAS_TRIES = 3;
@@ -128,82 +127,11 @@ export async function resumeTrips(db: Db, keys: string[], by: string): Promise<{
   return out;
 }
 
-/**
- * Clears the active trips of `keys` that `may` accepts, as read in the same write: each clear is a compare-and-set on the reason
- * and evidence `may` saw, so a cause added in between keeps the trip (the next call decides again). Audits each like resumeTrips.
- */
-export async function resumeTripsIf(db: Db, keys: string[], by: string, may: (t: Pick<TripRow, "stage" | "reason" | "evidence">) => boolean): Promise<{ key: string; reason: string }[]> {
-  if (!keys.length) return [];
-  const q = queryDb(db);
-  const out = await db.write(async () => {
-    const at = new Date().toISOString();
-    const done: { key: string; reason: string }[] = [];
-    for (const t of (await rawRows(db, keys)).values()) {
-      if (t.active !== 1 || !may(tripRowOf(t))) continue;
-      const won = await q.all(q.k.updateTable("main.stage_trips").set({ active: 0, cleared_at: at, cleared_by: by })
-        .where("stage", "=", t.stage).where("active", "=", 1).where("reason", "=", t.reason).where("evidence", "=", t.evidence).returning(["stage", "reason"]));
-      done.push(...won.map((r) => ({ key: r.stage, reason: r.reason })));
-    }
-    await addAudit(db, done.map((r) => ({ login: by, action: "stage-resume", target: r.key, details: { reason: r.reason }, at })));
-    return done;
-  });
-  await breakersChanged(db, out.map((t) => t.key));
-  return out;
-}
-
-/**
- * Writes a new reason on active trips, each only while its reason and evidence are still the ones read (`was`), so a cause added in
- * between keeps its own reason. No audit row: the causes stay the same, only what the reason says about them changes. Returns the keys written.
- */
-export async function setTripReasons(db: Db, rowsIn: { key: string; reason: string; was: Pick<TripRow, "reason" | "evidence"> }[]): Promise<string[]> {
-  if (!rowsIn.length) return [];
-  const q = queryDb(db);
-  return await db.write(async () => {
-    const out: string[] = [];
-    for (const r of rowsIn) {
-      const done = await q.all(q.k.updateTable("main.stage_trips").set({ reason: r.reason }).where("stage", "=", r.key).where("active", "=", 1)
-        .where("reason", "=", r.was.reason).where("evidence", "=", JSON.stringify(r.was.evidence)).returning("stage"));
-      out.push(...done.map((d) => d.stage));
-    }
-    return out;
-  });
-}
-
-/**
- * Clears trips that lift by themselves (`by` is the bookkeeping login that lifted them): each only while it is still the trip
- * that was read (active, same `tripped_at`), so a person's resume and a newer trip stay as they are. Returns the keys cleared.
- */
-export async function liftTrips(db: Db, rowsIn: { key: string; trippedAt: string }[], by: string, at: string = new Date().toISOString()): Promise<string[]> {
-  if (!rowsIn.length) return [];
-  const q = queryDb(db);
-  const out = await db.write(async () => {
-    const out: string[] = [];
-    for (const r of rowsIn) {
-      const done = await q.all(q.k.updateTable("main.stage_trips").set({ active: 0, cleared_at: at, cleared_by: by })
-        .where("stage", "=", r.key).where("active", "=", 1).where("tripped_at", "=", r.trippedAt).returning(["stage", "reason"]));
-      await addAudit(db, done.map((d) => ({ login: by, action: "stage-resume", target: d.stage, details: { reason: d.reason }, at })));
-      out.push(...done.map((d) => d.stage));
-    }
-    return out;
-  });
-  await breakersChanged(db, out);
-  return out;
-}
-
 /** Clears one breaker; throws `TripError` for a key that names no breaker, or for one that is not paused. */
 export async function resumeStage(db: Db, key: string, by: string): Promise<void> {
-  if (key !== OUTSIDE_SURGE_KEY && !tripOf(key)) throw new TripError(`no such breaker: ${key}; breakers are <stage>:<repo> or <stage> with stage one of ${TRIP_STAGES.join(", ")}, or ${OUTSIDE_SURGE_KEY}`);
+  if (key !== OUTSIDE_SURGE_KEY) throw new TripError(`no such breaker: ${key}; the only breaker is ${OUTSIDE_SURGE_KEY}`);
   if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`${key} is not paused by the circuit breaker`);
 }
 
-/**
- * Who may resume a trip: an operator any trip; a maintainer a per-repo push-breaker trip (`<stage>:<repo>`) when GitHub gives
- * them write permission on its repo. An instance-wide push-stage trip and the outside-author surge breaker are operator-only.
- * `role` absent counts as a maintainer.
- */
-export async function mayResumeTrip(_db: Db, user: { role?: string; canWrite(repo: string): Promise<boolean> }, key: string): Promise<boolean> {
-  if (user.role === "operator") return true;
-  const k = parseTripKey(key);
-  if ((user.role !== undefined && user.role !== "maintainer") || !k) return false;
-  return await user.canWrite(k.repo).catch(() => false);
-}
+/** Who may resume the outside-author surge breaker: an operator. */
+export const mayResumeTrip = (user: { role?: string }): boolean => user.role === "operator";

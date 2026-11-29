@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import { PauseIcon, PlayIcon } from "@phosphor-icons/react";
 import { useApi, useQuery } from "../../api/client";
-import type { PipelineState, StageLimit, StageTrip } from "../../api/types";
+import type { PipelineState, StageLimit } from "../../api/types";
 import { dayResetLocal, num, when } from "../../lib/format";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { useUser } from "../../shell/UserContext";
@@ -119,33 +119,6 @@ function ResetCount({ l }: { l: StageLimit }) {
   );
 }
 
-/** A stage's circuit breaker tripped on one repo or on every repo; Resume shows for whoever the server allows (an operator; for one repo also a maintainer with write access to it). */
-function TripLine({ t, stage }: { t: StageTrip; stage?: string }) {
-  const api = useApi();
-  const write = useWrite();
-  return (
-    <li className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-warn/40 bg-warn/10 px-3 py-2">
-      <div className="min-w-0 flex-1 basis-60">
-        <div className="flex flex-wrap items-center gap-2">
-          {stage && <span className="text-sm font-medium">{stage}</span>}
-          {t.repo ? <span className="code text-sm font-medium">{t.repo}</span> : <span className="text-sm font-medium">all repos</span>}
-          <Badge tone="warn">Tripped</Badge>
-          <TimeAgo iso={t.since} className="text-xs text-ink/50" />
-        </div>
-        {t.reason && <p className="mt-0.5 break-words text-sm text-ink/70">{t.reason}</p>}
-      </div>
-      {t.canResume && (
-        <div className="flex flex-col items-end gap-1">
-          <ConfirmButton label="Resume" confirmLabel="Confirm resume" target={`${stage ? `${stage} ` : ""}${t.repo ?? "all repos"}`} loading={write.busy === "resume"} onConfirm={() => void write.run("resume", () => api.pipeline.resumeTrip(t.key))} />
-          <ErrorLine error={write.error} />
-        </div>
-      )}
-    </li>
-  );
-}
-
-const trippedIn = (trips: StageTrip[]) => (trips.some((t) => t.repo === null) ? "Tripped on all repos" : `Tripped in ${trips.length} repo${trips.length === 1 ? "" : "s"}`);
-
 /** Number input for the daily limit: empty means no limit, 0 pauses the stage. */
 function LimitEditor({ l }: { l: StageLimit }) {
   const api = useApi();
@@ -200,9 +173,7 @@ export function StageLimits() {
                   <td className="max-md:basis-full md:px-3 md:py-1.5">{operator ? <LimitEditor l={l} /> : limitText(l)}</td>
                   <td className="max-md:basis-full md:px-3">
                     <div className="flex flex-wrap items-center gap-2">
-                      {/* A trip on every repo is the pause reason; its row below the table says why. */}
-                      {l.trips?.some((t) => t.repo === null) ? null : l.pausedReason ? <Badge tone="warn">{l.pausedReason}</Badge> : <span className="text-ink/45">{l.status ?? "ready"}</span>}
-                      {l.trips?.length ? <Badge tone="warn">{trippedIn(l.trips)}</Badge> : null}
+                      {l.pausedReason ? <Badge tone="warn">{l.pausedReason}</Badge> : <span className="text-ink/45">{l.status ?? "ready"}</span>}
                       {operator && <ResetCount l={l} />}
                     </div>
                   </td>
@@ -211,12 +182,6 @@ export function StageLimits() {
             </tbody>
           </table>
         </div>
-      )}
-      {/* Outside the scrolling table, so the reason and Resume fit a phone screen. */}
-      {q.data?.limits.some((l) => l.trips?.length) && (
-        <ul aria-label="Tripped breakers" className="flex flex-col gap-2 border-t border-line p-3">
-          {q.data.limits.flatMap((l) => (l.trips ?? []).map((t) => <TripLine key={t.key} t={t} stage={l.title} />))}
-        </ul>
       )}
     </Block>
   );

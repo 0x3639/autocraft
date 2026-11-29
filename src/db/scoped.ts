@@ -7,15 +7,14 @@
 //   `search_path=scoped,<app schema>`, so unqualified names find the views first, and its statements turn `main.x` into
 //   `<app schema>.x` (src/db/params.ts rewriteForPostgres).
 import { DROP_RETIRED, RETIRED_TABLES } from "./retired-names.ts";
-import type { Dialect } from "./index.ts";
 
 /** The schema of the Postgres views. */
 export const SCOPED_SCHEMA = "scoped";
 
 const TRACKED = "IN (SELECT name FROM main.tracked_repos)";
 
-/** Each shadowed table and the condition its view keeps rows by. */
-function views(d: Dialect): [string, string][] {
+/** Each shadowed table and the condition its view keeps rows by. The core's tables of an item follow the item's repo. */
+function views(): [string, string][] {
   const byRepo = (col: string): string => `${col} ${TRACKED}`;
   const all: [string, string][] = [
     ["repos", byRepo("name")],
@@ -23,17 +22,21 @@ function views(d: Dialect): [string, string][] {
     ["comments", byRepo("repo")],
     ["stages", byRepo("repo")],
     ["classifications", byRepo("repo")],
+    ["item_state", byRepo("repo")],
+    ["tasks", byRepo("repo")],
+    ["questions", byRepo("repo")],
+    ["item_events", byRepo("repo")],
     ["token_usage", `repo IS NULL OR ${byRepo("repo")}`],
   ];
   return all.filter(([t]) => !DROP_RETIRED || !RETIRED_TABLES.includes(t));
 }
 
 /** Every table name a scoped handle shadows with a view; writes to them go through `main.`. */
-export const SHADOWED_TABLES: readonly string[] = views("sqlite").map(([t]) => t);
+export const SHADOWED_TABLES: readonly string[] = views().map(([t]) => t);
 
 /** The TEMP views that scope a SQLite connection. They carry rowid explicitly because queries order by it. */
 export function sqliteScopeSql(): string {
-  return views("sqlite").map(([t, where]) => `CREATE TEMP VIEW IF NOT EXISTS ${t} AS SELECT rowid AS rowid, * FROM main.${t} WHERE ${where};`).join("\n");
+  return views().map(([t, where]) => `CREATE TEMP VIEW IF NOT EXISTS ${t} AS SELECT rowid AS rowid, * FROM main.${t} WHERE ${where};`).join("\n");
 }
 
 /** A schema name that needs no quoting: it goes into a connection's startup options and into statement text. */
@@ -48,7 +51,7 @@ export function plainSchema(name: string): string {
  */
 export function pgScopeViews(schema: string): { view: string; sql: string }[] {
   const app = plainSchema(schema);
-  return views("postgres").map(([t, where]) => ({
+  return views().map(([t, where]) => ({
     view: `${SCOPED_SCHEMA}.${t}`,
     sql: `CREATE OR REPLACE VIEW ${SCOPED_SCHEMA}.${t} AS SELECT * FROM ${app}.${t} WHERE ${where.replaceAll("main.", `${app}.`)}`,
   }));

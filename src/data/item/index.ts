@@ -151,7 +151,7 @@ export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
 export async function ensureItemRow(db: Db, item: ItemKey, kind: ItemRow["kind"], at: string): Promise<ItemRow> {
   const q = queryDb(db);
   await db.write(async () => {
-    await q.run(q.k.insertInto("item_state").values({ repo: item.repo, number: item.number, kind, state: "idle", updated_at: at }).onConflict((oc) => oc.doNothing()));
+    await q.run(q.k.insertInto("main.item_state").values({ repo: item.repo, number: item.number, kind, state: "idle", updated_at: at }).onConflict((oc) => oc.doNothing()));
   });
   return (await loadItemRow(db, item)) as ItemRow;
 }
@@ -162,7 +162,7 @@ export async function ensureItemRows(db: Db, items: readonly { item: ItemKey; ki
   let inserted = 0;
   await db.write(async () => {
     for (const part of kx.chunks(items, 500)) {
-      const r = await q.run(q.k.insertInto("item_state")
+      const r = await q.run(q.k.insertInto("main.item_state")
         .values(part.map((p) => ({ repo: p.item.repo, number: p.item.number, kind: p.kind, state: "idle", updated_at: at })))
         .onConflict((oc) => oc.doNothing()));
       inserted += r.changes;
@@ -175,7 +175,7 @@ export async function ensureItemRows(db: Db, items: readonly { item: ItemKey; ki
 export async function writeItemRow(db: Db, row: ItemRow, version: number): Promise<boolean> {
   const q = queryDb(db);
   return db.write(async () => {
-    const r = await q.run(q.k.updateTable("item_state").set({ ...stateCols(row), version: version + 1 })
+    const r = await q.run(q.k.updateTable("main.item_state").set({ ...stateCols(row), version: version + 1 })
       .where("repo", "=", row.item.repo).where("number", "=", row.item.number).where("version", "=", version));
     return r.changes === 1;
   });
@@ -355,7 +355,7 @@ export async function loadQuestion(db: Db, id: number): Promise<Question | null>
 export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" | "answer" | "withdrawn">): Promise<Question> {
   const q = queryDb(db);
   return db.write(async () => {
-    const r = await q.get(q.k.insertInto("questions").values({
+    const r = await q.get(q.k.insertInto("main.questions").values({
       repo: q0.item.repo, number: q0.item.number, kind: q0.kind, text: q0.text, recommendation: json(q0.recommendation), options: json(q0.options),
       cause: json(q0.cause), task_id: q0.taskId, asked_at: q0.askedAt, inbox: json(q0.inbox), state: "open",
     }).returning("id"));
@@ -366,14 +366,14 @@ export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" |
 /** Marks an open question answered; false when it was not open. */
 export async function answerQuestion(db: Db, id: number, who: By, text: string, commands: Command[]): Promise<boolean> {
   const q = queryDb(db);
-  return db.write(async () => (await q.run(q.k.updateTable("questions").set({
+  return db.write(async () => (await q.run(q.k.updateTable("main.questions").set({
     state: "answered", answered_by: who.login, answered_at: who.at, answered_via: who.via, answer_text: text, answer_commands: json(commands),
   }).where("id", "=", id).where("state", "=", "open"))).changes === 1);
 }
 
 export async function withdrawQuestion(db: Db, id: number, why: string, at: string): Promise<boolean> {
   const q = queryDb(db);
-  return db.write(async () => (await q.run(q.k.updateTable("questions").set({ state: "withdrawn", withdrawn_at: at, withdrawn_why: why })
+  return db.write(async () => (await q.run(q.k.updateTable("main.questions").set({ state: "withdrawn", withdrawn_at: at, withdrawn_why: why })
     .where("id", "=", id).where("state", "=", "open"))).changes === 1);
 }
 
@@ -414,7 +414,7 @@ const EVENT_COLS = kx.cols("item_events");
 export async function insertEventLine(db: Db, line: Omit<EventLine, "id">, eventKey: string | null): Promise<number | null> {
   const q = queryDb(db);
   return db.write(async () => {
-    const r = await q.get(q.k.insertInto("item_events").values({
+    const r = await q.get(q.k.insertInto("main.item_events").values({
       repo: line.item.repo, number: line.item.number, at: line.at, kind: line.kind, event_key: eventKey, actor: line.actor, via: line.via,
       data: jsonOrNull(line.data), state_before: line.before, state_after: line.after, line: line.line,
     }).onConflict((oc) => oc.doNothing()).returning("id"));

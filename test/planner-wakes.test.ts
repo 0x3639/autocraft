@@ -9,8 +9,7 @@ import { addAudit } from "../src/data/control/index.ts";
 import { finishRuns, openRun } from "../src/data/inference/index.ts";
 import { releaseHeld } from "../src/data/intake/index.ts";
 import { releaseLeases, takeLeases } from "../src/data/jobs/index.ts";
-import { noteMergeable } from "../src/data/merge/index.ts";
-import { bindAuthorIds, finishSyncRun, markGateFailures, saveAuthorPermissions, saveGates, saveSyncState, startSyncRun } from "../src/data/mirror/index.ts";
+import { bindAuthorIds, finishSyncRun, saveAuthorPermissions, saveSyncState, startSyncRun } from "../src/data/mirror/index.ts";
 import { markHelperIdle } from "../src/data/runners/index.ts";
 import { addFindings, moveFindings } from "../src/data/security/index.ts";
 import { saveEmbeddings, markJevFailed } from "../src/data/triage/index.ts";
@@ -56,7 +55,6 @@ const wakes = async (db: Db, write: () => Promise<unknown>): Promise<boolean> =>
 describe("a write to one planner input alone", async () => {
   const db = await scratch();
   after(() => db.close());
-  const gate = (o: { blocked: number; by?: string; at: string }) => saveGates(db, [{ repo: "app", number: 1, blocked: o.blocked, by_login: o.by ?? "", read_at: o.at }]);
   const perm = (permission: string, checkedAt: string) => savePermissions(db, [{ login: "mia", repo: "app", permission, checkedAt }]);
   const author = (permission: string | null) => saveAuthorPermissions(db, [{ login: "ann", repo: "app", permission, at: new Date().toISOString(), authorId: 7 }]);
   const embed = (hash: string) => saveEmbeddings(db, [{ repo: "app", number: 1, model: "m", hash, vec: new Uint8Array(4) }]);
@@ -77,10 +75,6 @@ describe("a write to one planner input alone", async () => {
     ["a failed read of an author's permission", () => author(null), false],
     ["an author's permission", () => author("write"), true],
     ["the same permission again", () => author("write"), false],
-    ["a failed gate read", () => markGateFailures(db, ["app#1"]), false],
-    ["a first gate read", () => gate({ blocked: 1, by: "mia", at: ago(60_000) }), true],
-    ["the gate read again", () => gate({ blocked: 1, by: "mia", at: ago(50_000) }), false],
-    ["the gate lifted", () => gate({ blocked: 0, at: ago(40_000) }), true],
     ["a vector", () => embed("1"), true],
     ["a failed classify request", () => markJevFailed(db, [{ repo: "app", number: 1, hash: "1" }] as never), true],
     ["the same request failed again", () => markJevFailed(db, [{ repo: "app", number: 1, hash: "1" }] as never), false],
@@ -88,9 +82,6 @@ describe("a write to one planner input alone", async () => {
     ["a finding without a pull request settled", () => moveFindings(db, [{ repo: "app", number: 1, action: "dismiss", by: OPERATOR, reason: null }]), false],
     ["a finding with one", () => addFindings(db, "app", [finding(2, 2)]), true],
     ["a finding with one settled", () => moveFindings(db, [{ repo: "app", number: 2, action: "dismiss", by: OPERATOR, reason: null }]), true],
-    ["a PR moved, so its gate read is old", () => db.run(db.k.updateTable("items").set({ updated_at: ago(30_000) }).where("number", "=", 1)), true],
-    ["the gate read since, with the same answer", () => gate({ blocked: 0, at: ago(20_000) }), true],
-    ["and once more", () => gate({ blocked: 0, at: ago(10_000) }), false],
   ] as [string, () => Promise<unknown>, boolean][]) {
     test(`${what} ${due ? "makes the planner due" : "does not"}`, async () => {
       const before = await db.seqs();
@@ -218,7 +209,6 @@ describe("an idle system's bookkeeping does not make the planner due", async () 
       const id = await openRun(db, { jobId: null, step: "opus-review", stage: 8, promptId: "p", promptVersion: 1, provider: "claude", model: "opus", items: [{ repo: "app", number: 1 }], prompt: "x" } as never, (x) => x);
       await finishRuns(db, [{ id, state: "done", output: "x" }] as never, (x) => x);
       await addAudit(db, [{ login: "pipeline", action: "comment", target: "app#1" }]);
-      await noteMergeable(db, [{ repo: "app", number: 1, head_oid: "h", state: "OPEN", overall: "success", mergeable: "UNKNOWN" }] as never, T, new Set(["app#1@h"]));
     }), false);
   });
 });
