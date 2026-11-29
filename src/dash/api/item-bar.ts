@@ -2,18 +2,35 @@
 // pipeline stages as a stepper. Everything is read from rows the item already has (jobs, model calls, fix-ups, reviews, decisions,
 // pre-approvals); no step is shown that no row backs, except the core stages still ahead of an open item.
 import type { ItemBar, ItemBarStep, ItemKind, ItemState, ItemStatus } from "../../../web/src/api/types.ts";
-import { stagesInOrder, stageOfStep, type StageId } from "../../stages/registry.ts";
+import { stageOfStep as registryStageOf } from "../../stages/registry.ts";
 import { clip, stepTitle, type Ctx } from "./trace.ts";
 import type { ItemPageFacts } from "../../data/views/item-page.ts";
 import { COMMENT_UNSENT_DELAYS_MS } from "../../core/rules.ts";
 
-/** A step as people read it: its stage's short name ("Fix-up"), else its title. */
-const nameOf = (step: string): string => stageOfStep(step)?.title ?? stepTitle(step);
+/** The stages of an item's path, in order, with the job steps whose rows show the item went through them. The runner's registry
+ * holds only the support steps that still run; an item's history keeps the rows of the steps it ran through. */
+const PATH = [
+  { id: "dupes", title: "Duplicates", steps: ["dupes", "dupes-compare"] },
+  { id: "classify", title: "Classify", steps: ["classify-new", "classify-all", "referee", "areas-propose", "areas-suggest", "areas-rescan"] },
+  { id: "priority", title: "Priority", steps: ["prioritize", "rank"] },
+  { id: "decide", title: "Conversations", steps: ["conversation", "conversation-maintainer"] },
+  { id: "review", title: "Review", steps: ["opus-review", "review-carry", "checks", "review-post", "issue-review", "issue-review-post"] },
+  { id: "fix", title: "Implement", steps: ["implement", "workspace-try"] },
+  { id: "fixup", title: "Fix-up", steps: ["fixup", "cifix", "cifix-rerun", "main-fix"] },
+  { id: "verify", title: "Verify", steps: ["verify", "verify-collect", "pr-build"] },
+  { id: "merge", title: "Merge queue", steps: ["merge", "premerge", "premerge-followups", "ci-approve", "unassign", "pr-status"] },
+  { id: "act", title: "Act", steps: ["act"] },
+  { id: "postmerge", title: "Post-merge review", steps: ["postmerge", "postmerge-file"] },
+] as const;
+export type StageId = (typeof PATH)[number]["id"];
+const stageOfStep = (step: string): (typeof PATH)[number] | undefined => PATH.find((s) => (s.steps as readonly string[]).includes(step));
+
+/** A step as people read it: its stage's short name ("Fix-up"), else the registry stage's, else its title. */
+const nameOf = (step: string): string => stageOfStep(step)?.title ?? registryStageOf(step)?.title ?? stepTitle(step);
 
 /** core: shown while it is still ahead of an open item. seen: shown only once the item has been through it. */
 type Role = "core" | "seen" | null;
 const ROLE: Record<StageId, { pr: Role; issue: Role }> = {
-  synced: { pr: null, issue: null }, labels: { pr: null, issue: null },
   dupes: { pr: "seen", issue: "seen" }, classify: { pr: "seen", issue: "seen" }, priority: { pr: "seen", issue: "seen" }, decide: { pr: "seen", issue: "seen" },
   review: { pr: "core", issue: null }, fix: { pr: null, issue: "seen" }, fixup: { pr: "seen", issue: null }, verify: { pr: "core", issue: null },
   merge: { pr: "core", issue: null }, act: { pr: null, issue: "seen" }, postmerge: { pr: "core", issue: null },
@@ -52,7 +69,7 @@ export function deriveSteps(i: {
     const had = latest.get(e.stage);
     if (!had || e.at >= had.at) latest.set(e.stage, e);
   }
-  const roles = stagesInOrder().flatMap((s) => { const r = ROLE[s.id][i.kind === "pr" ? "pr" : "issue"]; return r ? [{ s, r }] : []; });
+  const roles = PATH.flatMap((s) => { const r = ROLE[s.id][i.kind === "pr" ? "pr" : "issue"]; return r ? [{ s, r }] : []; });
   const state = (id: StageId): ItemBarStep["state"] => (id === i.current && !(!i.running && latest.get(id)?.state === "failed") ? "current" : latest.get(id)?.state ?? "next");
   const last = roles.reduce((m, { s }, idx) => (state(s.id) !== "next" ? idx : m), -1);
   const out: ItemBarStep[] = [];
