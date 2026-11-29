@@ -8,9 +8,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { askClaude, promptVersion } from "../src/classify/run.ts";
 import { ensurePrompts } from "../src/data/prompts/index.ts";
-import { CLAUDE_PROMPTS, GUIDANCE_PROMPTS, JEV_PROMPTS, codeBody, withoutRepoDir, type ClaudePromptId, type JevPromptId } from "../src/prompts/index.ts";
+import { CLAUDE_PROMPTS, GUIDANCE_PROMPTS, JEV_PROMPTS, codeBody, type ClaudePromptId, type JevPromptId } from "../src/prompts/index.ts";
 import { stripLocks } from "../src/prompts/locks.ts";
-import { SAMPLE_FIXUP_PRS } from "../src/prompts/samples.ts";
+import { SAMPLE_ITEMS } from "../src/prompts/samples.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -29,19 +29,19 @@ const codeVersion = (id: ClaudePromptId | JevPromptId): string =>
 test("an active edit reaches the Task Runner; versions and the system prompt follow", async () => {
   // Before any revision is read, every prompt runs its code default; a guidance prompt's version leaves its guidance line out.
   assert.deepEqual(GUIDANCE_PROMPTS.filter((id) => promptVersion(id) !== codeVersion(id)), []);
-  const code = codeBody("fixup.patch");
+  const code = codeBody("classify.haiku");
   const edited = `Read the tests the change touches before anything else.\n\n${code}`;
-  const row = { scope: "base", at: "2026-11-28T00:00:00Z", default_hash: codeVersion("fixup.patch"), follows: 0, from_rev: null };
+  const row = { scope: "base", at: "2026-11-28T00:00:00Z", default_hash: codeVersion("classify.haiku"), follows: 0, from_rev: null };
   await db.run(db.k.insertInto("prompt_revisions").values([
-    { ...row, prompt_id: "fixup.patch", rev: 1, kind: "release", body: code, version: codeVersion("fixup.patch"), follows: 1, active: 0, author: "release", note: "the release default" },
-    { ...row, prompt_id: "fixup.patch", rev: 2, kind: "edit", body: edited, version: hash(stripLocks(edited).replace("{{repo_guidance}}\n", "")), active: 1, author: "maintainer", note: "tests first" },
+    { ...row, prompt_id: "classify.haiku", rev: 1, kind: "release", body: code, version: codeVersion("classify.haiku"), follows: 1, active: 0, author: "release", note: "the release default" },
+    { ...row, prompt_id: "classify.haiku", rev: 2, kind: "edit", body: edited, version: hash(stripLocks(edited).replace("{{repo_guidance}}\n", "")), active: 1, author: "maintainer", note: "tests first" },
   ]));
 
   const runner = await fakeTaskRunner(db, () => "{}");
-  const pr = (repo: string) => withoutRepoDir(SAMPLE_FIXUP_PRS).map((p) => ({ ...p, ref: `${repo}#${p.ref.split("#")[1]}` }));
+  const pr = (repo: string) => SAMPLE_ITEMS.map((p) => ({ ...p, repo }));
   try {
-    await askClaude("fixup.patch", "sonnet", pr("alpha"), db);
-    await askClaude("fixup.patch", "sonnet", pr("beta"), db);
+    await askClaude("classify.haiku", "sonnet", pr("alpha"), db);
+    await askClaude("classify.haiku", "sonnet", pr("beta"), db);
   } finally {
     await runner.stop();
   }
@@ -52,11 +52,11 @@ test("an active edit reaches the Task Runner; versions and the system prompt fol
 
   const recorded = (await db.all(db.k.selectFrom("remote_calls").select(["id", "prompt_version"]).orderBy("id"))).map((r) => r.prompt_version);
   const editedVersion = hash(stripLocks(edited).replace("{{repo_guidance}}\n", ""));
-  assert.notEqual(editedVersion, codeVersion("fixup.patch"));
+  assert.notEqual(editedVersion, codeVersion("classify.haiku"));
   assert.deepEqual(recorded, [editedVersion, editedVersion], "the calls record the edit's version");
 
   // Every other prompt not edited keeps the version of its code text.
   await ensurePrompts(db);
-  const ids = [...Object.keys(CLAUDE_PROMPTS), ...Object.keys(JEV_PROMPTS)].filter((id) => id !== "fixup.patch") as (ClaudePromptId | JevPromptId)[];
+  const ids = [...Object.keys(CLAUDE_PROMPTS), ...Object.keys(JEV_PROMPTS)].filter((id) => id !== "classify.haiku") as (ClaudePromptId | JevPromptId)[];
   assert.deepEqual(ids.filter((id) => promptVersion(id) !== codeVersion(id)), []);
 });

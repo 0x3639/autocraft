@@ -1200,13 +1200,6 @@ async function sync(args: string[]): Promise<void> {
       if (chores) await chore("releases", async () => void await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)), stuck);
       // GitHub App installations on accounts that are not allowed owners.
       if (chores) await chore("github app: sweep", async () => void await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db), stuck);
-      // Findings whose fix is landing: a merged pull request, or a fix that reached the default branch through an advisory.
-      if (chores) {
-        await chore("security", async () => {
-          const { exec, fixupDir } = await import("./github/git.ts");
-          await (await import("./security/land.ts")).pollLandingIfDue(db, { exec, root: fixupDir(), log: (l) => console.log(l) });
-        }, stuck, async () => `at ${(await import("./security/land.ts")).landingStage()}`);
-      }
     } catch (e) {
       await finishSyncRun(db, row, { endedAt: iso(new Date()), error: String((e as Error)?.message ?? e).slice(0, 300) });
       throw e;

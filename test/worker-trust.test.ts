@@ -9,8 +9,6 @@ import { setFeature } from "../src/build/features.ts";
 import { rustPlan } from "../src/worker/rust.ts";
 import { resolveI18nRev } from "../src/worker/gate.ts";
 import { crateFilesOf } from "../src/worker/cache.ts";
-import { editable } from "../src/legacy/fixup/patch.ts";
-import { buildScripts } from "../src/task/protected.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 
@@ -53,7 +51,4 @@ test("the i18n commit comes from the base commit, symlinked cache directories ar
   symlinkSync(join(root, "real"), join(root, "home", "registry"));
   assert.deepEqual(crateFilesOf(join(root, "home")), []);
 
-  const scripts = buildScripts(["Cargo.toml", "c/Cargo.toml"], (f) => f === "Cargo.toml" ? '[package]\nname = "a"\nbuild = "gen.rs"\n' : '[package]\nname = "b"\nbuild = false\n');
-  assert.equal(editable("gen.rs", scripts), false);
-  assert.equal(editable("c/build.rs", scripts), true);
 });

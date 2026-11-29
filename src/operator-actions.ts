@@ -2,8 +2,7 @@
 // again after a single-PR batch failed. Each changes
 // only local tables (the pipeline then picks the item up as usual) and is audited; none writes to GitHub.
 import { loadPrMirror } from "./data/mirror/index.ts";
-import { loadFailedBatches, loadVerifications, markVerificationsStale, supersedeFailedBatch, verificationOf } from "./data/merge/index.ts";
-import { addAudit } from "./data/control/index.ts";
+import { loadFailedBatches, loadVerifications, supersedeFailedBatch } from "./data/merge/index.ts";
 import { headOf } from "./core/rules.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
@@ -36,10 +35,6 @@ async function openItem(db: Db, repo: string, n: number): Promise<Item> {
 }
 
 const isFailedVerify = (v: { state: string } | undefined): boolean => v?.state === "failed" || v?.state === "error";
-const failedVerify = async (db: Db, repo: string, n: number, head: string | null) => {
-  const v = head ? await verificationOf(db, repo, n, head) : undefined;
-  return v && isFailedVerify(v) ? { state: v.state, summary: v.summary } : undefined;
-};
 /** The legacy fix step's stopped attempt; the fix step is retired, so there is none. */
 export const stoppedFix = async (_db: Db, _repo: string, _n: number): Promise<{ state: string; round: number; retries: number; push_tries: number; reason: string | null; summary: string | null } | null> => null;
 
@@ -51,18 +46,6 @@ export async function actionsOf(db: Db, repo: string, n: number): Promise<ItemAc
   if (!r || r.state !== "OPEN" || r.kind !== "pr" || !r.head) return { verifyAgain: false, batchAgain: false };
   const at = `${repo}#${n}@${r.head}`;
   return { verifyAgain: isFailedVerify(verifications.get(at)), batchAgain: batches.has(at) };
-}
-
-/** Marks the failed or errored verification of the current head stale so Verify plans it again. */
-export async function verifyAgain(db: Db, by: string, repo: string, n: number): Promise<void> {
-  const it = await openItem(db, repo, n);
-  if (it.kind !== "pr") throw new ActionError(409, `${repo}#${n} is not a pull request`);
-  const v = await failedVerify(db, repo, n, it.head);
-  if (!v) throw new ActionError(409, `${repo}#${n} has no failed or errored verification at its current head`);
-  await db.write(async () => {
-    await markVerificationsStale(db, [`${repo}#${n}@${it.head!}`], by);
-    await addAudit(db, [{ login: by, action: "verify-again", target: `${repo}#${n}`, details: { head: it.head, was: v.state, summary: v.summary } }]);
-  });
 }
 
 /** Marks the failed batch that holds the PR's current head superseded, keeping its summary, so the merge queue considers the PR again. */

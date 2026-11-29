@@ -14,7 +14,6 @@ import { envVar } from "./env.ts";
 import { isLockTimeout } from "./db/errors.ts";
 import { newDbSeed } from "./db/role.ts";
 import { NO_CI_SAMPLE, noCiFrom } from "./merge/no-ci.ts";
-import { fixupEditable } from "./legacy/fixup/patch.ts";
 import { MENTION_KEY, SLUGS_KEY, namesOf, parseSlugs } from "./github/slugs.ts";
 import { SIM_THRESHOLD } from "./dupes/scan.ts";
 import { splitStageTripsSqlite } from "./db/trip-split.ts";
@@ -31,10 +30,8 @@ import { workflowsRefusalsSqlite } from "./db/workflows-refusals.ts";
 import { unsureRereviewSqlite } from "./db/unsure-rereview.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
-import { holdsToItemsSqlite } from "./db/holds-to-items.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
-import { chatBackfillSqlite } from "./db/chat-backfill.ts";
 import { ACTIVE_LEG_INDEX, ACTIVE_LEG_STATES, builtAfterCopy, copyStateSqlite, oneActiveLegSqlite } from "./db/state-copy.ts";
 
 export const DEFAULT_DB = join(homedir(), ".local/share/autocraft/mirror.db");
@@ -626,10 +623,8 @@ function backfill(db: DatabaseSync): void {
   splitRunnerTokens(db);
   retireFixAttemptsSqlite(db);
   featuresRepoOnlySqlite(db);
-  holdsToItemsSqlite(db);
   backfillRefusalsSqlite(db);
   backfillRunTokensSqlite(db);
-  chatBackfillSqlite(db);
   pingsSettledSqlite(db);
   fixupDiffHeldSqlite(db);
   sonarOptionalSqlite(db);
@@ -814,15 +809,6 @@ function migrateValues(db: DatabaseSync): void {
   if (db.prepare(`SELECT 1 FROM main.dupe_carries WHERE ${OLD_CARRY_SIZE} LIMIT 1`).get()) db.exec(`UPDATE main.dupe_carries SET state = 'queued', outcome = 'retried: ' || outcome WHERE ${OLD_CARRY_SIZE}`);
   const OLD_CIFIX_SIZE = "state = 'failed' AND reason = 'the files the failure names are over the size limit'";
   if (db.prepare(`SELECT 1 FROM main.ci_fixes WHERE ${OLD_CIFIX_SIZE} LIMIT 1`).get()) db.exec(`UPDATE main.ci_fixes SET state = 'superseded' WHERE ${OLD_CIFIX_SIZE}`);
-  // Fix-ups held because they name files a fix-up may not edit are tried again when every named file is editable under the current rule
-  // (Markdown is). Carry-overs skip that check, so they have no such hold. Rows naming build scripts or TOML files stay held.
-  const NOT_EDITABLE = "state = 'too-large' AND reason = 'the fixes name files a fix-up may not edit'";
-  const held = db.prepare(`SELECT rowid AS id, files FROM main.fixups WHERE ${NOT_EDITABLE}`).all() as { id: number; files: string | null }[];
-  for (const h of held) {
-    let files: unknown;
-    try { files = JSON.parse(h.files ?? "[]"); } catch { continue; }
-    if (Array.isArray(files) && files.length && files.every((f) => typeof f === "string" && fixupEditable(f))) db.prepare("UPDATE main.fixups SET state = 'superseded' WHERE rowid = ?").run(h.id);
-  }
   // Every tracked repo starts with SonarCloud's checks as optional, once: an operator's later removal stays.
   if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'optional_checks_seeded'").get()) {
     const put = db.prepare("INSERT OR IGNORE INTO main.settings (key, value) VALUES (?, ?)");
