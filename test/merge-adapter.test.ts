@@ -213,3 +213,24 @@ test("a PR whose batch failed with it alone never merges directly on its own old
   const n = next(f!);
   assert.ok(n.type === "merge" && n.mode === "batch", `the batch that failed it tested it on a newer default branch than its own CI: ${JSON.stringify(n)}`);
 });
+
+test("in a repo with no CI a batch PR without checks lands only once AutoCraft's build and test of its tip passed", async () => {
+  const w = await setup([2, 3]);
+  const deps = { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps({ cars: { ci: "none" } }), log: () => {} };
+  // No PR of the repo ever reported a check.
+  for (const n of [2, 3]) w.gh.live(n, { ci: "none" });
+  await w.db.prepare("UPDATE pr_checks SET overall = 'none', checks = '[]' WHERE repo = 'app'").run();
+  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  const car = await openCar(w);
+  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  const merged = () => w.gh.writesOf("merge").map((m) => m.number);
+  assert.ok(!merged().includes(car.pr_number), "its members' own builds never ran on the combined tree: it does not land");
+  const { task_id } = (await w.rows("SELECT task_id FROM merge_batches WHERE state = 'open'"))[0] as { task_id: number };
+  const task = (await w.rows("SELECT head_sha, plan FROM build_tasks WHERE id = ?", task_id))[0] as { head_sha: string; plan: string };
+  assert.equal(task.head_sha, car.commit_sha, "the build runs on the batch tip");
+
+  const results = (JSON.parse(task.plan) as { name: string }[]).map((st) => ({ step: st.name, exitCode: 0, timedOut: false, durationMs: 1 }));
+  await w.db.prepare("UPDATE build_tasks SET state = 'done', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), T1, task_id);
+  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  assert.ok(merged().includes(car.pr_number), "it lands once that build passed");
+});

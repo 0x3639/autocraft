@@ -25,7 +25,7 @@ export const CHECK = "gate / test";
 
 /** What reached GitHub. `head` is the head the write was for, where the write names one. */
 export type Write = { kind: "merge" | "assign" | "comment" | "close" | "pr" | "push"; number: number; head?: string; detail?: string };
-type Live = { head: string; state: string; draft?: boolean; mergeable: string; /** GitHub's merge state status, when the test sets one. */ mergeState?: string; ci: string; authors: string[]; assignees: string[] };
+type Live = { head: string; state: string; draft?: boolean; mergeable: string; /** GitHub's merge state status, when the test sets one. */ mergeState?: string; /** "none": no check reports at the head. */ ci: string; authors: string[]; assignees: string[] };
 
 /**
  * Runs `passes` in turn, up to `most` rounds, until each has run and written nothing since the last write: a pass reads the
@@ -98,7 +98,7 @@ export async function world() {
         const done = l.ci !== "pending";
         return [`pr${x}`, {
           number: x, state: l.state, isDraft: l.draft ?? false, headRefOid: l.head, mergeable: l.mergeable, mergeStateStatus: l.mergeState ?? null, maintainerCanModify: true,
-          commits: { nodes: [{ commit: { oid: l.head, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: CHECK, status: done ? "COMPLETED" : "IN_PROGRESS", conclusion: done ? l.ci.toUpperCase() : null }] } } } }] },
+          commits: { nodes: [{ commit: { oid: l.head, statusCheckRollup: { contexts: { nodes: l.ci === "none" ? [] : [{ __typename: "CheckRun", name: CHECK, status: done ? "COMPLETED" : "IN_PROGRESS", conclusion: done ? l.ci.toUpperCase() : null }] } } } }] },
         }];
       })) };
     },

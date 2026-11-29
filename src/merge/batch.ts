@@ -1,7 +1,8 @@
 // Integration batches: lands together the PRs a merge source (src/merge/source.ts) offers to batches. A batch is built from the
 // default branch by merging each PR head with a merge commit (so GitHub marks every contributor PR merged when
 // the batch lands), pushed to the pipeline account's fork (the repo itself under the app identity), opened as a PR at once and merged through the merge
-// command once upstream CI on the batch PR is green. Upstream CI is the only check of the combined tree.
+// command once upstream CI on the batch PR is green. Upstream CI is the only check of the combined tree; in a repo with no CI it is
+// AutoCraft's build and test of the batch tip (tipBuild).
 //
 // One run advances every batch of the repo in flight, bottom car first, then extends the repo's merge train: up to its depth (1 to 4,
 // default 1: one batch at a time) cars are in flight, the first built on the default branch and each next one on the tip of the car
@@ -48,6 +49,7 @@ import { headFailures } from "../mainci/no-new.ts";
 import type { FailingTest } from "../item/contract.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { repoHasNoCi } from "./no-ci.ts";
+import { hasKnownBuild } from "../task/build-check.ts";
 import type { BatchCand, MemberInfo, MergeSource } from "./source.ts";
 import { envVar } from "../env.ts";
 import { jobItem } from "../runner/job-items.ts";
@@ -75,6 +77,8 @@ const SWEEP_MS = 24 * 3600_000;
 /** Batches in flight per repo at most; a split or a trace starts no more. */
 const MAX_ACTIVE = 8;
 const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
+/** Summary of a batch in a repo with no CI while AutoCraft's build and test of its tip, its only check, has not passed. */
+export const TIP_BUILD_NOTE = "the repo has no CI: AutoCraft builds and tests the batch tip before it lands";
 /** Summary of a green car that waits for the cars below it to land. */
 export const CAR_BELOW_NOTE = "waits for the car below to land";
 /** Train notes: the default branch requires branches to be up to date before merging, so the train runs one car at a time. */
@@ -987,8 +991,9 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     // While main is red, failures that are all main's at the train's root or at its current head (by test) let the batch PR merge.
     const read = await ciNow(db, repo, ch, rootOf(b), targets);
     const { unread } = read;
-    // A repo with no CI reports no check on the batch PR either: its members' heads passed AutoCraft's build and test (design Q5).
-    const ci = read.ci === "none" && await repoHasNoCi(db, repo) ? "success" : read.ci;
+    let ci = read.ci;
+    // A repo with no CI reports no check on the batch PR either: AutoCraft's build and test of its tip is the check (design Q5).
+    const noCiTip = ci === "none" && await repoHasNoCi(db, repo);
     if (unread) { log(`  ${b.branch}: a failing check's log is not read yet; waits`); s.waiting.push(b.branch); return; }
     if (ci === "failure") return red(b, members, ch.checks.filter((c) => c.state === "failure").map((c) => c.name));
     if (ch.mergeable === "CONFLICTING") return supersede(b, members, `the batch PR conflicts with ${branch}`);
@@ -1000,6 +1005,12 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     if (ch.merge_state === "BEHIND" && (b.below_id ?? null) === null) return behindBatch(b, members);
     const today = Math.min(await dayLeft(), await mergeDayLeft(db, d.now()));
     if (members.length > today) { log(`  ${b.branch}: ${members.length} PRs exceed the ${Math.max(today, 0)} left of the daily limit; waits`); s.waiting.push(b.branch); return; }
+    let buildNote: string | null = null;
+    if (noCiTip) {
+      const built = await tipBuild(b, members);
+      if (!built) return;
+      ({ ci, note: buildNote } = built);
+    }
     // CI still running (neither red nor green): the PRs that became eligible since it started may join, once.
     if (ci !== "success" && await topUp(b)) return;
     if (ci !== "success" || ch.mergeable !== "MERGEABLE") {
@@ -1013,7 +1024,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       }
       // A car the default branch outran MOVED_REBUILDS times in a row says that the repo's direct merges wait for it (directHold).
       const outrun = !await belowOf(b) && await rebuildsInRow(db, b, MOVED_REBUILT) >= MOVED_REBUILDS;
-      const note = waiting && (waiting.runs.length || waiting.reread) ? RUNS_WAIT_NOTE : outrun ? MOVED_HOLD_NOTE : null;
+      const note = waiting && (waiting.runs.length || waiting.reread) ? RUNS_WAIT_NOTE : outrun ? MOVED_HOLD_NOTE : buildNote;
       if ((b.summary ?? null) !== note) await updateBatch(db, b.id, at(), { summary: note });
       s.waiting.push(b.branch);
       return;
@@ -1139,34 +1150,85 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       await updateBatch(db, b.id, at(), { build_state: "passed" });
       return open();
     }
-    if (out.kind === "fail") {
-      // A red tree of a car with a car below in flight is worked out once it is the bottom car, as a red batch PR is.
-      if (await belowOf(b)) {
-        const note = `the combined tree failed at ${out.step}; ${CAR_BELOW_NOTE}`;
-        if (b.summary !== note) await updateBatch(db, b.id, at(), { summary: note });
-        s.waiting.push(b.branch);
-        return;
-      }
-      // One rerun of a failed test step tells a flake from a red tree.
-      if (out.step === "test" && tries < 2) {
-        await updateBatch(db, b.id, at(), { task_id: await cloneTask(db, task.id), build_tries: tries + 1 });
-        log(`  ${b.branch}: the test step failed; queued the build again to rule out a flake`);
-        s.waiting.push(b.branch);
-        return;
-      }
-      await updateBatch(db, b.id, at(), { build_state: "failed" });
-      const text = scrub(await failureTail(db, task.id, out.step));
-      const traced = await traceOf(b, members, text);
-      if (traced) return drop(await getBatch(db, b.id), members, traced, `the combined tree failed at ${out.step}`);
-      const tail = oneLine(text, 150);
-      return fail(await getBatch(db, b.id), `the combined tree failed at ${out.step}${tail ? `: ${tail}` : ""}`);
-    }
+    if (out.kind === "fail") return redTree(b, members, task.id, out.step);
     // A build-environment error says nothing about the PRs: try again with growing waits, then open the PR anyway; never split or hold.
     if (tries >= MAX_BUILD_TRIES) return open(`${out.reason} (${tries} tries)`);
     if (d.now().getTime() - Date.parse(b.updated_at) < retryDelayMs(tries - 1)) { s.waiting.push(b.branch); return; }
     await updateBatch(db, b.id, at(), { task_id: await cloneTask(db, task.id), build_tries: tries + 1 });
     log(`  ${b.branch}: ${out.reason}; queued the build again (try ${tries + 1})`);
     s.waiting.push(b.branch);
+  }
+
+  /**
+   * The combined tree of a batch failed at `step` in build task `taskId`, before its PR opened or as its tip's check: a car with a car
+   * below in flight waits until it is the bottom car, as a red batch PR does; a failed test step is run once more to tell a flake from
+   * a red tree; then a failure the log traces to some members tests those alone, and otherwise the batch fails (split, or alone).
+   */
+  async function redTree(b: BatchView, members: BatchMember[], taskId: number, step: string): Promise<void> {
+    const tries = b.build_tries ?? 0;
+    if (await belowOf(b)) {
+      const note = `the combined tree failed at ${step}; ${CAR_BELOW_NOTE}`;
+      if (b.summary !== note) await updateBatch(db, b.id, at(), { summary: note });
+      s.waiting.push(b.branch);
+      return;
+    }
+    if (step === "test" && tries < 2) {
+      await updateBatch(db, b.id, at(), { task_id: await cloneTask(db, taskId), build_tries: tries + 1 });
+      log(`  ${b.branch}: the test step failed; queued the build again to rule out a flake`);
+      s.waiting.push(b.branch);
+      return;
+    }
+    await updateBatch(db, b.id, at(), { build_state: "failed" });
+    const text = scrub(await failureTail(db, taskId, step));
+    const traced = await traceOf(b, members, text);
+    if (traced) return drop(await getBatch(db, b.id), members, traced, `the combined tree failed at ${step}`);
+    const tail = oneLine(text, 150);
+    return fail(await getBatch(db, b.id), `the combined tree failed at ${step}${tail ? `: ${tail}` : ""}`);
+  }
+
+  /**
+   * The check of an open batch PR in a repo with no CI (design Q5): AutoCraft's build and test of the batch tip, its members merged onto
+   * the default branch, which no member's own build covered. `success` once a build of that tree passed (before the PR opened, or of the
+   * tip since), or when the tip has no build AutoCraft runs (its members had no check either). `pending`, with the batch's note, while
+   * the build is queued or running, could not be queued yet, or waits to run again after a build-environment error: the batch never
+   * lands without it. Null once a red tree took the red-batch path (redTree).
+   */
+  async function tipBuild(b: BatchView, members: BatchMember[]): Promise<{ ci: "success" | "pending"; note: string | null } | null> {
+    if (b.build_state === "passed") return { ci: "success", note: null };
+    if (!await git.haveCar(b)) return { ci: "pending", note: `${TIP_BUILD_NOTE}: the tip ${short(b.commit_sha)} is not in AutoCraft's clone yet` };
+    if (!await hasKnownBuild(git, b.commit_sha)) return { ci: "success", note: null };
+    const tries = b.build_tries ?? 0;
+    const task = b.build_state === "pending" && b.task_id !== null ? await getTask(db, b.task_id) : null;
+    const queue = async (again: number | null): Promise<{ ci: "pending"; note: string }> => {
+      try {
+        const id = again !== null ? await cloneTask(db, again) : await createTask(db, {
+          step: "merge-batch", repo, headSha: b.commit_sha, baseSha: rootOf(b), requires: { os: "linux", toolchains: ["rust-stable"] },
+          plan: rustPlan({ cargoArgs: ["--workspace"] }), warm: { key: warmKeyOf(repo), role: "use" },
+        });
+        await updateBatch(db, b.id, at(), { task_id: id, build_state: "pending", build_tries: again !== null ? tries + 1 : 1 });
+        log(`  ${b.branch}: the repo has no CI; building and testing the batch tip in task #${id}`);
+        return { ci: "pending", note: `${TIP_BUILD_NOTE} in task #${id}` };
+      } catch (e) {
+        const why = oneLine(String((e as Error).message ?? e), 120);
+        log(`  ${b.branch}: the build of the batch tip could not be queued: ${why}; waits`);
+        return { ci: "pending", note: `${TIP_BUILD_NOTE}: it could not be queued yet (${why})` };
+      }
+    };
+    if (!task) return queue(null);
+    if (!TERMINAL.includes(task.state)) {
+      if (d.now().getTime() - Date.parse(task.queuedAt) <= BUILD_MAX_MS) return { ci: "pending", note: `${TIP_BUILD_NOTE} in task #${task.id}` };
+      await cancelBuild(db, b, ACTOR);
+      return queue(task.id);
+    }
+    const out = outcomeOf(task);
+    if (out.kind === "pass") {
+      await updateBatch(db, b.id, at(), { build_state: "passed" });
+      return { ci: "success", note: null };
+    }
+    if (out.kind === "fail") { await redTree(b, members, task.id, out.step); return null; }
+    // A build-environment error says nothing about the PRs: the build runs again with growing waits, however often.
+    if (d.now().getTime() - Date.parse(b.updated_at) < retryDelayMs(tries - 1)) return { ci: "pending", note: `${TIP_BUILD_NOTE}: ${oneLine(out.reason, 120)}; it runs again after a wait` };
+    return queue(task.id);
   }
 
   /**

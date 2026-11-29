@@ -46,7 +46,7 @@ async function pass(w: World, numbers: number[], stderr: string | null, over: Pa
   return events.filter((e): e is Extract<MergeEvent, { kind: "refused" }> => e.kind === "refused");
 }
 
-test("a rule only a person can satisfy asks; GitHub's own failure is tried again later; an unclear refusal asks only once it repeats", async () => {
+test("a rule only a person can satisfy asks; GitHub's own failure is tried again later; an unclear refusal never asks", async () => {
   const w = await setup([1, 2, 3]);
   const [person] = await pass(w, [1], "safe-merge: gh pr merge failed: At least 1 approving review is required by reviewers with write access.");
   assert.equal(person?.canClear, false, "a required review is a person's to clear");
@@ -60,7 +60,10 @@ test("a rule only a person can satisfy asks; GitHub's own failure is tried again
   const [unclear] = await pass(w, [3], "safe-merge: something new");
   assert.ok(unclear?.canClear && unclear.retryAt, "a reason that says nothing yet is tried again at a time");
   const [repeated] = await pass(w, [3], "safe-merge: something new");
-  assert.equal(repeated?.canClear, false, "the same refusal with CI and mergeability unchanged asks a person");
+  assert.ok(repeated?.canClear && repeated.retryAt && repeated.retryAt > unclear.retryAt!, "the same refusal again is tried again later, not taken for a person's rule");
+  await pass(w, [3], "safe-merge: something new");
+  const [past] = await pass(w, [3], "safe-merge: something new");
+  assert.ok(past?.canClear && past.retryAt === undefined, "past its series it waits on GitHub for any change to the PR, still no question");
 });
 
 test("a PR whose CI the default branch outran is refused as stale, and next() sends it to the next batch at once", async () => {
