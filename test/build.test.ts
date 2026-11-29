@@ -254,7 +254,6 @@ describe("dashboard API", () => {
     assert.equal((await v.send(`/api/tasks/${hiddenTask}`)).status, 404);
     assert.equal((await v.send(`/api/tasks/${openTask}`)).status, 200);
     assert.equal((await v.send("/api/tasks?repo=vault")).status, 404);
-    assert.deepEqual(await v.get("/api/build/summary"), { queued: 1, running: 0, slots: 0, free: 0, online: 0 });
     const o = await signedIn("boss");
     assert.deepEqual((await o.get<TaskPage>("/api/tasks")).tasks.map((t) => t.id), [hiddenTask, openTask]);
     assert.equal((await o.get<BuildTaskDetail>(`/api/tasks/${hiddenTask}`)).repo, "vault");

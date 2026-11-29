@@ -151,11 +151,11 @@ export const TOOLS = [
   },
   {
     name: "list_merge_queue",
-    description: "The merge queue as on the dashboard's Queue page (Merge tab): each PR with its state, how it came in and who added it, its weight, and why it does not merge yet; the next merges in order with what each waits for; the integration batches in flight; and pre-approved merges still before their review.",
+    description: "The merge queue as on the dashboard's Queue page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, merge mode, whether its CI is fresh, the batch it is in, who approved it (staff only) and the reason a merge was refused, if any.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        repo: { type: "string", description: "Only this repository, e.g. photocraft. Default: the repos with the pipeline on." },
+        repo: { type: "string", description: "Only this repository, e.g. photocraft. Default: every repository you can see." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many PRs (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page." },
       },
@@ -170,13 +170,13 @@ const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
 export const WORKFLOW_READ_TOOLS = [
   {
     name: "get_item",
-    description: "One item's workflow as every surface shows it: where it stands, the open question (its recommendation, how to answer it, and who it asks: the item's starter and approver), who started, approved and holds it, the plan's parts, the latest commands sent, and the queued jobs and model calls about it with what holds each back. An item only the automatic merge rule started asks nobody: its state says why it stopped and what AutoCraft would do, and a yes runs that and takes the item over. Only for repositories switched to AutoCraft commands.",
+    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task, its place in the merge queue, a linked item, and the last 10 history entries. A viewer sees a quiet item's state only.",
     inputSchema: { type: "object", additionalProperties: false, required: ["item"], properties: { item: { type: "string", description: ITEM_HELP } } },
     annotations: { readOnlyHint: true },
   },
   {
     name: "my_items",
-    description: "Your user's items, as Home lists them. mine: the newest of the items they started, approved, held, resumed, answered or wrote about in the item's chat (open ones, and done ones for 7 days), newest chat entry first, with mineTotal; askedOfYou: every item whose open question is addressed to them (they started or approved it). Each row has its state line, weight, who started and approved it, and the chat's last message (last.question: the question is addressed to your user). Viewers get recent: the newest updated items of the repositories they can see.",
+    description: "Your user's items, as Home lists them. mine: their open items that they started, approved or hold (up to 25, with mineTotal); askedOfYou: every item whose open question is addressed to them. Each row has the item, its title, state, state line and weight.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -198,7 +198,7 @@ export const WORKFLOW_COMMAND_TOOLS = [
       properties: {
         item: { type: "string", description: ITEM_HELP },
         text: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "The command in words, e.g. \"fix-up and merge\", \"urgent\", \"yes\", \"drop 2\". Send only what your user chose." },
-        asked: { type: "string", maxLength: 40, description: "With an answer to a recommendation: the question id (or, on the old core, the workflow.open.asked) that came with the recommendation your user read. An answer to one that was replaced since runs nothing." },
+        asked: { type: "string", maxLength: 40, description: "With an answer to a recommendation: the question id get_item gave with the recommendation your user read. An answer to one that was replaced since runs nothing." },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -425,7 +425,7 @@ async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
   const a = args(raw, { item: "item", text: "text", asked: "text" }, ["item", "text"]);
-  if (a.asked !== undefined && !/^\d{1,12}$/.test(a.asked as string) && Number.isNaN(Date.parse(a.asked as string))) throw new BadArgs(`"asked" must be what get_item gave`);
+  if (a.asked !== undefined && !/^\d{1,12}$/.test(a.asked as string)) throw new BadArgs(`"asked" must be the question id get_item gave`);
   const r = itemArg(a.item);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);

@@ -42,12 +42,6 @@ export type AttentionFacts = {
   /** Jobs that failed in the last hour, per step and repo (null repo: not about a repo). */
   failedJobs: { step: string; repo: string | null; n: number }[];
 };
-export type StatsFacts = {
-  closed: { day: string; state: string; stage: string | null; kind: string; n: number }[]; created: number; backlog: number; reviewed: number; spendUsd: number;
-};
-
-export type LiveOptions = { nowMs: number; quietSteps: string[]; recentMs: number; recentMax: number; queuedMax: number; workerWindowMs: number; workerCallsMax: number };
-
 export type PublicStatusRow = {
   repo: string; number: number; kind: "pr" | "issue"; title: string; state: string; url: string | null; hidden: boolean;
   /** The item core's state; null when the core has no row. */

@@ -5,8 +5,7 @@ import { jevEnabled, jevOutage } from "../../agents/jev.ts";
 import { tripOf } from "../../core/push-outcome.ts";
 import { blankIfHidden } from "../../data/control/index.ts";
 import type { TripRow } from "../../data/control/types.ts";
-import { OUTSIDE_SURGE } from "../../data/intake/types.ts";
-import { itemsListPath, itemsPath } from "../../../web/src/lib/links.ts";
+import { itemPath } from "../../../web/src/lib/links.ts";
 import { loadAttention } from "../../data/views/attention.ts";
 import type { AttentionFacts } from "../../data/views/types.ts";
 import { checksOf, healthOptions } from "../../health-checks.ts";
@@ -25,8 +24,8 @@ import type { Db } from "../../db/index.ts";
 
 /**
  * Where a tripped breaker's row goes for staff: the items its evidence names (`photocraft#12`, `photocraft#12@1a2b3c4d`,
- * `main-ci:photocraft#12@1a2b3c4d`, `photocraft#12 attempt 2`; one opens beside the Items list), the held outside items for the surge breaker, else the Work queue.
- * Viewers go to the Work queue: the evidence and the held items are staff's to read.
+ * `main-ci:photocraft#12@1a2b3c4d`, `photocraft#12 attempt 2`; the first one's page opens), else the Work queue.
+ * Viewers go to the Work queue: the evidence is staff's to read.
  */
 export function tripTarget(trip: Pick<TripRow, "stage" | "evidence">, hidden: HiddenRepos, staff: boolean): string {
   if (!staff) return "/queue";
@@ -35,7 +34,8 @@ export function tripTarget(trip: Pick<TripRow, "stage" | "evidence">, hidden: Hi
     const m = /^(?:main-ci:)?([\w.-]+(?:\/[\w.-]+)?)#([1-9]\d*)\b/.exec(e);
     if (m && !isHiddenRepo(hidden, m[1]!)) items.set(`${m[1]}#${m[2]}`, { repo: m[1]!, number: Number(m[2]) });
   }
-  return items.size ? itemsListPath([...items.values()]) : trip.stage === OUTSIDE_SURGE ? itemsPath("is:outside-held") : "/queue";
+  const first = items.values().next().value;
+  return first ? itemPath(first.repo, first.number) : "/queue";
 }
 
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);

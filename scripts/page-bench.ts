@@ -11,7 +11,6 @@
 // writes each answer to DIR. Drops the database at the end. `scripts/pg-test.sh start` gives a throwaway server.
 import { randomBytes } from "node:crypto";
 import { apiRoutes } from "../src/dash/api/index.ts";
-import { live } from "../src/dash/api/live.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { TokenBox } from "../src/dash/server/crypto.ts";
@@ -150,8 +149,8 @@ async function seedCalls(db: Db): Promise<void> {
 
 const ROUTES: [string, Record<string, string>, string?][] = [
   ["/api/me", {}], ["/api/me/settings", {}], ["/api/repos", {}], ["/api/repos/owners", {}], ["/api/progress", {}], ["/api/account/discord", {}], ["/api/mention", {}],
-  // The live board's data: GET /api/live itself is the event stream. And the MCP tools an agent polls (a POST to /mcp).
-  ["/api/bench/live", {}], ["mcp:get_item", { item: "repo1#1" }], ["mcp:my_items", {}], ["mcp:list_merge_queue", {}],
+  // The MCP tools an agent polls (a POST to /mcp); GET /api/live itself is the event stream..
+  ["mcp:get_item", { item: "repo1#1" }], ["mcp:my_items", {}], ["mcp:list_merge_queue", {}],
   ["/api/maintain/home", {}], ["/api/maintain/items", {}], ["/api/maintain/items", {}, "q=item"], ["/api/maintain/items/:repo/:n", { repo: "repo1", n: "1" }],
   ["/api/maintain/queue", {}], ["/api/maintain/repos", {}], ["/api/maintain/stats", {}],
   ["/api/items/:repo/:n/page", { repo: "repo1", n: "1" }], ["/api/items/:repo/:n/page", { repo: "repo1", n: "1" }, "since=<stamp>"], ["/api/items/:repo/:n", { repo: "repo1", n: "1" }], ["/api/items/:repo/:n/peek", { repo: "repo1", n: "1" }],
@@ -184,7 +183,7 @@ try {
   await seedDb.close();
   const db = await connectDb(slow.toString(), { role: "dashboard" });
   const provider = Object.assign(new FakeProvider(null), { permission: async () => { console.log("permission asked of the provider"); return as === "vw" ? "read" : "write"; } });
-  const app = await createApp({ config, db, provider, routes: [...apiRoutes(), { method: "GET", pattern: "/api/bench/live", handler: async (d, r) => ({ json: await live(d, r) }) }] });
+  const app = await createApp({ config, db, provider, routes: [...apiRoutes()] });
   // The stats of the request being served; what the server's timers do meanwhile is not in them.
   let stats: DbStats | undefined;
   const web = createServer((q, r) => void db.meter(() => app.handle(q, r)).then((m) => { stats = m.stats; }));

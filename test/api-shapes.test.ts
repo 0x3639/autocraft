@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import type { AccessOverview, CostReport, MainCi, PipelineState, Progress, PromptsReport, User } from "../web/src/api/types.ts";
+import type { AccessOverview, MainCi, PipelineState, Progress, PromptsReport, User } from "../web/src/api/types.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { startServer } from "../src/dash/server/index.ts";
@@ -38,17 +38,12 @@ const OBJECTS: [string, string[]][] = [
   ["/api/pipeline", ["stages", "steps", "runner", "sync", "counts"]],
   ["/api/pipeline/state", keys<PipelineState>()("enabled", "changedBy", "limits")],
   ["/api/pipeline/jobs", ["jobs", "total"]],
-  ["/api/cost", keys<CostReport>()("runs", "total", "stages", "repos", "series")],
-  ["/api/agents", ["runs", "nextCursor"]],
-  ["/api/rates", ["window", "bucket", "stages"]],
   ["/api/prompts", keys<PromptsReport>()("commit", "prompts")],
   ["/api/main-ci", keys<MainCi>()("summary", "repos")],
   ["/api/tasks", ["tasks", "next"]],
   ["/api/access", keys<AccessOverview>()("entries", "sessions")],
   ["/api/audit", ["entries", "total", "actions"]],
   ["/api/contributors", ["rule", "total", "byTier", "contributors"]],
-  ["/api/classifiers", ["runs", "run", "overall", "confusion"]],
-  ["/api/build/summary", ["queued", "running", "slots", "free", "online"]],
   ["/api/repos/all", ["name", "tracked", "openPrs", "openIssues", "on", "canSwitch", "mainFixing"]],
   ["/api/search?q=PR", ["repo", "number", "kind", "title", "state"]],
 ];

@@ -105,16 +105,12 @@ describe("api", () => {
     const r = await c.req("GET", "/api/me");
     assert.equal(r.status, 401);
     assert.deepEqual(await r.json(), { error: "sign-in required" });
-    for (const path of ["/api/classifiers", "/api/classifiers/disagreements", "/api/cost", "/api/items/photocraft/1", "/api/search?q=wave"]) assert.equal((await c.req("GET", path)).status, 401, path);
+    for (const path of ["/api/v2/items/photocraft/1", "/api/search?q=wave"]) assert.equal((await c.req("GET", path)).status, 401, path);
     assert.equal((await c.req("POST", "/api/v2/request", { body: { text: "review" }, csrf: "x" })).status, 401);
   });
 
-  test("the live board answers JSON on its own path while /api/live streams events", async () => {
+  test("/api/live streams events", async () => {
     const boss = await signedIn("boss");
-    const board = await boss.req("GET", "/api/live-board");
-    assert.equal(board.status, 200);
-    assert.match(board.headers.get("content-type") ?? "", /application\/json/);
-    assert.ok(Array.isArray((await board.json() as { lanes: unknown[] }).lanes));
     const ctl = new AbortController();
     const stream = await fetch(new URL("/api/live", base), { headers: { cookie: [...boss.jar].map(([k, v]) => `${k}=${v}`).join("; "), accept: "text/event-stream" }, signal: ctl.signal });
     assert.match(stream.headers.get("content-type") ?? "", /text\/event-stream/);
@@ -129,9 +125,6 @@ describe("api", () => {
     assert.equal((await (await signedIn("maint")).get<User>("/api/me")).role, "maintainer");
     const page = await boss.get<{ title: string; author: string | null; state: string; history: unknown[] }>("/api/v2/items/photocraft/1");
     assert.deepEqual([page.title, page.author], ["Add wave filter", "alice"]);
-    const peek = await boss.get<{ title: string; closes: unknown[] }>("/api/items/photocraft/1/peek");
-    assert.equal(peek.title, "Add wave filter");
-    assert.equal(peek.closes.length, 1);
     assert.equal((await boss.req("GET", "/api/v2/items/photocraft/4")).status, 404, "an item the core has no row of");
     assert.equal((await boss.req("GET", "/api/v2/items/untracked-repo/6")).status, 404);
     const byRef = await boss.get<SearchHit[]>("/api/search?q=photocraft%231");

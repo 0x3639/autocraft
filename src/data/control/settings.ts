@@ -11,7 +11,6 @@ import { loadStageLimits } from "./limits.ts";
 import { loadTrackedRepos } from "./repos.ts";
 import { loadTrips } from "./trips.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
-import { FIX_SESSION_SWITCHES, type FixSessionSwitch } from "../fixsession/types.ts";
 import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------------------------
@@ -36,7 +35,6 @@ const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is
 /** GitHub's login rules: letters, digits and single hyphens, not starting or ending with one, at most 39 characters. */
 const MENTION = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9]))*$/;
 const REPO_LIST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
-export type FixSessionsSetting = { steps: FixSessionSwitch[]; repos: string[] | null };
 const stepParallelText = (raw: string | undefined): string => {
   if (raw === "none") return raw;
   const n = Number(raw);
@@ -89,9 +87,6 @@ export const SETTINGS = {
     return Array.isArray(v) && v.every((x) => typeof x === "string" && REPO_LIST_NAME.test(x)) ? [...new Set((v as string[]).map((n) => n.trim()))].sort() : [];
   }),
   prBuildsPerDay: reg("pr_builds_per_day", "int", 10, { owner: "build", shown: false }, (r) => intIn(r, 0, Infinity, 10)),
-  postmergeSince: reg("postmerge_since", "text", "9999", { owner: "review" }, (r) => r ?? "9999"),
-  /** Merges outside the pipeline's scope (the repo's switch is off and the work on the item ended with the merge) are reviewed from this time on. */
-  postmergeUnscopedSince: reg("postmerge_unscoped_since", "text", "9999", { owner: "review" }, (r) => r ?? "9999"),
   /** Whether AutoCraft starts implementing the follow-up issues of regressions and off-purpose defects (src/postmerge/fix-followups.ts): anything but "off" is on. */
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
   /** The most automatic regression fixes one merged item starts (src/effects/followups.ts onRegression); 0 starts none. */
@@ -102,24 +97,14 @@ export const SETTINGS = {
   discordReactEmoji: reg<string | null>("discord_react_emoji", "text", null, { owner: "discord" }, (r) => (r ? r : null)),
   discordReact: reg("discord_react", "bool", true, { owner: "discord" }, (r) => r !== "off"),
   discordContact: reg("discord_contact", "text", "", { owner: "discord" }, (r) => r ?? ""),
-  livenessLongDays: reg("liveness_long_days", "int", 7, { owner: "workflow" }, (r) => { const v = Number(r); return Number.isFinite(v) && v > 0 ? v : 7; }),
   /** The raw `remote_models` object (model families per tier and effort floors); the runners module checks and applies it. */
   remoteModels: reg<Record<string, unknown>>("remote_models", "json", {}, { owner: "runners" }, (r) => { const v = jsonOf(r); return v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}; }),
   remotePickMinutes: reg("remote_pick_minutes", "int", 15, { owner: "runners" }, (r) => intIn(r, 0, 24 * 60, 15)),
   jevEnabled: reg("jev_enabled", "bool", true, { owner: "inference" }, (r) => r !== "no"),
   /** Where model-call transcripts are stored (src/transcripts): JSON with the bucket's secret sealed; read through src/transcripts only. */
   transcriptStore: reg<string | null>("transcript_store", "json", null, { owner: "inference", shown: false }, (r) => r ?? null),
-  planShadow: reg<"on" | "off">("plan_shadow", "text", "off", { owner: "planner" }, (r) => (r === "on" ? "on" : "off")),
   /** The tracked repo the hourly self-evaluation reads and files its issues on (src/eval); null: the evaluation is off. */
   evalRepo: reg<string | null>("eval_repo", "text", null, { owner: "eval" }, (r) => { const v = r?.trim(); return v && REPO_LIST_NAME.test(v) ? v : null; }),
-  /** The fix steps that work in fix sessions (src/fixsession), with `review` for the Opus reviews that run in workspaces of their own, and the repos they do it in (null: every repo). */
-  fixSessions: reg<FixSessionsSetting>("fix_sessions", "json", { steps: [], repos: null }, { owner: "fixup" }, (r) => {
-    const v = jsonOf(r) as { steps?: unknown; repos?: unknown } | undefined;
-    if (!v || typeof v !== "object") return { steps: [], repos: null };
-    const steps = FIX_SESSION_SWITCHES.filter((s) => strings(v.steps).includes(s));
-    const repos = Array.isArray(v.repos) ? [...new Set(strings(v.repos).filter((n) => REPO_LIST_NAME.test(n)))].sort() : null;
-    return { steps, repos };
-  }),
   /** The instance-wide build feature switch (`build_feature:scan-tests`). */
   scanTestsEnabled: reg("build_feature:scan-tests", "bool", false, { owner: "build", shown: false }, (r) => r === "on"),
 };

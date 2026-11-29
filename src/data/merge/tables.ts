@@ -1,4 +1,0 @@
-export const TABLES = [
-  "verifications", "pr_builds", "screenshot_config", "screenshot_runs", "ci_run_approvals",
-  "merge_batches", "merge_batch_prs", "overlap_tries", "merges", "merge_state", "merge_repo_state", "ci_vs_main", "main_ci_failures", "pr_head_failures",
-] as const;
