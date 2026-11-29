@@ -1,0 +1,241 @@
+// Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; seven kinds; five
+// outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
+import type { By, ItemKey, Part, Question } from "../item/contract.ts";
+import type { Command } from "../commands/contract.ts";
+
+// ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
+
+export const TASK_KINDS = ["review", "fix", "ci-fix", "conflict", "update", "implement", "do"] as const;
+export type TaskKind = (typeof TASK_KINDS)[number];
+
+export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue"] as const;
+export type ReviewScope = (typeof REVIEW_SCOPES)[number];
+/** A do task pushes when its instructions ask for a change; `ask` and questions run read-only. */
+export type DoForm = "push" | "read-only";
+export type TaskScope = ReviewScope | DoForm;
+
+/** The kinds that run without a model: the harness does the work (a clean merge of the default branch). */
+export const HARNESS_KINDS: readonly TaskKind[] = ["update"];
+
+/** The push check's scope sentence by kind (design 3.3); a do task's is the maintainer's instructions. */
+export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
+  fix: "Fixes parts {parts} and nothing else.",
+  "ci-fix": "Makes the failing checks pass without weakening what they test.",
+  conflict: "The PR's own change is the same as before the merge.",
+  implement: "Implements the issue as planned.",
+};
+
+/** What started a task, kept with it (tasks.trigger). */
+export type TaskTrigger = {
+  /** `fix`: the parts to make. */
+  parts?: number[];
+  /** `ci-fix`: the failing checks and tests at the head. */
+  failingChecks?: string[];
+  failingTests?: string[];
+  /** `review` delta: the commits since the accepted head. */
+  from?: string;
+  /** The review task whose findings a fix makes, or the question an answer came from. */
+  taskId?: number;
+  questionId?: number;
+  /** A preset of `do` (autorepin). */
+  preset?: "autorepin";
+  /** The surface and message a `do` reply goes back to. */
+  replyTo?: { via: By["via"]; ref?: string };
+};
+
+/** What `next()` or a command asks to start. */
+export type TaskSpec = {
+  item: ItemKey;
+  kind: TaskKind;
+  scope: TaskScope | null;
+  /** The task may push (or open a PR). One such task is live per item (I10). */
+  pushes: boolean;
+  instruction: string | null;
+  trigger: TaskTrigger;
+  /** The person who asked; null when next() started it. A person's do task runs on their own runner outside its limit. */
+  requestedBy: By | null;
+  headAtStart: string | null;
+  /** An existing queued task this spec dispatches, instead of a new row. */
+  taskId?: number;
+};
+
+export type TaskState = "queued" | "running" | "done" | "cancelled";
+
+// ---- outcomes (3.4) -------------------------------------------------------------------------------------------------------
+
+export const OUTCOMES = ["pushed", "replied", "nothing-to-do", "needs-decision", "failed"] as const;
+export type Outcome = (typeof OUTCOMES)[number];
+
+/** A finding of a review, as the session reports it with its file and line claim. */
+export type Finding = { title: string; detail: string; blocking: boolean; file?: string; line?: number };
+export type FollowUp = { title: string; body: string };
+
+/** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
+export type TaskResult = {
+  summary: string;
+  /** `replied`: the reply text, posted on the item's conversation and on the surface that asked. */
+  reply?: string;
+  /** Reviews: findings become parts. */
+  findings?: Finding[];
+  /** Non-blocking work filed as follow-up issues. */
+  followUps?: FollowUp[];
+  /** `needs-decision`: the one question with its options. */
+  question?: { kind: "decision" | "author-work"; text: string; recommendation: Command[]; options: { label: string; commands: Command[] }[] };
+  /** Review (goal review, issue review): the recommendation a yes runs. */
+  recommendation?: { text: string; commands: Command[] };
+  /** Review delta: whether the new commits are accepted. */
+  accepted?: boolean;
+  /** `pushed`: the parts the push fixed. */
+  fixedParts?: number[];
+  /** `implement`: the PR it opened. */
+  openedPr?: number;
+  /** `ci-fix`: the session says the failure is not the PR's. */
+  notThePrs?: boolean;
+};
+
+export type Task = {
+  id: number;
+  item: ItemKey;
+  kind: TaskKind;
+  scope: TaskScope | null;
+  pushes: boolean;
+  instruction: string | null;
+  trigger: TaskTrigger;
+  requestedBy: By | null;
+  headAtStart: string | null;
+  state: TaskState;
+  outcome: Outcome | null;
+  result: TaskResult | null;
+  pushedHead: string | null;
+  tries: number;
+  infraFailures: number;
+  sessionId: number | null;
+  createdAt: string;
+  endedAt: string | null;
+};
+
+// ---- runs and their end (3.4, 3.5) ----------------------------------------------------------------------------------------
+
+/** The layer an infra failure came from, as the layer that raised it classes it: never by message text (design 3.5). */
+export const INFRA_LAYERS = ["workspace", "pod", "cluster", "runner", "call", "github", "network", "database", "lint"] as const;
+export type InfraLayer = (typeof INFRA_LAYERS)[number];
+
+/** How a run ended: with an outcome, a work failure (counts as a try), or an infra failure (does not). */
+export type RunEnd =
+  | { end: "outcome"; outcome: Outcome; result: TaskResult; pushedHead?: string }
+  | { end: "work-failed"; why: string; result?: TaskResult }
+  | { end: "infra"; layer: InfraLayer; error: string };
+
+export type TaskRun = {
+  id: number;
+  taskId: number;
+  try: number;
+  runner: { login: string; helper: string | null } | null;
+  callId: string | null;
+  workspaceId: string | null;
+  claimedAt: string;
+  endedAt: string | null;
+  end: RunEnd | null;
+  gate: GateRecord[];
+  turns: number;
+  cost: number;
+  transcript: string | null;
+};
+
+/** The retry rule's answer for a run that ended without an outcome (design 3.5). */
+export type RetryDecision =
+  | { type: "retry-now"; try: number; note: string }
+  | { type: "backoff"; until: string; infraFailures: number }
+  | { type: "infra"; layer: InfraLayer; infraFailures: number }
+  | { type: "failed-twice"; tries: number; why: string };
+
+/** Infra retries: 1, 5, then 15 minutes; the third infra failure at one head is wait infra. */
+export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
+export const INFRA_FAILURES_MAX = 3;
+/** Two failed work tries of one kind at one head ask failed-twice. */
+export const WORK_TRIES_MAX = 2;
+
+// ---- the gate (3.2) -------------------------------------------------------------------------------------------------------
+
+export const GATE_STEPS = ["lease", "mechanical", "dependencies", "lint", "push-check", "push"] as const;
+export type GateStep = (typeof GATE_STEPS)[number];
+
+export type GateProblemCode =
+  | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
+  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "out-of-scope" | "blocking" | "push-refused";
+export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
+
+/** One gate pass. A refusal names every problem found up to the step that refused. */
+export type GateResult =
+  | { pass: true; head: string; steps: { step: GateStep; ok: true }[] }
+  | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string } };
+
+/** A gate pass as kept on its run (task_runs.gate). */
+export type GateRecord = { at: string; turn: number; result: GateResult };
+
+/** A refusal at steps 2–5 goes back to the session at most twice per try; the third ends the try as failed. */
+export const GATE_REFUSALS_MAX = 2;
+
+/** What the gate needs from a task to judge its diff. */
+export type GateInput = {
+  task: Task;
+  repo: string;
+  /** The head the task started from (the lease) and the commit the session made on it. */
+  base: string;
+  commit: string;
+  /** The changed files with their diff, read from the pod by the harness. */
+  diff: { path: string; status: "added" | "modified" | "deleted" | "renamed"; from?: string; mode?: string; binary?: boolean; symlink?: boolean; patch: string }[];
+  scopeSentence: string;
+  /** The quiet security PR form: no giveaway wording. */
+  quiet?: boolean;
+};
+
+// ---- the item session (3.1) -----------------------------------------------------------------------------------------------
+
+export type SessionForm = DoForm;
+export type SessionState = "live" | "ended";
+export type ItemSession = {
+  id: number;
+  item: ItemKey;
+  form: SessionForm;
+  workspaceId: string | null;
+  head: string | null;
+  lastCallId: string | null;
+  state: SessionState;
+  turns: number;
+  cost: number;
+  startedAt: string;
+  endedAt: string | null;
+};
+
+/** What the harness places in the session for one task (design 3.1 inputs). */
+export type SessionInput = {
+  task: Task;
+  /** Title, body, comments and reviews of the item. */
+  item: { title: string; body: string; comments: { author: string; at: string; body: string }[] };
+  diff: string | null;
+  /** The failing jobs' logs, as file paths inside the pod. */
+  ciLogs: { check: string; path: string }[];
+  instruction: string;
+  parts: Part[];
+  ownerStatements: string[];
+  /** For a resumed session: what the earlier tasks did. */
+  earlier: string | null;
+  /** An open question the task should know of. */
+  question?: Question | null;
+};
+
+/** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */
+export type KindModule = {
+  kind: TaskKind;
+  /** The tree the workspace starts from. */
+  seed(task: Task): { at: "head" | "merge-commit" | "default-head"; ref: string | null };
+  /** The instruction the session gets. */
+  prompt(input: SessionInput): string;
+  scopeSentence(task: Task): string | null;
+  /** The run's end from the session's report and the harness's own reading of the pod. */
+  end(task: Task, report: SessionReport): RunEnd;
+};
+
+/** The report a session returns (design 3.1). */
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean };

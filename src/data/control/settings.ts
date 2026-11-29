@@ -57,6 +57,8 @@ export const SETTINGS = {
   /** The same as a number (Infinity for "none"). */
   stepParallel: reg("step_parallel", "int", Infinity, { live: true, owner: "jobs" }, (r) => { const s = stepParallelText(r); return s === "none" ? Infinity : Number(s); }),
   jevParallel: reg("jev_parallel", "int", 4, { live: true, owner: "inference" }, (r) => intIn(r, 1, 100, 4)),
+  /** Whether core v2 (src/item, src/task, src/effects) acts: its reducer, tasks, effects and request() run only while "1" is stored. */
+  coreV2: reg("core_v2", "bool", false, { live: true, owner: "core" }, (r) => r === "1"),
 
   pipelineLogin: reg<string | null>("pipeline_login", "text", null, { owner: "github" }, (r) => r ?? null),
   githubIdentity: reg<"app" | "box">("github_identity", "text", "box", { owner: "github" }, (r) => (r === "app" ? "app" : "box")),

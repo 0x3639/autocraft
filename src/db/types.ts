@@ -916,6 +916,23 @@ export interface DuplicateScans {
   at: string;
 }
 
+export interface Effects {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  kind: string;
+  effect_key: string | null;
+  payload: string;
+  by_login: string | null;
+  state: string;
+  tries: Generated<number>;
+  next_at: string;
+  created_at: string;
+  done_at: string | null;
+  error: string | null;
+  result: string | null;
+}
+
 export interface EvalCauses {
   cause_key: string;
   detector: string;
@@ -1242,6 +1259,21 @@ export interface ItemEmbeddings {
   at: string;
 }
 
+export interface ItemEvents {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  at: string;
+  kind: string;
+  event_key: string | null;
+  actor: string | null;
+  via: string | null;
+  data: string | null;
+  state_before: string | null;
+  state_after: string;
+  line: string;
+}
+
 export interface ItemPlans {
   repo: string;
   number: number;
@@ -1300,6 +1332,21 @@ export interface ItemRunners {
   released_at: string | null;
 }
 
+export interface ItemSessions {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  form: string;
+  workspace_id: string | null;
+  head: string | null;
+  last_call_id: string | null;
+  state: string;
+  turns: Generated<number>;
+  cost: Generated<number>;
+  started_at: string;
+  ended_at: string | null;
+}
+
 export interface ItemSettled {
   run: string;
   repo: string;
@@ -1337,6 +1384,36 @@ export interface ItemStage {
   stage: string;
   at: string;
   reviewed: Generated<number>;
+}
+
+export interface ItemState {
+  repo: string;
+  number: number;
+  kind: string;
+  state: string;
+  goal: string | null;
+  full_review: Generated<number>;
+  started_by: string | null;
+  started_at: string | null;
+  started_via: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  approved_via: string | null;
+  accepted_head: string | null;
+  weight: Generated<number>;
+  red_main: string | null;
+  parts: Generated<string>;
+  wait_kind: string | null;
+  wait_ref: string | null;
+  wait_since: string | null;
+  wait_until: string | null;
+  wait_detail: string | null;
+  parked_kind: string | null;
+  parked_by: string | null;
+  parked_at: string | null;
+  pr_number: number | null;
+  version: Generated<number>;
+  updated_at: string;
 }
 
 export interface ItemStatus {
@@ -2160,6 +2237,28 @@ export interface PushOutcomes {
   resolved_at: string | null;
 }
 
+export interface Questions {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  kind: string;
+  text: string;
+  recommendation: string;
+  options: Generated<string>;
+  cause: string;
+  task_id: number | null;
+  asked_at: string;
+  inbox: Generated<string>;
+  state: string;
+  answered_by: string | null;
+  answered_at: string | null;
+  answered_via: string | null;
+  answer_text: string | null;
+  answer_commands: string | null;
+  withdrawn_at: string | null;
+  withdrawn_why: string | null;
+}
+
 export interface ReleaseApps {
   repo: string;
   name: string;
@@ -2707,6 +2806,49 @@ export interface SyncState {
   deliveries_checked_at: string | null;
 }
 
+export interface TaskRuns {
+  id: Generated<number>;
+  task_id: number;
+  try: number;
+  runner_login: string | null;
+  runner_helper: string | null;
+  call_id: string | null;
+  workspace_id: string | null;
+  claimed_at: string;
+  ended_at: string | null;
+  end_kind: string | null;
+  outcome: string | null;
+  layer: string | null;
+  error: string | null;
+  gate: string | null;
+  turns: Generated<number>;
+  cost: Generated<number>;
+  transcript: string | null;
+}
+
+export interface Tasks {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  kind: string;
+  scope: string | null;
+  pushes: Generated<number>;
+  instruction: string | null;
+  trigger: string | null;
+  requested_by: string | null;
+  requested_via: string | null;
+  head_at_start: string | null;
+  state: string;
+  outcome: string | null;
+  result: string | null;
+  pushed_head: string | null;
+  tries: Generated<number>;
+  infra_failures: Generated<number>;
+  session_id: number | null;
+  created_at: string;
+  ended_at: string | null;
+}
+
 export interface TokenUsage {
   run_id: string;
   agent: string;
@@ -2998,6 +3140,7 @@ export interface DB {
   dupe_groups: DupeGroups;
   duplicate_pairs: DuplicatePairs;
   duplicate_scans: DuplicateScans;
+  effects: Effects;
   eval_causes: EvalCauses;
   ever_tracked_repos: EverTrackedRepos;
   fast_track: FastTrack;
@@ -3020,16 +3163,19 @@ export interface DB {
   item_areas: ItemAreas;
   item_changes: ItemChanges;
   item_embeddings: ItemEmbeddings;
+  item_events: ItemEvents;
   item_plans: ItemPlans;
   item_plans_rev: ItemPlansRev;
   item_priority: ItemPriority;
   item_rank: ItemRank;
   item_reads: ItemReads;
   item_runners: ItemRunners;
+  item_sessions: ItemSessions;
   item_settled: ItemSettled;
   item_settled_dirty: ItemSettledDirty;
   item_settled_runs: ItemSettledRuns;
   item_stage: ItemStage;
+  item_state: ItemState;
   item_status: ItemStatus;
   item_status_moves: ItemStatusMoves;
   item_workflows: ItemWorkflows;
@@ -3091,6 +3237,7 @@ export interface DB {
   premerge_reviews: PremergeReviews;
   prompt_revisions: PromptRevisions;
   push_outcomes: PushOutcomes;
+  questions: Questions;
   release_apps: ReleaseApps;
   release_assets: ReleaseAssets;
   remote_call_items: RemoteCallItems;
@@ -3134,6 +3281,8 @@ export interface DB {
   sync_requests: SyncRequests;
   sync_runs: SyncRuns;
   sync_state: SyncState;
+  task_runs: TaskRuns;
+  tasks: Tasks;
   token_usage: TokenUsage;
   tracked_repos: TrackedRepos;
   transcript_waits: TranscriptWaits;
@@ -3228,6 +3377,7 @@ export interface DB {
   "main.dupe_groups": DupeGroups;
   "main.duplicate_pairs": DuplicatePairs;
   "main.duplicate_scans": DuplicateScans;
+  "main.effects": Effects;
   "main.eval_causes": EvalCauses;
   "main.ever_tracked_repos": EverTrackedRepos;
   "main.fast_track": FastTrack;
@@ -3250,16 +3400,19 @@ export interface DB {
   "main.item_areas": ItemAreas;
   "main.item_changes": ItemChanges;
   "main.item_embeddings": ItemEmbeddings;
+  "main.item_events": ItemEvents;
   "main.item_plans": ItemPlans;
   "main.item_plans_rev": ItemPlansRev;
   "main.item_priority": ItemPriority;
   "main.item_rank": ItemRank;
   "main.item_reads": ItemReads;
   "main.item_runners": ItemRunners;
+  "main.item_sessions": ItemSessions;
   "main.item_settled": ItemSettled;
   "main.item_settled_dirty": ItemSettledDirty;
   "main.item_settled_runs": ItemSettledRuns;
   "main.item_stage": ItemStage;
+  "main.item_state": ItemState;
   "main.item_status": ItemStatus;
   "main.item_status_moves": ItemStatusMoves;
   "main.item_workflows": ItemWorkflows;
@@ -3321,6 +3474,7 @@ export interface DB {
   "main.premerge_reviews": PremergeReviews;
   "main.prompt_revisions": PromptRevisions;
   "main.push_outcomes": PushOutcomes;
+  "main.questions": Questions;
   "main.release_apps": ReleaseApps;
   "main.release_assets": ReleaseAssets;
   "main.remote_call_items": RemoteCallItems;
@@ -3364,6 +3518,8 @@ export interface DB {
   "main.sync_requests": SyncRequests;
   "main.sync_runs": SyncRuns;
   "main.sync_state": SyncState;
+  "main.task_runs": TaskRuns;
+  "main.tasks": Tasks;
   "main.token_usage": TokenUsage;
   "main.tracked_repos": TrackedRepos;
   "main.transcript_waits": TranscriptWaits;
@@ -3462,6 +3618,7 @@ export const COLUMNS = {
   dupe_groups: ["decision_id", "repo", "source", "applied_answer", "id"],
   duplicate_pairs: ["repo", "a", "b", "a_hash", "b_hash", "similarity", "jev_p", "haiku", "verdict", "canonical", "by_operator", "created_at", "checked_at"],
   duplicate_scans: ["repo", "number", "hash", "at"],
+  effects: ["id", "repo", "number", "kind", "effect_key", "payload", "by_login", "state", "tries", "next_at", "created_at", "done_at", "error", "result"],
   eval_causes: ["cause_key", "detector", "summary", "state", "first_seen", "last_seen", "evidence", "seen", "investigated_at", "investigated_seen", "verdict", "failures", "finding", "model", "run_id", "issue_number", "filed_at", "reported_seen", "commented_at", "attempts", "note"],
   ever_tracked_repos: ["name"],
   fast_track: ["id", "repo", "number", "added_by", "added_at", "weight"],
@@ -3484,16 +3641,19 @@ export const COLUMNS = {
   item_areas: ["repo", "number", "area", "source", "confidence", "list_version", "at"],
   item_changes: ["seq", "repo", "number"],
   item_embeddings: ["repo", "number", "model", "hash", "vec", "at"],
+  item_events: ["id", "repo", "number", "at", "kind", "event_key", "actor", "via", "data", "state_before", "state_after", "line"],
   item_plans: ["repo", "number", "kind", "head", "state", "item_state", "actions", "wait", "reasons", "note", "view", "planned_at"],
   item_plans_rev: ["id", "rev"],
   item_priority: ["repo", "number", "text_hash", "impact", "jev_impact", "jev_p", "haiku_impact", "score", "model", "reason", "at"],
   item_rank: ["repo", "number", "score", "breakdown", "computed_at"],
   item_reads: ["repo", "number", "synced_at"],
   item_runners: ["id", "repo", "number", "workflow_id", "login", "at", "released_at"],
+  item_sessions: ["id", "repo", "number", "form", "workspace_id", "head", "last_call_id", "state", "turns", "cost", "started_at", "ended_at"],
   item_settled: ["run", "repo", "number", "status", "label", "source", "top", "jev_label", "haiku_label", "flags", "security", "needs_decision", "referee_label", "referee_sure", "referee_reason", "referee_final"],
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "weight", "red_main", "parts", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "version", "updated_at"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -3555,6 +3715,7 @@ export const COLUMNS = {
   premerge_reviews: ["repo", "number", "head_oid", "at", "run_id", "model", "findings", "searched", "error", "tries", "conflicts", "base_ref", "unsure", "claims", "lost", "decision", "doubts"],
   prompt_revisions: ["id", "prompt_id", "scope", "rev", "kind", "body", "version", "default_hash", "follows", "from_rev", "active", "author", "at", "note"],
   push_outcomes: ["id", "at", "stage", "action", "repo", "number", "from_oid", "to_oid", "before_res", "after_res", "outcome", "resolved_at"],
+  questions: ["id", "repo", "number", "kind", "text", "recommendation", "options", "cause", "task_id", "asked_at", "inbox", "state", "answered_by", "answered_at", "answered_via", "answer_text", "answer_commands", "withdrawn_at", "withdrawn_why"],
   release_apps: ["repo", "name", "stars", "updated_at"],
   release_assets: ["asset_id", "repo", "release_id", "tag", "release_name", "published_at", "prerelease", "name", "platform", "processor", "format", "downloads", "first_seen", "updated_at", "gone_at"],
   remote_call_items: ["call_id", "pos", "repo", "number"],
@@ -3598,6 +3759,8 @@ export const COLUMNS = {
   sync_requests: ["repo", "number", "event", "requested_at"],
   sync_runs: ["started_at", "ended_at", "mode", "items", "error"],
   sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at"],
+  task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "gate", "turns", "cost", "transcript"],
+  tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "session_id", "created_at", "ended_at"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at"],
   transcript_waits: ["secret_hash", "run_id", "call_id", "attempt", "outcome", "root", "until_ms"],

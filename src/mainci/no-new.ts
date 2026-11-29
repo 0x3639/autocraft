@@ -19,6 +19,8 @@ import type { KeySource } from "../data/keys.ts";
 import type { Db } from "../db/index.ts";
 import { slugOf } from "../owners.ts";
 import { loadStartedRefs } from "../data/workflow/index.ts";
+import type { FailingTest } from "../item/contract.ts";
+import { notBuilt } from "../item/not-built.ts";
 
 /**
  * A red default-branch head a PR's failures are compared with: its sha, the checks that failed there, when it stops counting as red
@@ -279,4 +281,12 @@ export async function compareRepo(db: Db, gh: Gh, repo: string, prs: readonly Pr
     if (mainUnread) break;
   }
   return read;
+}
+
+/**
+ * Core v2 (design 4.3, T1.11): whether every failing test or location of a PR's (or batch's) CI is in the stored set for the
+ * default branch at the CI's base or at its current head; `unknown` while a log is unread.
+ */
+export async function noNewFailures(db: Db, repo: string, at: { head: string; base: string | null }, failing: FailingTest[]): Promise<boolean | "unknown"> {
+  return notBuilt("noNewFailures");
 }

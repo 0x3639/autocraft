@@ -1,0 +1,73 @@
+// Core v2 contract: maintainer requests (design 6.3, 7). Every surface sends the same request() and reads the same view. A
+// command sets intent on the item row, queues a task, or both; nothing else. Types only.
+import type { ItemKey, Surface, View } from "../item/contract.ts";
+
+export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate"; of: ItemKey };
+
+/**
+ * One command as applied (design 7.1). Commands combine ("fix 1, drop 2, then merge"); a command for several items is
+ * applied to each separately.
+ */
+export type Command =
+  | { word: "yes" }
+  | { word: "review" }
+  /** `merge`: approved, no full review. `review and merge`: approved, a full review first. */
+  | { word: "merge"; fullReview: boolean }
+  /** An issue: `implement` gives its PR goal review, `implement and merge` goal merge with a full review. */
+  | { word: "implement"; thenMerge: boolean; instructions?: string }
+  /** `fix <n…>` plans those parts; `fix-up` (parts omitted) plans every listed part. */
+  | { word: "fix"; parts: number[] | null }
+  /** A part named by number, or by words from its title. */
+  | { word: "drop"; part: number | string }
+  /** `fix <instructions>`, `do <instructions>` (form push), `ask <question>` or a message that is a question (form read-only). */
+  | { word: "do"; instructions: string; form: "push" | "read-only" }
+  | { word: "ask-author"; words?: string }
+  | { word: "hold" }
+  | { word: "backlog" }
+  | { word: "resume" }
+  | { word: "close"; reason?: CloseReason }
+  | { word: "weight"; weight: number }
+  | { word: "autorepin" }
+  | { word: "take" }
+  | { word: "release" }
+  /** "don't merge", "review only" beside instructions: the work comes back to the person instead of merging. */
+  | { word: "no-merge" };
+
+export type CommandWord = Command["word"];
+
+/** Who reads text the parser cannot (design 6.3): the parser, then Jev, then Haiku for what Jev is unsure of. */
+export type Reader = "parser" | "jev" | "haiku";
+
+/** Free text read into commands. Ambiguous text runs nothing; AutoCraft replies with what it understood. */
+export type Reading =
+  | { kind: "commands"; commands: Command[]; items: ItemKey[]; reader: Reader; score?: number }
+  | { kind: "ambiguous"; understood: string; rest: string; reply: string };
+
+/** The person who sent a request, as the surface identified them. */
+export type Actor = { login: string; githubId: number | null };
+
+export type Request = {
+  actor: Actor;
+  /** The item the text was written on (a GitHub comment's item, the dashboard's open item); null on a list or a bare slash command. */
+  on: ItemKey | null;
+  /** Selected rows of a list, or items named in the text; empty means `on`. */
+  items: ItemKey[];
+  text: string;
+  via: Surface;
+  /** Where a reply goes back on the surface (a Discord interaction, a comment id). */
+  replyTo?: string;
+  /** The question the text answers, when the surface knows it. */
+  questionId?: number;
+};
+
+export type RefusedCode = "not-signed-in" | "no-write-access" | "not-tracked" | "not-found" | "already-answered" | "not-applicable" | "core-off";
+
+/** One item's result. `line` is the same one-line confirmation (or refusal) on every surface. */
+export type ItemResult =
+  | { item: ItemKey; ok: true; commands: Command[]; line: string; view: View }
+  | { item: ItemKey; ok: false; code: RefusedCode; line: string };
+
+export type RequestResult =
+  | { kind: "applied"; reading: Extract<Reading, { kind: "commands" }>; items: ItemResult[] }
+  | { kind: "ambiguous"; reading: Extract<Reading, { kind: "ambiguous" }>; line: string }
+  | { kind: "refused"; code: RefusedCode; line: string };

@@ -1,0 +1,59 @@
+// Core v2 contract: effects (design 3.6). Writes that are not pushes go to an outbox in the reducer's transaction; a worker
+// sends them through src/github/write.ts, idempotently. A failed effect is retried by the infra rule and never changes the
+// item's state, except a refused merge and a missing token, which next() reads as facts.
+import type { ItemKey } from "../item/contract.ts";
+
+export const EFFECT_KINDS = [
+  "comment", "comment-edit", "status-comment", "reply", "approve-runs", "rerun-failed", "close", "delete-branch",
+  "open-issue", "open-red-main-pr", "close-red-main-pr", "ask-author", "notify", "request-merge",
+] as const;
+export type EffectKind = (typeof EFFECT_KINDS)[number];
+
+/**
+ * One write. `as` is the login it runs as (a close, a merge-related write made as the person), null for the app.
+ * `key` makes it the same write: a second effect with the key is not added (effects.effect_key).
+ */
+export type Effect = { item: ItemKey; as: string | null; key: string | null } & (
+  | { kind: "comment"; body: string }
+  | { kind: "comment-edit"; commentId: string; body: string }
+  /** The one status comment per started item, edited when the state line changes. */
+  | { kind: "status-comment"; line: string; body: string }
+  /** A reply on the surface that asked (a Discord interaction, an agent call), besides the item's conversation. */
+  | { kind: "reply"; via: "github" | "discord" | "agent" | "dashboard"; ref: string | null; body: string }
+  | { kind: "approve-runs"; head: string }
+  | { kind: "rerun-failed"; head: string; runIds: string[] }
+  | { kind: "close"; reason: "completed" | "not-planned" | "duplicate"; duplicateOf?: ItemKey; comment?: string }
+  | { kind: "delete-branch"; branch: string }
+  /** A follow-up issue for a non-blocking finding, or a regression found after the merge. */
+  | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean }
+  | { kind: "open-red-main-pr"; branch: string; base: string; title: string; body: string }
+  | { kind: "close-red-main-pr"; branch: string }
+  | { kind: "ask-author"; author: string; body: string }
+  /** A notice to a person (an overdue wait's holder, at most daily). */
+  | { kind: "notify"; login: string; text: string }
+  /** The item joins its repo's merge queue (src/merge/adapter.ts): direct when its CI is fresh, else the next batch. */
+  | { kind: "request-merge"; head: string; mode: "direct" | "batch" }
+);
+
+export type EffectState = "pending" | "done" | "failed";
+
+/** One outbox row. */
+export type EffectRow = {
+  id: number;
+  effect: Effect;
+  state: EffectState;
+  tries: number;
+  nextAt: string;
+  createdAt: string;
+  doneAt: string | null;
+  error: string | null;
+  result: unknown;
+};
+
+/** How one send ended: done with what the write returned, or failed with the infra class it gives. */
+export type EffectOutcome =
+  | { ok: true; result: unknown }
+  | { ok: false; error: string; retry: boolean; refusedMerge?: { reason: string; canClear: boolean }; missingToken?: string };
+
+/** Effect retries follow the infra rule's times (design 3.6); after the last the row is failed and health lists it. */
+export const EFFECT_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];

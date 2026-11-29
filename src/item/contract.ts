@@ -1,0 +1,424 @@
+// Core v2 contract: the item state machine (design 2, 5, 6, 8.3). One row per open item holds one of 7 states; `next(facts)`
+// derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
+// the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
+import type { Command } from "../commands/contract.ts";
+import type { InfraLayer, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import type { Effect } from "../effects/contract.ts";
+import type { MergeEvent } from "../merge/adapter.ts";
+
+// ---- identity ------------------------------------------------------------------------------------------------------------
+
+export type ItemKind = "pr" | "issue";
+export type ItemKey = { repo: string; number: number };
+/** `<repo>#<n>`: an item's map key, and the ref of a wait on it. */
+export const itemId = (k: ItemKey): string => `${k.repo}#${k.number}`;
+/** Where a person acted. */
+export type Surface = "github" | "discord" | "agent" | "dashboard" | "cli";
+/** Where an intent came from: a person on a surface, the automatic merge rule, the Fix red main approval, or the cut-over. */
+export type Via = Surface | "auto" | "red-main" | "migration";
+/** Who did something, when and where. `login` is a GitHub login, or AUTO_RULE for the automatic merge rule. */
+export type By = { login: string; at: string; via: Via };
+
+/** The approver and starter of rows the automatic merge rule took up. No GitHub login has a space, so it is nobody's. */
+export const AUTO_RULE = "automatic merge rule";
+
+export const WEIGHT_MIN = 1;
+export const WEIGHT_MAX = 10;
+export const WEIGHT_DEFAULT = 5;
+export const WEIGHT_WORDS = { urgent: 10, high: 8, low: 2 } as const;
+
+// ---- states (2.2) ---------------------------------------------------------------------------------------------------------
+
+export const STATES = ["idle", "working", "waiting", "asking", "parked", "merged", "closed"] as const;
+export type State = (typeof STATES)[number];
+export const TERMINAL_STATES: readonly State[] = ["merged", "closed"];
+/** The states the sweep re-runs (design 2.6): not idle, parked or terminal. */
+export const SWEPT_STATES: readonly State[] = ["working", "waiting", "asking"];
+
+/** What a person asked for. `null` on the row is none. */
+export type Goal = "review" | "merge" | "implement";
+
+export type ParkedKind = "hold" | "backlog";
+export type Parked = { kind: ParkedKind; by: string; at: string };
+
+// ---- parts (2.1) ----------------------------------------------------------------------------------------------------------
+
+/**
+ * A numbered finding or change. `planned`: to be made before the item goes on (a blocking finding of an approved item, a
+ * person's `fix <n>`, or a yes to a recommendation that names it). `listed`: found, not planned; on an approved item it is
+ * filed as a follow-up issue at the merge and never holds it. `dropped`: a person dropped it. `fixed`: a push made it.
+ */
+export type PartState = "planned" | "listed" | "dropped" | "fixed";
+export type Part = {
+  /** From 1, in the order the review or the person listed it; never reused on the item. */
+  n: number;
+  title: string;
+  detail?: string;
+  source: "review" | "person" | "implement";
+  /** Blocks the merge: regression, security, data loss, or the PR does not do what it says (owner, 11-26). */
+  blocking: boolean;
+  /** Where the finding points (the review's file and line claim). */
+  file?: string;
+  line?: number;
+  /** The task whose result listed it. */
+  taskId?: number;
+  state: PartState;
+  droppedBy?: string;
+  droppedAt?: string;
+  /** The head the push that fixed it made. */
+  fixedAt?: string;
+  /** The follow-up issue filed for it. */
+  filedAs?: number;
+};
+
+// ---- waits (5.1) ----------------------------------------------------------------------------------------------------------
+
+export const WAIT_KINDS = ["ci", "runner", "pod", "github", "author", "item", "access", "paused", "backoff", "infra"] as const;
+export type WaitKind = (typeof WAIT_KINDS)[number];
+
+/**
+ * A wait's `ref` names the thing waited on; together with the kind it is the re-check key: an event that carries the same
+ * key re-runs exactly the items waiting on it (index item_state_wait). Forms by kind:
+ *
+ * | kind | ref |
+ * |---|---|
+ * | ci | the head sha, or `batch:<id>` for a merge batch's CI |
+ * | runner | the login whose Task Runner the task goes to first, or `repo:<repo>` for any runner opted in for the repo |
+ * | pod | `workspace:<repo>` or `build:<repo>` (the pool for the repo's environment) |
+ * | github | `item:<repo>#<n>` for data about this item (mergeable state, a reviewer's requested changes, a log), `rate-limit`, `budget:<action>` |
+ * | author | the author's login |
+ * | item | `<repo>#<n>` of the other item, or `batch:<id>` |
+ * | access | the login whose sign-in the write needs |
+ * | paused | `switch:<repo>`, `breaker:<step>`, `breaker:<step>:<repo>`, `surge`, `limit:<action>` |
+ * | backoff | `task:<id>` |
+ * | infra | the InfraLayer |
+ */
+export type RecheckKey = { kind: WaitKind; ref: string };
+
+type WaitBase<K extends WaitKind, D> = { kind: K; ref: string; since: string; detail: D };
+export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number }>;
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: "offline" | "busy" | "not-opted-in" | "manual-only" }>;
+export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror"; reason?: string; reviewer?: string }>;
+export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
+export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line" }>;
+export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
+/** `until` only for a limit (design I7). */
+export type PausedWait = WaitBase<"paused", { by: "switch" | "breaker" | "surge" | "limit"; step?: string }> & { until?: string };
+export type BackoffWait = WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer }> & { until: string };
+export type InfraWait = WaitBase<"infra", { layer: InfraLayer; taskId?: number; error?: string }>;
+export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
+
+/**
+ * A wait kind's bound before the row reads Delayed (design 2.6 overdue). A number is milliseconds; `ci-median-x2` is twice the
+ * repo's median CI time; `follows-item` takes the other item's; `until` is the wait's own time; `null` is no bound.
+ */
+export type WaitBound = number | "ci-median-x2" | "follows-item" | "until" | null;
+
+/** The design's table of wait kinds: what each waits for, what ends it and what re-checks it. English; the view translates. */
+export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; recheck: string; delayedAfter: WaitBound }> = {
+  ci: { waitsFor: "Checks at the head, or a batch's CI", endsOn: "Check results settle; the head changes", recheck: "Checks webhook; mirror poll", delayedAfter: "ci-median-x2" },
+  runner: { waitsFor: "A Task Runner that may take the task", endsOn: "A runner claims it", recheck: "Runner heartbeat, settings or opt-in change", delayedAfter: 30 * 60_000 },
+  pod: { waitsFor: "A workspace or build pod", endsOn: "The pod is ready", recheck: "Pod events; capacity freed", delayedAfter: 30 * 60_000 },
+  github: { waitsFor: "Data or permission GitHub has not given", endsOn: "The data arrives; the rule clears", recheck: "Any mirror event on the item; the registered poll", delayedAfter: 30 * 60_000 },
+  author: { waitsFor: "The author's push, reply or ready-for-review", endsOn: "Their push or comment", recheck: "Mirror event on the item", delayedAfter: null },
+  item: { waitsFor: "Another item or batch", endsOn: "That item merges, closes or moves", recheck: "That item's state change", delayedAfter: "follows-item" },
+  access: { waitsFor: "A person's sign-in, so a write runs as them", endsOn: "They sign in", recheck: "Sign-in event", delayedAfter: 24 * 60 * 60_000 },
+  paused: { waitsFor: "A switch, breaker or limit that covers this work", endsOn: "Resume; a raised limit; the limit's time", recheck: "Switch, breaker or limit change; the time coming due", delayedAfter: "until" },
+  backoff: { waitsFor: "A failure backoff", endsOn: "The time", recheck: "The time coming due", delayedAfter: "until" },
+  infra: { waitsFor: "A layer of AutoCraft that is unhealthy or misconfigured", endsOn: "Its health check passes", recheck: "Health change; every 60 minutes", delayedAfter: 0 },
+};
+
+/** The one recheck interval of an infra wait (design 3.5). */
+export const INFRA_RECHECK_MS = 60 * 60_000;
+
+// ---- questions (6) --------------------------------------------------------------------------------------------------------
+
+export const QUESTION_KINDS = ["recommendation", "decision", "author-work", "failed-twice", "cannot"] as const;
+export type QuestionKind = (typeof QUESTION_KINDS)[number];
+
+/** What a `cannot` question says only a person can do (design 5.2). */
+export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "ci-approval-denied" | "dependency-licence" | "merge-rule";
+
+/**
+ * What asked, in a form that can be re-checked: the question is withdrawn once it no longer holds (design 6.2). `head` is the
+ * item head it was asked at; any cause is gone once the head moves past it by someone else's push.
+ */
+export type Cause =
+  | { kind: "recommendation"; head: string | null; taskId: number }
+  | { kind: "decision"; head: string | null; taskId: number }
+  | { kind: "author-work"; head: string; from: string; taskId: number }
+  | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
+  | { kind: "cannot"; head: string | null; rule: CannotRule; detail?: string };
+
+export type QuestionOption = { label: string; commands: Command[] };
+export type QuestionState = "open" | "answered" | "withdrawn";
+
+export type Question = {
+  id: number;
+  item: ItemKey;
+  kind: QuestionKind;
+  text: string;
+  /** What a yes runs. */
+  recommendation: Command[];
+  options: QuestionOption[];
+  cause: Cause;
+  taskId: number | null;
+  askedAt: string;
+  /** The logins whose inbox shows it: starter, approver, the item's chat participants (owner, 11-28). */
+  inbox: string[];
+  state: QuestionState;
+  answer?: { by: By; text: string; commands: Command[] };
+  withdrawn?: { at: string; why: string };
+};
+
+/** What `next()` asks for; `ask()` (src/item/questions.ts) stores it. */
+export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause };
+
+// ---- the item row (2.1, 8.1) ----------------------------------------------------------------------------------------------
+
+/** A failing test or failure location, the key red-main comparisons use (design 4.3): never a check name. */
+export type FailingTest = { id: string; location?: string; check?: string };
+
+export type ItemRow = {
+  item: ItemKey;
+  kind: ItemKind;
+  state: State;
+  goal: Goal | null;
+  /** Goal merge: a full review first (`review and merge`). */
+  fullReview: boolean;
+  started: By | null;
+  /** The merge approval. On an issue: `implement and merge`. */
+  approved: By | null;
+  acceptedHead: string | null;
+  weight: number;
+  /** A red-main PR: the default branch's failing tests it exists to fix. */
+  redMain: FailingTest[] | null;
+  parts: Part[];
+  /** Set exactly in state waiting (I3). */
+  wait: Wait | null;
+  /** Set exactly in state parked (I5). */
+  parked: Parked | null;
+  /** An issue's implementation PR. */
+  prNumber: number | null;
+  version: number;
+  updatedAt: string;
+};
+
+// ---- facts (2.7, 2.8) -----------------------------------------------------------------------------------------------------
+
+/** A task that is live on the item, with what holds it while it is queued (check 4). */
+export type LiveTask = {
+  task: Task;
+  /** A run is claimed and running. */
+  claimed: boolean;
+  /** Queued: the wait that holds it (runner, pod, backoff, infra, paused), or null when nothing holds it and it may start. */
+  heldBy: Wait | null;
+};
+
+/** The retry counts of one task kind at one head (design 3.5); reset by a new head, a new instruction or an answer. */
+export type Tries = { head: string | null; work: number; infra: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean };
+
+/** Where a task the item needs would run first, for the wait it reads until a runner claims it. */
+export type RunnerFacts = {
+  /** The login whose runner is tried first (approver or starter), or null when only opted-in runners may take it. */
+  first: string | null;
+  /** A runner that may take a model task of this item is ready now. */
+  ready: boolean;
+  offlineSince?: string;
+  why?: "offline" | "busy" | "not-opted-in" | "manual-only";
+};
+
+/** A switch, breaker or limit that covers a step of this item, as the paused wait it gives. */
+export type Pause = { ref: string; by: "switch" | "breaker" | "surge" | "limit"; step?: string; until?: string };
+
+export type CiState = "pending" | "unreported" | "green" | "red";
+export type CiFacts = {
+  head: string;
+  state: CiState;
+  total: number;
+  running: number;
+  failing: FailingTest[];
+  failingChecks: string[];
+  /** Every failure is a time-out, a cancel or a lost runner (design 2.7 check 17). */
+  transient: boolean;
+  rerunsAtHead: number;
+  /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
+  noNewFailures: boolean | "unknown";
+  /** Fresh by src/merge/fresh.ts; `unknown` while it cannot be read. */
+  fresh: boolean | "unknown";
+  /** Fork runs wait for approval at this head. */
+  forkRunsAwaiting: boolean;
+  /** Commits after the accepted head touch `.github/` (fork runs are then never approved). */
+  touchesWorkflows: boolean;
+};
+
+/** The reviews that cover the item's code (checks 8–11). */
+export type ReviewFacts = {
+  /** The head is the accepted head or reached from it by AutoCraft's own pushes (I8). */
+  headAccepted: boolean;
+  /** A full review covers an accepted head. */
+  fullCovered: boolean;
+  /** A final check (or the full review) covers the head's code. */
+  finalCovered: boolean;
+  /** Goal review: the review is done and its recommendation is ready to ask. */
+  reviewDone: boolean;
+  /** The newest review task's result, for the recommendation. */
+  lastReviewTaskId: number | null;
+};
+
+export type MergeFacts = {
+  /** The merge queue says where the item stands; null when it is not in the queue. */
+  batch: { id: number; ref: string } | null;
+  behind: ItemKey | null;
+  /** GitHub says it can be merged now. */
+  mergeable: "mergeable" | "conflicting" | "unknown";
+  /** The last merge call was refused, and whether the reason can clear by itself. */
+  refused: { reason: string; canClear: boolean; at: string } | null;
+  /** The approver still has write access. */
+  approverCanWrite: boolean;
+  /** The approver's token for writes that run as them. */
+  approverToken: boolean;
+  /** A rule only a person can satisfy refuses the merge. */
+  humanRule: CannotRule | null;
+};
+
+type FactsBase = {
+  item: ItemKey;
+  row: ItemRow;
+  now: string;
+  question: Question | null;
+  live: LiveTask | null;
+  /** Retry counts by task kind at the current head. */
+  tries: Partial<Record<TaskKind, Tries>>;
+  runner: RunnerFacts;
+  /** Pauses that cover this item's steps, by task kind and `merge`. */
+  paused: Partial<Record<TaskKind | "merge", Pause>>;
+  /** Unhealthy layers, with when they went unhealthy. */
+  infra: Partial<Record<InfraLayer, string>>;
+};
+
+export type PrFacts = FactsBase & {
+  kind: "pr";
+  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; author: string; fork: boolean; maintainerCanModify: boolean };
+  ci: CiFacts;
+  review: ReviewFacts;
+  merge: MergeFacts;
+};
+
+export type IssueFacts = FactsBase & {
+  kind: "issue";
+  github: { state: "open" | "closed"; author: string; defaultBranch: string; defaultHead: string | null };
+  /** The issue review's result is ready to ask as a recommendation. */
+  reviewDone: boolean;
+  implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;
+};
+
+export type Facts = PrFacts | IssueFacts;
+
+// ---- next() (2.7, 2.8) ----------------------------------------------------------------------------------------------------
+
+/**
+ * The one decision. Five variants and nothing else (I6):
+ * - `start-task`: queue the task; the item reads `hold` until a run is claimed (state working once claimed).
+ * - `merge`: hand the item to the merge queue (src/merge/adapter.ts); `direct` when CI is fresh, `batch` when stale.
+ *   The item reads `hold` until the adapter reports (working while a merge call is in flight).
+ * - `wait`: state waiting on `wait`, after `effects` (approve fork runs, rerun failed jobs).
+ * - `ask`: state asking with one new question.
+ * - `done`: nothing to start: the item is in `state` (terminal, idle, parked, or stays working on a claimed run or asking on
+ *   an open question whose cause holds).
+ */
+export type Next =
+  | { type: "start-task"; task: TaskSpec; hold: Wait | null; why: string }
+  | { type: "merge"; mode: "direct" | "batch"; head: string; hold: Wait | null; why: string }
+  | { type: "wait"; wait: Wait; effects: Effect[]; why: string }
+  | { type: "ask"; ask: Ask; why: string }
+  | { type: "done"; state: "idle" | "working" | "asking" | "parked" | "merged" | "closed"; why: string };
+
+// ---- events (2.4, 2.6) ----------------------------------------------------------------------------------------------------
+
+/** What a person sent, as applied: the reader's commands, already authorised (src/commands). */
+export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string };
+export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null };
+
+/**
+ * Everything that can change an item (closed set). Item events carry the item; resource events carry re-check keys and
+ * re-run every item waiting on one of them.
+ */
+export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
+  | { kind: "opened"; itemKind: ItemKind }
+  | { kind: "head-moved"; head: string; own: boolean; pusher: string | null }
+  | { kind: "checks-changed"; head: string }
+  | { kind: "draft-changed"; draft: boolean }
+  | { kind: "mergeable-changed"; mergeable: "mergeable" | "conflicting" | "unknown" }
+  | { kind: "comment"; author: string; commentId: string }
+  | { kind: "review-submitted"; reviewer: string; state: string }
+  | { kind: "merged"; by: string | null; sha: string | null }
+  | { kind: "closed"; by: string | null }
+  | { kind: "reopened" }
+  | CommandEvent
+  | AnswerEvent
+  | { kind: "auto-eligible" }
+  | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
+  | { kind: "run-ended"; taskId: number; runId: number }
+  | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string }
+  | { kind: "merge-event"; event: MergeEvent }
+  /** An effect failed past its retries, or was refused for good (fork runs the approver may not approve). */
+  | { kind: "effect-failed"; effectId: number; effect: Effect["kind"]; error: string; refused: boolean }
+  | { kind: "sweep" }
+  | { kind: "migrated" }
+);
+
+/**
+ * Resource events. `keys` are the re-check keys the emitter knows are affected: `item-moved` carries `{ kind: "item", ref: "<repo>#<n>" }` of the
+ * item that moved (its dependants wait on it); `main-ci` also opens or closes the repo's red-main PR (src/item/red-main.ts).
+ */
+export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
+  | { kind: "item-moved"; other: ItemKey; state: State }
+  | { kind: "main-ci"; repo: string; head: string; red: boolean; failing: FailingTest[] }
+  | { kind: "runner-changed"; login: string }
+  | { kind: "opt-in-changed"; repo: string }
+  | { kind: "pod-ready"; repo: string; pool: "workspace" | "build" }
+  | { kind: "capacity-freed" }
+  | { kind: "signed-in"; login: string }
+  | { kind: "switch-changed"; repo: string | null }
+  | { kind: "breaker-changed"; ref: string }
+  | { kind: "limit-changed"; ref: string }
+  | { kind: "health-changed"; layer: InfraLayer; healthy: boolean }
+  | { kind: "time-due" }
+);
+
+export type Event = ItemEvent | RecheckEvent;
+export type EventKind = Event["kind"];
+
+/** One `item_events` row. */
+export type EventLine = { id: number; item: ItemKey; at: string; kind: EventKind; actor: string | null; via: Via | null; data: unknown; before: State | null; after: State; line: string };
+
+/** What the reducer did with one event for one item. */
+export type Reduced = { item: ItemKey; before: State | null; after: State; next: Next; changed: boolean; line: string | null };
+
+// ---- view (8.3) -----------------------------------------------------------------------------------------------------------
+
+export type ViewLabel = "Not started" | "Working" | "Waiting for author" | "Waiting" | "Needs answer" | "On hold" | "Backlog" | "Merged" | "Closed";
+
+export type View = {
+  item: ItemKey;
+  kind: ItemKind;
+  state: State;
+  label: ViewLabel;
+  /** The one state sentence, translated: the task and who runs it, the wait and what ends it, the question's recommendation. */
+  line: string;
+  /** The wait is past its bound (WAIT_TABLE). */
+  delayed: boolean;
+  goal: Goal | null;
+  fullReview: boolean;
+  weight: number;
+  people: { startedBy: string | null; approvedBy: string | null; heldBy: string | null; answeredBy: string | null };
+  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] } | null;
+  parts: Part[];
+  task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
+  queue: { place: number; of: number; batch: number | null } | null;
+  /** An issue's implementation PR; a PR's issue. */
+  link: ItemKey | null;
+  history: { at: string; kind: EventKind; actor: string | null; line: string }[];
+};

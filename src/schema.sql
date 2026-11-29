@@ -3393,3 +3393,186 @@ CREATE TABLE IF NOT EXISTS issue_reviews (
 );
 CREATE INDEX IF NOT EXISTS issue_reviews_item ON issue_reviews(repo, number, id);
 CREATE INDEX IF NOT EXISTS issue_reviews_workflow ON issue_reviews(workflow_id, id);
+
+-- Core v2 (src/item, src/task, src/effects): the item state machine, its tasks, questions, events and outbox. The shapes of
+-- the JSON columns are the types of src/item/contract.ts, src/task/contract.ts and src/effects/contract.ts. Written only by
+-- the reducer and the task and effect workers, and only while the core_v2 setting is on.
+
+-- One row per open item of a tracked repo, and the terminal row of an item that merged or closed under the core.
+-- state: idle | working | waiting | asking | parked | merged | closed. goal: review | merge | implement, NULL for none.
+-- On an issue an approval means `implement and merge`: its PR gets goal merge with a full review, approved by the same person.
+CREATE TABLE IF NOT EXISTS item_state (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  kind TEXT NOT NULL,                 -- 'pr' | 'issue'
+  state TEXT NOT NULL CHECK (state IN ('idle', 'working', 'waiting', 'asking', 'parked', 'merged', 'closed')),
+  goal TEXT CHECK (goal IN ('review', 'merge', 'implement')),
+  full_review INTEGER NOT NULL DEFAULT 0, -- goal merge: 1 for `review and merge` (a full review first)
+  started_by TEXT, started_at TEXT, started_via TEXT,
+  approved_by TEXT, approved_at TEXT, approved_via TEXT, -- the merge approval; it carries through AutoCraft's own pushes
+  accepted_head TEXT,                 -- the last head a person accepted, moved by our own pushes and accepted author commits
+  weight INTEGER NOT NULL DEFAULT 5 CHECK (weight BETWEEN 1 AND 10),
+  red_main TEXT,                      -- a red-main PR (design 4.4): JSON FailingTest[] it exists to fix; NULL for any other item
+  parts TEXT NOT NULL DEFAULT '[]',   -- JSON Part[]
+  wait_kind TEXT CHECK (wait_kind IN ('ci', 'runner', 'pod', 'github', 'author', 'item', 'access', 'paused', 'backoff', 'infra')),
+  wait_ref TEXT,
+  wait_since TEXT,
+  wait_until TEXT,                    -- only a backoff, or a pause for a limit
+  wait_detail TEXT,                   -- JSON: the wait's detail by kind
+  parked_kind TEXT CHECK (parked_kind IN ('hold', 'backlog')),
+  parked_by TEXT, parked_at TEXT,
+  pr_number INTEGER,                  -- an issue's implementation PR
+  version INTEGER NOT NULL DEFAULT 0, -- bumped by every write of the row
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, number),
+  CHECK ((state = 'waiting') = (wait_kind IS NOT NULL AND wait_ref IS NOT NULL AND wait_since IS NOT NULL)),
+  CHECK (wait_until IS NULL OR wait_kind IN ('backoff', 'paused')),
+  CHECK (wait_kind <> 'backoff' OR wait_until IS NOT NULL),
+  CHECK ((state = 'parked') = (parked_kind IS NOT NULL AND parked_by IS NOT NULL AND parked_at IS NOT NULL)),
+  CHECK (state <> 'idle' OR goal IS NULL)
+) WITHOUT ROWID;
+-- The re-check index: an event that carries a (kind, ref) key re-runs exactly the items waiting on it.
+CREATE INDEX IF NOT EXISTS item_state_wait ON item_state(wait_kind, wait_ref) WHERE wait_kind IS NOT NULL;
+CREATE INDEX IF NOT EXISTS item_state_state ON item_state(state);
+
+-- A piece of work on an item. kind: review | fix | ci-fix | conflict | update | implement | do. scope: a review's scope
+-- (full, delta, final, post-merge, issue) or a do task's form (push, read-only). state: queued | running | done | cancelled.
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('review', 'fix', 'ci-fix', 'conflict', 'update', 'implement', 'do')),
+  scope TEXT,
+  pushes INTEGER NOT NULL DEFAULT 0,  -- 1: the task may push (or open a PR); one such task is live per item
+  instruction TEXT,                   -- a person's words for a do task, or the preset's fixed instruction
+  trigger TEXT,                       -- JSON TaskTrigger: what started it (review id, failing checks, parts)
+  requested_by TEXT,                  -- the person who asked for it; NULL when next() started it
+  requested_via TEXT,
+  head_at_start TEXT,                 -- the item's head the task works from (the gate's head lease)
+  state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'cancelled')),
+  outcome TEXT CHECK (outcome IN ('pushed', 'replied', 'nothing-to-do', 'needs-decision', 'failed')),
+  result TEXT,                        -- JSON TaskResult: summary, findings, follow-ups, question, reply
+  pushed_head TEXT,
+  tries INTEGER NOT NULL DEFAULT 0,   -- work tries at head_at_start (design 3.5)
+  infra_failures INTEGER NOT NULL DEFAULT 0, -- infra failures at head_at_start
+  session_id INTEGER,                 -- item_sessions.id
+  created_at TEXT NOT NULL,
+  ended_at TEXT,
+  CHECK ((state IN ('done', 'cancelled')) = (ended_at IS NOT NULL)),
+  CHECK (outcome IS NULL OR state = 'done')
+);
+CREATE INDEX IF NOT EXISTS tasks_item ON tasks(repo, number, id);
+CREATE INDEX IF NOT EXISTS tasks_live ON tasks(state, created_at) WHERE state IN ('queued', 'running');
+-- Invariant I10: one live pushing task per item.
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_one_pushing ON tasks(repo, number) WHERE pushes = 1 AND state IN ('queued', 'running');
+
+-- A try of a task: claimed by a Task Runner (or the harness, for update) and ended once.
+-- end_kind: outcome (the session reported one), work-failed, infra (the layer in `layer`).
+CREATE TABLE IF NOT EXISTS task_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  try INTEGER NOT NULL,               -- 1-based work try this run belongs to
+  runner_login TEXT,                  -- whose Task Runner claimed it; NULL for a harness run
+  runner_helper TEXT,
+  call_id TEXT,
+  workspace_id TEXT,
+  claimed_at TEXT NOT NULL,
+  ended_at TEXT,
+  end_kind TEXT CHECK (end_kind IN ('outcome', 'work-failed', 'infra')),
+  outcome TEXT CHECK (outcome IN ('pushed', 'replied', 'nothing-to-do', 'needs-decision', 'failed')),
+  layer TEXT,                         -- end_kind infra: the InfraLayer that raised it
+  error TEXT,
+  gate TEXT,                          -- JSON GateRecord[]: each gate pass, each step's result
+  turns INTEGER NOT NULL DEFAULT 0,
+  cost REAL NOT NULL DEFAULT 0,
+  transcript TEXT,                    -- reference into the transcript store
+  CHECK ((ended_at IS NULL) = (end_kind IS NULL))
+);
+CREATE INDEX IF NOT EXISTS task_runs_task ON task_runs(task_id, id);
+CREATE INDEX IF NOT EXISTS task_runs_live ON task_runs(claimed_at) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS task_runs_call ON task_runs(call_id) WHERE call_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS task_runs_runner ON task_runs(runner_login, id) WHERE runner_login IS NOT NULL;
+
+-- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |
+-- read-only (reviews and replies, in a workspace of their own). state: live | ended.
+CREATE TABLE IF NOT EXISTS item_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  form TEXT NOT NULL CHECK (form IN ('push', 'read-only')),
+  workspace_id TEXT,
+  head TEXT,                          -- the tree the workspace holds
+  last_call_id TEXT,                  -- the model call a follow-up turn resumes
+  state TEXT NOT NULL CHECK (state IN ('live', 'ended')),
+  turns INTEGER NOT NULL DEFAULT 0,
+  cost REAL NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL,
+  ended_at TEXT
+);
+CREATE INDEX IF NOT EXISTS item_sessions_item ON item_sessions(repo, number, id);
+CREATE UNIQUE INDEX IF NOT EXISTS item_sessions_one_push ON item_sessions(repo, number) WHERE form = 'push' AND state = 'live';
+
+-- A question to the repo's maintainers (design 6). kind: recommendation | decision | author-work | failed-twice | cannot.
+-- state: open | answered | withdrawn. One open question per item.
+CREATE TABLE IF NOT EXISTS questions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('recommendation', 'decision', 'author-work', 'failed-twice', 'cannot')),
+  text TEXT NOT NULL,
+  recommendation TEXT NOT NULL,       -- JSON Command[]: what a yes runs
+  options TEXT NOT NULL DEFAULT '[]', -- JSON QuestionOption[]: other answers offered, each with its commands
+  cause TEXT NOT NULL,                -- JSON Cause: what asked; the question is withdrawn when it no longer holds
+  task_id INTEGER,                    -- the task whose outcome asked, if one did
+  asked_at TEXT NOT NULL,
+  inbox TEXT NOT NULL DEFAULT '[]',   -- JSON logins: starter, approver, the item's chat participants
+  state TEXT NOT NULL CHECK (state IN ('open', 'answered', 'withdrawn')),
+  answered_by TEXT, answered_at TEXT, answered_via TEXT,
+  answer_text TEXT,
+  answer_commands TEXT,               -- JSON Command[] the answer ran
+  withdrawn_at TEXT,
+  withdrawn_why TEXT
+);
+CREATE INDEX IF NOT EXISTS questions_item ON questions(repo, number, id);
+CREATE UNIQUE INDEX IF NOT EXISTS questions_open ON questions(repo, number) WHERE state = 'open';
+
+-- What happened to an item: one row per state change (invariant I9) and per event worth a history line.
+CREATE TABLE IF NOT EXISTS item_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  at TEXT NOT NULL,
+  kind TEXT NOT NULL,                 -- EventKind (src/item/contract.ts)
+  event_key TEXT,                     -- the event's identity (a delivery, a run end): the same key is applied once
+  actor TEXT,
+  via TEXT,
+  data TEXT,                          -- JSON: the event
+  state_before TEXT,
+  state_after TEXT NOT NULL,
+  line TEXT NOT NULL                  -- the sentence people read
+);
+CREATE INDEX IF NOT EXISTS item_events_item ON item_events(repo, number, id);
+CREATE INDEX IF NOT EXISTS item_events_at ON item_events(at);
+CREATE UNIQUE INDEX IF NOT EXISTS item_events_key ON item_events(repo, number, event_key) WHERE event_key IS NOT NULL;
+
+-- The outbox (design 3.6): writes that are not pushes, sent through src/github/write.ts by the effects worker.
+-- state: pending | done | failed. by_login: the person it runs as; NULL for the app.
+CREATE TABLE IF NOT EXISTS effects (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  kind TEXT NOT NULL,                 -- EffectKind (src/effects/contract.ts)
+  effect_key TEXT,                    -- what makes it the same write: a second effect with the key is not added
+  payload TEXT NOT NULL,              -- JSON Effect
+  by_login TEXT,
+  state TEXT NOT NULL CHECK (state IN ('pending', 'done', 'failed')),
+  tries INTEGER NOT NULL DEFAULT 0,
+  next_at TEXT NOT NULL,              -- when the worker may send it (again)
+  created_at TEXT NOT NULL,
+  done_at TEXT,
+  error TEXT,
+  result TEXT                         -- JSON: what the write returned (a comment id, an issue number)
+);
+CREATE INDEX IF NOT EXISTS effects_due ON effects(next_at) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS effects_item ON effects(repo, number, id);
+CREATE UNIQUE INDEX IF NOT EXISTS effects_key ON effects(effect_key) WHERE effect_key IS NOT NULL;
