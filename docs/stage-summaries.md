@@ -48,15 +48,15 @@
 
 ## Starting and answering
 
-**What.** A maintainer starts an item with a command (review, fix-up, implement or merge), and answers one recommendation when AutoCraft comes back.
+**What.** A maintainer says what they want for an item (review, merge, review and merge, implement, fix, hold, close), and answers one recommendation when AutoCraft comes back.
 
-**When.** Whenever someone picks an item. Small bug fixes that pass the merge rule start by themselves.
+**When.** Whenever someone picks an item. Small bug fixes that pass the automatic merge rule start by themselves.
 
-**Model.** None: commands are read without a model call.
+**Model.** Plain commands are read without a model. Jev, then Haiku, read free text.
 
-**You see.** The recommendation on GitHub, Discord, the item page and in your agent.
+**You see.** The same confirmation line and the same recommendation on GitHub, Discord, the item page and in your agent.
 
-**Can go wrong.** Text that is not fully understood runs nothing; AutoCraft answers with what it read.
+**Can go wrong.** Text that is not clearly understood runs nothing; AutoCraft answers with what it read.
 
 ## Label
 
@@ -70,110 +70,62 @@
 
 **Can go wrong.** In an Off repo, the stage only plans. A label a person set is skipped and reported.
 
-## Review
+## Item work
 
-**What.** Opus reviews every wanted pull request at its current head and gives a verdict with the full fix list.
+**What.** Carries every item a person started or approved to merge: one state per item, tasks in a workspace session on the item's own branch (review, fix, CI fix, conflict resolution, base update, implement, free-form requests), and one gate for every push.
 
-**When.** After CI is green on the head, highest rank first. New commits or discussion bring a pull request back, at most every two hours (a setting) and three times a day; a maintainer's comment or Review again lifts the wait.
+**When.** As soon as an event changes what the item needs: a push, a check result, a command, an answer, a Task Runner coming online.
 
-**Model.** Opus, with read-only tools in a sandboxed checkout.
+**Model.** Opus, Sonnet or Haiku on a Task Runner, by the task. Jev and Haiku read free-form answers.
 
-**You see.** The review, its reasons and its history on the item page.
+**You see.** One state line per item: Working on a task, Waiting for one named thing and what ends it, Needs answer, On hold, Merged or Closed.
 
-**Can go wrong.** A closed, draft or changed pull request is dropped and returns on a later pass.
-
-## Implement
-
-**What.** Implements a queued issue in a workspace: plans it, asks when facts or choices are open, writes the change and its tests, runs the checks and opens a pull request.
-
-**When.** For issues a maintainer queued, in repos with the `implement` feature.
-
-**Model.** Opus plans and writes, on the queuer's own Task Runner.
-
-**You see.** A question to the author or a maintainer, then a new pull request, or a recommendation when the attempt is stuck.
-
-**Can go wrong.** Checks that still fail after three rounds, a refused diff, a closed issue or a queuer without a ready Task Runner stop the attempt; it comes back with its options: try again, open as a draft, backlog or close.
-
-## Fix-up
-
-**What.** Applies the small fixes of a review to the contributor's branch, repairs failing format or lint checks and handles red CI on the default branch.
-
-**When.** After a review that lists fixes, or when a check fails.
-
-**Model.** Sonnet.
-
-**You see.** A new commit on the branch, or one comment listing the fixes.
-
-**Can go wrong.** If it cannot push, the contributor is asked. After two failed tries, it asks too.
-
-## Verify
-
-**What.** Records upstream CI as the verification of taken pull requests. Repos without CI get a build and test run.
-
-**When.** After a take verdict.
-
-**Model.** Sonnet plans a build when one is needed.
-
-**You see.** The verify result on the item and in the merge queue.
-
-**Can go wrong.** A private repo or a non-Rust repo without CI shows "not verified" and waits for an approval.
+**Can go wrong.** A task that fails for infrastructure reasons retries after 1, 5 and 15 minutes and then waits on the unhealthy layer. A task that fails twice at one head asks a person.
 
 ## Merge queue
 
-**What.** Merges pull requests that meet the rules in batches, and the rest once a maintainer approves them.
+**What.** Merges approved items. A pull request with fresh green CI merges at once; pull requests whose CI is stale share one batch and one CI run.
 
-**When.** Continuously, while the default branch is green.
+**When.** Continuously. A red default branch does not stop it: a pull request merges when it adds no new failing test.
 
-**Model.** Opus reviews each pull request once more before it merges.
+**Model.** None in the queue. The final code of an item approved without a full review gets one blocking-problems check while CI runs.
 
-**You see.** Each pull request with one state on the Queue page, and the batch it belongs to.
+**You see.** The place in line or the batch on the item and its status comment.
 
-**Can go wrong.** A red default branch holds every merge. A defect found in the last review becomes a fix-up or a question.
+**Can go wrong.** A pull request that fails alone in a batch goes to a CI fix with its approval kept. A person who merges by hand moves the default branch under the queue and can make CI results stale.
+
+## Fix red main
+
+**What.** For repos with the approval, opens an ordinary pull request with an empty commit when the default branch turns red. A CI fix task works on it, and it merges first in the queue.
+
+**When.** When the default branch settles red.
+
+**Model.** Opus or Sonnet in a CI fix task.
+
+**You see.** A pull request named after the failing tests. AutoCraft closes it when the default branch turns green by another route.
+
+**Can go wrong.** A fix that fails twice asks a maintainer.
 
 ## Post-merge review
 
-**What.** A second Opus review of a merge, reading what landed.
+**What.** Reviews what landed when AutoCraft changed the code after the approval, or merged by the automatic rule. Each defect becomes a follow-up issue.
 
-**When.** Once per merge that nobody approved, or whose code AutoCraft changed after the approval, oldest first. A pull request that merged as a person approved it gets none.
+**When.** After such a merge. A pull request that merged as a person approved it gets none.
 
 **Model.** Opus.
 
-**You see.** Findings on the item, and follow-up issues for defects; or that the pull request merged as approved and needs no review.
+**You see.** Follow-up issues.
 
-**Can go wrong.** An invalid reply is asked again. After three tries the review is held.
-
-## Security deep scan
-
-**What.** Audits one repo's default branch for reachable vulnerabilities, fixes confirmed findings privately and lands each fix quietly.
-
-**When.** Only when an operator starts a scan. It runs outside the daily pipeline.
-
-**Model.** Opus, area by area.
-
-**You see.** Findings on the Security page, visible to operators and maintainers.
-
-**Can go wrong.** A scan stops at its spend cap, or when an operator stops it.
-
-## Conversations
-
-**What.** A conversation with Opus about one item, shown on its page.
-
-**When.** When an operator or a maintainer with write access writes a message.
-
-**Model.** Opus, read-only.
-
-**You see.** The thread, with the latest tool step while Opus replies.
-
-**Can go wrong.** A daily message limit applies.
+**Can go wrong.** A regression the review finds starts a fix on the approver's Task Runner.
 
 ## What needs a person
 
-**What.** Starting an item, answering its recommendation, approving a merge, and blockers of an approved item.
+**What.** Starting an item, answering its recommendation, and hard blockers: a decision about scope, policy or architecture, author work nobody approved, a step that failed twice, and what only a person can do.
 
-**When.** As they come up. Operators and maintainers with write access on the repo answer.
+**When.** As they come up. Operators and maintainers with write access on the repo answer, in words.
 
-**Model.** The review and the implementation plan write the recommendation.
+**Model.** The review writes the recommendation.
 
-**You see.** Home and the item page.
+**You see.** Home and the item page; the question also goes to the inbox of whoever started or approved the item.
 
 **Can go wrong.** Nobody answers: only that item waits. A close that could not be made is listed on Home.
