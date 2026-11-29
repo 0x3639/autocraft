@@ -11,7 +11,7 @@ import { queueStatusEffects } from "../prstatus/write.ts";
 import { reposChangedSince } from "../data/item/index.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
-import { itemId, refs, type Facts, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
+import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
 import { reduce } from "../item/reduce.ts";
 import { loadFacts } from "../item/facts.ts";
@@ -22,11 +22,12 @@ import { unbuiltSeams, type SeamGroup } from "../item/not-built.ts";
 import { StoppedError } from "../agents/call.ts";
 import { HarnessFault } from "../task/session.ts";
 import { NotBuiltError } from "../item/not-built.ts";
-import { recordFault } from "./core-health.ts";
+import { recordFault, releaseFaults } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, layerHealthy } from "../effects/infra.ts";
-import { loadItemRows } from "../data/item/index.ts";
-import { dueEffects } from "../data/effects/index.ts";
+import { itemsInStates, loadItemRows } from "../data/item/index.ts";
+import { overdueNotices } from "../item/notices.ts";
+import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadBatchRun } from "../data/merge/index.ts";
@@ -89,9 +90,22 @@ export async function itemStep(db: Db, now: string, _deps?: Partial<CoreDeps>, _
 /** Each probed layer's health as this process last saw it. */
 const layerSeen = new Map<string, boolean>();
 
-/** `health-changed` for each layer whose health check (src/effects/infra.ts) flipped since the last item step: an infra wait on it ends when it passes. */
+/** The database handles of this process that released AutoCraft's own faults (src/runner/core-health.ts): a new process has new ones. */
+const released = new WeakSet<Db>();
+
+/**
+ * `health-changed` for each layer whose health check (src/effects/infra.ts) flipped since the last item step: an infra wait on
+ * it ends when it passes. The first item step of a process (a deploy) releases AutoCraft's own faults and re-checks every
+ * item that waits on layer `harness`.
+ */
 async function healthFlips(db: Db, now: string): Promise<number> {
   let n = 0;
+  if (!released.has(db)) {
+    await releaseFaults(db, now);
+    released.add(db);
+    await emit(db, { kind: "health-changed", layer: "harness", healthy: true, at: now, keys: [{ kind: "infra", ref: "harness" }] });
+    n++;
+  }
   for (const layer of probedLayers()) {
     const healthy = await layerHealthy(layer);
     const was = layerSeen.get(layer);
@@ -217,11 +231,14 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault, an
-    // unbuilt seam) and a fault before it ran. An own fault is listed on health, named as AutoCraft's in the run's error.
+    // unbuilt seam) and a fault before it ran. An own fault ends on layer `harness`: listed on health, and the task waits for
+    // a deploy (src/runner/core-health.ts harnessHealthy), with no backoff and no try.
     const message = e instanceof Error ? e.message : String(e);
     const own = e instanceof HarnessFault || e instanceof NotBuiltError;
     if (own) await recordFault(db, { at: clock(), taskId: task.id, kind: task.kind, item: task.item, error: message }).catch(() => {});
-    end = { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : own ? `AutoCraft's own fault, not the runner's: ${message}` : message };
+    end = own
+      ? { end: "infra", layer: "harness", error: `AutoCraft's own fault: ${message}` }
+      : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
   } finally {
     executing.delete(run.id);
   }
@@ -372,7 +389,23 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   for (const repo of [...(await loadTrackedRepos(db)).keys()].sort()) {
     await queueStatusEffects(db, repo, now).catch((e) => log(`status comments of ${repo}: ${e instanceof Error ? e.message : String(e)}`));
   }
+  const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule` };
+  return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices` };
+}
+
+/** Queues the overdue notices of waiting items (src/item/notices.ts); a notice already queued under its key is not added again. */
+async function queueNotices(db: Db, now: string): Promise<number> {
+  const rows: ItemRow[] = [];
+  let after: ItemKey | undefined;
+  for (;;) {
+    const page = await itemsInStates(db, ["waiting"], { after, limit: 500 });
+    rows.push(...(await loadItemRows(db, page)).values());
+    if (page.length < 500) break;
+    after = page[page.length - 1];
+  }
+  const effects = overdueNotices(rows, now);
+  if (!effects.length) return 0;
+  return (await db.write(() => insertEffects(db, effects, now))).length;
 }

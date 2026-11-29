@@ -245,7 +245,8 @@ function layersOf(kind: TaskKind): InfraLayer[] {
  * `"harness"` for a harness kind (HARNESS_KINDS) that nothing holds: the reducer claims it at once. Pure.
  *
  * Past the last infra retry the task waits `infra` while the failing layer is unhealthy, and, when its health check finds
- * nothing wrong, until INFRA_RECHECK_MS after the last failure; then it is tried again.
+ * nothing wrong, until INFRA_RECHECK_MS after the last failure; then it is tried again. A last failure on `harness`
+ * (AutoCraft's own fault) waits `infra` at once while that layer fails, which only a new process (a deploy) clears.
  */
 export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness" {
   const f = facts;
@@ -256,9 +257,11 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const pause = f.paused[task.kind];
   const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
   if (pause && !(asked && (pause.by === "switch" || pause.by === "surge"))) return pausedWait(f, pause);
-  // infra
+  // infra. AutoCraft's own fault (layer `harness`) has no backoff series: the task waits until a deploy releases it.
   const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
-  if (failures >= INFRA_FAILURES_MAX) {
+  if (tries?.lastLayer === "harness") {
+    if (f.infra.harness) return infraWait(f, "harness", id, "AutoCraft's own fault; a deploy re-checks it");
+  } else if (failures >= INFRA_FAILURES_MAX) {
     const layer = tries?.lastLayer ?? "runner";
     const recent = tries?.lastEndedAt ? Date.parse(f.now) - Date.parse(tries.lastEndedAt) < INFRA_RECHECK_MS : false;
     if (f.infra[layer] || recent) return infraWait(f, layer, id, f.infra[layer] ? "Its health check fails" : `${failures} infra failures at this head`);

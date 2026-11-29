@@ -412,7 +412,8 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
       requeue({ infraFailures: d.infraFailures, notBefore: d.until });
       break;
     case "infra":
-      requeue({ infraFailures: d.infraFailures, notBefore: null });
+      // AutoCraft's own fault counts as no layer's failure: the task's count stays.
+      requeue({ ...(d.layer !== "harness" && { infraFailures: d.infraFailures }), notBefore: null });
       break;
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
