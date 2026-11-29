@@ -40,9 +40,3 @@ export function isCounted(w: Written): boolean {
   return login === w.prAuthor || COUNTED_ASSOCIATIONS.includes(w.association ?? "");
 }
 
-/**
- * Cleaned text per comment id. The queue and the Decisions page recompute discussion state on every change, and
- * cleaning every body dominated that cost. An entry is used only while its raw body is unchanged, so an edit is seen.
- */
-const cleanMemo = new Map<string, { raw: string; clean: string }>();
-const CLEAN_MEMO_MAX = 100_000;

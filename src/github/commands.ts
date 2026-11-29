@@ -15,7 +15,7 @@ import { actorOf, type AccessRow } from "../data/access/index.ts";
 import { requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { sendRequest } from "./commands-request.ts";
-import { loadCommandWork, loadNudges, markQuestionShown, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
+import { loadCommandWork, loadNudges, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
 import { guardRepo } from "./guard.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "./git.ts";

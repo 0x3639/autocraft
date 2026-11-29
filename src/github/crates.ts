@@ -7,7 +7,6 @@ import { diffCacheDir } from "../task/review/diff.ts";
 import type { Crate } from "../security/types.ts";
 import { slugOf } from "../owners.ts";
 import { readEnvFor } from "../github/read.ts";
-import type { Db } from "../db/index.ts";
 
 const REPO_DIR = fileURLToPath(new URL("../..", import.meta.url));
 const MAX_MANIFESTS = 80;
@@ -82,11 +81,9 @@ export function cachedCratesOf(repo: string, sha: string): CrateInfo | null {
 }
 
 /**
- * The crates of a commit, fetched once and cached by sha. The planner reads the cached answer for a PR's review head (the
- * verification-unavailable fact of a repo without CI), so a write with `db` logs the PRs reviewed at that head for it; the
- * callers without a database fetch for commits no review is at (main heads, pre-push commits).
+ * The crates of a commit, fetched once and cached by sha.
  */
-export async function cachedCrates(repo: string, sha: string, fetch: CratesFetcher, db?: Db): Promise<CratesResult> {
+export async function cachedCrates(repo: string, sha: string, fetch: CratesFetcher): Promise<CratesResult> {
   const hit = cachedCratesOf(repo, sha);
   if (hit) return { ok: true, ...hit };
   const r = await fetch(repo, sha);

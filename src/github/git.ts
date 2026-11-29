@@ -9,7 +9,7 @@ import { envVar } from "../env.ts";
 import { APP_CREDENTIAL_ARGS } from "./install-token.ts";
 
 export { exec, type Exec, type ExecOpts, type ExecResult } from "./exec.ts";
-import type { Exec, ExecOpts, ExecResult } from "./exec.ts";
+import type { Exec, ExecResult } from "./exec.ts";
 
 /** Largest file read whole into memory for a conflict. */
 const MAX_FILE_BYTES = 1024 * 1024;

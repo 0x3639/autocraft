@@ -150,7 +150,7 @@ export async function runPrBuilds(db: Db, repo: string, log: (line: string) => v
   try {
     for (const c of (await selectPrBuilds(db, repo)).filter((x) => number === undefined || x.number === number)) {
       if (c.rust === null) {
-        const r = await cachedCrates(repo, c.head, deps.fetchCrates, db);
+        const r = await cachedCrates(repo, c.head, deps.fetchCrates);
         if (!r.ok) {
           // Recorded as an error so the head is not selected (and fetched) again; a new push is a new head.
           errors.push({ repo, number: c.number, head: c.head, scope, summary: oneLine(`no crate list: ${r.error}`) });

@@ -5,7 +5,7 @@
 import { ciAt } from "./ci-state.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { loadChecks } from "../data/mirror/index.ts";
-import { loadRunApprovals, markRereads, recordRuns as saveRuns, RUNS_DENIED, runsSig, saveRunResults } from "../data/merge/index.ts";
+import { loadRunApprovals, markRereads, recordRuns as saveRuns } from "../data/merge/index.ts";
 import type { RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
 

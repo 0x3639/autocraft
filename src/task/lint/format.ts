@@ -24,8 +24,6 @@ export const FORMAT_SCRIPT = [
   'for f in $files; do if ! cmp -s "a/$f" "b/$f"; then echo "diff -uN a/$f b/$f" >> /tmp/w/format.txt; diff -uN "a/$f" "b/$f" >> /tmp/w/format.txt || true; fi; done',
   "if [ -s /tmp/w/format.txt ]; then cp /tmp/w/format.txt /out/format.txt; fi",
 ].join("; ");
-/** The most files one formatter run names. */
-const FORMAT_FILES_MAX = 20;
 export const FORMAT_ARTIFACT = "format.txt";
 
 /** The formatter's `diff -ruN a b` output as a git-format diff, which validatePatch and `git apply` read. */
