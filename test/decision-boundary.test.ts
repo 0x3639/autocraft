@@ -42,6 +42,7 @@ const SHOWS: Record<Kind, readonly string[]> = {
     "src/workflow/cli.ts",
     "src/workflow/recommend.ts",
     "src/workflow/status.ts",
+    "src/workflow/waits.ts",
   ],
 };
 
