@@ -13,7 +13,7 @@ import { savePriorities, rescoreReach, type PriorityRow } from "../data/triage/i
 import { settleImpact, type Impact } from "./score.ts";
 import { loadUnsure } from "../data/inference/index.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
-import { itemsOf, plannedItems, type PlannedItem } from "../core/select-items.ts";
+import { itemsOf, triageDue, type TriageDue } from "../triage/select.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
@@ -22,9 +22,9 @@ const now = () => new Date().toISOString();
 
 export type Due = Item & { hash: string };
 
-/** The items the Plans send to rating: no priority row, or one made at other text. */
+/** The items due for rating (src/triage/select.ts): no priority row, or one made at other text. */
 async function dueItems(db: Db, by: By): Promise<Due[]> {
-  const planned = await plannedItems(db, "prioritize", { by });
+  const planned = await triageDue(db, "prioritize", { by });
   // itemsOf also reads class_hash, which the model steps do not take.
   return (await itemsOf(db, planned.map((p) => p.facts))).map(({ classHash: _, ...item }, i) => ({ ...item, hash: planned[i]!.facts.embedHash }));
 }
@@ -36,7 +36,7 @@ const waitMemo = new Map<string, { text: string; kept: string; waits: boolean }>
  * The items (refs) due for rating whose unsure Jev answer at their current text is kept because Haiku, which decides them, had no Task Runner: a pass
  * without one rates none of them, whether Jev may be called or not.
  */
-export async function waitsForHaiku(db: Db, due: readonly PlannedItem[]): Promise<Set<string>> {
+export async function waitsForHaiku(db: Db, due: readonly TriageDue[]): Promise<Set<string>> {
   const byRef = new Map(due.map((p) => [`${p.facts.repo}#${p.facts.number}`, p.facts]));
   const kept = await loadUnsure(db, PRIORITY.jev.id, [...byRef.keys()]);
   const keyOf = (ref: string): string => { const k = kept.get(ref)!; return `${k.hash} ${k.answer}`; };

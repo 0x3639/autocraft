@@ -1,12 +1,11 @@
 // GitHub side of the Label stage: ensure the label set exists, add labels to items.
 // Every call goes through the mirror's Querier (gh api graphql, rate-limit aware).
 import { CLI_BY, type By } from "../github/guard.ts";
-import { guardItem, guardRepo, type GuardedItem } from "../github/guard.ts";
+import { guardLabels, guardRepo, type GuardedItem } from "../github/guard.ts";
 import { setTimeout as sleepMs } from "node:timers/promises";
 import { addLabels, createLabel, WritePacedError, type Writer } from "../github/write.ts";
 import { Transient, type Querier } from "../mirror.ts";
-import { runnable } from "../core/select.ts";
-import { plannedItems } from "../core/select-items.ts";
+import { runnable, triageDue } from "../triage/select.ts";
 import { ALL_LABELS, type LabelDef } from "./set.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { ownerOf } from "../owners.ts";
@@ -75,14 +74,14 @@ export type ApplyOpts = { runId: string; limit?: number; apply: boolean; login?:
   stopAt?: number;
 };
 
-/** An item the Plans give labels to, and the labels to add. */
+/** An item due for labels (src/triage/select.ts), and the labels to add. */
 type Todo = { number: number; add: string[] };
 
 export async function applyLabels(db: Db, client: Querier, repo: string, o: ApplyOpts): Promise<ApplyResult> {
   const wait = o.wait ?? (sleepMs as Wait);
   const log = o.log ?? (() => {});
   const w: Writer = { db, login: o.login ?? "cli" };
-  const { may, held } = runnable(await plannedItems(db, "label", { repo, run: o.runId, refused: true }), o.by ?? CLI_BY);
+  const { may, held } = runnable(await triageDue(db, "label", { repo, run: o.runId, refused: true }), o.by ?? CLI_BY);
   if (held) log(`${repo}: ${held}`);
   let todo: Todo[] = may.map((p) => ({ number: p.facts.number, add: p.action.params!.add as string[] }));
   if (o.limit !== undefined) todo = todo.slice(0, o.limit);
@@ -113,10 +112,10 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     const writable = chunk.filter((r) => live(r)?.id && !gone.includes(r));
     for (const r of chunk) if (!live(r)?.id) res.failed.push(r.number);
     const idMap = new Map([...ids].map(([n, v]) => [n, v.id] as [number, string | null]));
-    // Each item is guarded right before its labels are written: the Plan must still add them.
+    // Each item is guarded right before its labels are written: its labels must still be due.
     const grants = new Map<number, GuardedItem>();
     for (const r of writable) {
-      const g = await guardItem(db, { repo, number: r.number }, { kind: "label" }, o.by ?? CLI_BY);
+      const g = await guardLabels(db, { repo, number: r.number }, o.by ?? CLI_BY, o.runId);
       if ("refused" in g) { log(`${repo}#${r.number}: not labelled: ${g.refused}`); res.skipped++; } else grants.set(r.number, g);
     }
     const guarded = writable.filter((r) => grants.has(r.number));

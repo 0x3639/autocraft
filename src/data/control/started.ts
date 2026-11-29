@@ -8,6 +8,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { AUTO_RULE, TERMINAL_STATES } from "../../item/contract.ts";
 import * as control from "./fragments.ts";
 import * as intake from "../intake/fragments.ts";
+import { resolveKeys, type KeySource } from "../keys.ts";
 
 const one = (eb: kx.AnyEb) => eb.lit(1).as("one");
 const live = (x: any, a: string) => x.where(`${a}.goal`, "is not", null).where(`${a}.state`, "not in", [...TERMINAL_STATES]);
@@ -56,4 +57,21 @@ export async function loadStartedRefs(db: Db, o: { repos?: readonly string[]; pe
     if (r.kind === "issue" && r.pr_number !== null) out.add(`${r.repo}#${Number(r.pr_number)}`);
   }
   return out;
+}
+
+/** The refs of `keys` that are in scope (`inScopeExpr`), whatever their kind or state. 1 statement. */
+export async function loadInScope(db: Db, keys: KeySource): Promise<Set<string>> {
+  if (Array.isArray(keys) && keys.length === 0) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all((q.k as any).selectFrom(resolveKeys(db, keys, "sk")).select(["sk.repo", "sk.number"])
+    .where((eb: any) => inScopeExpr(db, eb, "sk.repo", "sk.number")), { label: "control.loadInScope" }) as { repo: string; number: number }[];
+  return new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`));
+}
+
+/** The refs of the items a person put in the backlog (parked, kind backlog), optionally of one repo. 1 statement. */
+export async function loadBacklogRefs(db: Db, o: { repo?: string } = {}): Promise<Set<string>> {
+  const q = queryDb(db);
+  const rows = await q.all((q.k as any).selectFrom("main.item_state as s").select(["s.repo", "s.number"]).where("s.state", "=", "parked").where("s.parked_kind", "=", "backlog")
+    .$if(!!o.repo, (b: any) => b.where("s.repo", "=", o.repo)), { label: "control.loadBacklogRefs" }) as { repo: string; number: number }[];
+  return new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`));
 }

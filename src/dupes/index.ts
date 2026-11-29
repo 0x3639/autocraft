@@ -6,7 +6,7 @@
 import { localEmbedder, modelName } from "../embed/model.ts";
 import { VectorIndex } from "../embed/vectors.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
-import { plannedItems, type PlannedItem } from "../core/select-items.ts";
+import { triageDue, type TriageDue } from "../triage/select.ts";
 import { queueRoomPass } from "../agents/call.ts";
 import { checkPairs, defaultCheckDeps, type CheckDeps, type PairKey } from "./check.ts";
 import { loadUncheckedPairs, resetScansForCutoff } from "../data/triage/index.ts";
@@ -46,15 +46,15 @@ export function defaultDeps(db: Db): DupesDeps {
   return { index: new VectorIndex(localEmbedder({ name: modelName(), threads: 1 })), check: defaultCheckDeps(db) };
 }
 
-/** Items to scan, from the Plans: those with a stored vector at their current text and no scan at it. */
-const scanRefs = (planned: PlannedItem[], max: number): { repo: string; number: number }[] =>
+/** Items to scan (src/triage/select.ts): those with a stored vector at their current text and no scan at it. */
+const scanRefs = (planned: TriageDue[], max: number): { repo: string; number: number }[] =>
   planned.filter((p) => p.action.params?.scan).slice(0, max).map((p) => ({ repo: p.facts.repo, number: p.facts.number }));
 
 /**
- * Unchecked pairs of the items the Plans send to the pair check, most similar first. Pairs of a repo no Task Runner takes are
+ * Unchecked pairs of the items due for the pair check, most similar first. Pairs of a repo no Task Runner takes are
  * left out: their Haiku half could not run, so Jev is not asked either and they stay for a later job.
  */
-async function pairsToCheck(db: Db, planned: PlannedItem[], limit: number): Promise<PairKey[]> {
+async function pairsToCheck(db: Db, planned: TriageDue[], limit: number): Promise<PairKey[]> {
   const refs = planned.filter((p) => (p.action.params?.pairs as number) > 0).map((p) => ({ repo: p.facts.repo, number: p.facts.number }));
   if (!refs.length) return [];
   const taker = (await queueRoomPass(db)).taker;
@@ -75,11 +75,11 @@ export async function runDupes(db: Db, params: DupesParams = {}, log: (line: str
   if (!params.dryRun) await fillEmbedHashes(db); // planning writes nothing; a row whose hash was cleared by an edit outside sync would drop out of the scan and its pairs
   if (!params.dryRun) await resetScansForCutoff(db, SIM_THRESHOLD);
   const by = params.by ?? CLI_BY;
-  const planned = await plannedItems(db, "dupes", { model, by });
+  const planned = await triageDue(db, "dupes", { model, by });
   const todo = scanRefs(planned, SCAN_MAX);
   if (params.dryRun) {
     s.scanned = todo.length;
-    // Nothing was written, so the Plans loaded above still stand for the pair check.
+    // Nothing was written, so the items loaded above still stand for the pair check.
     log(`dupes: ${todo.length} items to scan, ${(await pairsToCheck(db, planned, limit)).length} pairs to check; dry run, nothing written`);
     return s;
   }
@@ -92,8 +92,8 @@ export async function runDupes(db: Db, params: DupesParams = {}, log: (line: str
     }
     log(`dupes: scanned ${s.scanned} items, ${s.pairsAdded} new pairs`);
   }
-  // A scan adds pairs, which changes what the Plans send to the pair check: loaded again. Without a scan the Plans loaded above stand.
-  const keys = await cancelled() ? [] : await pairsToCheck(db, todo.length ? await plannedItems(db, "dupes", { model, by }) : planned, limit);
+  // A scan adds pairs, which changes what is due for the pair check: loaded again. Without a scan the items loaded above stand.
+  const keys = await cancelled() ? [] : await pairsToCheck(db, todo.length ? await triageDue(db, "dupes", { model, by }) : planned, limit);
   if (keys.length) {
     const said = (verdicts: Record<string, number>) => Object.entries(verdicts).map(([k, n]) => `${n} ${k}`).join(", ") || "no verdicts";
     let handled = 0, haikuAlone = 0, done = 0;

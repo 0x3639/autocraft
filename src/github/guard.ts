@@ -13,6 +13,7 @@ import { AUTO_RULE, runsAs, TERMINAL_STATES } from "../item/contract.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { repoOffText } from "../core/scope.ts";
+import { loadTriage, triageRefusal } from "../triage/select.ts";
 
 /** Who asks for a write: the pipeline itself, or an operator (a job they requested, or a command they ran). */
 export type By = "pipeline" | { operator: string };
@@ -175,6 +176,22 @@ export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Prom
   const item = { scope: "item", action: { kind: "implement", bucket: "build" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
   const repo = { scope: "repo", need: "fix-issue", repo: ref.repo, as: "app" } as unknown as GuardedRepo;
   return { item, repo };
+}
+
+/**
+ * The grant for a triage label write on an item (src/labels): its labels are still due at the current classification run
+ * (src/triage/select.ts) and may be written for `by` (the global switch for the pipeline's own jobs; the repo's switch unless
+ * a person started or approved the item). Read right before the write. Made as the app.
+ */
+export async function guardLabels(db: Db, ref: Ref, by: By, run: string): Promise<GuardedItem | Refused> {
+  const name = `${ref.repo}#${ref.number}`;
+  const [t] = await loadTriage(db, { refs: [name], run });
+  if (!t) return { refused: `${name}: not an open item the pipeline tracks`, code: "untracked" };
+  const due = t.actions.find((a) => a.kind === "label");
+  if (!due) return { refused: `${name}: no labels are due for it any more`, code: "unplanned" };
+  const why = triageRefusal(t.facts, due, by);
+  if (why) return { refused: `${name}: ${why}` };
+  return { scope: "item", action: { kind: "label" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
 }
 
 /**

@@ -13,17 +13,16 @@ import { takersFirst } from "../agents/call.ts";
 import { jevAvailable } from "../agents/jev.ts";
 import { haikuBatches, runHaiku, runJev, type JevExtraAnswers } from "../classify/run.ts";
 import { prioritizeAnswered } from "../priority/index.ts";
-import { priorityDue } from "../core/decide-item.ts";
 import type { ClassifyExtras } from "../prompts/index.ts";
 import { AREAS, PRIORITY } from "../agents/steps.ts";
 import { keepJevAnswers } from "../agents/step.ts";
 import { fillClassHashes } from "../itemhash.ts";
 import { byOfJob, CLI_BY, type By } from "../github/guard.ts";
-import { itemPlans, itemsOf, plannedItems, type ItemPlans, type PlannedItem } from "../core/select-items.ts";
+import { itemsOf, loadTriage, priorityDue, triageDue, type TriageDue, type Triaged } from "../triage/select.ts";
 import { countItems } from "../data/mirror/index.ts";
 import { keepEarlierUsage } from "../data/inference/index.ts";
 import { classifyRun, countVerdicts, markHaikuAlone, setClassifyRun } from "../data/triage/index.ts";
-import { loadStartedRefs } from "../data/workflow/index.ts";
+import { loadStartedRefs } from "../data/control/started.ts";
 import type { StepContext } from "./steps.ts";
 import { areaListsDue, assignAreas, type AskedList, type AssignResult } from "../areas/assign.ts";
 import type { Db } from "../db/index.ts";
@@ -91,8 +90,8 @@ export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashe
 
 /**
  * The questions of priority.jev and areas.jev that are due for the items of `todo`, to ask in their classify requests (one Jev
- * request per item), with the priority text hash of each item asked for its impact. Priority is due from the item's Plan facts
- * (the Plan holds back the prioritize step while this request is due); an area question rides along on an issue only.
+ * request per item), with the priority text hash of each item asked for its impact. Priority is due from the item's triage facts
+ * (src/triage/select.ts holds back the prioritize step while this request is due); an area question rides along on an issue only.
  */
 async function classifyExtras(db: Db, plans: ClassifyPlans, todo: readonly Item[]): Promise<{ extras: Map<string, ClassifyExtras>; priority: Map<string, string>; lists: Map<string, AskedList> }> {
   const facts = new Map(plans.items.map((p) => [`${p.facts.repo}#${p.facts.number}`, p.facts]));
@@ -108,28 +107,28 @@ async function classifyExtras(db: Db, plans: ClassifyPlans, todo: readonly Item[
 }
 
 /**
- * The classify Plans of one job: loaded once, at its start, with the items a maintainer started work on (workflow.loadStartedRefs),
+ * The triaged items of one classify job: loaded once, at its start, with the items that hold started work (loadStartedRefs),
  * which go first in both passes.
  */
-export type ClassifyPlans = ItemPlans & { started: Set<string>; by: By };
+export type ClassifyPlans = { items: Triaged[]; started: Set<string>; by: By };
 
 export async function classifyPlans(db: Db, run: string, by: By = CLI_BY): Promise<ClassifyPlans> {
-  const plans = await itemPlans(db, "classify", { run });
-  return { ...plans, by, started: await loadStartedRefs(db, { refs: plans.items.filter((p) => p.plan.actions.some((a) => a.kind === "classify")).map((p) => p.facts) }) };
+  const items = await loadTriage(db, { run });
+  return { items, by, started: await loadStartedRefs(db) };
 }
 
 /** The classify actions of `bucket` in the step's order, with started items first (stable). */
-async function bucketItems(db: Db, plans: ClassifyPlans, bucket: "jev" | "haiku"): Promise<PlannedItem[]> {
-  const started = (p: PlannedItem) => (plans.started.has(`${p.facts.repo}#${p.facts.number}`) ? 0 : 1);
-  return (await plannedItems(db, "classify", { plans, bucket, by: plans.by })).map((p, i) => ({ p, i })).sort((a, b) => started(a.p) - started(b.p) || a.i - b.i).map((x) => x.p);
+async function bucketItems(db: Db, plans: ClassifyPlans, bucket: "jev" | "haiku"): Promise<TriageDue[]> {
+  const started = (p: TriageDue) => (plans.started.has(`${p.facts.repo}#${p.facts.number}`) ? 0 : 1);
+  return (await triageDue(db, "classify", { loaded: plans.items, bucket, by: plans.by })).map((p, i) => ({ p, i })).sort((a, b) => started(a.p) - started(b.p) || a.i - b.i).map((x) => x.p);
 }
 
 /**
- * The items the Plans send to Haiku for a second opinion in `run`: Jev is unsure of the type or of a flag and Haiku has no verdict as new as Jev's.
- * `jevDone`: the items Jev classified in this job since `plans` were loaded; they are decided again on their new verdicts.
+ * The items due for a second opinion from Haiku in `run`: Jev is unsure of the type or of a flag and Haiku has no verdict as new as Jev's.
+ * `jevDone`: the items Jev classified in this job since `plans` were loaded; they are loaded again with their new verdicts.
  */
 async function haikuItems(db: Db, run: string, limit: number, plans: ClassifyPlans, jevDone: ReadonlySet<string>): Promise<Item[]> {
-  const fresh = jevDone.size ? (await itemPlans(db, "classify", { run, refs: jevDone })).items : [];
+  const fresh = jevDone.size ? await loadTriage(db, { run, refs: jevDone }) : [];
   const now: ClassifyPlans = { by: plans.by, started: plans.started, items: [...plans.items.filter((p) => !jevDone.has(`${p.facts.repo}#${p.facts.number}`)), ...fresh] };
   const todo = (await takersFirst(db, await bucketItems(db, now, "haiku"), (p) => [p.facts.repo], (p) => [p.facts])).slice(0, limit);
   return await itemsOf(db, todo.map((p) => p.facts));
@@ -166,7 +165,7 @@ async function haikuOnlyPass(ctx: StepContext, run: string, items: Item[], hashe
 }
 
 /**
- * Open items the Plans send to Jev in `run`, with each due item's input hash. "all" takes only items without a verdict.
+ * Open items due for Jev in `run`, with each due item's input hash. "all" takes only items without a verdict.
  * The hashes are stored on the item row (src/itemhash.ts), so no body is read for items that are up to date.
  */
 export async function jevItems(db: Db, _run: string, mode: "new" | "all", plans: ClassifyPlans): Promise<{ open: number; due: Item[]; hashes: Map<string, string> }> {
