@@ -1,21 +1,76 @@
 // After the merge (design 4.5): follow-up issues for listed parts, the post-merge review trigger, and the automatic fix of
-// a regression on the original approver's runner. Follow-ups never hold a merge. T2.12.
+// a regression on the original approver's runner. Follow-ups never hold a merge: they are effects of a merged item, and
+// nothing in next() reads them. T2.12.
+import { loadMainFixApprovals, readConfig, SETTINGS } from "../data/control/index.ts";
+import { ensureItemRow, loadItemRow } from "../data/item/index.ts";
+import { tasksOf } from "../data/task/index.ts";
 import type { Db } from "../db/index.ts";
+import { emit } from "../item/events.ts";
+import { AUTO_RULE, itemId, type ItemKey, type ItemRow } from "../item/contract.ts";
+import { pipelineLogin } from "../review/discussion.ts";
+import { issueBody, issueTitle, refusal } from "../postmerge/template.ts";
 import type { Effect } from "./contract.ts";
-import type { ItemKey, ItemRow } from "../item/contract.ts";
-import { notBuilt } from "../item/not-built.ts";
 
-/** The follow-up issues to file for an item that merged: its listed parts and its tasks' follow-ups. */
+/**
+ * The follow-up issues to file for an item that merged: its listed parts (not yet filed) and its tasks' follow-ups. Each
+ * effect has a key from the part or the task, so asking again adds nothing. Text that names the product or the pipeline's
+ * account is not filed (the same refusal as the post-merge filing).
+ */
 export async function followUpEffects(db: Db, item: ItemKey, at: string): Promise<Effect[]> {
-  return notBuilt("followUpEffects");
+  const row = await loadItemRow(db, item);
+  if (!row) return [];
+  const login = await pipelineLogin(db);
+  const out: Effect[] = [];
+  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, part?: number): void => {
+    const t = issueTitle(title);
+    const body = issueBody({ number: item.number, body: bodyText, file, line });
+    if (!t || refusal([title, bodyText, t, body], login)) return;
+    out.push({ item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }) });
+  };
+  for (const p of row.parts) {
+    if (p.state !== "listed" || p.filedAs !== undefined) continue;
+    add(`followup:${itemId(item)}:part:${p.n}`, p.title, p.detail ?? p.title, p.file ?? null, p.line ?? null, p.n);
+  }
+  for (const t of await tasksOf(db, item)) {
+    if (t.state !== "done") continue;
+    (t.result?.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:task:${t.id}:${i}`, f.title, f.body, null, null));
+  }
+  void at;
+  return out;
 }
 
-/** A post-merge review is due only when AutoCraft changed code after the approval, or the automatic rule merged. */
+/**
+ * A post-merge review is due only when AutoCraft changed code after the approval (a pushing task ended with a push at or
+ * after it), or the automatic merge rule merged. Not due when one was already started, or the item was never approved.
+ */
 export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string): Promise<boolean> {
-  return notBuilt("postMergeReviewDue");
+  void mergedSha;
+  if (!row.approved) return false;
+  const tasks = await tasksOf(db, row.item);
+  if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return false;
+  if (row.approved.login === AUTO_RULE) return true;
+  const since = Date.parse(row.approved.at);
+  return tasks.some((t) => t.pushes && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
 }
 
-/** A regression the post-merge review found: its follow-up issue gets goal implement on the original approver's runner. */
+/**
+ * A regression the post-merge review found: its follow-up issue gets `implement and merge` as the original approver's work,
+ * so their Task Runner runs it. Where the merge was automatic, the person who approved Fix red main on the repo stands in;
+ * with neither, or with the setting `postmerge_followup_implement` off, nothing starts. An issue that already has a goal is
+ * left to the people working on it.
+ */
 export async function onRegression(db: Db, merged: ItemKey, issue: number, at: string): Promise<void> {
-  return notBuilt("onRegression");
+  if (!(await readConfig(db, [SETTINGS.postmergeFollowupImplement.name])).postmergeFollowupImplement) return;
+  const row = await loadItemRow(db, merged);
+  let login = row?.approved && row.approved.login !== AUTO_RULE ? row.approved.login : null;
+  if (!login) login = (await loadMainFixApprovals(db, [merged.repo])).get(merged.repo)?.by ?? null;
+  if (!login) return;
+  const target = { repo: merged.repo, number: issue };
+  const issueRow = await ensureItemRow(db, target, "issue", at);
+  if (issueRow.goal !== null || issueRow.started !== null) return;
+  await emit(db, {
+    item: target, at, key: `regression-fix:${itemId(merged)}:${issue}`, kind: "command",
+    by: { login, at, via: "auto" }, commands: [{ word: "implement", thenMerge: true }],
+    text: `Fix of the regression found after the merge of ${itemId(merged)}.`,
+  });
 }
