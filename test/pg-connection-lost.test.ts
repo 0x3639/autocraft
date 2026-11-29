@@ -87,6 +87,13 @@ test("a broken connection is dropped; reads and work that never reached the serv
     assert.equal(calls, 1);
     assert.equal(exitCodeOf(midway), DB_LOST_EXIT);
 
+    // A COMMIT that breaks (the server ended the idle transaction) is not run again, nor is the callback.
+    failures.push({ match: /^commit$/, error: lost("25P03", "terminating connection due to idle-in-transaction timeout") });
+    calls = 0;
+    const ended = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("w"); }).catch((e: unknown) => e);
+    assert.ok(ended instanceof ConnectionLost, String(ended));
+    assert.equal(calls, 1);
+
     // Another network client's failure with the same socket code is the caller's own error, not a lost database connection.
     const fetchFailed = new TypeError("fetch failed", { cause: lost("ECONNRESET", "read ECONNRESET") });
     const other = await db.write(async () => { await db.prepare("SELECT n FROM t").all(); throw fetchFailed; }).catch((e: unknown) => e);
