@@ -379,6 +379,8 @@ export type ReviewFacts = {
   lastReviewTaskId: number | null;
   /** That review's recommendation; null while none is ready. */
   recommendation: Recommendation | null;
+  /** The accepted head is our push the mirror has not seen yet: reached from the mirror's head by our own pushes alone (next() waits github "mirror"). */
+  aheadOfMirror?: boolean;
 };
 
 /**

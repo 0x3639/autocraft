@@ -224,7 +224,8 @@ export type GateResult =
   | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string } };
 
 /** A gate pass as kept on its run (task_runs.gate). */
-export type GateRecord = { at: string; turn: number; result: GateResult };
+/** `commit`: the commit the pass judged (`GateInput.commit`), so a later try can find the change whose push or PR failed. */
+export type GateRecord = { at: string; turn: number; result: GateResult; commit?: string };
 
 /** A refusal at steps 2–5 goes back to the session at most twice per try; the third ends the try as failed. */
 export const GATE_REFUSALS_MAX = 2;
