@@ -1,35 +1,117 @@
-// The Items page on the new core: a filtered list of items, each with its label and state line. Quick views are the few labels people look at most;
-// every other label is in the filter menu. Pasted text only filters; a command goes to the selected rows through the same request call as everywhere.
-import { useEffect, useMemo, useState } from "react";
+// The Items page on the new core: a filtered list of items, each with its label and state line. The search box takes words and
+// qualifiers (src/core/item-query.ts), kept in the URL as `q`; staff pick between the quick views (Needs you, Mine, All), the
+// Filters panel holds the common searches and changes one qualifier each, and the active qualifiers show as removable chips.
+// Pasted text only filters; a command goes to the selected rows through the same request call as everywhere.
+import { useEffect, useId, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { FunnelIcon, XIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
+import {
+  COMMON_SEARCHES, DEFAULT_QUERY, itemOfValue, KINDS, parseItemQuery, presetOf, QUICK_VIEWS, termValues, tokens, VIEWER_QUERY, withTerm, type Preset, type QueryKey, type QueryTerm,
+} from "../../../../../src/core/item-query.ts";
 import { useApi, useQuery } from "../../../api/client";
 import type { ItemKey, ItemsRow, ViewLabel } from "../../../api/v2";
 import type { ViewProps } from "../../../registry/types";
+import { Button } from "../../../ui/atoms/Button";
+import { Chip } from "../../../ui/atoms/Chip";
 import { Pending } from "../../../ui/atoms/Pending";
+import { Select } from "../../../ui/atoms/Select";
 import { cn } from "../../../ui/cn";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { SearchField } from "../../../ui/molecules/SearchField";
+import { Segmented } from "../../../ui/molecules/Segmented";
 import { useIsPhone } from "../../../shell/useMedia";
+import { useUser } from "../../../shell/UserContext";
 import { itemPath } from "../../../lib/links";
 import { ItemBody } from "./ItemV2";
 import { RequestBox } from "./RequestBox";
 import { labelText, StateLine } from "./StateLine";
 
-const QUICK: ViewLabel[] = ["Needs answer", "Working", "Waiting", "Not started"];
-const MORE: ViewLabel[] = ["Waiting for author", "On hold", "Backlog", "Merged", "Closed"];
+const STATUSES: ViewLabel[] = ["Needs answer", "Working", "Waiting", "Waiting for author", "Not started", "On hold", "Backlog", "Merged", "Closed"];
+const SORT_OPTIONS: [string, string][] = [
+  ["updated", "Recently changed"], ["created", "Newest"], ["created-asc", "Oldest"], ["comments", "Most discussed"], ["priority", "Priority"], ["discord", "Discord mentions"],
+];
 const keyOf = (k: ItemKey) => `${k.repo}#${k.number}`;
 /** `?open=repo#number` names the item the side panel shows. */
 const openOf = (v: string | null): ItemKey | null => { const m = /^(.+)#(\d+)$/.exec(v ?? ""); return m ? { repo: m[1]!, number: Number(m[2]) } : null; };
 const githubState = (r: ItemsRow) => (r.label === "Merged" ? "merged" : r.label === "Closed" ? "closed" : "open") as "open" | "merged" | "closed";
 
+/** The quick view `q` is: the one with the most of its terms in `q`; null when none is. */
+function quickOf(q: string): Preset | null {
+  const have = new Set(tokens(q));
+  let best: Preset | null = null;
+  for (const v of QUICK_VIEWS) {
+    const need = tokens(v.query);
+    if (need.every((x) => have.has(x)) && (!best || need.length > tokens(best.query).length)) best = v;
+  }
+  return best;
+}
+
+const KEY_LABEL: Partial<Record<QueryKey, string>> = {
+  type: "Type", state: "State", label: "Label", priority: "Priority", area: "Area", author: "Author", repo: "Repository", kind: "Kind", size: "Size", ci: "CI", autocraft: "AutoCraft", step: "Step",
+};
+const VALUE_LABEL: Record<string, string> = { issue: "Issues", pr: "Pull requests", open: "Open", closed: "Closed", merged: "Merged", green: "passed", red: "failed", pending: "running" };
+const FLAG_LABEL: Record<string, string> = {
+  draft: "Drafts", ready: "Ready pull requests", outside: "Outside authors", mine: "Mine", asked: "Asks me", approved: "Approved for merge", duplicate: "Duplicates",
+  security: "Security", stuck: "Stuck", stale: "Unchanged for days", "outside-held": "Held outside authors",
+};
+const HAS_LABEL: Record<string, string> = { pr: "linked item", label: "label", priority: "priority", area: "area", kind: "classification", discord: "Discord mention", response: "maintainer reply" };
+
+/** A term in words: "Label: bug", "No label", "Not author: eve". */
+function termLabel(term: QueryTerm): string {
+  const vs = term.values;
+  const not = (s: string) => (term.not ? t("Not {f}", { f: s }) : s);
+  switch (term.key) {
+    case "flag": return not(vs.map((v) => t(FLAG_LABEL[v] ?? v)).join(", "));
+    case "has": return vs.map((v) => (term.not ? t("No {f}", { f: t(HAS_LABEL[v] ?? v) }) : t("Has {f}", { f: t(HAS_LABEL[v] ?? v) }))).join(", ");
+    case "discord": return not(t("On Discord"));
+    case "review": return not(t("Clean review"));
+    case "kind": return not(t("{key}: {value}", { key: t("Kind"), value: vs.map((v) => KINDS[v] ?? v).join(", ") }));
+    case "items": return not(vs.map((v) => { const i = itemOfValue(v); return i ? `${i.owner ? `${i.owner}/` : ""}${i.repo}#${i.number}` : v; }).join(", "));
+    default: return not(t("{key}: {value}", { key: t(KEY_LABEL[term.key] ?? term.key), value: vs.map((v) => t(VALUE_LABEL[v] ?? v)).join(", ") }));
+  }
+}
+
+type ActiveFilter = { key: string; label: string; without: string };
+
+/** The qualifiers of `q` as removable filters, sort and the quick view's own terms aside. */
+function activeFilters(q: string, skip: readonly string[]): ActiveFilter[] {
+  const toks = tokens(q);
+  const out: ActiveFilter[] = [];
+  toks.forEach((tok, i) => {
+    if (skip.includes(tok)) return;
+    const p = parseItemQuery(tok);
+    const term = p.terms.length === 1 ? p.terms[0]! : null;
+    if (term) out.push({ key: `${i}`, label: termLabel(term), without: toks.filter((_, j) => j !== i).join(" ") });
+  });
+  return out;
+}
+
+/** A filter control: its visible label above a select. */
+function FilterField({ label, value, onChange, options }: { label: string; value: string; onChange: (v: string) => void; options: [string, string][] }) {
+  const id = useId();
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <label htmlFor={id} className="text-xs font-medium text-ink/70">{label}</label>
+      <Select id={id} value={value} onChange={(e) => onChange(e.target.value)} className="w-full">
+        {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      </Select>
+    </div>
+  );
+}
+
 export function ItemsV2View(_: ViewProps) {
   const [params, setParams] = useSearchParams();
+  const user = useUser();
+  const staff = user.role !== "viewer";
+  const home = staff ? DEFAULT_QUERY : VIEWER_QUERY;
   const label = (params.get("label") as ViewLabel | null) ?? undefined;
-  const q = params.get("q") ?? "";
+  const q = params.get("q") ?? home;
   const phone = useIsPhone();
   const open = phone ? null : openOf(params.get("open"));
   const [text, setText] = useState(q);
+  useEffect(() => setText(q), [q]);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const api = useApi();
   const filter = { ...(label ? { label } : {}), ...(q ? { q } : {}) };
@@ -70,27 +152,55 @@ export function ItemsV2View(_: ViewProps) {
   if (!data) return <Pending error={error} />;
   const openHref = (p: URLSearchParams, k: string) => { const n = new URLSearchParams(p); n.set("open", k); return `?${n}`; };
   const closeHref = (() => { const n = new URLSearchParams(params); n.delete("open"); return `?${n}`; })();
-  const chip = (l: ViewLabel) => (
-    <button key={l} type="button" aria-pressed={label === l} onClick={() => set({ label: label === l ? null : l })}
-      className={cn("inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-sm max-md:h-11", label === l ? "border-accent bg-accent/10 text-accent-ink" : "border-line-strong text-ink/80 hover:bg-ink/[0.06]")}>
-      {labelText(l)}<span className="text-ink/50">{data.counts[l] ?? 0}</span>
-    </button>
-  );
+  const setQ = (v: string) => set({ q: v.trim() === home ? null : v.trim() });
+  const quick = staff ? quickOf(q) : null;
+  const chips = activeFilters(q, quick ? tokens(quick.query) : []);
+  const one = (key: QueryKey) => termValues(q, key)[0] ?? "";
+  const setOne = (key: QueryKey) => (v: string) => setQ(withTerm(q, key, v ? [v] : []));
+  const parsed = parseItemQuery(q);
+  const sort = `${parsed.sort.by}${parsed.sort.asc ? "-asc" : ""}`;
+  const any: [string, string] = ["", t("Any")];
+  // Merged and closed items are not open: picking either drops the open-state term.
+  const setStatus = (v: string) => set({ label: v || null, ...(v === "Merged" || v === "Closed" ? { q: withTerm(q, "state", []) || null } : {}) });
   return (
     <div className={cn("mx-auto grid w-full gap-4 px-4 py-4", open ? "max-w-7xl grid-cols-[minmax(0,1fr)_minmax(0,32rem)]" : "max-w-4xl grid-cols-1")}>
     <div className="flex min-w-0 flex-col gap-3">
       <h1 className="text-lg font-semibold">{t("Items")}</h1>
-      <SearchField label={t("Search items")} placeholder={t("Search items")} value={text} onChange={setText} onSubmit={(v) => set({ q: v.trim() || null })} />
-      <div role="group" aria-label={t("Quick views")} className="flex flex-wrap items-center gap-2">
-        {QUICK.map(chip)}
-        <label className="flex items-center gap-1.5 text-sm text-ink/70">
-          <span>{t("More")}</span>
-          <select aria-label={t("More filters")} value={label && MORE.includes(label) ? label : ""} onChange={(e) => set({ label: e.target.value || null })} className="h-8 rounded border border-line bg-sunken px-2 text-sm max-md:h-11 max-md:text-[16px]">
-            <option value="">{t("All")}</option>
-            {MORE.map((l) => <option key={l} value={l}>{labelText(l)} ({data.counts[l] ?? 0})</option>)}
-          </select>
-        </label>
+      <div className="flex flex-wrap gap-2">
+        <div className="min-w-0 flex-1 basis-48">
+          <SearchField label={t("Search items")} placeholder={t("Words, refs or links, or is:open label:bug")} value={text} onChange={setText} onSubmit={(v) => setQ(v)} />
+        </div>
+        <Button icon={FunnelIcon} aria-expanded={filtersOpen} aria-controls="items-filters" onClick={() => setFiltersOpen(!filtersOpen)} className="max-md:h-11">
+          {t("Filters")}
+          {chips.length + (label ? 1 : 0) > 0 && <span className="num rounded-full bg-ink/10 px-1.5 text-2xs leading-4">{chips.length + (label ? 1 : 0)}</span>}
+        </Button>
       </div>
+      {staff && (
+        <Segmented label={t("Quick views")} value={quick?.id ?? ""} onChange={(id) => setQ(QUICK_VIEWS.find((v) => v.id === id)!.query)}
+          options={QUICK_VIEWS.map((v) => ({ value: v.id, label: t(v.label), count: data.presets[v.id] ?? 0 }))} />
+      )}
+      {filtersOpen && (
+        <div id="items-filters" role="group" aria-label={t("Filters")} className="grid grid-cols-2 gap-3 rounded border border-line bg-panel p-3 sm:grid-cols-3 lg:grid-cols-5">
+          <FilterField label={t("Common searches")} value={COMMON_SEARCHES.find((c) => c === presetOf(q))?.id ?? ""}
+            onChange={(id) => { const c = COMMON_SEARCHES.find((x) => x.id === id); if (c) setQ(c.query); }}
+            options={[["", t("Choose")], ...COMMON_SEARCHES.map((c): [string, string] => [c.id, `${t(c.label)} (${data.presets[c.id] ?? 0})`])]} />
+          <FilterField label={t("Repository")} value={one("repo")} onChange={setOne("repo")} options={[any, ...data.repos.map((r): [string, string] => [r, r])]} />
+          <FilterField label={t("Type")} value={one("type")} onChange={setOne("type")} options={[any, ["issue", t("Issues")], ["pr", t("Pull requests")]]} />
+          <FilterField label={t("Status")} value={label ?? ""} onChange={setStatus} options={[any, ...STATUSES.map((l): [string, string] => [l, `${labelText(l)} (${data.counts[l] ?? 0})`])]} />
+          <FilterField label={t("Sort")} value={sort} onChange={(v) => setQ(withTerm(q, "sort", v === "updated" ? [] : [v]))} options={SORT_OPTIONS.map(([v, l]): [string, string] => [v, t(l)])} />
+        </div>
+      )}
+      {(chips.length > 0 || label) && (
+        <ul className="flex flex-wrap gap-1.5" aria-label={t("Active filters")}>
+          {label && (
+            <li><Chip aria-label={t("{filter}, remove", { filter: labelText(label) })} onClick={() => set({ label: null })} className="max-md:h-11">{labelText(label)}<XIcon aria-hidden className="text-ink/60" /></Chip></li>
+          )}
+          {chips.map((c) => (
+            <li key={c.key}><Chip aria-label={t("{filter}, remove", { filter: c.label })} onClick={() => setQ(c.without)} className="max-md:h-11">{c.label}<XIcon aria-hidden className="text-ink/60" /></Chip></li>
+          ))}
+        </ul>
+      )}
+      {data.unknown.length > 0 && <p className="text-sm text-warn">{t("Not applied: {terms}", { terms: data.unknown.join(" ") })}</p>}
       {rows.length === 0 ? (
         <p className="py-8 text-center text-sm text-ink/60">{t("No items match.")}</p>
       ) : (

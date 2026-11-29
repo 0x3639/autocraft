@@ -1,4 +1,4 @@
-// reads: item_state, tasks, task_runs, mirror.items
+// reads: item_state, tasks, task_runs, mirror.items (and the browse facts of core-query.ts)
 // Read models for the dashboard pages of the new core (design 8.3): the item list and its counts, a login's inbox, delayed waits,
 // per-repo counts and the task board. The state sentence itself comes from view() (src/item/view.ts); these only pick which items.
 import type { Db } from "../../db/index.ts";
@@ -9,6 +9,8 @@ import type { ItemKey, ItemKind, ItemRow, ViewLabel } from "../../item/contract.
 import type { Task, TaskRun } from "../../task/contract.ts";
 import { loadItems } from "../mirror/index.ts";
 import { loadRun, loadTask } from "../task/index.ts";
+import type { ItemQuery } from "../../core/item-query.ts";
+import { coreConds, coreFacts, coreOrder, type QueryReader } from "./core-query.ts";
 
 export const VIEW_LABELS: readonly ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
 
@@ -28,7 +30,7 @@ export async function loadCards(db: Db, items: ItemKey[]): Promise<Map<string, I
   return out;
 }
 
-/** The SQL condition of a label, over item_state columns. */
+/** The SQL condition of a label, over item_state columns (unqualified: item_state itself, or the browse table `x`). */
 function labelCond(eb: kx.AnyEb, label: ViewLabel) {
   switch (label) {
     case "Not started": return eb.and([eb("state", "=", "idle"), eb("goal", "is", null)]);
@@ -54,45 +56,59 @@ export type CoreListFilter = {
   only?: readonly ItemKey[];
   /** Items whose mirror title contains this text, ignoring ASCII case. */
   title?: string;
-  /** Continue after this item in the order (updated_at desc, repo, number desc): the cursor `loadCoreList` returned. */
+  /** The search's qualifiers and `#n` numbers (src/core/item-query.ts), already narrowed by `coreTerms`; its sort orders the page. */
+  query?: Pick<ItemQuery, "terms" | "numbers" | "sort">;
+  /** Who reads, for `is:mine`, `is:asked` and the priority they may see. */
+  reader?: QueryReader;
+  /** The cursor `loadCoreList` returned: after an item in the default order, or an offset in any other. */
   cursor?: string;
   limit: number;
 };
 
-/** Item keys by most recent state change first; `next` is the cursor for the following page, or null. */
+/**
+ * One page of item keys. The default order is the most recent state change first (`updated_at` desc, repo, number desc) and
+ * pages by key; another sort of the query pages by offset. `next` is the cursor for the following page, or null.
+ */
 export async function loadCoreList(db: Db, f: CoreListFilter): Promise<{ items: ItemKey[]; next: string | null }> {
   if (!f.repos.length) return { items: [], next: null };
   const q = queryDb(db);
-  let sel = q.k.selectFrom("item_state").select(["repo", "number", "updated_at"]).where(kx.inList(db, "repo", [...f.repos]));
-  if (f.kind) sel = sel.where("kind", "=", f.kind);
-  if (f.label) sel = sel.where((eb) => labelCond(eb as kx.AnyEb, f.label as ViewLabel) as never);
-  if (f.mine) sel = sel.where((eb) => eb.or([eb("started_by", "=", f.mine as string), eb("approved_by", "=", f.mine as string)]));
-  if (f.only) sel = sel.where(kx.tupleIn(db, ["repo", "number"], f.only.map((i) => [i.repo, i.number]), ["text", "bigint"]));
-  if (f.title) {
-    const pattern = `%${kx.likeEscape(f.title)}%`;
-    sel = sel.where((eb) => eb.exists(eb.selectFrom("items as i").select(eb.lit(1).as("one"))
-      .whereRef("i.repo", "=", "item_state.repo").whereRef("i.number", "=", "item_state.number").where((e) => kx.like(db, "i.title", e.val(pattern), "\\"))));
+  const r = f.reader ?? { login: null, staff: false };
+  const sort = f.query?.sort ?? { by: "updated" as const, asc: false };
+  const keyed = sort.by === "updated" && !sort.asc;
+  const title = f.title ? `%${kx.likeEscape(f.title)}%` : null;
+  const x = coreFacts(db, f.repos, r, (eb) => (title ? [kx.like(db, "i.title", eb.val(title), "\\")] : []));
+  let sel = (q.k as any).selectFrom(x.as("x")).select(["x.repo", "x.number", "x.updated_at"]);
+  if (f.kind) sel = sel.where("x.kind", "=", f.kind);
+  if (f.label) sel = sel.where((eb: kx.AnyEb) => labelCond(eb, f.label as ViewLabel));
+  if (f.mine) sel = sel.where((eb: kx.AnyEb) => eb.or([eb("x.started_by", "=", f.mine as string), eb("x.approved_by", "=", f.mine as string)]));
+  if (f.only) sel = sel.where(kx.tupleIn(db, ["x.repo", "x.number"], f.only.map((i) => [i.repo, i.number]), ["text", "bigint"]));
+  if (f.query) {
+    const query = f.query;
+    sel = sel.where((eb: kx.AnyEb) => { const c = coreConds(db, eb, r, query); return c.length ? eb.and(c) : eb.lit(true); });
   }
   const cur = f.cursor ? parseCursor(f.cursor) : null;
-  if (cur) {
-    sel = sel.where((eb) => eb.or([
-      eb("updated_at", "<", cur.at),
-      eb.and([eb("updated_at", "=", cur.at), eb("repo", ">", cur.repo)]),
-      eb.and([eb("updated_at", "=", cur.at), eb("repo", "=", cur.repo), eb("number", "<", cur.number)]),
+  if (cur && "at" in cur && keyed) {
+    sel = sel.where((eb: kx.AnyEb) => eb.or([
+      eb("x.updated_at", "<", cur.at),
+      eb.and([eb("x.updated_at", "=", cur.at), eb("x.repo", ">", cur.repo)]),
+      eb.and([eb("x.updated_at", "=", cur.at), eb("x.repo", "=", cur.repo), eb("x.number", "<", cur.number)]),
     ]));
   }
-  const rows = await q.all(sel.orderBy("updated_at", "desc").orderBy("repo").orderBy("number", "desc").limit(f.limit + 1));
+  const offset = cur && "offset" in cur && !keyed ? cur.offset : 0;
+  const rows: { repo: string; number: number; updated_at: string }[] = await q.all(coreOrder(sel, sort).limit(f.limit + 1).offset(offset));
   const page = rows.slice(0, f.limit);
   const last = page[page.length - 1];
+  const more = rows.length > f.limit && last;
   return {
-    items: page.map((r) => ({ repo: r.repo as string, number: Number(r.number) })),
-    next: rows.length > f.limit && last ? JSON.stringify({ at: last.updated_at, repo: last.repo, number: Number(last.number) }) : null,
+    items: page.map((row) => ({ repo: row.repo, number: Number(row.number) })),
+    next: !more ? null : keyed ? JSON.stringify({ at: last.updated_at, repo: last.repo, number: Number(last.number) }) : JSON.stringify({ offset: offset + f.limit }),
   };
 }
 
-function parseCursor(s: string): { at: string; repo: string; number: number } | null {
+function parseCursor(s: string): { at: string; repo: string; number: number } | { offset: number } | null {
   try {
-    const c = JSON.parse(s) as { at?: unknown; repo?: unknown; number?: unknown };
+    const c = JSON.parse(s) as { at?: unknown; repo?: unknown; number?: unknown; offset?: unknown };
+    if (typeof c.offset === "number" && Number.isInteger(c.offset) && c.offset >= 0) return { offset: c.offset };
     return typeof c.at === "string" && typeof c.repo === "string" && typeof c.number === "number" ? { at: c.at, repo: c.repo, number: c.number } : null;
   } catch {
     return null;

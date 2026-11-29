@@ -1,8 +1,10 @@
 // The v2 Items search: pasted item references are a filter for those items; other text matches titles, whatever the case.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { searchOf } from "../src/dash/api/v2/items.ts";
+import { PRESETS, parseItemQuery } from "../src/core/item-query.ts";
+import { readSearch, searchOf } from "../src/dash/api/v2/items.ts";
 import { loadCoreList } from "../src/data/views/core-items.ts";
+import { countCorePresets } from "../src/data/views/core-query.ts";
 import { T0, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -23,4 +25,36 @@ test("search text filters the v2 Items list by the items it names, else by title
   assert.deepEqual(await numbers("please look at app#2 and app#3, they crash"), [2, 3]);
   assert.deepEqual(await numbers("other#1"), []);
   assert.deepEqual(await numbers("_"), []);
+});
+
+test("qualifiers in the search filter the v2 Items list and the named searches count what they would list", async () => {
+  const w = (current = await (await world()).repo());
+  await w.issue(1, { title: "Crash on save" });
+  await w.pr(2);
+  await w.pr(3);
+  await w.db.prepare("UPDATE items SET labels = '[\"bug\"]' WHERE number = 2").run();
+  const rows: [number, string, string, string | null][] = [[1, "issue", "idle", null], [2, "pr", "working", "eve"], [3, "pr", "asking", null]];
+  for (const [n, kind, state, by] of rows) {
+    await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, started_by, updated_at) VALUES ('app', ?, ?, ?, ?, ?, ?)").run(n, kind, state, by ? "review" : null, by, T0);
+  }
+  await w.db.prepare("INSERT INTO questions (repo, number, kind, text, recommendation, cause, asked_at, inbox, state) VALUES ('app', 3, 'decision', 'Merge?', '[]', '{}', ?, '[\"eve\"]', 'open')").run(T0);
+  const eve = { login: "eve", staff: true };
+  const numbers = async (text: string) => {
+    const s = readSearch(text, ["app"], null, true);
+    const page = await loadCoreList(w.db, { repos: ["app"], limit: 50, query: s.query, reader: eve, ...s.search });
+    return page.items.map((i) => i.number).sort();
+  };
+  assert.deepEqual(await numbers("is:pr"), [2, 3]);
+  assert.deepEqual(await numbers("is:pr label:bug"), [2]);
+  assert.deepEqual(await numbers("-label:bug is:pr"), [3]);
+  assert.deepEqual(await numbers("is:mine"), [2]);
+  assert.deepEqual(await numbers("is:asked"), [3]);
+  assert.deepEqual(await numbers("is:issue crash"), [1]);
+  assert.deepEqual(await numbers("is:pr app#1 app#2"), [2], "a pasted list keeps its qualifiers");
+  assert.deepEqual(readSearch("is:pr wat:x", ["app"], null, true).unknown, ["wat:x"]);
+  const counts = await countCorePresets(w.db, ["app"], eve, PRESETS.map((p) => ({ id: p.id, query: parseItemQuery(p.query) })));
+  for (const id of ["needs", "mine", "all"]) {
+    const preset = PRESETS.find((p) => p.id === id)!;
+    assert.equal(counts[id], (await numbers(preset.query)).length, id);
+  }
 });
