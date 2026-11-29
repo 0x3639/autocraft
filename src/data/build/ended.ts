@@ -5,7 +5,7 @@
 // process on SQLite, which has no NOTIFY.
 import type { Db } from "../../db/index.ts";
 
-export const ENDED_CHANNEL = "build-task-ended";
+export const ENDED_CHANNEL = "build_task_ended";
 
 /** A waiter, called with the id of a task that ended, or null when any may have. */
 type Waiter = (id: number | null) => void;
