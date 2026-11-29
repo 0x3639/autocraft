@@ -65,7 +65,7 @@ export function tooLargeWhy(d: DiffResult | string): string | null {
 }
 
 /** The end of a review whose change is too large to review automatically: a `cannot` question that a person reviews it. */
-function tooLarge(task: Task, what: string, why: string): RunEnd {
+function tooLarge(what: string, why: string): RunEnd {
   const detail = `${what} too large to review automatically: ${why}. Review it yourself: merge it on GitHub when it is right, close it, or ask the author to split it. A new push is reviewed again.`;
   return { end: "outcome", outcome: "failed", why: detail, cannot: { rule: "too-large", detail } };
 }
@@ -74,7 +74,7 @@ function tooLarge(task: Task, what: string, why: string): RunEnd {
 async function fullTooLarge(task: Task, deps: ReviewContextDeps, what: string): Promise<RunEnd | null> {
   if (!task.headAtStart) return null;
   const why = tooLargeWhy(await deps.prDiff(task.item.repo, task.item.number, task.headAtStart));
-  return why ? tooLarge(task, what, why) : null;
+  return why ? tooLarge(what, why) : null;
 }
 
 /**
@@ -99,7 +99,7 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
       if ("unseparated" in d) return done(await fullTooLarge(task, deps, `The commits of ${refOf(task)} after ${short(d.from)} cannot be told apart from the rest of the pull request (${d.unseparated}), and the whole pull request is`));
       if (d.delta) {
         const why = tooLargeWhy(d.delta);
-        return why ? { end: tooLarge(task, `The commits of ${refOf(task)} after ${short(d.from)} are`, why) } : { task };
+        return why ? { end: tooLarge(`The commits of ${refOf(task)} after ${short(d.from)} are`, why) } : { task };
       }
       const summary = `The commits after ${short(d.from)} leave the pull request's own diff as it was (a merge of ${d.base} or a rebase); accepted without a review.`;
       return { end: { end: "outcome", outcome: "replied", result: { summary, accepted: true } } };
