@@ -21,7 +21,7 @@ import { InfraError } from "../effects/infra.ts";
 import { exec, fixupDir, Git } from "../fixup/git.ts";
 import { commitIdentity } from "../github/identity.ts";
 import { pipelineAccount } from "../github/pipeline-account.ts";
-import { workspaceDiff } from "../implement/diff.ts";
+import { workspaceDiff } from "./diff.ts";
 import { ownerOf } from "../owners.ts";
 import type { GateInput, ItemSession, SessionInput } from "./contract.ts";
 

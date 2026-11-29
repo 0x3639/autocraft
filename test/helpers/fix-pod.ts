@@ -10,7 +10,7 @@ import type { KubeApi } from "../../src/build/kube-api.ts";
 import type { WorkspaceCallRequest } from "../../src/build/workspace-call.ts";
 import { WS_POD_PATH } from "../../src/build/workspace.ts";
 import { createWorkspace, moveWorkspace } from "../../src/build/workspaces.ts";
-import type { CheckRound } from "../../src/implement/checks.ts";
+import type { CheckRound } from "../../src/task/checks.ts";
 import type { Outcome } from "../../src/remote/calls.ts";
 import { ensureSession, loadSessions, updateSession, type FixSessionKind } from "../../src/fixsession/store.ts";
 import type { StepEnv } from "../../src/fixsession/turn.ts";

@@ -10,8 +10,11 @@ import { SRC_ROOT, WORK_ROOT } from "../build/workspace-tool-specs.ts";
 import { DIFF_FLAGS } from "./diff.ts";
 import { findingsOf, patchLines, type Finding } from "../prepush/index.ts";
 import { classifyTests, testFindings } from "../prepush/tests.ts";
-import type { Crate } from "../verify/types.ts";
-import type { SessionFinding } from "./session-input.ts";
+
+/** A workspace crate: its package name and its directory below the checkout. */
+export type Crate = { name: string; dir: string };
+/** A finding of AutoCraft's own checks as the session reads it. */
+export type SessionFinding = { check: "fmt" | "clippy" | "test"; file: string; line: number; message: string; rendered: string };
 
 /** One fixed script run in the workspace; the job waits for it. `state` is the helper's: exited, killed or timed-out. */
 export type PodRun = { exit: number | null; state: string };

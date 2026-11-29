@@ -29,7 +29,7 @@ import { promptTier } from "../remote/bundle.ts";
 import { referenceDir } from "../reference.ts";
 import { defaultSemanticDeps, referenceProblems } from "../reference-lint.ts";
 import { fixTurnMessage, mergeFixFields, needsFixTurn, type LintProblem } from "../replylint.ts";
-import type { Pod } from "./checks.ts";
+import type { Pod } from "../task/checks.ts";
 import { FOLLOW_UP_CALL, REPORT_LIST_MAX, REPORT_SHOTS_MAX, REPORT_TEXT_MAX, SESSION_CALL, SAMPLE_SESSION, SESSION_SERVER, type SessionFinding, type SessionInput } from "./session-input.ts";
 import { addRounds, setRound } from "./attempt.ts";
 import { attemptGuidance } from "./stuck.ts";

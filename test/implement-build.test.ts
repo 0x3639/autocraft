@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { Outcome } from "../src/remote/calls.ts";
 import type { WorkspaceCallRequest } from "../src/build/workspace-call.ts";
 import { runBuild, type BuildDeps, type BuildRun } from "../src/implement/build.ts";
-import type { Pod } from "../src/implement/checks.ts";
+import type { Pod } from "../src/task/checks.ts";
 import { LOST_REPLY_MESSAGE } from "../src/implement/session.ts";
 import { STUCK_OPTIONS, type StuckQuestion } from "../src/implement/stuck.ts";
 import { recordAnswers } from "../src/data/implement/index.ts";

@@ -35,9 +35,9 @@ import { pushOwnBranch, type Writer } from "../github/write.ts";
 import { ghExec, type Gh } from "../merge/safe-merge.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { FOLLOW_UP_ROUNDS, type BuildRun } from "./build.ts";
-import { roundDir, runChecks, workspacePod, type CheckRound, type Pod } from "./checks.ts";
+import { roundDir, runChecks, workspacePod, type CheckRound, type Pod } from "../task/checks.ts";
 import { awaitTurn, queueTurn, realCalls, settleOrphan, type CallDeps } from "../build/session-turns.ts";
-import { workspaceDiff } from "./diff.ts";
+import { workspaceDiff } from "../task/diff.ts";
 import { commitDiff, forkOnce, lastPush } from "./pr.ts";
 import {
   findingsMessage, implementRounds, LOST_REPLY_MESSAGE, needsDependency, REPORT_MESSAGE, sessionInput, sessionTask,
