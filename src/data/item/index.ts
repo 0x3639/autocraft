@@ -198,6 +198,20 @@ export async function itemsInStates(db: Db, states: readonly State[], o?: { repo
   return (await q.all(sel)).map((r) => ({ repo: r.repo, number: Number(r.number) }));
 }
 
+/** Items in any of the states that `login` started, approved or put on hold, most recently changed first. */
+export async function itemsOfLogin(db: Db, login: string, states: readonly State[], limit: number): Promise<ItemKey[]> {
+  if (!states.length) return [];
+  const q = queryDb(db);
+  const who = login.toLowerCase();
+  const sel = q.k.selectFrom("item_state").select(["repo", "number"]).where(kx.inList(db, "state", states))
+    .where((eb) => eb.or([
+      eb(eb.fn("lower", ["started_by"]), "=", who), eb(eb.fn("lower", ["approved_by"]), "=", who),
+      eb.and([eb("parked_kind", "=", "hold"), eb(eb.fn("lower", ["parked_by"]), "=", who)]),
+    ]))
+    .orderBy("updated_at", "desc").orderBy("repo").orderBy("number", "desc").limit(limit);
+  return (await q.all(sel)).map((r) => ({ repo: r.repo, number: Number(r.number) }));
+}
+
 /**
  * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, and infra waits at each
  * INFRA_RECHECK_MS mark after their `wait_since`. `after` is the previous call's `now`; without it only `until` waits due by

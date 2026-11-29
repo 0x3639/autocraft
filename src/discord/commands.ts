@@ -216,7 +216,7 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
     if (await coreV2On(db)) {
       // The same request() as every surface; the thread's items are what a text naming none acts on.
       const thread = channelId ? await followOf(db, keys, threadTarget(keys, channelId)) : null;
-      const shown = await discordRequest(db, { login, text: call.option("text") ?? "", items: thread?.items ?? [], messageId: call.interaction.id, ...(deps.read ? { read: deps.read } : {}) });
+      const shown = await discordRequest(db, { login, text: call.option("text") ?? "", items: thread?.items ?? [], messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, ...(deps.read ? { read: deps.read } : {}) });
       return void (await call.edit({ content: shown.lines.join("\n").slice(0, 1990) || t("Nothing ran.") }));
     }
     let d = prepareDo(call.option("text") ?? "");

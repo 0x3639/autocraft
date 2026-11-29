@@ -13,6 +13,13 @@ import type { ItemKey } from "../item/contract.ts";
 import { writeAccess, type PermissionFn } from "../remote/permission.ts";
 import { discordDetail } from "./visibility.ts";
 
+/** The reply target a request carries: `discord:<guild>/<channel>/<message>` (the message is the interaction id for a slash command). */
+export const replyRef = (a: { guildId: string; channelId: string; messageId: string }): string => `discord:${a.guildId}/${a.channelId}/${a.messageId}`;
+export function parseReplyRef(ref: string | null): { guildId: string; channelId: string; messageId: string } | null {
+  const m = /^discord:(\d*)\/(\d+)\/(\d+)$/.exec(ref ?? "");
+  return m ? { guildId: m[1]!, channelId: m[2]!, messageId: m[3]! } : null;
+}
+
 /** What a Discord surface posts for one request: the lines, and the items it ran on (`outcome: "run"` when the commands applied). */
 export type Shown = {
   v2: true;
@@ -48,6 +55,8 @@ export function shownOf(result: RequestResult): Shown {
  */
 export async function discordRequest(db: Db, o: {
   login: string; text: string; items: readonly { repo: string; number: number }[]; messageId: string;
+  /** Where the message or interaction was sent: a reply is posted there. */
+  guildId?: string | null; channelId?: string | null;
   read?: ReadDeps; permission?: PermissionFn;
 }): Promise<Shown> {
   const access = writeAccess(db, o.login, o.permission);
@@ -57,7 +66,7 @@ export async function discordRequest(db: Db, o: {
     items: o.items.map(shortKey),
     text: o.text,
     via: "discord",
-    replyTo: o.messageId,
+    replyTo: replyRef({ guildId: o.guildId ?? "", channelId: o.channelId ?? "", messageId: o.messageId }),
   }, { canWrite: access.canWrite, ...(o.read ? { readers: o.read } : {}) });
   return shownOf(result);
 }
