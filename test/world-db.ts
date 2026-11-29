@@ -1,21 +1,16 @@
 // The shared database builder for journeys: a temp database filled through the same writes sync and the stages make, a fake
-// GitHub that answers live reads and records writes, and a fake Task Runner with canned replies.
+// GitHub that answers live reads and records writes.
 //
-//   const w = world().repo().pr(1).review(1).verified(1).premerge(1, "clean");
+//   const w = world().repo().pr(1);
 //   w.gh.writes            // what reached GitHub: { kind, number, head?, ... }
 //   w.gh.live(1, { head }) // GitHub's own state of the PR, apart from the database
-//   w.models((input) => reply | undefined)
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { acting } from "./acting.ts";
-import { fakeTaskRunner } from "./fake-runner.ts";
-import { PREMERGE_FIX_ROUNDS } from "../src/core/rules.ts";
-import { diffCacheDir } from "../src/task/review/diff.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import type { BatchDeps } from "../src/merge/batch.ts";
 import type { CommandResult, MergeDeps } from "../src/merge/index.ts";
 import type { Querier } from "../src/mirror.ts";
-type PremergeFinding = { severity: string; file: string; line: number; title: string; scenario: string; fix?: { file: string; change: string }; blocking?: { class: string | null; why: string } };
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
@@ -24,7 +19,6 @@ import { putRepos } from "./helpers/repos.ts";
 export const T0 = "2026-01-01T00:00:00Z";
 export const T1 = "2026-01-02T00:00:00Z";
 /** Before T0: a workflow started then has seen nothing the stages wrote. */
-const BEFORE = "2025-12-31T00:00:00Z";
 export const OPERATOR = "op";
 /** The one CI check of every PR. */
 export const CHECK = "gate / test";
@@ -60,7 +54,6 @@ export const tmpdir = (name: string): string => mkdtempSync(join(SCRATCH, `${nam
 export type PrOpts = { author?: string; authorId?: number | null; lines?: number; label?: string; head?: string; mergeable?: string; ci?: "success" | "failure" | "pending"; canModify?: boolean; flags?: string[] };
 /** The GitHub account of the allowed author "regular". */
 export const REGULAR_ID = 7;
-export type ReviewOpts = { verdict?: "take" | "take-fix" | "hold" | "close"; head?: string; sure?: boolean; fixes?: { file: string; change: string }[]; reason?: string };
 export type IssueOpts = { label?: string; flags?: string[]; title?: string; body?: string; impact?: string };
 
 export async function world() {
@@ -68,7 +61,6 @@ export async function world() {
   // The world's repo "app" is known under its owner from the start; repo() tracks it.
   await putRepos(db, { name: "app", visibility: "public", default_branch: "main" });
   process.env.AUTOCRAFT_ARTIFACT_DIR = tmpdir("artifacts");
-  const restore: (() => void)[] = [];
   const live = new Map<number, Live>();
   const writes: Write[] = [];
   const headOf = async (n: number): Promise<string> => (await db.prepare("SELECT head_oid FROM items WHERE repo = 'app' AND number = ?").get(n))?.head_oid as string;
@@ -217,13 +209,6 @@ export async function world() {
       live.set(n, { head, state: "OPEN", mergeable: o.mergeable ?? "MERGEABLE", ci: o.ci ?? "success", authors: [o.author ?? "regular"], assignees: [] });
       return w;
     },
-    /** Sync saw a push: the PR has a new head, with green checks at it. */
-    async synced(n: number, head: string) {
-      await db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = ?").run(head, n);
-      await db.prepare("UPDATE pr_checks SET head_oid = ?, overall = 'success', mergeable = 'MERGEABLE', merge_state = NULL, fetched_at = ? WHERE repo = 'app' AND number = ?").run(head, T1, n);
-      Object.assign(live.get(n)!, { head, mergeState: undefined });
-      return w;
-    },
     /** An open issue with its classification. */
     async issue(n: number, o: IssueOpts = {}) {
       await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, author, created_at, updated_at) VALUES ('app', ?, 'issue', 'OPEN', ?, ?, 'someone', ?, ?)")
@@ -235,51 +220,9 @@ export async function world() {
       return w;
     },
 
-    // ---- what the stages write ----
-    /** The Opus review of the PR (at its head by default). */
-    async review(n: number, o: ReviewOpts = {}) {
-      const verdict = o.verdict ?? "take";
-      const fixes = o.fixes ?? (verdict === "take-fix" ? [{ file: "src/lib.rs", change: "rename a to b" }] : []);
-      await db.prepare(`INSERT INTO opus_reviews (repo, number, head_oid, run_id, at, model, verdict, reason, fixes, sure, mode) VALUES ('app', ?, ?, 'rv', ?, 'm', ?, ?, ?, ?, 'full')`)
-        .run(n, o.head ?? await headOf(n), T0, verdict, o.reason ?? "looks right", fixes.length ? JSON.stringify(fixes) : null, o.sure === false ? 0 : 1);
-      return w;
-    },
-    /** A review at `head` that finds the author's new commits beyond what was approved (the review round, src/workflow/advance.ts). */
-    async outOfScope(n: number, head: string) {
-      await db.prepare(`INSERT INTO opus_reviews (repo, number, head_oid, run_id, at, model, verdict, reason, sure, mode, workflow, public_review) VALUES ('app', ?, ?, 'rv', ?, 'm', 'take', 'r', 1, 'full', ?, ?)`)
-        .run(n, head, new Date().toISOString(), JSON.stringify({ outside_purpose: null, recommendation: null, author_commits: { in_scope: false, note: "adds an exporter" } }), JSON.stringify({ summary: "The new commits add a file exporter.", points: [] }));
-      return w;
-    },
-    /** The verification result at the head. */
-    async verified(n: number, state = "passed") {
-      await db.prepare("INSERT INTO verifications (repo, number, head_sha, kind, reason, state, created_at) VALUES ('app', ?, ?, 'tests', 'r', ?, ?)").run(n, await headOf(n), state, T0);
-      return w;
-    },
-    /** The pre-merge review at the head: clean, or with one defect (a fix when `fixable`; without `blocking` it is unclassed, as rows stored before the class). */
-    async premerge(n: number, kind: "clean" | "defect", fixable = true, title = "off by one", blocking?: PremergeFinding["blocking"]) {
-      const findings: PremergeFinding[] = kind === "clean" ? [] : [{ severity: "defect", file: "src/lib.rs", line: 3, title, scenario: "an empty list panics", ...(fixable ? { fix: { file: "src/lib.rs", change: "check the bound" } } : {}), ...(blocking ? { blocking } : {}) }];
-      await db.prepare("INSERT INTO premerge_reviews (repo, number, head_oid, at, run_id, model, findings, searched) VALUES ('app', ?, ?, ?, 'pm', 'test', ?, '')").run(n, await headOf(n), T0, JSON.stringify(findings));
-      // The real pre-merge review caches the diff it read.
-      mkdirSync(join(diffCacheDir(), "app"), { recursive: true });
-      writeFileSync(join(diffCacheDir(), "app", `${n}-${await headOf(n)}.diff`), "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-x\n+y\n");
-      return w;
-    },
-    /** The PR's automatic pre-merge fix-up rounds are used up (PREMERGE_FIX_ROUNDS failed rows). */
-    async premergeRoundsSpent(n: number) {
-      for (let i = 0; i < PREMERGE_FIX_ROUNDS; i++) await db.run(db.k.insertInto("main.fixups").values({ repo: "app", number: n, from_head: `spent${i}`, state: "failed", attempt: 1, created_at: T0, source: "premerge" }));
-      return w;
-    },
-    // ---- models ----
-    /** Starts a fake Task Runner (test/fake-runner.ts): it gets each call's prompt text and returns the reply text, or undefined for "no reply". */
-    async models(reply: (input: string) => string | undefined) {
-      const runner = await fakeTaskRunner(db, (c) => reply(c.stdin));
-      restore.push(() => void runner.stop());
-      return w;
-    },
-
     // ---- reading back ----
     rows: async (sql: string, ...args: (string | number)[]) => (await db.prepare(sql).all(...args) as Record<string, unknown>[]).map((r) => ({ ...r })),
-    close() { for (const r of restore.splice(0)) r(); },
+    close() {},
   };
   return w;
 }

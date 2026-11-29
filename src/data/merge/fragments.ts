@@ -53,13 +53,6 @@ export function inActiveBatch(eb: Eb, repoCol: string, numberCol: string): Expre
     .where("b.repo", "=", eb.ref(repoCol)).where("bp.number", "=", eb.ref(numberCol)).where("b.state", "in", ACTIVE));
 }
 
-/** The item has a verification or a PR build row. */
-export function hasVerifyOrBuild(eb: Eb, repoCol: string, numberCol: string): Expression<SqlBool> {
-  const w = schemaEb(eb);
-  return eb.or(["verifications", "pr_builds"].map((t) =>
-    w.exists(w.selectFrom(`${t} as x` as "verifications as x").select(w.lit(1).as("one")).where("x.repo", "=", eb.ref(repoCol)).where("x.number", "=", eb.ref(numberCol)))));
-}
-
 // Members of the batches whose integration PR is in `args.keys`.
 registerKeySource<{ keys: KeySource }>("merge.keysBatchMembers", (db, args) =>
   queryDb(db).k.selectFrom("merge_batches as b")

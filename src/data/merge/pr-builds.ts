@@ -156,3 +156,10 @@ export async function restartPrBuilds(db: Db, rows: { key: HeadRef; taskId: numb
     }
   });
 }
+
+/** PR builds switched off: queued builds (of one repo, or every repo) become `stale`. Returns the build step whose tasks the caller cancels. */
+export async function skipQueuedPrBuilds(db: Db, repo?: string): Promise<{ taskSteps: string[] }> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("pr_builds").set({ state: "stale", finished_at: nowIso() }).where("state", "=", "queued").$if(!!repo, (s) => s.where("repo", "=", repo!)));
+  return { taskSteps: ["pr-build"] };
+}

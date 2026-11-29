@@ -5,10 +5,10 @@
 // guard ran right before. Transports (querier, exec, git, merge command) stay
 // injected so tests fake them and assert the rows.
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedRepo } from "./guard.ts";
-import { auditIdentity, githubIdentity, identityFor, isOwnLogin, type WriteKind } from "./identity.ts";
+import { auditIdentity, githubIdentity, identityFor, type WriteKind } from "./identity.ts";
 
-/** The PR steps that push to a contributor's branch or ask on the PR where it is closed to us (`lint`: the collect step of a stored patch). */
-export type AskKind = "fixup" | "conflict" | "cifix" | "lint";
+/** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
+export type AskKind = "fixup" | "conflict" | "cifix";
 /** What a comment write takes: a PR step's grant for its own kinds, or an item or repo grant (never a merge or CI grant). */
 export type CommentGrant = Guarded<AskKind> | GuardedItem | GuardedRepo;
 import type { Exec, ExecResult, Git } from "./git.ts";
@@ -16,7 +16,7 @@ import { Client, type Querier } from "../mirror.ts";
 import { appChildEnv, AppNotInstalledError, installationToken, RepoNotInInstallationError, type TokenScope } from "./install-token.ts";
 import { type Note, withNote } from "./note.ts";
 import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from "./unsent.ts";
-import { advisoryMade, byUs, commentMade, issueMade, nodeCommentMade, reviewMade, reviewReads, type GhRead } from "./made.ts";
+import { byUs, commentMade, issueMade, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
 import { knownOwner, ownerOf, slugOf, splitSlug } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
@@ -24,10 +24,9 @@ import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
 import { resumedRun } from "../runner/resuming.ts";
 import { createHash } from "node:crypto";
-import { giveaway } from "../security/rules.ts";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, addPushOutcomes, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceRooms, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
+import { abandonWrites, addOwnCommits, addOwnPush, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
 import { openDb } from "../db/open.ts";
 import { effect } from "../db/effects.ts";
 
@@ -57,7 +56,7 @@ function covers(g: AnyGrant, repo: string, number?: number): void {
 /** A push to the pipeline's own branch and a new PR are made only under the grants of the steps that open the pipeline's own PRs. */
 function opensOwnPr(g: Grant | Guarded<"implement">, repo: string): void {
   covers(g, repo);
-  const ok = g.scope === "repo" ? g.need === "main-fix" || g.need === "merge" || g.need === "security" : g.action.kind === "implement";
+  const ok = g.scope === "repo" ? g.need === "main-fix" || g.need === "merge" : g.action.kind === "implement";
   if (!ok) throw new Error(`a ${g.scope === "repo" ? `grant for ${g.need ?? "no approval"}` : `${g.action.kind} grant`} does not allow a push to a new branch or a new pull request`);
 }
 
@@ -179,29 +178,10 @@ export async function pipelineWriteWaits(db: Db, action: string, repos: readonly
   return new Map(repos.map((r) => [r, waits.get(`${action}\t${identity}\t${owners.get(r)!}`) ?? 0]));
 }
 
-/**
- * Per repo, the pacing key the pipeline's writes there count against (made as the app, or the box account while writes use it), how
- * many writes it may start now, and when the next one past that room may start. The planner reads it so it queues no more write
- * jobs than the budget serves.
- */
-export async function pipelineWriteRooms(db: Db, repos: readonly string[], now: number = Date.now()): Promise<Map<string, { key: string; room: number; nextAt: number }>> {
-  if (!repos.length) return new Map();
-  const identity = await githubIdentity(db) === "box" ? "legacy" : "app";
-  const owners = new Map(repos.map((r) => [r, paceOwner(identity, r)] as const));
-  const rooms = await loadPaceRooms(db, [...new Set(owners.values())].map((owner) => ({ identity, owner })), now);
-  return new Map(repos.map((r) => {
-    const key = `${identity}\t${owners.get(r)!}`;
-    return [r, { key, ...rooms.get(key)! }] as const;
-  }));
-}
-
 /** The wait line of work held for the GitHub write budget until `at` (ms): "GitHub write budget: retry at hh:mm UTC". */
 export const budgetLine = (at: number): string => `GitHub write budget: retry at ${new Date(at).toISOString().slice(11, 16)} UTC`;
 /** When a paced write may be tried again (ms). */
 export const pacedAt = (e: WritePacedError, now: number = Date.now()): number => now + e.waitMs;
-/** When a paced write may be tried again, as the wait line shows it. */
-export const pacedLine = (e: WritePacedError, now: number = Date.now()): string => budgetLine(pacedAt(e, now));
-
 /** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the writer lock); else how long to wait before the window frees. */
 async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
   const identity = String(details.identity ?? "");
@@ -438,9 +418,6 @@ async function recorded<T>(w: Writer, identityOf: string | Promise<string>, acti
 
 // ---- GraphQL mutations ------------------------------------------------------
 
-const ADD_COMMENT = `mutation($id: ID!, $body: String!) {
-  addComment(input: { subjectId: $id, body: $body }) { commentEdge { node { url } } }
-}`;
 const CLOSE_ISSUE = `mutation($id: ID!) { closeIssue(input: { issueId: $id }) { clientMutationId } }`;
 const CLOSE_ISSUE_AS = `mutation($id: ID!, $reason: IssueClosedStateReason!) { closeIssue(input: { issueId: $id, stateReason: $reason }) { clientMutationId } }`;
 const CLOSE_ISSUE_DUPLICATE = `mutation($id: ID!, $reason: IssueClosedStateReason!, $dup: ID!) { closeIssue(input: { issueId: $id, stateReason: $reason, duplicateIssueId: $dup }) { clientMutationId } }`;
@@ -451,19 +428,7 @@ const ASSIGN = `mutation($id: ID!, $user: ID!) {
 const UNASSIGN = `mutation($id: ID!, $user: ID!) {
   removeAssigneesFromAssignable(input: { assignableId: $id, assigneeIds: [$user] }) { clientMutationId }
 }`;
-const REOPEN_ISSUE = `mutation($id: ID!) { reopenIssue(input: { issueId: $id }) { clientMutationId } }`;
-const REOPEN_PR = `mutation($id: ID!) { reopenPullRequest(input: { pullRequestId: $id }) { clientMutationId } }`;
-const REMOVE_LABEL = `mutation($id: ID!, $label: ID!) { removeLabelsFromLabelable(input: { labelableId: $id, labelIds: [$label] }) { clientMutationId } }`;
 const TRANSFER_ISSUE = `mutation($id: ID!, $repo: ID!) { transferIssue(input: { issueId: $id, repositoryId: $repo }) { issue { url number } } }`;
-const REQUEST_REVIEWS = `mutation($id: ID!, $users: [ID!]!) {
-  requestReviews(input: { pullRequestId: $id, userIds: $users, union: true }) { clientMutationId }
-}`;
-const ADD_REVIEW = `mutation($pr: ID!, $oid: GitObjectID!, $body: String!) {
-  addPullRequestReview(input: { pullRequestId: $pr, commitOID: $oid, body: $body, event: COMMENT }) { pullRequestReview { id } }
-}`;
-const EDIT_REVIEW = `mutation($id: ID!, $body: String!) {
-  updatePullRequestReview(input: { pullRequestReviewId: $id, body: $body }) { pullRequestReview { id } }
-}`;
 const CREATE_LABEL = `mutation($input: CreateLabelInput!) { createLabel(input: $input) { label { id } } }`;
 
 /** One aliased `addLabelsToLabelable` per item, with variables `i<k>` (node id) and `l<k>` (label ids). */
@@ -475,19 +440,6 @@ export function addLabelsMutation(count: number): string {
 }
 
 export type ItemRef = { repo: string; number: number; id: string };
-
-/** Posts a comment on an issue or PR; returns the comment's URL. `details` is the source (run or decision) and any context. */
-export async function commentOn(w: Writer, g: Grant, q: Querier, action: string, item: ItemRef, note: Note, text: string, details: Details = {}): Promise<string> {
-  covers(g, item.repo, item.number);
-  q = await laneQuery(w, g, q);
-  const body = posted(note, text);
-  const r = await recorded(w, idOf(w, g), action, refOf(item.repo, item.number), { ...details, text: body },
-    () => q.query(ADD_COMMENT, { id: item.id, body }) as Promise<{ addComment?: { commentEdge?: { node?: { url?: string } } } }>,
-    (x) => ({ url: x.addComment?.commentEdge?.node?.url ?? undefined }), undefined,
-    { key: onceKey(body, ...answered(details)), lasting: answersOne(details), replay: (d) => ({ addComment: { commentEdge: { node: { url: typeof d.url === "string" ? d.url : "" } } } }),
-      find: async (since, taken) => { const url = await nodeCommentMade(q, { id: item.id, body, since, mine: await byUs(w.db), taken }); return url === null ? null : { url }; } });
-  return r.addComment?.commentEdge?.node?.url ?? "";
-}
 
 export type CloseReason = "COMPLETED" | "NOT_PLANNED" | "DUPLICATE";
 export type CloseHow = CloseReason | { reason: CloseReason; /** Node id of the kept issue (DUPLICATE only). */ duplicateOf?: string; /** Ref of the kept item, recorded in the audit details. */ keptRef?: string };
@@ -533,19 +485,6 @@ export async function unassignFrom(w: Writer, g: Grant, q: Querier, item: ItemRe
   await recorded(w, idOf(w, g), "unassign", refOf(item.repo, item.number), { ...details, assignee: user.login }, () => q.query(UNASSIGN, { id: item.id, user: user.id }));
 }
 
-export async function reopenItem(w: Writer, g: Grant, q: Querier, item: ItemRef & { pr: boolean }, details: Details = {}): Promise<void> {
-  covers(g, item.repo, item.number);
-  q = await laneQuery(w, g, q);
-  await recorded(w, idOf(w, g), "act-reopen", refOf(item.repo, item.number), details, () => q.query(item.pr ? REOPEN_PR : REOPEN_ISSUE, { id: item.id }));
-}
-
-export async function removeLabel(w: Writer, g: Grant, q: Querier, item: ItemRef, label: { id: string; name: string }, details: Details = {}): Promise<void> {
-  covers(g, item.repo, item.number);
-  q = await laneQuery(w, g, q);
-  await recorded(w, idOf(w, g), "act-unlabel", refOf(item.repo, item.number), { ...details, label: label.name }, () => q.query(REMOVE_LABEL, { id: item.id, label: label.id }));
-}
-
-/** Moves an issue to another repository of the organisation (`to.id` is its node id). The grant `gTo` must cover the target repo; returns the issue's new URL. */
 export async function transferIssue(w: Writer, g: Grant, gTo: Grant, q: Querier, item: ItemRef, to: { repo: string; id: string }, details: Details = {}): Promise<string> {
   covers(g, item.repo, item.number);
   covers(gTo, to.repo);
@@ -556,35 +495,6 @@ export async function transferIssue(w: Writer, g: Grant, gTo: Grant, q: Querier,
     (x) => ({ url: x.transferIssue?.issue?.url ?? undefined }), undefined,
     { key: onceKey(to.repo), replay: (d) => ({ transferIssue: { issue: { url: typeof d.url === "string" ? d.url : "" } } }) });
   return r.transferIssue?.issue?.url ?? "";
-}
-
-/** Requests reviews from users (added to the reviewers already requested). */
-export async function requestReviewers(w: Writer, g: Grant, q: Querier, item: ItemRef, users: { id: string; login: string }[], details: Details = {}): Promise<void> {
-  covers(g, item.repo, item.number);
-  q = await laneQuery(w, g, q);
-  await recorded(w, idOf(w, g), "act-request-reviewers", refOf(item.repo, item.number), { ...details, reviewers: users.map((u) => u.login) },
-    () => q.query(REQUEST_REVIEWS, { id: item.id, users: users.map((u) => u.id) }));
-}
-
-/** Posts a review as a plain comment review on the commit; returns the review id (null when GitHub returned none). */
-export async function postReview(w: Writer, q: Querier, g: Guarded<"post-review">, nodeId: string, note: Note, text: string, details: Details = {}): Promise<string | null> {
-  q = await laneQuery(w, g, q);
-  const body = posted(note, text);
-  const r = await recorded(w, idOf(w, g), "review-post", refOf(g.repo, g.number), { ...details, head: g.head },
-    () => q.query(ADD_REVIEW, { pr: nodeId, oid: g.head, body }) as Promise<{ addPullRequestReview?: { pullRequestReview?: { id?: string } | null } | null }>,
-    (x) => ({ review: x.addPullRequestReview?.pullRequestReview?.id ?? undefined }),
-    (x) => (x.addPullRequestReview?.pullRequestReview?.id ? null : "GitHub returned no review"),
-    { key: onceKey(g.head, body), replay: (d) => ({ addPullRequestReview: { pullRequestReview: { id: typeof d.review === "string" ? d.review : undefined } } }),
-      find: async (since, taken) => { const review = await reviewMade(q, { id: nodeId, head: g.head, body, since, mine: await byUs(w.db), taken }); return review === null ? null : { review }; } });
-  return r.addPullRequestReview?.pullRequestReview?.id ?? null;
-}
-
-export async function editReview(w: Writer, q: Querier, g: Guarded<"post-review">, reviewId: string, note: Note, text: string, details: Details = {}): Promise<void> {
-  q = await laneQuery(w, g, q);
-  const body = posted(note, text);
-  // An edit whose answer was lost may have gone through: one that would change nothing is not made.
-  if (await reviewReads(q, reviewId, body)) return;
-  await recorded(w, idOf(w, g), "review-edit", refOf(g.repo, g.number), { ...details, head: g.head, review: reviewId }, () => q.query(EDIT_REVIEW, { id: reviewId, body }));
 }
 
 export async function createLabel(w: Writer, g: GuardedRepo, q: Querier, repo: string, repoId: string, label: { name: string; color: string; description: string }, retry: Retry = direct, details: Details = {}): Promise<void> {
@@ -664,12 +574,7 @@ async function viaGh(w: Writer, identity: string | Promise<string>, exec: Exec, 
     once === undefined ? undefined : typeof once === "string" ? { key: once, replay: ghReplay } : { ...once, replay: ghReplay });
 }
 
-/** Asks a contributor on their PR (fix-up, conflict or CI fix where the branch is closed to us); `action` is the audit action of the caller's stage. */
-export function ghAskComment(w: Writer, exec: Exec, action: string, g: Guarded<AskKind>, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
-  return ghComment(w, g, exec, action, { repo: g.repo, number: g.number, pr: true }, note, text, details);
-}
-
-/** `action` is the audit action of the caller's stage (act, fixup or implement comment). Not for asks: those use ghAskComment. */
+/** `action` is the audit action of the caller's stage. */
 export async function ghComment(w: Writer, g: CommentGrant, exec: Exec, action: string, o: { repo: string; number: number; pr: boolean }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
   covers(g, o.repo, o.number);
   exec = await laneExec(w, g, exec);
@@ -679,16 +584,6 @@ export async function ghComment(w: Writer, g: CommentGrant, exec: Exec, action: 
     { key: onceKey(body, ...answered(details)), lasting: answersOne(details), find: async (since, taken) => { const url = await commentMade(ghRead(exec), { repo: o.repo, number: o.number, body, since, mine: await byUs(w.db), taken }); return url === null ? null : { url }; } });
 }
 
-/** Adds the follow-ups of a later head of a PR approved for merge to the PR's follow-up issue (`issue`), as a comment there. Audited as `premerge-followup`, aimed at the PR. */
-export async function ghFollowupComment(w: Writer, g: Guarded<"followups">, exec: Exec, o: { issue: number }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
-  covers(g, g.repo, g.number);
-  exec = await laneExec(w, g, exec);
-  const body = posted(note, text);
-  return viaGh(w, idOf(w, g), exec, "premerge-followup", refOf(g.repo, g.number), { ...details, issue: o.issue, text: body },
-    ["issue", "comment", String(o.issue), "--repo", `${slugOf(g.repo)}`, "--body-file", "-"], body,
-    { key: onceKey(body, String(o.issue)), find: async (since, taken) => { const url = await commentMade(ghRead(exec), { repo: g.repo, number: o.issue, body, since, mine: await byUs(w.db), taken }); return url === null ? null : { url }; } });
-}
-
 /** Replaces the body of a comment we posted (`commentId` is the number in its `#issuecomment-` URL). */
 export async function ghEditComment(w: Writer, g: CommentGrant, exec: Exec, action: string, o: { repo: string; number: number; commentId: string }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
   covers(g, o.repo, o.number);
@@ -696,29 +591,6 @@ export async function ghEditComment(w: Writer, g: CommentGrant, exec: Exec, acti
   const body = posted(note, text);
   return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, text: body, comment: o.commentId },
     ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/issues/comments/${o.commentId}`, "-F", "body=@-"], body);
-}
-
-/**
- * Deletes a comment of ours (`commentId` is the number in its `#issuecomment-` URL). The comment's author must be one of
- * `logins` (the box account and the app's bot names, lower case); a comment that is already gone counts as done (the audit row carries `gone: true`).
- */
-export async function ghDeleteComment(w: Writer, g: CommentGrant, exec: Exec, action: string, o: { repo: string; number: number; commentId: string; logins: ReadonlySet<string> }, details: Details = {}): Promise<ExecResult> {
-  covers(g, o.repo, o.number);
-  exec = await laneExec(w, g, exec);
-  const path = `repos/${slugOf(o.repo)}/issues/comments/${o.commentId}`;
-  const gone = (r: ExecResult): boolean => r.code !== 0 && /404|not found/i.test(`${r.stderr} ${r.stdout}`);
-  const goneResult: ExecResult = { code: 0, stdout: "gone", stderr: "" };
-  return recorded(w, idOf(w, g), action, refOf(o.repo, o.number), { ...details, comment: o.commentId },
-    async () => {
-      const author = await exec("gh", ["api", path, "--jq", ".user.login"]);
-      if (gone(author)) return goneResult;
-      if (author.code !== 0) return author;
-      if (!isOwnLogin(o.logins, author.stdout.trim())) return { code: 1, stdout: "", stderr: "the comment is not ours" };
-      const del = await exec("gh", ["api", "-X", "DELETE", path]);
-      return gone(del) ? goneResult : del;
-    },
-    (r) => (r.stdout === "gone" ? { gone: true } : {}),
-    (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`));
 }
 
 /** Opens a PR from the pipeline's own branch; `draft` opens it as a draft. */
@@ -801,7 +673,7 @@ function issueFailed(r: ExecResult): IssueError {
  * Opens an issue; returns its number and URL. Throws an IssueError when `gh` fails or prints no issue URL; `clear` tells
  * whether the failure certainly left no issue behind. `target` is the item the issue follows up.
  */
-export async function createIssue(w: Writer, g: Grant | Guarded<"followups">, exec: Exec, o: { repo: string; target: string; title: string; body: string; /** The audit action; the post-merge step's by default. */ action?: string; /** Labels the issue gets; each must exist in the repo (ensureLabel). */ labels?: string[] }, note: Note, details: Details = {}): Promise<{ number: number; url: string }> {
+export async function createIssue(w: Writer, g: Grant, exec: Exec, o: { repo: string; target: string; title: string; body: string; /** The audit action; the post-merge step's by default. */ action?: string; /** Labels the issue gets; each must exist in the repo (ensureLabel). */ labels?: string[] }, note: Note, details: Details = {}): Promise<{ number: number; url: string }> {
   covers(g, o.repo);
   const body = posted(note, o.body);
   let r: ExecResult;
@@ -976,38 +848,24 @@ export function pushBranch(w: Writer, git: Pick<Git, "git">, action: string, g: 
 }
 
 /**
- * Pushes an autorepin commit (src/repin) to a PR's branch: `sha` on top of `head`, the head the commit was made on, which git
- * refuses when the branch has moved. Under a repo grant for pushes, made for the person who asked for the repin.
- */
-export function pushRepin(w: Writer, g: GuardedRepo, git: Pick<Git, "git">, o: { repo: string; number: number; remote: string; branch: string; head: string; sha: string }, details: Details = {}): Promise<ExecResult> {
-  covers(g, o.repo);
-  if (g.need !== "push") throw new Error(`a grant for ${g.need ?? "no approval"} does not allow a push`);
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote) || o.branch.startsWith("-") || !/^[0-9a-f]{40,64}$/.test(o.sha) || !/^[0-9a-f]{40,64}$/.test(o.head)) throw new Error("the push target is not a repository and branch");
-  return pushed(w, g, git, "autorepin-push", refOf(o.repo, o.number), o, `--force-with-lease=refs/heads/${o.branch}:${o.head}`, { ...details, from: o.head }, { repo: o.repo, number: o.number });
-}
-
-/**
- * Pushes `sha` to `branch` of the pipeline's own fork, replacing the branch. Under a PR grant (a revision of our open PR, whose
- * push outcome this is) the commit goes on top of the guarded head, and git refuses the push when the branch has moved since
+ * Pushes `sha` to `branch` of the pipeline's own fork, replacing the branch. Under a PR grant (a revision of our open PR) the commit goes on top of the guarded head, and git refuses the push when the branch has moved since
  * (a base merge or someone else's push).
  */
-export function pushOwnBranch(w: Writer, g: Grant | Guarded<"implement">, git: Pick<Git, "git">, action: string, o: { repo: string; number?: number; remote: string; branch: string; sha: string }, details: Details = {}, /** The push needs the box account whatever the repo's identity (an advisory's private fork, which the app cannot reach). */ asBox = false): Promise<ExecResult> {
+export function pushOwnBranch(w: Writer, g: Grant | Guarded<"implement">, git: Pick<Git, "git">, action: string, o: { repo: string; number?: number; remote: string; branch: string; sha: string }, details: Details = {}): Promise<ExecResult> {
   opensOwnPr(g, o.repo);
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote) || o.branch.startsWith("-") || !/^[0-9a-f]{40,64}$/.test(o.sha)) throw new Error("the push target is not a repository and branch");
   const lease = g.scope === "pr" ? `--force-with-lease=refs/heads/${o.branch}:${g.head}` : "--force";
-  // A new branch has no PR yet: its outcome is matched to the PR by commit once the PR's checks arrive.
-  return pushed(w, g, git, action, o.number === undefined ? `${o.repo}:${o.branch}` : refOf(o.repo, o.number), o, lease, details, { repo: o.repo, number: g.scope === "pr" ? g.number : null }, asBox).then(async (r) => {
+  return pushed(w, g, git, action, o.number === undefined ? `${o.repo}:${o.branch}` : refOf(o.repo, o.number), o, lease, details, { repo: o.repo, number: g.scope === "pr" ? g.number : null }).then(async (r) => {
     // Without this row the pipeline's own PR at this commit is not counted as its own (a person is asked), so a failed write only holds it.
     if (r.code === 0) try { await addOwnCommits(w.db, [{ repo: o.repo, sha: o.sha, action }]); } catch (e) { console.error(`own commit not recorded: ${oneLine(String((e as Error).message ?? e))}`); }
     return r;
   });
 }
 
-async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, action: string, target: string, o: { remote: string; branch: string; sha: string }, lease: string, details: Details, pr: { repo: string; number: number | null }, asBox = false): Promise<ExecResult> {
+async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, action: string, target: string, o: { remote: string; branch: string; sha: string }, lease: string, details: Details, pr: { repo: string; number: number | null }): Promise<ExecResult> {
   // A contributor's fork is outside the installation: that push keeps the installation-wide token.
-  if (!asBox) git = await laneGit(w, g, git, o.remote.toLowerCase() === slugOf(g.repo).toLowerCase() ? undefined : { wide: true });
-  // A box-account push (an advisory's private fork) is audited as legacy whatever the repo's identity.
-  const identity = asBox ? "legacy" : idOf(w, g);
+  git = await laneGit(w, g, git, o.remote.toLowerCase() === slugOf(g.repo).toLowerCase() ? undefined : { wide: true });
+  const identity = idOf(w, g);
   const own = typeof details.from === "string" && pr.number !== null
     ? { repo: pr.repo, number: pr.number, from: details.from, to: o.sha, action, lines: typeof details.changed === "number" ? details.changed : null } : null;
   const r = await recorded(w, identity, action, target, { ...details, branch: o.branch, remote: o.remote, commit: o.sha },
@@ -1019,24 +877,10 @@ async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, acti
     undefined,
     (r) => (r.code === 0 ? null : oneLine(r.stderr) || `exit code ${r.code}`),
     { key: onceKey(o.remote, o.branch, o.sha), replay: () => ({ code: 0, stdout: "", stderr: "" }) });
-  // Also for a push the job's earlier run made: that run may have stopped before recording it (a push is recorded once).
-  if (r.code === 0) {
-    // The push stands even when its bookkeeping cannot be written; the outcome stays unknown then.
-    if (own) try { await landOwnPush(w.db, own); } catch (e) { console.error(`push not recorded as done: ${oneLine(String((e as Error).message ?? e))}`); }
-    try { await addPushOutcomes(w.db, [{ action, ...pr, from: typeof details.from === "string" ? details.from : null, to: o.sha, base: typeof details.base === "string" ? details.base : null }]); } catch (e) { console.error(`push outcome not recorded: ${oneLine(String((e as Error).message ?? e))}`); }
-  }
+  // Also for a push the job's earlier run made: that run may have stopped before recording it as done.
+  // The push stands even when its bookkeeping cannot be written.
+  if (r.code === 0 && own) try { await landOwnPush(w.db, own); } catch (e) { console.error(`push not recorded as done: ${oneLine(String((e as Error).message ?? e))}`); }
   return r;
-}
-
-// ---- security fixes ------------------------------------------------------------
-// Rows of these actions are not in GITHUB_ACTIONS: no feed, activity page or live topic shows them to viewers.
-
-/** What a quiet pull request may say: refuses any text that names the problem. Checked here, so no caller can skip it. */
-function assertQuiet(...texts: string[]): void {
-  for (const t of texts) {
-    const w = giveaway(t);
-    if (w) throw new Error(`a landing write may not mention "${w}"`);
-  }
 }
 
 /** The HTTP status in gh's error text, or null. */
@@ -1046,84 +890,6 @@ export const httpStatus = (r: ExecResult): number | null => {
   const m = /HTTP (\d{3})/.exec(text) ?? /returned error: (\d{3})/.exec(text);
   return m ? Number(m[1]) : /Permission to .* denied/i.test(text) ? 403 : /not found/i.test(text) ? 404 : null;
 };
-
-/** Pushes the fix commit to the pipeline's fork under a neutral branch name: the quiet landing's push. */
-export async function ghLandPush(w: Writer, g: Grant, git: Pick<Git, "git">, o: { repo: string; fork: string; branch: string; sha: string; base: string; key: string }): Promise<ExecResult> {
-  // The pushed commit is public with its branch: its message is checked as well as the branch name.
-  const message = await git.git(["log", "-1", "--format=%B", o.sha]);
-  if (message.code !== 0) throw new Error("the commit message could not be read");
-  assertQuiet(o.branch, message.stdout);
-  return pushOwnBranch(w, g, git, "security-land-push", { repo: o.repo, remote: o.fork, branch: o.branch, sha: o.sha }, { base: o.base, finding: o.key });
-}
-
-/** Opens the quiet pull request: plain title and body, neutral branch. */
-export function ghLandPr(w: Writer, g: Grant, exec: Exec, o: { repo: string; key: string; base: string; head: string; title: string; body: string }, note: Note): Promise<ExecResult> {
-  assertQuiet(o.head, o.title, o.body);
-  return ghOpenPr(w, g, exec, "security-land", { repo: o.repo, target: o.key, base: o.base, head: o.head, title: o.title, body: o.body }, note, {});
-}
-
-const json = (v: unknown): string => JSON.stringify(v);
-
-/** Creates the repository's draft advisory (private to admins and security managers). The text is not kept in the audit row. */
-export async function ghAdvisoryCreate(w: Writer, g: Grant, exec: Exec, o: { repo: string; key: string; summary: string; description: string; severity: "critical" | "high" | "medium" | "low"; range: string; patched?: string | null }): Promise<{ ghsa: string | null; result: ExecResult }> {
-  covers(g, o.repo);
-  const body = json({ summary: o.summary, description: o.description, severity: o.severity, vulnerabilities: [{ package: { ecosystem: "other", name: o.repo }, vulnerable_version_range: o.range, patched_versions: o.patched ?? null }] });
-  const result = await recorded(w, "legacy", "security-advisory", o.key, { repo: o.repo },
-    () => exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/security-advisories`, "--input", "-", "--jq", ".ghsa_id"], { input: body, inherit: true }),
-    (r) => ({ ghsa: r.stdout.trim() || undefined }),
-    (r) => (r.code === 0 && r.stdout.trim() ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`),
-    // One draft advisory per finding.
-    { key: onceKey(o.repo), lasting: true, replay: (d) => ({ code: 0, stdout: typeof d.ghsa === "string" ? d.ghsa : "", stderr: "" }),
-      find: async (since, taken) => { const ghsa = await advisoryMade(ghRead((cmd, args) => exec(cmd, args, { inherit: true })), { repo: o.repo, summary: o.summary, description: o.description, since, taken }); return ghsa === null ? null : { ghsa }; } });
-  return { ghsa: result.code === 0 ? result.stdout.trim() || null : null, result };
-}
-
-/** Creates the advisory's temporary private fork; returns its owner/name. */
-export async function ghAdvisoryFork(w: Writer, g: Grant, exec: Exec, o: { repo: string; key: string; ghsa: string }): Promise<{ fork: string | null; result: ExecResult }> {
-  covers(g, o.repo);
-  const result = await recorded(w, "legacy", "security-advisory-fork", o.key, { repo: o.repo, ghsa: o.ghsa },
-    () => exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/security-advisories/${o.ghsa}/forks`, "--jq", ".full_name"], { inherit: true }),
-    (r) => ({ fork: r.stdout.trim() || undefined }),
-    (r) => (r.code === 0 && r.stdout.trim() ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`),
-    { key: onceKey(o.ghsa), replay: (d) => ({ code: 0, stdout: typeof d.fork === "string" ? d.fork : "", stderr: "" }) });
-  return { fork: result.code === 0 ? result.stdout.trim() || null : null, result };
-}
-
-/** Pushes the fix to the advisory's private fork with the box user's token: the GitHub App cannot reach these forks. */
-export function ghAdvisoryPush(w: Writer, g: Grant, git: Pick<Git, "git">, o: { repo: string; fork: string; branch: string; sha: string; key: string }): Promise<ExecResult> {
-  return pushOwnBranch(w, g, git, "security-advisory-push", { repo: o.repo, remote: o.fork, branch: o.branch, sha: o.sha }, { finding: o.key }, true);
-}
-
-/** Opens the fix pull request inside the private fork. */
-export function ghAdvisoryPr(w: Writer, g: Grant, exec: Exec, o: { repo: string; key: string; fork: string; base: string; head: string; title: string; body: string }): Promise<ExecResult> {
-  covers(g, o.repo);
-  return viaGh(w, "legacy", exec, "security-advisory-pr", o.key, { repo: o.repo, fork: o.fork },
-    ["pr", "create", "--repo", o.fork, "--base", o.base, "--head", o.head, "--title", scrub(o.title), "--body-file", "-"], scrub(o.body), onceKey(o.fork, o.base, o.head));
-}
-
-/** Sets the affected version range of a draft that has none (GitHub refuses to publish without one). Does nothing, and writes nothing, when the draft has a range. */
-export async function ghAdvisoryRange(w: Writer, g: Grant, exec: Exec, o: { repo: string; key: string; ghsa: string; range: () => Promise<string> }): Promise<ExecResult | null> {
-  covers(g, o.repo);
-  const url = `repos/${slugOf(o.repo)}/security-advisories/${o.ghsa}`;
-  const cur = await exec("gh", ["api", url, "--jq", "[.vulnerabilities[]?.vulnerable_version_range // empty | select(. != \"\")] | length"], { inherit: true });
-  if (cur.code === 0 && cur.stdout.trim() !== "0") return null;
-  const range = await o.range();
-  return viaGh(w, "legacy", exec, "security-advisory-range", o.key, { repo: o.repo, ghsa: o.ghsa },
-    ["api", "-X", "PATCH", url, "--input", "-"], json({ vulnerabilities: [{ package: { ecosystem: "other", name: o.repo }, vulnerable_version_range: range, patched_versions: null }] }));
-}
-
-/** Publishes the draft advisory; a published advisory deletes its private fork. */
-export function ghAdvisoryPublish(w: Writer, g: Grant, exec: Exec, o: { repo: string; key: string; ghsa: string }): Promise<ExecResult> {
-  covers(g, o.repo);
-  return viaGh(w, "legacy", exec, "security-publish", o.key, { repo: o.repo, ghsa: o.ghsa },
-    ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/security-advisories/${o.ghsa}`, "--input", "-"], json({ state: "published" }));
-}
-
-/** Requests a CVE for the advisory (public repositories only). */
-export function ghAdvisoryCve(w: Writer, g: Grant, exec: Exec, o: { repo: string; key: string; ghsa: string }): Promise<ExecResult> {
-  covers(g, o.repo);
-  return viaGh(w, "legacy", exec, "security-cve", o.key, { repo: o.repo, ghsa: o.ghsa }, ["api", "-X", "POST", `repos/${slugOf(o.repo)}/security-advisories/${o.ghsa}/cve`], undefined, onceKey(o.ghsa));
-}
 
 // ---- merges ---------------------------------------------------------------------
 

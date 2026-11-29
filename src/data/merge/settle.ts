@@ -1,11 +1,11 @@
-// Shared by the verification, PR build and screenshot writers: compare-and-set updates keyed by `repo#number@head`.
+// Compare-and-set updates keyed by `repo#number@head`, for the PR build writers.
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { HeadRef } from "./types.ts";
 
 export type Param = string | number | null;
-export type HeadTable = "verifications" | "pr_builds" | "screenshot_runs";
+export type HeadTable = "pr_builds";
 export type SettleRow = {
   key: HeadRef;
   /** The row changes only while its `state` is one of these. */
@@ -22,10 +22,6 @@ export function splitHead(key: HeadRef): { repo: string; number: number; head: s
   const hash = key.lastIndexOf("#", at);
   return { repo: key.slice(0, hash), number: Number(key.slice(hash + 1, at)), head: key.slice(at + 1) };
 }
-
-export const safeJson = (text: string | null | undefined): unknown => {
-  try { return text === null || text === undefined ? null : JSON.parse(text); } catch { return null; }
-};
 
 /**
  * Sets columns on rows of `table` named by head key, one `UPDATE ... FROM` per distinct (columns, `from`, `guard`) shape and
