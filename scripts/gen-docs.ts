@@ -3,7 +3,7 @@
 // committed block differs. Each block sits between `<!-- stages:begin NAME ... -->` and
 // `<!-- stages:end NAME -->`.
 import { readFileSync, writeFileSync } from "node:fs";
-import { stagesInOrder, type StageDef } from "../src/stages/registry.ts";
+import { CORE_TIMERS, stagesInOrder, type StageDef } from "../src/stages/registry.ts";
 import { WAIT_KINDS, WAIT_TABLE, type WaitBound } from "../src/item/contract.ts";
 
 export type Target = { file: string; blocks: Record<string, () => string> };
@@ -52,11 +52,17 @@ function bound(b: WaitBound): string {
   return b % 3_600_000 === 0 ? `${b / 3_600_000} h` : `${b / 60_000} min`;
 }
 
+function period(ms: number): string {
+  return ms % 3_600_000 === 0 ? `${ms / 3_600_000} h` : ms % 60_000 === 0 ? `${ms / 60_000} min` : `${ms / 1000} s`;
+}
+
 function waits(): string {
-  return table(["Wait", "The item waits for", "Ends on", "Re-checked on", "Delayed after"], WAIT_KINDS.map((k) => {
+  const kinds = table(["Wait", "The item waits for", "Ends on", "Re-checked on", "Delayed after"], WAIT_KINDS.map((k) => {
     const w = WAIT_TABLE[k];
     return [`\`${k}\``, w.waitsFor, w.endsOn, w.recheck, bound(w.delayedAfter)];
   }));
+  const timers = table(["Core timer", "Why", "Every", "Shows as"], CORE_TIMERS.map((x) => [x.name, x.why, typeof x.everyMs === "number" ? period(x.everyMs) : x.everyMs.map(period).join(", "), x.showsAs]));
+  return `${kinds}\n\n${timers}`;
 }
 
 function stageTable(): string {

@@ -783,6 +783,13 @@ An item waits only for one of the ten kinds below, and its state line names the 
 | `paused` | A switch, breaker or limit that covers this work | Resume; a raised limit; the limit's time | Switch, breaker or limit change; the time coming due | its time |
 | `backoff` | A failure backoff | The time | The time coming due | its time |
 | `infra` | A layer of AutoCraft that is unhealthy or misconfigured | Its health check passes | Health change; every 60 minutes | at once |
+
+| Core timer | Why | Every | Shows as |
+|---|---|---|---|
+| Merge queue poll | A merge queue or batch waits on CI or mergeable state, which move outside AutoCraft; the effects job polls them | 1 min | The item's `ci` or `github` wait |
+| Sweep | The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices | 10 min | Health check `core` |
+| Infra re-check | A task waiting on an unhealthy layer is checked again after each period at the layer's health check | 1 h | The item's `infra` wait |
+| Effect retry series | A write that failed is retried after each period in turn; the next failure after the last is final and health lists it | 1 min, 5 min, 15 min | History line; health check `core` |
 <!-- stages:end waits -->
 
 GitHub writes are paced inside the write module, so every write path is covered. Per identity and repo owner, at most 60 writes a minute and 400 an hour are started (GitHub's limits are about 80 and 500). The box account runs every write under the box identity and is one key for all owners, operator presses on those repos included. Only `user:` identities (an operator's own token) are exempt. A write over budget waits until the window frees, for at most 15 seconds; past that it fails as paced without an audit row and the planner retries it. After a write on a key failed with a secondary rate limit or abuse error, that key pauses for 60 seconds. Bulk writes (the label writes of the labels-apply step) count against the same budget but start only while the key has used less than half of each limit (30 in the last minute, 200 in the last hour), which leaves room for the writes that move PRs (CI approvals, reviews, merges, comments). A bulk write over its half waits and is refused as paced like any other; the labels-apply job then stops starting batches and ends as done, with the rest left for the next job. A job that failed only because a write was paced does not count toward failure backoff.
