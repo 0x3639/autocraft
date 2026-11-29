@@ -168,6 +168,33 @@ describe("next() on a pull request", () => {
     assert.ok(parked.type === "done" && parked.state === "parked");
   });
 
+  test("a person's answers and requests on a reviewed PR", () => {
+    const done = { ...pr().review, fullCovered: true, reviewDone: true, lastReviewTaskId: 40, recommendation: { text: "Fix part 1, then merge.", commands: [] } };
+    const part = { n: 1, title: "Null check", source: "review" as const, blocking: true };
+    // `fix 1` on goal review: the part is made before the recommendation comes back.
+    const fix = decide(pr({ row: row({ goal: "review", started: MIRA, parts: [{ ...part, state: "planned" }] }), review: done }));
+    assert.ok(fix.type === "start-task" && fix.task.kind === "fix");
+    // Then the question is asked from the parts, not from the review's text about the code before the fix.
+    const after = decide(pr({ row: row({ goal: "review", started: MIRA, parts: [{ ...part, state: "fixed", fixedAt: "bbb2222" }] }), review: done, github: { ...pr().github, head: "bbb2222" } }));
+    assert.ok(after.type === "ask" && after.ask.kind === "recommendation");
+    assert.notEqual(after.ask.text, done.recommendation.text);
+    assert.ok(after.ask.recommendation.some((c) => c.word === "merge"));
+
+    // A request that waited behind a pushing task starts at the head that task pushed.
+    const asked = { item: { repo: REPO, number: 7 }, kind: "do" as const, scope: null, pushes: true, instruction: "rename it", trigger: {}, requestedBy: MIRA, headAtStart: "aaa1111" };
+    const request = decide(pr({ row: approved({ requests: [asked] }), github: { ...pr().github, head: "bbb2222" }, ownRunners: { mira: ready } }));
+    assert.ok(request.type === "start-task" && request.task.kind === "do" && request.task.headAtStart === "bbb2222");
+
+    // A queued chat waiting on its asker's offline runner does not hold an approved, green PR out of the merge queue.
+    const chat = { task: task("do", { pushes: false, requestedBy: MIRA, instruction: "why this change?" }), claimed: false };
+    const offline = { first: "mira", ready: false, why: "offline" as const };
+    const merging = decide(pr({ row: approved(), review: { ...pr().review, finalCovered: true }, live: { pushing: null, readOnly: [chat] }, ownRunners: { mira: offline } }));
+    assert.ok(merging.type === "merge");
+    // With no goal the chat is all there is: the item waits for that runner.
+    const quiet = decide(pr({ live: { pushing: null, readOnly: [chat] }, ownRunners: { mira: offline } }));
+    assert.ok(quiet.type === "wait" && quiet.wait.kind === "runner" && quiet.wait.ref === "login:mira");
+  });
+
   test("a red-main PR's target failures count as red until fixed", () => {
     const redMain = [{ id: "suite::flaky" }];
     const rowRm = approved({ approved: { ...MIRA, via: "red-main" } });
@@ -206,6 +233,9 @@ describe("next() on an issue", () => {
     assert.ok(closedPr.type === "ask" && closedPr.ask.recommendation.some((c) => c.word === "implement"));
     const mergedPr = decide(issue({ row: goal, implementationPr: { number: 12, state: "merged" } }));
     assert.ok(mergedPr.type === "wait" && mergedPr.effects.some((e) => e.kind === "close"));
+    // A close GitHub refused for good is not sent again: the issue waits on GitHub with the reason.
+    const refused = decide({ ...issue({ row: goal, implementationPr: { number: 12, state: "merged" } }), closeRefused: { at: NOW, reason: "forbidden" } } as IssueFacts);
+    assert.ok(refused.type === "wait" && refused.wait.kind === "github" && refused.effects.length === 0);
     const closed = decide(issue({ row: goal, github: { ...issue().github, state: "closed" } }));
     assert.ok(closed.type === "done" && closed.state === "closed");
   });
