@@ -32,7 +32,8 @@ export interface FakeGithub {
 
 /** Task Runners: who is connected, and how each task kind's turns end. */
 export interface FakeRunners {
-  connect(login: string, o?: { slots?: number; optIn?: { repos: string[] | "all"; kinds?: TaskKind[] } }): Promise<void>;
+  /** `optIn` null switches the runner to Manual only. */
+  connect(login: string, o?: { slots?: number; optIn?: { repos: string[] | "all"; kinds?: TaskKind[] } | null }): Promise<void>;
   disconnect(login: string): Promise<void>;
   /** The reports the next turns of `kind` on `item` return, in order; an InfraLayer instead throws that layer's InfraError. */
   script(item: ItemKey, kind: TaskKind, ends: (SessionReport | InfraLayer)[]): void;

@@ -17,6 +17,8 @@ export type SimRunners = FakeRunners & {
   runner(login: string): RunnerSim | undefined;
   /** Turns taken, by kind. */
   turns(): Partial<Record<TaskKind, number>>;
+  /** Replaces what the next turns of `kind` on `item` return. */
+  rescript(item: ItemKey, kind: TaskKind, ends: (SessionReport | InfraLayer)[]): void;
 };
 
 /** What a turn returns when the scenario scripted nothing for the kind: the work succeeds. */
@@ -72,6 +74,9 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     script(item, kind, ends) {
       const k = scriptKey(item, kind);
       scripts.set(k, [...(scripts.get(k) ?? []), ...ends]);
+    },
+    rescript(item, kind, ends) {
+      scripts.set(scriptKey(item, kind), [...ends]);
     },
     latency(ms) {
       latencyMs = ms;
