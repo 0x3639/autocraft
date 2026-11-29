@@ -15,6 +15,7 @@ import { saveUserSettings } from "../src/data/runners/user-settings.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { CORE_TIMERS } from "../src/stages/registry.ts";
 import { CI_READ_MS } from "../src/runner/core-schedule.ts";
+import { ciReadIsDue } from "../src/item/ci-poll.ts";
 
 const HEAD = "sha1";
 
@@ -84,4 +85,12 @@ test("a goal PR with no stored checks is read from GitHub by the effects job and
 
 test("the CI read's registered period is the one the code uses", () => {
   assert.equal(CORE_TIMERS.find((x) => x.name === "CI read")?.everyMs, CI_READ_MS);
+});
+
+test("a PR whose checks all ran skipped is not read again while GitHub's rollup reads SUCCESS", () => {
+  const later = Date.now();
+  const fetchedAt = new Date(later - 2 * CI_READ_MS).toISOString();
+  const row = { repo: "app", number: 1, waitKind: "access", waitRef: null, head: HEAD, ciState: "SUCCESS", checksHead: HEAD, overall: "none", mergeable: "MERGEABLE", fetchedAt, anyChecks: true };
+  assert.equal(ciReadIsDue(row, later), false, "skipped-only checks match a SUCCESS rollup");
+  assert.equal(ciReadIsDue({ ...row, anyChecks: false }, later), true, "no stored checks against a SUCCESS rollup is a change");
 });

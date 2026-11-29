@@ -108,12 +108,20 @@ export class Client {
   private rates = new Map<string, { remaining: number | null; resetAt: Date | null }>();
   private rateKey = "";
 
-  constructor(reserve: number, env?: Record<string, string>) {
+  /**
+   * Whether a call waits out a rate limit (sleeps until the reset). A client that does not wait throws Transient instead:
+   * a job that serves other work must not sleep for up to an hour inside one read.
+   */
+  private readonly waits: boolean;
+
+  constructor(reserve: number, env?: Record<string, string>, o: { waits?: boolean } = {}) {
     this.reserve = reserve;
     this.env = env;
+    this.waits = o.waits ?? true;
   }
 
   async sleepUntilReset(why: string): Promise<void> {
+    if (!this.waits) throw new Transient(why);
     const ms = this.resetAt ? Math.max(5_000, this.resetAt.getTime() - Date.now() + 5_000) : 60_000;
     console.log(`  ${why}: sleeping ${Math.round(ms / 1000)}s until rate limit reset`);
     await sleep(ms);
@@ -193,8 +201,10 @@ export class Client {
     }
     const r = await this.run(query, variables, env);
     if ((r.failed || r.errors.length > 0) && (r.text.includes("secondary rate limit") || r.text.includes("abuse"))) {
-      console.log("  secondary rate limit: sleeping 90s");
-      await sleep(90_000);
+      if (this.waits) {
+        console.log("  secondary rate limit: sleeping 90s");
+        await sleep(90_000);
+      }
       throw new Transient("secondary");
     }
     if (r.errors.some((e: Node) => e.type === "RATE_LIMITED") || (r.failed && r.text.includes("rate limit"))) {

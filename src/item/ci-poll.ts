@@ -24,6 +24,14 @@ function overallOfRollup(state: string | null): Overall {
   }
 }
 
+/**
+ * The stored overall as GitHub's rollup states it: checks that all ran SKIPPED or NEUTRAL roll up to SUCCESS, where
+ * overallOf (src/github/pr-checks.ts) stores "none" for them.
+ */
+function storedAsRollup(r: CiReadRow): string | null {
+  return r.overall === "none" && r.anyChecks ? "success" : r.overall;
+}
+
 const knownMergeable = (m: string | null): boolean => m === "MERGEABLE" || m === "CONFLICTING";
 
 /**
@@ -35,7 +43,7 @@ export function ciReadIsDue(r: CiReadRow, nowMs: number): boolean {
   if (r.head === null) return false;
   if (r.checksHead !== r.head || r.fetchedAt === null) return true;
   if (nowMs - Date.parse(r.fetchedAt) < CI_READ_MS) return false;
-  return overallOfRollup(r.ciState) !== r.overall
+  return overallOfRollup(r.ciState) !== storedAsRollup(r)
     || (r.waitKind === "ci" && (r.waitRef ?? "").startsWith("head:"))
     || !knownMergeable(r.mergeable);
 }

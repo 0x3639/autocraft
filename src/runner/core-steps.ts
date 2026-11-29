@@ -366,7 +366,8 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const querier = deps?.querier !== undefined ? deps.querier : deps?.send ? null : undefined;
   if (querier !== null) {
     ran.add("ci");
-    const read = await readCi(db, () => querier ?? new Client(1000), now, log);
+    // Below its reserve the read fails as this repo's `ci` fault rather than sleep: the merge passes and the outbox wait on this job.
+    const read = await readCi(db, () => querier ?? new Client(1000, undefined, { waits: false }), now, log);
     for (const r of read) if (r.error !== undefined) passes.push({ pass: "ci", repo: r.repo, error: r.error });
     did += read.reduce((n, r) => n + r.read, 0);
   }
