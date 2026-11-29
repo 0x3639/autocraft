@@ -28,7 +28,7 @@ import { readEnvFor } from "../github/read.ts";
 import { addAudit } from "../data/control/index.ts";
 import { listMerges, loadRunApprovals, recordAttempts } from "../data/merge/index.ts";
 import { freeMergeRoom, holdMergeRoom } from "./day-limit.ts";
-import { SOON_RETRY_MIN, TRANSIENT_BACKOFF_MIN, UNCLEAR_RETRY_MIN } from "./retry.ts";
+import { SOON_RETRY_MIN, TRANSIENT_BACKOFF_MIN, UNCLEAR_BACKOFF_MIN } from "./retry.ts";
 import { loadChecks } from "../data/mirror/index.ts";
 import type { AttemptInput } from "../data/merge/types.ts";
 import type { FailingTest } from "../item/contract.ts";
@@ -273,22 +273,25 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     log(`  ${refOf(key(e))}: ${why}`);
   };
   /**
-   * How the merge command's own refusal `why` at the PR's head ends (`seen`: what GitHub reported before the call). From GitHub or the
-   * network: tried again after a backoff that grows with each such refusal in a row at the head. A rule only a person can satisfy, or a
-   * reason that says nothing yet and came back with CI and mergeability as they were: a person. The PR's own state: its next change.
+   * How the merge command's own refusal `why` at the PR's head ends (`seen`: what GitHub reported before the call). A rule only a person
+   * can satisfy: a person. The PR's own state: its next change. From GitHub or the network: tried again after a backoff that grows with
+   * each such refusal in a row at the head. A reason that says nothing yet is not proven to be a person's rule: tried again on its own
+   * series while it repeats with CI and mergeability as they were, then a `github` wait on the refusal that any change to the PR ends.
    */
   const commandEnds = async (e: MergePick, why: string, reason: string): Promise<Ends> => {
     if (PERSON_REFUSAL.test(why)) return { canClear: false };
     if (STATE_REFUSAL.test(why)) return {};
-    const before = (await listMerges(db, { refs: [{ repo, number: e.number }], limit: TRANSIENT_BACKOFF_MIN.length })).filter((m) => m.head === e.head);
+    const before = (await listMerges(db, { refs: [{ repo, number: e.number }], limit: Math.max(TRANSIENT_BACKOFF_MIN.length, UNCLEAR_BACKOFF_MIN.length) })).filter((m) => m.head === e.head);
+    const inRow = (same: (m: (typeof before)[number]) => boolean): number => {
+      const i = before.findIndex((m) => !same(m));
+      return i === -1 ? before.length : i;
+    };
     if (TRANSIENT_REFUSAL.test(why)) {
-      const inRow = before.findIndex((m) => m.outcome !== "refused" || !TRANSIENT_REFUSAL.test(m.reason ?? ""));
-      const n = inRow === -1 ? before.length : inRow;
+      const n = inRow((m) => m.outcome === "refused" && TRANSIENT_REFUSAL.test(m.reason ?? ""));
       return { retryMin: TRANSIENT_BACKOFF_MIN[Math.min(n, TRANSIENT_BACKOFF_MIN.length - 1)] };
     }
-    const last = before[0];
-    const same = last?.outcome === "refused" && last.reason === reason && last.ci === (seen?.ci ?? e.ci) && last.mergeable === (seen?.mergeable ?? e.mergeable);
-    return same ? { canClear: false } : { retryMin: UNCLEAR_RETRY_MIN };
+    const n = inRow((m) => m.outcome === "refused" && m.reason === reason && m.ci === (seen?.ci ?? e.ci) && m.mergeable === (seen?.mergeable ?? e.mergeable));
+    return n < UNCLEAR_BACKOFF_MIN.length ? { retryMin: UNCLEAR_BACKOFF_MIN[n] } : {};
   };
 
   for (const e of picks) {
