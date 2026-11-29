@@ -5,7 +5,7 @@
 import type { Db } from "../db/index.ts";
 import type { Querier } from "../mirror.ts";
 import { CHECKS_PER_QUERY, refreshChecks, type Overall } from "../github/pr-checks.ts";
-import { ciReadRows, type CiReadRow } from "../data/item/ci-read.ts";
+import { ciReadRows, type CiReadRow } from "../data/item/index.ts";
 import { emit } from "./events.ts";
 import type { ItemEvent } from "./contract.ts";
 

@@ -13,6 +13,7 @@ import type { Command } from "../../commands/contract.ts";
 import type { TaskSpec } from "../../task/contract.ts";
 
 export { ciMedianMsOf } from "./ci-duration.ts";
+export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
   if (text === null || text === undefined) return fallback;
