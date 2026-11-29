@@ -1,6 +1,6 @@
-// The tables and columns the maintainer workflow retired, and whether this release removes them (src/db/retired.ts).
+// The tables and columns the maintainer workflow retired. They stay through the core v2 rollback window and go with its drop migration.
 
-/** Turns the removal on. One release after the switch to the maintainer workflow; a rollback past it needs a restore. */
+/** Whether the retired tables and columns are gone; the drop migration after the rollback window turns it on. */
 export const DROP_RETIRED: boolean = false;
 
 /** `decisions` last: the rows of `actions` and the others are explained by it. */

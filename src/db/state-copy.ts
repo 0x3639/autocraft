@@ -6,7 +6,7 @@
 // units of one transaction each; a backfill of a large table runs one unit per id range, so no transaction holds row locks
 // on many rows. Every unit is idempotent (inserts skip present keys, updates fill only empty columns), so a run cut short
 // is completed by the next one; STATE_COPY_DONE, written last with the time the copy started, makes later runs do nothing.
-// What older processes write to the old places after the copy is carried over at the switch (src/db/switch-over.ts).
+// What older processes write to the old places after the copy is carried over at the switch.
 import type { DatabaseSync } from "node:sqlite";
 import type { Migration, PgClient } from "./pg-migrate.ts";
 
@@ -71,7 +71,7 @@ const BUILD_PREFIXES = ["warm_bytes:", "warm_rebuild:"];
 
 /**
  * The settings rows of the state the copy moved: exact keys, and prefixes. The old core's lane fingerprints, review and merge
- * marks and liveness rows are listed for their retirement (src/db/retired.ts), not copied.
+ * marks and liveness rows are listed for their retirement, not copied.
  */
 export const COPIED_SETTINGS: { keys: string[]; prefixes: string[] } = {
   keys: [...Object.values(SYNC_TEXT), ...Object.values(SYNC_INT), ...Object.keys(LANE_MARKS), ...Object.keys(LANE_CURSORS), ...BUILD_KEYS, "classify_run", "liveness_at", "liveness_open"],

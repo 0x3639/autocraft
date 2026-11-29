@@ -22,7 +22,6 @@ import { startDiscord } from "../discord/index.ts";
 import { closeDb, openDb, setDbRole } from "../db/open.ts";
 import { elect, LOST_LEADER_EXIT } from "../db/leader.ts";
 import { assertFence, FencedError, isFenced, setFence } from "../db/fence.ts";
-import { dropRetired } from "../db/retired.ts";
 import { inClusterApi } from "../build/kube-api.ts";
 import { workerEndpointFromEnv, WorkerEndpointPublisher } from "../build/worker-endpoint.ts";
 import { keepSnapshot } from "../itemtools/keeper.ts";
@@ -98,9 +97,6 @@ async function serve(): Promise<void> {
 
   // The switch may take a while: the probes answer meanwhile. What fails here stops the runner, and the next start completes it.
   standbyProbes ??= startHealthServer(workerListen, async () => false, state).catch((e: Error) => (console.error(`runner: startup probes not started: ${e.message}`), null));
-  stalls.step("the startup clean-ups");
-  const gone = await dropRetired(db);
-  if (gone.length) console.log(`runner: dropped ${gone.join(", ")}`);
   stalls.step("the worker API start");
   const runner = new Runner({ db, lockFile: lock, maxJobs: Number(envVar("RUNNER_JOBS")) || DEFAULT_MAX_JOBS });
   // Fencing: a leader that lost its lease starts nothing more, kills its jobs and exits at once, so its container restarts

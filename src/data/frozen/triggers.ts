@@ -51,7 +51,7 @@ registerTriggerSource("workflows",
 );
 
 // What people said to items of the maintainer workflow: an unclear answer lives only here. Lists only; not planner input.
-// The archive of the decision system (src/db/switch-over.ts) is history: it moves no topic.
+// Archived rows of the decision system are history: they move no topic.
 registerTriggerSource("workflow-events",
   { table: "workflow_events", ops: ["INSERT", "UPDATE"], when: "new.kind <> 'archived'" },
   { table: "workflow_events", ops: ["DELETE"], when: "old.kind <> 'archived'" },
