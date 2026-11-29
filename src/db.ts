@@ -13,26 +13,18 @@ import { JEV_NEEDS_DECISION_YES, JEV_SECURITY_YES } from "./classify/parse.ts";
 import { envVar } from "./env.ts";
 import { isLockTimeout } from "./db/errors.ts";
 import { newDbSeed } from "./db/role.ts";
-import { NO_CI_SAMPLE, noCiFrom } from "./merge/no-ci.ts";
 import { MENTION_KEY, SLUGS_KEY, namesOf, parseSlugs } from "./github/slugs.ts";
 import { SIM_THRESHOLD } from "./dupes/scan.ts";
-import { splitStageTripsSqlite } from "./db/trip-split.ts";
-import { retireFixAttemptsSqlite } from "./db/fix-retire.ts";
 import { featuresRepoOnlySqlite } from "./db/feature-repo-only.ts";
-import { pingsSettledSqlite } from "./db/pings-settled.ts";
-import { fixupDiffHeldSqlite } from "./db/fixup-diff-held.ts";
 import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
-import { postmergeHeldSqlite } from "./db/postmerge-held.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
-import { workflowsRefusalsSqlite } from "./db/workflows-refusals.ts";
-import { unsureRereviewSqlite } from "./db/unsure-rereview.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
-import { ACTIVE_LEG_INDEX, ACTIVE_LEG_STATES, builtAfterCopy, copyStateSqlite, oneActiveLegSqlite } from "./db/state-copy.ts";
+import { builtAfterCopy, copyStateSqlite } from "./db/state-copy.ts";
 
 export const DEFAULT_DB = join(homedir(), ".local/share/autocraft/mirror.db");
 
@@ -399,7 +391,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["workflow_events", "seen_at", "TEXT"],
   // Why the token endpoint refused the login's refresh token ("<error>: <error_description>"), kept while the row is refresh-failed.
   ["user_tokens", "refresh_error", "TEXT"],
-  // The workflow a held follow-up issue belongs to and its merge approval when it was held (src/data/conversations/held.ts).
+  // The workflow a held follow-up issue belonged to and its merge approval when it was held (the old core's held follow-ups).
   ["held_followups", "workflow_id", "INTEGER"],
   ["held_followups", "approved_at", "TEXT"],
   // How a person's close ends the item: completed | not-planned | duplicate <repo>#<n>; null: no reason given (src/act/index.ts).
@@ -441,7 +433,7 @@ const BASE_INDEXES = [
   "CREATE TRIGGER IF NOT EXISTS main.decisions_answered_role AFTER UPDATE OF answered_by ON decisions BEGIN UPDATE decisions SET answered_role = (SELECT role FROM access WHERE login = NEW.answered_by) WHERE id = NEW.id; END",
   "CREATE INDEX IF NOT EXISTS main.comments_mention ON comments(created_at) WHERE mentions_pipeline = 1",
   "CREATE INDEX IF NOT EXISTS main.comments_author_item ON comments(author, repo, number)",
-  // Operators' comments and conversation turns by login without letter case: the owner-statement candidates (src/data/conversations/statements.ts).
+  // Operators' comments by login without letter case: the owner-statement candidates (src/data/memory/statements.ts).
   "CREATE INDEX IF NOT EXISTS main.comments_author_nocase ON comments(author COLLATE NOCASE)",
   // The conversations a person wrote in, by login without letter case (src/data/chat/mine.ts loadSaidRefs: the inbox's asked items).
   "CREATE INDEX IF NOT EXISTS main.chat_messages_author_nocase ON chat_messages(author COLLATE NOCASE, kind)",
@@ -540,7 +532,7 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["opus_reviews", "doubts", "TEXT"],
   ["opus_review_history", "doubts", "TEXT"],
   ["premerge_reviews", "doubts", "TEXT"],
-  // When a history row's unsure no longer sticks to its head: set once for the unsure reviews of the old rules that were reviewed again (src/db/unsure-rereview.ts).
+  // When a history row's unsure no longer sticks to its head: set once for the unsure reviews of the old rules that were reviewed again.
   ["opus_review_history", "lifted_at", "TEXT"],
 ];
 
@@ -562,8 +554,8 @@ const STATE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.implementations_pr ON implementations(repo, pr_number) WHERE pr_number IS NOT NULL",
   // The implement workflows linked to a PR.
   "CREATE INDEX IF NOT EXISTS main.item_workflows_pr ON item_workflows(repo, pr_number) WHERE pr_number IS NOT NULL",
-  // One active pre-approved merge leg per PR: a second one is refused by the insert. Built after oneActiveLeg (src/db/state-copy.ts).
-  `CREATE UNIQUE INDEX IF NOT EXISTS main.${ACTIVE_LEG_INDEX} ON preapprovals(repo, number) WHERE state IN (${ACTIVE_LEG_STATES.map((s) => `'${s}'`).join(", ")})`,
+  // One active pre-approved merge leg per PR: a second one is refused by the insert.
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.preapprovals_active ON preapprovals(repo, number) WHERE state IN ('fixup', 'review', 'ci', 'queued')",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
@@ -609,32 +601,22 @@ function backfill(db: DatabaseSync): void {
   db.exec("DELETE FROM main.ever_tracked_repos WHERE name LIKE '(security):%'");
   // The GitHub identity is one instance-wide setting; per-repo rows no longer mean anything.
   db.prepare("DELETE FROM main.settings WHERE key LIKE 'repo_identity:%'").run();
-  // Reviews and pre-merge reviews stored before the base branch was recorded count as read against the PR's base at the upgrade,
-  // so the upgrade itself voids no answer or pre-merge review. Once only: a row stored later without a base keeps meaning the default branch.
+  // Reviews stored before the base branch was recorded count as read against the PR's base at the upgrade. Once only: a row
+  // stored later without a base keeps meaning the default branch.
   if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'review_base_backfilled'").get()) {
     db.exec(`UPDATE main.opus_reviews SET base_ref = (SELECT i.base_ref FROM main.items i WHERE i.repo = opus_reviews.repo AND i.number = opus_reviews.number)
-      WHERE base_ref IS NULL`);
-    db.exec(`UPDATE main.premerge_reviews SET base_ref = COALESCE(
-        (SELECT o.base_ref FROM main.opus_reviews o WHERE o.repo = premerge_reviews.repo AND o.number = premerge_reviews.number AND o.head_oid = premerge_reviews.head_oid),
-        (SELECT i.base_ref FROM main.items i WHERE i.repo = premerge_reviews.repo AND i.number = premerge_reviews.number))
       WHERE base_ref IS NULL`);
     db.exec("INSERT OR IGNORE INTO main.settings (key, value) VALUES ('review_base_backfilled', '1')");
   }
   splitRunnerTokens(db);
-  retireFixAttemptsSqlite(db);
   featuresRepoOnlySqlite(db);
   backfillRefusalsSqlite(db);
   backfillRunTokensSqlite(db);
-  pingsSettledSqlite(db);
-  fixupDiffHeldSqlite(db);
   sonarOptionalSqlite(db);
   repoSwitchSqlite(db);
-  postmergeHeldSqlite(db);
   switchOffUnapprovedSqlite(db);
   runsRecheckSqlite(db);
-  unsureRereviewSqlite(db);
   ownersExplicitSqlite(db);
-  workflowsRefusalsSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);
@@ -647,10 +629,6 @@ function backfill(db: DatabaseSync): void {
   }
   // The history starts with the stored rows, so an unsure review made before it existed is not lost by a re-review.
   db.exec(HISTORY_COPY_SQL);
-  // Merge? questions of PRs that merged or closed before questions were closed on merge.
-  db.prepare(`UPDATE main.decisions SET answer = 'withdrawn', answered_by = 'pipeline', answered_at = :at, applied_at = :at,
-      answer_note = CASE WHEN (SELECT state FROM main.items i WHERE i.repo = decisions.repo AND i.number = decisions.number) = 'MERGED' THEN 'the PR merged' ELSE 'the PR is closed' END
-    WHERE kind = 'merge' AND answer IS NULL AND EXISTS (SELECT 1 FROM main.items i WHERE i.repo = decisions.repo AND i.number = decisions.number AND i.state IN ('MERGED', 'CLOSED'))`).run({ at: now });
   db.exec("UPDATE main.jobs SET repo = json_extract(params, '$.repo') WHERE repo IS NULL AND json_valid(params) AND json_type(params, '$.repo') = 'text'");
   // Jev's stored flags follow the yes thresholds of src/classify/parse.ts; only rows whose flags differ are written.
   db.prepare(`UPDATE main.classifications SET flags = CASE
@@ -745,31 +723,6 @@ function migrateValues(db: DatabaseSync): void {
     db.prepare("INSERT INTO main.settings (key, value) VALUES ('mentions_built', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(names);
     db.exec("COMMIT");
   }
-  // Once: open decisions whose last prepare kept no card because every drafted card was dropped are prepared again, with the repeat that carries the drop notes.
-  if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'prepare_dropped_redone'").get()) {
-    db.exec("BEGIN IMMEDIATE");
-    db.exec(`UPDATE main.decisions SET prepared_at = NULL, prepared_head = NULL
-      WHERE answer IS NULL AND number IS NOT NULL AND id NOT LIKE '%:dupegroup:%' AND prepared_at IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM main.conversation_cards c WHERE c.repo = decisions.repo AND c.number = decisions.number AND c.state = 'proposed')
-        AND COALESCE((SELECT t.notes FROM main.conversation_turns t WHERE t.repo = decisions.repo AND t.number = decisions.number AND t.kind = 'opus' ORDER BY t.id DESC LIMIT 1), '[]') <> '[]'`);
-    db.exec("INSERT INTO main.settings (key, value) VALUES ('prepare_dropped_redone', '1') ON CONFLICT (key) DO NOTHING");
-    db.exec("COMMIT");
-  }
-  // Once: open decisions prepared before the pick had to keep its card (a pick whose card was dropped) or before an Out of scope
-  // card could carry its public reason are prepared again. Merge and close questions at an old head are left to the set-aside.
-  if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'prepare_pick_redone'").get()) {
-    db.exec("BEGIN IMMEDIATE");
-    db.exec(`UPDATE main.decisions SET prepared_at = NULL, prepared_head = NULL
-      WHERE answer IS NULL AND number IS NOT NULL AND id NOT LIKE '%:dupegroup:%' AND prepared_at IS NOT NULL
-        AND NOT (kind IN ('merge', 'close', 'hold') AND instr(id, '@') > 0
-          AND substr(id, instr(id, '@') + 1) IS NOT (SELECT i.head_oid FROM main.items i WHERE i.repo = decisions.repo AND i.number = decisions.number))
-        AND ((recommended IS NOT NULL AND NOT EXISTS (SELECT 1 FROM main.conversation_cards c WHERE c.repo = decisions.repo AND c.number = decisions.number AND c.state = 'proposed'
-              AND (json_extract(c.params, '$.settle.option') = decisions.recommended OR json_extract(c.params, '$.option') = decisions.recommended)))
-          OR (kind = 'scope' AND EXISTS (SELECT 1 FROM main.conversation_cards c WHERE c.repo = decisions.repo AND c.number = decisions.number AND c.state = 'proposed'
-              AND json_extract(c.params, '$.settle.kind') = 'answer' AND json_extract(c.params, '$.settle.option') = 'close' AND json_extract(c.params, '$.settle.reason') IS NULL)))`);
-    db.exec("INSERT INTO main.settings (key, value) VALUES ('prepare_pick_redone', '1') ON CONFLICT (key) DO NOTHING");
-    db.exec("COMMIT");
-  }
   // Looked up first: an UPDATE that changes nothing still takes the write lock.
   if (db.prepare("SELECT 1 FROM main.access WHERE role = 'admin'").get())db.exec("UPDATE main.access SET role = 'operator' WHERE role = 'admin'");
   // Priority rows written with the impact names (critical, high, normal, low) become levels.
@@ -778,37 +731,9 @@ function migrateValues(db: DatabaseSync): void {
     const lv = (c: string) => `CASE ${c} WHEN 'critical' THEN 'P0' WHEN 'high' THEN 'P1' WHEN 'normal' THEN 'P2' WHEN 'low' THEN 'P3' ELSE ${c} END`;
     db.exec(`UPDATE main.item_priority SET impact = ${lv("impact")}, jev_impact = ${lv("jev_impact")}, haiku_impact = ${lv("haiku_impact")}`);
   }
-  // Scope recommendations written by the old label mapping (no model behind them) are dropped from open decisions.
-  const MECHANICAL = "kind = 'scope' AND answer IS NULL AND recommended IS NOT NULL AND recommended_by IS NULL";
-  if (db.prepare(`SELECT 1 FROM main.decisions WHERE ${MECHANICAL} LIMIT 1`).get()) db.exec(`UPDATE main.decisions SET recommended = NULL WHERE ${MECHANICAL}`);
-  // Turns stored before seq existed take their place in id order, after the turns that have one; queued, claimed and held turns get theirs when answered.
-  const UNSEQ = "seq IS NULL AND (status IS NULL OR status NOT IN ('pending', 'answering', 'held'))";
-  if (db.prepare(`SELECT 1 FROM main.conversation_turns WHERE ${UNSEQ} LIMIT 1`).get()) {
-    const next = db.prepare("SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM main.conversation_turns WHERE repo = ? AND number = ?");
-    const set = db.prepare("UPDATE main.conversation_turns SET seq = ? WHERE id = ?");
-    for (const t of db.prepare(`SELECT id, repo, number FROM main.conversation_turns WHERE ${UNSEQ} ORDER BY id`).all() as { id: number; repo: string; number: number }[])
-      set.run((next.get(t.repo, t.number) as { n: number }).n, t.id);
-  }
-  // Ask comments that failed on the GitHub App's installation token never reached GitHub: they are asked again, as an unsent comment is.
-  const UNSENT_REASONS = ["app identity: no installation token%", "app identity: the GitHub App is not installed%", "app identity: % is not in the GitHub App''s installation%"];
-  const unsentWhere = (prefix: string) => `state = 'comment-failed' AND (${UNSENT_REASONS.map((r) => `reason LIKE '${prefix}${r}'`).join(" OR ")})`;
-  for (const [table, prefix] of [["fixups", ""], ["conflict_merges", ""], ["ci_fixes", "the comment failed: "]] as const) {
-    if (db.prepare(`SELECT 1 FROM main.${table} WHERE ${unsentWhere(prefix)} LIMIT 1`).get()) db.exec(`UPDATE main.${table} SET state = 'comment-unsent' WHERE ${unsentWhere(prefix)}`);
-  }
-  // Conflict merges refused or skipped for size under the whole-file rule are tried again under the section rule.
-  const OLD_SIZE = "state IN ('skipped', 'refused') AND (reason = 'the conflicted files are over the size limit' OR reason LIKE 'the merge is over the % character limit for the check')";
-  if (db.prepare(`SELECT 1 FROM main.conflict_merges WHERE ${OLD_SIZE} LIMIT 1`).get()) db.exec(`DELETE FROM main.conflict_merges WHERE ${OLD_SIZE}`);
-  // Conflict merges skipped or refused for CRLF files or whole-PR size limits are tried again under the per-file rules; the rows stay as history.
-  const OLD_LIMITS = "state IN ('skipped', 'refused') AND (reason LIKE '% has CRLF line endings or is not UTF-8' OR reason IN ('the conflict sections are over the size limit', 'the conflict sections are over the 80000 character limit for the check', 'the resolved sections are over the 80000 character limit for the check'))";
-  if (db.prepare(`SELECT 1 FROM main.conflict_merges WHERE ${OLD_LIMITS} LIMIT 1`).get()) db.exec(`UPDATE main.conflict_merges SET state = 'superseded' WHERE ${OLD_LIMITS}`);
-  // Fix-ups and CI fixes held or failed because a file was over the size limit are tried again: large files are shown in part.
-  const OLD_FIXUP_SIZE = "state = 'too-large' AND reason LIKE '% is over the 40000 character limit'";
-  if (db.prepare(`SELECT 1 FROM main.fixups WHERE ${OLD_FIXUP_SIZE} LIMIT 1`).get()) db.exec(`UPDATE main.fixups SET state = 'superseded' WHERE ${OLD_FIXUP_SIZE}`);
-  // Carry-overs held for the same reason are queued again. A carry has no fixups row, only its own outcome.
+  // Carry-overs held because a file was over the size limit are queued again: large files are shown in part. A carry has only its own outcome.
   const OLD_CARRY_SIZE = "state = 'held' AND outcome LIKE 'too-large: % is over the 40000 character limit'";
   if (db.prepare(`SELECT 1 FROM main.dupe_carries WHERE ${OLD_CARRY_SIZE} LIMIT 1`).get()) db.exec(`UPDATE main.dupe_carries SET state = 'queued', outcome = 'retried: ' || outcome WHERE ${OLD_CARRY_SIZE}`);
-  const OLD_CIFIX_SIZE = "state = 'failed' AND reason = 'the files the failure names are over the size limit'";
-  if (db.prepare(`SELECT 1 FROM main.ci_fixes WHERE ${OLD_CIFIX_SIZE} LIMIT 1`).get()) db.exec(`UPDATE main.ci_fixes SET state = 'superseded' WHERE ${OLD_CIFIX_SIZE}`);
   // Every tracked repo starts with SonarCloud's checks as optional, once: an operator's later removal stays.
   if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'optional_checks_seeded'").get()) {
     const put = db.prepare("INSERT OR IGNORE INTO main.settings (key, value) VALUES (?, ?)");
@@ -825,50 +750,10 @@ function migrateValues(db: DatabaseSync): void {
   // The owner directions and their proposals, replaced by owner statements.
   db.exec("DROP TABLE IF EXISTS main.repo_directions; DROP TABLE IF EXISTS main.direction_proposals");
   db.prepare("DELETE FROM main.settings WHERE key = 'direction_proposals_since'").run();
-  if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'ci_first_done'").get()) ciFirst(db);
-  // Once: breaker rows of a whole push stage are split into one row per repo.
-  splitStageTripsSqlite(db);
   // Jev usage saved without a cost is priced from its input tokens.
   const JEV_UNPRICED = "model LIKE 'jev%' AND cost_usd IS NULL AND input_tokens IS NOT NULL";
   if (db.prepare(`SELECT 1 FROM main.token_usage WHERE ${JEV_UNPRICED} LIMIT 1`).get()) {
     db.prepare(`UPDATE main.token_usage SET cost_usd = input_tokens * ? WHERE ${JEV_UNPRICED}`).run(JEV_USD_PER_INPUT_TOKEN);
-  }
-}
-
-// Upstream CI is the check for PRs and batches in repos that have it: queued `tests` verifications are settled as
-// ci-enough (their sandbox tasks cancelled), batches still in the sandbox check go on without it, and stored batch
-// sizes below the starting size of 20 are raised to it. Runs once.
-function ciFirst(db: DatabaseSync): void {
-  const at = new Date().toISOString();
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'ci_first_done'").get()) {
-      const cancel = db.prepare("UPDATE main.build_tasks SET state = 'cancelled', ended_at = ?, cancel_requested_at = ?, summary = 'Cancelled: upstream CI is the check.' WHERE id = ? AND state IN ('queued', 'claimed', 'running')");
-      const settle = db.prepare(`UPDATE main.verifications SET kind = 'ci-enough', state = 'ci-enough', plan = NULL, head_task_id = NULL, base_task_id = NULL,
-        reason = 'Upstream CI runs the full gate; the merge waits for it to be green.', summary = 'Upstream CI runs the full gate; the merge waits for it to be green.', finished_at = ?
-        WHERE repo = ? AND number = ? AND head_sha = ?`);
-      const stage = db.prepare("INSERT INTO main.stages (repo, number, stage, at, actor, note) VALUES (?, ?, 'verify-ci-enough', ?, 'verify', ?)");
-      // The latest checks of one repo, newest first: repoHasNoCi's reading (src/merge/no-ci.ts).
-      const latestChecks = db.prepare("SELECT overall FROM main.pr_checks WHERE repo = ? ORDER BY fetched_at DESC LIMIT ?");
-      for (const v of db.prepare("SELECT repo, number, head_sha, head_task_id, base_task_id FROM main.verifications WHERE kind = 'tests' AND state IN ('planned', 'running')").all() as
-        { repo: string; number: number; head_sha: string; head_task_id: number | null; base_task_id: number | null }[]) {
-        if (noCiFrom(latestChecks.all(v.repo, NO_CI_SAMPLE) as { overall: string | null }[])) continue;
-        for (const t of [v.head_task_id, v.base_task_id]) if (t !== null) cancel.run(at, at, t);
-        settle.run(at, v.repo, v.number, v.head_sha);
-        stage.run(v.repo, v.number, at, `ci-enough at ${v.head_sha.slice(0, 7)}: upstream CI is the check`);
-      }
-      // A batch that was checking in the sandbox has its PR opened by the next merge run.
-      for (const b of db.prepare("SELECT id, task_id FROM main.merge_batches WHERE state = 'checking' AND task_id IS NOT NULL").all() as { id: number; task_id: number }[]) {
-        cancel.run(at, at, b.task_id);
-        db.prepare("UPDATE main.merge_batches SET task_id = NULL, summary = NULL, retries = 0, updated_at = ? WHERE id = ?").run(at, b.id);
-      }
-      db.prepare("UPDATE main.settings SET value = '20' WHERE key LIKE 'batch\\_size:%' ESCAPE '\\' AND CAST(value AS INTEGER) < 20").run();
-      db.exec("INSERT INTO main.settings (key, value) VALUES ('ci_first_done', '1')");
-    }
-    db.exec("COMMIT");
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
   }
 }
 
@@ -945,23 +830,6 @@ function buildItemStage(db: DatabaseSync): void {
   }
 }
 
-// Fills decision_items once for batch decisions asked before the triggers existed.
-function buildDecisionItems(db: DatabaseSync): void {
-  if (db.prepare("SELECT 1 FROM main.settings WHERE key = 'decision_items_built'").get()) return;
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.exec(`INSERT OR IGNORE INTO main.decision_items (repo, number, decision_id)
-      SELECT json_extract(j.value, '$.repo'), json_extract(j.value, '$.number'), d.id FROM main.decisions d, json_each(d.items) j
-      WHERE d.number IS NULL AND json_valid(d.items) AND json_type(d.items) = 'array'
-        AND typeof(json_extract(j.value, '$.repo')) = 'text' AND typeof(json_extract(j.value, '$.number')) = 'integer'`);
-    db.exec("INSERT OR IGNORE INTO main.settings (key, value) VALUES ('decision_items_built', '1')");
-    db.exec("COMMIT");
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
-  }
-}
-
 /** Identifies the schema this code expects; the database stores the stamp it was last migrated with. */
 function schemaStamp(sql: string): string {
   return createHash("sha256").update(sql).update(JSON.stringify([ADDED_COLUMNS, DROPPED_COLUMNS, ADDED_INDEXES, MIGRATION_VERSION, liveSql(), BOOKKEEPING_COLUMNS])).digest("hex").slice(0, 16);
@@ -1022,7 +890,6 @@ function open(path: string): DatabaseSync {
   db.exec(schema);
   addColumns(db);
   dropColumns(db);
-  oneActiveLegSqlite(db);
   for (const ix of ADDED_INDEXES) if (!builtAfterCopy(ix)) db.exec(ix);
   // The triggers are dropped and created again in one transaction: no write lands between, and a second process that
   // finished migrating first leaves them as they are.
@@ -1045,7 +912,6 @@ function open(path: string): DatabaseSync {
   buildHashes(db);
   buildTextRefs(db);
   buildItemStage(db);
-  buildDecisionItems(db);
   // Progress counts from here: the first sync, or now for a new database.
   db.exec(`INSERT OR IGNORE INTO main.settings (key, value) SELECT 'tracking_started_at',
     COALESCE((SELECT MIN(synced_at) FROM main.repos), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`);

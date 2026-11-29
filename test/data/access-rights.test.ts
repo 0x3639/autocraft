@@ -6,7 +6,7 @@ import type { Db } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import * as access from "../../src/data/access/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
-import { both, openApp } from "./planner-helpers.ts";
+import { both, openApp } from "./app-db.ts";
 
 const AT = "2026-01-01T00:00:00.000Z";
 const names = (n: number): string[] => Array.from({ length: n }, (_, i) => `User${i}`);

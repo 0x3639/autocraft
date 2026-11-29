@@ -9,7 +9,7 @@ import {
 } from "../../src/data/build/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { testDatabase } from "../test-db.ts";
-import { both } from "./planner-helpers.ts";
+import { both } from "./app-db.ts";
 
 const AT = "2026-01-01T00:00:00.000Z";
 const SPEC = { sha: "a".repeat(40), ssh: "w@host", keyFile: "/k", gitDir: "/g" };

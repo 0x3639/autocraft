@@ -46,7 +46,7 @@ const base = Date.now();
 const iso = (minAgo: number): string => new Date(base - minAgo * 60_000).toISOString().replace(/\.\d+Z$/, "Z");
 const repos = Array.from({ length: REPOS }, (_, i) => `repo${String(i).padStart(2, "0")}`);
 const repoOf = (i: number): string => repos[i % REPOS]!;
-const bundle: Omit<TaskBundle, "callId"> = { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 600, maxTurns: 10, stdin: "x".repeat(20_000), system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
+const bundle: Omit<TaskBundle, "callId"> = { promptId: "task.review.full", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 600, maxTurns: 10, stdin: "x".repeat(20_000), system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
 
 async function insertAll(db: Db, table: string, rows: Record<string, unknown>[]): Promise<void> {
   const q = queryDb(db);
@@ -79,14 +79,16 @@ async function seed(db: Db): Promise<{ callers: Caller[]; calls: number[]; runni
     callers.push({ tokenId: id, login, role: i ? "maintainer" : "operator" });
     await insertAll(db, "remote_helpers", [{ token_id: id, login, readiness: "ready", harness: "claude", models: JSON.stringify({ top: "opus", mid: "sonnet", small: "haiku" }), reserve: JSON.stringify({ fiveHour: 20, weekly: 20 }), reported_at: Date.now() + 600_000, slots: 4, busy: 1, idle_claim_at: Date.now() + 600_000, idle_tiers: '["top"]' }]);
   }
-  await insertAll(db, "item_workflows", Array.from({ length: 20 }, (_, i) => ({ repo: repoOf(i), number: 1000 + i, kind: "pr", entry: "review", state: "running", started_by: "mt1", started_at: iso(50), started_via: "dashboard", updated_at: iso(50) })));
+  // Items a maintainer started, each with the review task its call is for.
+  await insertAll(db, "item_state", Array.from({ length: 20 }, (_, i) => ({ repo: repoOf(i), number: 1000 + i, kind: "pr", state: "working", goal: "review", started_by: "mt1", started_at: iso(50), started_via: "dashboard", updated_at: iso(50) })));
+  await insertAll(db, "tasks", Array.from({ length: 20 }, (_, i) => ({ repo: repoOf(i), number: 1000 + i, kind: "review", requested_by: "mt1", requested_via: "dashboard", head_at_start: `h${i}`, state: "running", created_at: iso(50) })));
   const calls: number[] = [];
-  for (let i = 0; i < CALLS; i++) calls.push(await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", bundle, items: [{ repo: repoOf(i), number: 1000 + i }], level: i % 5, maxAttempts: 2 }));
+  for (let i = 0; i < CALLS; i++) calls.push(await enqueueCall(db, { promptId: "task.review.full", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", bundle, items: [{ repo: repoOf(i), number: 1000 + i }], level: i % 5, maxAttempts: 2 }));
   const running: number[] = [];
-  for (let i = 0; i < RUNNING; i++) running.push(Number((await q.get(q.k.insertInto("jobs").values({ step: "opus-review", params: JSON.stringify({ repo: repoOf(i) }), repo: repoOf(i), requested_by: "pipeline", requested_at: iso(5), state: "running", started_at: iso(4) } as never).returning("id")))!.id));
+  for (let i = 0; i < RUNNING; i++) running.push(Number((await q.get(q.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ repo: repoOf(i), number: 1000 + i }), repo: repoOf(i), requested_by: "pipeline", requested_at: iso(5), state: "running", started_at: iso(4) } as never).returning("id")))!.id));
   // Half wait for the same work, half for room (the calls waiting hold it).
-  await insertAll(db, "jobs", Array.from({ length: QUEUED }, (_, i) => ({ step: i % 2 ? "opus-review" : "premerge-review", params: JSON.stringify({ repo: repoOf(i) }), repo: repoOf(i), requested_by: "pipeline", requested_at: iso(3), state: "queued" })));
-  await insertAll(db, "jobs", Array.from({ length: 3000 }, (_, i) => ({ step: ["opus-review", "classify-new", "fixup", "verify"][i % 4], params: JSON.stringify({ repo: repoOf(i) }), repo: repoOf(i), requested_by: "pipeline", requested_at: iso(i + 10), state: i % 9 ? "done" : "failed", started_at: iso(i + 9), ended_at: iso(i + 8) })));
+  await insertAll(db, "jobs", Array.from({ length: QUEUED }, (_, i) => ({ step: i % 2 ? "classify-new" : "task", params: JSON.stringify({ repo: repoOf(i) }), repo: repoOf(i), requested_by: "pipeline", requested_at: iso(3), state: "queued" })));
+  await insertAll(db, "jobs", Array.from({ length: 3000 }, (_, i) => ({ step: ["task", "classify-new", "item", "effects"][i % 4], params: JSON.stringify({ repo: repoOf(i) }), repo: repoOf(i), requested_by: "pipeline", requested_at: iso(i + 10), state: i % 9 ? "done" : "failed", started_at: iso(i + 9), ended_at: iso(i + 8) })));
   await insertAll(db, "sync_state", [{ id: 1, org_high_water: iso(6), search_catchup_at: iso(1), repos_refreshed_at: new Date().toISOString(), author_ids_backfilled_at: iso(100) }]);
   return { callers, calls, running };
 }
@@ -148,9 +150,9 @@ try {
   (runner as unknown as { start: () => Promise<null> }).start = async () => null;
   await unit("runner tick", () => runner.tick(), { warm: 3 });
 
-  const dequeue = async (): Promise<void> => { const q = queryDb(seedDb); await q.run(q.k.deleteFrom("jobs").where("step", "=", "opus-review").where("state", "=", "queued")); };
+  const dequeue = async (): Promise<void> => { const q = queryDb(seedDb); await q.run(q.k.deleteFrom("jobs").where("step", "=", "labels-apply").where("state", "=", "queued")); };
   await unit("queueing 5 of the planner's proposals", async () => {
-    const proposals = [12, 13, 14, 15, 16].map((i) => ({ lane: "opus-review", step: "opus-review", params: { repo: repoOf(i), limit: 5 } }));
+    const proposals = [12, 13, 14, 15, 16].map((i) => ({ lane: "labels-apply", step: "labels-apply", params: { repo: repoOf(i), limit: 5 } }));
     const ids = await applyProposals(db, proposals as never, { log: (l) => void (showSql && console.log(l)) });
     if (ids.length !== 5) throw new Error(`${ids.length} jobs queued`);
   }, { before: dequeue, runs: 3 });

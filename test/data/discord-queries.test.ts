@@ -10,7 +10,7 @@ import {
 } from "../../src/data/discord/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { TEST_PG_URL } from "../test-db.ts";
-import { both, openApp } from "./planner-helpers.ts";
+import { both, openApp } from "./app-db.ts";
 
 const AT = "2026-01-01T00:00:00.000Z";
 const SINCE = "2025-12-31T00:00:00.000Z";

@@ -1,8 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { Db } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
-import { claimMark, loadHeldLeaseKeys, loadLaneInputs, loadLaneState, loadLanes, removeLaneState, saveLaneState, saveLanes, takeLeases } from "../../src/data/jobs/index.ts";
+import { loadHeldLeaseKeys, loadLaneInputs, loadLaneState, removeLaneState, saveLaneState, takeLeases } from "../../src/data/jobs/index.ts";
 import type { StreakRow } from "../../src/data/jobs/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { both, flat, seedJobs } from "./jobs-fixture.ts";
@@ -62,25 +61,7 @@ test("a planner pass load reads the same number of statements for 2 and 12 jobs,
   }), 2, 12);
 });
 
-async function lanesOf(db: Db): Promise<string[]> { return [...(await loadLanes(db)).keys()].sort(); }
-
-both("saveLanes upserts lanes with items, drops empty ones, and with keepOthers false drops every lane not named", async (db) => {
-  const at = "2026-01-01T00:00:00.000Z";
-  await saveLanes(db, [{ lane: "review", total: 2, items: [{ n: 1 }, { n: 2 }], at }, { lane: "merge", total: 1, items: [{ n: 3 }], at }, { lane: "fixup", total: 1, items: [{ n: 4 }], at }], true);
-  assert.deepEqual(await lanesOf(db), ["fixup", "merge", "review"]);
-  await saveLanes(db, [{ lane: "merge", total: 0, items: [], at }], true);
-  assert.deepEqual(await lanesOf(db), ["fixup", "review"]);
-  await saveLanes(db, [{ lane: "review", total: 3, items: [1, 2, 3], at }], false);
-  assert.deepEqual([...(await loadLanes(db)).values()].map((l) => [l.lane, l.total, l.items.length]), [["review", 3, 3]]);
-  assert.deepEqual([...(await loadLanes(db, ["nope"])).keys()], []);
-  return null;
-});
-
-both("claimMark lets one caller win per interval, and lane state rows upsert and delete by key", async (db) => {
-  const t = Date.parse("2026-01-01T00:00:00.000Z");
-  assert.equal(await claimMark(db, "security_poll_at", t, 60_000), true);
-  assert.equal(await claimMark(db, "security_poll_at", t + 30_000, 60_000), false);
-  assert.equal(await claimMark(db, "security_poll_at", t + 61_000, 60_000), true);
+both("lane state rows upsert and delete by key", async (db) => {
   await saveLaneState(db, [{ kind: "fp", step: "s", repo: "r", value: "1" }, { kind: "fp", step: "s", repo: "r", value: "2" }, { kind: "reset", step: "s", value: "x" }]);
   const rows = await loadLaneState(db, ["fp", "reset"]);
   assert.deepEqual([...rows.keys()].sort(), ["fp|s|r", "reset|s|"]);

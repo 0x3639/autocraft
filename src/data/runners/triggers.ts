@@ -30,3 +30,8 @@ registerTriggerSource("remote-calls",
   { table: "remote_calls", ops: ["UPDATE"], when: "old.state IS NOT new.state OR old.progress IS NOT new.progress" },
   { table: "remote_checks", ops: ["INSERT"] },
 );
+
+// A Task Runner taken onto an item's work changes which runners may claim its queued calls: what a held claim reacts to. Not planner input.
+registerTriggerSource("remote-queue",
+  { table: "item_runners" },
+);

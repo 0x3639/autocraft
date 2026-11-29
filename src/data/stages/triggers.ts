@@ -3,5 +3,4 @@ import { registerTriggerSource } from "../../db/live.ts";
 
 registerTriggerSource("stages",
   { table: "stages" },
-  { table: "item_stage" },
 );

@@ -26,9 +26,10 @@ export const pct = (xs, p) => { if (!xs.length) return null; const s = [...xs].s
 // The mix of calls: prompt, tier, share, and the fake harness's delay in seconds before time compression (Opus-like 60-300 s,
 // Haiku-like 5-20 s). `gating` calls are the ones the plan wants answered within a minute at p95.
 export const MIX = [
-  { id: "review.opus", tier: "top", share: 0.22, secs: [60, 300], model: "opus" },
-  { id: "premerge.opus", tier: "top", share: 0.06, secs: [60, 200], model: "opus" },
-  { id: "referee.sonnet", tier: "mid", share: 0.12, secs: [20, 90], model: "sonnet" },
+  { id: "task.review.full", tier: "top", share: 0.16, secs: [60, 300], model: "opus" },
+  { id: "task.review.final", tier: "top", share: 0.06, secs: [60, 200], model: "opus" },
+  { id: "task.fix", tier: "top", share: 0.06, secs: [60, 300], model: "opus" },
+  { id: "item.session", tier: "mid", share: 0.12, secs: [20, 90], model: "sonnet" },
   { id: "classify.haiku", tier: "small", share: 0.25, secs: [5, 20], model: "haiku" },
   { id: "priority.haiku", tier: "small", share: 0.10, secs: [5, 20], model: "haiku" },
   { id: "dupes.haiku", tier: "small", share: 0.05, secs: [5, 20], model: "haiku" },
@@ -223,7 +224,7 @@ export class Rig {
   /** Queues `n` calls of the mix at once (a queued backlog) and keeps the calls alive like a job process: seen_at and lease expiry. */
   /** Queues `n` calls of the mix; with `rampMs`, spread evenly over that long (jobs queue their calls as they go), else at once. */
   async enqueueMix(n, { followUps = 0.1, rampMs = 0 } = {}) {
-    const pick = () => { let r = Math.random(); for (const k of MIX) { if ((r -= k.share) <= 0) return k; } return MIX[3]; };
+    const pick = () => { let r = Math.random(); for (const k of MIX) { if ((r -= k.share) <= 0) return k; } return MIX.find((m) => m.id === "classify.haiku"); };
     const kinds = Array.from({ length: n }, pick);
     this.startJobEmulator();
     const t0 = Date.now();

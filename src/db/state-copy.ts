@@ -12,10 +12,6 @@ import type { Migration, PgClient } from "./pg-migrate.ts";
 
 export const STATE_COPY_DONE = "state_copy_done";
 
-/** The states of a pre-approved merge leg in progress (src/preapproval/index.ts ACTIVE), and the index that allows one per PR. */
-export const ACTIVE_LEG_STATES = ["fixup", "review", "ci", "queued"] as const;
-export const ACTIVE_LEG_INDEX = "preapprovals_active";
-
 export type Value = string | number | null;
 type Row = Record<string, unknown>;
 type Stmt = { sql: string; params: Value[] };
@@ -73,7 +69,10 @@ const LANE_CURSORS: Record<string, string> = { pipeline_review_cursor: "review",
 const BUILD_KEYS = new Set(["warm_report", "worker_update_pending", "worker_update_failures", "warm_gc_at", "warm_trimmed_publish", "leader:runner:endpoint"]);
 const BUILD_PREFIXES = ["warm_bytes:", "warm_rebuild:"];
 
-/** The settings rows the copy reads: exact keys, and prefixes. */
+/**
+ * The settings rows of the state the copy moved: exact keys, and prefixes. The old core's lane fingerprints, review and merge
+ * marks and liveness rows are listed for their retirement (src/db/retired.ts), not copied.
+ */
 export const COPIED_SETTINGS: { keys: string[]; prefixes: string[] } = {
   keys: [...Object.values(SYNC_TEXT), ...Object.values(SYNC_INT), ...Object.keys(LANE_MARKS), ...Object.keys(LANE_CURSORS), ...BUILD_KEYS, "classify_run", "liveness_at", "liveness_open"],
   prefixes: [...BUILD_PREFIXES, ...["merge", "push", "comment", "fixissue", "labels", "mainfix", "prstatus", "ci"].map((s) => `${s}_approved:`),
@@ -81,18 +80,12 @@ export const COPIED_SETTINGS: { keys: string[]; prefixes: string[] } = {
 };
 
 const APPROVAL = /^(merge|push|comment|fixissue|labels|mainfix|prstatus|ci)_approved:(.+)$/;
-const STALE = /^review_stale:(.+)#([0-9]+)$/;
-const RERUN = /^review_rerun:(.+)#([0-9]+):([0-9]{4}-[0-9]{2}-[0-9]{2})$/;
-const FAIL = /^review_fail:(.+)#([0-9]+)@(.+)$/;
-const UNKNOWN = /^mergeable_unknown:(.+)#([0-9]+)$/;
-
-type ReviewMarks = { stale_at: string | null; rerun_day: string | null; rerun_count: number; fail_head: string | null; fail_count: number; fail_at: string | null };
 
 /** A state table's rows as the settings rows hold them, in the order of `cols`. */
 export type StateRows = { table: string; cols: string[]; rows: Value[][] };
 /** Everything the settings rows hold of the state tables; `resets` are the daily-limit resets [step, time]. */
 export type SettingsState = { tables: Record<StateTable, StateRows>; resets: [string, string][] };
-export type StateTable = "sync_state" | "repo_step_approvals" | "lane_state" | "dupe_drops" | "review_state" | "merge_state" | "merge_repo_state" | "build_state" | "classify_state" | "liveness_state";
+export type StateTable = "sync_state" | "repo_step_approvals" | "lane_state" | "dupe_drops" | "merge_repo_state" | "build_state" | "classify_state";
 
 /** The state rows the settings rows `rows` hold; a time they do not carry is `now`. */
 export function settingsState(rows: readonly Row[], now: string): SettingsState {
@@ -108,16 +101,8 @@ export function settingsState(rows: readonly Row[], now: string): SettingsState 
   const approvals: Value[][] = [];
   const lanes: Value[][] = [];
   const drops: Value[][] = [];
-  const unknown: Value[][] = [];
   const sizes: Value[][] = [];
   const build: Value[][] = [];
-  const reviews = new Map<string, { repo: string; number: number; m: ReviewMarks }>();
-  const marksOf = (repo: string, number: number): ReviewMarks => {
-    const k = `${repo}#${number}`;
-    let e = reviews.get(k);
-    if (!e) reviews.set(k, e = { repo, number, m: { stale_at: null, rerun_day: null, rerun_count: 0, fail_head: null, fail_count: 0, fail_at: null } });
-    return e.m;
-  };
 
   for (const [key, value] of kv) {
     let m: RegExpExecArray | null;
@@ -125,11 +110,6 @@ export function settingsState(rows: readonly Row[], now: string): SettingsState 
       // A value that does not parse counts as no approval today.
       const o = obj(json(value));
       if (o) approvals.push([m[2]!, m[1]!, str(o.by) ?? "", str(o.at) ?? now]);
-    } else if (key.startsWith("pipeline_fp:")) {
-      const rest = key.slice("pipeline_fp:".length);
-      const bar = rest.indexOf("|");
-      const o = obj(json(value));
-      if (bar > 0 && o && typeof o.fp === "string") lanes.push(["fp", rest.slice(0, bar), rest.slice(bar + 1), o.fp, whole(o.job), now]);
     } else if (key.startsWith("limit_reset_at:")) {
       const step = key.slice("limit_reset_at:".length);
       lanes.push(["reset", step, "", value, null, now]);
@@ -141,18 +121,6 @@ export function settingsState(rows: readonly Row[], now: string): SettingsState 
       const colon = rest.indexOf(":");
       const bar = value.indexOf("|");
       if (colon > 0 && bar > 0) drops.push([rest.slice(0, colon), rest.slice(colon + 1), value.slice(0, bar), value.slice(bar + 1) || now]);
-    } else if ((m = STALE.exec(key))) marksOf(m[1]!, Number(m[2])).stale_at = value;
-    else if ((m = RERUN.exec(key))) {
-      // The newest day counts; the code deleted the other days' keys as it wrote.
-      const r = marksOf(m[1]!, Number(m[2]));
-      if (r.rerun_day === null || m[3]! > r.rerun_day) Object.assign(r, { rerun_day: m[3]!, rerun_count: int(value) ?? 0 });
-    } else if ((m = FAIL.exec(key))) {
-      const r = marksOf(m[1]!, Number(m[2]));
-      const [n, at] = value.split("|");
-      if (r.fail_head === null || (at ?? "") > (r.fail_at ?? "")) Object.assign(r, { fail_head: m[3]!, fail_count: int(n) ?? 0, fail_at: at ?? null });
-    } else if ((m = UNKNOWN.exec(key))) {
-      const o = obj(json(value));
-      if (o && typeof o.head === "string" && typeof o.since === "string") unknown.push([m[1]!, Number(m[2]), o.head, o.since, whole(o.reads) ?? 0, whole(o.rereads) ?? 0, o.stuck === true ? 1 : 0]);
     } else if (key.startsWith("batch_size:")) {
       const n = int(value);
       if (n !== null && n >= 1) sizes.push([key.slice("batch_size:".length), n, now]);
@@ -167,14 +135,9 @@ export function settingsState(rows: readonly Row[], now: string): SettingsState 
       repo_step_approvals: of("repo_step_approvals", ["repo", "step", "by", "at"], approvals),
       lane_state: of("lane_state", ["kind", "step", "repo", "value", "job_id", "at"], lanes),
       dupe_drops: of("dupe_drops", ["repo", "key", "hash", "at"], drops),
-      review_state: of("review_state", ["repo", "number", "stale_at", "rerun_day", "rerun_count", "fail_head", "fail_count", "fail_at"],
-        [...reviews.values()].map(({ repo, number, m }) => [repo, number, m.stale_at, m.rerun_day, m.rerun_count, m.fail_head, m.fail_count, m.fail_at])),
-      merge_state: of("merge_state", ["repo", "number", "head", "since", "reads", "rereads", "stuck"], unknown),
       merge_repo_state: of("merge_repo_state", ["repo", "batch_size", "updated_at"], sizes),
       build_state: of("build_state", ["key", "value", "updated_at"], build),
       classify_state: of("classify_state", ["kind", "repo", "number", "value", "at"], kv.has("classify_run") ? [["current_run", "", 0, kv.get("classify_run")!, now]] : []),
-      liveness_state: of("liveness_state", ["id", "checked_at", "open"],
-        kv.has("liveness_at") || kv.has("liveness_open") ? [[1, kv.get("liveness_at") ?? null, int(kv.get("liveness_open"))]] : []),
     },
   };
 }
@@ -338,39 +301,4 @@ export async function copyStatePg(client: PgClient, m: Migration, now: string = 
       });
     }
   }
-}
-
-/**
- * Cancels every active pre-approved merge leg of a PR but the newest (and ends its operator fix-up), so the unique index
- * ACTIVE_LEG_INDEX can be built. Runs before the index exists; the code refused a second active leg, so this finds rows only
- * where two requests raced.
- */
-function oneActiveLeg(p: string, now: string): Stmt[] {
-  const active = (a: string) => `${a}state IN (${ACTIVE_LEG_STATES.map((s) => `'${s}'`).join(", ")})`;
-  const older = `${active("")} AND EXISTS (SELECT 1 FROM ${p}preapprovals n WHERE n.repo = preapprovals.repo AND n.number = preapprovals.number AND ${active("n.")} AND n.id > preapprovals.id)`;
-  return [
-    stmt(`UPDATE ${p}operator_fixups SET state = 'ended' WHERE state <> 'ended' AND id IN (SELECT fix_id FROM ${p}preapprovals WHERE fix_id IS NOT NULL AND ${older})`),
-    stmt(`UPDATE ${p}preapprovals SET state = 'cancelled', reason = 'a newer pre-approved merge of the PR is in progress', updated_at = ? WHERE ${older}`, now),
-  ];
-}
-
-export function oneActiveLegSqlite(db: DatabaseSync, now: string = new Date().toISOString()): void {
-  if (db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = ?").get(ACTIVE_LEG_INDEX)) return;
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    for (const s of oneActiveLeg("main.", now)) db.prepare(s.sql).run(...s.params);
-    db.exec("COMMIT");
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
-  }
-}
-
-/** Runs inside a migration step, before the schema step builds the index. */
-export async function oneActiveLegPg(client: PgClient, now: string = new Date().toISOString()): Promise<void> {
-  // An invalid index (a concurrent build that met a duplicate) counts as missing: the schema step drops and builds it again.
-  const r = (await client.query(`SELECT to_regclass('preapprovals') IS NOT NULL AS t,
-    COALESCE((SELECT x.indisvalid FROM pg_index x WHERE x.indexrelid = to_regclass('${ACTIVE_LEG_INDEX}')), false) AS i`)).rows[0];
-  if (!r?.t || r.i) return;
-  for (const s of oneActiveLeg("", now)) await client.query(numbered(s.sql), s.params);
 }

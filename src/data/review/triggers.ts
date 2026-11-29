@@ -7,17 +7,12 @@ registerTriggerSource("reviews",
   { table: "review_posts" },
 );
 
-registerTriggerSource("postmerge",
-  { table: "postmerge_reviews" },
-  { table: "postmerge_followups" },
-  { table: "premerge_reviews" },
-  { table: "premerge_followups" },
-  { table: "review_followups" },
+// What decides an item's next pipeline step: the review of its head.
+registerTriggerSource("steps",
+  { table: "opus_reviews" },
 );
 
-// Planner input no other input topic reports (src/db/plan-inputs.ts). 
-// A failed review's count and the day's rerun count only hold reviews back, and their jobs end.
-registerTriggerSource("plan-inputs",
-  { table: "review_state", ops: ["INSERT"], when: "new.stale_at IS NOT NULL" },
-  { table: "review_state", ops: ["UPDATE"], when: "old.stale_at IS NOT new.stale_at" },
+// What the item trace reads that no page topic watches.
+registerTriggerSource("trace",
+  { table: "opus_review_history" },
 );

@@ -113,32 +113,3 @@ export function tripsOfRepo(trips: Readonly<Record<string, string>>, repo: strin
   for (const s of TRIP_STAGES) { const r = trips[s] ?? trips[tripKey(s, repo)]; if (r !== undefined) out[s] = r; }
   return out;
 }
-
-export type StageTripRow = { stage: string; active: number; reason: string; evidence: string; tripped_at: string; cleared_at: string | null; cleared_by: string | null };
-
-/** The push stages when every push stage came to trip per repo: the stage rows splitStageTrips splits are theirs. */
-export const SPLIT_STAGES = ["fixup", "cifix", "fixissue", "merge"] as const;
-
-/**
- * The per-repo rows that a stage row (key `fixup`, `cifix`, `fixissue` or `merge`, from before every push stage tripped per repo)
- * splits into. An active row becomes an active row for each repo its evidence names, with that repo's entries; with none named,
- * for each of `reposOf(stage)`, so nothing that was paused starts. The last resume of a stage row (`cleared_at`) carries to every
- * repo of `reposOf(stage)` that gets no active row, so pushes before it still do not count. Each reason names its repo.
- */
-export function splitStageTrips(rows: StageTripRow[], reposOf: (stage: string) => string[]): StageTripRow[] {
-  const out = new Map<string, StageTripRow>();
-  const tripKey = (stage: string, repo: string): string => `${stage}:${repo}`;
-  for (const r of rows) {
-    if (!(SPLIT_STAGES as readonly string[]).includes(r.stage)) continue;
-    const stage = r.stage;
-    let evidence: string[] = [];
-    try { const v = JSON.parse(r.evidence) as unknown; if (Array.isArray(v)) evidence = v.filter((e): e is string => typeof e === "string"); } catch { /* no evidence */ }
-    const named = r.active ? evidenceRepos(evidence) : [];
-    const active = new Set(r.active ? (named.length ? named : reposOf(stage)) : []);
-    const row = (repo: string, on: number, ev: string[]): StageTripRow => ({ ...r, stage: tripKey(stage, repo), active: on, reason: `${r.reason} in ${repo}`, evidence: JSON.stringify(ev) });
-    for (const repo of active) out.set(tripKey(stage, repo), row(repo, 1, named.length ? evidenceOf(evidence, repo) : evidence));
-    if (!r.cleared_at) continue;
-    for (const repo of reposOf(stage)) if (!active.has(repo)) out.set(tripKey(stage, repo), row(repo, 0, evidenceOf(evidence, repo)));
-  }
-  return [...out.values()];
-}

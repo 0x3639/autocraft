@@ -43,16 +43,11 @@ async function fixture(db: Db): Promise<void> {
     { repo: "app", number: 5, classifier: "jev", run_id: "r", at: T, flags: '["docs"]' },
     { repo: "app", number: 7, classifier: "jev", run_id: "r", at: T, flags: "nope" },
   ]));
-  await ins(db.k.insertInto("main.item_plans").values([
-    { repo: "app", number: 1, kind: "pr", state: "s", actions: "[]", reasons: "[]", planned_at: T, view: '{"status":{"phase":"Review"}}' },
-    { repo: "app", number: 2, kind: "pr", state: "s", actions: "[]", reasons: "[]", planned_at: T, view: "{}" },
-  ]));
   await ins(db.k.insertInto("main.pr_checks").values([
     { repo: "app", number: 1, head_oid: "c1", overall: "success", checks: "[]", fetched_at: LATER },
     { repo: "app", number: 2, head_oid: "c2", overall: "success", checks: "[]", fetched_at: "2025-12-31T00:00:00.000Z" },
     { repo: "app", number: 6, head_oid: "c6", overall: "success", checks: "[]", fetched_at: "2025-12-31T00:00:00.000Z" },
   ]));
-  await ins(db.k.insertInto("main.item_stage").values([{ repo: "app", number: 1, stage: "review", at: T }, { repo: "lib", number: 1, stage: "new", at: T }]));
 
   const task = (step: string) => ({ step, repo: "app", head_sha: "h", requires: "{}", plan: "{}", state: "queued", queued_at: T });
   await ins(db.k.insertInto("build_tasks").values([task(PRIVATE_STEPS[0]!), task(PRIVATE_STEPS[1]!), task("build")]));

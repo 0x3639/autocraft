@@ -11,7 +11,7 @@ import {
   loadVerdicts, markHaikuAlone, markJevFailed, markSpotCheck, pruneClassifyState, recordRefereeFailures, saveJevChunk, saveVerdicts,
 } from "../../src/data/triage/index.ts";
 import type { VerdictInput } from "../../src/data/triage/index.ts";
-import { AT, both, openApp } from "./planner-helpers.ts";
+import { AT, both, openApp } from "./app-db.ts";
 
 const RUN = "run-1";
 const jevProbs = (top: number, extra: Record<string, number> = {}) => JSON.stringify({ top, security: 0.05, needs_decision: 0.05, type: { bugfix: top }, ...extra });
