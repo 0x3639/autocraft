@@ -1,6 +1,6 @@
 // Releases (operator, or maintainer with write) on the Item page: review again, verify again, try the fix again.
 // They change local tables only; the pipeline picks the item up on its next pass. `stopFixItem` runs the item commands.
-import { ActionError, batchAgain, reviewAgain, verifyAgain } from "../../operator-actions.ts";
+import { ActionError, batchAgain, verifyAgain } from "../../operator-actions.ts";
 import { loadItems } from "../../data/mirror/index.ts";
 import { parse } from "../../commands/parse.ts";
 import { runCommand } from "../../workflow/apply.ts";
@@ -75,6 +75,5 @@ export async function stopFixItem(db: Db, req: Req): Promise<{ ok: true }> {
   return { ok: true };
 }
 
-export const reviewItemAgain = async (db: Db, req: Req) => run(db, req, reviewAgain);
 export const verifyItemAgain = async (db: Db, req: Req) => run(db, req, verifyAgain);
 export const batchItemAgain = async (db: Db, req: Req) => run(db, req, batchAgain);

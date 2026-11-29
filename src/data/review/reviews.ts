@@ -25,15 +25,6 @@ export async function loadReviewsAt(db: Db, heads: HeadKey[]): Promise<Map<HeadR
   return out;
 }
 
-/** The verdict of every reviewed head of the PRs. 1 statement. */
-export async function loadReviewVerdicts(db: Db, refs: { repo: string; number: number }[]): Promise<Map<HeadRef, string>> {
-  if (!refs.length) return new Map();
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.opus_reviews as o").select(["o.repo", "o.number", "o.head_oid", "o.verdict"]).where("o.verdict", "is not", null)
-    .where(kx.refIn(db, "o", refs.map((r) => [r.repo, r.number] as const))));
-  return new Map(rows.map((r) => [headRef(r.repo, Number(r.number), r.head_oid), r.verdict!]));
-}
-
 /** `opus_review_history` rows with a verdict (`any`: every row), oldest first; `headOnly` keeps the rows at those heads. 1 statement. */
 export async function loadReviewHistory(db: Db, keys: KeySource, o: { headOnly?: HeadKey[]; any: true }): Promise<Map<RefKey, StoredHistory[]>>;
 export async function loadReviewHistory(db: Db, keys: KeySource, o?: { headOnly?: HeadKey[] }): Promise<Map<RefKey, HistoryRow[]>>;

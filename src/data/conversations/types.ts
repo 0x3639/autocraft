@@ -33,15 +33,8 @@ export type PostMessage = {
   /** Runs in the same transaction once the message's turn exists (a question links its message there), so no run sees the turn without it. */
   linked?: (turnId: number) => Promise<void>;
 };
-export type CardPatch = Partial<Pick<CardRow, "state" | "result" | "result_url" | "error" | "acted_by" | "acted_at" | "edited_by" | "edited_at" | "text" | "params" | "queued_at" | "queue_args">>;
 export type QueuedCard = CardRow & { place: number };
 export type Queue = { rows: QueuedCard[]; blocked: Set<string> };
-/** The pure rule `used + reserve + need <= limit` is feature code: it derives the reserve from `running` with the card write counts. */
-export type RunningCard = { id: number; kind: string; params: string; text: string | null; queue_args: string | null; written: number };
-export type ActRoom = { limit: number | null; used: number; running: RunningCard[] };
-
-export type NewHeld = { card_id: number; workflow_id: number | null; approved_at: string | null; repo: string; number: number; issue_repo: string; title: string; body: string; by: string; at: string };
-export type HeldPatch = Partial<Pick<HeldRow, "state" | "issue_number" | "url" | "reason" | "attempts" | "updated_at">>;
 
 export type Statement = { id: number; repo: string; number: number | null; text: string };
 export type StatementWork = Statement & { source_kind: string; source_id: string; item_title: string; embedded: boolean };

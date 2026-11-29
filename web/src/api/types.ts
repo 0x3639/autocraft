@@ -330,8 +330,6 @@ export type FixupState = "pushed" | "failed" | "refused" | "cannot-push" | "too-
 
 /** Operator releases that apply to an item right now. */
 export interface ItemReleases {
-  /** A hold review at the current head can be cleared so the head is reviewed again. */
-  reviewAgain: boolean;
   /** A failed or errored verification at the current head can be planned again. */
   verifyAgain: boolean;
   /** A skipped or failed fix attempt can be tried again. */
