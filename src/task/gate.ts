@@ -66,6 +66,28 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
   }
 }
 
+/**
+ * The gate of a clean merge of the default branch that the harness made (kind `update`, design 3.3): the head lease, then the push
+ * with the lease. Steps 2–5 do not run: the merge adds no change of its own, and its diff is the default branch's changes, which
+ * those checks would refuse for the wrong reason. A merge a session resolved (kind `conflict`) goes through `gate` with the diff
+ * of its resolution against the merge commit.
+ */
+export async function mergeGate(db: Db, input: GateInput, deps: Pick<GateDeps, "push">): Promise<GateResult> {
+  let step: GateStep = "lease";
+  try {
+    const moved = await headLease(db, input);
+    if (moved.length) return { pass: false, step, problems: moved };
+    step = "push";
+    const pushed = await deps.push(input);
+    if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };
+    return { pass: true, head: pushed.head, steps: [{ step: "lease", ok: true }, { step: "push", ok: true }] };
+  } catch (e) {
+    const layer = infraLayerOf(e);
+    if (layer === null) throw e;
+    return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300) } };
+  }
+}
+
 const problem = (step: GateStep, code: GateProblemCode, detail: string, at: { path?: string; line?: number } = {}): GateProblem =>
   ({ step, code, ...(at.path !== undefined && { path: at.path }), ...(at.line !== undefined && { line: at.line }), detail });
 const short = (sha: string | null | undefined): string => (sha ? sha.slice(0, 8) : "none");
