@@ -287,7 +287,7 @@ export function CommentCard({ c }: { c: CommentTemplate }) {
 }
 
 /** Pipeline order; a stage matches by its first word, and unknown stages follow in registry order. */
-const STAGE_ORDER = ["classify", "priority", "duplicates", "decide", "review", "fix", "integrate", "verify"];
+const STAGE_ORDER = ["classify", "priority", "duplicates", "item"];
 const stageRank = (s: string) => {
   const i = STAGE_ORDER.indexOf(s.toLowerCase().split(/[\s(]/)[0]!);
   return i < 0 ? STAGE_ORDER.length : i;
