@@ -9,6 +9,7 @@ import { autocraftText, mainFixClock, mainFixDueRepos, runMainFix, setMainFixApp
 import { POLL_EVERY_MS } from "../src/mainci/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const ms = (min: number) => Date.parse("2026-01-01T00:00:00Z") + min * 60_000;
@@ -17,6 +18,7 @@ const at = (min: number) => new Date(ms(min)).toISOString();
 test("an unread failure log is read again after the main CI poll, then hourly, classified once readable, and left once a newer head comes", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mainfix-unread-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at(0), pipeline: 1 }));
+  await putRepos(db, { name: "app" });
   await setMainFixApproval(db, "op", "app", true);
   const w = { readable: false, gone: false, now: at(1), classified: 0, usable: true };
   const deps: MainFixDeps = {
@@ -86,6 +88,7 @@ test("an unread failure log is read again after the main CI poll, then hourly, c
 test("a classification call that ended without a reply is no try: the head stays unclassified and the lane's clock moves when it is asked again", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mainfix-lost-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at(0), pipeline: 1 }));
+  await putRepos(db, { name: "app" });
   await setMainFixApproval(db, "op", "app", true);
   const w = { now: at(1), lost: true };
   const deps: MainFixDeps = {

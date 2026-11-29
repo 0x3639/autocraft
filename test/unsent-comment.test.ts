@@ -17,6 +17,7 @@ import type { GuardedItem, GuardedRepo, Guarded } from "../src/core/guard.ts";
 import { commentOn, createIssue, ghComment, postReview, type Writer } from "../src/github/write.ts";
 import { insertWorkflow } from "../src/workflow/store.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import * as kx from "../src/db/kx.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 
@@ -32,6 +33,7 @@ test("a conflict ask whose token mint failed is asked again after the backoff, n
     const db = await connectDb(join(dir, "t.db"));
     const iso = (ms: number) => new Date(ms).toISOString();
     await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: iso(T0 - 60 * MIN), pipeline: 1 }));
+    await putRepos(db, { name: "app" });
     await setRepoSwitches(db, [{ repo: "app", on: true }], "op");
     await setGithubIdentity(db, "op", "app");
     // A contributor's PR from a fork we can't push to, taken by the review, that conflicts with main.
@@ -96,6 +98,7 @@ test("a conflict ask whose token mint failed is asked again after the backoff, n
 
 test("a comment, issue or review that never went out is made by the next try with no look on GitHub; one that went out is looked for", async () => {
   const db = await connectDb(join(dir, "siblings.db"));
+  await putRepos(db, { name: "app" });
   await setGithubIdentity(db, "op", "app");
   const g = { scope: "item", action: { kind: "act" }, repo: "app", number: 3, as: "app" } as unknown as GuardedItem;
   const gr = { scope: "repo", repo: "app", as: "app" } as unknown as GuardedRepo;

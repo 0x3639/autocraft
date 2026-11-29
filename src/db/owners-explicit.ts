@@ -25,6 +25,8 @@ const DONE = (m: string) => `SELECT 1 FROM ${m}settings WHERE key = '${OWNERS_EX
 const HOME = (m: string) => `SELECT value FROM ${m}settings WHERE key = '${HOME_OWNER_KEY}'`;
 /** Rows of a table that had no owner column: until it existed every repo was LEGACY_HOME's. */
 const UNOWNED = (m: string) => `UPDATE ${m}repos SET owner = '${LEGACY_HOME}' WHERE owner IS NULL OR owner = ''`;
+/** The `repos` row of a tracked repo that has none; `a` and `b` are the placeholders of its name and owner. */
+const ADD_ROW = (m: string, a: string, b: string) => `INSERT INTO ${m}repos (name, owner) VALUES (${a}, ${b}) ON CONFLICT (name) DO NOTHING`;
 const ROWLESS = (m: string) => `SELECT t.name FROM ${m}tracked_repos t WHERE NOT EXISTS (SELECT 1 FROM ${m}repos r WHERE r.name = t.name)`;
 const details = (home: string, rows: string[]): string => JSON.stringify({ home, rows, owner: LEGACY_HOME, why: "repo owners are explicit: the home owner is a setting, and every tracked repo has a repos row naming its owner" });
 
@@ -43,7 +45,7 @@ export function ownersExplicitSqlite(db: DatabaseSync): void {
     const rows = (db.prepare(ROWLESS("main.")).all() as { name: string }[]).map((r) => r.name);
     db.exec(UNOWNED("main."));
     db.prepare("INSERT INTO main.settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING").run(HOME_OWNER_KEY, home);
-    for (const name of rows) db.prepare("INSERT INTO main.repos (name, owner) VALUES (?, ?) ON CONFLICT (name) DO NOTHING").run(name, LEGACY_HOME);
+    for (const name of rows) db.prepare(ADD_ROW("main.", "?", "?")).run(name, LEGACY_HOME);
     db.prepare("INSERT INTO main.audit (at, login, action, target, details) VALUES (?, ?, 'owners-explicit', ?, ?)").run(new Date().toISOString(), MIGRATION_LOGIN, home, details(home, rows));
   }
   db.prepare("INSERT INTO main.settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO NOTHING").run(OWNERS_EXPLICIT_DONE);
@@ -56,7 +58,7 @@ export async function ownersExplicitPg(client: PgClient): Promise<void> {
     const rows = ((await client.query(ROWLESS(""))).rows as { name: string }[]).map((r) => r.name);
     await client.query(UNOWNED(""));
     await client.query("INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING", [HOME_OWNER_KEY, home]);
-    for (const name of rows) await client.query("INSERT INTO repos (name, owner) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING", [name, LEGACY_HOME]);
+    for (const name of rows) await client.query(ADD_ROW("", "$1", "$2"), [name, LEGACY_HOME]);
     await client.query("INSERT INTO audit (at, login, action, target, details) VALUES ($1, $2, 'owners-explicit', $3, $4)", [new Date().toISOString(), MIGRATION_LOGIN, home, details(home, rows)]);
   }
   await client.query("INSERT INTO settings (key, value) VALUES ($1, '1') ON CONFLICT (key) DO NOTHING", [OWNERS_EXPLICIT_DONE]);

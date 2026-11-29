@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { groupsOf, parseSettings, quantity, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { raiseAfterOom, repoMemory, repoSizing, repoWarmTarget, setWarmTarget } from "../src/build/sizing.ts";
@@ -14,6 +15,7 @@ import type { TaskStep } from "../web/src/api/types.ts";
 
 test("OOM kills raise a repo's step memory up to maxPodMemory; its step pod runs with it on the placed node", async () => {
   const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
   const s = parseSettings({ maxPodMemory: "16Gi", toolchainImages: { "rust-stable": "rust-stable:test" } });
   const start = await repoMemory(db, "app", s);
   const first = await raiseAfterOom(db, "app", s);
@@ -40,6 +42,7 @@ test("OOM kills raise a repo's step memory up to maxPodMemory; its step pod runs
 
 test("step memory follows measured builds; an OOM kill raises it for the next build and the raise is kept", async () => {
   const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
   const s = parseSettings({ memoryRequest: "8Gi", memoryLimit: "16Gi", maxPodMemory: "64Gi", toolchainImages: { "rust-stable": "rust-stable:test" } });
   await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 1, settings: s }, "op");
   const at = new Date().toISOString();
@@ -62,6 +65,7 @@ test("step memory follows measured builds; an OOM kill raises it for the next bu
 
 test("the warm target is chosen from the published version's size; an operator's choice overrides it", async () => {
   const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
   await recordWarmBytes(db, warmKeyOf("small"), 6.4e9);
   await recordWarmBytes(db, warmKeyOf("large"), 27e9);
   assert.equal(await repoWarmTarget(db, "small"), "tmpfs");

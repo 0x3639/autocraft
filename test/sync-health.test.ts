@@ -60,7 +60,7 @@ const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, end
 async function recoveryScenarios(): Promise<void> {
   // A new repo whose first read fails with a plain error is retried per repo, not marked synced by a search.
   const db = await scratchDb();
-  await putRepos(db, { name: "a", synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" });
+  await putRepos(db, [{ name: "a", synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" }, { name: "b" }]);
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   const client = {
     spent: 0, remaining: 4000 as number | null,

@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
@@ -20,12 +20,16 @@ import { warmPlan } from "../src/worker/rust.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { watchRepoOwners } from "../src/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "build-pods-"));
 process.env.AUTOCRAFT_ARTIFACT_DIR = join(dir, "artifacts");
 const db = await connectDb(join(dir, "pods.db"));
 await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1); INSERT INTO repos (name, owner, visibility) VALUES ('open-app', 'storytold', 'public')");
+// The process's repo owners are those of the database opened last; a test that opens its own hands them back to the shared one.
+beforeEach(() => watchRepoOwners(db));
 after(async () => {
   await db.close();
   rmSync(dir, { recursive: true, force: true });
@@ -492,6 +496,7 @@ test("a warm producer's memory limit grows with the expected warm bytes; a large
 
 test("a workspace is refused on a warm writer environment", async () => {
   const d = await connectDb(":memory:");
+  await putRepos(d, { name: "app" });
   await createEnv(d, { id: "warm", label: "Warm", kind: "kubernetes", slots: 1, settings: WARM }, "op");
   await assert.rejects(createWorkspace(d, { repo: "app", baseSha: "a".repeat(40), envId: "warm", owner: null }), /warm writer/);
 });

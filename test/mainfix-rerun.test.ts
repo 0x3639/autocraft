@@ -9,6 +9,7 @@ import { LANES, planCtx } from "../src/runner/autopilot.ts";
 import { acting } from "./acting.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const ms = (min: number) => Date.parse("2026-01-01T00:00:00Z") + min * 60_000;
@@ -17,6 +18,7 @@ const at = (min: number) => new Date(ms(min)).toISOString();
 test("a refused rerun is asked again after 5 and 15 minutes, and one GitHub takes clears the refusals", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mainfix-rerun-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at(0), pipeline: 1 }));
+  await putRepos(db, { name: "app" });
   await setMainFixApproval(db, "op", "app", true);
   const w = { now: at(1), refuse: true, asked: 0 };
   const deps: MainFixDeps = {
@@ -55,6 +57,7 @@ test("a refused rerun is asked again after 5 and 15 minutes, and one GitHub take
 test("a repo that is off with Fix red main approved gets its main-fix job, and the pipeline's rerun there goes through", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mainfix-off-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at(0), pipeline: 0 }));
+  await putRepos(db, { name: "app" });
   await db.run(db.k.insertInto("settings").values({ key: "pipeline_enabled", value: "1" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "1" })));
   await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: "c1", branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: at(0), first_seen_at: at(0), state_changed_at: at(0), updated_at: at(0) }));
   const lane = LANES.find((l) => l.name === "main-fix")!;

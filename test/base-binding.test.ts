@@ -32,6 +32,7 @@ test("a merge goes only into the default branch, when the review read the diff a
 
 test("a diff is stored only for the head it was fetched at, and read again for another base", async () => {
   const db = await connectDb(join(dir, "diff.db"));
+  await putRepos(db, { name: "app" });
   let calls = 0;
   const moved: DiffFetcher = async () => { calls++; return { ok: false, tooLarge: false, error: "head moved" }; };
   assert.equal((await cachedDiff(db, "app", 7, HEAD, moved)).ok, false);

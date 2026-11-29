@@ -9,6 +9,8 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { watchRepoOwners } from "../src/repos.ts";
 import { rowid } from "../src/db/kx.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", import.meta.url));
@@ -33,6 +35,7 @@ const dir = mkdtempSync(join(SCRATCH, "runner-test-"));
 const dbFile = join(dir, "runner.db");
 const db = await connectDb(dbFile);
 await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }).onConflict((oc) => oc.doNothing()));
+await putRepos(db, { name: "app" });
 await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 1 }));
 const runner = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} });
 
@@ -95,6 +98,8 @@ describe("runner", () => {
     } finally {
       await pgRunner.stop();
       await pgDb.close();
+      // The process's repo owners are those of the database opened last: back to the shared one.
+      await watchRepoOwners(db);
       await new Promise((r) => server.close(r));
       for (const [k, v] of [["AUTOCRAFT_DB_URL", saved.url], ["AUTOCRAFT_DB", saved.db]] as const) {
         if (v === undefined) delete process.env[k];

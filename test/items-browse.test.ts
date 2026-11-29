@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { forReader, parseItemQuery, PRESETS } from "../src/core/item-query.ts";
 import { countPresets, loadBrowsePage, loadFacets } from "../src/data/views/items-browse.ts";
 import { loadAuthorCounts } from "../src/data/views/author-counts.ts";
@@ -100,6 +101,7 @@ test("is:draft matches only open draft pull requests, is:ready only open non-dra
 test("items: lists exactly the named items of tracked repos; another owner's repo of that name and unknown items match nothing", async () => {
   const db = await connectDb(":memory:");
   try {
+    await putRepos(db, { name: "app" });
     const item = (repo: string, number: number) => ({
       repo, number, kind: "issue", state: "OPEN", title: `t${number}`, author: "ann", author_association: "NONE", labels: "[]", comments_count: 0, created_at: at(number), updated_at: at(number),
     });

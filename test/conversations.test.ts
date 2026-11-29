@@ -100,6 +100,7 @@ describe("cards", () => {
   test("an issue is held for the merge only by a command that merges", async () => {
     const db = await fresh();
     await db.run(db.k.insertInto("tracked_repos").values({ name: "lib", added_by: "op", added_at: T0, pipeline: 1 }));
+    await putRepos(db, { name: "lib" });
     const issue = { kind: "open_issue", repo: "lib", title: "Follow up", body: "Check the edge case." };
     const [held] = (await parseReply(db, "app", 2, block([R([issue, { kind: "command", text: "merge" }])])))!.cards;
     assert.equal(held!.params.kind === "command" && isRegistry(held!.params.command) && held!.params.command.followups?.[0]?.repo, "lib");
@@ -211,6 +212,7 @@ describe("Do it", () => {
   test("the GitHub actions without a command run through the writer as the presser", async () => {
     const db = await fresh();
     await db.run(db.k.insertInto("tracked_repos").values({ name: "lib", added_by: "op", added_at: T0, pipeline: 1 }));
+    await putRepos(db, { name: "lib" });
     await setRepoSwitches(db, [{ repo: "lib", on: true }], "op");
     await db.run(db.k.insertInto("items").values({ repo: "app", number: 4, kind: "issue", state: "CLOSED", title: "Issue 4", author: "someone", created_at: T0, updated_at: T0, labels: "[]" }));
     await db.run(db.k.insertInto("repo_permissions").values({ login: "rev", repo: "app", permission: "write", checked_at: T0 } as never));

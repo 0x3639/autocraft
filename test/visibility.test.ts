@@ -195,7 +195,7 @@ describe("repo visibility", () => {
     await db.prepare("INSERT INTO audit (at, login, action, target) VALUES (?, 'boss', 'account-change', 'account:a')").run(new Date().toISOString());
     const all = await maint.get<{ total: number }>("/api/audit");
     const rows = await (await signedIn("boss")).get<{ total: number }>("/api/audit");
-    const hiddenRows = (await db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action LIKE 'access-%' OR action LIKE 'account-%' OR action IN ('session-revoke', 'sign-in', 'sign-in-refused')").get() as { n: number }).n;
+    const hiddenRows = (await db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action LIKE 'access-%' OR action LIKE 'account-%' OR action IN ('session-revoke', 'sign-in', 'sign-in-refused', 'home-owner', 'owners-explicit')").get() as { n: number }).n;
     assert.equal(rows.total - all.total, hiddenRows);
     assert.equal(await maint.status("/api/audit?action=account-change"), 400);
     assert.ok(!JSON.stringify(await maint.get("/api/audit?login=boss")).includes("account-change"));

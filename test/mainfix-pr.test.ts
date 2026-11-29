@@ -17,6 +17,7 @@ import { CLIPPY_ARTIFACT } from "../src/prepush/index.ts";
 import { reportingTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "mainfix-pr-"));
@@ -50,6 +51,7 @@ async function world(o: { source?: string; log?: string; reply?: string | null }
 
   const db = await connectDb(join(mkdtempSync(join(dir, "db-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }));
+  await putRepos(db, { name: "app" });
   await setMainFixApproval(db, "op", "app", true);
   await reportingTaskRunner(db);
   await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: head, branch: "main", state: "red", failing: "[]", checks: "[]", first_seen_at: T0, state_changed_at: T0, updated_at: T0 }));
