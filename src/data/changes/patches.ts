@@ -107,7 +107,8 @@ export async function finishPatch(db: Db, o: Key & { kind: PatchKind; head: stri
       const changed = o.storedId !== undefined ? await updateById(db, "fixups", o.storedId, set) : await updateOpenFixup(db, o, source, set);
       if (changed === 0) await insert(db, "fixups", { repo: o.repo, number: o.number, from_head: o.head, to_head: toHead, state: o.state, reason: o.reason, files, attempt, created_at: at, source: sourceCol(o.source), operator_fix: o.operatorFix ?? null });
     } else if (o.kind === "cifix") {
-      const insertOnly = o.state === "comment-unsent" || o.state === "formatting";
+      // A retry leaves a stored patch stored (its `linting` row stays), as retryPatch does for the other steps.
+      const insertOnly = o.state === "comment-unsent" || o.state === "formatting" || o.state === "retry";
       const set = { state: o.state, reason: o.reason, files, to_head: toHead };
       const changed = insertOnly ? 0 : o.storedId !== undefined ? await updateById(db, "ci_fixes", o.storedId, set)
         : await updateNewestOpen(db, "ci_fixes", { repo: o.repo, number: o.number, head: o.head }, ["formatting", "pushing", "linting"], set);
@@ -264,7 +265,7 @@ export async function clearHolds(db: Db, state: "push-denied" | "too-large" | "s
   const q = queryDb(db);
   return await db.write(async () => {
     let n = 0;
-    for (const table of ["fixups", "conflict_merges"] as const) {
+    for (const table of ["fixups", "conflict_merges", "ci_fixes"] as const) {
       const rows = (await q.all((q.k as any).selectFrom(table).select([kx.rowid(table).as("id"), "repo", "reason"]).where("state", "=", state).where("reason", "like", `${reason}%`)) as { id: number; repo: string; reason: string | null }[])
         .filter((r) => (r.reason ?? "").startsWith(reason) && which(r.repo));
       for (const part of kx.chunks(rows.map((r) => r.id)))

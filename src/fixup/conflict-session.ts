@@ -102,7 +102,7 @@ export type ConflictSessionResult =
    */
   | { kind: "ok"; answers: Map<string, Map<number, string>>; whole: Map<string, string>; turnId: number }
   | { kind: "failed" | "refused"; reason: string }
-  /** A failure of AutoCraft's own or the Task Runner's: no try, the step runs again after its backoff. `infra`: the workspace infrastructure's. */
+  /** A failure of AutoCraft's own or the Task Runner's: no try, the step runs again after its backoff. `infra`: the infrastructure's. */
   | { kind: "retry"; reason: string; infra?: true }
   /** Nothing recorded and no try (as SessionPatch's wait). */
   | { kind: "wait"; reason: string };

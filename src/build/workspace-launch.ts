@@ -750,13 +750,13 @@ async function seed(c: Ctx, id: number): Promise<void> {
   }
 }
 
-/** A workspace got ready, so the workspace infrastructure works again: the fix-ups and conflict merges held on it (INFRA_HOLD) run once more. */
+/** A workspace got ready, so the infrastructure works again: the fix-ups, conflict merges and CI fixes held on it (INFRA_HOLD) run once more. */
 async function releaseInfraHolds(c: Ctx): Promise<void> {
   try {
     const n = await clearHolds(c.d.db, RETRY_STATE, INFRA_HOLD, () => true);
-    if (n) c.d.log(`workspace launcher: ${n} fix-up or conflict merge${n === 1 ? "" : "s"} held on the workspace infrastructure run again`);
+    if (n) c.d.log(`workspace launcher: ${n} fix-up, conflict merge or CI fix row${n === 1 ? "" : "s"} held on the infrastructure released`);
   } catch (e) {
-    c.d.log(`workspace launcher: the holds on the workspace infrastructure were not released: ${errText(e)}`);
+    c.d.log(`workspace launcher: the holds on the infrastructure were not released: ${errText(e)}`);
   }
 }
 

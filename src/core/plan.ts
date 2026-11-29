@@ -320,6 +320,8 @@ export type PrFacts = {
   premergeFixUsed: boolean;
   /** That round's patch is being pushed, or was pushed and the mirror still shows the head it was made on. */
   premergeFixRunning?: boolean;
+  /** The pre-merge review's fix-up at the head failed for a reason of AutoCraft's own or the infrastructure's: it runs again at `at` (`infra`: or once a workspace gets ready). */
+  premergeRetry?: { at: number; why: string; infra: boolean };
   /** Owner statements (owner_statements) that the Opus review or the pre-merge review at the reviewed head says the PR goes against; any keeps the PR off the merge rule. */
   /** Reasons from the PR's diff that keep it off the merge rule (README, brand files, third-party links); read from the diff cache at the reviewed head, null when the diff is not cached. */
   sensitive: string[] | null;
@@ -345,7 +347,7 @@ export type PrFacts = {
   /** Failed tries at combining this head with the PRs it overlaps in a batch (src/merge/overlap.ts); absent when none failed. */
   overlapFailed?: { failures: number; reason: string | null };
   /** Fix-up of a take-fix review at the current head: its usable fixes, the tries used (since the merge approval on a PR approved for merge) and the final rows recorded at the head (fixups.state, no source). */
-  fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string; /** A failure of AutoCraft's own or GitHub's at the head: the fix-up runs again at `at`. */ retry?: { at: number; why: string }; /** The reason of the head's infrastructure hold (INFRA_HOLD). */ infra?: string } | null;
+  fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string; /** A failure of AutoCraft's own or GitHub's at the head: the fix-up runs again at `at`. */ retry?: { at: number; why: string }; /** The head's infrastructure hold (INFRA_HOLD), while it lasts: the fix-up runs again at `at` or once a workspace gets ready. */ infra?: { at: number; why: string } } | null;
   /**
    * An operator's fix-up (src/preapproval): `fix` is the queued one for the current head with the tries the PR's operator fix-ups used;
    * `hold` is true while a pre-approved merge waits for its fix-up, review or CI (or an operator fix-up request is still worked), so nothing merges meanwhile.
@@ -353,7 +355,7 @@ export type PrFacts = {
    * `ciWait` is true when that merge waits for CI at this head that the stored checks do not settle (none read at the head, or pending):
    * only a read of the checks moves it on.
    */
-  operator?: { fix: { attempts: number } | null; hold: boolean; premerge: boolean; ciWait?: boolean };
+  operator?: { fix: { attempts: number; /** As premergeRetry, for the person's fix-up at the head. */ retry?: { at: number; why: string; infra: boolean } } | null; hold: boolean; premerge: boolean; ciWait?: boolean };
   /** Stored model patches at the reviewed head whose lint task is queued, oldest first: `ended` once the task has a final state. A CI fix's source is `review`. */
   lint: LintFact[];
   /** CI fix state at the reviewed head, loaded while CI fails. */
@@ -374,6 +376,8 @@ export type PrFacts = {
     askedPatch: boolean;
     /** Reads of the head's failure log that found none to read yet, the first one's time, and when the next read is due (ms) while it waits. */
     unreads: number; unreadSince: string | null; readAgainAt?: number;
+    /** A `retry` row's backoff at the head, and the head's infrastructure hold (src/data/changes CifixFacts). */
+    retry?: { at: number; why: string }; infraHold?: { at: number; why: string };
     /** A required check at the head has not finished yet: its run's log cannot be read and its failed jobs cannot be rerun before it ends. */
     running: boolean;
     /** The required checks that fail at the head. */

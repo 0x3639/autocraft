@@ -1,5 +1,5 @@
 // Pure functions over loaded patch facts; no handle. Rows arrive ordered by id; each helper applies the order its caller had before.
-import { PATCH_RETRY_DELAYS_MS, PATCH_RETRY_MAX, PATCH_RETRY_SPAN_MS, RETRY_STATE, PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, grantFixes, infraHeld, repeatAfter, unsentAsk } from "../../core/rules.ts";
+import { PATCH_RETRY_DELAYS_MS, PATCH_RETRY_MAX, PATCH_RETRY_SPAN_MS, RETRY_STATE, PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, grantFixes, INFRA_HOLD_MS, infraHeld, repeatAfter, unsentAsk } from "../../core/rules.ts";
 import type {
   CifixFacts, CifixRow, ConflictBucket, PatchRetry, ConflictRow, FixupAtHead, FixupRow, LintFactOf, MadeBy, OutcomeRow, PatchFacts, PatchKind, PushEdge, TaskStates, UnsentAsk,
 } from "./types.ts";
@@ -35,7 +35,7 @@ export function operatorTriesIn(rows: readonly FixupRow[], since?: string): numb
 }
 /** Pre-merge fix rounds the PR has had (rows with source premerge, pushed or not). */
 export function premergeFixRoundsIn(rows: readonly FixupRow[]): number {
-  return rows.filter((r) => r.source === "premerge" && r.state !== "linting" && r.state !== "superseded").length;
+  return rows.filter((r) => r.source === "premerge" && r.state !== "linting" && r.state !== "superseded" && r.state !== RETRY_STATE).length;
 }
 /** The pre-merge fix rounds are used up: the limit is reached, or a defect came back (`stalled`). */
 export function premergeFixUsedIn(rows: readonly FixupRow[], stalled = false): boolean {
@@ -87,7 +87,7 @@ export function conflictBucketOf(rows: readonly ConflictRow[], p: { head: string
   // A push refusal that a permission grant ends holds the head until the grant (the installation webhook supersedes the row), asking nobody.
   const hold = byCreated(rows.filter((r) => r.fromHead === p.head && (r.state === "skipped" || r.state === "push-denied" || r.state === "cannot-push"))).at(-1);
   if (hold?.state === "push-denied" && grantFixes(hold.reason)) return "permission";
-  if (infraHoldAt(rows, p.head)) return "infra";
+  if (infraHoldAt(rows, p.head, now)) return "infra";
   if (here.has("skipped") || here.has("push-denied")) return stuck();
   // A stored resolution whose push or check is tried again waits out the backoff first.
   if (here.has("linting")) return retryOf(rows, p.head, now) ? "retry" : "linting";
@@ -101,8 +101,8 @@ export function conflictBucketOf(rows: readonly ConflictRow[], p: { head: string
 /** What stopped or holds the conflict merge at `head`, as its rows say: a hold's reason, the failures of the tries used up, or the failure a retry waits out. */
 export function conflictStopOf(rows: readonly ConflictRow[], p: { head: string; pushable: boolean }, now: number): string | undefined {
   if (!p.pushable) return "AutoCraft may not push to its branch (a fork that does not allow edits by maintainers, or a long-lived or protected branch)";
-  const infra = infraHoldAt(rows, p.head);
-  if (infra) return infra;
+  const infra = infraHoldAt(rows, p.head, now);
+  if (infra) return infra.why;
   const here = byCreated(rows.filter((r) => r.fromHead === p.head));
   const hold = here.filter((r) => r.state === "skipped" || r.state === "push-denied" || r.state === "cannot-push").at(-1);
   if (hold?.reason) return hold.reason;
@@ -134,9 +134,13 @@ export function cifixAt(rows: readonly CifixRow[], head: string, now: number, ta
     askedPatch: prior.some((x) => x.state === "asked" && x.reason !== CIFIX_ASK_REASON),
     unreads: unread.length, unreadSince: unread.length ? new Date(Math.min(...unread)).toISOString() : null,
     ...(readAgainAt > now ? { readAgainAt } : {}),
+    ...retryFacts(retryWaitOf(all.map((x) => ({ ...x, fromHead: x.head })), head, now)),
     ...unsentOf(prior.filter((x) => x.state === "comment-unsent").map((x) => x.createdAt), now),
   };
 }
+
+const retryFacts = (w: ReturnType<typeof retryWaitOf>): Pick<CifixFacts, "retry" | "infraHold"> =>
+  (!w ? {} : w.infra ? { infraHold: { at: w.at, why: w.why } } : { retry: { at: w.at, why: w.why } });
 
 type RetryRow = { fromHead: string; state: string; reason: string | null; createdAt: string; id: number };
 /** States a retry series runs through: a stored patch waits in `linting` (or is being pushed) between its retries. */
@@ -160,12 +164,23 @@ export function retryOf(rows: readonly RetryRow[], head: string, now: number): P
 }
 
 /**
- * The reason of the infrastructure hold at `head` (INFRA_HOLD): the head's newest live row is a `retry` row with that reason. A
- * workspace that gets ready supersedes it; any later row (a run of the step) ends it too.
+ * The infrastructure hold at `head` (INFRA_HOLD), while it lasts: the head's newest live row is a `retry` row with that reason, made less
+ * than INFRA_HOLD_MS ago; `at` is when it ends by itself. A workspace that gets ready supersedes it; any later row (a run of the step)
+ * ends it too.
  */
-export function infraHoldAt(rows: readonly RetryRow[], head: string): string | undefined {
+export function infraHoldAt(rows: readonly RetryRow[], head: string, now: number): PatchRetry | undefined {
   const last = byCreated(rows.filter((r) => r.fromHead === head && r.state !== "superseded")).at(-1);
-  return last?.state === RETRY_STATE && infraHeld(last.reason) ? last.reason! : undefined;
+  if (last?.state !== RETRY_STATE || !infraHeld(last.reason)) return undefined;
+  const at = Date.parse(last.createdAt) + INFRA_HOLD_MS;
+  return at > now ? { at, why: last.reason! } : undefined;
+}
+
+/** What a step's own retry rows at `head` hold it for: the infrastructure hold, else the backoff of its retry series (`infra` false). */
+export function retryWaitOf(rows: readonly RetryRow[], head: string, now: number): (PatchRetry & { infra: boolean }) | undefined {
+  const hold = infraHoldAt(rows, head, now);
+  if (hold) return { ...hold, infra: true };
+  const r = retryOf(rows, head, now);
+  return r ? { ...r, infra: false } : undefined;
 }
 
 /**
@@ -185,7 +200,7 @@ export function fixupAtHead(rows: readonly FixupRow[], head: string, now: number
   const at = byCreated(rows).filter((r) => r.source === null && r.fromHead === head && FIXUP_RECORDED_STATES.includes(r.state));
   const held = at.filter((r) => FIXUP_HOLD_STATES.includes(r.state)).at(-1)?.reason;
   const own = rows.filter((r) => r.source === null);
-  const retry = retryOf(own, head, now), infra = infraHoldAt(own, head);
+  const retry = retryOf(own, head, now), infra = infraHoldAt(own, head, now);
   return { recorded: at.filter((r) => r.state !== "comment-unsent").map((r) => r.state), ...unsentOf(at.filter((r) => r.state === "comment-unsent").map((r) => r.createdAt), now), ...(held ? { held } : {}), ...(retry ? { retry } : {}), ...(infra ? { infra } : {}) };
 }
 

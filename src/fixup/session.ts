@@ -50,7 +50,7 @@ export type SessionPatch =
   | { kind: "ok"; patch: string; files: string[]; changed: number; changes: string[]; turnId: number; diff: string }
   /** Recorded as today's shapes: refused (the gates refused the change after its undo turn), failed (no change to push). */
   | { kind: "failed" | "refused"; reason: string }
-  /** A failure of AutoCraft's own or the Task Runner's: recorded as `retry`, no try; the fix-up runs again after its backoff. `infra`: the workspace infrastructure's. */
+  /** A failure of AutoCraft's own or the Task Runner's: recorded as `retry`, no try; the fix-up runs again after its backoff. `infra`: the infrastructure's. */
   | { kind: "retry"; reason: string; infra?: true }
   /**
    * Nothing recorded, and the item is no try: another job works the session (runStep left a skip on the session's lease), the

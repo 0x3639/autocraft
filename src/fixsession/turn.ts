@@ -209,7 +209,8 @@ export type StepResult =
   /**
    * `startFailed`: the session's workspace failed to start FIX_START_FAILURES times at the step's commit (WorkspaceFailed). `transient`: a
    * failure of AutoCraft's own or the Task Runner's (calls that ended without a reply, a change that could not be read or put back), not of the model's work;
-   * `infra` too when it was the workspace infrastructure's (the workspace not ready, its exec connection failed).
+   * `infra` too when it was the infrastructure's (a workspace that did not start or is not ready, its exec connection failed, calls that
+   * ended without a reply).
    */
   | { kind: "failed"; reason: string; startFailed?: true; transient?: true; infra?: true }
   /** The report says none or blocked: nothing to push. */
@@ -375,7 +376,7 @@ async function leasedStep(env: StepEnv, session: FixSession, spec: StepSpec): Pr
   // The adopted turn's tree is kept only when nothing reseeded or restored it after the turn was queued.
   const ws = await ensureWorkspace(s, spec.head, env, { keepTree: resume || !!spec.lint, ...(resume && { keptSince: pending!.createdAt }) });
   if (ws.kind === "wait") return done({ kind: "wait", reason: ws.reason, ...(ws.stuck && { stuck: true as const }) }, s.workspaceId);
-  if (ws.kind === "failed") return done({ kind: "failed", reason: ws.reason, startFailed: true }, s.workspaceId);
+  if (ws.kind === "failed") return done({ kind: "failed", reason: ws.reason, startFailed: true, infra: true }, s.workspaceId);
   if (!await reload()) return done({ kind: "ended", reason: `fix session ${s.id} ended` }, ws.workspaceId);
   const pod = env.pod?.(ws.workspaceId) ?? workspacePod(db, ws.workspaceId, env.cancelled, env.api);
   const check = env.checks ?? runChecks;
@@ -476,7 +477,8 @@ async function leasedStep(env: StepEnv, session: FixSession, spec: StepSpec): Pr
 
     if (res.outcome !== "done") {
       // The harness session is gone with the call: the same turn goes to a new one, on the tree as it is.
-      if (++misses >= MISSES_MAX) return done({ kind: "failed", reason: `${misses} calls in a row ended ${res.outcome}${res.error ? `: ${res.error}` : ""}`, transient: true }, ws.workspaceId);
+      // The calls ended without a reply (the Task Runner or its job stopped, the call was lost): the infrastructure's, not the model's.
+      if (++misses >= MISSES_MAX) return done({ kind: "failed", reason: `${misses} calls in a row ended ${res.outcome}${res.error ? `: ${res.error}` : ""}`, transient: true, infra: true }, ws.workspaceId);
       if (res.outcome === "failed" && res.parentId === undefined) retryOf = callId;
       next = next ?? { purpose: res.purpose as FixTurnPurpose, message: null };
       continue;

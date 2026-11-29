@@ -14,8 +14,8 @@ export type PushFailure =
   | { kind: "denied"; reason: string }
   /** The push would change CI workflow files, which GitHub lets only an identity with the workflows permission write. */
   | { kind: "workflows"; reason: string }
-  /** The branch moved on GitHub, or GitHub or the network failed for a moment: nothing about the change itself, so it runs again after a fresh read. */
-  | { kind: "retry"; reason: string }
+  /** The branch moved on GitHub, or GitHub or the network failed for a moment (`infra`): nothing about the change itself, so it runs again after a fresh read. */
+  | { kind: "retry"; reason: string; infra?: true }
   /** Any other refusal (the fork is gone, the repository is archived, the pack is too large, ...): a failed try with git's own words. */
   | { kind: "failed"; reason: string };
 
@@ -26,7 +26,7 @@ export function pushFailure(stderr: string, denied: string): PushFailure {
   if (WORKFLOWS_REFUSAL.test(stderr)) return { kind: "workflows", reason: WORKFLOWS_REASON };
   if (/denied|403|permission|not allowed|protected branch|declined|GH013/i.test(err)) return { kind: "denied", reason: denied };
   if (/fetch first|non-fast-forward|\[rejected\]/i.test(err)) return { kind: "retry", reason: "GitHub rejected the push: the branch on GitHub moved since it was read" };
-  if (!LASTING_PUSH.test(err) && TRANSIENT_PUSH.test(err)) return { kind: "retry", reason: `the push failed: ${err}` };
+  if (!LASTING_PUSH.test(err) && TRANSIENT_PUSH.test(err)) return { kind: "retry", reason: `the push failed: ${err}`, infra: true };
   return { kind: "failed", reason: `the push failed: ${err}` };
 }
 

@@ -13,7 +13,7 @@ export type WaitCode = RefusalCode
   | "answer" | "not-started" | "ci" | "ci-unreported" | "mergeable-unknown" | "mergeable-stuck" | "premerge" | "verification" | "verification-failed" | "verification-error"
   | "ci-approval" | "ci-approval-failed" | "ci-approval-denied" | "batch" | "overlap" | "batch-wait" | "update-line" | "batch-failed" | "changes-requested" | "merge-refused" | "refusal-retry" | "base-update"
   | "sign-in" | "hand-over" | "followups" | "leg" | "base-off-default" | "no-ci" | "review-hold" | "review-failed" | "review-cap"
-  | "fix-contributor" | "fix-running" | "fix-failed" | "conflict-contributor" | "conflict-person" | "update-contributor" | "conflict-cap" | "conflict-retry" | "fix-retry" | "push-permission" | "workspace-infra"
+  | "fix-contributor" | "fix-running" | "fix-failed" | "conflict-contributor" | "conflict-person" | "update-contributor" | "conflict-cap" | "conflict-retry" | "fix-retry" | "push-permission" | "infra-hold"
   | "ci-contributor" | "ci-running" | "ci-fix-failed" | "ci-own-breakage" | "ci-nothing-to-fix" | "ask-unsent" | "ask-failed" | "lint"
   | "screenshots" | "revision" | "revision-failed" | "implement-question" | "implement-stuck" | "implement-off" | "implement-ended" | "implement-room"
   | "implement-start-retry" | "implement-retry" | "issue-review-retry" | "act-retry" | "issue-reporter" | "open-pr" | "draft" | "mirror" | "triage" | "open-request" | "outside-hold"

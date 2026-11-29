@@ -23,7 +23,8 @@ function untilOf(f: PrFacts | null, code: WaitCode | null, item: ItemFacts | nul
     case "review-hold": case "review-failed": case "review-cap": return f.reviewHold?.until ?? null;
     case "followups": return f.followUps?.retry?.at ?? null;
     case "conflict-cap": case "conflict-retry": return f.conflict?.until ?? null;
-    case "fix-retry": return f.fixup?.retry?.at ?? null;
+    case "fix-retry": return f.fixup?.retry?.at ?? f.operator?.fix?.retry?.at ?? f.premergeRetry?.at ?? f.cifix?.retry?.at ?? null;
+    case "infra-hold": return (f.conflict?.bucket === "infra" ? f.conflict.until : undefined) ?? f.fixup?.infra?.at ?? f.operator?.fix?.retry?.at ?? f.premergeRetry?.at ?? f.cifix?.infraHold?.at ?? null;
     case "ask-unsent": { const u = f.fixup?.unsent; return u && u !== "final" ? u.until : f.conflict?.until ?? null; }
     default: return null;
   }

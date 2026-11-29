@@ -92,7 +92,8 @@ export const fixAllowed = (f: PrFacts): boolean => {
 export function premergeFix(f: PrFacts): "fix" | "running" | "used" | "none" {
   const row = f.premerge, w = workflowOf(f);
   if (!row?.hasFindings || row.defects === 0 || f.handOver || (w && !w.approved && w.entry !== "merge")) return "none";
-  if (f.premergeFixRunning || f.lint.some((l) => l.source === "premerge")) return "running";
+  // A round that failed for a reason of AutoCraft's own or the infrastructure's is under way until its retry.
+  if (f.premergeFixRunning || f.premergeRetry || f.lint.some((l) => l.source === "premerge")) return "running";
   if (f.premergeFixUsed) return "used";
   return row.fixesSafe && f.pushable && pushAllowed(f, "fixup") ? "fix" : "none";
 }
@@ -304,9 +305,9 @@ const pushOff = (f: Pick<PrFacts, "repoOn" | "workflow" | "standing">): Wait => 
 const RESOLVE = person("conflict-person", "a person to resolve the conflict");
 /** GitHub refused our push for a permission the GitHub App lacks (grantFixes): the installation webhook of the grant lets the step run again. */
 const PUSH_PERMISSION = system("push-permission", "the GitHub App's Workflows permission: GitHub refused AutoCraft's push because it changes CI workflow files, and the push runs again once the permission is granted");
-/** The step's retries at the head failed on the workspace infrastructure (INFRA_HOLD): a workspace that gets ready lets it run again. */
-const workspaceInfra = (why: string | undefined): Wait =>
-  system("workspace-infra", `a workspace to get ready: ${why ?? "the workspace infrastructure failed"}`);
+/** The step's retries at the head failed on the infrastructure (INFRA_HOLD): a workspace that gets ready, or the hold's backoff, lets it run again. */
+const infraHold = (what: string, why: string | undefined, at: number | undefined): Wait =>
+  system("infra-hold", `${what} once a workspace gets ready, or${hhmm(at) || " later"}; ${why ?? "the infrastructure failed"}`);
 const hhmm = (ms: number | undefined): string => (ms === undefined ? "" : ` after ${new Date(ms).toISOString().slice(11, 16)} UTC`);
 /** Our merge of the base failed for a reason of AutoCraft's own or GitHub's: it runs again after its backoff (PATCH_RETRY_DELAYS_MS). */
 const conflictRetry = (c: NonNullable<PrFacts["conflict"]>): Wait =>
@@ -446,7 +447,7 @@ export function fixupOf(f: PrFacts): { bucket: FixupBucket; done: boolean } | nu
   // A stored patch waits for its lint task, or for the backoff of a push or check tried again later: no new try, no ask.
   // A push refusal that a permission grant ends holds the head until the grant, asking nobody.
   if (!has("pushed") && has("push-denied") && grantFixes(x.held)) return { bucket: "permission", done: false };
-  // Retries spent on the workspace infrastructure hold the head until a workspace gets ready, asking nobody.
+  // Retries spent on the infrastructure hold the head until a workspace gets ready or the hold's backoff ends, asking nobody.
   if (!has("pushed") && x.infra) return { bucket: "infra", done: false };
   if (has("pushed") || has("push-denied")) return { bucket: "hold", done: true };
   if (has("linting")) return x.retry ? { bucket: "retry", done: false } : { bucket: "hold", done: true };
@@ -498,7 +499,7 @@ function behindAloneWait(f: PrFacts): Wait | null {
   if (f.changesRequested) return WAITS["changes-requested"]!;
   if (c?.baseOk && (c.bucket === "linting" || c.bucket === "done")) return system("base-update", `the update of its branch from the default branch, ${updateWhy(f)}`);
   if (c?.baseOk && c.bucket === "retry") return conflictRetry(c);
-  if (c?.baseOk && c.bucket === "infra") return workspaceInfra(c.stop);
+  if (c?.baseOk && c.bucket === "infra") return infraHold(`the update of its branch from ${c.base}`, c.stop, c.until);
   if (c?.baseOk && c.bucket === "capped" && c.until !== undefined) return system("conflict-cap", `the update of its branch from the default branch, capped for today; next after ${new Date(c.until).toISOString().slice(11, 16)} UTC`);
   if (!f.behind) return null;
   if (f.pushable && c?.baseOk && (c.bucket === "unapproved" || !fixAllowed(f) || !pushAllowed(f, "conflict"))) return pushOff(f);
@@ -538,7 +539,7 @@ export function ciFixIdle(f: PrFacts): string | null {
  * at the head still runs, so the failed run's log cannot be read and its failed jobs cannot be rerun yet. read-wait: the failure log could not
  * be read yet and is read again after a backoff (cifix.readAgainAt).
  */
-export type CifixBucket = "unreviewed" | "comment-wait" | "work" | "unapproved" | "cannot-push" | "formatting" | "linting" | "collect" | "rerun" | "rerun-wait" | "ci-running" | "read-wait" | "failed" | "capped" | "done";
+export type CifixBucket = "unreviewed" | "comment-wait" | "retry" | "infra-hold" | "work" | "unapproved" | "cannot-push" | "formatting" | "linting" | "collect" | "rerun" | "rerun-wait" | "ci-running" | "read-wait" | "failed" | "capped" | "done";
 
 /** A person approved the PR's merge (or started it at the merge queue): its red CI is AutoCraft's to fix, and what the CI fix gives up on goes back to that person, never to the contributor. */
 export const mergeOwned = (f: PrFacts): boolean => { const w = workflowOf(f); return !!w && (w.approved || w.entry === "merge"); };
@@ -582,6 +583,9 @@ export function cifixBucket(f: PrFacts): CifixBucket | null {
   const has = (s: string) => c.states.includes(s) && !(s === "asked" && owned && !c.askedPatch);
   if (CIFIX_FINAL_STATES.some(has) || c.unsent === "final") return "done";
   if (c.unsent) return "comment-wait";
+  // A failure of AutoCraft's own or the infrastructure's at the head is no try: it waits out its retry, or the hold (a stored patch too).
+  if (c.infraHold) return "infra-hold";
+  if (c.retry) return "retry";
   if (has("linting")) return "linting";
   if (c.formattingTask !== null || has("formatting")) return c.formattingTask !== null && c.formatterEnded ? "collect" : "formatting";
   if (has("capped")) return "failed";
@@ -671,7 +675,7 @@ const stuckWait = (f: PrFacts): Wait | null => {
   if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "capped") return system("conflict-cap", "conflict merge cap for today reached; next merge tomorrow");
   if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "retry") return conflictRetry(f.conflict);
   if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "permission") return PUSH_PERMISSION;
-  if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "infra") return workspaceInfra(f.conflict.stop);
+  if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "infra") return infraHold(`AutoCraft's next merge of ${f.conflict.base} into its branch`, f.conflict.stop, f.conflict.until);
   if (f.mergeable === "CONFLICTING" && f.conflict?.bucket === "ask-retry") return unsentWait("the comment asking the contributor to resolve the conflict", f.conflict.until);
   if (f.mergeable === "CONFLICTING" && f.conflict && ["ask", "asked", "held"].includes(f.conflict.bucket)) {
     // The person who approved the merge settles a conflict our step could not, whether or not the contributor was asked too.
@@ -701,6 +705,8 @@ const stuckWait = (f: PrFacts): Wait | null => {
   if (cf === "read-wait") return system("ci-running", `the CI failure log, read again${f.cifix?.readAgainAt === undefined ? "" : ` after ${new Date(f.cifix.readAgainAt).toISOString().slice(11, 16)}`}: GitHub had no new log to download yet`);
   if (cf === "rerun" && !writesOn(f)) return REPO_OFF;
   if (cf === "comment-wait") return unsentWait("the CI fix comment", unsentUntil(f.cifix?.unsent));
+  if (cf === "retry") return system("fix-retry", `AutoCraft's next try at the CI fix${hhmm(f.cifix?.retry?.at)}; the last try did not go through: ${f.cifix?.retry?.why ?? ""}`);
+  if (cf === "infra-hold") return infraHold("AutoCraft's next try at the CI fix", f.cifix?.infraHold?.why, f.cifix?.infraHold?.at);
   if (cf === "done" && (f.cifix?.askedPatch || (f.cifix?.states.includes("asked") && !mergeOwned(f)))) return CI_AUTHOR;
   if (cf === "done" && (f.cifix?.states.includes("comment-failed") || f.cifix?.unsent === "final")) return person("ask-failed", "a person: the CI fix comment failed");
   if (cf === "done" && f.cifix?.states.includes("pushing")) return system("ci-running", "the push of the CI fix");
@@ -752,7 +758,7 @@ function unassignOf(f: PrFacts, state: PlanState, actions: Action[]): Action[] {
   // A conflicting PR whose conflict step has nothing to do (asked, held, not approved, done) waits on its author, whatever the queue state says.
   const conflictStuck = f.mergeable === "CONFLICTING" && !!f.conflict && !["merge", "linting", "capped", "ask-retry", "retry", "permission", "infra"].includes(f.conflict.bucket);
   // A comment that did not reach GitHub is posted again by the pipeline after its backoff: the PR stays ours meanwhile.
-  const retrying = (f.mergeable === "CONFLICTING" && (f.conflict?.bucket === "ask-retry" || f.conflict?.bucket === "retry" || f.conflict?.bucket === "permission" || f.conflict?.bucket === "infra")) || fx?.bucket === "ask-retry" || fx?.bucket === "retry" || fx?.bucket === "permission" || fx?.bucket === "infra" || cf === "comment-wait";
+  const retrying = (f.mergeable === "CONFLICTING" && (f.conflict?.bucket === "ask-retry" || f.conflict?.bucket === "retry" || f.conflict?.bucket === "permission" || f.conflict?.bucket === "infra")) || fx?.bucket === "ask-retry" || fx?.bucket === "retry" || fx?.bucket === "permission" || fx?.bucket === "infra" || cf === "comment-wait" || cf === "retry" || cf === "infra-hold";
   const gaveUp = state === "opus-close" || state === "verify-failed" || state === "verify-error" || state === "batch-failed" || conflictStuck
     || (!!fx && (fx.bucket === "cannot-push" || fx.bucket === "asked" || (fx.bucket === "hold" && !fx.done))) || cf === "failed" || cf === "capped" || cf === "cannot-push" || cf === "done"
     || (state === "ci-approval" && !writesOn(f)) || ownImplementation(f)?.state === "stuck";
@@ -763,19 +769,25 @@ function unassignOf(f: PrFacts, state: PlanState, actions: Action[]): Action[] {
 /** Who a PR in needs-fix-up waits on. Null while a fix-up, conflict, CI-fix or lint action of the PR is due (the action is the next step). */
 function fixupWait(f: PrFacts, fx: { bucket: FixupBucket; done: boolean } | null, actions: Action[]): Wait | null {
   if (actions.some((a) => ["fixup", "conflict", "cifix", "lint"].includes(a.kind))) return null;
+  // A person's or the pre-merge review's fix-up that failed for a reason of AutoCraft's own or the infrastructure's waits out its retry.
+  const own = f.operator?.fix?.retry ?? f.premergeRetry;
+  if (own && f.mergeable !== "CONFLICTING") {
+    const what = f.operator?.fix?.retry ? "AutoCraft's next try at the requested fix-up" : "AutoCraft's next try at the pre-merge review's fixes";
+    return own.infra ? infraHold(what, own.why, own.at) : system("fix-retry", `${what}${hhmm(own.at)}; the last try did not go through: ${own.why}`);
+  }
   if (!fixAllowed(f)) return ANSWER;
   if (f.mergeable === "CONFLICTING") return f.conflict?.bucket === "unapproved" ? pushOff(f)
     : f.conflict?.bucket === "ask-retry" ? unsentWait("the comment asking the contributor to resolve the conflict", f.conflict.until)
     : f.conflict?.bucket === "retry" ? conflictRetry(f.conflict)
     : f.conflict?.bucket === "permission" ? PUSH_PERMISSION
-    : f.conflict?.bucket === "infra" ? workspaceInfra(f.conflict.stop)
+    : f.conflict?.bucket === "infra" ? infraHold(`AutoCraft's next merge of ${f.conflict.base} into its branch`, f.conflict.stop, f.conflict.until)
     : contributor("conflict-contributor", "the contributor's merge of the base branch");
   switch (fx?.bucket) {
     case "asked": return AUTHOR_FIXES;
     case "ask-retry": return unsentWait("the comment asking the contributor for the fixes", unsentUntil(f.fixup?.unsent));
     case "retry": return fixRetry(f.fixup?.retry);
     case "permission": return PUSH_PERMISSION;
-    case "infra": return workspaceInfra(f.fixup?.infra);
+    case "infra": return infraHold("AutoCraft's next try at the review's fixes", f.fixup?.infra?.why, f.fixup?.infra?.at);
     case "cannot-push": return f.fixup?.recorded.includes("comment-failed") || f.fixup?.unsent === "final" ? person("ask-failed", "a person: the ask comment failed") : f.quiet ? ANSWER : writesOn(f) ? AUTHOR_FIXES : REPO_OFF;
     // On a PR approved for merge, fixes our fix-up cannot make go back to its approver (fixupOf).
     case "hold": return fx.done ? system("fix-running", "the new review of our pushed fix-up") : mergeOwned(f) ? ANSWER : REPO_OFF;
@@ -974,7 +986,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold,
   extra.push(...postmerge);
   // An operator's fix-up of this head (a resolution card's step, or the first part of a pre-approved merge); it needs no review verdict.
   const opFix = f.operator?.fix;
-  if (opFix && f.ghState === "OPEN" && !f.heldBacklog && f.head && !f.draft && f.mergeable !== "CONFLICTING" && !f.lint.some((l) => l.source === "operator")
+  if (opFix && !opFix.retry && f.ghState === "OPEN" && !f.heldBacklog && f.head && !f.draft && f.mergeable !== "CONFLICTING" && !f.lint.some((l) => l.source === "operator")
     && f.pushable && pushAllowed(f, "fixup", true) && opFix.attempts + 1 <= FIXUP_MAX_ATTEMPTS) extra.push(act("fixup", f.head, { bucket: "fix", source: "operator" }));
 
   // A PR nobody started and that is off the auto path gets no model work and no question.
@@ -1108,7 +1120,9 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold,
     // A CI fix patch whose comment did not reach GitHub is posted again once the backoff ends, and not after the last one.
     const unsentHeld = l.step === "cifix" && !!f.cifix?.unsent;
     // A stored patch whose push or check is tried again later waits out the backoff (fixRetry, conflictRetry), or for a workspace (workspaceInfra).
-    const backoff = l.step === "conflict" ? f.conflict?.bucket === "retry" || f.conflict?.bucket === "infra" : l.step === "fixup" && l.source === "review" && (!!f.fixup?.retry || !!f.fixup?.infra);
+    const backoff = l.step === "conflict" ? f.conflict?.bucket === "retry" || f.conflict?.bucket === "infra"
+      : l.step === "cifix" ? !!f.cifix?.retry || !!f.cifix?.infraHold
+        : l.step === "fixup" && (l.source === "review" ? !!f.fixup?.retry || !!f.fixup?.infra : l.source === "operator" ? !!f.operator?.fix?.retry : l.source === "premerge" && !!f.premergeRetry);
     if (basic && reviewed && approved && !unsentHeld && !backoff) actions.push(act("lint", f.head, { bucket: l.step, source: l.source }));
   }
 

@@ -171,7 +171,7 @@ export function conflictNote(bucket: string, base: string): string | null {
     case "capped": return "conflict: merge cap for today reached";
     case "retry": return `conflict: merging ${base} again`;
     case "permission": return "conflict: the push waits for the Workflows permission";
-    case "infra": return "conflict: waits for a workspace to get ready";
+    case "infra": return "conflict: held on the infrastructure";
     default: return null;
   }
 }
@@ -219,11 +219,14 @@ export const PATCH_RETRY_SPAN_MS = 2 * 60 * 60_000;
 /** The row state of such a failure. */
 export const RETRY_STATE = "retry";
 /**
- * The reason prefix of the `retry` row a fix-up or conflict merge records when its retries at a head are spent and the failure is the
- * workspace infrastructure's (src/fixup/push-error.ts infraFailure): no try, and no person is asked; the step waits until a workspace
- * gets ready again (src/build/workspace-launch.ts supersedes the row), then runs once more.
+ * The reason prefix of the `retry` row a fix-up, conflict merge or CI fix records when its retries at a head are spent and the failure
+ * is the infrastructure's (a workspace, a Task Runner call that ended without a reply, GitHub or the network): no try, and no person is
+ * asked; the step runs once more when a workspace gets ready (src/build/workspace-launch.ts supersedes the row) or INFRA_HOLD_MS after
+ * the row, whichever comes first.
  */
-export const INFRA_HOLD = "the workspace infrastructure failed";
+export const INFRA_HOLD = "the infrastructure failed";
+/** The failure backoff of such a hold: the step runs again this long after it, also when no workspace got ready meanwhile. */
+export const INFRA_HOLD_MS = 60 * 60_000;
 /** The text of such a row's reason: the hold, how many times the step was tried, and the last failure. */
 export const infraHoldReason = (spent: string, last: string): string => `${INFRA_HOLD} (${spent}; last: ${last})`;
 export const infraHeld = (reason: string | null | undefined): boolean => !!reason?.startsWith(INFRA_HOLD);
