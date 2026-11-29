@@ -110,6 +110,8 @@ export type MergeSummary = {
   states: Record<string, number>;
   /** PRs tried (or, in a dry run, that would be). */
   attempted: string[]; merged: string[]; refused: { ref: string; reason: string }[];
+  /** PRs merged on their CI as it was because whether it still holds on the default branch could not be read. */
+  freshnessUnknown: string[];
 };
 
 export async function spawnRun(cmd: string, args: string[], env?: Record<string, string>, replaceEnv = false): Promise<CommandResult> {
@@ -197,7 +199,7 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
   const runId = `merge-${repo}-${at().replace(/[-:]/g, "").slice(0, 15)}`;
   if (!await inRepoScope(db, repo, "work")) {
     log(`merge ${repo}: not in the pipeline scope; nothing done`);
-    return { runId, repo, dryRun, states: {}, attempted: [], merged: [], refused: [] };
+    return { runId, repo, dryRun, states: {}, attempted: [], merged: [], refused: [], freshnessUnknown: [] };
   }
   const d = deps ?? defaultDeps();
   // A PR in changes-requested is read live again each run: the mirror alone can block wrongly (the association is relative to the viewer) and a blocked PR never reaches the merge-time read.
@@ -215,7 +217,7 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
   let picks = open.filter((e) => mergeDue.has(e.number) && (!params.only || params.only(e)))
     .sort((a, b) => score(b) - score(a) || a.number - b.number);
   if (params.limit !== undefined) picks = picks.slice(0, params.limit);
-  const summary: MergeSummary = { runId, repo, dryRun, states, attempted: [], merged: [], refused: [] };
+  const summary: MergeSummary = { runId, repo, dryRun, states, attempted: [], merged: [], refused: [], freshnessUnknown: [] };
   log(`merge ${repo}: ${queue.length} in the queue (${QUEUE_STATES.filter((s) => states[s]).map((s) => `${states[s]} ${s}`).join(", ") || "none"})`);
   for (const { p, may } of mays) if (!may.ok) log(`  ${refOf(p.facts)}: left out: ${may.why.text}`);
 
@@ -295,8 +297,14 @@ export async function runMerge(db: Db, params: MergeParams, log: (line: string) 
     // the branch as for BEHIND. A PR the plan lets merge on it anyway (it may merge only on its own and cannot be updated) is not read.
     if (d.freshness && !mergeDue.get(e.number)!.staleOk) {
       const fr = await d.freshness(repo, e.number, e.head, info.baseRef, summary.merged.length);
-      if ("unknown" in fr) log(`  ${refOf(e)}: whether its CI still holds on ${info.baseRef} could not be read (${fr.unknown}); merged on its CI as it is`);
-      else if (!fr.fresh) { await refuse(e, null, `${STALE_CI_REFUSAL}: ${fr.why}`); continue; }
+      // Each read is recorded, so a repo where the rule cannot be read shows (src/health-checks.ts freshnessCheck).
+      const result = "unknown" in fr ? "unknown" : fr.fresh ? "fresh" : "stale";
+      const reason = "unknown" in fr ? fr.unknown : fr.fresh ? undefined : fr.why;
+      await addAudit(db, [{ login: ACTOR, action: "merge-freshness", target: refOf(e), details: { run: runId, head: e.head, result, ...(reason ? { reason } : {}) } }]);
+      if ("unknown" in fr) {
+        summary.freshnessUnknown.push(refOf(e));
+        log(`  ${refOf(e)}: whether its CI still holds on ${info.baseRef} could not be read (${fr.unknown}); merged on its CI as it is`);
+      } else if (!fr.fresh) { await refuse(e, null, `${STALE_CI_REFUSAL}: ${fr.why}`); continue; }
     }
     // Not a refusal: no merges row, so the queue keeps the PR and takes it up again once it is reviewed again.
     // The same read checks for a maintainer's changes-requested review, whatever merge command runs next.

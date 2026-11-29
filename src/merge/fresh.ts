@@ -38,14 +38,23 @@ export function unitOf(path: string, ws: Workspace | null): string {
 
 export type Freshness = { fresh: true } | { fresh: false; why: string };
 
+const cargoManifest = (path: string): boolean => path === "Cargo.lock" || path === "Cargo.toml" || path.endsWith("/Cargo.toml");
+
 /**
  * The rule on the paths the PR changes (`pr`, from the base its CI ran on) and the paths the default branch changed since that base (`main`).
- * A PR that changes a shared build file reaches every unit, so any change of the default branch counts against it.
+ * A PR that changes a shared build file reaches every unit, so any change of the default branch counts against it. The default branch's
+ * dependency versions (Cargo.lock, or the root Cargo.toml when `rootDepsOnly` says only its `[workspace.dependencies]` versions changed)
+ * count only against a PR that changes a Cargo manifest or the lock file itself: every main commit touches the lock, and a PR that leaves
+ * them alone merges onto the new versions as main's own CI tested them.
  */
-export function freshness(pr: readonly string[], main: readonly string[], ws: Workspace | null): Freshness {
+export function freshness(pr: readonly string[], main: readonly string[], ws: Workspace | null, rootDepsOnly = false): Freshness {
   if (!main.length) return { fresh: true };
-  const shared = main.find(sharedBuildFile);
+  const versions = (p: string): boolean => p === "Cargo.lock" || (rootDepsOnly && p === "Cargo.toml");
+  const shared = main.find((p) => sharedBuildFile(p) && !versions(p));
   if (shared) return { fresh: false, why: `the default branch changed ${shared}, which every part of the repo builds with` };
+  const bumped = main.find(versions);
+  const manifest = bumped ? pr.find(cargoManifest) : undefined;
+  if (bumped && manifest) return { fresh: false, why: `the default branch changed the dependency versions in ${bumped}, and the PR changes ${manifest}` };
   const own = pr.find(sharedBuildFile);
   if (own) return { fresh: false, why: `the PR changes ${own}, which every part of the repo builds with, and the default branch moved` };
   const units = new Set(pr.map((p) => unitOf(p, ws)));
@@ -54,7 +63,7 @@ export function freshness(pr: readonly string[], main: readonly string[], ws: Wo
     for (const u of units) for (const d of ws.deps.get(u) ?? []) reach.add(d);
     for (const [crate, deps] of ws.deps) if ([...deps].some((d) => units.has(d))) reach.add(crate);
   }
-  const hit = main.find((p) => reach.has(unitOf(p, ws)));
+  const hit = main.find((p) => !versions(p) && reach.has(unitOf(p, ws)));
   if (!hit) return { fresh: true };
   const u = unitOf(hit, ws);
   const where = u === "" ? (ws?.dirs.includes("") ? "the root crate" : "the repo's root files") : units.has(u) ? u : `${u}, which a crate the PR changes depends on or is used by`;
@@ -89,6 +98,31 @@ function workspacePathDeps(toml: string): Map<string, string> {
   const deps = r.ok && isTable(r.data["workspace"]) ? (r.data["workspace"] as TomlTable)["dependencies"] : undefined;
   if (isTable(deps)) for (const [name, v] of Object.entries(deps)) if (isTable(v) && typeof v["path"] === "string") { const p = joinPath("", v["path"]); if (p !== null) out.set(name, p); }
   return out;
+}
+
+/** The root manifest with the versions of its `[workspace.dependencies]` left out, as text to compare; null when it does not parse. */
+function withoutVersions(toml: string): string | null {
+  const r = parseToml(toml);
+  if (!r.ok) return null;
+  const ws = isTable(r.data["workspace"]) ? (r.data["workspace"] as TomlTable) : null;
+  const deps = ws && isTable(ws["dependencies"]) ? (ws["dependencies"] as TomlTable) : null;
+  if (ws && deps) {
+    const kept: TomlTable = {};
+    for (const [name, v] of Object.entries(deps)) {
+      if (typeof v === "string") kept[name] = "";
+      else if (isTable(v)) { const { version: _v, ...rest } = v; kept[name] = rest; }
+      else kept[name] = v;
+    }
+    r.data["workspace"] = { ...ws, dependencies: kept };
+  }
+  return JSON.stringify(r.data);
+}
+
+/** The root Cargo.toml differs between two commits only in the versions of its `[workspace.dependencies]`. */
+async function rootVersionsOnly(git: Git, from: string, to: string): Promise<boolean> {
+  const read = (sha: string) => git.must(["cat-file", "blob", `${sha}:Cargo.toml`]).then(withoutVersions, () => null);
+  const [a, b] = await Promise.all([read(from), read(to)]);
+  return a !== null && a === b;
 }
 
 /** Most manifests read for one workspace: past it the crates beyond are left out, and their paths fall to their top-level directory. */
@@ -146,7 +180,8 @@ export async function freshnessAt(git: Git, head: string, mainTip: string): Prom
   const [atMain, atHead] = await Promise.all([workspaceAt(git, mainTip), workspaceAt(git, head)]);
   // A crate the PR adds, or one the default branch added, is a unit on either side.
   const ws = atMain || atHead ? { dirs: [...new Set([...(atMain?.dirs ?? []), ...(atHead?.dirs ?? [])])], deps: new Map([...(atHead?.deps ?? []), ...(atMain?.deps ?? [])]) } : null;
-  return freshness(pr, main, ws);
+  const depsOnly = main.includes("Cargo.toml") && await rootVersionsOnly(git, base, mainTip);
+  return freshness(pr, main, ws, depsOnly);
 }
 
 /**

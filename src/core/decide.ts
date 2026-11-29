@@ -461,11 +461,12 @@ const aloneWhy = (f: PrFacts): string | null =>
  * GitHub reports the PR behind a default branch that requires up-to-date branches (or the merge step was refused for it), or the merge step
  * found its CI ran on a default branch that changed since in what the PR touches (src/merge/fresh.ts), its CI is green, and the conflict
  * step merges the base into it: the branch may be pushed to (in a repo that is Off, only for work a person started), and the default branch did not outrun BASE_UPDATES_BEFORE_BATCH
- * updates of it in a row. A PR that merges only on its own has no batch to go to, so its branch is updated however often the default branch outruns it.
+ * updates of it in a row. A PR that merges only on its own and is behind has no batch to go to and GitHub refuses it until it is up to date, so its
+ * branch is updated however often the default branch outruns it; one that is only stale stops after the cap and merges on its green CI (staleAccepted).
  * Verify and the merge wait for the updated head.
  */
 export const baseUpdateDue = (f: PrFacts): boolean =>
-  (f.behind || f.staleCi) && f.mergeable === "MERGEABLE" && ciAllows(f.ci) && (f.baseUpdates < BASE_UPDATES_BEFORE_BATCH || aloneWhy(f) !== null) && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
+  (f.behind || f.staleCi) && f.mergeable === "MERGEABLE" && ciAllows(f.ci) && (f.baseUpdates < BASE_UPDATES_BEFORE_BATCH || (f.behind && aloneWhy(f) !== null)) && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
   && !f.draft && fixAllowed(f) && conflictWanted(f) && pushAllowed(f, "conflict");
 
 /** A PR found behind (or with stale CI) that no update of ours brings up to date in time (or at all): it merges through an integration batch, built on the default branch. */
@@ -841,7 +842,7 @@ export function lineHolds(prs: readonly { facts: PrFacts; plan: Plan }[], pass: 
     const backoff = (p: { facts: PrFacts }) => !!pass.laneBackoff?.has(ref(p.facts));
     const due = list.filter((p) => lined(p) && !backoff(p));
     if (!due.length) continue;
-    // CI on the updated branch: running, or not yet reported at the new head. One that has not reported past the repo's bound waits
+    // CI on the updated branch: running, or not yet reported at the new head. One that has not finished past the repo's bound waits
     // under its own code (ci-unreported) and holds the line no longer.
     const ciOnUpdate = (p: { facts: PrFacts; plan: Plan }) => p.plan.state === "waiting-ci" && p.plan.waitCode === "ci" && (p.facts.ci === "pending" || p.facts.ci === "unknown");
     const inFlight = list.filter((p) => !updating(p.plan) && !direct(p.plan) && p.facts.baseUpdates > 0 && !p.facts.behind && !p.facts.inActiveBatch
@@ -1143,9 +1144,9 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold,
     if (baseUpdateDue(f)) return system("base-update", `the update of its branch from the default branch, ${updateWhy(f)}`);
     const alone = behindAloneWait(f);
     if (alone) return alone;
-    // Past the repo's bound with nothing reported, the PR leaves the update line (lineHolds reads only code "ci") and waits on GitHub alone.
+    // Past the repo's bound with CI not reported or not finished, the PR leaves the update line (lineHolds reads only code "ci") and waits on GitHub alone.
     if (st === "waiting-ci" && f.ciUnreported?.head === f.head) {
-      return system("ci-unreported", `CI has not reported on ${f.ciUnreported.head.slice(0, 7)}, its branch updated from the default branch at ${f.ciUnreported.since.slice(11, 16)} UTC`);
+      return system("ci-unreported", `CI has not ${f.ci === "pending" ? "finished" : "reported"} on ${f.ciUnreported.head.slice(0, 7)}, its branch updated from the default branch at ${f.ciUnreported.since.slice(11, 16)} UTC`);
     }
     if (st === "waiting-ci" && f.baseUpdates > 0 && f.mergeable === "MERGEABLE") return system("ci", "CI on its branch, updated from the default branch");
     if ((st === "in-batch" || st === "batch-checking") && (f.behind || f.staleCi)) {

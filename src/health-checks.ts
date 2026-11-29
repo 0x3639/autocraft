@@ -63,7 +63,7 @@ export type Check = {
   /** The repo a check is about; viewers who cannot see the repo do not see the check. */
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
-  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows";
+  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "freshness";
   /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
   /** Set on a warning an operator clears by acknowledging it (other than deadline stops). */
@@ -530,7 +530,39 @@ async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Chec
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck];
+/** Reads a repo needs in the window before the freshness check judges it. */
+const FRESHNESS_MIN_READS = 3;
+
+/**
+ * A repo where the merge step could not read, on most of its direct merges over the last day, whether a PR's CI still holds on the default
+ * branch (src/merge/fresh.ts): those PRs merge on their CI as it is, so the rule is not working there.
+ */
+async function freshnessCheck({ f }: CheckCtx): Promise<Check[]> {
+  const byRepo = new Map<string, { reads: number; unknown: number; since: string | null; why: string | null }>();
+  for (const r of f.freshness) {
+    const repo = r.target?.slice(0, r.target.lastIndexOf("#"));
+    if (!repo) continue;
+    let d: { result?: unknown; reason?: unknown } = {};
+    try { d = JSON.parse(r.details ?? "{}") as typeof d; } catch { /* a row that does not parse counts as a read */ }
+    const e = byRepo.get(repo) ?? { reads: 0, unknown: 0, since: null, why: null };
+    e.reads++;
+    if (d.result === "unknown") {
+      e.unknown++;
+      if (e.since === null || r.at < e.since) e.since = r.at;
+      if (typeof d.reason === "string") e.why = d.reason;
+    }
+    byRepo.set(repo, e);
+  }
+  const bad = [...byRepo].filter(([, e]) => e.reads >= FRESHNESS_MIN_READS && e.unknown * 2 > e.reads);
+  if (!bad.length) return [ok("freshness", "/pipeline", { group: "freshness" })];
+  return bad.map(([repo, e]) => ({
+    id: `freshness:${repo}`, state: "warn", group: "freshness", repo, since: e.since, count: e.unknown, to: "/pipeline",
+    text: `${slugOf(repo)}: on ${e.unknown} of ${e.reads} merges in the last day AutoCraft could not read whether the PR's CI still held on the default branch, and merged on its CI as it was${e.why ? ` (${clip(e.why, 160)})` : ""}`,
+    brief: "A repo's merges cannot check that their CI is current",
+  }) satisfies Check);
+}
+
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, workflowChecks, stallCheck, stepStalledChecks, livenessCheck, itemStatusCheck, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

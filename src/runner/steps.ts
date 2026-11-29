@@ -346,7 +346,7 @@ export const STEPS: StepDef[] = [
       const b = await runBatches(ctx.db, { repo, fallbackOnly: true, limit: Math.max(0, limit - direct), onMerged: (n) => ctx.handled(direct + n), by: byOfJob(ctx.job.requestedBy), dayLeft: async (landed) => await dayLeft(direct + landed) }, ctx.log);
       ctx.usageRun(b.runId);
       ctx.acted(b.started.length + b.published.length + b.split.length + b.superseded.length + b.failed.length + b.merged.length + direct);
-      return `${repo}: ${direct} merged directly${singly?.refused.length ? ` (${singly.refused.length} refused)` : ""}, ${b.merged.length} merged in batches (${b.started.length} started, ${b.published.length} opened, ${b.split.length} split)`;
+      return `${repo}: ${direct} merged directly${singly?.refused.length ? ` (${singly.refused.length} refused)` : ""}${singly?.freshnessUnknown.length ? `, ${singly.freshnessUnknown.length} on CI whose freshness could not be read` : ""}, ${b.merged.length} merged in batches (${b.started.length} started, ${b.published.length} opened, ${b.split.length} split)`;
     },
   },
   {

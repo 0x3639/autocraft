@@ -41,6 +41,16 @@ export class BatchGit extends Git {
     return r.code === 0 && await have();
   }
 
+  /** The tree of commit `sha`. */
+  async treeOf(sha: string): Promise<string> {
+    return (await this.must(["rev-parse", `${sha}^{tree}`])).trim();
+  }
+
+  /** Whether tree `sha` is in the cache. */
+  async hasTree(sha: string): Promise<boolean> {
+    return (await this.git(["cat-file", "-e", `${sha}^{tree}`])).code === 0;
+  }
+
   /** A merge commit with the given parents. */
   async mergeCommit(tree: string, parents: string[], message: string, who: { name: string; email: string }): Promise<string> {
     const env = { GIT_AUTHOR_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email };

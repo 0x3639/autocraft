@@ -1628,7 +1628,9 @@ CREATE TABLE IF NOT EXISTS overlap_tries (
   head TEXT NOT NULL,                 -- the PR head the batch merged
   failures INTEGER NOT NULL DEFAULT 0,
   reason TEXT,                        -- why the last try failed (public-safe, one line)
-  changed INTEGER NOT NULL DEFAULT 0, -- lines of the PR's own diff the last combination that worked changed: its merge is reviewed after it lands
+  changed INTEGER NOT NULL DEFAULT 0, -- lines of the PR's own diff the last combination that worked changed (or, for a PR before it in the batch, lines of this PR's diff it changed): its merge is reviewed after it lands
+  onto_tree TEXT,                     -- the tree the last combination that worked merged the head onto; NULL when none worked
+  tree TEXT,                          -- that combination's resolved tree: a rebuild onto the same tree reuses it without a new fix session
   at TEXT NOT NULL,
   PRIMARY KEY (repo, number, head)
 );

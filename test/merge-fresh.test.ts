@@ -1,5 +1,5 @@
 // A PR's green CI holds for a direct merge only while the default branch has not changed what the PR touches since the base the CI ran on:
-// its crates and their direct workspace neighbours, or the shared build files.
+// its crates and their direct workspace neighbours, or the shared build files (dependency versions only for PRs that change a manifest).
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -19,7 +19,7 @@ test("CI is stale when the default branch changed the PR's crate, a crate it dep
   mkdirSync(work);
   sh(work, "init", "-q", "-b", "main");
   write(work, {
-    "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\ncore = { path = "crates/core" }\n',
+    "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\ncore = { path = "crates/core" }\nserde = "1.0"\n',
     "crates/core/Cargo.toml": '[package]\nname = "core"\n', "crates/core/src/lib.rs": "",
     "crates/pdf/Cargo.toml": '[package]\nname = "pdf"\n[dependencies]\ncore = { workspace = true }\n', "crates/pdf/src/lib.rs": "",
     "crates/font/Cargo.toml": '[package]\nname = "font"\n', "crates/font/src/lib.rs": "",
@@ -43,6 +43,9 @@ test("CI is stale when the default branch changed the PR's crate, a crate it dep
   const mainCore = commit(base, { "crates/core/src/lib.rs": "// main\n" });
   const mainToolchain = commit(base, { "rust-toolchain.toml": "[toolchain]\n" });
   const mainDocs = commit(base, { "docs/guide.md": "more\n" });
+  const mainLock = commit(base, { "Cargo.lock": "# main\n" });
+  const mainVersions = commit(base, { "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\ncore = { path = "crates/core" }\nserde = "1.1"\n', "Cargo.lock": "# main\n" });
+  const manifestPr = commit(base, { "crates/pdf/Cargo.toml": '[package]\nname = "pdf"\n[dependencies]\ncore = { workspace = true }\nserde = { workspace = true }\n' });
   // A head that already holds the default branch's tip ran on it.
   const updatedPr = commit(mainCore, { "crates/pdf/src/lib.rs": "// pr\n" });
   sh(root, "clone", "-q", "--bare", work, join(root, "app"));
@@ -58,4 +61,7 @@ test("CI is stale when the default branch changed the PR's crate, a crate it dep
   assert.equal(await fresh(fontPr, mainToolchain), false, "a shared build file");
   assert.equal(await fresh(lockPr, mainFont), false, "a PR that changes a shared build file, on a default branch that moved");
   assert.equal(await fresh(updatedPr, mainCore), true, "a head updated from the default branch");
+  assert.equal(await fresh(pdfPr, mainLock), true, "dependency versions, for a PR that changes no manifest");
+  assert.equal(await fresh(pdfPr, mainVersions), true, "workspace dependency versions in the root manifest");
+  assert.equal(await fresh(manifestPr, mainVersions), false, "dependency versions, for a PR that changes a manifest");
 });

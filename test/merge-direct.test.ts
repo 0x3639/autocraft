@@ -161,6 +161,12 @@ test("a PR the default branch keeps outrunning goes to a batch; one that may onl
   // author instead of being refused as behind again and again.
   const alone = behind(BASE_UPDATES_BEFORE_BATCH, { mainFix: true });
   assert.ok(kinds(alone).includes("conflict:update"));
+  // One only refused for stale CI (GitHub does not require up-to-date branches) stops being updated at the cap and merges on its green CI.
+  const staleRefused = { ...refused, reason: STALE_CI_REFUSAL };
+  const staleAlone = (baseUpdates: number) => prFacts({ handOver: true, staleCi: true, baseUpdates, lastMerge: staleRefused, conflict, mainFix: true });
+  assert.ok(kinds(staleAlone(BASE_UPDATES_BEFORE_BATCH - 1)).includes("conflict:update"));
+  assert.ok(!kinds(staleAlone(BASE_UPDATES_BEFORE_BATCH)).includes("conflict:update"));
+  assert.ok(kinds(staleAlone(BASE_UPDATES_BEFORE_BATCH)).includes("merge:direct"));
   const fork = decidePr(behind(0, { mainFix: true, pushable: false, conflict: { ...conflict, bucket: "held" } }));
   assert.ok(!fork.actions.some((a) => a.kind === "merge" || a.kind === "conflict"));
   assert.equal(fork.waitKind, "contributor", "maintainers cannot push to it either");
