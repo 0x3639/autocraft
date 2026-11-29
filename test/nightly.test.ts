@@ -5,7 +5,6 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setFeature } from "../src/build/features.ts";
-import { LANES } from "../src/runner/autopilot.ts";
 import { nightlyDue, nightlyRepos, openNightlyIssue, runNightly, setSelection, recentRuns, benchSeries, parseBench, pruneBench, type NightlyDeps } from "../src/nightly/index.ts";
 import { IssueError } from "../src/github/write.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -56,18 +55,17 @@ const resultState = async (db: Db, check: string, run?: number): Promise<string 
 const count = async (db: Db, table: "nightly_runs" | "nightly_results" | "build_tasks" | "nightly_bench" | "decisions"): Promise<number> =>
   (await db.get(db.k.selectFrom(table).select((eb) => eb.fn.countAll<number>().as("n"))))!.n;
 
-test("off by default: no lane output, no rows, no tasks; on for repo a only: a's selected checks queue at priority -20, once a day", async () => {
+test("off by default: no repo due, no rows, no tasks; on for repo a only: a's selected checks queue at priority -20, once a day", async () => {
   const { db, f } = await setup(["a", "b"]);
   for (const r of ["a", "b"]) { await setSelection(db, r, "audit", true); await setSelection(db, r, "wasm", true); }
-  const lane = LANES.find((l) => l.name === "nightly")!;
-  const detect = async () => await lane.detect(db, { run: null, tracked: ["a", "b"], notes: {} } as never);
-  assert.deepEqual(await detect(), []);
+  const due = async () => await nightlyRepos(db, ["a", "b"]);
+  assert.deepEqual(await due(), []);
   const off = await runNightly(db, { repo: "a" }, quiet, f.deps);
   assert.ok(off.note);
   assert.equal(await count(db, "nightly_runs") + await count(db, "nightly_results") + await count(db, "build_tasks"), 0);
 
   await setFeature(db, "nightly", true, "op", "a");
-  assert.deepEqual(await detect(), [{ step: "nightly", params: { repo: "a" } }]);
+  assert.deepEqual(await due(), ["a"]);
   await runNightly(db, { repo: "a" }, quiet, f.deps);
   const tasks = await db.all(db.k.selectFrom("build_tasks").select(["repo", "step", "priority", "requires", "warm_key"]).orderBy("id"));
   assert.deepEqual(tasks.map((t) => [t.repo, t.step, t.priority, t.warm_key, JSON.parse(t.requires).toolchains[0]]), [["a", "nightly", -20, null, "rust-audit"], ["a", "nightly", -20, null, "rust-cross"]]);

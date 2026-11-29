@@ -22,6 +22,7 @@ import { ackDeadlines, addAudit, freshConfig, loadLiveConfig, loadStageLimits, r
 import { enqueueJobs, loadDeadlineStops, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
+import { refreshOutsideHolds } from "../outside.ts";
 import type { Db } from "../db/index.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
@@ -84,6 +85,14 @@ const reposFor = (db: Db, ctx: PlanCtx, what: ScopeFor): Promise<string[]> => {
 
 export async function planCtx(db: Db): Promise<PlanCtx> {
   const ctx: PlanCtx = { tracked: [], scopes: new Map(), wake: [], notes: {} };
+  // The outside-author holds first: the lanes' scope condition reads them (src/data/control/started.ts), and their refresh trips
+  // the outside-surge breaker the item core reads as a pause.
+  try {
+    const outside = await refreshOutsideHolds(db, Date.now());
+    if (outside.wakeAt !== null) ctx.wake.push(outside.wakeAt);
+  } catch (e) {
+    console.error(`autopilot: outside-author holds: ${(e as Error).message}`);
+  }
   ctx.tracked = await reposFor(db, ctx, "work");
   return ctx;
 }

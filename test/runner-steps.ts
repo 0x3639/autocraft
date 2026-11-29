@@ -158,9 +158,9 @@ export const steps: StepDef[] = [
     run: async (ctx) => {
       const { allocation } = await import("../src/agents/call.ts");
       const { askClaude } = await import("../src/classify/run.ts");
-      const { SAMPLE_FIXUP_PRS } = await import("../src/prompts/samples.ts");
+      const { SAMPLE_COMPARE_PRS } = await import("../src/prompts/samples.ts");
       allocation.pollMs = 50;
-      const r = await askClaude("fixup.patch", "opus", SAMPLE_FIXUP_PRS, ctx.db);
+      const r = await askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, ctx.db);
       return `reply: ${r?.text ?? "none"}`;
     },
   },
