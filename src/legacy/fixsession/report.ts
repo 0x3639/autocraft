@@ -1,10 +1,11 @@
 // The report a fix session's turn ends with, and the limits of a fix session's calls. No Node imports: the prompts
 // module, which the web mockup imports, reads the limits.
 import { wholeReplyJson } from "../../core/reply-json.ts";
-import { REPORT_LIST_MAX, REPORT_TEXT_MAX } from "../../implement/session-input.ts";
 import { FIX_SUMMARY_MAX, FIX_TITLE_MAX } from "../../security/rules.ts";
 
-export { REPORT_LIST_MAX, REPORT_TEXT_MAX };
+/** Characters of one text field of a report, and entries of one list of it. */
+export const REPORT_TEXT_MAX = 4000;
+export const REPORT_LIST_MAX = 100;
 
 /** A first or fresh turn's limits; a follow-up turn (checks, lint, undo, report) has FIX_FOLLOW_UP_CALL's. */
 export const FIX_SESSION_CALL = { timeoutSeconds: 90 * 60, maxTurns: 400 } as const;

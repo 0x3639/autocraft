@@ -3,7 +3,7 @@
 // data; no Node imports, since the prompts module renders a first turn with them.
 import { DIFF_CAP } from "../fixup/patch.ts";
 import { QUIET } from "../../security/prompts.ts";
-import type { SessionFinding } from "../../implement/session-input.ts";
+import type { SessionFinding } from "../../task/checks.ts";
 
 /** The steps a PR's fix session runs, `maintainer` being a maintainer's `fix <instructions>`, and a red default branch's fix (main-fix). */
 export type FixStep = "fixup" | "maintainer" | "cifix" | "conflict" | "main-fix";

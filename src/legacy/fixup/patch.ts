@@ -1,7 +1,7 @@
 // Validation of the unified diff a model returns for the fix-up step. Pure text
 // checks; whether it applies is decided by `git apply --check` in index.ts.
 
-import { cleanReason } from "../../act/templates.ts";
+import { cleanReason } from "./reason.ts";
 import { QUOTE_WORDS } from "../../replylint.ts";
 import type { ShownFile } from "./excerpt.ts";
 import { wholeReplyJson } from "../../core/reply-json.ts";
