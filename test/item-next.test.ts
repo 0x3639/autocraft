@@ -292,6 +292,22 @@ describe("next() on a pull request", () => {
     assert.equal(decide(at(c1)).type, "merge");
   });
 
+  test("a mirror read after our push that still shows the head under it is the author's move: a delta review, and commands run", () => {
+    const [h, a] = ["c000000", "c111111"];
+    const fix = task("fix", { id: 51, state: "done", outcome: "pushed", headAtStart: h, pushedHead: a, endedAt: "2026-11-29T09:30:00.000Z" });
+    const r = approved({ acceptedHead: a });
+    const edges = [{ from: h, to: a, landedAt: "2026-11-29T09:29:00.000Z" }];
+    const at = (readAt: string, over: Partial<ItemRow> = {}) => pr({ row: { ...r, ...over }, review: reviewFacts({ ...r, ...over }, h, [fix], edges, readAt), github: { ...pr().github, head: h } });
+
+    const before = decide(at("2026-11-29T09:28:00.000Z"));
+    assert.ok(before.type === "wait" && before.wait.kind === "github" && before.wait.detail.what === "mirror", "a read from before the push proves nothing");
+    const undone = decide(at("2026-11-29T09:31:00.000Z"));
+    assert.ok(undone.type === "start-task" && undone.task.kind === "review" && undone.task.scope === "delta" && undone.task.trigger.from === a);
+    assert.match(undone.why, /removed AutoCraft's push/);
+    const asked = decide(at("2026-11-29T09:31:00.000Z", { requests: [{ item: r.item, kind: "fix", scope: null, pushes: true, instruction: "tidy", trigger: {}, requestedBy: MIRA, headAtStart: h }] }));
+    assert.ok(asked.type === "start-task" && asked.task.kind === "fix", "a person's command is no longer held by the mirror wait");
+  });
+
   test("goal merge asks for the base before any model call, and a full pod pool is a pod wait", () => {
     const base = decide(pr({ row: approved(), github: { ...pr().github, base: "staging-base" } }));
     assert.ok(base.type === "ask" && base.ask.kind === "cannot" && base.ask.cause.kind === "cannot" && base.ask.cause.rule === "base-not-default");

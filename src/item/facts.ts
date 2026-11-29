@@ -11,7 +11,7 @@ import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, ty
 import type { EffectRow } from "../effects/contract.ts";
 import { effectsOf, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveSessions, liveTasksMany, tasksOf, triesAt } from "../data/task/index.ts";
-import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItems, loadLatestMainHeads, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
+import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
 import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissionDenials, loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
@@ -146,8 +146,14 @@ export async function fetchFreshness(wants: readonly FreshWant[], tried: readonl
 
 // ---- pure: accepted heads ---------------------------------------------------------------------------------------------------
 
-/** A push AutoCraft made: the head it was made on and its commit. */
-export type OwnEdge = { from: string; to: string };
+/** A push AutoCraft made: the head it was made on, its commit and, when known, when it was done on GitHub. */
+export type OwnEdge = { from: string; to: string; landedAt?: string | null };
+
+/** `ReviewFacts.ownPushUndone` as requested in contract-requests.md (track sf-b fix), until the contract carries it. */
+export type ReviewFactsUndone = {
+  /** Our push someone removed: the mirror read the PR after our push of the accepted head and its head is still under it. That push. */
+  ownPushUndone?: string | null;
+};
 
 /**
  * Whether `head` is `base` or is reached from it through AutoCraft's own pushes alone (I8). A head whose chain passes a
@@ -164,23 +170,55 @@ export function reachedByOwn(edges: readonly OwnEdge[], base: string | null, hea
 }
 
 /**
- * Our push the mirror has not seen yet: the accepted head is reached from the mirror's head by our own pushes alone. The
- * reducer moves the accepted head to the pushed commit when the push ends, before the mirror's next sync.
+ * The mirror's head lies under the accepted head through our own pushes alone. The reducer moves the accepted head to the
+ * pushed commit when the push ends, so until the mirror reads the PR again its head is the one we pushed on.
  */
-export function aheadOfMirror(edges: readonly OwnEdge[], accepted: string | null, head: string): boolean {
+function underAccepted(edges: readonly OwnEdge[], accepted: string | null, head: string): accepted is string {
   return accepted !== null && accepted !== head && reachedByOwn(edges, head, accepted);
 }
 
-/** Whether `head` is accepted (I8): reached from the accepted head by our own pushes, or under it by our own pushes alone. */
-export function acceptedBy(edges: readonly OwnEdge[], accepted: string | null, head: string): boolean {
-  return reachedByOwn(edges, accepted, head) || aheadOfMirror(edges, accepted, head);
+/** Whether the mirror's last read of the item (`readAt`, when the read started) began after our push of `accepted` was done. */
+function readSincePush(edges: readonly OwnEdge[], accepted: string, readAt: string | null | undefined): boolean {
+  if (!readAt) return false;
+  const landed = edges.filter((e) => e.to === accepted && e.landedAt).map((e) => Date.parse(e.landedAt!));
+  // A push with no recorded end was done before the accepted head moved to it, so any read proves the mirror's head.
+  return !landed.length || Date.parse(readAt) > Math.min(...landed);
+}
+
+/**
+ * Our push the mirror has not seen yet: the mirror's head is under the accepted head by our own pushes alone, and the
+ * mirror has not read the PR since that push was done.
+ */
+export function aheadOfMirror(edges: readonly OwnEdge[], accepted: string | null, head: string, readAt?: string | null): boolean {
+  return underAccepted(edges, accepted, head) && !readSincePush(edges, accepted, readAt);
+}
+
+/**
+ * Our push someone removed: the mirror read the PR after our push of the accepted head was done and still shows a head under
+ * it (an author force-pushing their older branch). That head is someone else's move: check 8 reviews it. The accepted head.
+ */
+export function ownPushUndone(edges: readonly OwnEdge[], accepted: string | null, head: string, readAt?: string | null): string | null {
+  return underAccepted(edges, accepted, head) && readSincePush(edges, accepted, readAt) ? accepted : null;
+}
+
+/**
+ * Whether `head` is accepted (I8): reached from the accepted head by our own pushes, or under it by our own pushes alone while
+ * the mirror has not read the PR since that push (`readAt`: the start of the mirror's last read of the item).
+ */
+export function acceptedBy(edges: readonly OwnEdge[], accepted: string | null, head: string, readAt?: string | null): boolean {
+  return reachedByOwn(edges, accepted, head) || aheadOfMirror(edges, accepted, head, readAt);
 }
 
 /** Own pushes from both records: own_pushes rows (any source; written before every push, kept for rollback) and v2 tasks that pushed. */
-export function ownEdges(made: readonly { from: string; to: string }[], tasks: readonly Task[]): OwnEdge[] {
+export function ownEdges(made: readonly { from: string; to: string; landedAt?: string | null }[], tasks: readonly Task[]): OwnEdge[] {
   const out = new Map<string, OwnEdge>();
-  for (const m of made) out.set(`${m.from} ${m.to}`, { from: m.from, to: m.to });
-  for (const t of tasks) if (t.outcome === "pushed" && t.headAtStart && t.pushedHead) out.set(`${t.headAtStart} ${t.pushedHead}`, { from: t.headAtStart, to: t.pushedHead });
+  const add = (from: string, to: string, landedAt: string | null) => {
+    const key = `${from} ${to}`, known = out.get(key)?.landedAt ?? null;
+    // The earliest recorded end: the row's landing comes before the end of the task that pushed.
+    out.set(key, { from, to, landedAt: known === null || (landedAt !== null && Date.parse(landedAt) < Date.parse(known)) ? landedAt ?? known : known });
+  };
+  for (const m of made) add(m.from, m.to, m.landedAt ?? null);
+  for (const t of tasks) if (t.outcome === "pushed" && t.headAtStart && t.pushedHead) add(t.headAtStart, t.pushedHead, t.endedAt ?? null);
   return [...out.values()];
 }
 
@@ -256,17 +294,19 @@ const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done"
  * our own pushes or author commits a delta review accepted (else check 8 comes first). `finalCovered`: a final, full or
  * accepted delta review at a head the current head is reached from by our own pushes alone: our fix-up after it owes no
  * new review (owner, 11-26). `reviewDone`: goal review, a full review done since the goal started gave its recommendation.
- * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (check 8 waits for the mirror).
+ * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (next() waits for the mirror). `readAt` is the start
+ * of the mirror's last read of the item: once it is after our push and the head is still under it, someone removed the push.
  */
-export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts {
+export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], readAt?: string | null): ReviewFacts & ReviewFactsUndone {
   const since = row.started?.at ?? null;
   const reviews = tasks.filter((t) => readCode(t) && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
   const full = reviews.filter((t) => t.scope === "full");
   const covers = (t: Task) => t.headAtStart !== null && reachedByOwn(edges, t.headAtStart, head);
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
   return {
-    headAccepted: acceptedBy(edges, row.acceptedHead, head),
-    aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head),
+    headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
+    aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
+    ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
     fullCovered: full.length > 0,
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
@@ -597,7 +637,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner snapshot reads no started work:
   // v2 routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, tokens, snapshot, envs, merged, own] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, tokens, snapshot, envs, merged, own, reads] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys), loadFailedBatches(db, prKeys),
     loadPermissions(db, permPairs), loadUserTokenStatus(db, [...new Set(permPairs.map((p) => p.login))]),
@@ -608,6 +648,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       const [question, tasks, effects] = await Promise.all([openQuestion(db, k), tasksOf(db, k, { limit: 500 }), effectsOf(db, k)]);
       return { k, question, tasks, effects };
     })),
+    loadItemReads(db, prKeys),
   ]));
 
   // Wave 3: comments by each item's author (one read per author), the batches and the car below, a red-main PR's targets, tries.
@@ -717,7 +758,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const fails = mainFails.get(key);
     const redMain = isRedMain ? (fails?.state === "read" ? failuresOf(fails.keys) : []) : null;
     const fork = forkRuns(approval, head);
-    const accepted = acceptedBy(edges, row.acceptedHead, head);
+    const readAt = reads.get(key) ?? null;
+    const accepted = acceptedBy(edges, row.acceptedHead, head, readAt);
     // Check 14 reads it only for fork runs awaiting approval at an accepted head; elsewhere it is not read from git.
     const touchesWorkflows = !accepted || !fork.awaiting ? !accepted && (files.get(key) ?? []).some((f) => f.path.startsWith(".github/"))
       : await workflowsSinceSeen(deps.ownDiffs, { row, head, baseRef: it.base_ref ?? defaultBranch, edges, tasks });
@@ -765,7 +807,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       },
       redMain,
       ci,
-      review: reviewFacts(row, head, tasks, edges),
+      review: reviewFacts(row, head, tasks, edges, readAt),
       merge,
     };
     out.set(key, facts);
@@ -814,8 +856,8 @@ export async function workflowsSinceSeen(read: OwnDiffReader, o: { row: ItemRow;
 export async function headAccepted(db: Db, row: ItemRow, head: string): Promise<boolean> {
   if (row.acceptedHead === null) return false;
   if (row.acceptedHead === head) return true;
-  const [made, tasks] = await db.together(() => Promise.all([loadMadePushes(db, [row.item]), tasksOf(db, row.item, { limit: 500 })]));
-  return acceptedBy(ownEdges(made.get(keyOf(row.item)) ?? [], tasks), row.acceptedHead, head);
+  const [made, tasks, reads] = await db.together(() => Promise.all([loadMadePushes(db, [row.item]), tasksOf(db, row.item, { limit: 500 }), loadItemReads(db, [row.item])]));
+  return acceptedBy(ownEdges(made.get(keyOf(row.item)) ?? [], tasks), row.acceptedHead, head, reads.get(keyOf(row.item)) ?? null);
 }
 
 /**
