@@ -12,7 +12,7 @@ import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { shownMap, withShown } from "./shown.ts";
 import { canSeeInternals } from "./staff.ts";
-import { stepTitle } from "./trace.ts";
+import { stepTitle } from "./step-title.ts";
 import { hiddenRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
 import { loadCostSamples } from "../../data/inference/index.ts";

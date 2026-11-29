@@ -19,7 +19,7 @@ import { loadSteps } from "../../runner/steps.ts";
 import type { Req } from "../types.ts";
 import { pipelineSwitch, type PipelineSwitch } from "./limits.ts";
 import { canSeeInternals } from "./staff.ts";
-import { stepTitle } from "./trace.ts";
+import { stepTitle } from "./step-title.ts";
 import { hiddenRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
 

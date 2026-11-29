@@ -4,8 +4,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import type { AccessOverview, CostReport, Item, MainCi, MaintainHome, MaintainItems, PipelineState, Progress, PromptsReport, QueuePage, User } from "../web/src/api/types.ts";
-import type { ItemPageData } from "../src/dash/api/item-page.ts";
+import type { AccessOverview, CostReport, MainCi, PipelineState, Progress, PromptsReport, User } from "../web/src/api/types.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { startServer } from "../src/dash/server/index.ts";
@@ -36,10 +35,6 @@ async function get(path: string): Promise<{ status: number; json: unknown }> {
 const OBJECTS: [string, string[]][] = [
   ["/api/me", keys<User>()("login", "role", "writeRepos")],
   ["/api/progress", keys<Progress>()("funnel", "repos", "mainCi")],
-  ["/api/items/app/1", keys<Item>()("repo", "number", "title", "state", "author", "additions", "deletions", "ci", "mergeable", "classifications", "reviews", "premerge", "stages", "queue")],
-  ["/api/items/app/1/page", keys<ItemPageData>()("repo", "number", "kind", "state", "draft", "title", "author", "stamp", "header", "status", "costUsd", "reviews", "timeline", "github")],
-  ["/api/maintain/items", keys<MaintainItems>()("rows")],
-  ["/api/queue/page", keys<QueuePage>()("tab", "repos", "counts", "rows", "mergeRows", "batches", "total", "next")],
   ["/api/pipeline", ["stages", "steps", "runner", "sync", "counts"]],
   ["/api/pipeline/state", keys<PipelineState>()("enabled", "changedBy", "limits")],
   ["/api/pipeline/jobs", ["jobs", "total"]],
@@ -55,7 +50,6 @@ const OBJECTS: [string, string[]][] = [
   ["/api/classifiers", ["runs", "run", "overall", "confusion"]],
   ["/api/build/summary", ["queued", "running", "slots", "free", "online"]],
   ["/api/repos/all", ["name", "tracked", "openPrs", "openIssues", "on", "canSwitch", "mainFixing"]],
-  ["/api/maintain/home", keys<MaintainHome>()("mine", "mineTotal", "recent", "runner", "attention")],
   ["/api/search?q=PR", ["repo", "number", "kind", "title", "state"]],
 ];
 
@@ -98,11 +92,5 @@ describe("dashboard API shapes", () => {
     assert.equal(r.status, 200, String(json.error));
     assert.equal(json.name, "app");
     assert.equal(json.mainFixing?.approved, true);
-  });
-
-  test("an unknown item answers 404 JSON, not a page", async () => {
-    const { status, json } = await get("/api/items/app/999");
-    assert.equal(status, 404);
-    assert.ok((json as { error: string }).error);
   });
 });

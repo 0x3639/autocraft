@@ -66,7 +66,7 @@ test("commands send their tool with their arguments", async () => {
   try {
     const file = join(mkdtempSync(join(tmpdir(), "ac-prompt-")), "review.txt");
     writeFileSync(file, "Look closer.\n⟦locked:output⟧{}⟦/locked⟧");
-    for (const args of [["queue", "--repo", "photocraft"], ["repos"], ["fixups", "--repo", "photocraft"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"]]) {
+    for (const args of [["queue", "--repo", "photocraft"], ["repos"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"]]) {
       const r = await cli(url, args);
       assert.equal(r.code, 0, `${args.join(" ")}: ${r.err}`);
     }
@@ -74,13 +74,12 @@ test("commands send their tool with their arguments", async () => {
     assert.deepEqual(calls, [
       { name: "list_merge_queue", arguments: { repo: "photocraft" } },
       { name: "list_repos", arguments: {} },
-      { name: "list_fixups", arguments: { repo: "photocraft" } },
       { name: "edit_prompt", arguments: { id: "review.opus", body: "Look closer.\n⟦locked:output⟧{}⟦/locked⟧", note: "stricter" } },
     ]);
     // A tool the credential lacks gets one line.
     tools = [...TOOLS];
     assert.equal((await cli(url, ["queue", "nope"])).code, 2);
-    assert.equal(calls.length, 4);
+    assert.equal(calls.length, 3);
   } finally { server.close(); }
 });
 

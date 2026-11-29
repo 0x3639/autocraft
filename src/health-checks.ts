@@ -1,7 +1,7 @@
 // Health checks computed from the database: one list read by the dashboard's warnings menu and by GET /healthz/checks.
 // Every check reads rows the runner, the sync and the build workers already write; none starts work or wakes the planner.
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { stepTitle } from "./dash/api/trace.ts";
+import { stepTitle } from "./dash/api/step-title.ts";
 import { itemPath, itemsListPath } from "../web/src/lib/links.ts";
 import { knownOwner } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";

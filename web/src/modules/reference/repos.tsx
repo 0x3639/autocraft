@@ -38,7 +38,7 @@ function useRepoActions(refetch: () => void) {
   };
   return {
     error, busy,
-    resume: (key: string) => run(`resume:${key}`, () => api.maintain.control({ control: "resume-breaker", key })),
+    resume: (key: string) => run(`resume:${key}`, () => api.pipeline.resumeTrip(key)),
   };
 }
 

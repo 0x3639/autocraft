@@ -23,7 +23,6 @@ import { drainCommands, pruneCommands } from "../github/commands.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
 import { now, pruneJobs, scrub } from "./jobs.ts";
 import { endJob, recoverJobs } from "./lifecycle.ts";
-import { advanceSecurityFixes, autoFixConfirmed, loadSecurityFixWork } from "../security/actions.ts";
 import { advanceScanTests, loadScanTestWork } from "../security/scantest.ts";
 import { OffThread } from "./offthread.ts";
 import { buildDiffFacts } from "../task/review/diff.ts";
@@ -319,13 +318,13 @@ export class Runner {
     const webhooksDue = !this.webhooking && at - this.webhookAt >= WEBHOOK_DRAIN_MS;
     if (webhooksDue) this.webhookAt = at;
     try {
-      const [start, staleTasks, fixes, scanTests, seqs, plan, webhooks] = await db.together(() => Promise.all([
-        this.loadStart(at), loadStaleTasks(db, at), loadSecurityFixWork(db), loadScanTestWork(db), db.seqs(), this.planning ? null : loadPlanDue(db, at),
+      const [start, staleTasks, scanTests, seqs, plan, webhooks] = await db.together(() => Promise.all([
+        this.loadStart(at), loadStaleTasks(db, at), loadScanTestWork(db), db.seqs(), this.planning ? null : loadPlanDue(db, at),
         webhooksDue ? this.webhookWork() : null,
         refreshReadIdentity(db).catch((e: unknown) => this.o.log(`GitHub identity not refreshed: ${(e as Error).message}`)),
       ]));
       this.passed(READS);
-      return { at, wave: { ...start, staleTasks, fixes, scanTests, seqs, plan, webhooks }, webhooksDue, stale: false };
+      return { at, wave: { ...start, staleTasks, scanTests, seqs, plan, webhooks }, webhooksDue, stale: false };
     } catch (e) {
       this.fault(READS, e, "fail");
       return { at, wave: null, webhooksDue, stale: true };
@@ -414,9 +413,6 @@ export class Runner {
         // Detection read the database a moment ago; the switch may have been turned off since.
         if (await isEnabled(this.db)) {
           await applyProposals(this.db, found.proposals, { log: this.o.log, wakeAt: found.wakeAt ?? null, ...(found.status ? { status: found.status } : {}) });
-          // A private fix that a switch-off cancelled is queued again once the pipeline is on.
-          const fixes = await autoFixConfirmed(this.db);
-          if (fixes) this.o.log(`autopilot: started the private fix of ${fixes} confirmed security findings`);
         }
         this.planRetry = null;
         this.passed("autopilot");
@@ -424,20 +420,11 @@ export class Runner {
     }
     // What a part reads while nothing wrote since the wave.
     const wave = (): TickReads["wave"] => (read.stale ? null : read.wave);
-    // A private fix waits for its build without a job; the next job starts when the build tasks end, for operator-started fixes with the pipeline off too.
-    try {
-      const w = wave();
-      const next = await (w ? advanceSecurityFixes(this.db, w.on, w.fixes) : advanceSecurityFixes(this.db, await isEnabled(this.db)));
-      if (next) read.stale = true;
-      if (next) this.o.log(`security: continued the private fix of ${next} findings after their builds`);
-      this.passed("security fixes");
-    } catch (e) { this.fault("security fixes", e); }
     // The build task of a scan test is read here (database only); a finding whose test ended can then start its automatic fix.
     try {
       for (const t of await advanceScanTests(this.db, wave()?.scanTests)) {
         read.stale = true;
         this.o.log(`security: scan test of ${t.repo} finding ${t.number}: ${t.state}`);
-        if (await isEnabled(this.db) && t.state !== "not-shown") await autoFixConfirmed(this.db, t.repo, t.number);
       }
       this.passed("security scan tests");
     } catch (e) { this.fault("security scan tests", e); }

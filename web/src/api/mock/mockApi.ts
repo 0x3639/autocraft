@@ -1,17 +1,13 @@
 import type { Api } from "../client";
-import type { Item, User } from "../types";
+import type { User } from "../types";
 import { setClock } from "../../lib/format";
 import { createAdminMock } from "./adminMock";
 import { createMcpMock } from "./mcpMock";
 import { createAgentsMock } from "./agentsMock";
-import { createTraceMock } from "./traceMock";
 import { createV2Mock } from "./v2Mock";
-import { createChatMock } from "./chatMock";
 import { createHealthMock } from "./healthMock";
 import { createMaintainMock } from "./maintainMock";
 import { createRepoSwitchMock } from "./repoSwitchMock";
-import { createMaintainItemMock } from "./maintainItemMock";
-import { createActivityMock } from "./activityMock";
 import { createItemPagesMock, type ItemPagesApi } from "./itemPagesMock";
 import { authorStatsFor } from "./browseMock";
 import { createBuildMock } from "./buildMock";
@@ -21,14 +17,9 @@ import { createPromptsMock } from "./promptsMock";
 import { semanticHits } from "./similarFixtures";
 import { downloadsReport } from "./downloadsMock";
 import { classifierReport, costReport, disagreementList } from "./insightFixtures";
-import { mockDiscordCount, mockDiscordLinks, settledFor } from "./itemsFixtures";
 import type { DiscordFilingAdded, DiscordSetup } from "../types";
-import { postmergeFor, premergeFor, prWorkFor } from "./verifyFixtures";
-import { nextPageFixture } from "./nextMock";
-import { batchDetailMock } from "./batchMock";
-import { createQueueMock } from "./queueMock";
 import { mainCi } from "./mainCiMock";
-import { MOCK_USERS, mockOwnerOf, NOW, REPOS, SEARCH_POOL, itemFor, progress, type MockRole } from "./fixtures";
+import { MOCK_USERS, mockOwnerOf, NOW, REPOS, SEARCH_POOL, progress, type MockRole } from "./fixtures";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const nowIso = () => new Date(NOW).toISOString();
@@ -127,20 +118,6 @@ export function createMockApi(): Api {
     repos: () => wait(REPOS, 10),
     repoOwners: () => wait(Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), 10),
     authorStats: (login) => wait(authorStatsFor(login)),
-    item: (repo, number) => {
-      const it = itemFor(repo, number);
-      const postmerge = postmergeFor(number, it.kind, mockRole() !== "viewer");
-      const merged = postmerge ? { state: "merged" as const, mergedAt: postmerge.at, mergedBy: "pipeline" } : {};
-      const full: Item = { ...it, ...merged, discord: { count: mockDiscordCount(number), links: mockDiscordLinks(number) }, settled: settledFor(number), ...prWorkFor(number, it.kind), premerge: premergeFor(number, it.kind), postmerge };
-      // As on the server, viewers get states and verdicts without job errors or model text.
-      if (mockRole() !== "viewer") return wait(full);
-      return wait({
-        ...full,
-        fixups: full.fixups.map((f) => ({ ...f, reason: null, files: [] })),
-        verification: full.verification && { ...full.verification, reason: "", summary: null, note: null, tasks: full.verification.tasks.map((t) => ({ ...t, results: [] })) },
-        reviews: full.reviews && { ...full.reviews, opus: full.reviews.opus && { ...full.reviews.opus, reason: "", fixes: [], risks: [] }, final: { ...full.reviews.final, reason: "" } },
-      });
-    },
     discord: {
       setup: () => wait(structuredClone(discord)),
       setChannel(channelId, watched) {
@@ -245,21 +222,14 @@ export function createMockApi(): Api {
     downloads: (range, app) => wait(downloadsReport(range, app), 80),
     ...createPipelineMock(me, changed),
     ...createAgentsMock(),
-    ...createTraceMock(),
     ...createHealthMock(() => MOCK_USERS[mockRole()].role),
-    ...createActivityMock(),
     ...createBuildMock(me, changed),
     ...createWorkspacesMock(me),
-    ...createQueueMock(me, changed),
     ...createMaintainMock(me),
     ...createRepoSwitchMock(me, changed),
-    ...createMaintainItemMock(me, changed),
-    ...createChatMock(me, changed),
     ...createV2Mock(me),
     ...createPromptsMock(me, changed, wait),
-    next: () => wait(nextPageFixture(), 60),
     mention: () => wait({ mention: "autocraftbot" }, 20),
-    batch: (id) => wait(batchDetailMock(id), 60),
     signOut: () => wait(undefined),
     subscribe(fn) {
       listeners.add(fn);
@@ -267,5 +237,5 @@ export function createMockApi(): Api {
     },
     semanticSearch: (q) => wait(semanticHits(q), 90),
   };
-  return { ...api, ...createItemPagesMock(me, api) };
+  return { ...api, ...createItemPagesMock() };
 }

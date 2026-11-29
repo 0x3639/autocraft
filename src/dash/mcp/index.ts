@@ -4,16 +4,17 @@
 // handlers as the token's user, so roles, repo visibility, rate limits and audit rows are the
 // same as on the dashboard: viewers read; operators and maintainers with a command token also
 // send commands, which the act rule (write access on the repo) checks as on GitHub.
-import { COMMAND_TEXT_MAX } from "../../workflow/types.ts";
+import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
 import { itemPath } from "../../../web/src/lib/links.ts";
 import { knownOwner } from "../../owners.ts";
 import { frame } from "../../itemtools/server/tools.ts";
 import * as modelQueue from "../api/model-queue.ts";
 import * as userSettings from "../api/user-settings.ts";
 import { MAX_RESERVE, userReserve } from "../../remote/reserve.ts";
-import { parseItemRef, queuePage } from "../api/queue-page.ts";
+import { parseItemRef } from "../api/item-ref.ts";
+import * as v2Queue from "../api/v2/queue.ts";
+import * as adm from "../api/admin.ts";
 import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
-import { loadMergeQueue } from "../../data/views/merge-queue.ts";
 import { callStatus, claimableCalls } from "../../remote/calls.ts";
 import { listHelpers } from "../../remote/helpers.ts";
 import { isTier, TIERS } from "../../remote/mode.ts";
@@ -24,25 +25,11 @@ import type { Req, User } from "../types.ts";
 import type { Db } from "../../db/index.ts";
 import { t } from "../../i18n/index.ts";
 import { COMMANDS } from "../../commands/vocab.ts";
-import { parse } from "../../commands/parse.ts";
-import { runText } from "../../commands/run-text.ts";
-import { saying } from "../../commands/said.ts";
-import { attributionLines, listText, recommendationLine, stateLine, weightLabel } from "../../workflow/status.ts";
-import { openQuestion } from "../../workflow/asked.ts";
-import { eventsOf } from "../../workflow/store.ts";
-import { legWait, notPostedLine } from "../../workflow/waits.ts";
-import { askedRows, home } from "../api/maintain.ts";
-import type { MaintainRow } from "../../../web/src/api/types.ts";
-import { loadItems } from "../../data/mirror/index.ts";
-import { loadLegPass, loadPrWorkflows } from "../../data/workflow/index.ts";
 import { loadQuiet } from "../../data/security/index.ts";
 import { onRepos } from "../../data/control/index.ts";
-import { runControl } from "../../workflow/apply.ts";
 import { setting, SETTINGS } from "../../data/control/index.ts";
 import { getItemV2, myItemsV2, sendCommandV2 } from "./v2.ts";
 import { loadUserRuns } from "../../data/inference/index.ts";
-import { loadHeldFixups } from "../../data/views/held-fixups.ts";
-import { queuedOfItems } from "../../runner/why-queued.ts";
 import * as promptApi from "../api/prompts.ts";
 import { BODY_MAX_BYTES } from "../../prompts/checks.ts";
 import { BASE_SCOPE, GUIDANCE_PROMPT_ID } from "../../prompts/index.ts";
@@ -61,7 +48,7 @@ export type McpEnv = {
   baseUrl: string | null;
   /** The credential was made to send commands and its login is an operator or maintainer: the command tool is offered and allowed. */
   canAnswer: boolean;
-  /** Spends one of the token's expensive calls (list_repos, list_fixups, list_merge_queue); the number of seconds to wait when it has none left, else 0. */
+  /** Spends one of the token's expensive calls (list_repos, list_merge_queue); the number of seconds to wait when it has none left, else 0. */
   expensive: () => number;
   /** One of the login's Task Runners reports in: the task tools are offered. `canWrite` reads the user's live write permission on a repo. */
   run?: { canWrite: (repo: string) => Promise<boolean> };
@@ -75,7 +62,7 @@ export type ToolResult = { text: string; isError?: boolean; images?: readonly To
 const INSTRUCTIONS = `AutoCraft's MCP Connector. AutoCraft runs a maintainer workflow over every storytold craft app it tracks. You act as the signed-in dashboard user who made this token, with their role.
 
 How to help:
-1. Find work: my_items lists your user's items and the ones waiting for an answer, list_repos gives an overview, list_fixups lists pull requests whose review fixes the pipeline could not apply, list_merge_queue shows the merge queue.
+1. Find work: my_items lists your user's items and the ones waiting for an answer, list_repos gives an overview, list_merge_queue shows the merge queue.
 2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it.
 3. Work it with your user on their machine: check out the code, build, run, compare with the reference app, read the discussion. Explain what you find and let the user decide.
 4. Report back: the result of a fix-up belongs on GitHub (a suggestion or commit on the pull request), made by your user.
@@ -158,20 +145,8 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 export const TOOLS = [
   {
     name: "list_repos",
-    description: "The tracked storytold repositories you can see, each with its switch for automatic work (on: AutoCraft also works the items nobody started; off: only what people start runs there) and its pull requests waiting for a fix-up the pipeline could not make.",
+    description: "The tracked storytold repositories you can see, each with its switch for automatic work (on: AutoCraft also works the items nobody started; off: only what people start runs there).",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
-    annotations: { readOnlyHint: true },
-  },
-  {
-    name: "list_fixups",
-    description: "Open pull requests whose review asks for fixes the pipeline could not apply itself (it cannot push to the branch, the fixes are too large or touch files it may not edit, or its tries are used). Each row has the review's fix list and why the pipeline stopped. Work happens on GitHub: your user can suggest or push the fixes as themselves.",
-    inputSchema: {
-      type: "object", additionalProperties: false,
-      properties: {
-        repo: { type: "string", description: "Only this repository, e.g. photocraft." },
-        limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
-      },
-    },
     annotations: { readOnlyHint: true },
   },
   {
@@ -382,12 +357,9 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   spend(env);
   const user = await env.user(false);
   const repos = await visibleTo(env.db, user);
-  const held = await loadHeldFixups(env.db, { repos, repo: null, limit: 10_000, light: true });
-  const counts = new Map<string, number>();
-  for (const h of held) counts.set(h.repo, (counts.get(h.repo) ?? 0) + 1);
   const on = await onRepos(env.db, repos);
-  const rows = repos.map((repo) => ({ repo, on: on.has(repo), fixupsWaiting: counts.get(repo) ?? 0 }));
-  return show(`${rows.length} repositories. Use list_fixups with a repo to see the work, or my_items for your own.`, "repositories", rows);
+  const rows = repos.map((repo) => ({ repo, on: on.has(repo) }));
+  return show(`${rows.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", rows);
 }
 
 const NO_ANSWER = "this credential cannot send commands: on the dashboard's Connect page, make a token that sends commands, or allow commands for this Task Runner";
@@ -420,68 +392,19 @@ async function needWorkflowItem(env: McpEnv, r: { repo: string }): Promise<User>
   return user;
 }
 
-const coreV2 = async (env: McpEnv): Promise<boolean> => SETTINGS.coreV2.read(await setting(env.db, SETTINGS.coreV2.name));
-
 async function getWorkflowItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const r = itemArg(args(raw, { item: "item" }, ["item"]).item);
   const ref = refText(r);
-  const { role } = await needWorkflowItem(env, r);
-  if (await coreV2(env)) {
-    const got = await getItemV2(env.db, await env.user(false), r);
-    if (!got) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref }));
-    return show(got.header, "item", { ...got.data, link: link(env, itemPath(r.repo, r.number)) });
-  }
-  const [found, quiet, works, said] = await env.db.together(() => Promise.all([loadItems(env.db, [r], "card"), loadQuiet(env.db, [ref]), loadPrWorkflows(env.db, [r]), eventsOf(env.db, r.repo, r.number)]));
-  // A PR that its issue's live workflow works on shows that one: commands on the PR act on it.
-  const wf = works.get(ref) ?? null;
-  const on = wf && wf.number !== r.number ? refText(wf) : null;
-  const it = found.get(ref);
-  if (!it) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref }));
-  // A quiet pull request (the landing fix of a security finding) shows viewers no workflow text, as on the item page.
-  if (role !== "operator" && role !== "maintainer" && quiet.has(ref)) {
-    return show(`${ref}: ${it.state}`, "item", { item: ref, kind: it.kind, title: it.title, state: it.state, link: link(env, itemPath(r.repo, r.number)), workflow: null, latestCommands: [] });
-  }
-  const shown = role === "operator" || role === "maintainer";
-  const [wait, notPosted, queuedBy] = await Promise.all([wf ? legWait(env.db, wf, Date.now(), { shown }) : null, wf ? notPostedLine(env.db, wf) : null, queuedOfItems(env.db, [r], { shown })]);
-  // Queued jobs and model calls about the item, with what holds each back, as the item page shows them.
-  const queued = (queuedBy.get(ref) ?? []).map((q) => ({ work: q.title, kind: q.kind, since: q.since, why: q.why }));
-  const events = (on ? await eventsOf(env.db, wf!.repo, wf!.number) : said).slice(-10);
-  const open = openQuestion(wf);
-  const data = {
-    item: ref, kind: it.kind, title: it.title, state: it.state, link: link(env, itemPath(r.repo, r.number)),
-    workflow: wf ? {
-      ...(on ? { item: on } : {}),
-      state: stateLine(wf, undefined, undefined, wait), ...(notPosted ? { notPosted } : {}),
-      open: open ? { to: open.to, recommendation: recommendationLine(open.rec), ...(wf.recAt ? { asked: wf.recAt } : {}) } : null,
-      weight: weightLabel(wf.weight), attribution: attributionLines(wf),
-      plan: wf.plan.map((p) => ({ n: p.n, title: p.title, state: p.state, major: p.major ?? false })),
-    } : null,
-    latestCommands: events.map((e) => ({ login: e.login, via: e.via, kind: e.kind, at: e.at, reply: e.line })),
-    queued,
-  };
-  const header = (open ? `${ref} waits for an answer from ${listText(open.to)}. Show your user the recommendation; send "yes" with command only if they agree, or what they want instead, with workflow.open.asked as asked.` : `${on ?? ref}: ${wf ? stateLine(wf, undefined, undefined, wait) : t("No workflow running.")}`)
-    + (notPosted ? ` ${notPosted}.` : "")
-    + queued.map((q) => ` ${q.work} is queued${q.why ? `: ${q.why}` : ""}.`).join("");
-  return show(on ? `${t("{ref} is part of the work on {on}.", { ref, on })} ${header}` : header, "item", data);
+  await needWorkflowItem(env, r);
+  const got = await getItemV2(env.db, await env.user(false), r);
+  if (!got) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref }));
+  return show(got.header, "item", { ...got.data, link: link(env, itemPath(r.repo, r.number)) });
 }
 
 async function myItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   args(raw, {});
-  const user = await env.user(false);
-  if (await coreV2(env)) {
-    const mine = await myItemsV2(env.db, user);
-    return show(mine.header, "my items", mine.data);
-  }
-  const req = reqOf(user);
-  const [h, askedOfMe] = await Promise.all([home(env.db, req), askedRows(env.db, req)]);
-  // Home's rows (GET /api/maintain/home), with the fields an agent uses.
-  const row = (x: MaintainRow) => ({
-    repo: x.repo, number: x.number, kind: x.kind, title: x.title, line: x.line, weight: x.weight, startedBy: x.startedBy, approvedBy: x.approvedBy,
-    updatedAt: x.updatedAt, ...(x.state && { state: x.state }), ...(x.last && { last: x.last }),
-  });
-  const data = { mine: h.mine.map(row), mineTotal: h.mineTotal, askedOfYou: askedOfMe.map(row), ...(user.role === "viewer" ? { recent: h.recent.map(row) } : {}) };
-  const n = data.askedOfYou.length;
-  return show(`${n} item${n === 1 ? "" : "s"} waiting for your user's answer; ${data.mine.length} of their ${data.mineTotal} items, newest first.`, "my items", data);
+  const mine = await myItemsV2(env.db, await env.user(false));
+  return show(mine.header, "my items", mine.data);
 }
 
 function helpText(): ToolResult {
@@ -495,8 +418,8 @@ async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const user = await env.user(true);
   const repo = a.repo as string;
   if (!(await allVisibleRepos(env.db, reqOf(user))).includes(repo)) throw new BadArgs(`${repo} is not a repository AutoCraft tracks`);
-  const r = await runControl(env.db, { login: user.login, canWrite: (x: string) => user.canWrite(x) }, "agent", { control: "set-automatic", repo, on: a.on as boolean });
-  return { text: r.line };
+  const r = await adm.flipRepoSwitch(env.db, reqOf(user, { method: "POST", params: { repo }, json: { on: a.on as boolean } }), repo);
+  return { text: t("AutoCraft is {state} for {repo}.", { state: r.on ? t("on") : t("off"), repo }) };
 }
 
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -506,90 +429,30 @@ async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const r = itemArg(a.item);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);
-  if (await coreV2(env)) {
-    const q = a.asked === undefined ? undefined : Number(a.asked);
-    if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
-    const text = await sendCommandV2(env.db, user, { item: r, text: a.text as string, ...(q !== undefined ? { question: q } : {}) });
-    return { text: /has no write access to/.test(text) ? text + PERMISSION_HINT : text };
-  }
-  const req = reqOf(user);
-  const repos = new Set(await allVisibleRepos(env.db, req));
-  const parsed = parse(a.text as string, { repo: r.repo });
-  const done = await saying(env.db, { login: user.login, via: "agent", text: a.text as string, items: [{ repo: r.repo, number: r.number }], by: { canWrite: (repo) => user.canWrite(repo), role: user.role, visible: async (repo) => repos.has(repo) } }, () => runText(env.db, { login: user.login, canWrite: (repo) => user.canWrite(repo), writeError: async (repo) => await user.permissionError?.(repo) ?? null }, "agent", {
-    parsed, items: [{ repo: r.repo, number: r.number }], visible: async (repo) => repos.has(repo), asked: ({ ref }) => (ref === refText(r) ? a.asked as string | undefined : null),
-  }, { text: a.text as string, own: [{ repo: r.repo, number: r.number }], named: false, parse: { repo: r.repo } }));
-  const text = done.lines.join("\n");
+  const q = a.asked === undefined ? undefined : Number(a.asked);
+  if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
+  const text = await sendCommandV2(env.db, user, { item: r, text: a.text as string, ...(q !== undefined ? { question: q } : {}) });
   return { text: /has no write access to/.test(text) ? text + PERMISSION_HINT : text };
 }
 
 async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { repo: "repo", limit: "limit", cursor: "cursor" });
-  // The cursor holds both lists' places: `<offset of the next queue row>:<id of the last pre-approval shown>`, "x" for a list that is done.
-  const c = a.cursor === undefined ? null : /^(\d{1,6}|x):(\d{1,12}|x)$/.exec(a.cursor as string);
-  if (a.cursor !== undefined && !c) throw new BadArgs(`"cursor" is not valid`);
   const limit = (a.limit as number | undefined) ?? 10;
+  const offset = a.cursor === undefined ? 0 : /^\d{1,6}$/.test(a.cursor as string) ? Number(a.cursor) : -1;
+  if (offset < 0) throw new BadArgs(`"cursor" is not valid`);
   spend(env);
   const user = await env.user(false);
+  const queue = await v2Queue.get(env.db, reqOf(user, { query: { repo: a.repo as string | undefined } }));
+  const all = queue.repos.flatMap((r) => r.entries.map((e) => ({ repo: r.repo, ...e })));
+  const page = all.slice(offset, offset + limit);
+  const next = offset + limit < all.length ? String(offset + limit) : null;
   const staff = user.role !== "viewer";
-  const rowsDone = c?.[1] === "x", pendingDone = c?.[2] === "x";
-  // Rows done: the pre-approvals are all that is left, so the queue page is not built again.
-  const visibleNames = visibleTo(env.db, user);
-  void visibleNames.catch(() => {});
-  const [page, merging, legs] = await Promise.all([
-    rowsDone
-      ? { total: 0, mergeRows: [], nextMerges: [], batches: [], next: null }
-      : queuePage(env.db, reqOf(user, { query: { tab: "merge", repos: (a.repo as string | undefined) ?? "pipeline", limit: String(limit), offset: c?.[1] } })),
-    loadMergeQueue(env.db, { merged: "exclude" }),
-    pendingDone ? { rows: [] } : visibleNames.then((repos) => loadLegPass(env.db, { repos })),
-  ]);
-  const item = (x: { repo: string; number: number }) => `${x.repo}#${x.number}`;
-  const prs = page.mergeRows.map((x) => ({
-    item: item(x), title: x.title, author: x.author, state: x.state, mergesBy: x.path, verdict: x.verdict, ci: x.ci, mergeable: x.mergeable,
-    verify: x.verify?.state ?? null, premergeOrRefusal: x.refusedReason, outsideRule: x.outsideRule, note: x.note, conflict: x.conflictNote ?? null,
-    weight: x.place,
-    added: x.added ? { how: x.added.how, by: x.added.by, at: x.added.at } : null, closes: x.closes ?? [], link: link(env, itemPath(x.repo, x.number)),
+  const prs = page.map((e) => ({
+    item: `${e.item.repo}#${e.item.number}`, title: e.title, author: e.author, state: e.label, line: e.line, place: e.place, weight: e.weight, mode: e.mode, fresh: e.fresh,
+    batch: e.batch, approvedBy: staff ? e.approver : null, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
   }));
-  // Pre-approved merges whose PR is no queue row yet (no take review at its head), so an agent sees what it queued. A PR that is a
-  // queue row anywhere, on any page and in any repo, is left out. They are the operators' own picks, so the list covers every
-  // visible repo (or the one asked for), not only the pipeline's scope the queue rows default to.
-  const visible = new Set(await visibleNames);
-  const queued = new Set(merging.map(item));
-  const pendingAll = legs.rows
-    .filter((p) => ["fixup", "review", "ci"].includes(p.state) && p.id > Number(c?.[2] ?? 0))
-    .filter((p) => visible.has(p.repo) && (a.repo === undefined || p.repo === a.repo) && !queued.has(item(p)));
-  const shown = pendingAll.slice(0, limit);
-  const pending = shown.map((p) => ({ item: item(p), state: p.state, by: staff ? p.by : null, at: p.at }));
-  const pendingNext = pendingAll.length > shown.length ? String(shown[shown.length - 1]!.id) : null;
-  const next = page.next === null && pendingNext === null ? null : `${page.next ?? "x"}:${pendingNext ?? "x"}`;
-  const data = {
-    total: page.total, prs, next,
-    nextMerges: page.nextMerges.map((n) => ({ item: item(n), title: n.title, waitsFor: n.label, batch: n.batch?.branch ?? null })),
-    batches: page.batches.map((b) => ({ repo: b.repo, branch: b.branch, state: b.state, size: b.size, prs: b.prs.map(item), pr: b.prUrl, summary: b.summary })),
-    preapprovedBeforeReview: pending,
-  };
-  const header = `${rowsDone ? `More pre-approved merges: ${pending.length} before review.` : `${page.total} PR${page.total === 1 ? "" : "s"} in the merge queue; showing ${prs.length}, and ${pending.length} pre-approved before review.`}${next !== null ? ` More: call list_merge_queue again with cursor "${next}".` : ""}`;
-  return show(header, "merge queue", data);
-}
-
-async function listFixups(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const a = args(raw, { repo: "repo", limit: "limit" });
-  spend(env);
-  const user = await env.user(false);
-  const internals = user.role !== "viewer";
-  const repos = await visibleTo(env.db, user);
-  if (a.repo !== undefined && !repos.includes(a.repo as string)) throw new HttpError(404, `${a.repo} is not a tracked repo`);
-  const limit = (a.limit as number | undefined) ?? 10;
-  const held = await loadHeldFixups(env.db, { repos, repo: (a.repo as string | undefined) ?? null, limit: limit + 1 });
-  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
-  const rows = held.slice(0, limit).map((h) => ({
-    item: `${h.repo}#${h.number}`, title: h.title, author: h.author, head: h.head.slice(0, 12),
-    github: knownOwner(h.repo) === null ? null : `https://github.com/${knownOwner(h.repo)!}/${h.repo}/pull/${h.number}`, link: link(env, itemPath(h.repo, h.number)),
-    // Job errors and the review's text are for operators and maintainers; a viewer gets the state only.
-    stopped: h.latestFixup ? `${h.latestFixup.state}${internals && h.latestFixup.reason ? `: ${h.latestFixup.reason}` : ""}` : (internals ? h.note ?? "held" : "held"),
-    review: internals ? h.reason : null, fixes: internals ? list(h.fixes) : [],
-  }));
-  const more = held.length > limit;
-  return show(`${rows.length}${more ? "+" : ""} pull request${rows.length === 1 ? "" : "s"} wait for a fix-up the pipeline could not make. Once the fixes land on the PR, the pipeline reviews the new head by itself.`, "fix-ups", rows);
+  const header = `${all.length} PR${all.length === 1 ? "" : "s"} in the merge queue; showing ${prs.length}.${next !== null ? ` More: call again with cursor "${next}".` : ""}`;
+  return show(header, "merge queue", { total: all.length, prs, next });
 }
 
 async function listModelCalls(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -825,7 +688,6 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
   try {
     switch (name) {
       case "list_repos": args(raw, {}); return await listRepos(env);
-      case "list_fixups": return await listFixups(env, raw);
       case "get_item": return await getWorkflowItem(env, raw);
       case "my_items": return await myItems(env, raw);
       case "help": args(raw, {}); return helpText();

@@ -2,7 +2,7 @@ import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "re
 import { useHref, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useApi, useQuery } from "../api/client";
-import type { ItemChat, ItemPageData, MaintainRepo, RepoSwitch, TrackedRepo } from "../api/types";
+import type { MaintainRepo, RepoSwitch, TrackedRepo } from "../api/types";
 
 /**
  * Runs a write and keeps its error message for display. `latestOnly`: when writes overlap, only the latest one started sets or
@@ -78,65 +78,6 @@ export function useUrlState() {
     window.dispatchEvent(new Event(URL_PATCH_EVENT));
   }, [readLocation, setSp]);
   return { state, update, search };
-}
-
-/** An item's page read (header facts and its GitHub side). A matching `since` costs one small reply. */
-export function useItemPage(repo: string, number: number) {
-  const key = `item-page:v2:${repo}#${number}`;
-  const last = useRef<{ key: string; page: ItemPageData } | null>(null);
-  return useQuery<ItemPageData>(key, async (a) => {
-    const prev = last.current?.key === key ? last.current.page : null;
-    const r = await a.itemPage(repo, number, prev?.stamp);
-    if ("unchanged" in r && prev) return prev;
-    if ("unchanged" in r) throw new Error("unexpected empty answer");
-    last.current = { key, page: r };
-    return r;
-  });
-}
-
-/** Something moves without a topic: a message waiting for its answer, or a running step's progress. */
-const chatMoving = (c: ItemChat | undefined) =>
-  !!c?.conversations.some((v) => v.working || v.entries.some((e) => (e.t === "said" && e.pending) || (e.t === "work" && e.state === "running")));
-/** Queued work, whose reason changes slowly: read less often. */
-const chatQueued = (c: ItemChat | undefined) => !!c?.conversations.some((v) => v.queued.length > 0);
-
-/**
- * An item's chat with AutoCraft, asked `since` its last stamp, with sending and withdrawing in its main conversation. A send or a
- * withdraw keeps the read it returned, so the next read is small.
- */
-export function useItemChat(repo: string, number: number) {
-  const api = useApi();
-  const key = `item-chat:${repo}#${number}`;
-  const last = useRef<{ key: string; chat: ItemChat } | null>(null);
-  const q = useQuery<ItemChat>(
-    key,
-    async (a) => {
-      const prev = last.current?.key === key ? last.current.chat : null;
-      const r = await a.itemChat.get(repo, number, prev?.stamp);
-      if ("unchanged" in r && prev) return prev;
-      if ("unchanged" in r) throw new Error("unexpected empty answer");
-      last.current = { key, chat: r };
-      return r;
-    },
-    { pollMs: (c) => (chatMoving(c) ? 4000 : chatQueued(c) ? 20_000 : false) },
-  );
-  const { refetch } = q;
-  const conv = q.data?.conversations[0];
-  const send = useCallback(
-    async (text: string) => {
-      if (!conv) return [];
-      const r = await api.itemChat.send(repo, number, conv.id, text);
-      last.current = { key, chat: r.chat };
-      refetch();
-      return r.lines;
-    },
-    [api, repo, number, conv, key, refetch],
-  );
-  const withdraw = useCallback(async () => {
-    last.current = { key, chat: await api.itemChat.withdraw(repo, number) };
-    refetch();
-  }, [api, repo, number, key, refetch]);
-  return { ...q, conv, send, withdraw };
 }
 
 /** A repo's switch as the item page and the item panel read it. */

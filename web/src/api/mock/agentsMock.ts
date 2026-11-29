@@ -1,5 +1,4 @@
 // Model calls and rates on fake data: twelve runs in flight and a few hundred finished ones.
-import { traceRunDetail } from "./traceMock";
 import type { Api } from "../client";
 import type { AgentRun, AgentRunDetail, AgentRunTranscript, Rates, RefusalBreakdown, RefusalGroup, RefusalWindow, TranscriptEntry, TranscriptStoreStatus, TranscriptView } from "../types";
 import { NOW, REPOS } from "./fixtures";
@@ -187,8 +186,6 @@ export function createAgentsMock(): Pick<Api, "agents" | "rates" | "transcriptSt
           return wait(d);
         }
         const r = [...RUNNING, ...RECENT].find((x) => x.id === id);
-        const traced = r ? null : traceRunDetail(id);
-        if (traced) return wait(traced);
         if (!r) throw new Error(`no agent run ${id}`);
         const old = NOW - Date.parse(r.startedAt) > 90 * 24 * HOUR || id < 4850;
         const error = r.refusal ? (r.refusal.outcome === "failed" ? `refused by the model's safety filter: ${r.summary!.slice("refused by ".length)}; no other Task Runner or tier could take the call. ${REFUSED_ERROR}` : REFUSED_ERROR)

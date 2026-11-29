@@ -8,7 +8,6 @@ import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { hiddenTestExpr, type HiddenRepos } from "../src/hidden-sql.ts";
 import { quietPrExpr } from "../src/data/security/fragments.ts";
 import { latestCteExpr, trackedExpr } from "../src/dash/api/stats.ts";
-import { phaseOf } from "../src/data/views/maintain-items.ts";
 import { PRIVATE_STEPS, privateStepExpr } from "../src/build/tasks.ts";
 import { MANUAL_ONLY_KEY } from "../src/remote/manual-only.ts";
 import { manualOnlyExpr } from "../src/data/runners/fragments.ts";
@@ -128,10 +127,6 @@ function cases(db: Db): Case[] {
   }
   out.push({ name: "TRACKED", expect: ["app", "lib"],
     built: (d) => d.k.selectFrom("main.items as i").select("i.repo as k").distinct().where((eb) => trackedExpr(d, eb, "i.repo")).orderBy("i.repo") });
-  out.push({ name: "phaseOf",
-    expect: ["1:Review", "2:Triage", "3:Triage", "4:Merged", "5:Closed"],
-    built: (d) => d.k.selectFrom("main.items as i").leftJoin("main.item_plans as p", (j) => j.onRef("p.repo", "=", "i.repo").onRef("p.number", "=", "i.number"))
-      .select((eb) => ["i.number", phaseOf(d, eb).as("phase")]).where("i.repo", "=", "app").where("i.number", "<=", 5).orderBy("i.number") });
   for (const not of [false, true]) {
     out.push({ name: `PRIVATE_STEPS_SQL${not ? " (NOT IN)" : ""}`, text: [`SELECT step AS k FROM build_tasks WHERE step ${not ? "NOT " : ""}IN (${PRIVATE_STEPS.map((x) => `'${x}'`).join(", ")}) ORDER BY step`],
       expect: not ? ["build"] : [...PRIVATE_STEPS].sort(),

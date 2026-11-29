@@ -21,37 +21,16 @@ import type {
   DiscordFilingAdded,
   DiscordSetup,
   Health,
-  MaintainHome,
   MaintainRepo,
-  MaintainQueueMeta,
-  MaintainStats,
-  MaintainItems,
-  MaintainItemsQuery,
-  BrowseQuery,
-  BrowseResult,
-  MaintainCommandResult,
-  MaintainItem,
-  MaintainReply,
-  ItemPageData,
   ItemPeek,
   AuthorStats,
   LiveBoard,
-  NextPage,
   AccessOverview,
   McpTokenCreated,
   McpTokens,
   GithubAppStatus,
   GithubSetupLink,
   AgentRunDetail,
-  ActivityPage,
-  ActivityQuery,
-  ItemTrace,
-  ItemTraceDetail,
-  ItemTraceQuery,
-  ItemTraceUnchanged,
-  ItemPageUnchanged,
-  ItemChat,
-  ItemChatUnchanged,
   AgentRunFilter,
   RefusalBreakdown,
   RefusalWindow,
@@ -71,7 +50,6 @@ import type {
   DownloadsRange,
   DisagreementFilter,
   DisagreementList,
-  Item,
   OverrideInput,
   MainCi,
   Progress,
@@ -84,9 +62,6 @@ import type {
   PromptSaveBody,
   PromptSaveReply,
   RepoGuidance,
-  BatchDetail,
-  QueuePage,
-  QueuePageFilter,
   RepoName,
   Role,
   RulePreview,
@@ -133,62 +108,9 @@ export interface Api {
   health(): Promise<Health>;
   /** Running and queued work and what ended lately, on one time axis with estimates (the Live board on Home). */
   live(): Promise<LiveBoard>;
-  item(repo: RepoName, number: number): Promise<Item>;
-  /**
-   * Every event of the item, oldest first, with the header (now, next, who). `since` is the `stamp` of an earlier answer:
-   * when nothing in the header or the first page changed, the answer is `{ unchanged: true, stamp }`.
-   */
-  itemTrace(repo: RepoName, number: number, q?: ItemTraceQuery): Promise<ItemTrace | ItemTraceUnchanged>;
-  /** What the list leaves out of an event whose kind has no detail endpoint of its own (plan, job, review, check, step, write). */
-  itemTraceDetail(repo: RepoName, number: number, id: string): Promise<ItemTraceDetail>;
-  /** Every item's trace events in one stream, newest first; `since` as for `itemTrace`. */
-  activity(q?: ActivityQuery): Promise<ActivityPage | ItemTraceUnchanged>;
   /** Top bar: jumps by number, logins, words in titles and bodies. */
   search(q: string): Promise<SearchHit[]>;
   progress(): Promise<Progress>;
-  maintain: {
-    /** Home: what waits for the reader's answer, what they started, their Task Runner line and problems; the page's project narrows it. */
-    home(): Promise<MaintainHome>;
-    /** Work queue: who approved each started item for merge. */
-    queue(): Promise<MaintainQueueMeta>;
-    /** Stats: headline numbers and merges per day for 7 or 30 days. */
-    stats(period: "7d" | "30d"): Promise<MaintainStats>;
-    /** Items: three lists of the open items (or the Backlog, or the closed items) with filters, search and the priority order; the page's project narrows it. */
-    items(query: MaintainItemsQuery): Promise<MaintainItems>;
-    /** The Items browser: one page of the items matching a search with qualifiers; the page's project narrows it. */
-    browse(query: BrowseQuery): Promise<BrowseResult>;
-    /**
-     * Sends a command written in the dashboard's box for `items` (repo#number), or for the items its list form (`merge:` then items)
-     * names. `asked`: the `asked` of the rows shown, by repo#number.
-     */
-    command(text: string, opts?: { items?: string[]; asked?: Record<string, string> }): Promise<MaintainCommandResult>;
-    /** Repos: every tracked repo the reader may see with its counts, switch and paused steps. */
-    repos(): Promise<MaintainRepo[]>;
-    /** Per visible repo, the started items that wait for an answer; repos with none are left out. */
-    /** Open questions addressed to the reader. */
-    asked(): Promise<{ count: number }>;
-    /** A registered workflow control (resume a breaker, switch Automatic); answers with the line every surface shows. */
-    control(input: { control: "resume-breaker"; key: string }): Promise<{ ok: boolean; line: string }>;
-  };
-  /** The item page: the item's workflow read, its command box and its controls. */
-  maintainItem: {
-    get(repo: RepoName, number: number): Promise<MaintainItem>;
-    /** A command written on the item; the reply is the confirmation, or what was understood when nothing ran. */
-    /** `asked`: the `asked` of the status shown. */
-    command(repo: RepoName, number: number, text: string, asked?: string | null): Promise<MaintainReply>;
-    /** A registered control on the item: release an outside hold, or resume a breaker by its key. */
-    control(body: { control: "release-outside"; repo: RepoName; number: number } | { control: "resume-breaker"; key: string }): Promise<MaintainReply>;
-  };
-  /** The item page's AutoCraft and GitHub sides: status, reviews with earlier ones, result cards, history, GitHub's own sections. `since` as for `itemTrace`. */
-  itemPage(repo: RepoName, number: number, since?: string): Promise<ItemPageData | ItemPageUnchanged>;
-  /** The item's conversations with AutoCraft: what people said, AutoCraft's replies and work, GitHub and Discord activity folded into lines. `since` as for `itemTrace`. */
-  itemChat: {
-    get(repo: RepoName, number: number, since?: string): Promise<ItemChat | ItemChatUnchanged>;
-    /** Posts the reader's message to one conversation; `lines` is what AutoCraft understood or why nothing ran. */
-    send(repo: RepoName, number: number, conversation: string, text: string): Promise<{ chat: ItemChat; lines: string[] }>;
-    /** Withdraws the message that waits for Opus (a said entry's canWithdraw). */
-    withdraw(repo: RepoName, number: number): Promise<ItemChat>;
-  };
   /** The new core's reads and its one request call (src/dash/api/v2). */
   v2: {
     enabled(): Promise<V2Enabled>;
@@ -214,6 +136,13 @@ export interface Api {
     override(login: string, input: OverrideInput): Promise<Contributor>;
   };
   /** A tracked repo's one switch; everyone reads it, operators and maintainers with write access flip it. */
+  /** The Repos page's list and the count of open questions addressed to the reader. */
+  maintain: {
+    /** Repos: every tracked repo the reader may see with its counts, switch and paused steps. */
+    repos(): Promise<MaintainRepo[]>;
+    /** Open questions addressed to the reader. */
+    asked(): Promise<{ count: number }>;
+  };
   repoSwitch: {
     get(repo: RepoName): Promise<RepoSwitch>;
     set(repo: RepoName, on: boolean): Promise<RepoSwitch>;
@@ -323,12 +252,8 @@ export interface Api {
   cost(run?: string): Promise<CostReport>;
   /** Release downloads, issues, PRs and stars over a range; `app` is a repo name or "all". */
   downloads(range: DownloadsRange, app: string): Promise<DownloadsReport>;
-  /** Per pipeline step, the items its next job takes, in order, and what each step waits on. */
-  next(): Promise<NextPage>;
   /** The name to type to address the app in a GitHub comment; null when no app is registered. */
   mention(): Promise<{ mention: string | null }>;
-  /** One integration batch with its members, CI and history. */
-  batch(id: number): Promise<BatchDetail>;
   /** Steps, jobs, the on/off switch and the stage limits: everyone reads; run, cancel, switch and limits are for operators. */
   pipeline: {
     overview(): Promise<PipelineOverview>;
@@ -429,15 +354,6 @@ export interface Api {
   subscribe(fn: () => void): () => void;
   /** Search by meaning: the query's embedding against every item's. */
   semanticSearch(q: string): Promise<SimilarHit[]>;
-  /** One tab of the Queue page over a repo filter. */
-  queuePage(filter: QueuePageFilter): Promise<QueuePage>;
-  /** Operator controls of the Queue page; items are `repo#number`. */
-  queueControl: {
-    batchRemove(item: string): Promise<void>;
-    stopBatch(id: number): Promise<void>;
-  };
-  /** A registered workflow control (src/workflow/apply.ts `runControl`): hold or release a merge. The reply is the line every surface shows. */
-  controls: { run(input: { control: "resume-breaker"; key: string }): Promise<{ ok: boolean; line: string }> };
 }
 
 export const ApiContext = createContext<Api | null>(null);

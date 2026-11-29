@@ -4,10 +4,7 @@ import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeftIcon, CaretRightIcon, CheckSquareIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
-import { parse } from "../../../../src/commands/parse.ts";
-import { resolve } from "../../../../src/commands/resolve.ts";
-import { attributionLines, confirmLine, currentStep, stateLine, stepLines, workflowSteps } from "../../../../src/workflow/status.ts";
-import type { ItemKind, ItemWorkflow } from "../../../../src/workflow/types.ts";
+import type { ViewLabel } from "../../../../src/item/contract.ts";
 import { HELP_COMMANDS, WEIGHT_HELP } from "../../../../src/commands/vocab.ts";
 import { useQuery } from "../../api/client";
 import type { ChatEntry } from "../../api/types";
@@ -32,25 +29,22 @@ const ITEMS = [
   { number: 19, title: "Speed up the brush preview on large canvases" },
 ];
 const SAID = "review and merge";
+const WORKING: ViewLabel = "Working";
 
-/** What AutoCraft answers `text` with on an item nobody started, read and resolved as the server does. */
-function confirmation(text: string, kind: ItemKind = "pr"): string {
-  const r = resolve(parse(text, { repo: REPO }), { kind, workflow: null });
-  return r.kind === "run" ? confirmLine(r.run, WHO, AT) : r.understood;
+/** What AutoCraft answers a start with: who started it, what runs and where it comes back. */
+function confirmation(text: string): string {
+  const merge = /merge/i.test(text);
+  return merge
+    ? t("{who} started this: review, then fix what the review finds and merge when CI is green.", { who: WHO })
+    : t("{who} started this: review, then it comes back to you.", { who: WHO });
 }
 
 /** The status comment of the sample pull request after `review and merge`, while the review runs. */
 function statusLines(): { head: string; rest: string[] } {
-  const wf: ItemWorkflow = {
-    id: 1, repo: REPO, number: ITEMS[0]!.number, kind: "pr", entry: "review", weight: 5, state: "running",
-    startedBy: WHO, startedAt: AT, startedVia: "github", baseHead: null, acceptedHead: null, personHead: null,
-    approvedBy: WHO, approvedAt: AT, approvedVia: "github", stoppedBy: null, stoppedAt: null, takenBy: null,
-    blocker: null, blockerParams: null, rec: null, recAt: null, recHead: null, closedWaits: null,
-    plan: [], step: "review",
-    prNumber: null, reviewAskedAt: null, legacyPreapprovalId: null, version: 3, updatedAt: AT,
+  return {
+    head: t("{state}: reviewing.", { state: t(WORKING) }),
+    rest: [t("Started by {who}", { who: WHO }), t("Approved for merge by {who}", { who: WHO })],
   };
-  const steps = workflowSteps(wf, "reviewing");
-  return { head: stateLine(wf, currentStep(steps)), rest: [...attributionLines(wf), ...stepLines(steps)] };
 }
 
 const Code = ({ children }: { children: ReactNode }) => <code className="code rounded bg-ink/[0.07] px-1 py-0.5 text-[0.9em]">{children}</code>;

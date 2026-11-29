@@ -12,7 +12,7 @@
 // most one "link your account" answer a week, and only when GitHub reports write access on the repo, so a stranger cannot make the
 // app write. Answers go through write.ts.
 import { actorOf, type AccessRow } from "../data/access/index.ts";
-import { requestReadsAfter } from "../data/mirror/index.ts";
+import { loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { sendRequest } from "./commands-request.ts";
 import { loadCommandWork, loadNudges, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
@@ -391,6 +391,13 @@ async function answer(db: Db, d: Drain, r: Row, deps: CommandDeps): Promise<"pos
   return reply;
 }
 
+/** The open PRs of `repo` that close issue `issue` when they merge (GitHub's closing references, from the mirror), in number order. */
+async function openPrsClosing(db: Db, repo: string, issue: number): Promise<number[]> {
+  const links = await loadOpenPrLinks(db, [repo]);
+  const closes = (json: string | null): boolean => { try { return (JSON.parse(json ?? "[]") as unknown[]).includes(issue); } catch { return false; } };
+  return links.filter((l) => closes(l.closing_issues)).map((l) => l.number).sort((a, b) => a - b);
+}
+
 /**
  * Carries out the queued commands, oldest first, and posts their answers. Run after the webhook's re-reads, so the item is in the
  * mirror at its current head. Returns how many commands were settled.
@@ -402,7 +409,6 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
   // bounds the rows that call GitHub in one drain. Rows never tried come first, oldest first, then retries by their last try, so due
   // retries cannot fill the limit drain after drain either.
   const rows = await loadCommandWork(db, { limit: DRAIN_ROWS, retryBefore: new Date(t0.getTime() - RETRY_MS).toISOString() });
-  const { openPrsClosing } = await import("../dash/api/queue-page.ts");
   const d: Drain = { settled: new Map(), closing: openPrsClosing };
   let settled = 0, calls = 0;
   for (const r0 of rows) {

@@ -19,7 +19,7 @@
 //   autocraft update                  replaces this file with the server's current runner
 //   autocraft service install | uninstall | status  runs `work` as a systemd user unit or launchd agent
 //   autocraft runner status | logs | pause | resume | reserve  readiness and plan usage, the service log, pausing, the usage reserve
-//   autocraft queue | calls | settings | repos | fixups ...  the server's tools as commands (MCP over HTTP); `call <tool>` reaches any tool
+//   autocraft queue | calls | settings | repos ...  the server's tools as commands (MCP over HTTP); `call <tool>` reaches any tool
 //   autocraft work [--parallel N] [--no-auto-update]  claims, runs and submits in a loop; updates itself when the server has a newer runner
 //   autocraft claim                   claims one call; prints its lease id
 //   autocraft run [--detach] [<lease>]  runs a claimed lease (claims one when none is given)
@@ -5030,7 +5030,6 @@ export const CLI_COMMANDS = [
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you" },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their fix-ups waiting" },
   { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch AutoCraft on or off for a repository: off, it syncs and reads only", why: () => "only operators, and maintainers with write access to the repository, switch it" },
-  { path: ["fixups"], tool: "list_fixups", usage: "[--repo R] [--limit N]", summary: "PRs whose review fixes the pipeline could not apply" },
   { path: ["prompts"], tool: "list_prompts", usage: "", summary: "the model prompts, each with its active revision and whether an edit runs; the repos with guidance" },
   { path: ["prompts", "show"], tool: "get_prompt", args: ["id"], usage: "<id> [--repo R] [--raw]", summary: "a prompt's text form with its locked blocks (--raw: only the text, to edit; repo.guidance --repo R: a repo's guidance)" },
   { path: ["prompts", "history"], tool: "prompt_history", args: ["id"], usage: "<id> [--repo R]", summary: "its revisions: who, when, why" },
@@ -5309,7 +5308,7 @@ function printResult(r, json) {
   return r?.isError ? 1 : 0;
 }
 
-/** `queue`, `calls`, `repos`, `fixups` and their subcommands. @param {string} group @param {string[]} argv */
+/** `queue`, `calls`, `repos` and their subcommands. @param {string} group @param {string[]} argv */
 async function cmdServer(group, argv) {
   if (argv.includes("--help") || argv.includes("-h")) { console.log(groupHelp(group)); return 0; }
   const sub = CLI_COMMANDS.find((c) => c.path[0] === group && c.path[1] !== undefined && c.path[1] === argv[0]);
@@ -5439,7 +5438,7 @@ const helpSections = (all) => [
   ["Setup", SETUP_HELP], ["Runner", RUNNER_HELP],
   ...Object.entries(GROUP_TITLES).map(([g, title]) => /** @type {[string, HelpLine[]]} */ ([title, serverHelp(g)])),
   ["Items", ITEM_GROUPS.flatMap(serverHelp)],
-  ["Other", [...serverHelp("repos"), ...serverHelp("fixups"), ...CALL_HELP]],
+  ["Other", [...serverHelp("repos"), ...CALL_HELP]],
   ...(all ? [/** @type {[string, HelpLine[]]} */ (["Task commands (used by the service and by agents)", TASK_HELP])] : []),
 ];
 
@@ -5484,7 +5483,7 @@ function groupHelp(group) {
   if (group === "runner") return section("Runner", RUNNER_HELP);
   if (group in GROUP_TITLES) return `${section(GROUP_TITLES[/** @type {keyof typeof GROUP_TITLES} */ (group)], serverHelp(group))}\n\n${SERVER_NOTE}`;
   if (ITEM_GROUPS.includes(group)) return `${section("Items", ITEM_GROUPS.flatMap(serverHelp))}\n\n${SERVER_NOTE}`;
-  if (group === "repos" || group === "fixups" || group === "call") return `${section("Other", [...serverHelp("repos"), ...serverHelp("fixups"), ...CALL_HELP])}\n\n${SERVER_NOTE}`;
+  if (group === "repos" || group === "call") return `${section("Other", [...serverHelp("repos"), ...CALL_HELP])}\n\n${SERVER_NOTE}`;
   return helpText(false);
 }
 

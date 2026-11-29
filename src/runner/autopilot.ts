@@ -11,9 +11,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { PipelineState, StageLimit } from "../../web/src/api/types.ts";
 import { TOPICS } from "../db/live.ts";
 import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/write.ts";
-import { featureRepos } from "../build/features.ts";
-import { nightlyRepos } from "../nightly/index.ts";
-import { EVAL_EVERY_MS, evalRepo } from "../eval/schedule.ts";
 import { defaultPerDay, lanesInOrder, limitSteps, zeroOnlySteps } from "../stages/registry.ts";
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, PACED_SKIP, pacedUntil, UNITS_RAN } from "./leases.ts";
@@ -22,7 +19,7 @@ import { loadSteps, type Params, type StepDef } from "./steps.ts";
 import { scopeRepos, type ScopeFor } from "./scope.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { ackDeadlines, addAudit, freshConfig, loadLiveConfig, loadStageLimits, readSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, switchesChanged, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
-import { enqueueJobs, loadLastJobPerStep, loadDeadlineStops, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
+import { enqueueJobs, loadDeadlineStops, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import type { Db } from "../db/index.ts";
@@ -142,29 +139,6 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   {
     name: "labels",
     detect: async (db, ctx) => (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked)).map((repo) => ({ step: "labels-apply", params: { repo } })),
-  },
-  {
-    // The nightly checks of repos with the build feature on: queued once a day per repo (in data, from the last run's time).
-    name: "nightly",
-    // The day's schedule moves with the clock, not with a change in the data.
-    extra: async (db) => ((await featureRepos(db, "nightly")).length ? String(Math.floor(Date.now() / 3_600_000)) : ""),
-    detect: async (db, { tracked }) => (await nightlyRepos(db, tracked)).map((repo) => ({ step: "nightly", params: { repo } })),
-  },
-  {
-    // The hourly self-evaluation of AutoCraft's own records, while the setting eval_repo names a tracked repo (also one whose switch is off).
-    name: "eval",
-    topics: [],
-    scope: "cleanup",
-    // The hour moves with the clock, not with a change in the data.
-    extra: async (db) => ((await evalRepo(db)) ? String(Math.floor(Date.now() / 300_000)) : ""),
-    detect: async (db, ctx) => {
-      const repo = await evalRepo(db);
-      if (!repo) return [];
-      const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
-      const due = last ? Date.parse(last.requested_at) + EVAL_EVERY_MS : 0;
-      if (due > Date.now()) { ctx.wake.push(due); return []; }
-      return [{ step: "eval", params: { repo } }];
-    },
   },
 ];
 

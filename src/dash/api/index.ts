@@ -3,28 +3,15 @@
 // header and the per-session limits; these handlers check roles and GitHub
 // permissions themselves. Item and comment text is returned as data only.
 import { live } from "./live.ts";
+import * as items from "./items.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../hidden-sql.ts";
-import { prBuildView } from "../../prbuild/view.ts";
-import { loadItems, loadComments, loadFiles, loadChecks, loadRepos, loadSyncState, listItems } from "../../data/mirror/index.ts";
-import { loadStageLog, loadStageFacts, loadStageVersion } from "../../data/stages/index.ts";
+import { loadRepos, loadSyncState, listItems } from "../../data/mirror/index.ts";
+import { loadStageFacts, loadStageVersion } from "../../data/stages/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
-import { loadReviewRecord } from "../../data/review/index.ts";
-import type { ReviewRecord } from "../../data/review/index.ts";
-import type { PatchTimelineRow } from "../../data/changes/index.ts";
-import type { VerificationView } from "../../data/merge/index.ts";
-import { loadPatchTimeline } from "../../data/changes/index.ts";
-import { loadLatestVerification } from "../../data/merge/index.ts";
-import { loadStatementViews } from "../../data/conversations/index.ts";
-import { checksOf } from "../../legacy/patchcheck/index.ts";
-import { priorityOf } from "../../priority/read.ts";
-import { preapprovalOf } from "../../preapproval/index.ts";
-import type {
-  CiState, Done, Funnel, Item, ItemComment, ItemFixup, ItemPremerge, ItemReviews, ItemState, ItemVerification, ReviewSide, Mergeable, Progress, RepoProgress, Tier, User,
-} from "../../../web/src/api/types.ts";
+import type { Done, Funnel, Progress, RepoProgress, User } from "../../../web/src/api/types.ts";
 import { trackedNames } from "../../repos.ts";
-import { hiddenRepos, allVisibleRepos, needVisible, repoOwners, visibleRepos } from "./visible.ts";
-import { contributors } from "../../whitelist.ts";
+import { hiddenRepos, allVisibleRepos, repoOwners } from "./visible.ts";
 import { doneByRepo, funnelByRepo, trackingStart, trend, type DoneRow, type FunnelRow } from "./stats.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res, Route } from "../types.ts";
@@ -36,43 +23,22 @@ import * as build from "./build.ts";
 import * as workspaces from "./workspaces.ts";
 import * as mcp from "./mcp.ts";
 import * as userSettings from "./user-settings.ts";
-import * as maintain from "./maintain.ts";
-import * as itemsBrowse from "./items-browse.ts";
 import * as authors from "./authors.ts";
-import * as maintainItem from "./maintain-item.ts";
+import * as repoPage from "./repos.ts";
 import * as runners from "./runners.ts";
 import * as modelQueue from "./model-queue.ts";
 import * as insight from "./insight.ts";
 import * as pipeline from "./pipeline.ts";
 import * as outside from "./outside.ts";
 import * as prompts from "./prompts.ts";
-import { next } from "./next.ts";
 import { health } from "./health.ts";
-import { queueSlots } from "../../rank/position.ts";
-import * as items from "./items.ts";
-import { activity } from "./activity.ts";
 import { downloads } from "./downloads.ts";
-import { itemPage } from "./item-page.ts";
-import { itemChat, postChat, postChatWithdraw } from "./item-chat.ts";
-import { trace as itemTrace, traceDetail as itemTraceDetail } from "./trace.ts";
-import { mergedAsApproved, postmergeOf } from "./postmerge.ts";
-import { canSeeInternals } from "./staff.ts";
-import * as operator from "./operator.ts";
-import { actionsOf as releasesOf } from "../../operator-actions.ts";
-import { settle, unflagged } from "../../classify/settled.ts";
-import { classifyRun, loadItemAreas, loadSettled } from "../../data/triage/index.ts";
-import { loadQuiet } from "../../data/security/index.ts";
-import { classificationsOf, relatedOf } from "./related.ts";
-import { itemState } from "./shown.ts";
 import * as sim from "./similar.ts";
 import * as inference from "./inference.ts";
 import { localEmbedder, type Embedder } from "../../embed/model.ts";
-import type { Exec } from "../../github/git.ts";
-import { batchOne } from "./batch-page.ts";
-import { batchRemovePr, batchStop, queuePage } from "./queue-page.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { mainCiRepos, summarize } from "../../mainci/index.ts";
-import * as commands from "./commands.ts";
+import { mention } from "./mention.ts";
 import * as v2Items from "./v2/items.ts";
 import * as v2Item from "./v2/item.ts";
 import * as v2Home from "./v2/home.ts";
@@ -84,8 +50,6 @@ import type { Db } from "../../db/index.ts";
 export type ApiOptions = {
   // Embeds search queries and items without a stored vector; default: the local model, loaded on first use.
   embedder?: Embedder;
-  // Runs `gh` for the batch controls that close a PR; default: the real one. Tests fake it.
-  exec?: Exec;
   // Looks up a login's numeric GitHub id when an access entry is added; default: GitHub's API. Tests fake it.
   githubUserId?: adm.GithubUserLookup;
 };
@@ -119,175 +83,6 @@ async function me(db: Db, req: Req): Promise<User> {
     role: req.user.role,
     writeRepos: await writeRepos(db, req),
     runRepos: await runRepos(db, req),
-  };
-}
-
-// ---- items and search ------------------------------------------------------
-
-const CI: Record<string, CiState> = { SUCCESS: "passing", FAILURE: "failing", ERROR: "failing", PENDING: "pending", EXPECTED: "pending" };
-const MERGEABLE: Record<string, Mergeable> = { MERGEABLE: "clean", CONFLICTING: "conflicts" };
-const TIER: Record<string, Tier> = { whitelisted: "whitelisted", not: "not", allow: "override-allow", deny: "override-deny" };
-
-export async function itemCore(db: Db, req: Req): Promise<Item> {
-  const repo = req.params.repo!;
-  const n = Number(req.params.n);
-  if (!Number.isInteger(n)) throw new HttpError(400, "not an item number");
-  const ref = `${repo}#${n}`;
-  // The visibility check decides first: an item of a hidden repo is a 404 for its repo whether or not the mirror has it.
-  await needVisible(db, req, repo);
-  const it = (await loadItems(db, [{ repo, number: n }], "full")).get(ref);
-  if (!it) throw new HttpError(404, `no item ${repo}#${n} in the mirror`);
-  let labels: string[] = [];
-  try {
-    const l = JSON.parse(it.labels ?? "[]") as unknown;
-    if (Array.isArray(l)) labels = l.filter((x): x is string => typeof x === "string");
-  } catch { /* malformed: no labels */ }
-  const internals = canSeeInternals(req);
-  const pr = it.kind === "pr";
-  const key = [{ repo, number: n }];
-  // The parts read independently, so they run together.
-  const [c, stageLog, commentRows, quiet, files, checkRows, tracked, related, classifications, area, discordOf, settled, priority, checks, record, timeline, verification, postmerge, asApproved, releases, slots, preapproval, hidden] = await db.together(() => Promise.all([
-    it.author ? contributors(db, { login: it.author }).then((cs) => cs.find((x) => x.login === it.author)) : undefined,
-    loadStageLog(db, [ref]),
-    loadComments(db, key, { order: "created", body: true }),
-    loadQuiet(db, [`${repo}#${n}`]).then((q) => q.size > 0),
-    pr ? loadFiles(db, key) : new Map<string, never[]>(),
-    pr ? loadChecks(db, key) : new Map<string, never>(),
-    loadTrackedRepos(db, [repo]),
-    relatedOf(db, repo, n), classificationsOf(db, repo, n), loadItemAreas(db, key).then((m) => m.get(ref)?.area ?? null), discord.discordOf(db, repo, n), classifyRun(db).then((run) => loadSettled(db, key, run)).then((m) => m.get(ref) ?? settle(null, null)), priorityOf(db, repo, n),
-    checksOf(db, repo, n),
-    pr ? loadReviewRecord(db, key) : new Map<string, ReviewRecord>(),
-    pr ? loadPatchTimeline(db, key, { internals }) : new Map(),
-    pr ? loadLatestVerification(db, key) : new Map(),
-    pr ? postmergeOf(db, repo, n, internals) : null,
-    pr ? mergedAsApproved(db, repo, n) : false,
-    releasesOf(db, repo, n),
-    visibleRepos(db, req).then((v) => queueSlots(db, v)),
-    pr ? preapprovalOf(db, repo, n) : null,
-    pr ? hiddenRepos(db, req) : [],
-  ]));
-  const rec = record.get(ref);
-  const [work, reviews] = pr ? await Promise.all([
-    prWork(db, repo, n, it.head_oid, internals, timeline.get(ref) ?? [], verification.get(ref)),
-    reviewsOf(db, rec, it.head_oid, internals, hidden),
-  ]) : [{ verification: null, fixups: [], prBuild: null }, null];
-  const premerge = pr ? premergeOf(rec) : [];
-  // The quiet pull request of a security fix: viewers get none of the model text about it.
-  const veil = !internals && quiet;
-  const out: Item = {
-    repo, number: n, kind: it.kind === "pr" ? "pr" : "issue",
-    title: it.title ?? "", body: it.body ?? "", state: itemState(it.state), author: it.author ?? "",
-    tier: TIER[c?.tier ?? "not"] ?? "not", authorMerged: c?.merged ?? 0, authorClosedUnmerged: c?.closed ?? 0,
-    additions: it.additions ?? 0, deletions: it.deletions ?? 0,
-    changedFiles: it.kind === "pr" ? it.changed_files : null,
-    // Per-check states of the head come from pr_checks and per-file rows from pr_files (src/activity.ts).
-    files: (files.get(ref) ?? []).map((f) => ({ path: f.path, additions: f.additions, deletions: f.deletions })), ciChecks: ciChecksOf(it.head_oid, checkRows.get(ref)),
-    ci: it.kind === "pr" ? (CI[it.ci_state ?? ""] ?? "none") : "none",
-    mergeable: MERGEABLE[it.mergeable ?? ""] ?? "unknown",
-    labels, createdAt: it.created_at ?? "", updatedAt: it.updated_at ?? "",
-    closedAt: it.closed_at, mergedAt: it.merged_at, mergedBy: it.merged_by,
-    pipelineOn: tracked.get(repo)?.on === true,
-    related, classifications, area,
-    // Stage notes quote review reasons, verification summaries and fix-up reasons: staff only.
-    stages: (stageLog.get(ref) ?? []).map((s) => ({ stage: s.stage as Item["stages"][number]["stage"], at: s.at, by: s.actor ?? "", note: internals ? s.note : null })),
-    discord: discordOf,
-    comments: (commentRows.get(ref) ?? []).filter((x) => !(x.kind === "review" && (x.body ?? "").trim() === "")).map((x) => ({
-      id: x.id, author: x.author ?? "", at: x.created_at, body: x.body ?? "", kind: x.kind as ItemComment["kind"] | null, reviewState: x.review_state,
-    })),
-    settled: unflagged(settled, quiet, !veil) as Item["settled"], priority,
-    ...work,
-    // The reviewer's reasons quote the patch, so viewers get the verdict only.
-    patchChecks: checks.map(({ kind, subject, patchHash, round, verdict, reasons, problems, model, createdAt }) =>
-      ({ kind, subject, patchHash, round, verdict, reasons: internals ? reasons : "", problems: internals ? problems : [], model, createdAt })),
-    reviews,
-    premerge,
-    postmerge, ...(asApproved && { mergedAsApproved: true }),
-    releases,
-    queue: slots.get(`${repo}#${n}`) ?? null,
-    // The operator's instructions are shown to those who see the internals only.
-    ...(pr ? { preapproval: preapproval && !internals ? { ...preapproval, instructions: "" } : preapproval } : {}),
-  };
-  if (!veil) return out;
-  return {
-    ...out,
-    classifications: out.classifications.map((c) => ({ ...c, reason: "" })),
-    priority: out.priority && { ...out.priority, reason: null },
-    premerge: out.premerge?.map((p) => ({ ...p, findings: [] })),
-    reviews: out.reviews && { ...out.reviews, conflicts: out.reviews.conflicts.map((c) => ({ ...c, reason: "" })) },
-  };
-}
-
-/** The head's check contexts as the checks sync stored them; empty when they belong to an older head. */
-function ciChecksOf(head: string | null, row: { head_oid: string | null; checks: string | null } | undefined): Item["ciChecks"] {
-  if (!row || (head !== null && head !== row.head_oid)) return [];
-  let list: unknown = [];
-  try { list = JSON.parse(row.checks ?? "[]"); } catch { /* malformed: none */ }
-  return (Array.isArray(list) ? (list as ({ name?: unknown; state?: unknown } | null)[]) : []).flatMap((c) =>
-    c && typeof c.name === "string" ? [{ name: c.name, state: CI[typeof c.state === "string" ? c.state.toUpperCase() : ""] ?? "none", minutes: null }] : []);
-}
-
-const jsonList = <T>(s: string | null | undefined): T[] => { try { const v = JSON.parse(s ?? "[]") as unknown; return Array.isArray(v) ? (v as T[]) : []; } catch { return []; } };
-
-/** Pre-merge review rows of the PR, newest first. */
-function premergeOf(rec: ReviewRecord | undefined): ItemPremerge[] {
-  return [...(rec?.premerge ?? [])].sort((a, b) => (a.at === b.at ? (a.head_oid < b.head_oid ? 1 : -1) : a.at < b.at ? 1 : -1))
-    .map((r) => ({ head: r.head_oid, at: r.at, model: r.model, findings: jsonList<ItemPremerge["findings"][number]>(r.findings), searched: r.searched, error: r.error, tries: r.tries }));
-}
-
-/**
- * The owner statements the Opus or the pre-merge review at the head named as conflicts, with the reviews' reasons and the item each
- * was said about. A statement made in a repo hidden from the reader is left out; viewers (`internals` false) get no excerpt or reason.
- */
-async function conflictsNamed(db: Db, rec: ReviewRecord, head: string, internals: boolean, hidden: HiddenRepos): Promise<ItemReviews["conflicts"]> {
-  const stored: { id?: unknown; reason?: unknown }[][] = [
-    rec.latest?.conflicts ?? [],
-    jsonList(rec.premerge.find((p) => p.head_oid === head)?.conflicts),
-  ];
-  const named = stored.flat().filter((h): h is { id: number; reason?: unknown } => typeof h?.id === "number");
-  const statements = await loadStatementViews(db, named.map((h) => h.id));
-  const out: ItemReviews["conflicts"] = [];
-  for (const h of named) {
-    if (out.some((d) => d.id === h.id)) continue;
-    const d = statements.get(h.id);
-    if (!d || isHiddenRepo(hidden, d.repo)) continue;
-    out.push({
-      id: h.id, repo: d.repo, number: d.number as number, kind: d.kind as "pr" | "issue" | null, state: d.state ? (d.state.toLowerCase() as ItemState) : null, title: d.title,
-      excerpt: internals ? d.text.replace(/\s+/g, " ").trim().slice(0, 200) : "", reason: internals && typeof h.reason === "string" ? h.reason : "",
-    });
-  }
-  return out.sort((a, b) => a.id - b.id);
-}
-
-/** `internals` false (viewers): the verdict only; the reviewer's reason, fixes and risks quote the patch. */
-async function reviewsOf(db: Db, rec: ReviewRecord | undefined, head: string | null, internals: boolean, hidden: HiddenRepos): Promise<ItemReviews | null> {
-  const o = rec?.latest;
-  if (!rec || !o) return null;
-  return {
-    head: o.head, current: o.head === head, conflicts: await conflictsNamed(db, rec, o.head, internals, hidden),
-    opus: { verdict: o.verdict as ReviewSide["verdict"], reason: internals ? o.reason : "", fixes: internals ? o.fixes as unknown as ReviewSide["fixes"] : [], risks: internals ? o.risks : [], at: o.at, sure: o.sure, mode: o.mode as "full" | "delta", baseHead: o.base_head },
-    final: { verdict: o.verdict as ReviewSide["verdict"], reason: internals ? o.reason : "", decided: true },
-  };
-}
-
-/** `internals` false (viewers): states only, without job errors or model output. */
-async function prWork(db: Db, repo: string, n: number, head: string | null, internals: boolean, timeline: PatchTimelineRow[], latest: { head: string; view: VerificationView } | undefined): Promise<Pick<Item, "verification" | "fixups" | "prBuild">> {
-  const v = latest?.view ?? null;
-  const plan = (v?.plan ?? null) as Record<string, unknown> | null;
-  const strings = (x: unknown): string[] => (Array.isArray(x) ? x.filter((s): s is string => typeof s === "string") : []);
-  // Fix-ups and CI fix tries are listed together, oldest first.
-  const fixups = timeline.filter((r) => r.kind === "fixup" || r.kind === "cifix").map((f): ItemFixup => ({
-    ...(f.kind === "cifix" ? { kind: "ci-fix" as const } : {}),
-    fromHead: f.head, toHead: f.toHead, state: f.state as ItemFixup["state"], reason: internals ? f.reason : null, files: internals ? f.files : [], attempt: f.attempt, createdAt: f.createdAt,
-  }));
-  return {
-    fixups,
-    prBuild: await prBuildView(db, repo, n, head, internals),
-    verification: !v ? null : {
-      headSha: v.headSha, baseSha: v.baseSha, current: v.headSha === head, kind: v.kind as ItemVerification["kind"], reason: internals ? v.reason : "",
-      plan: !plan ? null : { crates: plan.crate ? [String(plan.crate)] : strings(plan.crates), tests: strings(plan.tests), testLines: typeof plan.test_lines === "number" ? plan.test_lines : null },
-      state: v.state, summary: internals ? v.summary : null, note: internals ? v.note : null, createdAt: v.createdAt, finishedAt: v.finishedAt,
-      tasks: v.tasks.map((t) => ({ id: t.id, role: t.role, state: t.state, results: internals ? t.results : [], endedAt: t.endedAt })),
-    },
   };
 }
 
@@ -376,6 +171,9 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/me", me),
     get("/api/repos", allVisibleRepos),
     get("/api/repos/owners", repoOwners),
+    get("/api/mention", (db) => mention(db)),
+    get("/api/maintain/repos", repoPage.repos),
+    get("/api/maintain/asked", repoPage.asked),
     // The new core's pages (src/dash/api/v2); request() refuses with core-off while the core_v2 setting is off.
     get("/api/v2/enabled", v2Request.enabled),
     scoped(get("/api/v2/items", v2Items.list)),
@@ -384,26 +182,13 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/queue", v2Queue.get)),
     scoped(get("/api/v2/agents", v2Agents.get)),
     post("/api/v2/request", v2Request.send),
-    // The maintainer workflow's commands and controls (src/workflow/apply.ts).
-    post("/api/items/:repo/:n/command", commands.itemCommand),
-    get("/api/mention", (db) => commands.mention(db)),
-    post("/api/commands", commands.listCommand),
-    post("/api/controls", commands.control),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
     post("/api/mcp/tokens/revoke", mcp.revoke),
-    scoped(get("/api/maintain/home", maintain.home)),
-    get("/api/maintain/asked", maintain.asked),
-    get("/api/maintain/queue", maintain.queueMeta),
-    scoped(get("/api/maintain/stats", maintain.stats)),
     // The Items page: three lists of the open items, the Backlog or the closed items, with filters and search.
-    scoped(get("/api/maintain/items", maintain.items)),
     // The Items browser: one page of the items matching a search with qualifiers, presets and quick-filter values.
-    scoped(get("/api/maintain/browse", itemsBrowse.browse)),
-    get("/api/maintain/items/:repo/:n", maintainItem.item),
     // An author's item counts, for their page and the hover card on their name.
     get("/api/authors/:login", authors.stats),
-    get("/api/maintain/repos", maintain.repos),
     get("/api/me/settings", userSettings.settings),
     { method: "PUT", pattern: "/api/me/settings", handler: ok(userSettings.setSettings) },
     get("/api/runners", runners.list),
@@ -416,22 +201,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/model-queue", modelQueue.get),
     post("/api/model-queue/:id/pick", modelQueue.pick),
     post("/api/model-queue/:id/unpick", modelQueue.unpick),
-    get("/api/items/:repo/:n", itemCore),
-    get("/api/items/:repo/:n/page", itemPage),
-    get("/api/items/:repo/:n/chat", itemChat),
-    post("/api/items/:repo/:n/chat", postChat),
-    post("/api/items/:repo/:n/chat/withdraw", postChatWithdraw),
     get("/api/items/:repo/:n/peek", items.peek),
-    scoped(get("/api/activity", activity)),
     get("/api/downloads", downloads),
-    get("/api/items/:repo/:n/trace", itemTrace),
-    get("/api/items/:repo/:n/trace/event", itemTraceDetail),
-    { method: "POST", pattern: "/api/items/:repo/:n/preapproval/cancel", handler: ok(operator.cancelItemPreapproval) },
-    { method: "POST", pattern: "/api/items/:repo/:n/preapproval/retry", handler: ok(operator.retryItemPreapproval) },
-    { method: "POST", pattern: "/api/items/:repo/:n/review-again", handler: ok(operator.reviewItemAgain) },
-    { method: "POST", pattern: "/api/items/:repo/:n/verify-again", handler: ok(operator.verifyItemAgain) },
-    { method: "POST", pattern: "/api/items/:repo/:n/stop-fix", handler: ok(operator.stopFixItem) },
-    { method: "POST", pattern: "/api/items/:repo/:n/batch-again", handler: ok(operator.batchItemAgain) },
     heavy(get("/api/search", async (db, req) => req.query.get("mode") === "semantic" ? sim.semanticSearch(db, req, vectors) : items.quickSearch(db, req)), (q) => q.get("mode") === "semantic"),
     get("/api/progress", async (db, req) => await progress(db, await hiddenRepos(db, req))),
     get("/api/main-ci", async (db, req) => {
@@ -539,11 +310,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/build/summary", build.buildSummary),
     get("/api/build/features", build.features),
     { method: "POST", pattern: "/api/build/features", handler: ok(build.postFeature) },
-    scoped(get("/api/next", next)),
-    get("/api/batches/:id", batchOne),
-    scoped(get("/api/queue/page", queuePage)),
-    { method: "POST", pattern: "/api/merge/batch-remove", handler: ok(async (db, req) => batchRemovePr(db, req, opts.exec)) },
-    { method: "POST", pattern: "/api/queue/batches/:id/stop", handler: ok(async (db, req) => batchStop(db, req, opts.exec)) },
     scoped(get("/api/live-board", live)),
     get("/api/health", health),
     heavy(get("/api/similar/:repo/:n", async (db, req) => sim.similar(db, req, vectors))),

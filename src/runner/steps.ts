@@ -335,9 +335,8 @@ export const STEPS: StepDef[] = [
       const { realDeps } = await import("../security/real.ts");
       const { usageRunId } = await import("../security/real.ts");
       ctx.usageRun(usageRunId(Number(ctx.params.scan)));
-      const { autoFixConfirmed } = await import("../security/actions.ts");
       const deps = realDeps(ctx.db, Number(ctx.params.scan), { cancelled: ctx.cancelled, log: ctx.log, progress: ctx.progress, resumes: ctx.job.resumes });
-      return runScan(ctx.db, Number(ctx.params.scan), { ...deps, confirmed: (n) => autoFixConfirmed(ctx.db, String(ctx.params.repo), n) });
+      return runScan(ctx.db, Number(ctx.params.scan), { ...deps, confirmed: async () => {} });
     },
   },
   {
@@ -521,20 +520,10 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     models: ["opus"],
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true, help: "the eval repo (setting eval_repo)" }],
-    check: async (db, p) => {
-      const { evalRepo } = await import("../eval/schedule.ts");
-      return await evalRepo(db) === String(p.repo) ? null : `${p.repo} is not the eval repo (autocraft-server eval repo <name>)`;
-    },
-    run: async (ctx) => {
-      const { runEval } = await import("../eval/run.ts");
-      const r = await runEval(ctx.db, { repo: String(ctx.params.repo), by: byOfJob(ctx.job.requestedBy), onHandled: ctx.handled, stopping: ctx.stopping }, ctx.log);
-      if (r.note) throw new Error(r.note);
-      ctx.usageRun(r.runId);
-      const f = r.filing;
-      ctx.acted(r.added + (f ? f.filed.length + f.commented.length + f.declined : 0));
-      const line = `${r.groups} candidate groups, ${r.added} new pieces of evidence, ${r.investigated} investigated (${r.defects} real defects), ${r.waiting} waiting; ${f ? `${f.filed.length} issues filed, ${f.commented.length} comments${f.note ? ` (${f.note})` : ""}` : "nothing filed"}`;
-      if (f?.later) throw new Error(`${f.later}; ${line}`);
-      return line;
+    // It reads the old core's frozen tables, so it is off until it is rebuilt on the item core.
+    check: async () => "self-evaluation is off until it is rebuilt on the new core",
+    run: async () => {
+      throw new Error("self-evaluation is off until it is rebuilt on the new core");
     },
   },
   // The item core (core v2). Each step does nothing while the core_v2 setting is off; src/runner/core-schedule.ts queues them.

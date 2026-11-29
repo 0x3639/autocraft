@@ -300,7 +300,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const loginPollLimit = new RateLimiter(share(30), 60_000);
   const webhookLimitIp = new RateLimiter(share(5000), 60_000);  // flood guard only; the periodic sync still runs. Before the body is read or the signature checked
   // Feedback shares the dashboard's limiter, so the two doors together stay within one budget per login.
-  // list_repos, list_fixups and list_merge_queue aggregate the mirror like the dashboard's expensive GETs: a burst, then 30 a minute, per login.
+  // list_repos and list_merge_queue aggregate the mirror like the dashboard's expensive GETs: a burst, then 30 a minute, per login.
   const mcpExpensive = new TokenBucket(share(20), shareRate(0.5));
   const callbackUrl = `${config.baseUrl ?? ""}/auth/callback`;
   let lastPrune = 0;

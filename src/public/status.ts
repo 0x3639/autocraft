@@ -2,8 +2,7 @@
 // item or about the pipeline. It names an item's place on a fixed list of steps and gives counts. It never carries hold
 // reasons, prompts, model output, account data or anything about a security fix, and it knows only public tracked repos.
 import type { Db } from "../db/index.ts";
-import { loadPublicRepoNames, loadPublicStats, loadPublicStatusRows, PUBLIC_QUEUED } from "../data/views/public-status.ts";
-import { NO_WORKFLOW_SCORE } from "../core/work-score.ts";
+import { loadPublicRepoNames, loadPublicStats, loadPublicStatusRows } from "../data/views/public-status.ts";
 import type { PublicStatusRow, QueueMember } from "../data/views/types.ts";
 
 export const STEPS = ["New", "Triaged", "In review", "Waiting for CI", "Fix-up in progress", "Needs a maintainer decision", "In the merge queue", "Merged", "Closed"] as const;
@@ -17,28 +16,19 @@ export type PublicStatus = {
   queue?: { position: number; of: number };
 };
 
-// Mapping from stored data to a step (first match wins; open items only):
+// Mapping from the item core's row to a step (first match wins; open items only):
 //
 //   items.state MERGED / CLOSED                                   -> Merged / Closed
-//   a workflow waiting for an answer (recommending, or at a
-//     blocker)                                                     -> Needs a maintainer decision
-//   issue: no item_stage row                                      -> New
+//   core state asking (a person must answer)                      -> Needs a maintainer decision
+//   issue: no core row, or idle                                   -> New
 //   issue: any other                                              -> Triaged
-//   PR plan state in-batch, batch-checking, ready,
-//     decision-answered-merge                                     -> In the merge queue (#n of m)
-//   PR plan state needs-fix-up, or view.fixup = fix,
-//     or view.cifix = cifix-queued | cifix-rerun                  -> Fix-up in progress
-//   PR plan state waiting-ci, waiting-premerge, waiting-verify,
-//     ci-approval                                                 -> Waiting for CI
-//   PR with no item_stage row                                     -> New
-//   PR never reviewed (item_stage.reviewed = 0, no queue state)   -> Triaged
-//   PR any other (reviewed: held, refused, conflict, changes
-//     requested, stale ... all look the same)                     -> In review
+//   PR with a merge queued                                        -> In the merge queue (#n of m)
+//   PR waiting on checks (wait kind ci)                           -> Waiting for CI
+//   PR with no core row                                           -> New
+//   PR idle                                                       -> Triaged
+//   PR any other (working, waiting for other reasons, parked)     -> In review
 //
-// Held and refused states are deliberately folded into "In review": the reason is not public.
-const FIXING = ["needs-fix-up"];
-const WAITING = ["waiting-ci", "waiting-premerge", "waiting-verify", "ci-approval"];
-const NEVER_REVIEWED = ["not-reviewed", "out-of-scope", "draft", "not-started"];
+// Held and parked states are deliberately folded into "In review": the reason is not public.
 
 /** True for a repo that is tracked and public. */
 export const isPublicRepo = async (db: Db, repo: string): Promise<boolean> => (await loadPublicRepoNames(db)).includes(repo);
@@ -55,24 +45,15 @@ function statusOf(repo: string, row: PublicStatusRow, place: () => { position: n
   if (row.state === "MERGED") return { ...base, state: "merged", step: "Merged" };
   if (row.state === "CLOSED") return { ...base, state: "closed", step: "Closed" };
   const open = { ...base, state: "open" } as const;
-  if (row.needsPerson) return { ...open, step: "Needs a maintainer decision" };
-  if (kind === "issue") return { ...open, step: row.stage === null ? "New" : "Triaged" };
-  let view: { fixup?: string; cifix?: string; queue?: { held?: boolean } } = {};
-  try {
-    const v: unknown = row.view ? JSON.parse(row.view) : {};
-    if (v && typeof v === "object") view = v;
-  } catch {
-    // An unreadable cached view counts as no view.
-  }
-  const plan = row.planState ?? "";
-  if (PUBLIC_QUEUED.includes(plan) ) {
+  if (row.core === "asking") return { ...open, step: "Needs a maintainer decision" };
+  if (kind === "issue") return { ...open, step: row.core === null || row.core === "idle" ? "New" : "Triaged" };
+  if (row.queued) {
     const q = place();
     if (q) return { ...open, step: "In the merge queue", queue: q };
   }
-  if (FIXING.includes(plan) || view.fixup === "fix" || view.cifix === "cifix-queued" || view.cifix === "cifix-rerun") return { ...open, step: "Fix-up in progress" };
-  if (WAITING.includes(plan)) return { ...open, step: "Waiting for CI" };
-  if (row.stage === null) return { ...open, step: "New" };
-  if (!row.reviewed && (NEVER_REVIEWED.includes(plan) || plan === "")) return { ...open, step: "Triaged" };
+  if (row.waitKind === "ci") return { ...open, step: "Waiting for CI" };
+  if (row.core === null) return { ...open, step: "New" };
+  if (row.core === "idle") return { ...open, step: "Triaged" };
   return { ...open, step: "In review" };
 }
 
@@ -101,12 +82,9 @@ export async function commentStatuses(db: Db, refs: readonly { repo: string; num
   return out;
 }
 
-/**
- * Open PRs of a repo that are queued to merge, in merge order: members of an integration batch first (they merge before
- * anything else), then in work order (src/core/work-score.ts), unstarted ones by work rank and number. A PR waiting on a maintainer decision is left out.
- */
+/** Open PRs of a repo that are queued to merge, in the order they were queued. */
 const queueOrder = (queue: QueueMember[]): number[] =>
-  [...queue].sort((a, b) => Number(b.batched) - Number(a.batched) || (b.work ?? NO_WORKFLOW_SCORE) - (a.work ?? NO_WORKFLOW_SCORE) || (b.score ?? -1) - (a.score ?? -1) || a.number - b.number).map((m) => m.number);
+  [...queue].sort((a, b) => a.queuedAt.localeCompare(b.queuedAt) || a.number - b.number).map((m) => m.number);
 
 const queuePlace = (order: number[], number: number): { position: number; of: number } | null => {
   const at = order.indexOf(number);

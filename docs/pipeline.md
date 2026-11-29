@@ -18,7 +18,7 @@ The stages, in order:
 5. Label: Writes each settled type label and flag to GitHub in repos whose switch is on. A label a person set is never changed.
 6. Item work: Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers.
 7. Status comments: Keeps one status comment per pull request up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it.
-8. Nightly checks and self-evaluation: Runs the nightly checks of repos whose build feature is on, and the hourly self-evaluation of AutoCraft's own records while the setting eval_repo names a repo.
+8. Nightly checks and self-evaluation: The nightly checks and the hourly self-evaluation are off with the new core; an operator can still request one by hand. They are rebuilt on the new core later.
 <!-- stages:end stage-list -->
 
 Sync, Embed, Duplicates, Classify and Priority cover the whole org. Label, Review, Fix, Fix-up, Verify, Merge, Post-merge review and Act go one or a few repos at a time. The work rank orders the candidates of Review, Verify and Fix-up, highest first.

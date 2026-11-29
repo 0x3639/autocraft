@@ -4,8 +4,8 @@ import { Link } from "react-router-dom";
 import { ArrowLeftIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
 import { COMMANDS, CONTROLS, ENTRY_LABEL, HELP_COMMANDS, WEIGHT_HELP, type HelpCommand } from "../../../../src/commands/vocab.ts";
-import { blockerLabel, stepLabel, stepsFor, type StepName } from "../../../../src/workflow/status.ts";
-import type { Blocker } from "../../../../src/workflow/types.ts";
+import type { Entry } from "../../../../src/commands/parsed.ts";
+import type { QuestionKind } from "../../../../src/item/contract.ts";
 import type { ViewProps } from "../../registry/types";
 import { modules } from "../../registry";
 import { MessageSample } from "../../ui/molecules/MessageSample";
@@ -20,7 +20,11 @@ function useMention(): string {
 
 const MAIN = HELP_COMMANDS.filter((c) => !c.more);
 const MORE = HELP_COMMANDS.filter((c) => c.more);
-const BLOCKERS: Blocker[] = ["failed-twice", "author-commits"];
+/** The questions an approved item comes back with, as the item core asks them (QuestionKind). */
+const BLOCKERS: Partial<Record<QuestionKind, string>> = {
+  "failed-twice": "A step failed twice.",
+  "author-work": "The author added work beyond what was approved.",
+};
 const ITEM = "photocraft#803";
 /** Commands whose example ends in the person's own words: an item written after them would be part of the words, so it goes after a colon. */
 const FREE_WORDS: ReadonlySet<string> = new Set(["fix", "ask-author"]);
@@ -65,7 +69,13 @@ function Part({ title, children, id }: { title: string; children: ReactNode; id?
   );
 }
 
-const arrow = (names: StepName[]) => names.map((n) => stepLabel({ name: n, state: "next" })).join(" → ");
+const STEP_WORDS = { review: "Review", fixup: "Fix-up", implement: "Implement", merge: "Merge" } as const satisfies Record<Entry, string>;
+/** The steps a command runs, in order; with `merge`, the merge follows the steps. */
+const stepsFor = (entry: Entry, merge: boolean): string[] => {
+  const steps: Entry[] = merge && entry !== "merge" ? [entry, "merge"] : [entry];
+  return steps.map((s) => t(STEP_WORDS[s]));
+};
+const arrow = (names: string[]) => names.join(" → ");
 const first = (word: string) => word.split(" ")[0]!;
 
 function Page({ id, children }: { id: string; children: ReactNode }) {
@@ -321,8 +331,8 @@ function After() {
           <li>{t("An approved item comes back only where AutoCraft cannot get to the merge:")}</li>
         </ul>
         <ol className="list-decimal pl-6 text-sm">
-          {BLOCKERS.map((b) => (
-            <li key={b}>{blockerLabel(b)}</li>
+          {Object.entries(BLOCKERS).map(([k, text]) => (
+            <li key={k}>{t(text)}</li>
           ))}
         </ol>
         <p className="text-sm">{t("At a blocker the approval stays. A yes resumes the plan.")}</p>

@@ -12,7 +12,7 @@ import type { RunnerRow } from "../../data/runners/index.ts";
 import { loadLiveView, type LiveView } from "../../data/views/live.ts";
 import type { Req } from "../types.ts";
 import { canSeeInternals } from "./staff.ts";
-import { stepTitle } from "./trace.ts";
+import { stepTitle } from "./step-title.ts";
 import { blankIfHidden, hiddenRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
 
