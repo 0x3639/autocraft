@@ -5,8 +5,7 @@
 // and kept (main_ci_failures), a PR head's only while its CI and main are both red. A log that cannot be read, names nothing, runs
 // over the limit or does not line up with main's counts as new. Read-only on GitHub.
 import type { Gh } from "../merge/safe-merge.ts";
-import type { CiFailure, FailedCheck } from "../cifix/types.ts";
-import { readFailure, type Reading } from "../cifix/logs.ts";
+import { readFailure, type CiFailure, type FailedCheck, type Reading } from "../task/ci-logs.ts";
 import { crashed, failedTargets, summaryTests, testLocations } from "../core/failure-locations.ts";
 import type { CiState } from "../core/evidence.ts";
 import { CIFIX_UNREAD_DELAYS_MS, passesNote, repeatAfter } from "../core/rules.ts";

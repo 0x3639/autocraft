@@ -31,7 +31,7 @@ import { byUs, issueMade } from "../github/made.ts";
 import { createIssue, ghRerunMainFailed, IssueError, unclearWrite, type Writer } from "../github/write.ts";
 import { askClaude, saveUsage, type Usage } from "../classify/run.ts";
 import { checkoutForCommit } from "../sandbox/index.ts";
-import { readFailure } from "../cifix/logs.ts";
+import { readFailure } from "../task/ci-logs.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import type { CiFailure } from "../cifix/types.ts";
 import { mainCiRepos, POLL_EVERY_MS } from "../mainci/index.ts";

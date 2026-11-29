@@ -13,7 +13,7 @@ import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall } from "../build/workspace-call.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
-import { readFailure } from "../cifix/logs.ts";
+import { readFailure } from "./ci-logs.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";

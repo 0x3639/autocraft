@@ -28,7 +28,7 @@ import { CHECK_PATCH_CAP } from "../patchcheck/types.ts";
 import { isTestLine } from "../task/test-guard.ts";
 import { testLocations } from "../core/failure-locations.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { readFailure } from "../cifix/logs.ts";
+import { readFailure } from "../task/ci-logs.ts";
 import type { CiFailure, CifixPr } from "../cifix/types.ts";
 import { forkOf } from "../github/fork.ts";
 import { outsideShown } from "../fixup/excerpt.ts";
