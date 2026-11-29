@@ -43,7 +43,7 @@ export async function myItemsV2(db: Db, user: User): Promise<{ header: string; d
   const [askedViews, openViews] = await Promise.all([views(db, asked.map((q) => ({ repo: q.item.repo, number: q.item.number }))), views(db, keys)]);
   const login = user.login.toLowerCase();
   const mine = [...openViews.values()].filter((v) => [v.people.startedBy, v.people.approvedBy, v.people.heldBy].some((p) => p?.toLowerCase() === login));
-  const titles = await loadItems(db, [...askedViews.values(), ...mine].map((v) => v.item), "labels");
+  const titles = await loadItems(db, [...askedViews.values(), ...mine].map((v) => v.item), "card");
   const row = (v: View) => ({ item: refOf(v.item), title: titles.get(itemId(v.item))?.title ?? null, state: v.label, line: v.line, weight: v.weight });
   const data = { mine: mine.slice(0, 25).map(row), mineTotal: mine.length, askedOfYou: [...askedViews.values()].map(row) };
   const n = data.askedOfYou.length;
