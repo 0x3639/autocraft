@@ -336,6 +336,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       const fixed = fixedBy(task, result);
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
       if (result.openedPr !== undefined && row.kind === "issue") row.prNumber = result.openedPr;
+      if (result.reply) postReply(it, task, result, result.reply);
       break;
     }
     case "replied": {
@@ -353,18 +354,16 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
           });
         }
       }
-      if (result.reply) {
-        it.effects.push({ item: row.item, as: null, key: `task-reply:${itemId(row.item)}:${task.id}`, kind: "comment", body: result.reply, note: { kind: "reply", model: null } });
-        const to = task.trigger.replyTo;
-        if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
-          it.effects.push({ item: row.item, as: null, key: `task-reply-to:${itemId(row.item)}:${task.id}`, kind: "reply", via: to.via, ref: to.ref ?? null, body: result.reply });
-        }
-      }
+      if (result.reply) postReply(it, task, result, result.reply);
       break;
     }
-    case "nothing-to-do":
+    case "nothing-to-do": {
       done("nothing-to-do", result);
+      // A person's do or ask that changed nothing still answers them: its reply, or else its summary.
+      const body = result.reply ?? (task.kind === "do" ? result.summary : null);
+      if (body) postReply(it, task, result, body);
       break;
+    }
     case "needs-decision": {
       done("needs-decision", result);
       addFindings(row, task, result);
@@ -374,8 +373,19 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
         ? { kind: "author-work" as const, head: task.headAtStart ?? "", from: task.trigger.from ?? row.acceptedHead ?? "", taskId: task.id }
         : { kind: "decision" as const, head: task.headAtStart, taskId: task.id };
       it.asks.push({ kind: q?.kind ?? "decision", text, recommendation: q?.recommendation ?? [], options: q?.options, cause });
+      if (result.reply) postReply(it, task, result, result.reply);
       break;
     }
+  }
+}
+
+/** A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that asked. */
+function postReply(it: Intent, task: Task, result: TaskResult, body: string): void {
+  const item = it.row.item;
+  it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: result.model ?? null } });
+  const to = task.trigger.replyTo;
+  if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
+    it.effects.push({ item, as: null, key: `task-reply-to:${itemId(item)}:${task.id}`, kind: "reply", via: to.via, ref: to.ref ?? null, body });
   }
 }
 

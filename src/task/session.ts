@@ -47,8 +47,8 @@ export type TurnRequest = {
   db: Db; session: ItemSession; task: Task; run: TaskRun; workspace: WorkspaceRef;
   prompt: string; resume: string | null; readOnly: boolean;
 };
-/** A turn's reply: the report, or null with why the reply was not one. */
-export type TurnReply = { callId: string; report: SessionReport | null; error?: string; cost: number };
+/** A turn's reply: the report, or null with why the reply was not one; `model`: the model the turn ran on. */
+export type TurnReply = { callId: string; report: SessionReport | null; error?: string; cost: number; model?: string };
 
 /** The item's own facts a session's inputs come from; each has a real default, and the simulator and tests replace them. */
 export type InputDeps = {
@@ -222,6 +222,11 @@ const commitMessage = (task: Task, report: SessionReport): string => {
 };
 
 const failed = (why: string, cannot?: CannotBlock): RunEnd => ({ end: "outcome", outcome: "failed", why, ...(cannot && { cannot }) });
+/** The model a session ran on, kept on its result for the note line of a reply posted on GitHub. */
+function withModel(end: RunEnd, model: string | undefined): RunEnd {
+  if (!model || end.end !== "outcome" || !end.result) return end;
+  return { ...end, result: { ...end.result, model } };
+}
 
 /**
  * The end of a try whose push the lease or the push itself refused: the head moved, or GitHub refused the push. That is no
@@ -343,10 +348,10 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       prompt = REPORT_MESSAGE;
       continue;
     }
-    if (report.outcome !== "pushed") return kind.end(task, report);
+    if (report.outcome !== "pushed") return withModel(kind.end(task, report), r.model);
     if (readOnly) return failed("a read-only task reported a push");
     // The kind decides whether the report is a push before anything is pushed: an end it gives otherwise is returned as it is.
-    const end = kind.end(task, report);
+    const end = withModel(kind.end(task, report), r.model);
     if (end.end !== "outcome" || end.outcome !== "pushed") return end;
 
     const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, report));
@@ -463,7 +468,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   if (out.state === "unclaimed") throw new InfraError("runner", `call ${id} was not taken by the session's Task Runner`);
   if (out.state === "failed") throw new InfraError("call", `call ${id} failed: ${out.error.slice(0, 300)}`);
   const parsed = parseReport(out.text);
-  return { callId: String(id), cost: out.costUsd ?? 0, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }) };
+  return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }) };
 }
 
 export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(), o) };
