@@ -307,7 +307,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
     const head = facts.kind === "pr" ? facts.github.head : null;
     // The head the person saw is the one a start accepts; without the surface's, the head when the request arrived.
     const seen = facts.kind === "pr" ? req.head ?? head : null;
-    const applied = applyCommands(row, reading.commands, by, { question, head, seenHead: seen, live: facts.live, author: facts.github.author });
+    const applied = applyCommands(row, reading.commands, by, { question, head, seenHead: seen, live: facts.live, author: facts.github.author, ...(req.replyTo && req.via !== "github" ? { replyRef: req.replyTo } : {}) });
     const base = { item: key, at: now, ...(eventKey ? { key: eventKey } : {}), ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands };
     await s.reduce(db, question && answersQuestion(reading.commands) ? { ...base, kind: "answer", questionId: question.id } : { ...base, kind: "command" });
     const v = await s.view(db, key);

@@ -3,7 +3,7 @@
 // src/workflow.
 import { request } from "../../commands/request.ts";
 import type { Request, RequestResult } from "../../commands/contract.ts";
-import { openQuestionsFor, itemsInStates } from "../../data/item/index.ts";
+import { openQuestionsFor, itemsOfLogin } from "../../data/item/index.ts";
 import { view, views } from "../../item/view.ts";
 import { itemId, type ItemKey, type View } from "../../item/contract.ts";
 import { loadItems } from "../../data/mirror/index.ts";
@@ -40,10 +40,10 @@ export async function getItemV2(db: Db, user: User, item: ItemKey): Promise<{ he
 /** `my_items`: the open questions addressed to the user, and the user's own open items, newest first. */
 export async function myItemsV2(db: Db, user: User): Promise<{ header: string; data: Record<string, unknown> }> {
   const asked = await openQuestionsFor(db, user.login);
-  const keys = await itemsInStates(db, ["working", "asking", "parked"], { limit: 500 });
+  const keys = await itemsOfLogin(db, user.login, ["idle", "working", "waiting", "asking", "parked"], 500);
   const [askedViews, openViews] = await Promise.all([views(db, asked.map((q) => ({ repo: q.item.repo, number: q.item.number }))), views(db, keys)]);
   const login = user.login.toLowerCase();
-  const mine = [...openViews.values()].filter((v) => [v.people.startedBy, v.people.approvedBy, v.people.heldBy].some((p) => p?.toLowerCase() === login));
+  const mine = [...openViews.values()].filter((v) => v.label !== "Not started" && [v.people.startedBy, v.people.approvedBy, v.people.heldBy].some((p) => p?.toLowerCase() === login));
   const titles = await loadItems(db, [...askedViews.values(), ...mine].map((v) => v.item), "card");
   const row = (v: View) => ({ item: refOf(v.item), title: titles.get(itemId(v.item))?.title ?? null, state: v.label, line: v.line, weight: v.weight });
   const data = { mine: mine.slice(0, 25).map(row), mineTotal: mine.length, askedOfYou: [...askedViews.values()].map(row) };

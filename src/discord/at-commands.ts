@@ -246,7 +246,8 @@ export class AtCommands {
   async #runV2(m: AtMessage, said: DoText, here: Follow | null, replied: readonly ItemRef[], login: string): Promise<void> {
     const { db } = this.#d;
     const items = said.named.length ? [] : replied.length ? replied : said.context;
-    const shown = await discordRequest(db, { login, text: said.written, items, messageId: m.id, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) });
+    const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);
+    const shown = await discordRequest(db, { login, text: said.written, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) });
     if (shown.readOnly) {
       const content = (await publicShown(db, shown)).join("\n").slice(0, 1990) || t("Nothing ran.");
       await this.#d.rest.createMessage(m.channel_id, { content, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });

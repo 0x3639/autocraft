@@ -35,6 +35,8 @@ export type ApplyContext = {
   live: LiveTasks;
   /** The item's author (facts.github.author): who `ask author` posts to. Without it no ask-author effect is made. */
   author?: string | null;
+  /** Where a reply to the request goes on its surface (Request.replyTo of a Discord, agent or dashboard request): kept in the task's trigger. */
+  replyRef?: string;
 };
 
 /** The head the person saw (`head` of a request, a command or an answer event); null when the surface did not give one. */
@@ -172,7 +174,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   };
   const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin"): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset } : {}), replyTo: { via: by.via } }, requestedBy: by, headAtStart: o.head,
+    trigger: { ...(preset ? { preset } : {}), replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) } }, requestedBy: by, headAtStart: o.head,
   });
   const clearWork = (): void => {
     all = true;
