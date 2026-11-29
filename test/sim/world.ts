@@ -100,6 +100,8 @@ export type ItemSim = {
   mergeOnly: FailingTest[] | null;
   /** The batch this PR is the batch PR of, when the merge mechanics opened it. */
   batchOf: number | null;
+  /** When the default branch last moved in what the PR touches: CI started before it is stale. */
+  touchedAt: number | null;
 };
 
 /**

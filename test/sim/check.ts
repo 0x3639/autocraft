@@ -66,6 +66,8 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
   const stuck: ItemKey[] = [];
   const unapplied: ItemKey[] = [];
   for (const it of state.items.values()) {
+    // A batch PR is the merge mechanics' own, not an item anyone started.
+    if (it.batchOf !== null) continue;
     const id = itemId(it.key);
     const r = byId.get(id);
     const v = (invariant: Violation["invariant"], detail: string) => violations.push({ item: it.key, invariant, detail });

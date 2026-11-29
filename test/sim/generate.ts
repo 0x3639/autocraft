@@ -224,8 +224,9 @@ export type DayOptions = {
   /** How long a Task Runner turn takes. */
   turnMs?: number;
   /**
-   * Shares of PRs that fail CI together with the repo's previous PR though each passes alone (G9), that touch the same lines
-   * as it (G1), and whose default branch moves in what they touch after their first CI, so they fail only merged with it (G11, G12).
+   * Shares of PRs opened with a partner PR whose combination with them fails CI though each passes alone (G9), or that touches
+   * the same lines (G1), and of PRs whose default branch moves in what they touch after their CI started, so they fail only merged
+   * with it (G11, G12).
    */
   semantic?: number;
   textual?: number;
@@ -255,34 +256,37 @@ export function dayScenario(o: DayOptions = {}): Scenario {
     for (const [i, p] of people.entries()) if (loginMs) s.runners.claudeLogin(p, Math.round(((i + 1) / people.length) * loginMs), loginMs);
     for (const repo of repos) await s.github.approveMainFix(repo, people[0]!);
   } }];
-  const lastIn = new Map<string, () => ItemKey | null>();
   for (let i = 0; i < nItems; i++) {
     const at = Math.floor(r.float() * 24 * HOUR);
     const repo = r.pick(repos), by = r.pick(people);
     const red = r.chance(o.red ?? 0.1), conflict = r.chance(o.conflict ?? 0.05), infra = r.chance(o.infra ?? 0.02);
     const text = r.chance(0.3) ? "review and merge" : "merge";
     const delay = r.int(1, 20) * MIN;
-    const semantic = r.chance(o.semantic ?? 0.03), textual = r.chance(o.textual ?? 0.05), withMain = !red && r.chance(o.withMain ?? 0.02);
+    // A partner PR opens beside this one in the same repo: their combination fails CI though each passes alone (G9), or they
+    // touch the same lines (G1). The default branch then moves in what both touch, so their CI is stale and they share a batch.
+    const pairing: "semantic" | "textual" | null = !red && r.chance(o.semantic ?? 0.06) ? "semantic" : !red && r.chance(o.textual ?? 0.04) ? "textual" : null;
+    const withMain = !red && !pairing && r.chance(o.withMain ?? 0.03);
     let key: ItemKey | null = null;
-    const before = lastIn.get(repo);
-    lastIn.set(repo, () => key);
+    let partner: ItemKey | null = null;
     steps.push({ atMs: at, act: async (w) => {
       key = await w.github.openPr({ repo, author: `author-${i % 97}` });
       if (red) await w.github.checks(key, { state: "red", failing: [{ id: `test ${repo}::case_${i}`, check: SIM_CHECK }], durationMs: sim(w).state.repos.get(repo)!.ciMs });
       if (conflict) await w.github.mergeable(key, "conflicting");
       if (infra) w.pods.fail("workspace", "workspace", 1);
-      const prev = before?.();
-      const s = sim(w);
-      if (prev && s.github.item(prev).state === "open") {
-        if (semantic) s.github.pair(prev, key, "semantic");
-        if (textual) s.github.pair(prev, key, "textual");
+      if (pairing) {
+        partner = await w.github.openPr({ repo, author: `author-${(i + 50) % 97}` });
+        sim(w).github.pair(key, partner, pairing);
       }
     } });
-    if (withMain) steps.push({ atMs: at + 1, act: async (w) => {
-      if (!key || sim(w).github.item(key).state !== "open") return;
-      sim(w).github.failsWithMain(key, [{ id: `test ${repo}::with_main_${i}`, check: SIM_CHECK }]);
-      await sim(w).github.mainMoves(repo);
+    // Once their CI started: the default branch moves in what they touch (stale CI), or so that this PR now fails merged with it (G11, G12).
+    if (pairing || withMain) steps.push({ atMs: at + 1, act: async (w) => {
+      const s = sim(w);
+      if (!key || s.github.item(key).state !== "open") return;
+      if (withMain) s.github.failsWithMain(key, [{ id: `test ${repo}::with_main_${i}`, check: SIM_CHECK }]);
+      else for (const k of [key, partner]) if (k) s.github.touch(k);
+      await s.github.mainMoves(repo);
     } });
+    if (pairing) steps.push({ atMs: at + delay, act: async (w) => { if (partner) await w.github.comment(partner, by, `${SIM_MENTION} merge`); } });
     steps.push({ atMs: at + delay, act: async (w) => { if (key) await w.github.comment(key, by, `${SIM_MENTION} ${text}`); } });
   }
   for (let i = 0; i < (o.outages ?? 10); i++) {

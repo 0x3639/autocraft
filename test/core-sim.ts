@@ -62,8 +62,8 @@ function simHeadRead(world: Sim): HeadRead {
 }
 
 /**
- * The simulated world's own reason a head's green CI is stale: the default branch moved in what the PR touches, so it now fails
- * merged with it, or a PR whose combination with it fails landed after the head's CI started.
+ * The simulated world's own reason a head's green CI is stale: the default branch moved in what the PR touches (so it may now
+ * fail merged with it) after the head's CI started, or a PR whose combination with it fails landed after that.
  */
 export function worldFreshness(world: Sim): FreshnessRead {
   return async (repo, number, head) => {
@@ -71,6 +71,7 @@ export function worldFreshness(world: Sim): FreshnessRead {
     if (!it) return { fresh: true };
     if (it.mergeOnly && it.ci.get(head)?.state === "green") return { fresh: false, why: "the default branch moved in what it touches" };
     const since = Date.parse(it.heads.find((h) => h.sha === head)?.at ?? "");
+    if (it.touchedAt !== null && since < it.touchedAt) return { fresh: false, why: "the default branch moved in what it touches" };
     for (const [id, at] of world.state.repos.get(repo)?.landed ?? []) {
       if (at > since && world.state.semantic.has(pairKey(id, itemId(it.key)))) return { fresh: false, why: `${id} landed on the default branch after its CI started` };
     }

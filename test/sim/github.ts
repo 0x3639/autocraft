@@ -43,6 +43,8 @@ export type SimGithub = FakeGithub & {
   mainMoves(repo: string): Promise<void>;
   /** A commit by someone else lands on the default branch on lines the PR touches; GitHub's CI read is the first to show the conflict (G1). */
   landOver(item: ItemKey): Promise<void>;
+  /** The default branch moved in what the PR touches without breaking it: CI that started before now is stale. */
+  touch(item: ItemKey): void;
   /** Two PRs whose combination fails CI though each passes alone (G9), or that touch the same lines (G1). */
   pair(a: ItemKey, b: ItemKey, kind: "semantic" | "textual"): void;
   /** What fails on a commit holding these PRs (as `redWith`), or null when its CI passes. */
@@ -161,10 +163,11 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     await runCi(it, head, repoOf(it.key.repo).ciMs);
   };
   const runCi = async (it: ItemSim, head: string, ms: number): Promise<void> => {
+    // A pull_request run tests the PR merged with the default branch as it was when the run started: a failure only that merge has shows here.
+    const failing = it.mergeOnly;
     await writeChecks(it, head, { state: "pending", failing: [], transient: false });
     clock.at(clock.ms() + ms, async () => {
-      // A pull_request run tests the PR merged with the default branch: a failure only that merge has shows here.
-      if (!it.scripted.has(head) && it.head === head) await writeChecks(it, head, it.mergeOnly ? { state: "red", failing: it.mergeOnly, transient: false } : { state: "green", failing: [], transient: false });
+      if (!it.scripted.has(head) && it.head === head) await writeChecks(it, head, failing ? { state: "red", failing, transient: false } : { state: "green", failing: [], transient: false });
     });
   };
 
@@ -251,7 +254,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       key, kind: o.kind, author: o.author, state: "open", head, heads: head ? [{ sha: head, by: o.author, at: now() }] : [],
       branch: o.kind === "pr" ? o.branch ?? `change-${key.number}` : null, fork: o.fork ?? false, draft: o.draft ?? false,
       mergeable: "mergeable", closes: o.closes ?? null, scripted: new Set(), awaitingApproval: new Set(), ci: new Map(),
-      redMain: o.redMain ?? false, mergeOnly: o.failing ?? null, batchOf: o.batchOf ?? null,
+      redMain: o.redMain ?? false, mergeOnly: o.failing ?? null, batchOf: o.batchOf ?? null, touchedAt: null,
     };
     state.items.set(itemId(key), it);
     await q.run(q.k.insertInto("main.items").values({
@@ -563,6 +566,9 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     async landOver(k) {
       await gh.mainMoves(k.repo);
       await conflictByRead(itemOf(k));
+    },
+    touch(k) {
+      itemOf(k).touchedAt = clock.ms();
     },
     failsWithMain(k, failing) {
       itemOf(k).mergeOnly = failing;
