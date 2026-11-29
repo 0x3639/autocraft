@@ -381,11 +381,11 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       const text = body.trimStart();
       if (!text.startsWith(SIM_MENTION)) return;
       if (!state.commanded.has(itemId(k))) state.commanded.set(itemId(k), clock.ms());
-      await state.core.request(state.db, { actor: { login: author, githubId: githubId(author) }, on: k, items: [], text: text.slice(SIM_MENTION.length).trim(), via: "github", replyTo: id });
+      await state.core.request(state.db, { actor: { login: author, githubId: githubId(author) }, on: k, items: [], text: text.slice(SIM_MENTION.length).trim(), via: "github", replyTo: id, at: now() });
     },
     async command(k, login, text, via = "dashboard") {
       if (!state.commanded.has(itemId(k))) state.commanded.set(itemId(k), clock.ms());
-      await state.core.request(state.db, { actor: { login, githubId: githubId(login) }, on: k, items: [], text, via });
+      await state.core.request(state.db, { actor: { login, githubId: githubId(login) }, on: k, items: [], text, via, at: now() });
     },
     async mergeByHand(k, by) {
       const it = itemOf(k);

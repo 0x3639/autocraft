@@ -42,9 +42,11 @@ export async function runScenario(world: SimWorld, scenario: Scenario, steps: Co
   await saveSettings(db, [{ key: "core_v2", value: "1" }], "sim");
 
   let maxStepMs = 0;
-  const task: { flight: Promise<void> | null; did: number; error: unknown } = { flight: null, did: 0, error: null };
+  // `draining`: past the scenario's end no new task step starts, so the drain waits only for the one in flight. A step
+  // takes more than one settle() when it has work to read, so one is in flight after nearly every round.
+  const task: { flight: Promise<void> | null; did: number; error: unknown; draining: boolean } = { flight: null, did: 0, error: null, draining: false };
   const startTask = (): void => {
-    if (task.flight) return;
+    if (task.flight || task.draining) return;
     task.flight = steps.task(db, clock.now(), deps).then(
       (r) => { task.did += r.did; },
       (e: unknown) => { task.error ??= e; },
@@ -92,6 +94,7 @@ export async function runScenario(world: SimWorld, scenario: Scenario, steps: Co
   }
   const end = (acts.at(-1)?.atMs ?? 0) + scenario.settleMs;
   await until(end);
+  task.draining = true;
   for (const stop = end + (o.drainMs ?? 60 * 60_000); task.flight && clock.ms() - t0 < stop;) await until(clock.ms() - t0 + tick);
   rethrow();
   if (task.flight) throw new Error(`sim: a task step was still running ${o.drainMs ?? 60 * 60_000} ms after the end of ${scenario.name}`);
