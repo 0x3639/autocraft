@@ -3,8 +3,8 @@
 //
 // A copy into Postgres applies src/schema.pg.sql without its triggers, copies every table in key order keeping rowid and
 // identity values, sets every identity sequence past the copied keys (or to SQLite's AUTOINCREMENT counter), then
-// migrates it (triggers, runtime tables, stamp), copies the runtime tables' counters, and runs ANALYZE. A copy into SQLite creates the schema with `connect()`, drops the triggers for
-// the copy, then restores them, rebuilds the full-text indexes, and sets sqlite_sequence.
+// migrates it (triggers, runtime tables, stamp), copies the runtime tables' counters and logs, and runs ANALYZE. A copy into SQLite creates the schema with `connect()`, drops the triggers for
+// the copy, then restores them, rebuilds the full-text indexes and review_blockers, and sets sqlite_sequence.
 //
 // Digests are read through each side's Db, so they see the values the app sees: an integer stored as bigint, a bytea
 // read back, a text column that came back as something else all show up as a mismatch.
@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { planChangesSql } from "./plan-triggers.ts";
 import type { Param, Row, Value } from "./index.ts";
 import { connect } from "../db.ts";
 import { connectDb, dbFor, isPgUrl, loadPg } from "./open.ts";
@@ -20,15 +21,13 @@ import { MIGRATION_LOCK_KEY, pgSchemaSql } from "./pg-migrate.ts";
 import { migratePg } from "./pg-triggers.ts";
 import { pgConnectionString } from "./postgres.ts";
 import { HAND_TRIGGERS } from "./pg-schema.ts";
-import { PLAN_CHANGE_TABLES } from "./sqlite-backfill.ts";
 
 /**
- * Tables the app creates when it opens a database (src/db/live.ts), not in the schema file, and the planner's change log
- * that older releases made (PLAN_CHANGE_TABLES). On Postgres the live tables come with the runtime triggers
- * (`migratePgTarget`), so a copy into Postgres copies them after that, values as they are. A copy or comparison skips them
- * when only one side has them; live_flush exists only on Postgres.
+ * Tables the app creates when it opens a database (src/db/live.ts, src/db/plan-triggers.ts), not in the schema file. On
+ * Postgres they come with the runtime triggers (`migratePgTarget`), so a copy into Postgres copies them after that, values
+ * as they are. A copy or comparison skips them when only one side has them; live_flush exists only on Postgres.
  */
-export const RUNTIME_TABLES = new Set<string>(["change_seq", "live_flush", ...PLAN_CHANGE_TABLES]);
+export const RUNTIME_TABLES = new Set(["change_seq", "item_changes", "plan_full", "plan_full_causes", "plan_shadow_diffs", "plan_pass_stats", "plan_bulk", "review_blockers", "live_flush"]);
 
 /**
  * Rows a copy leaves where they are and a comparison leaves out: the schema stamp and the Postgres schema generation
@@ -476,10 +475,14 @@ async function clearTables(db: QueryDb, tables: string[]): Promise<() => Promise
 }
 
 async function finishSqlite(db: QueryDb, triggers: string[]): Promise<void> {
+  const sync = db.sync;
+  if (!sync) throw new Error("SQLite target without a connection");
   const fts = (await db.prepare("SELECT name FROM main.sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%fts5%'").all()) as { name: string }[];
   await db.write(async () => {
     for (const sql of triggers) await db.script(sql);
     for (const { name } of fts) await db.script(`INSERT INTO main.${qi(name)} (${qi(name)}) VALUES ('rebuild')`);
+    // Rebuilds review_blockers from opus_reviews (and the plan triggers again): the source may not have the table.
+    await db.script(planChangesSql(sync));
   });
 }
 
@@ -549,7 +552,7 @@ export async function copyDatabase(o: CopyOptions): Promise<CopyResult> {
         await setPgSequences(d.db, copied, srcSeqs);
         await migratePgTarget(o.to);
         log(`sequences, migration: indexes and triggers (${fmtMs(performance.now() - t)})`);
-        // The migration created the runtime tables the target lacked; their counters come over as they are.
+        // The migration created the runtime tables the target lacked; their counters and logs come over as they are.
         d.tables = await pgTables(d.db);
         const late = matchTables(src, d, o.skipExtra === true).both.filter(([a]) => !copied.has(a.name));
         if (late.length) {

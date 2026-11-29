@@ -5,9 +5,10 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { dropPlanChangesSync, fillHashesSync, fillTextRefs } from "./db/sqlite-backfill.ts";
+import { fillHashesSync, fillTextRefs, bulkWritesSync } from "./db/sqlite-backfill.ts";
 import "./trigger-sources.ts";
 import { BOOKKEEPING_COLUMNS, liveSql } from "./db/live.ts";
+import { planChangesSql } from "./db/plan-triggers.ts";
 import { JEV_USD_PER_INPUT_TOKEN } from "./prompts/index.ts";
 import { JEV_NEEDS_DECISION_YES, JEV_SECURITY_YES } from "./classify/parse.ts";
 import { envVar } from "./env.ts";
@@ -931,11 +932,11 @@ function buildItemStage(db: DatabaseSync): void {
   db.exec("BEGIN IMMEDIATE");
   try {
     if (!db.prepare("SELECT 1 FROM main.settings WHERE key = 'item_stage_built'").get()) {
-      db.exec(`INSERT OR REPLACE INTO main.item_stage (repo, number, stage, at, reviewed)
+      bulkWritesSync(db, "item-stage", () => db.exec(`INSERT OR REPLACE INTO main.item_stage (repo, number, stage, at, reviewed)
         SELECT repo, number, stage, at, reviewed FROM (
           SELECT repo, number, stage, at, MAX(stage = 'reviewed') OVER (PARTITION BY repo, number) AS reviewed,
             ROW_NUMBER() OVER (PARTITION BY repo, number ORDER BY at DESC, rowid DESC) AS rn FROM main.stages
-        ) WHERE rn = 1`);
+        ) WHERE rn = 1`));
       db.exec("INSERT INTO main.settings (key, value) VALUES ('item_stage_built', '1')");
     }
     db.exec("COMMIT");
@@ -964,7 +965,7 @@ function buildDecisionItems(db: DatabaseSync): void {
 
 /** Identifies the schema this code expects; the database stores the stamp it was last migrated with. */
 function schemaStamp(sql: string): string {
-  return createHash("sha256").update(sql).update(JSON.stringify([ADDED_COLUMNS, DROPPED_COLUMNS, ADDED_INDEXES, MIGRATION_VERSION, liveSql(), BOOKKEEPING_COLUMNS])).digest("hex").slice(0, 16);
+  return createHash("sha256").update(sql).update(JSON.stringify([ADDED_COLUMNS, DROPPED_COLUMNS, ADDED_INDEXES, MIGRATION_VERSION, liveSql(), planChangesSql(), BOOKKEEPING_COLUMNS])).digest("hex").slice(0, 16);
 }
 
 function stampOf(db: DatabaseSync): string | null {
@@ -1030,7 +1031,7 @@ function open(path: string): DatabaseSync {
   try {
     if (stampOf(db) !== stamp) {
       db.exec(liveSql(db));
-      dropPlanChangesSync(db);
+      db.exec(planChangesSql(db));
     }
     db.exec("COMMIT");
   } catch (e) {

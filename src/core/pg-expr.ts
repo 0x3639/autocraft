@@ -1,5 +1,8 @@
-// Postgres forms of the SQLite fragments the live-topic registry is written in (src/db/live.ts), for the Postgres triggers
-// (src/db/pg-triggers.ts).
+// Postgres forms of the SQLite fragments the change-log and live-topic registries are written in (src/db/plan-inputs.ts,
+// src/live.ts), for the Postgres triggers (src/db/pg-triggers.ts).
+
+/** A stored JSON text `x` when it is an array, else '[]' (Postgres; CASE keeps the cast from running on text that is not JSON). */
+export const pgJsonArray = (x: string): string => `COALESCE(CASE WHEN json_valid(${x}) THEN CASE WHEN json_typeof(${x}::json) = 'array' THEN ${x}::json END END, '[]'::json)`;
 
 /** Replaces each `CAST(x AS INTEGER)` with `ac_int(x)`, SQLite's text-to-integer rule on Postgres (a numeric prefix, else 0). */
 function castInts(sql: string): string {
@@ -23,7 +26,7 @@ function castInts(sql: string): string {
 /**
  * A SQLite condition or subquery of the registries in Postgres syntax: IS NOT between values → IS DISTINCT FROM, no unary +
  * on columns, integer casts through ac_int. Throws on SQLite's JSON functions and GLOB, which need a written Postgres form
- * (the trigger source's `pg`).
+ * (PlanInput.pg).
  */
 export function pgExpr(sql: string): string {
   if (sql === "1") return "true";
