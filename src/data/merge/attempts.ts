@@ -10,7 +10,7 @@ import { addStageEvents } from "../stages/index.ts";
 import { mergedInfoOf, refOf, short } from "./read.ts";
 import type { AttemptInput, MergeRow, MergedInfo, RefKey } from "./types.ts";
 
-/** The merged half of `loadMergeFacts` for callers outside the planner. 1 statement. */
+/** The merged history of each PR in `keys`. 1 statement. */
 export async function loadMergedInfo(db: Db, keys: KeySource): Promise<Map<RefKey, MergedInfo>> {
   return await mergedInfoOf(db, keys);
 }

@@ -84,8 +84,10 @@ test("a red-main PR's car whose CI fails only its targets fails, though main fai
     w.gh.live(car.pr_number, { ci: "failure" });
     await w.db.prepare(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('app', ?, 'main', 'red', ?, ?, ?, ?, ?)`)
       .run(car.base_sha, JSON.stringify([{ name: CHECK }]), JSON.stringify([{ name: CHECK, state: "failure" }]), T0, T0, T0);
-    await w.db.prepare(`INSERT INTO ci_vs_main (repo, number, head, main_head, state, checks, failing, reason, reads, first_at, read_at) VALUES ('app', ?, ?, ?, 'not-new', ?, ?, NULL, 1, ?, ?)`)
-      .run(car.pr_number, car.commit_sha, car.base_sha, JSON.stringify([CHECK]), JSON.stringify([CHECK]), T1, T1);
+    // The car's log and main's at its base name the same failing test.
+    const keys = JSON.stringify({ [CHECK]: { steps: [{ step: "test", keys: ["test parser::empty"], targets: [], crash: false }], tests: ["parser::empty"], summary: null, bad: null, runId: null } });
+    for (const [table, sha] of [["main_ci_failures", car.base_sha], ["pr_head_failures", car.commit_sha]] as const)
+      await w.db.prepare(`INSERT INTO ${table} (repo, head_sha, state, keys, reason, read_at) VALUES ('app', ?, 'read', ?, NULL, ?)`).run(sha, keys, T1);
     const pass = await runQueue(w.db, queueOf([], [5], redMain), JOB, deps);
     const failed = of(pass.events, "failed-alone");
     if (redMain) {

@@ -7,8 +7,8 @@
 // default 1: one batch at a time) cars are in flight, the first built on the default branch and each next one on the tip of the car
 // below it. A car lands only after every car below it landed; a car whose car below ended without landing is closed and its PRs
 // go back to the queue. Split halves and a traced PR's tests are built beside the train on the failed car's base. A red batch is
-// worked out without a model, cheapest first: checks that were red on the default branch at the base too blame no PR
-// (the batch is rebuilt on a newer head, or waits); a failure the log traces to members (batch-blame.ts) tests those
+// worked out without a model, cheapest first: failures that are all the default branch's (by test, src/mainci/no-new.ts) blame no PR
+// and let it merge; a failure the log traces to members (batch-blame.ts) tests those
 // alone and rebuilds the rest without them; otherwise the failed runs are rerun once (a flake); then the batch is
 // split in half and each half retried. A single PR still red goes to its CI fix. When the default branch moves, the batch
 // is rebuilt on the new head. Every rebuild also takes the PRs a new batch would take now, and a batch whose CI
@@ -36,14 +36,14 @@ import { setPipelineLogin } from "../github/pipeline-account.ts";
 import { commitIdentity, type Identity } from "../github/identity.ts";
 import { branchOf, forkOf, mainHeadOf } from "../github/fork.ts";
 import type { Querier } from "../mirror.ts";
-import { refreshChecks, type PrChecks } from "../github/pr-checks.ts";
+import { refreshChecks } from "../github/pr-checks.ts";
 import { BatchGit } from "./batch-git.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
 import { baseRefusal, recordLiveBase } from "./base.ts";
-import { allowFailedArgs, ciNow, commandNote, excusable, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
+import { allowFailedArgs, ciNow, commandNote, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
 import { liveGateChecked } from "./changes-requested.ts";
-import { baseRed, headFailures, judgeHead, vsMainStatus } from "../mainci/no-new.ts";
+import { headFailures } from "../mainci/no-new.ts";
 import type { FailingTest } from "../item/contract.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import type { BatchCand, MemberInfo, MergeSource } from "./source.ts";
@@ -52,9 +52,9 @@ import { jobItem } from "../runner/job-items.ts";
 import { leaseItem } from "../runner/leases.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { addAudit } from "../data/control/index.ts";
-import { loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTrains, loadVsMainAt, MAX_TRAIN_DEPTH, openBatch, recordLanded as saveLanded, saveTrainDepth, saveTrainNote, updateBatches, type VsMainRow } from "../data/merge/index.ts";
+import { loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTrains, MAX_TRAIN_DEPTH, openBatch, recordLanded as saveLanded, saveTrainDepth, saveTrainNote, updateBatches } from "../data/merge/index.ts";
 import type { BatchRow } from "../data/merge/types.ts";
-import { loadChecks, loadItems, loadMainCiAt } from "../data/mirror/index.ts";
+import { loadChecks, loadItems } from "../data/mirror/index.ts";
 import { BEHIND_REBUILDS, BEHIND_REBUILT, sizeOf } from "../core/rules.ts";
 import { loadItemAreas } from "../data/triage/index.ts";
 import { loadRepoScopes } from "../data/control/index.ts";
@@ -349,7 +349,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
         continue;
       }
       // The review must have read the diff against the default branch too, or the batch would bring in commits no review read.
-      const baseWhy = await baseRefusal(db, repo, c.head, c.number, info.baseRef);
+      const baseWhy = await baseRefusal(db, repo, info.baseRef);
       if (baseWhy) { log(`  ${refOf(c.number)}: left out: ${baseWhy}`); continue; }
       const g = await source.grant({ number: c.number, head: c.head }, liveRead, { batch: true });
       if ("refused" in g) { log(`  ${refOf(c.number)}: left out: ${g.refused}`); continue; }
@@ -660,44 +660,19 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     }
   }
 
-  /** The gate checks that failed on the default branch at `sha`, from the main CI poll; null when that head was not polled. */
-  async function redOnMainAt(sha: string): Promise<Set<string> | null> {
-    const row = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
-    if (!row) return null;
-    try {
-      return new Set((JSON.parse(row.failing) as { name?: string }[]).map((f) => f.name ?? "").filter(Boolean));
-    } catch {
-      return null;
-    }
-  }
-
   /**
-   * Upstream CI failed on the batch PR. In order: checks red on the default branch at the base too blame no PR; a
-   * failure the log traces drops those PRs (tested alone); otherwise the failed runs are rerun once; then the batch fails.
+   * Upstream CI failed on the batch PR with a failure that is not all the default branch's (ciNow): a failure the log traces drops
+   * those PRs (tested alone); otherwise the failed runs are rerun once; then the batch fails.
    */
-  async function red(b: BatchView, members: BatchMember[], names: string[], vs: VsMainRow | null): Promise<void> {
+  async function red(b: BatchView, members: BatchMember[], names: string[]): Promise<void> {
     const optional = new Set(await optionalChecks(db, repo));
     const failing = names.filter((n) => !optional.has(n));
-    const why = `upstream CI failed on the batch PR${failing.length ? `: ${vs?.state === "new" && vs.reason ? vs.reason : failing.join(", ")}` : ""}`;
+    const why = `upstream CI failed on the batch PR${failing.length ? `: ${failing.join(", ")}` : ""}`;
     // A red car with a car below in flight is worked out only once it is the bottom car: its tip holds the cars below, so the failure
     // may be theirs, and a car built on its base would sit on them too.
     if (await belowOf(b)) {
       const note = `${why}; ${CAR_BELOW_NOTE}`;
       if (b.summary !== note) { await updateBatch(db, b.id, at(), { summary: oneLine(note, 400) }); log(`  ${b.branch}: ${note}`); }
-      s.waiting.push(b.branch);
-      return;
-    }
-    // A failure the comparison with main's found new is some member's: the base does not excuse it. A car's base is the default
-    // branch under its train.
-    const root = rootOf(b);
-    const atBase = vs?.state === "new" ? null : await redOnMainAt(root);
-    // A red-main PR's targets failing at the base too are its own failure to fix, not the base's.
-    const excused = excusable(failing, targetsOf(members));
-    if (atBase && failing.length && failing.every((n) => atBase.has(n) && excused.includes(n))) {
-      const head = await d.mainHead(repo, branch);
-      if (head && head !== root) return supersede(b, members, `${failing.join(", ")} failed on ${branch} at the base too; rebuilt on ${short(head)}`);
-      const note = `${failing.join(", ")} failed on ${branch} at the base too; waits for ${branch} to change`;
-      if (b.summary !== note) { await updateBatch(db, b.id, at(), { summary: note }); log(`  ${b.branch}: ${note}`); }
       s.waiting.push(b.branch);
       return;
     }
@@ -857,22 +832,6 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     log(`  ${b.branch}: merged ${members.length} PR${members.length === 1 ? "" : "s"}`);
   }
 
-  /**
-   * The batch PR's red CI against main at the train's root (src/mainci/no-new.ts), read now when due: the comparison row, null when none
-   * applies (that head is not red with the failing checks), or "wait" while a log is read again after its backoff.
-   */
-  async function vsMain(b: BatchView, ch: PrChecks): Promise<VsMainRow | null | "wait"> {
-    const red = await baseRed(db, repo, rootOf(b));
-    const optional = await optionalChecks(db, repo);
-    const failing = ch.checks.filter((c) => c.state === "failure" && !optional.includes(c.name)).map((c) => c.name);
-    const prev = await loadVsMainAt(db, repo, ch.number, ch.head_oid);
-    const st = vsMainStatus({ failing, red, row: prev, now: d.now().getTime() });
-    if (st.skip) return null;
-    const row = st.due ? (await judgeHead(db, gh, { repo, number: ch.number, head: ch.head_oid, failing, red: red!, prev, now: d.now() })).row : st.row;
-    if (row && row.state !== "unread") log(`  ${b.branch}: CI compared with ${branch}'s at the base: ${row.state}${row.reason ? ` (${row.reason})` : ""}`);
-    return !row || row.state === "unread" ? "wait" : row;
-  }
-
   async function land(b: BatchView, members: BatchMember[], q: Map<number, MemberInfo>): Promise<void> {
     // One query for the batch PR and its members: the members must still be open at the head that was batched.
     const checks = await refreshChecks(db, d.querier, repo, [b.pr_number!, ...members.map((m) => m.number)]);
@@ -894,16 +853,10 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     if (live.length < members.length) return supersede(b, live, "a PR in the batch was closed, merged, pushed to or turned into a draft");
     // A red-main PR's targets count as red: main failing them too excuses nothing (design 4.4 step 3).
     const targets = targetsOf(members);
-    let ci = await ciNow(db, repo, ch, rootOf(b), targets);
-    let vs: VsMainRow | null = null;
-    if (ci === "failure") {
-      // While main is red, the batch PR's failing checks are compared with main's: failures only where main fails let it merge.
-      const judged = await vsMain(b, ch);
-      if (judged === "wait") { s.waiting.push(b.branch); return; }
-      vs = judged;
-      if (vs?.state === "not-new") ci = await ciNow(db, repo, ch, rootOf(b), targets);
-    }
-    if (ci === "failure") return red(b, members, ch.checks.filter((c) => c.state === "failure").map((c) => c.name), vs);
+    // While main is red, failures that are all main's at the train's root or at its current head (by test) let the batch PR merge.
+    const { ci, unread } = await ciNow(db, repo, ch, rootOf(b), targets);
+    if (unread) { log(`  ${b.branch}: a failing check's log is not read yet; waits`); s.waiting.push(b.branch); return; }
+    if (ci === "failure") return red(b, members, ch.checks.filter((c) => c.state === "failure").map((c) => c.name));
     if (ch.mergeable === "CONFLICTING") return supersede(b, members, `the batch PR conflicts with ${branch}`);
     const moved = await movedAway(b);
     if (moved === "wait") { s.waiting.push(b.branch); return; }
@@ -942,7 +895,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     // The merge state the checks read may have been older than this read.
     if (info.mergeState === "BEHIND") return behindBatch(b, members);
     // The batch PR is ours but a maintainer may review it too.
-    const own = await liveGateChecked(db, d.querier, repo, b.pr_number!, "", log);
+    const own = await liveGateChecked(d.querier, repo, b.pr_number!, log);
     if (own === null) { s.waiting.push(b.branch); return; }
     if (own.blocked) {
       if ((await getBatch(db, b.id)).state !== "open") { log(`  ${b.branch}: ended meanwhile; left alone`); return; }
@@ -959,9 +912,9 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     for (const m of members) {
       // A member retargeted or reviewed again against another base since the batch was built: what lands is no longer what its review read.
       const mirrored = mirror.get(refOf(m.number))?.base_ref ?? branch;
-      const baseWhy = mirrored !== branch ? `its base branch is ${mirrored}, not ${branch}` : await baseRefusal(db, repo, m.head_oid, m.number, branch);
+      const baseWhy = mirrored !== branch ? `its base branch is ${mirrored}, not ${branch}` : await baseRefusal(db, repo, branch);
       if (baseWhy) return supersede(b, members.filter((x) => x !== m), `${refOf(m.number)} left the batch: ${baseWhy}`);
-      const gate = await liveGateChecked(db, d.querier, repo, m.number, m.head_oid, log);
+      const gate = await liveGateChecked(d.querier, repo, m.number, log);
       if (gate === null) { s.waiting.push(b.branch); return; }
       if (gate.blocked) return supersede(b, members.filter((x) => x !== m), `a PR in the batch has a review: ${gate.blocked}`);
     }

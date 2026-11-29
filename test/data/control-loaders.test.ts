@@ -3,11 +3,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db, Dialect } from "../../src/db/index.ts";
-import { queryDb } from "../../src/db/query-db.ts";
 import {
-  addAudit, addOwnCommits, addPushOutcomes, addTrackedRepo, countPushOutcomes, evaluatePushBreakers, listAudit, listAuditPage, listPushOutcomes, loadActBlocked,
-  loadAssignments, loadAuditActions, loadAuditMax, loadOwnCommits, loadPaceWaits, loadPushFacts, loadPushOutcomeEdges, loadRepoGuards,
-  loadMainFixApprovals, loadRepoSwitches, loadStageLimits, loadTrips, loadWriteLog, onRepos, pushesUnsettled, resetLimitCounts, resolvePushes, resumeTrips, setMainFixApproval,
+  addAudit, addOwnCommits, addTrackedRepo, listAudit, listAuditPage, loadActBlocked,
+  loadAssignments, loadAuditActions, loadAuditMax, loadOwnCommits, loadPaceWaits, loadRepoGuards,
+  loadMainFixApprovals, loadRepoSwitches, loadStageLimits, loadTrips, loadWriteLog, onRepos, resetLimitCounts, resumeTrips, setMainFixApproval,
   setRepoSwitches, setStageLimit, tripStage,
 } from "../../src/data/control/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
@@ -61,21 +60,6 @@ bothFlat("switch loaders and guards read in a fixed number of statements", seedR
 bothFlat("switch writer changes many rows in a fixed number of statements", async (db, n) => { for (const r of repos(n)) await addTrackedRepo(db, { name: r, by: "op" }); },
   (db, n) => setRepoSwitches(db, repos(n).map((repo) => ({ repo, on: true })), "op"));
 
-const outcomeRows = (n: number) => refs(n).map((r) => ({ action: "fixup-push", repo: r.repo, number: r.number, from: `a${r.number}`, to: `b${r.number}` }));
-
-bothFlat("push outcome loaders and the recorder use a fixed number of statements", async (db, n) => { await addPushOutcomes(db, outcomeRows(n)); },
-  async (db, n) => {
-    await db.together(() => Promise.all([loadPushFacts(db, refs(n)), loadPushOutcomeEdges(db, refs(n)), listPushOutcomes(db, { refs: refs(n).map((r) => `${r.repo}#${r.number}`) }),
-      countPushOutcomes(db, refs(n).map((r) => `${r.repo}#${r.number}`)), pushesUnsettled(db, repos(n))]));
-    await addPushOutcomes(db, outcomeRows(n).map((r) => ({ ...r, to: `c${r.number}` })));
-  });
-
-bothFlat("settling pushes and evaluating breakers use a fixed number of statements", async (db, n) => { await addPushOutcomes(db, outcomeRows(n)); },
-  async (db, n) => {
-    await resolvePushes(db, refs(n).map((r) => ({ repo: r.repo, number: r.number, head_oid: `b${r.number}`, checks: JSON.stringify([{ name: "ci", state: "success" }]) })));
-    await evaluatePushBreakers(db, repos(n).map((repo) => ({ stage: "fixup", repo })));
-  });
-
 bothFlat("breakers load and trip in a fixed number of statements", async (db, n) => { await tripStage(db, [{ key: "fixup", reason: "r", evidence: [], at: "2026-01-01T00:00:00Z" }]); await resumeTrips(db, ["fixup"], "op"); },
   async (db, n) => {
     await db.together(() => Promise.all([loadTrips(db), loadTrips(db, { keys: repos(n).map((r) => `merge:${r}`) })]));
@@ -117,20 +101,6 @@ both("a trip is set once: a second trip of an active breaker changes nothing and
   assert.equal((await listAudit(db, { actions: ["stage-trip"] })).length, 1);
   await resumeTrips(db, ["fixup:app"], "op");
   assert.deepEqual(await tripStage(db, [{ key: "fixup:app", reason: "third", evidence: [], at }]), ["fixup:app"]);
-});
-
-both("a push is recorded once per head and action, and two breaking repos trip the stage", async (db) => {
-  const base = { action: "fixup-push", number: 1, from: "a", to: "b" };
-  await addPushOutcomes(db, [{ ...base, repo: "app" }, { ...base, repo: "app" }, { ...base, repo: "lib" }, { action: "merge-batch", repo: "app", number: 1, from: "a", to: "z" }]);
-  await addPushOutcomes(db, [{ ...base, repo: "app" }]);
-  assert.equal((await listPushOutcomes(db, {})).length, 2);
-  const q = queryDb(db);
-  const red = JSON.stringify([{ name: "ci", state: "failure" }]);
-  // Seed a green "before" for both repos, then break them: two repos in a window trip the instance-wide breaker.
-  await q.run(q.k.updateTable("main.push_outcomes").set({ before_res: "green" }));
-  await resolvePushes(db, [{ repo: "app", number: 1, head_oid: "b", checks: red }, { repo: "lib", number: 1, head_oid: "b", checks: red }]);
-  const trips = await loadTrips(db);
-  assert.ok(trips.has("fixup") && trips.has("fixup:app") === false, "the window holds one broken push per repo");
 });
 
 both("the switch and Fix red main writers skip a repo already at that state and refuse an untracked repo", async (db) => {

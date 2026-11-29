@@ -9,11 +9,14 @@ import { apiRoutes } from "../src/dash/api/index.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
-import { tmpdir, world } from "./world-db.ts";
+import { T0, tmpdir, world } from "./world-db.ts";
 
 const keys = <T>() => (...k: (keyof T & string)[]): string[] => k;
 
-const w = await (await (await (await (await (await (await (await world()).repo()).pr(1)).review(1)).verified(1)).premerge(1, "clean")).pr(2, { ci: "failure" })).issue(3);
+const w = await (await (await (await world()).repo()).pr(1)).pr(2, { ci: "failure" });
+await w.issue(3);
+// PR 1 is under review in the item core.
+await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, started_by, started_at, started_via, updated_at) VALUES ('app', 1, 'pr', 'working', 'review', 'op', ?, 'test', ?)").run(T0, T0);
 await w.db.prepare("INSERT INTO security_scans (id, repo, state, started_by, started_at) VALUES (900, 'app', 'done', 'op', '2026-01-01T00:00:00Z')").run();
 await w.db.prepare(`INSERT INTO security_findings (repo, number, scan_id, area, title, severity, urgent, state, refs, reach, impact, fingerprint, fix_attempts, last_failure, created_at, updated_at)
   VALUES ('app', 1, 900, 'a', 't', 'high', 0, 'new', '[]', 'r', 'i', 'fp1', 1, 'the test passes without the fix', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();

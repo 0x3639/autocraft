@@ -1,11 +1,11 @@
-// Checks, review gates and diff facts (M01 mirror-a).
+// Checks and diff facts (M01 mirror-a).
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { KeySource } from "../keys.ts";
 import { keepKnownMergeableExpr } from "./fragments.ts";
 import { joinKeys, keyChunks, refKey, splitKey, type AnyQ } from "./shared.ts";
-import type { DiffFactsKey, DiffFactsRow, Gate, GateRead, PrChecksRow, PrChecksView, RefKey, RepoCiSignals } from "./types.ts";
+import type { DiffFactsKey, DiffFactsRow, PrChecksRow, PrChecksView, RefKey, RepoCiSignals } from "./types.ts";
 
 const CHECK_COLUMNS = kx.cols("pr_checks", "pc");
 
@@ -26,7 +26,7 @@ export async function loadChecks(db: Db, keys: KeySource, o?: { checksOnlyIfNotG
 /** Rows `saveChecks` writes in one statement: callers flush their pending rows at this count. */
 export const SAVE_CHECKS_ROWS = kx.BATCH_ROWS;
 
-/** Batched upsert, one `db.write`; a known `mergeable` at the same head survives UNKNOWN. The follow-ups (`recordRuns`, `resolvePushes`, `noteMergeable`) stay calls of their own modules. A PR given twice keeps its last row. */
+/** Batched upsert, one `db.write`; a known `mergeable` at the same head survives UNKNOWN. The follow-up (`recordRuns`) stays a call of its own module. A PR given twice keeps its last row. */
 export async function saveChecks(db: Db, rows: PrChecksRow[], at: string): Promise<void> {
   const last = [...new Map(rows.map((r) => [refKey(r.repo, r.number), r])).values()];
   if (!last.length) return;
@@ -79,47 +79,6 @@ export async function loadCheckSamples(db: Db, repos: string[]): Promise<Map<str
   for (const r of main!) out.get(r.repo)!.main.push(String(r.name));
   for (const s of out.values()) { s.pr.sort(); s.main.sort(); }
   return out;
-}
-
-/** Review gate rows of the PRs, or of every PR of a repo. */
-export async function loadGates(db: Db, keys: KeySource | { repo: string }): Promise<Map<RefKey, Gate>> {
-  const q = queryDb(db);
-  const cols = ["repo", "number", "blocked", "by_login", "read_at", "failures"] as const;
-  const out = new Map<RefKey, Gate>();
-  if (!Array.isArray(keys) && "repo" in keys && typeof keys.repo === "string") {
-    for (const r of await q.all(q.k.selectFrom("review_gates").select(cols).where("repo", "=", keys.repo), { label: "mirror.loadGates" })) out.set(refKey(r.repo, r.number), r);
-    return out;
-  }
-  const parts = await Promise.all(keyChunks(keys as KeySource).map((k) => q.all((joinKeys(db, q.k.selectFrom("review_gates as g"), k, "g") as AnyQ).select(cols.map((c) => `g.${c}`) as never), { label: "mirror.loadGates" })));
-  for (const rows of parts) for (const r of rows as Gate[]) out.set(refKey(r.repo, r.number), r);
-  return out;
-}
-
-/** Batched upsert of successful live reads; each resets the failure counter. A PR given twice keeps its last read. */
-export async function saveGates(db: Db, rows: GateRead[]): Promise<void> {
-  const last = [...new Map(rows.map((r) => [refKey(r.repo, r.number), r])).values()];
-  if (!last.length) return;
-  const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches(last)) {
-      await q.run(q.k.insertInto("review_gates").values(part.map((r) => ({ repo: r.repo, number: r.number, blocked: r.blocked, by_login: r.by_login, read_at: r.read_at, failures: 0 })))
-        .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["blocked", "by_login", "read_at", "failures"]))));
-    }
-  });
-}
-
-/** Batched increment of the gate failure counter; a key given twice counts twice. */
-export async function markGateFailures(db: Db, keys: RefKey[]): Promise<void> {
-  if (!keys.length) return;
-  const counts = new Map<RefKey, number>();
-  for (const k of keys) counts.set(k, (counts.get(k) ?? 0) + 1);
-  const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches([...counts])) {
-      await q.run(q.k.insertInto("review_gates").values(part.map(([k, n]) => ({ ...splitKey(k), failures: n })))
-        .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({ failures: eb("review_gates.failures", "+", eb.ref("excluded.failures")) }))));
-    }
-  });
 }
 
 const headRows = (heads: readonly DiffFactsKey[]) => heads.map((h) => [splitKey(h.ref).repo, splitKey(h.ref).number, h.head] as const);

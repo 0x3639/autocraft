@@ -1,13 +1,19 @@
 // A PR's green CI holds for a direct merge only while the default branch has not changed what the PR touches since the base the CI ran on:
 // its crates and their direct workspace neighbours, or the shared build files (dependency versions only for PRs that change a manifest).
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { exec, Git } from "../src/github/git.ts";
 import { freshnessAt } from "../src/merge/fresh.ts";
-import { sh } from "./journeys-world.ts";
 import { tmpdir } from "./world-db.ts";
+
+const sh = (cwd: string, ...args: string[]): string => {
+  const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout.trim();
+};
 
 const write = (root: string, files: Record<string, string>) => {
   for (const [p, text] of Object.entries(files)) { mkdirSync(dirname(join(root, p)), { recursive: true }); writeFileSync(join(root, p), text); }

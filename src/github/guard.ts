@@ -25,9 +25,7 @@ export const CLI_BY: By = { operator: "cli" };
 export const byOfJob = (requestedBy: string): By => (requestedBy === "pipeline" ? "pipeline" : { operator: requestedBy });
 
 /** The kinds of write a PR grant is made for; src/github/write.ts lets each grant make only its own kind's writes. */
-export type ActionKind =
-  | "review" | "post-review" | "approve-ci" | "merge" | "fixup" | "conflict" | "cifix" | "lint" | "followups"
-  | "classify" | "referee" | "prioritize" | "embed" | "dupes" | "label" | "act" | "implement" | "unassign";
+export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix" | "label" | "act" | "implement";
 
 /** An action as a grant names it: its kind, and the bucket where the kind has several. */
 export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; source?: string };
@@ -38,8 +36,8 @@ export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-is
 /** A repo's switch, the global switch and the repo's Fix red main approval. */
 export type RepoGate = { on: boolean; pipelineOn: boolean; mainFix: boolean };
 
-/** What a repo-level write is: a kind of write, `security` for a security fix's writes (approved per finding), or null for none of them. */
-export type RepoNeed = RepoWrite | "security" | null;
+/** What a repo-level write is: a kind of write, or null for none of them. */
+export type RepoNeed = RepoWrite | null;
 
 declare const guarded: unique symbol;
 
@@ -78,7 +76,7 @@ const make = <K extends ActionKind>(ref: Ref, a: Want<K>, head: string, as: Iden
  */
 export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): string | null {
   if (by === "pipeline" && !a.pipelineOn) return "The pipeline is off";
-  if (by !== "pipeline" || need === null || need === "security" || (need === "main-fix" && a.mainFix) || a.on) return null;
+  if (by !== "pipeline" || need === null || (need === "main-fix" && a.mainFix) || a.on) return null;
   return need === "main-fix" ? `Fix red main is not approved for ${repo}` : repoOffText(repo);
 }
 

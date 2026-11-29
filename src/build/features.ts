@@ -3,7 +3,7 @@
 // since every feature step runs in a pipeline job.
 import { cancelTasks } from "../data/build/index.ts";
 import { listSettings, readConfig, saveSettings } from "../data/control/index.ts";
-import { skipQueuedFeatureRuns } from "../data/merge/index.ts";
+import { skipQueuedPrBuilds } from "../data/merge/index.ts";
 import { listEnvs } from "./envs.ts";
 import { NIGHTLY_CHECKS } from "../nightly/checks.ts";
 import type { Db } from "../db/index.ts";
@@ -80,7 +80,7 @@ async function stopQueuedTasks(db: Db, f: BuildFeature, by: string, repo?: strin
   const step = FEATURE_STEP[f];
   if (!step) return;
   await cancelTasks(db, { step, repo }, by);
-  if (f === "screenshots" || f === "pr-builds") await skipQueuedFeatureRuns(db, f, repo);
+  if (f === "pr-builds") await skipQueuedPrBuilds(db, repo);
 }
 
 export async function featureStates(db: Db): Promise<{ feature: BuildFeature; on: boolean; repos: string[] }[]> {

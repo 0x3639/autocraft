@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { loadAllDiffFacts, loadChecks, loadCheckSamples, loadDiffFacts, loadGates, loadRepoCiSignals, markDiffRead, markGateFailures, removeDiffFacts, saveChecks, saveDiffFacts, saveGates, setDiffFactsIf } from "../../src/data/mirror/index.ts";
+import { loadAllDiffFacts, loadChecks, loadCheckSamples, loadDiffFacts, loadRepoCiSignals, markDiffRead, removeDiffFacts, saveChecks, saveDiffFacts, setDiffFactsIf } from "../../src/data/mirror/index.ts";
 import type { PrChecksRow } from "../../src/data/mirror/index.ts";
 import type { Db } from "../helpers/raw-db.ts";
 import { both, bothFlat } from "./mirror-fixture.ts";
@@ -38,17 +38,6 @@ both("loadRepoCiSignals and loadCheckSamples read a repo's latest rows", async (
   return [s.get("some"), samples.get("some")];
 });
 
-both("review gates: a read resets the failure counter, failures add up", async (db) => {
-  await markGateFailures(db, ["app#1", "app#1", "app#2"]);
-  await markGateFailures(db, ["app#1"]);
-  let g = await loadGates(db, { repo: "app" });
-  assert.deepEqual([g.get("app#1")!.failures, g.get("app#2")!.failures], [3, 1]);
-  await saveGates(db, [{ repo: "app", number: 1, blocked: 1, by_login: "rev", read_at: "t" }]);
-  g = await loadGates(db, refs(2));
-  assert.deepEqual([g.get("app#1")!.failures, g.get("app#1")!.blocked, g.get("app#2")!.failures], [0, 1, 1]);
-  return refs(2).map((r) => g.get(`${r.repo}#${r.number}`)!.failures);
-});
-
 both("diff facts: upsert only when a fact changed, compare-and-set, read mark and removal", async (db) => {
   await saveDiffFacts(db, [fact(1, "a"), fact(2, "b")], "insert-ignore");
   await saveDiffFacts(db, [fact(1, "a", { lines: 99 }), fact(3, "c")], "insert-ignore");
@@ -74,15 +63,14 @@ both("diff facts: upsert only when a fact changed, compare-and-set, read mark an
 const seedChecks = async (db: Db, size: number) => {
   await saveChecks(db, Array.from({ length: size }, (_, i) => check("app", i + 1, { overall: i % 2 ? "failure" : "none" })), "t");
   await db.write(async () => {
-    await db.run(db.k.insertInto("main.review_gates").values(Array.from({ length: size }, (_, i) => ({ repo: "app", number: i + 1, blocked: 0, by_login: "", read_at: "t", failures: 0 }))));
     await db.run(db.k.insertInto("main.diff_facts").values(Array.from({ length: size }, (_, i) => fact(i + 1, "h1"))));
   });
 };
 
-bothFlat("the check, gate and diff-fact loaders issue the same number of statements for 2 and 12 keys", seedChecks, async (db, size) => {
+bothFlat("the check and diff-fact loaders issue the same number of statements for 2 and 12 keys", seedChecks, async (db, size) => {
   const keys = refs(size);
   await db.together(async () => {
-    await Promise.all([loadChecks(db, keys), loadRepoCiSignals(db, ["app"]), loadCheckSamples(db, ["app"]), loadGates(db, keys), loadDiffFacts(db, keys),
+    await Promise.all([loadChecks(db, keys), loadRepoCiSignals(db, ["app"]), loadCheckSamples(db, ["app"]), loadDiffFacts(db, keys),
       loadDiffFacts(db, keys.map((k) => ({ ref: `${k.repo}#${k.number}`, head: "h1" })))]);
   });
 });
@@ -90,8 +78,6 @@ bothFlat("the check, gate and diff-fact loaders issue the same number of stateme
 bothFlat("the check and diff-fact writers issue the same number of statements for 2 and 12 rows", async () => {}, async (db, size) => {
   const n = Array.from({ length: size }, (_, i) => i + 1);
   await saveChecks(db, n.map((i) => check("app", i)), "t");
-  await saveGates(db, n.map((i) => ({ repo: "app", number: i, blocked: 0, by_login: "", read_at: "t" })));
-  await markGateFailures(db, n.map((i) => `app#${i}`));
   await saveDiffFacts(db, n.map((i) => fact(i, "h")), "upsert-if-changed");
   await setDiffFactsIf(db, n.map((i) => ({ key: { ref: `app#${i}`, head: "h" }, was: fact(i, "h"), to: fact(i, "h", { lines: 3 }) })));
   await markDiffRead(db, n.map((i) => ({ ref: `app#${i}`, head: "h" })), 5);
