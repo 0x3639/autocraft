@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { writePlanCache } from "../src/core/plan-cache.ts";
-import { MARKER, onlyWaitFlip, runPrStatus } from "../src/prstatus/index.ts";
+import { MARKER, onlyWaitFlip, runPrStatus, withoutPosition } from "../src/prstatus/index.ts";
 import type { Exec } from "../src/fixup/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { runCommand } from "../src/workflow/apply.ts";
@@ -126,4 +126,11 @@ test("a head line flipping between Running and waiting for a Task Runner is not 
   assert.equal(onlyWaitFlip(run, run.replace("(running)", "(done)")), false);
   assert.equal(onlyWaitFlip(wait, "**Held by ann, 10:00 UTC**\n\n1. review (done)\n2. merge (running)"), false);
   assert.equal(onlyWaitFlip(run, "**Queued: the merge**\n\n1. review (done)\n2. merge (running)"), true, "a job of the step that waits to start");
+});
+
+test("a status comment is not edited when only its place in line changed", () => {
+  const at = (n: number, head = "Waiting to merge") => `**${head}**\n\n#${n} in line\n\nParts:\n- **1** a`;
+  assert.equal(withoutPosition(at(7)), withoutPosition(at(6)));
+  assert.equal(withoutPosition("In the merge queue, next in line"), withoutPosition("In the merge queue, #3 in line"));
+  assert.notEqual(withoutPosition(at(7)), withoutPosition(at(7, "Fix-up in progress")));
 });

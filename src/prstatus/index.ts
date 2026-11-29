@@ -181,6 +181,9 @@ export function onlyWaitFlip(prev: string, line: string): boolean {
   return rest === rest2 && a !== b && ((running(a) && waiting(b)) || (waiting(a) && running(b)));
 }
 
+/** A comment text with its place in the merge line replaced by a fixed mark: the place moves with every PR that enters or leaves the line. */
+export const withoutPosition = (s: string): string => s.replace(/#\d+ in line|next in line|\d+ or more (?:PRs|items) ahead/gi, "<place>");
+
 const parseSteps = (s: string): HistoryStep[] => {
   try {
     const v: unknown = JSON.parse(s);
@@ -258,7 +261,8 @@ export async function statusDueIn(db: Db, repos: readonly string[], now: number 
     const first = facts.workflow ? !ended : !NO_FIRST_POST.has(status.step);
     const by = commander(w);
     const flip = prev?.line != null && prev.line !== line && onlyWaitFlip(prev.line, line) && Date.parse(prev.updated_at) > now - WAIT_FLIP_MS;
-    const edit = !flip && (prev?.line != null ? prev.line !== line : first);
+    // A change of the place in line alone never edits; an edit for another reason carries the current place.
+    const edit = !flip && (prev?.line != null ? withoutPosition(prev.line) !== withoutPosition(line) : first);
     // A question shown in the comment pings its asked people once; on an implementation's PR, not again after its issue (ping.ts).
     const wf = facts.workflow && !ended && !facts.workflow.quiet && facts.workflow.implementation === undefined ? facts.workflow.wf : null;
     const ping = wf ? pingDue(wf, [prev?.pinged, wf.number !== n ? prevOf.get(`${repo}#${wf.number}`)?.pinged : null]) : null;
