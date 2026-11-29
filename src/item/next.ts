@@ -467,6 +467,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // was asked (permissions-granted: the app's permissions changed, so the push is tried again).
         case "cannot-push": return f.github.head === c.head && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""))
           && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
+        case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
       }
   }
 }
@@ -562,8 +564,8 @@ function sensitiveAsk(f: PrFacts, reasons: string[]): Ask {
   };
 }
 
-function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: Command[]): Ask {
-  return { kind: "cannot", text, recommendation, cause: { kind: "cannot", head: f.github.head, rule, detail: f.merge.refused?.reason } };
+function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: Command[], detail = f.merge.refused?.reason): Ask {
+  return { kind: "cannot", text, recommendation, cause: { kind: "cannot", head: f.github.head, rule, detail } };
 }
 
 function humanRuleText(rule: CannotRule, reason: string | undefined): string {
@@ -667,13 +669,17 @@ function readySince(f: Facts, layer: InfraLayer, failedAt: string): boolean {
  * Check 15 while no check reported at the head (design 5.1). The item waits `ci` until the report bound (twice the repo's median
  * CI time, at least 30 minutes) counted from when the head was seen; at the bound AutoCraft cancels and reruns the head's
  * workflow runs once (`restart-ci`). With no run to restart, a restart that failed, or still no check by the next bound after
- * it, the item waits `github` "ci-silent", which health lists. A check that reports, or a new head, ends each of these.
+ * it, only a person can start CI (a disabled or broken workflow, path filters the head does not match): the approver is asked
+ * `cannot`. A restart sent before a person's answer or command no longer counts (`triesSince`), so a yes restarts the runs once
+ * more. A check that reports, or a new head, ends each of these.
  */
 function unreported(f: PrFacts): Next {
   const ci = f.ci, head = f.github.head;
   const bound = ciReportBoundMs(ci.medianMs);
   const minutes = Math.round(bound / 60_000);
-  const sent = ci.restart?.last ?? null;
+  const answered = f.row.triesSince;
+  const last = ci.restart?.last ?? null;
+  const sent = last && !(last.state !== "pending" && answered !== null && Date.parse(last.at) < Date.parse(answered)) ? last : null;
   // Sent and not settled: the next bound counts from when it settles, so the timer comes back once more after that.
   if (sent?.state === "pending") return wait(ciWait(f, undefined, { restart: true, reportBy: iso(Date.parse(sent.at) + bound) }), [], `Restarting the workflow runs at ${short(head)}, where no check reported`);
   if (sent?.state === "failed") return silent(f, `the restart of its workflow runs failed: ${sent.error ?? "no reason given"}`);
@@ -691,8 +697,9 @@ function unreported(f: PrFacts): Next {
 }
 
 function silent(f: PrFacts, reason: string): Next {
-  const head = f.github.head;
-  return githubWait(f, { what: "ci-silent", head, reason }, `CI never started at ${short(head)}: ${reason}`);
+  const at = short(f.github.head);
+  const text = `CI never started at ${at}: ${reason}. Start it on GitHub (enable or fix the workflow, or push a commit its filters run on), then reply yes to restart its workflow runs once more; a check that reports or a new head ends this.`;
+  return { type: "ask", ask: cannotAsk(f, "ci-silent", text, [], reason), why: `CI never started at ${at}: ${reason}` };
 }
 
 /**

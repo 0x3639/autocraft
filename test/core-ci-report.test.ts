@@ -1,14 +1,14 @@
 // CI that never reports, and a repo with no CI (design 5.1, Q5). A head with no check waits `ci` until its report bound, then
-// restarts its workflow runs once, and after the next bound (or with no run to restart) waits `github` "ci-silent"; the
-// report timer brings the item back at the bound. In a repo with no CI, AutoCraft's build and test of the head is its check:
+// restarts its workflow runs once, and after the next bound (or with no run to restart) asks the approver `cannot`, since only
+// a person can start CI; a yes restarts the runs once more. The report timer brings the item back at the bound. In a repo with no CI, AutoCraft's build and test of the head is its check:
 // nothing is green before it passed, a failure starts a ci-fix on its log, and the gate's build of AutoCraft's own push counts.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { next } from "../src/item/next.ts";
+import { causeHolds, next } from "../src/item/next.ts";
 import { buildCheckOf, buildSummary } from "../src/item/facts.ts";
-import { BUILD_CHECK_NAME, type CiFacts, type ItemRow, type Next, type PrFacts } from "../src/item/contract.ts";
+import { BUILD_CHECK_NAME, type CiFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { BUILD_CHECK_STEP, loadStepTasks } from "../src/data/build/index.ts";
 import { createTask } from "../src/build/tasks.ts";
 import { waitsDue } from "../src/data/item/index.ts";
@@ -28,7 +28,7 @@ function row(over: Partial<ItemRow> = {}): ItemRow {
   return {
     item: { repo: REPO, number: 7 }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: MIRA, approved: MIRA,
     acceptedHead: HEAD, seenHead: HEAD, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: at(0),
+    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: at(0), ...over,
   };
 }
 
@@ -54,10 +54,14 @@ const waitOf = (n: Next) => {
   assert.equal(n.type, "wait", `expected a wait, got ${n.type}: ${n.why}`);
   return n as Extract<Next, { type: "wait" }>;
 };
+const askOf = (n: Next) => {
+  assert.equal(n.type, "ask", `expected a question, got ${n.type}: ${n.why}`);
+  return (n as Extract<Next, { type: "ask" }>).ask;
+};
 const reportBy = (n: Next): number => Date.parse((waitOf(n).wait.detail as { reportBy?: string }).reportBy ?? "");
 const restart = (state: "pending" | "done" | "failed", when: string, runs: number | null) => ({ sent: 1, last: { state, at: when, runs, rerun: runs, error: state === "failed" ? "403" : null } });
 
-test("CI that never reports: the ci wait until the bound, one restart, then a github wait health lists", () => {
+test("CI that never reports: the ci wait until the bound, one restart, then a question to the approver", () => {
   // Before the bound: a ci wait whose report timer comes due at the bound, and no write.
   const early = waitOf(next(pr(at(10), {})));
   assert.equal(early.wait.kind, "ci");
@@ -78,19 +82,31 @@ test("CI that never reports: the ci wait until the bound, one restart, then a gi
   // While it is being sent, nothing is sent again.
   assert.equal(waitOf(next(pr(past, { restart: restart("pending", past, null) }))).effects.length, 0);
 
-  // Runs restarted: the bound counts again from the restart; past it the item waits github "ci-silent".
+  // Runs restarted: the bound counts again from the restart; past it the approver is asked, since only a person can start CI.
   const again = waitOf(next(pr(past, { restart: restart("done", past, 2) })));
   assert.equal(again.wait.kind, "ci");
   assert.ok(reportBy(again) > Date.parse(past));
-  const silent = waitOf(next(pr(new Date(reportBy(again) + 60_000).toISOString(), { restart: restart("done", past, 2) })));
-  assert.equal(silent.wait.kind, "github");
-  assert.equal((silent.wait.detail as { what?: string }).what, "ci-silent");
-  assert.equal(silent.effects.length, 0);
+  const later = new Date(reportBy(again) + 60_000).toISOString();
+  const silent = askOf(next(pr(later, { restart: restart("done", past, 2) })));
+  assert.equal(silent.kind, "cannot");
+  assert.equal(silent.cause.kind === "cannot" && silent.cause.rule, "ci-silent");
 
-  // No workflow run at the head, or a restart GitHub refused: the github wait at once.
+  // No workflow run at the head, or a restart GitHub refused: asked at once.
   for (const r of [restart("done", past, 0), restart("failed", past, null)]) {
-    assert.equal((waitOf(next(pr(past, { restart: r }))).wait.detail as { what?: string }).what, "ci-silent");
+    const q = askOf(next(pr(past, { restart: r })));
+    assert.equal(q.cause.kind === "cannot" && q.cause.rule, "ci-silent");
   }
+
+  // The question holds while nothing reports at the head, and is gone once a check reports.
+  const open = { id: 1, item: { repo: REPO, number: 7 }, state: "open", ...silent } as unknown as Question;
+  assert.equal(causeHolds(open, pr(later, { restart: restart("done", past, 2) })), true);
+  assert.equal(causeHolds(open, pr(later, { state: "pending", total: 1, running: 1, restart: restart("done", past, 2) })), false);
+
+  // A person's answer after the restart: the runs are restarted once more, under a new key, and the item waits on CI again.
+  const yes = waitOf(next(pr(later, { restart: restart("done", past, 2) }, { triesSince: later })));
+  assert.equal(yes.wait.kind, "ci");
+  assert.deepEqual(yes.effects.map((e) => e.kind), ["restart-ci"]);
+  assert.notEqual(yes.effects[0]?.key, restarted.effects[0]?.key);
 
   // A check that reports ends it: a running check is an ordinary ci wait with no bound.
   const reported = waitOf(next(pr(new Date(reportBy(again) + 60_000).toISOString(), { state: "pending", total: 1, running: 1, restart: restart("done", past, 2) })));
