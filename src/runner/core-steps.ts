@@ -13,7 +13,7 @@ import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
 import { reduce, reduceItem } from "../item/reduce.ts";
-import { loadFacts } from "../item/facts.ts";
+import { loadFacts, prefetchFreshness } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
@@ -253,17 +253,36 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
   }
   const at = clock();
   // The run's turns and cost were added turn by turn (noteRun).
-  await endRun(db, run.id, end, { at });
+  await finish(db, task, run.id, end, at);
   log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.outcome}`);
-  await emit(db, endEvent(task, run.id, end, at));
 }
 
 /** A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
-  const end: RunEnd = { end: "infra", layer: "runner", error: why };
-  if (!(await endRun(db, run.id, end, { at }))) return false;
-  await emit(db, endEvent(task, run.id, end, at));
-  return true;
+  return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
+}
+
+/**
+ * Ends a run and applies its end to the item in one transaction, so the item is never working without a claimed run (I2).
+ * Freshness reads git, so it is read before the transaction, as the reducer does on its own. When the reducer fails, the end
+ * is written alone and its event is sent again by the next task step (the ended run of a running task). False when the
+ * run had ended.
+ */
+async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string): Promise<boolean> {
+  const event = endEvent(task, runId, end, at);
+  await prefetchFreshness(db, task.item).catch(() => []);
+  try {
+    return await db.write(async () => {
+      if (!(await endRun(db, runId, end, { at }))) return false;
+      await reduceItem(db, event);
+      return true;
+    });
+  } catch (e) {
+    console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
+    if (!(await endRun(db, runId, end, { at }))) return false;
+    await emit(db, event);
+    return true;
+  }
 }
 
 function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent {
