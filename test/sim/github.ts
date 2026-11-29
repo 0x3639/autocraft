@@ -93,7 +93,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
   /** The fork's runs at `head` as the checks sync records them (ci_run_approvals): waiting, approved, or refused to AutoCraft. */
   const writeRuns = async (it: ItemSim, head: string, o: { waiting: boolean; denied?: boolean }): Promise<void> => {
     const run = { id: simRunId(head), name: SIM_CHECK, event: "pull_request" };
-    const row = { repo: it.key.repo, number: it.key.number, head_oid: head, cross_repo: 1, runs: JSON.stringify(o.waiting ? [run] : []), approved: JSON.stringify(o.waiting ? [] : [run.id]), reread: 0, failed: JSON.stringify(o.denied ? { denied: 1 } : {}), checked_at: now(), approved_at: o.waiting ? null : now() };
+    // An approved run is settled at once: the sim's CI result at the head is what follows.
+    const row = { repo: it.key.repo, number: it.key.number, head_oid: head, cross_repo: 1, runs: JSON.stringify(o.waiting ? [run] : []), approved: "[]", reread: 0, failed: JSON.stringify(o.denied ? { denied: 1 } : {}), checked_at: now(), approved_at: o.waiting ? null : now() };
     const { repo: _r, number: _n, ...set } = row;
     await q.run(q.k.insertInto("main.ci_run_approvals").values(row).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(set)));
   };

@@ -33,7 +33,7 @@ export type ReplayItem = {
   key(): ItemKey | null;
 };
 
-export type Replay = { start: string; items: ReplayItem[]; scenario: Scenario };
+export type Replay = { start: string; items: ReplayItem[]; scenario: Scenario; offline: string[]; runners: { login: string; repos: string[]; manualAtStart: boolean; flips: string[] }[]; limits: { step: string; perDay: number | null; set: boolean }[] };
 
 type Act = { at: number; act: (w: SimWorld, key: ItemKey) => Promise<void> };
 
@@ -62,13 +62,18 @@ export function commandText(parsed: unknown, fallback: string | null): string | 
 
 const MERGE: Command[] = [{ word: "merge", fullReview: false }];
 
-/** The review report an old Opus review stands for. Old take-fix fixes were not blocking under the owner's rules of 11-26. */
-export function reviewReport(r: { verdict: string | null; reason: string | null; fixes: string | null }): SessionReport {
+/**
+ * The review report an old Opus review stands for. Old take-fix fixes were not blocking under the owner's rules of 11-26. A
+ * hold stopped the item for a person, which v2's review reports as a decision; scripting it as a blocking finding instead
+ * would have v2's fix task make a change no old record shows.
+ */
+export function reviewReport(r: { verdict: string | null; reason: string | null; fixes: string | null; mode?: string | null }): SessionReport {
   const fixes = (() => { try { return (JSON.parse(r.fixes ?? "[]") as { file?: string; change?: string }[]) ?? []; } catch { return []; } })();
   switch (r.verdict) {
     case "take": return { outcome: "replied", summary: r.reason ?? "Take.", findings: [], accepted: true, recommendation: { text: "Merge it.", commands: MERGE } };
     case "take-fix": return { outcome: "replied", summary: r.reason ?? "Take with fixes.", accepted: true, findings: fixes.map((f) => ({ title: f.change ?? "Fix", detail: f.change ?? "", blocking: false, ...(f.file ? { file: f.file } : {}) })), recommendation: { text: "Fix, then merge.", commands: [{ word: "fix", parts: null }, ...MERGE] } };
-    case "hold": return { outcome: "replied", summary: r.reason ?? "Hold.", accepted: false, findings: [{ title: r.reason ?? "Blocking problem", detail: r.reason ?? "", blocking: true }], recommendation: { text: "Hold it.", commands: [{ word: "hold" }] } };
+    // A held delta review did not accept the author's new commits.
+    case "hold": return r.mode === "delta" ? { outcome: "replied", summary: r.reason ?? "Hold.", accepted: false, findings: [{ title: r.reason ?? "Blocking problem", detail: r.reason ?? "", blocking: true }] } : { outcome: "needs-decision", summary: r.reason ?? "Hold.", accepted: false, question: { kind: "decision", text: `The review holds it: ${r.reason ?? "a blocking problem"}`, recommendation: [{ word: "hold" }], options: [{ label: "Merge it", commands: MERGE }, { label: "Hold it", commands: [{ word: "hold" }] }] } };
     case "close": return { outcome: "replied", summary: r.reason ?? "Close.", accepted: false, findings: [], recommendation: { text: "Close it.", commands: [{ word: "close" }] } };
     default: return { outcome: "failed", summary: r.reason ?? "The review gave no verdict." };
   }
@@ -82,11 +87,19 @@ const INFRA_REASON = /HTTP 5\d\d|dialing backend|proxy error|connection closed|s
  * terms, so these rows script nothing.
  */
 const NO_OUTCOME = /^(superseded|linting)$/;
+/**
+ * Old conflict-merge states that are the old harness's own policy or limit, not a resolution's result: it asked the
+ * contributor first (asked) or stopped at its patch size limit (skipped). v2's conflict task resolves in the workspace.
+ */
+const CONFLICT_NO_OUTCOME = /^(asked|skipped)$/;
 
 /** The report of an old pushing step from its state; null when the row is no outcome of the work (NO_OUTCOME). */
 export function pushReport(kind: TaskKind, row: { state: string; reason: string | null; to_head: string | null }): SessionReport | InfraLayer | null {
   if (row.to_head || /^(pushed|merged|done)$/.test(row.state)) return { outcome: "pushed", summary: row.reason ?? "Pushed." };
   if (NO_OUTCOME.test(row.state) || (row.state === "failed" && /no failure log/.test(row.reason ?? ""))) return null;
+  if (kind === "conflict" && CONFLICT_NO_OUTCOME.test(row.state)) return null;
+  // The old CI fix left it to the contributor: it found nothing of its own to fix.
+  if (kind === "ci-fix" && row.state === "asked") return { outcome: "nothing-to-do", summary: row.reason ?? "Nothing to change.", notThePrs: true };
   if (/^(failed|stuck)$/.test(row.state) && INFRA_REASON.test(row.reason ?? "")) return "workspace";
   if (/nothing|none|not-pr|unrelated|skip/.test(row.state)) return { outcome: "nothing-to-do", summary: row.reason ?? "Nothing to change.", ...(kind === "ci-fix" ? { notThePrs: true } : {}) };
   return { outcome: "failed", summary: row.reason ?? `The ${kind} step ended ${row.state}.` };
@@ -94,8 +107,6 @@ export function pushReport(kind: TaskKind, row: { state: string; reason: string 
 
 /** The automatic merge rule's name as the old workflow tables record it; the pipeline's own lines are not a person's either. */
 export const RULE_STARTER = "automatic merge rule";
-/** The runner that opted in for the automatic rule's work in every replayed repo. */
-export const OPTED_IN_RUNNER = "opted-in-runner";
 const NOT_PEOPLE = new Set([RULE_STARTER, "pipeline", "cli"]);
 
 /** Event kinds of the old workflow log that are a person's command or answer. */
@@ -114,7 +125,7 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
   const first = new Map<string, (typeof flows)[number]>();
   for (const f of flows) if (!first.has(itemId(f))) first.set(itemId(f), f);
   const picked = [...first.values()].slice(0, o.limit ?? Infinity);
-  if (!picked.length) return { start: o.since, items: [], scenario: { name: "replay", repos: [], maintainers: [], steps: [], settleMs: 0 } };
+  if (!picked.length) return { start: o.since, items: [], offline: [], runners: [], limits: [], scenario: { name: "replay", repos: [], maintainers: [], steps: [], settleMs: 0 } };
 
   const startMs = Date.parse(picked[0]!.started_at) - 10 * 60_000;
   const rel = (at: string | null | undefined): number => Math.max(0, (at ? Date.parse(at) : startMs) - startMs);
@@ -221,8 +232,7 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
     } });
     const ends = (xs: (SessionReport | InfraLayer | null)[]) => xs.filter((x): x is SessionReport | InfraLayer => x !== null);
     const scripts: [TaskKind, (SessionReport | InfraLayer)[]][] = [
-      // A carried review is the old record of an earlier review copied to a new head, not a model run.
-      ["review", reviews.filter((r) => r.mode !== "carried").map(reviewReport)],
+      // Reviews are scripted by time below.
       ["fix", ends(fixups.map((x) => pushReport("fix", x)))],
       ["ci-fix", ends(cifixes.map((x) => pushReport("ci-fix", x)))],
       ["update", updates],
@@ -230,6 +240,7 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
       ["implement", ends(impls.map((x) => pushReport("implement", { state: x.state, reason: x.reason, to_head: x.pr_number !== null ? String(x.pr_number) : null })))],
     ];
     const scripted: ReplayItem["scripted"] = {};
+    let firstReview: SessionReport | null = null;
     for (const [kindOf, ends] of scripts) if (ends.length) scripted[kindOf] = ends.length;
     const mergedByAutoCraft = merges.length > 0;
     if (mergedByAutoCraft && !reviews.length && kind === "pr") missing.push("merged by AutoCraft with no review record");
@@ -243,7 +254,21 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
     steps.push({ atMs: openAt, act: async (w) => {
       key = kind === "pr" ? await w.github.openPr({ repo: k.repo, author, draft: row.is_draft === 1, fork }) : await w.github.openIssue({ repo: k.repo, author });
       for (const [kindOf, ends] of scripts) if (ends.length) w.runners.script(key, kindOf, ends);
+      if (firstReview) w.runners.script(key, "review", [firstReview, firstReview, firstReview]);
     } });
+    // Each old review stands for the reviews v2 runs from shortly before it (20 minutes, not before the previous old review)
+    // until the next: v2 runs its own number of reviews, so a queue in order would pair them with the wrong heads. A carried
+    // review is the old record of an earlier review copied to a new head, not a model run.
+    const ran = reviews.filter((r) => r.mode !== "carried");
+    if (ran.length) scripted.review = ran.length;
+    let prevAt = openAt;
+    for (const [n, r] of ran.entries()) {
+      const at = n === 0 ? openAt : Math.max(prevAt + 1, rel(r.at) - 20 * 60_000);
+      prevAt = rel(r.at);
+      const report = reviewReport(r);
+      if (n === 0) firstReview = report;
+      else acts.push({ at, act: async (w, key) => { sim(w).runners.rescript(key, "review", [report, report, report]); } });
+    }
     // The automatic rule took it up: v2's own intake, with an opted-in runner ready (design 2.4).
     if (f.started_by === RULE_STARTER && kind === "pr") acts.push({ at: rel(f.started_at), act: async (w, key) => {
       const it = sim(w).github.item(key);
@@ -254,14 +279,38 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
   }
 
   const people_ = [...people];
-  // Every person's runner is up for their own work; one runner opted in for every repo takes the automatic rule's work.
+  // The Task Runners as they were: a runner whose last status report is before the replay's start was offline throughout
+  // (its heartbeat stopped); the others keep the repos they opted in for, with Manual only switched when the audit says.
+  const seenRows = await q.all(q.k.selectFrom("remote_helpers").select(["login", "reported_at"]));
+  const lastSeen = new Map<string, number>();
+  for (const h of seenRows) lastSeen.set(h.login, Math.max(lastSeen.get(h.login) ?? 0, Number(h.reported_at)));
+  const online = [...lastSeen.keys()].filter((p) => lastSeen.get(p)! >= startMs).sort();
+  const settingRows = await q.all(q.k.selectFrom("user_settings").select(["login", "key", "value"]).where("key", "in", ["repos", "manual_only"]));
+  const optRepos = (login: string): string[] => { try { return JSON.parse(settingRows.find((r) => r.login === login && r.key === "repos")?.value ?? "[]") as string[]; } catch { return []; } };
+  const flips = await q.all(q.k.selectFrom("audit").select(["target", "details", "at"]).where("action", "=", "manual-only").where("at", ">=", new Date(startMs).toISOString()).orderBy("at"));
+  const manualAt = (login: string, at: string | null): boolean => {
+    // Manual only at `at` (null: the start): the last flip before it, else the opposite of the first flip after, else the setting now.
+    const own = flips.filter((f) => f.target === login).map((f) => ({ at: f.at, on: (JSON.parse(f.details ?? "{}") as { manualOnly?: boolean }).manualOnly === true }));
+    const before = own.filter((f) => at !== null && f.at <= at).at(-1);
+    if (before) return before.on;
+    if (own.length) return !own[0]!.on;
+    return settingRows.find((r) => r.login === login && r.key === "manual_only")?.value === "1";
+  };
+  const optInOf = (login: string, manual: boolean) => (manual || !optRepos(login).length ? null : { repos: optRepos(login) });
+  for (const login of online) for (const f of flips.filter((x) => x.target === login))
+    steps.push({ atMs: rel(f.at), act: async (w) => { await w.runners.connect(login, { optIn: optInOf(login, manualAt(login, f.at)) }); } });
+  for (const login of online) if (optRepos(login).length) people.add(login);
+  // The runners that were online come up at the start.
   const runnersUp: Scenario["steps"][number] = { atMs: 0, act: async (w) => {
-    for (const p of people_) await w.runners.connect(p, { slots: 4 });
-    await w.runners.connect(OPTED_IN_RUNNER, { slots: 4, optIn: { repos: "all" } });
+    for (const p of online) await w.runners.connect(p, { slots: 4, optIn: optInOf(p, manualAt(p, null)) });
   } };
   return {
     start: new Date(startMs).toISOString(),
     items,
+    offline: [...new Set([...people_, ...lastSeen.keys()])].filter((p) => !online.includes(p)),
+    runners: online.map((login) => ({ login, repos: optRepos(login), manualAtStart: manualAt(login, null), flips: flips.filter((f) => f.target === login).map((f) => f.at) })),
+    // The daily limits production ran with, not the schema's first defaults.
+    limits: (await q.all(q.k.selectFrom("stage_limits").select(["step", "per_day", "limit_set"]))).map((l) => ({ step: l.step, perDay: l.per_day === null ? null : Number(l.per_day), set: Number(l.limit_set) === 1 })),
     scenario: { name: `replay from ${o.since}`, repos: [...repos], maintainers: people_, steps: [runnersUp, ...steps], settleMs: o.settleMs ?? 6 * 3_600_000 },
   };
 }
