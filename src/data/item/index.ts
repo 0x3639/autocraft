@@ -156,6 +156,21 @@ export async function ensureItemRow(db: Db, item: ItemKey, kind: ItemRow["kind"]
   return (await loadItemRow(db, item)) as ItemRow;
 }
 
+/** Creates idle rows for many items in one statement per chunk of 500; existing rows are left as they are. Returns the rows inserted. */
+export async function ensureItemRows(db: Db, items: readonly { item: ItemKey; kind: ItemRow["kind"] }[], at: string): Promise<number> {
+  const q = queryDb(db);
+  let inserted = 0;
+  await db.write(async () => {
+    for (const part of kx.chunks(items, 500)) {
+      const r = await q.run(q.k.insertInto("item_state")
+        .values(part.map((p) => ({ repo: p.item.repo, number: p.item.number, kind: p.kind, state: "idle", updated_at: at })))
+        .onConflict((oc) => oc.doNothing()));
+      inserted += r.changes;
+    }
+  });
+  return inserted;
+}
+
 /** Writes the row when its version is still `version`, bumping it; false when another write came first. */
 export async function writeItemRow(db: Db, row: ItemRow, version: number): Promise<boolean> {
   const q = queryDb(db);

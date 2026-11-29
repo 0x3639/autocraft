@@ -21,7 +21,7 @@ import { endWorkspace } from "../build/workspaces.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
 import { loadTrackedRepos, loadTrips, readConfig, resumeTripsIf, SETTINGS } from "../data/control/index.ts";
 import type { TripRow } from "../data/control/types.ts";
-import { ensureItemRow, eventApplied, insertEventLine, loadItemRows, writeItemRow } from "../data/item/index.ts";
+import { ensureItemRow, ensureItemRows, eventApplied, insertEventLine, loadItemRows, writeItemRow } from "../data/item/index.ts";
 import { loadRunnerSnapshot } from "../data/runners/index.ts";
 import { insertTask, moveTask } from "../data/task/index.ts";
 import type { Command } from "../commands/contract.ts";
@@ -443,7 +443,7 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
     const rest = page.filter((p) => !intentKeys.has(itemId(p.item)));
     const have = rest.length ? await loadItemRows(db, rest.map((p) => p.item)) : new Map<string, ItemRow>();
     const fresh = rest.filter((p) => !have.has(itemId(p.item)));
-    if (!o.dryRun && fresh.length) await db.write(async () => { for (const p of fresh) await ensureItemRow(db, p.item, p.kind, now); });
+    if (!o.dryRun && fresh.length) await ensureItemRows(db, fresh, now);
     report.items += rest.length;
     report.existing += rest.length - fresh.length;
     if (fresh.length) count("idle", fresh.length);
