@@ -1,4 +1,3 @@
-import { sweepRunningCards } from "../conversations/act.ts";
 import { scopeToTracked } from "../repos.ts";
 import { ConfigError, loadConfig } from "./server/config.ts";
 import { startServer } from "./server/index.ts";
@@ -18,7 +17,6 @@ async function serve(): Promise<void> {
   }
   const db = await connectDb(config.dbTarget, { role: "dashboard" });
   await scopeToTracked(db);
-  await sweepRunningCards(db);
   // The helper routes' own connection: they wait at most REMOTE_BUSY_MS for a write lock and then answer 503. Their lone
   // writes (heartbeats, status, the liveness stamp, token use) are row-local and take no writer lock.
   const remoteDb = await connectDb(config.dbTarget, { busyTimeoutMs: REMOTE_BUSY_MS, role: "dashboard-remote", rowWrites: true });
