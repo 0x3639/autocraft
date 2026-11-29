@@ -4,19 +4,21 @@
 // lint follow-up needs again is the commit plus the stored patch (restorePatch). A session's workspace is parked as soon as its step
 // has nothing pending (parkSession) and ended with the session (endSessionWorkspaces, sweepFixSessions).
 import type { Db } from "../db/index.ts";
-import { addWorkspaceCalls, FIX_SESSION_WORKSPACE_OWNER, loadEnvs, markCalls, patchWorkspaces, SECURITY_WORKSPACE_OWNER } from "../data/build/index.ts";
+import { FIX_SESSION_WORKSPACE_OWNER, loadEnvs, patchWorkspaces, SECURITY_WORKSPACE_OWNER } from "../data/build/index.ts";
 import type { WorkspaceRow } from "../data/build/index.ts";
 import { envSettings, getEnv, listEnvs } from "../build/envs.ts";
 import type { KubeApi } from "../build/kube-api.ts";
-import { FETCH_CALL_MS, fetchDependencies } from "../build/workspace-fetch.ts";
-import { cargoLocksDiffer, READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
+import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
-  CALL_GRACE_MS, createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, LIVE_STATES, MAX_CALL_OUTPUT, parkWorkspace, reseedWorkspace, RESUME_TRIES,
+  createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, LIVE_STATES, parkWorkspace, reseedWorkspace, RESUME_TRIES,
   resumeWorkspace, type WorkspaceStateName,
 } from "../build/workspaces.ts";
 import { implementEnv, WorkspaceUnavailable } from "../implement/workspace.ts";
 import { countFixStartFailures, loadFixWorkspaceWaits } from "../data/fixsession/index.ts";
 import { endIdle, ensureSession, updateSession, type EndedFixSession, type FixSession, type FixSessionKind } from "./store.ts";
+import { fetchIfNeeded, type DependencyFetch } from "../task/workspace.ts";
+
+export { fetchIfNeeded, type DependencyFetch };
 
 export { WorkspaceUnavailable };
 
@@ -31,7 +33,6 @@ export const WORKSPACE_SESSION_KIND: Record<FixSessionKind, "fix" | "security-fi
 export const FIX_START_FAILURES = 2;
 /** A session's pod lives this long from its start; a session idle for a day ends anyway (store.ts SESSION_IDLE_MS). */
 export const FIX_WORKSPACE_DEADLINE_SEC = 24 * 3600;
-const SRC = "/work/src";
 const RESTORE_FILE = "/work/.ws/restore.diff";
 /** Puts the tree back to the base commit in `$1` (target kept, unchanged files keep their mtimes) and applies the restore file. */
 const RESTORE_SH = `set -e
@@ -74,8 +75,6 @@ export type WorkspaceFailed = { kind: "failed"; reason: string; cluster: boolean
  * that was lost, or (keepTree) one whose tree was rebuilt without the earlier turn's changes and was reseeded at the commit.
  */
 export type WorkspaceHow = "created" | "kept" | "resumed" | "reseeded" | "remade";
-/** The dependency fetch at seed: none needed, needed but no crate mirror (the session is told), or its outcome. */
-export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | { state: "fetched" | "failed"; text: string };
 export type WorkspaceReady = {
   kind: "ready"; workspaceId: number; baseCommit: string; how: WorkspaceHow;
   /** Why a workspace was made again (how `remade`). */
@@ -277,28 +276,6 @@ async function readyRow(env: FixWorkspaceEnv, id: number, until?: ReadyDeadline)
     }
     await new Promise((r) => setTimeout(r, env.pollMs ?? 3000));
   }
-}
-
-/**
- * Fetches the dependencies of a tree that changed when its Cargo.lock files differ from those of the warm version the target came
- * from (with no warm version, whenever it has any), through the environment's crate mirror. A fetch that fails does not fail the
- * step: the opening message says so (turn.ts dependencyNote), and the lint task, which can fetch, stays the gate.
- */
-export async function fetchIfNeeded(env: FixWorkspaceEnv, w: WorkspaceRow, at: string): Promise<DependencyFetch> {
-  const db = env.db;
-  const now = env.now ?? Date.now;
-  if (!await cargoLocksDiffer(w.repo, w.warm_commit, at)) return { state: "unchanged" };
-  const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
-  if (!s.crateMirror) return { state: "no-mirror" };
-  const iso = () => new Date(now()).toISOString();
-  const row = (await addWorkspaceCalls(db, [{
-    workspace_id: w.id, n: null, tool: "seed", args: JSON.stringify({ fetch: SRC }), state: "running", result: null, created_at: iso(), started_at: iso(),
-    deadline_at: new Date(now() + FETCH_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
-  }]))[0]!;
-  const r = await fetchDependencies(db, env.api, w.id, row, SRC, { now });
-  await markCalls(db, [{ id: row, set: { state: r.isError ? "failed" : "done", result: JSON.stringify({ output: r.text.slice(0, MAX_CALL_OUTPUT) }), finished_at: iso() } }]);
-  env.log(`workspace ${w.id}: dependencies ${r.isError ? "not fetched" : "fetched"} at ${short(at)}`);
-  return { state: r.isError ? "failed" : "fetched", text: r.text };
 }
 
 /** `infra`: the workspace is not ready, or the exec connection failed (ExecResult.transport). */

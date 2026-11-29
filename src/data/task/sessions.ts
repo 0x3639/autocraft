@@ -1,26 +1,114 @@
-// Reads and writes of item_sessions (design 8.1; takes over fix_sessions). T1.5.
+// Reads and writes of item_sessions (design 8.1; takes over fix_sessions), and the few task and run columns the session
+// itself sets: which session a task ran in, and the call and workspace of a run. T1.5.
 import type { Db } from "../../db/index.ts";
+import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
-import type { ItemSession, SessionForm } from "../../task/contract.ts";
-import { notBuilt } from "../../item/not-built.ts";
+import type { ItemSession, Outcome, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
 
+type Raw = Record<string, any>;
+const str = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
+const parse = <T>(v: unknown): T | null => {
+  if (typeof v !== "string") return null;
+  try { return JSON.parse(v) as T; } catch { return null; }
+};
+
+const sessionOf = (r: Raw): ItemSession => ({
+  id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, form: r.form === "push" ? "push" : "read-only",
+  workspaceId: str(r.workspace_id), head: str(r.head), lastCallId: str(r.last_call_id), state: r.state === "live" ? "live" : "ended",
+  turns: Number(r.turns), cost: Number(r.cost), startedAt: r.started_at, endedAt: str(r.ended_at),
+});
+
+/** The item's live session of `form`; for the read-only form, the newest. 1 statement. */
 export async function liveSession(db: Db, item: ItemKey, form: SessionForm): Promise<ItemSession | null> {
-  return notBuilt("liveSession");
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.item_sessions").selectAll().where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("form", "=", form).where("state", "=", "live").orderBy("id", "desc").limit(1));
+  return r ? sessionOf(r) : null;
 }
 
-/** Inserts a live session; the unique index refuses a second live pushing session for the item. */
+/** Inserts a live session; the unique index refuses a second live pushing session for the item. 1 statement. */
 export async function insertSession(db: Db, s: Omit<ItemSession, "id" | "state" | "turns" | "cost" | "endedAt">): Promise<ItemSession> {
-  return notBuilt("insertSession");
+  const q = queryDb(db);
+  const r = await db.write(async () => await q.get(q.k.insertInto("main.item_sessions").values({
+    repo: s.item.repo, number: s.item.number, form: s.form, workspace_id: s.workspaceId, head: s.head, last_call_id: s.lastCallId,
+    state: "live", turns: 0, cost: 0, started_at: s.startedAt, ended_at: null,
+  }).returningAll()));
+  if (!r) throw new Error(`item session of ${s.item.repo}#${s.item.number} not inserted`);
+  return sessionOf(r);
 }
 
-export async function updateSession(db: Db, id: number, patch: { workspaceId?: string | null; head?: string | null; lastCallId?: string | null; addTurns?: number; addCost?: number }): Promise<void> {
-  return notBuilt("updateSession");
+/** Moves a live session on; false when it was not live. 1 statement. */
+export async function updateSession(db: Db, id: number, patch: { workspaceId?: string | null; head?: string | null; lastCallId?: string | null; addTurns?: number; addCost?: number }): Promise<boolean> {
+  const q = queryDb(db);
+  const r = await db.write(async () => await q.get(q.k.updateTable("main.item_sessions").set((eb) => ({
+    ...(patch.workspaceId !== undefined && { workspace_id: patch.workspaceId }),
+    ...(patch.head !== undefined && { head: patch.head }),
+    ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId }),
+    turns: eb("turns", "+", patch.addTurns ?? 0),
+    cost: eb("cost", "+", patch.addCost ?? 0),
+  })).where("id", "=", id).where("state", "=", "live").returning("id")));
+  return !!r;
 }
 
+/** Ends a live session once; false when it had ended. 1 statement. */
 export async function endSessionRow(db: Db, id: number, at: string): Promise<boolean> {
-  return notBuilt("endSessionRow");
+  const q = queryDb(db);
+  const r = await db.write(async () => await q.get(q.k.updateTable("main.item_sessions").set({ state: "ended", ended_at: at })
+    .where("id", "=", id).where("state", "=", "live").returning("id")));
+  return !!r;
 }
 
+/** The item's sessions, oldest first. 1 statement. */
 export async function sessionsOf(db: Db, item: ItemKey): Promise<ItemSession[]> {
-  return notBuilt("sessionsOf");
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_sessions").selectAll().where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));
+  return rows.map(sessionOf);
+}
+
+/** Every live session, for the sweep that ends those of closed or merged items. 1 statement. */
+export async function liveSessions(db: Db): Promise<ItemSession[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_sessions").selectAll().where("state", "=", "live").orderBy("id"));
+  return rows.map(sessionOf);
+}
+
+/** Records the session a task runs in (tasks.session_id). 1 statement. */
+export async function bindTaskSession(db: Db, taskId: number, sessionId: number): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId)));
+}
+
+/** Records the workspace and the latest model call of a live run. 1 statement. */
+export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null }): Promise<void> {
+  if (p.callId === undefined && p.workspaceId === undefined) return;
+  const q = queryDb(db);
+  await db.write(async () => await q.run(q.k.updateTable("main.task_runs").set({
+    ...(p.callId !== undefined && { call_id: p.callId }),
+    ...(p.workspaceId !== undefined && { workspace_id: p.workspaceId }),
+  }).where("id", "=", runId).where("ended_at", "is", null)));
+}
+
+/** A task that ran in a session before, for the note a resumed session gets. */
+export type EarlierTask = { id: number; kind: TaskKind; outcome: Outcome | null; summary: string | null; pushedHead: string | null };
+
+/** The ended tasks of a session other than `exceptTask`, oldest first. 1 statement. */
+export async function earlierTasks(db: Db, sessionId: number, exceptTask: number): Promise<EarlierTask[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.tasks").select(["id", "kind", "outcome", "result", "pushed_head"])
+    .where("session_id", "=", sessionId).where("id", "<>", exceptTask).where("state", "=", "done").orderBy("id"));
+  return rows.map((r: Raw) => ({
+    id: Number(r.id), kind: r.kind as TaskKind, outcome: (r.outcome ?? null) as Outcome | null,
+    summary: parse<TaskResult>(r.result)?.summary ?? null, pushedHead: str(r.pushed_head),
+  }));
+}
+
+/** An ended try of a task, for the note the next try's fresh session gets (design 3.5). */
+export type EarlierTry = { try: number; outcome: Outcome | null; error: string | null };
+
+/** The ended work tries of a task before `beforeTry`, oldest first (infra ends are no tries and are left out). 1 statement. */
+export async function earlierTries(db: Db, taskId: number, beforeTry: number): Promise<EarlierTry[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.task_runs").select(["try", "outcome", "error"])
+    .where("task_id", "=", taskId).where("try", "<", beforeTry).where("end_kind", "=", "outcome").orderBy("id"));
+  return rows.map((r: Raw) => ({ try: Number(r.try), outcome: (r.outcome ?? null) as Outcome | null, error: str(r.error) }));
 }
