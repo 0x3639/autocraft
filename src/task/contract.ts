@@ -220,6 +220,10 @@ export type GateInput = {
   base: string;
   commit: string;
   /** The changed files with their diff, read from the pod by the harness. */
+  /**
+   * `mode`: set only when the change gives the file a mode other than it had (git's `new mode`, or `new file mode` of an
+   * added file); absent otherwise. The gate refuses every reported mode except a new plain file's 100644.
+   */
   diff: { path: string; status: "added" | "modified" | "deleted" | "renamed"; from?: string; mode?: string; binary?: boolean; symlink?: boolean; patch: string }[];
   scopeSentence: string;
   /** The quiet security PR form: no giveaway wording. */

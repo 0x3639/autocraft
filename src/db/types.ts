@@ -1424,6 +1424,7 @@ export interface ItemState {
   parked_by: string | null;
   parked_at: string | null;
   pr_number: number | null;
+  red_main: string | null;
   version: Generated<number>;
   updated_at: string;
 }
@@ -2832,6 +2833,7 @@ export interface TaskRuns {
   outcome: string | null;
   layer: string | null;
   error: string | null;
+  end_data: string | null;
   gate: string | null;
   turns: Generated<number>;
   cost: Generated<number>;
@@ -3666,7 +3668,7 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "version", "updated_at"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -3772,7 +3774,7 @@ export const COLUMNS = {
   sync_requests: ["repo", "number", "event", "requested_at"],
   sync_runs: ["started_at", "ended_at", "mode", "items", "error"],
   sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at"],
-  task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "gate", "turns", "cost", "transcript"],
+  task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "end_data", "gate", "turns", "cost", "transcript"],
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at"],

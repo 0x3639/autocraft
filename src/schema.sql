@@ -3432,6 +3432,7 @@ CREATE TABLE IF NOT EXISTS item_state (
   parked_kind TEXT CHECK (parked_kind IN ('hold', 'backlog')),
   parked_by TEXT, parked_at TEXT,
   pr_number INTEGER,                  -- an issue's implementation PR
+  red_main TEXT,                      -- JSON FailingTest[]: a red-main PR's targets; NULL for any other item
   version INTEGER NOT NULL DEFAULT 0, -- bumped by every write of the row
   updated_at TEXT NOT NULL,
   PRIMARY KEY (repo, number),
@@ -3499,7 +3500,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
   end_kind TEXT CHECK (end_kind IN ('outcome', 'infra')),
   outcome TEXT CHECK (outcome IN ('pushed', 'replied', 'nothing-to-do', 'needs-decision', 'failed')),
   layer TEXT,                         -- end_kind infra: the InfraLayer that raised it
-  error TEXT,
+  error TEXT,                         -- end_kind infra: the error text; a failed outcome: FailedEnd.why
+  end_data TEXT,                      -- end_kind outcome: JSON {why, result, cannot, pushedHead} of the RunEnd
   gate TEXT,                          -- JSON GateRecord[]: each gate pass, each step's result
   turns INTEGER NOT NULL DEFAULT 0,
   cost REAL NOT NULL DEFAULT 0,

@@ -93,7 +93,7 @@ export type WaitKind = (typeof WAIT_KINDS)[number];
  * | author | `login:<login>` of the author |
  * | item | `<repo>#<n>` of the other item, or `batch:<id>` |
  * | access | `login:<login>` whose sign-in the write needs |
- * | paused | `switch:<repo>`, `breaker:<step>`, `breaker:<step>:<repo>`, `surge`, `limit:<action>` (AutoCraft's own owner-approved daily write limit, such as merge or review-post; it carries `until`) |
+ * | paused | `switch:<repo>` (`switch:*` for the global pipeline switch), `breaker:<step>`, `breaker:<step>:<repo>`, `surge`, `limit:<action>` (AutoCraft's own owner-approved daily write limit, such as merge or review-post; it carries `until`) |
  * | backoff | `task:<id>` |
  * | infra | the InfraLayer |
  *
@@ -126,6 +126,7 @@ export const refs = {
   pool: (pool: "workspace" | "build", repo: string): WaitRefs["pod"] => `${pool}:${repo}`,
   item: (k: ItemKey) => `item:${itemId(k)}` as const,
   budget: (action: string) => `budget:${action}` as const,
+  /** `switch:<repo>`; `switch("*")` is the global pipeline switch. */
   switch: (repo: string) => `switch:${repo}` as const,
   breaker: (step: string, repo?: string) => (repo ? `breaker:${step}:${repo}` : `breaker:${step}`) as `breaker:${string}`,
   limit: (action: string) => `limit:${action}` as const,
@@ -200,8 +201,13 @@ export type CannotRule = "human-review" | "protected-file" | "approver-access" |
  * item head it was asked at; any cause is gone once the head moves past it by someone else's push.
  */
 export type Cause =
-  | { kind: "recommendation"; head: string | null; taskId: number }
-  | { kind: "decision"; head: string | null; taskId: number }
+  /**
+   * `taskId` null: no core task asked it (the cut-over carried it over from the old core, design 10.4, or `pr` names the
+   * implementation PR that was closed, 2.8 check 6). Such a question stays open while its head holds; nothing looks a task up.
+   */
+  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number }
+  /** `taskId` null: carried over from the old core at the cut-over (10.4). */
+  | { kind: "decision"; head: string | null; taskId: number | null }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
   /** `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. */
@@ -235,6 +241,9 @@ export type Ask = { kind: QuestionKind; text: string; recommendation: Command[];
 
 /** A failing test or failure location, the key red-main comparisons use (design 4.3): never a check name. */
 export type FailingTest = { id: string; location?: string; check?: string };
+
+/** A review's recommendation (`TaskResult.recommendation`): what a yes runs, and its words. */
+export type Recommendation = { text: string; commands: Command[] };
 
 /** A pending `ask author` (design 7.1): posted to the author; it holds wait `author` until their push or comment after `at`. */
 export type AuthorAsk = { by: By; at: string; text?: string };
@@ -303,6 +312,8 @@ export type ItemRow = {
   parked: Parked | null;
   /** An issue's implementation PR. */
   prNumber: number | null;
+  /** A red-main PR's targets, set by the reducer from `PrFacts.redMain`; null for any other item. `queueOf` reads it. */
+  redMain: FailingTest[] | null;
   version: number;
   updatedAt: string;
 };
@@ -327,9 +338,10 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
  * The retry counts of one task kind at one head (design 3.5), counted over the tasks created at or after `since`
  * (`ItemRow.triesSince`): a new head, an answer or a person's command resets both counts. A `do` task counts on its own
  * (key `do:<taskId>`, `triesKey`), so each instruction has its own counts. A failed run that ended on a person-only
- * blocker (`FailedEnd.cannot`) asks `cannot` and counts as no try.
+ * blocker (`FailedEnd.cannot`) asks `cannot` and counts as no try. `work` counts failed and nothing-to-do runs at the head,
+ * so the same nothing-to-do cannot repeat forever. `lastTaskId`: the newest counted task of the key.
  */
-export type Tries = { head: string | null; since: string | null; work: number; infra: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean };
+export type Tries = { head: string | null; since: string | null; work: number; infra: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean; lastTaskId?: number };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
 export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
 /** The tries key of a task; null for a do spec not yet inserted (it has no tries). */
@@ -363,6 +375,10 @@ export type CiFacts = {
   state: CiState;
   total: number;
   running: number;
+  /**
+   * The mirror names failing checks only, so facts fill `{ id: "check:<name>", check: <name> }`; tests and locations come
+   * from a log read (`noNewFailures`, src/mainci/no-new.ts, reads the head's logs for these entries).
+   */
   failing: FailingTest[];
   failingChecks: string[];
   /** The failed workflow runs at the head (ids from the checks' links), what a `rerun-failed` effect reruns (check 17). */
@@ -397,6 +413,8 @@ export type ReviewFacts = {
   reviewDone: boolean;
   /** The newest review task's result, for the recommendation. */
   lastReviewTaskId: number | null;
+  /** That review's recommendation; null while none is ready. */
+  recommendation: Recommendation | null;
 };
 
 /**
@@ -474,6 +492,8 @@ export type IssueFacts = FactsBase & {
   github: { state: "open" | "closed"; author: string; authorActiveAt: string | null; defaultBranch: string; defaultHead: string | null };
   /** The issue review's result is ready to ask as a recommendation. */
   reviewDone: boolean;
+  /** The newest issue review task and its recommendation; null when there is none. */
+  review: { taskId: number; recommendation: Recommendation | null } | null;
   implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;
 };
 
@@ -547,7 +567,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `runner-changed`, `opt-in-changed`: `{ kind: "runner", ref: "login:<login>" }`, and `repo:<repo>` for each repo it serves.
  * - `pod-ready`, `capacity-freed`: `{ kind: "pod", ref: "<pool>:<repo>" }`; a ready workspace also `{ kind: "infra", ref: "workspace" }`.
  * - `signed-in`: `{ kind: "access", ref: "login:<login>" }`.
- * - `switch-changed`, `breaker-changed`, `limit-changed`: `{ kind: "paused", ref }` as in the wait ref table.
+ * - `switch-changed`, `breaker-changed`, `limit-changed`: `{ kind: "paused", ref }` as in the wait ref table; a
+ *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.

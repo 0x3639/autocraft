@@ -6,7 +6,6 @@ import type { CoreDeps, StepReport } from "../../src/runner/core-steps.ts";
 import type { FailingTest, ItemKey, State, Wait } from "../../src/item/contract.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { Violation } from "../../src/item/sweep.ts";
-import { notBuilt } from "../../src/item/not-built.ts";
 
 /** Simulated time. Every step and fake reads `now()`; nothing in a scenario reads the wall clock. */
 export interface SimClock {
@@ -81,17 +80,9 @@ export type SimReport = {
   maxStepMs: number;
 };
 
-/** Builds the fakes over `db`, starting the clock at `start`. */
-export function simWorld(_db: Db, _start: string): SimWorld {
-  return notBuilt("simWorld");
-}
-
-/** Runs `scenario` in `world`, calling `steps` (default: the real core steps) after every act and clock move. */
-export async function runScenario(_world: SimWorld, _scenario: Scenario, _steps?: CoreSteps): Promise<SimReport> {
-  return notBuilt("runScenario");
-}
-
-/** The 10-item smoke scenario: T1.13 runs it against stubs, T2.7 on real wiring. */
-export function smokeScenario(): Scenario {
-  return notBuilt("smokeScenario");
-}
+// The built entry points live beside this file: world.ts (`simWorld`, Sim = SimWorld plus the simulator's controls), run.ts
+// (`runScenario`, SimReportFull = SimReport plus `outsideI8`, `writes`, `events`, `unapplied`, `mergeMs`) and smoke.ts (the
+// 10-item smoke scenario: T1.13 runs it against stubs, T2.7 on real wiring). They import only types from here.
+export { simWorld } from "./world.ts";
+export { runScenario } from "./run.ts";
+export { smokeScenario } from "./smoke.ts";

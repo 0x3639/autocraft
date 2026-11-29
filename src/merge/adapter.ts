@@ -48,7 +48,7 @@ export type MergeEvent =
   | { kind: "failed-alone"; item: ItemKey; batch: number; failing: FailingTest[] };
 
 /** A batch's step in the train. Each is sent as a `batch-changed` re-check event, keyed `ci`/`item` on `batch:<id>`. */
-export type BatchChange = "formed" | "ci-started" | "green" | "red" | "landed" | "dissolved";
+export type BatchChange = "formed" | "ci-started" | "landed" | "dissolved";
 
 /** One pass: what happened to each item, and each batch that moved. */
 export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: number; change: BatchChange }[] };

@@ -28,7 +28,8 @@ export type Command =
   | { word: "resume" }
   | { word: "close"; reason?: CloseReason }
   | { word: "weight"; weight: number }
-  | { word: "autorepin" }
+  /** `target`: the argument as written (`<pull request> [via <branch>]`, or `off`). */
+  | { word: "autorepin"; target?: string }
   | { word: "take" }
   /** Clears the goal; the item is idle (design 7.1). */
   | { word: "release" };
