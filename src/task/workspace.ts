@@ -36,10 +36,14 @@ export type WorkspaceRef = { id: string; repo: string; head: string; dependencie
 export type InputFile = { path: string; text: string };
 /** The dependency fetch at seed: none needed, needed but no crate mirror, or its outcome. */
 export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | { state: "fetched" | "failed"; text: string };
-/** What the workspace calls need: the cluster, a log, and a clock for the ready wait. */
-export type WorkspaceEnv = { db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number };
+/**
+ * What the workspace calls need: the cluster, a log, and a clock for the ready wait. `stop` throws once the task the workspace is
+ * for no longer runs (cancelled, superseded): the ready wait and the dependency fetch call it, so a stopped task gives back its
+ * claimed run and its workspace slot at once.
+ */
+export type WorkspaceEnv = { db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number; stop?: () => Promise<void> };
 
-/** A session's pod lives this long from its start; the sweep ends sessions of closed items sooner. */
+/** A session's pod lives this long from its start; the session sweep (src/task/session.ts sweepSessions) ends sessions of stopped items sooner. */
 export const SESSION_WORKSPACE_DEADLINE_SEC = 24 * 3600;
 /** Where the harness places the session's inputs: below /work, outside /work/src, so they are never part of the diff. */
 export const INPUT_DIR = "/work/inputs";
@@ -76,6 +80,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const at = seed.ref;
   if (!at || !SHA.test(at)) throw new Error(`item session ${session.id}: the seed is not a commit (${seed.at} ${at ?? "none"})`);
   const e = env ?? { db, api: clusterApi(db), log: () => {} };
+  const stop = e.stop ?? (async () => {});
   const now = e.now ?? Date.now;
   const repo = session.item.repo;
   let made = false;
@@ -101,6 +106,8 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   let dependencies: DependencyFetch;
   for (;;) {
     const ready = await readyRow(e, id);
+    // A workspace a stop ended reads as lost: the stop, never a new workspace.
+    await stop();
     if ("lost" in ready) {
       if (made) throw new InfraError("workspace", ready.lost);
       id = await make(ready.lost);
@@ -116,6 +123,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     } catch (err) {
       r = { ok: false, outdated: false, reason: `ws reseed: ${(err as Error).message}` };
     }
+    await stop();
     if (!r.ok) {
       id = await make(r.outdated ? `workspace ${id}'s helper cannot reseed (an older image)` : r.reason);
       continue;
@@ -129,13 +137,22 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   return { id: String(id), repo, head: at, dependencies };
 }
 
-/** The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. */
+/**
+ * The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. Each poll first calls the
+ * env's stop check and logs a change of the workspace's state.
+ */
 async function readyRow(e: WorkspaceEnv, id: number): Promise<WorkspaceRow | { lost: string }> {
   const now = e.now ?? Date.now;
   const until = now() + READY_LIMIT_MS;
+  let seen: string | null = null;
   for (;;) {
+    await e.stop?.();
     const w = await getWorkspace(e.db, id);
     if (!w) return { lost: `workspace ${id} is gone` };
+    if (w.state !== seen) {
+      if (seen !== null) e.log(`workspace ${id}: ${w.state}`);
+      seen = w.state;
+    }
     if (w.state === "ready") return w;
     if (w.state === "parked" && !await resumeWorkspace(e.db, id, now())) return { lost: `workspace ${id} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}` };
     if (!LIVE_STATES.includes(w.state as WorkspaceStateName)) return { lost: `workspace ${id} is ${w.state}${w.error ? `: ${w.error}` : ""}` };
@@ -155,6 +172,7 @@ export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: stri
   if (!await cargoLocksDiffer(w.repo, w.warm_commit, at)) return { state: "unchanged" };
   const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
   if (!s.crateMirror) return { state: "no-mirror" };
+  await env.stop?.();
   const iso = () => new Date(now()).toISOString();
   const row = (await addWorkspaceCalls(db, [{
     workspace_id: w.id, n: null, tool: "seed", args: JSON.stringify({ fetch: SRC }), state: "running", result: null, created_at: iso(), started_at: iso(),
@@ -278,13 +296,14 @@ export async function releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void> 
 
 /** The workspace pod seam: the real pods by default; a fake in the simulator and the session test. */
 export type WorkspaceDeps = {
-  workspaceFor(db: Db, session: ItemSession, seed: Seed): Promise<WorkspaceRef>;
+  /** `stop` throws once the task no longer runs; the ready wait calls it on every poll. */
+  workspaceFor(db: Db, session: ItemSession, seed: Seed, stop?: () => Promise<void>): Promise<WorkspaceRef>;
   placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[]): Promise<void>;
   readChange(db: Db, ws: WorkspaceRef, base: string, message: string): Promise<ReadChange | null>;
   releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void>;
 };
 export const workspaceDeps: WorkspaceDeps = {
-  workspaceFor: (db, s, seed) => workspaceFor(db, s, seed),
+  workspaceFor: (db, s, seed, stop) => workspaceFor(db, s, seed, { db, api: clusterApi(db), log: () => {}, ...(stop && { stop }) }),
   placeInputs: (db, ws, input, files) => placeInputs(db, ws, input, files),
   readChange: (db, ws, base, message) => readChange(db, ws, base, message),
   releaseWorkspace,

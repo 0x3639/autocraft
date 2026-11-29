@@ -2,7 +2,8 @@
 // the core_v2 setting is off. Registered as steps item, task, effects and sweep (src/runner/steps.ts) and queued by the
 // core's schedule (src/runner/core-schedule.ts).
 import type { Db } from "../db/index.ts";
-import { sessionDeps as realSessionDeps, runTask, type SessionDeps } from "../task/session.ts";
+import { sessionDeps as realSessionDeps, runTask, sweepSessions, type SessionDeps } from "../task/session.ts";
+import { cancelGateBuildTasks } from "../task/stop.ts";
 import { gate, gateDeps as realGateDeps, type GateDeps } from "../task/gate.ts";
 import { effectWritersInstalled, installEffectWriters, runOutbox, sendEffect, type EffectSender } from "../effects/outbox.ts";
 import { coreWriters } from "../effects/writers.ts";
@@ -226,7 +227,7 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
 async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
   let full = false;
   const run = await db.write(async () => {
-    if (!(await workspaceSlotFree(db, task.item, Date.parse(at)))) {
+    if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes))) {
       full = true;
       return null;
     }
@@ -268,8 +269,12 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
   log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.outcome}`);
 }
 
-/** A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. */
+/**
+ * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. The gate build tasks it
+ * left are cancelled: its next try runs the gate again on build tasks of its own.
+ */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
+  await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
   return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
 }
 
@@ -464,9 +469,10 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   // Status comments whose state line changed without a row change (CI counts, a runner's state), over every candidate.
   await queueStatusEffects(db, now).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
+  const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices` };
+  return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended` };
 }
 
 /** Queues the overdue notices of waiting items (src/item/notices.ts); a notice already queued under its key is not added again. */

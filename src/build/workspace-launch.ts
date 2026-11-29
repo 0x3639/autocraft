@@ -50,7 +50,7 @@ import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, g
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
 import type { ItemKey } from "../item/contract.ts";
-import { workspaceFreed } from "./core-events.ts";
+import { workspaceFreed, workspaceReady } from "./core-events.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
 export const IDLE_PARK_MS = 30 * 60_000;
@@ -783,6 +783,7 @@ async function seed(c: Ctx, id: number): Promise<void> {
     const at = new Date(c.now()).toISOString();
     if (await moveWorkspace(db, id, ["seeding"], "ready", { base_commit: commit, volume_fresh: 0, resume_tries: 0, ...(restored && { restored, restored_at: at }), ...ci }, c.now())) {
       c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}` : "ready"} (base ${commit.slice(0, 8)})`);
+      await workspaceReady(db, w.repo);
     }
   } catch (e) {
     await giveUp(c, w, `Seeding failed: ${errText(e)}`);
@@ -805,6 +806,7 @@ async function seedKept(c: Ctx, w: WorkspaceRow, base: string, deadline: number)
         const at = new Date(c.now()).toISOString();
         if (await moveWorkspace(db, w.id, ["seeding"], "ready", { resume_tries: 0, restored: "kept", restored_at: at }, c.now())) {
           c.d.log(`workspace launcher: workspace ${w.id} resumed on its volume`);
+          await workspaceReady(db, w.repo);
         }
         return;
       }

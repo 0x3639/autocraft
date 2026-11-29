@@ -620,9 +620,11 @@ const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
  * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces starting, seeding
  * or ready, below its `workspaceSlots`), or the item's live pushing session already holds a ready workspace (`pool.holds`),
- * which its next task reuses. A build pod (lint) runs on any enabled environment that takes PR code.
+ * which its next task reuses. A read-only task always takes a new workspace, and only while a slot stays free after it for
+ * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
+ * `readyAt`: when a workspace of the item's repo got ready.
  */
-export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds?: boolean } = { active: 0 }): PodFacts {
+export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds?: boolean; readyAt?: string } = { active: 0 }): PodFacts {
   const ok = (e: EnvRecord): boolean => e.enabled && e.health?.state !== "fail";
   const session = sessionEnvs(envs);
   // Not exactly one session environment is a misconfiguration no pod event ends: an infra wait on layer workspace.
@@ -630,7 +632,11 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   const build = envs.some((e) => !e.confidential && ok(e));
   if (misconfigured) return { workspace: false, build, misconfigured };
   const env = session[0]!;
-  return { workspace: ok(env) && (pool.active < envSettings(env).workspaceSlots || !!pool.holds), build, ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id } : {}) };
+  const slots = envSettings(env).workspaceSlots;
+  return {
+    workspace: ok(env) && (pool.active < slots || !!pool.holds), readOnly: ok(env) && pool.active < Math.max(1, slots - 1), build,
+    ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id } : {}), ...(pool.readyAt !== undefined && { readyAt: pool.readyAt }),
+  };
 }
 
 /** The workspace states that hold a slot of the session environment: requested ones too, which start as soon as they can. */
@@ -641,17 +647,20 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
  * yet (a run's workspace is recorded only once it is ready) and whose session holds no workspace counted already; and, only
  * when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim.
+ * `readyAt`: per repo, when its newest ready workspace got ready.
  */
-async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string> }> {
+async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
   const session = sessionEnvs(envs);
-  if (session.length !== 1) return { active: 0, holders: new Set() };
+  if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
   const slots = envSettings(env).workspaceSlots;
   const rows = [...(await loadWorkspaces(db, { env: env.id, states: SLOT_STATES })).values()];
+  const readyAt = new Map<string, string>();
+  for (const w of rows) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
   let active = rows.length;
-  if (active >= slots) return { active, holders: await holdersOf(db, rows) };
+  if (active >= slots) return { active, holders: await holdersOf(db, rows), readyAt };
   const unplaced = (await liveRuns(db)).filter((r) => r.runner !== null && r.workspaceId === null);
-  if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set() };
+  if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
   const counted = new Set(rows.map((w) => String(w.id)));
   const sessions = await liveSessions(db);
   const holding = new Set(sessions.filter((s) => s.workspaceId !== null && counted.has(s.workspaceId)).map((s) => s.id));
@@ -663,7 +672,7 @@ async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ acti
     if ((t.sessionId !== null && holding.has(t.sessionId)) || formHolding.has(`${keyOf(t.item)} ${t.pushes ? "push" : "read-only"}`)) continue;
     active++;
   }
-  return { active, holders: active >= slots ? await holdersOf(db, rows) : new Set() };
+  return { active, holders: active >= slots ? await holdersOf(db, rows) : new Set(), readyAt };
 }
 
 /** The items whose live pushing session holds a ready workspace among `rows` (by `<repo>#<n>`): their next task reuses it. */
@@ -673,13 +682,15 @@ async function holdersOf(db: Db, rows: readonly { id: number; state: string }[])
 }
 
 /**
- * Whether a model task of `item` may take a workspace now (podsOf's workspace fact, read afresh). A claim calls it inside its
- * write transaction, which every writer takes in turn, so it sees every claim before it.
+ * Whether a model task of `item` may take a workspace now (podsOf's workspace fact for a pushing task, its readOnly fact for
+ * any other, read afresh). A claim calls it inside its write transaction, which every writer takes in turn, so it sees every
+ * claim before it.
  */
-export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number): Promise<boolean> {
+export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true): Promise<boolean> {
   const envs = await loadEnvs(db, { enabled: true, nowMs });
   const pool = await workspacePool(db, envs);
-  return podsOf(envs, { active: pool.active, holds: pool.holders.has(keyOf(item)) }).workspace;
+  const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(keyOf(item)) });
+  return pushes ? pods.workspace : pods.readOnly ?? pods.workspace;
 }
 
 /** The items among `keys` whose author is outside (src/data/intake isOutsideAuthor), by `<repo>#<n>`. */
@@ -858,7 +869,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       const u = upstreamOf(text);
       if (u) repins[text] = { item: u, ...repinWaits(deps, text, upstreams.get(keyOf(u))?.state, row.wait, u) };
     }
-    const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key) });
+    const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key), readyAt: pool.readyAt.get(k.repo) });
     const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, repins };
 
     if (row.kind === "issue") {

@@ -310,7 +310,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     if (f.infra.harness) return infraWait(f, "harness", id, "AutoCraft's own fault; a deploy re-checks it");
   } else if (failures >= INFRA_FAILURES_MAX) {
     const layer = tries?.lastLayer ?? "runner";
-    const recent = tries?.lastEndedAt ? Date.parse(f.now) - Date.parse(tries.lastEndedAt) < INFRA_RECHECK_MS : false;
+    const recent = tries?.lastEndedAt ? Date.parse(f.now) - Date.parse(tries.lastEndedAt) < INFRA_RECHECK_MS && !readySince(f, layer, tries.lastEndedAt) : false;
     if (f.infra[layer] || recent) return infraWait(f, layer, id, f.infra[layer] ? "Its health check fails" : `${failures} infra failures at this head`);
   }
   const unhealthy = layersOf(task.kind).find((l) => f.infra[l]);
@@ -333,7 +333,8 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   }
   // pod: no usable session environment at all is a misconfiguration (infra), not a pod without room.
   if (f.pods.misconfigured) return infraWait(f, "workspace", id, f.pods.misconfigured);
-  if (!f.pods.workspace) {
+  // A read-only task leaves one slot free for pushing tasks; the workspace that frees a slot re-checks both (capacity-freed).
+  if (!(task.pushes ? f.pods.workspace : f.pods.readOnly ?? f.pods.workspace)) {
     const ref = refs.pool("workspace", f.item.repo);
     return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace" } };
   }
@@ -563,6 +564,20 @@ function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
 function ciWait(f: PrFacts, reruns?: number): Wait {
   const ref = refs.head(f.github.head);
   return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns } };
+}
+
+/** A workspace of the repo got ready this long after a workspace or pod failure before it ends that failure's infra wait. */
+export const INFRA_READY_MIN_MS = 5 * 60_000;
+
+/**
+ * Whether a workspace of the item's repo got ready at least INFRA_READY_MIN_MS after a failure on `layer` at `failedAt`: the
+ * workspaces work there again, so a failure of the workspace or pod layer is tried again at once (design 3.5). The launcher
+ * sends the re-check when a workspace gets ready (src/build/core-events.ts workspaceReady).
+ */
+function readySince(f: Facts, layer: InfraLayer, failedAt: string): boolean {
+  if (layer !== "workspace" && layer !== "pod") return false;
+  const at = f.pods.readyAt;
+  return at !== undefined && Date.parse(at) - Date.parse(failedAt) >= INFRA_READY_MIN_MS;
 }
 
 function infraWait(f: Facts, layer: InfraLayer, taskId: number | undefined, error: string): Wait {

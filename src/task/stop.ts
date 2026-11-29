@@ -1,0 +1,95 @@
+// The end of a task's work when the task ends other than by its own run (design 2.5: a hold, backlog, close, merge, reopen,
+// a head move or a person's request that replaces it cancels the task). The reducer moves the task row; these end what the
+// run holds outside it, at once and in the reducer's transaction: its model calls are withdrawn (a leased one stops on its
+// Task Runner, which frees the slot), its read-only session and workspace end, and its gate's build tasks are cancelled. The
+// run itself sees its calls fail or its task no longer running and stops (src/task/session.ts TaskStoppedError).
+import type { Db } from "../db/index.ts";
+import type { ItemKey } from "../item/contract.ts";
+import type { ItemSession, Task } from "./contract.ts";
+import { endSessionRow, liveTasks, loadTask, runsOf, sessionsOf } from "../data/task/index.ts";
+import { withdrawWorkCalls } from "../data/runners/index.ts";
+import { cancelTasks, loadOpenTasks, loadWorkspaces } from "../data/build/index.ts";
+import { endWorkspace } from "../build/workspaces.ts";
+import { LICENCES_STEP, LINT_STEP } from "./build-check.ts";
+import { PUSH_CHECK_ID } from "./push-check.ts";
+
+/** Who cancels the gate's build tasks, in their audit rows. */
+const BY = "AutoCraft";
+const GATE_STEPS: readonly string[] = [LINT_STEP, LICENCES_STEP];
+
+/** The open model call bound to each workspace (workspaces.remote_call_id). */
+async function boundCalls(db: Db, workspaceIds: readonly number[]): Promise<number[]> {
+  if (!workspaceIds.length) return [];
+  const rows = await loadWorkspaces(db, { ids: [...new Set(workspaceIds)] });
+  return [...rows.values()].flatMap((w) => (w.remote_call_id === null ? [] : [Number(w.remote_call_id)]));
+}
+
+/**
+ * Cancels the gate's lint and licence build tasks of a pushing task's item at the task's head: one live pushing task per item
+ * (I10), so they are this task's. A clippy task otherwise keeps its build pod up to its step cap. The gate's wait ends on the
+ * cancel (src/task/build-check.ts awaitBuildTask). Returns how many it cancelled.
+ */
+export async function cancelGateBuildTasks(db: Db, task: Pick<Task, "item" | "headAtStart" | "pushes">): Promise<number> {
+  if (!task.pushes) return 0;
+  const open = (await loadOpenTasks(db, [{ repo: task.item.repo, number: task.item.number }])).get(`${task.item.repo}#${task.item.number}`) ?? [];
+  const ids = open.filter((t) => GATE_STEPS.includes(t.step) && (task.headAtStart === null || t.headSha === task.headAtStart)).map((t) => t.id);
+  if (!ids.length) return 0;
+  return (await cancelTasks(db, { ids }, BY, () => "Cancelled: the AutoCraft task it checked ended.")).filter((o) => o.result === "cancelled").length;
+}
+
+/** Ends a live session and its workspace, withdrawing the call bound to the workspace first. */
+async function endSessionWork(db: Db, s: ItemSession, at: string, reason: string): Promise<boolean> {
+  const ws = s.workspaceId === null ? [] : [Number(s.workspaceId)];
+  await withdrawWorkCalls(db, { ids: await boundCalls(db, ws), reason });
+  if (!(await endSessionRow(db, s.id, at))) return false;
+  for (const w of ws) await endWorkspace(db, w, Date.parse(at));
+  return true;
+}
+
+/**
+ * The work of tasks the reducer just cancelled: the model calls bound to the workspaces their open runs and sessions work in,
+ * and a pushing task's push-check call, are withdrawn; a read-only task's session ends with its workspace (it served only that
+ * task); a pushing task's gate build tasks are cancelled once the caller's transaction commits. A pushing session stays for the item's next task, which reseeds it; it
+ * ends with the item (endItemSessions). Tasks that are not cancelled, or gone, are left alone.
+ */
+export async function stopTasks(db: Db, ids: readonly number[], at: string): Promise<void> {
+  for (const id of new Set(ids)) {
+    const task = await loadTask(db, id);
+    if (!task || task.state !== "cancelled") continue;
+    const reason = `withdrawn: task ${task.id} (${task.kind}) was cancelled`;
+    const sessions = task.sessionId === null ? [] : (await sessionsOf(db, task.item)).filter((s) => s.id === task.sessionId && s.state === "live");
+    const runs = (await runsOf(db, task.id)).filter((r) => r.endedAt === null);
+    const ws = [...runs.flatMap((r) => (r.workspaceId === null ? [] : [Number(r.workspaceId)])), ...sessions.flatMap((s) => (s.workspaceId === null ? [] : [Number(s.workspaceId)]))];
+    const ids = [...await boundCalls(db, ws), ...runs.flatMap((r) => (r.callId === null ? [] : [Number(r.callId)]))];
+    await withdrawWorkCalls(db, { ids, item: task.item, promptIds: task.pushes ? [PUSH_CHECK_ID] : [], reason });
+    if (!task.pushes) for (const s of sessions) await endSessionWork(db, s, at, reason);
+    // After the commit: the cancel wakes this process's gate waits, which must read outside the reducer's transaction.
+    if (task.pushes) db.afterCommit(async () => { await cancelGateBuildTasks(db, task); });
+  }
+}
+
+/**
+ * The item stopped (held, put in the backlog, merged or closed): every live session of it that no live task runs in ends, with
+ * its workspace and the call bound to it. A post-merge review queued in the same step has no session yet. `only` narrows the
+ * sessions (the session sweep's rule), read with the item's live tasks inside the caller's transaction. Returns how many ended.
+ */
+export async function endItemSessions(db: Db, item: ItemKey, at: string, why = "the item stopped", o?: { only?: (s: ItemSession, live: Task[]) => boolean }): Promise<number> {
+  const live = (await sessionsOf(db, item)).filter((s) => s.state === "live");
+  if (!live.length) return 0;
+  const tasks = await liveTasks(db, item);
+  const busy = new Set(tasks.flatMap((t) => (t.sessionId === null ? [] : [t.sessionId])));
+  let n = 0;
+  for (const s of live) if (!busy.has(s.id) && (!o?.only || o.only(s, tasks)) && (await endSessionWork(db, s, at, `withdrawn: ${why}`))) n++;
+  return n;
+}
+
+/**
+ * For a call queued after its task's last check: when the task is no longer running (it was cancelled between the check and
+ * the queue, so the cancel's withdraw did not see the call), withdraws the call and returns true.
+ */
+export async function withdrawIfStopped(db: Db, taskId: number, callId: number): Promise<boolean> {
+  const t = await loadTask(db, taskId);
+  if (t?.state === "running") return false;
+  await withdrawWorkCalls(db, { ids: [callId], reason: `withdrawn: task ${taskId} is ${t?.state ?? "gone"}` });
+  return true;
+}
