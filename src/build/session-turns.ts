@@ -8,6 +8,7 @@ import { queueWorkspaceCall, type WorkspaceCallRequest } from "./workspace-call.
 import { sessionStats } from "./workspace-session.ts";
 import { cleanOutput, getWorkspace } from "./workspaces.ts";
 import { awaitCall, type Outcome } from "../remote/calls.ts";
+import { finishCallRun } from "../agents/runs.ts";
 
 /** The most a turn may wait in the queue for the queuer's Task Runner; past it the call is withdrawn and the job ends. */
 export const QUEUE_WAIT_MS = 30 * 60_000;
@@ -143,6 +144,7 @@ export async function awaitTurn<T extends TurnResult<{ status: string }>, Round 
     }
     throw e;
   }
+  await finishCallRun(db, out);
   const r: T = { ...queued, outcome: out.state };
   if (out.state === "failed") r.error = cleanOutput(Buffer.from(out.error)).replace(/\s+/g, " ").slice(0, 300);
   if (out.state === "done") {

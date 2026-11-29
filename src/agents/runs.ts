@@ -9,6 +9,8 @@ import { loadShown } from "../data/mirror/index.ts";
 import { loadRunnerNames, loadRunnersByLabel } from "../data/runners/index.ts";
 import { runnerLabelFor } from "../remote/runner-label.ts";
 import { scrub } from "../runner/scrub.ts";
+import type { Outcome } from "../remote/calls.ts";
+import { scrubError } from "./text.ts";
 import { WriteBatch } from "./batch.ts";
 import type { Db } from "../db/index.ts";
 
@@ -43,6 +45,21 @@ export async function insertRun(db: Db, s: RunStart): Promise<number> {
 export async function finishRun(db: Db, id: number, e: RunEnd): Promise<void> {
   await ends.add(db, { ...e, id });
   setImmediate(runEnded); // after the caller's own follow-up claim, which gets the freed slot first
+}
+
+/**
+ * Ends the run that a remote call's lease opened, from the outcome its caller read: done with the reply, the whole call's tokens
+ * (subagents included) and the harness's cost, or failed with the call's error. A run that already ended is left as it is.
+ */
+export async function finishCallRun(db: Db, o: Outcome, summary?: string): Promise<void> {
+  if (o.state === "unclaimed" || o.runId === null) return;
+  if (o.state === "failed") return await finishRun(db, o.runId, { state: "failed", ...(o.tokens && { tokens: o.tokens }), error: scrubError(o.error), summary: "failed" });
+  const parts = o.byModel ? Object.values(o.byModel) : [o.usage];
+  const sum = (k: "input" | "output" | "cacheRead" | "cacheWrite") => parts.reduce((a, u) => a + u[k], 0);
+  await finishRun(db, o.runId, {
+    state: "done", tokens: { input: sum("input"), output: sum("output"), cacheRead: sum("cacheRead"), cacheWrite: sum("cacheWrite") }, costUsd: o.costUsd,
+    summary: summary ?? (o.turns !== null ? `answered in ${o.turns} turns` : "answered"), output: o.text,
+  });
 }
 
 /** The latest progress line of a running call (src/classify/progress.ts). */
