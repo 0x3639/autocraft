@@ -18,6 +18,7 @@ import { enqueue } from "../effects/outbox.ts";
 import { onMainCi } from "./red-main.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
+import { liftMergeBreakers, tripForPostMerge } from "./merge-breaker.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 
 // ---- seams ----------------------------------------------------------------------------------------------------------------
@@ -56,6 +57,10 @@ export type ReduceDeps = {
   onMainCi: typeof onMainCi;
   followUpEffects: typeof followUpEffects;
   postMergeReviewDue: typeof postMergeReviewDue;
+  /** Trips the repo's merge breaker for a post-merge review's pausing findings (src/item/merge-breaker.ts). */
+  tripForPostMerge: typeof tripForPostMerge;
+  /** Lifts the repo's merge breaker once its causes ended; re-checked when an item of the repo merges or closes. */
+  liftMergeBreakers: typeof liftMergeBreakers;
   emit: typeof emit;
   /** Sets aside the failed batch a PR failed alone in, when it still holds the head (Intent.release). */
   releaseFailedBatch: typeof releaseFailedBatch;
@@ -87,6 +92,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertTask: taskData.insertTask, loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
   loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive, prefetchReads,
@@ -532,7 +538,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult): void {
     if (known.has(k)) continue;
     known.add(k);
     const planned = f.blocking && row.goal === "merge" && row.approved !== null;
-    added.push({ n: ++n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, file: f.file, line: f.line, taskId: task.id, state: planned ? "planned" : "listed" });
+    added.push({ n: ++n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, taskId: task.id, state: planned ? "planned" : "listed" });
   }
   if (added.length) row.parts = [...row.parts, ...added];
 }
@@ -692,6 +698,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     const effects: Effect[] = [...it.effects];
     if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
       effects.push(...(await postMergeEffects(db, item, task.id, end.result)));
+      await d.tripForPostMerge(db, item, task.id, end.result, at);
     }
     let queued = row2.mergeQueued;
     let started = false;
@@ -755,6 +762,8 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
         if (await d.moveTask(db, t.id, LIVE, { state: "cancelled", at })) cancelled.push(t.id);
       }
       row2 = { ...row2, requests: [] };
+      // A follow-up issue closing as fixed, or a revert merging, may end a pause of the repo's merges.
+      await d.liftMergeBreakers(db, [item.repo]);
     }
     if (entering("merged")) {
       effects.push(...(await d.followUpEffects(db, item, at)));

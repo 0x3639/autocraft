@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import type { InfraLayer, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import type { FindingClass, InfraLayer, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -61,6 +61,8 @@ export type Part = {
   source: "review" | "person" | "implement";
   /** Blocks the merge: regression, security, data loss, or the PR does not do what it says (owner, 11-26). */
   blocking: boolean;
+  /** Why it blocks, as the review classed it. */
+  class?: FindingClass;
   /** Where the finding points (the review's file and line claim). */
   file?: string;
   line?: number;
@@ -187,10 +189,11 @@ export const QUESTION_KINDS = ["recommendation", "decision", "author-work", "fai
 export type QuestionKind = (typeof QUESTION_KINDS)[number];
 
 /**
- * What a `cannot` question says only a person can do: the four rules of design 5.2 and nothing else. `protected-file` comes
- * from a task's end (`FailedEnd.cannot`, src/task/contract.ts); the other three from the merge facts.
+ * What a `cannot` question says only a person can do (design 5.2). `protected-file` and `too-large` (a diff too large to
+ * review automatically, so a person reviews it) come from a task's end (`FailedEnd.cannot`, src/task/contract.ts); the other
+ * three from the merge facts.
  */
-export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default";
+export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =

@@ -8,9 +8,16 @@ import type { Db } from "../db/index.ts";
 import { emit } from "../item/events.ts";
 import { AUTO_RULE, itemId, type ItemKey, type ItemRow } from "../item/contract.ts";
 import { pipelineLogin } from "../github/pipeline-account.ts";
+import { loadQuiet } from "../data/security/index.ts";
 import { issueBody, issueTitle, refusal } from "./followup-template.ts";
-import type { TaskResult } from "../task/contract.ts";
+import type { FindingClass, TaskResult } from "../task/contract.ts";
 import type { Effect } from "./contract.ts";
+
+/** A quiet pull request (a security fix whose advisory is not published): nothing public is said about it, so no follow-up is filed and no post-merge review runs. */
+const quiet = async (db: Db, item: ItemKey): Promise<boolean> => (await loadQuiet(db, [`${item.repo}#${item.number}`])).size > 0;
+
+/** The classes whose follow-up AutoCraft implements by itself while merges go on; a security or data-loss finding pauses the repo's merges instead (src/item/merge-breaker.ts). */
+export const FIXED_BY_AUTOCRAFT: ReadonlySet<FindingClass> = new Set(["regression", "off-purpose"]);
 
 /**
  * The follow-up issues to file for an item that merged: its listed parts (not yet filed) and its tasks' follow-ups. Each
@@ -19,7 +26,7 @@ import type { Effect } from "./contract.ts";
  */
 export async function followUpEffects(db: Db, item: ItemKey, at: string): Promise<Effect[]> {
   const row = await loadItemRow(db, item);
-  if (!row) return [];
+  if (!row || await quiet(db, item)) return [];
   const login = await pipelineLogin(db);
   const out: Effect[] = [];
   const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, part?: number, regression?: boolean): void => {
@@ -44,10 +51,13 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string): Promis
 }
 
 /**
- * The issues a post-merge review's result files (design 4.5): every finding, blocking ones as regressions, and its follow-ups.
- * They are not parts of the merged row. Keys come from the task, so a second run-ended event adds nothing.
+ * The issues a post-merge review's result files (design 4.5): every finding and its follow-ups. They are not parts of the
+ * merged row. A regression or off-purpose finding is marked `regression`, so its issue is implemented at once (onRegression);
+ * a security, data-loss or unclassed blocking finding is filed only: it pauses the repo's merges until its issue is fixed
+ * (src/item/merge-breaker.ts). Keys come from the task, so a second run-ended event adds nothing. A quiet PR files none.
  */
 export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, result: TaskResult): Promise<Effect[]> {
+  if (await quiet(db, item)) return [];
   const login = await pipelineLogin(db);
   const out: Effect[] = [];
   const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, regression: boolean): void => {
@@ -56,7 +66,7 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
     if (!t || refusal([title, bodyText, t, body], login)) return;
     out.push({ item, as: null, key, kind: "open-issue", title: t, body, ...(regression ? { regression: true } : {}) });
   };
-  (result.findings ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:finding:${i}`, f.title, f.detail, f.file ?? null, f.line ?? null, f.blocking));
+  (result.findings ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:finding:${i}`, f.title, f.detail, f.file ?? null, f.line ?? null, f.blocking && f.class !== undefined && FIXED_BY_AUTOCRAFT.has(f.class)));
   (result.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:followup:${i}`, f.title, f.body, null, null, false));
   return out;
 }
@@ -67,7 +77,7 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
  */
 export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string): Promise<boolean> {
   void mergedSha;
-  if (!row.approved) return false;
+  if (!row.approved || await quiet(db, row.item)) return false;
   const tasks = await tasksOf(db, row.item);
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return false;
   if (row.approved.login === AUTO_RULE) return true;

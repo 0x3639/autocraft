@@ -207,6 +207,9 @@ function waitText(wait: Wait): string {
         return wait.ref === "switch:*"
           ? t("Automatic work is switched off everywhere; ends when an operator switches it on.")
           : t("Automatic work is switched off for {repo}; ends when a maintainer switches it on.", { repo: refTail(wait.ref) });
+      if (wait.detail.by === "breaker" && wait.ref.startsWith("breaker:merge:")) {
+        return t("Merges of {repo} are paused by a post-merge finding; ends when its follow-up issue is fixed, the pull request is reverted, or a maintainer resumes the merges.", { repo: wait.ref.slice("breaker:merge:".length) });
+      }
       if (wait.detail.by === "breaker") return t("The {step} breaker is open; ends when a maintainer resumes it.", { step: refTail(wait.ref) });
       return t("The outside-surge breaker is open; ends when an operator resumes it.");
     }
@@ -224,6 +227,7 @@ function cannotWhy(rule: string | null): string {
   switch (rule) {
     case "human-review": return t("A person must review this on GitHub");
     case "protected-file": return t("The fix needs a protected file only a person can change");
+    case "too-large": return t("Too large to review automatically: a person reviews it");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
     default: return t("Only a person can do the next step");
