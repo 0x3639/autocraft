@@ -3,8 +3,8 @@
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { safePath } from "../fixup/patch.ts";
 import type { LintProblem } from "../replylint.ts";
-import { CLAIM_INCOMPLETE, DOUBT_CHARS, DOUBT_TRIED_CHARS, doubtAndDecisionTexts, evidenceAt, lintDoubtsAndDecision, OPUS_MAX_FIXES, parseDecision, parseDoubts, REFERENCE_LEAK, parseClaims, type Claim, type Doubt, type ParsedDoubt, parseStatementConflicts, type ReviewDecision, type StatementConflict, type OwnerStatement } from "../review/opus-parse.ts";
-import { BLOCKING_CLASSES, NO_FILE, blockingOf, type Blocking, type PremergeFinding } from "./types.ts";
+import { CLAIM_INCOMPLETE, DOUBT_CHARS, DOUBT_TRIED_CHARS, decisionShapeProblems, doubtAndDecisionTexts, evidenceAt, lintDoubtsAndDecision, OPUS_MAX_FIXES, parseDecision, parseDoubts, REFERENCE_LEAK, parseClaims, type Claim, type Doubt, type ParsedDoubt, parseStatementConflicts, type ReviewDecision, type StatementConflict, type OwnerStatement } from "../review/opus-parse.ts";
+import { BLOCKING_CLASSES, NO_FILE, blockingOf, notBlocking, type Blocking, type PremergeFinding } from "./types.ts";
 
 export const PREMERGE_MAX_FINDINGS = 30;
 export const PREMERGE_TITLE_CHARS = 160;
@@ -58,10 +58,13 @@ function entries(text: string, ref: string): { entries: Entry[]; searched: strin
   return { entries: out, searched: typeof o.searched === "string" && o.searched.trim() ? clean(o.searched).slice(0, PREMERGE_SEARCHED_CHARS) : null, conflicts: o.conflicts };
 }
 
-/** The defects that doubts of a blocking class make: the review could not rule out a regression, a security problem, data loss or an off-purpose change. */
-export const doubtFindings = (ds: readonly ParsedDoubt[]): PremergeFinding[] => ds.filter((d) => d.blocking && d.blocking.class !== null).map((d) => ({
-  severity: "defect" as const, file: NO_FILE, line: 0, title: `Unsettled ${d.blocking!.class}: ${d.doubt}`.slice(0, PREMERGE_TITLE_CHARS),
-  scenario: (d.tried ? `${d.doubt} Tried: ${d.tried}` : d.doubt).slice(0, PREMERGE_SCENARIO_CHARS), blocking: d.blocking!,
+/**
+ * The defects that doubts of a blocking class make: the review could not rule out a regression, a security problem, data loss or an off-purpose
+ * change. A doubt with no valid class makes a defect without one, which blocks.
+ */
+export const doubtFindings = (ds: readonly ParsedDoubt[]): PremergeFinding[] => ds.filter((d) => !notBlocking(d)).map((d) => ({
+  severity: "defect" as const, file: NO_FILE, line: 0, title: `Unsettled ${d.blocking?.class ?? "problem"}: ${d.doubt}`.slice(0, PREMERGE_TITLE_CHARS),
+  scenario: (d.tried ? `${d.doubt} Tried: ${d.tried}` : d.doubt).slice(0, PREMERGE_SCENARIO_CHARS), ...(d.blocking ? { blocking: d.blocking } : {}),
 }));
 
 /**
@@ -91,7 +94,8 @@ const leaks = (...s: string[]) => s.some((x) => REFERENCE_LEAK.test(x));
  * from its finding. `drop`: texts the reply lint still flagged after the fix turn.
  * Claims: a claim of the title or body with impact "code-wrong" (blocking) or "code-incomplete" (not blocking) is a defect finding of its own. An "unknown" impact, a missing
  * `claims` list when `body` is not empty, or entries that could not be read, is no finding: it is a doubt. "description-only" is shown only.
- * Doubts: one of a blocking class is a defect finding; the others are stored as doubts. Only a decision sets `unsure`, which sends the PR to a person.
+ * Doubts: one of a blocking class, or with no valid class, is a defect finding; those of class null are stored as doubts. Only a decision sets
+ * `unsure`, which sends the PR to a person. A reply without a `decision` key or a `doubts` array, or with `sure: false` and no decision, is no review.
  */
 export function parsePremerge(text: string, ref: string, drop: ReadonlySet<string> = new Set(), known: readonly OwnerStatement[] = [], body = "", files: readonly string[] = []): PremergeReview | null {
   const r = entries(text, ref);
@@ -108,10 +112,11 @@ export function parsePremerge(text: string, ref: string, drop: ReadonlySet<strin
   // A dropped fix does not free its place under the cap: the cap counts the fixes the model offered.
   // Every valid claim reaches the findings or the doubts; only the stored and posted texts are cleaned.
   const o = replyObject(text) ?? {};
+  if (decisionShapeProblems(o).length) return null;
   const parsed = parseClaims(o.claims, drop, false, files), claims = parsed?.claims ?? [];
   const decision = parseDecision(o.decision, drop), asked = parseDoubts(o.doubts, drop);
   const doubts: Doubt[] = [
-    ...asked.filter((d) => !d.blocking || d.blocking.class === null).map(({ doubt, tried }) => ({ doubt, tried })),
+    ...asked.filter(notBlocking).map(({ doubt, tried }) => ({ doubt, tried })),
     ...(parsed === null ? (body.trim() ? [{ doubt: "the claims of the pull request's description were not checked", tried: "" }] : []) : [
       ...claims.filter((c) => c.impact === "unknown").map((c) => ({ doubt: `claim ${c.status}, impact unknown: ${c.claim}`.slice(0, DOUBT_CHARS), tried: c.evidence.slice(0, DOUBT_TRIED_CHARS) })),
       ...(parsed.rejected > 0 ? [{ doubt: `${parsed.rejected} entries of the claims list were not read`, tried: "" }] : []),

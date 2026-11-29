@@ -37,7 +37,7 @@ test("a hold review blocked by an open PR waits for it, then gets one review", a
 });
 
 test("the blocked_by of a reply is read only for a hold", () => {
-  const reply = (verdict: string) => JSON.stringify({ ref: "app#1", verdict, sure: true, reason: "r", blocked_by: ["app#2", "bad", 3], claims: [] });
+  const reply = (verdict: string) => JSON.stringify({ ref: "app#1", verdict, decision: null, doubts: [], reason: "r", blocked_by: ["app#2", "bad", 3], claims: [] });
   assert.deepEqual(parseOpusReply(reply("hold"), "app#1")!.blocked_by, ["app#2"]);
   assert.deepEqual(parseOpusReply(reply("take"), "app#1")!.blocked_by, []);
 });

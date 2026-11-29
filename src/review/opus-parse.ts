@@ -8,7 +8,7 @@ import type { LintProblem } from "../replylint.ts";
 import { safePath } from "../fixup/patch.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { dropMarkup } from "./public-text.ts";
-import { BLOCKING_CLASSES, BLOCKING_WHY_CHARS, blockingOf, type Blocking } from "../premerge/types.ts";
+import { BLOCKING_CLASSES, BLOCKING_WHY_CHARS, blockingOf, notBlocking, type Blocking } from "../premerge/types.ts";
 import type { ReviewRecommendation } from "../data/review/types.ts";
 
 export type EarlierOpus = { head: string; verdict: string; sure: boolean; reason: string; fixes: { file: string; change: string }[] };
@@ -149,12 +149,15 @@ export function parseDecision(v: unknown, drop: ReadonlySet<string> = new Set(),
   return { kind, question: !keep && leaky(question, drop) ? NEUTRAL_QUESTION : question, options };
 }
 
-/** A doubt of a reply with the blocking class it gave: one of the four stops the merge as a blocking finding does; null or none is a risk. */
+/** A doubt of a reply with the blocking class it gave: one of the four, or a missing or invalid class, stops the merge as a blocking finding does; an explicit null is a risk. `index`: its place in the reply. */
 export type ParsedDoubt = Doubt & { blocking?: Blocking; index: number };
 
-/** The `doubts` of a reply (at most MAX_DOUBTS); an entry without doubt text is left out. Texts the checks flagged are replaced by a neutral line unless `keep`. */
+/**
+ * The `doubts` of a reply (at most MAX_DOUBTS); an entry without doubt text is left out. The blocking ones go first, so the cut never drops
+ * one for a risk. Texts the checks flagged are replaced by a neutral line unless `keep`.
+ */
 export function parseDoubts(v: unknown, drop: ReadonlySet<string> = new Set(), keep = false): ParsedDoubt[] {
-  return (Array.isArray(v) ? v : []).slice(0, MAX_DOUBTS).flatMap((x, index): ParsedDoubt[] => {
+  const all = (Array.isArray(v) ? v : []).flatMap((x, index): ParsedDoubt[] => {
     const o = x as Record<string, unknown> | null;
     const doubt = o && typeof o === "object" ? oneLineOf(o.doubt, DOUBT_CHARS) : "";
     if (!doubt) return [];
@@ -163,18 +166,36 @@ export function parseDoubts(v: unknown, drop: ReadonlySet<string> = new Set(), k
     const b = blocking && !keep && leaky(blocking.why, drop) ? { ...blocking, why: "" } : blocking;
     return [{ doubt: clean(doubt, NEUTRAL_DOUBT), tried: clean(tried, ""), ...(b ? { blocking: b } : {}), index }];
   });
+  return [...all.filter((d) => !notBlocking(d)), ...all.filter(notBlocking)].slice(0, MAX_DOUBTS);
 }
 
 /** A doubt as a risk note: what is unsettled and what was tried. */
 export const doubtRisk = (d: Doubt): string => `unsettled: ${d.doubt}${d.tried ? ` (tried: ${d.tried})` : ""}`.slice(0, 300);
 
-/** The lint problems of a reply's `decision` and `doubts`: a decision without a valid kind or with fewer than two options, a doubt without a blocking class. A missing decision is none. */
-export function lintDoubtsAndDecision(r: Record<string, unknown>): LintProblem[] {
+/**
+ * What a reply must give for the review to count as sure: a `decision` key (null when no person must decide, else an object with question
+ * text) and a `doubts` array, and no `sure: false` with a null decision. A reply that still fails after the fix turn does not parse: it is never
+ * read as sure.
+ */
+export function decisionShapeProblems(r: Record<string, unknown>): LintProblem[] {
   const out: LintProblem[] = [];
+  if (!("decision" in r)) out.push({ field: "decision", message: `is missing; give null when no person must decide, or {"kind", "question", "options"} for the one question a person must answer` });
+  else if (r.decision !== null && !parseDecision(r.decision, new Set(), true)) out.push({ field: "decision", message: `is neither null nor {"kind", "question", "options"} with question text` });
+  else if (r.decision === null && r.sure === false) out.push({ field: "decision", message: "is null while sure is false; name the one question a person must answer as the decision, or list what you could not settle in doubts", fix: ["decision", "doubts"] });
+  if (!Array.isArray(r.doubts)) out.push({ field: "doubts", message: "is missing; give [] when you settled everything, or the correctness questions you could not settle" });
+  return out;
+}
+
+/**
+ * The lint problems of a reply's `decision` and `doubts`: the shape problems above, a decision without a valid kind or with fewer than two
+ * options, a doubt without a valid blocking class (after the fix turn such a doubt blocks).
+ */
+export function lintDoubtsAndDecision(r: Record<string, unknown>): LintProblem[] {
+  const out = decisionShapeProblems(r);
   const d = parseDecision(r.decision, new Set(), true);
   if (d && !d.kind) out.push({ field: "decision.kind", message: `is missing or not one of ${DECISION_KINDS.join(", ")}; a question about what the code does is a doubt, not a decision` });
   if (d && d.options.length < 2) out.push({ field: "decision.options", message: "needs the two to four options a maintainer chooses between" });
-  for (const x of parseDoubts(r.doubts, new Set(), true)) if (!x.blocking) out.push({ field: `doubts[${x.index}].blocking`, message: `is missing; give {"class": ${BLOCKING_CLASSES.map((c) => `"${c}"`).join(" | ")} | null, "why": "<one sentence>"}` });
+  for (const x of parseDoubts(r.doubts, new Set(), true)) if (!x.blocking) out.push({ field: `doubts[${x.index}].blocking`, message: `is missing or not valid; give {"class": ${BLOCKING_CLASSES.map((c) => `"${c}"`).join(" | ")} | null, "why": "<one sentence>"}` });
   return out;
 }
 
@@ -412,14 +433,19 @@ function replyObject(text: string): unknown {
  * take-fix when every such claim names a fix, hold otherwise. A "code-incomplete" claim's fix is added as a fix that does not block (a take
  * becomes take-fix); one without a fix is a risk note. "description-only" changes nothing. An "unknown" impact, or no
  * `claims` list for a PR with a body (`body`), is a doubt of a take or take-fix.
- * Doubts and decision: the review is sure unless it names a decision for a person. A doubt with a blocking class turns a take or take-fix into
- * a hold of that class; the others are stored as doubts and risk notes.
+ * Doubts and decision: a reply without a `decision` key or a `doubts` array, or with `sure: false` and no decision, is no review; otherwise
+ * it is sure unless it names a decision for a person. A doubt with a blocking class, or with no valid class, turns a take or take-fix into
+ * a hold (of that class, or with none); the doubts of class null are stored as doubts and risk notes.
  * `files`: the PR's changed files, accepted as evidence paths. `drop`: see parsePublic. `keepLeaky`: keep fixes that mention the reference (the lint checks validity this way, so the fix turn can handle them; the stored review always drops them).
  */
 export function parseOpusReply(text: string, ref: string, last = true, drop: ReadonlySet<string> = new Set(), keepLeaky = false, known: readonly OwnerStatement[] = [], body = "", files: readonly string[] = []): OpusReview | null {
   const o = replyObject(text);
-  if (!o || typeof o !== "object") return null;
-  const r = o as Record<string, unknown>;
+  if (!o || typeof o !== "object" || decisionShapeProblems(o as Record<string, unknown>).length) return null;
+  return readOpusReply(o as Record<string, unknown>, ref, last, drop, keepLeaky, known, body, files);
+}
+
+/** parseOpusReply without the decision and doubts shape check, for the lint, which reports that shape as problems for the fix turn. */
+function readOpusReply(r: Record<string, unknown>, ref: string, last = true, drop: ReadonlySet<string> = new Set(), keepLeaky = false, known: readonly OwnerStatement[] = [], body = "", files: readonly string[] = []): OpusReview | null {
   if (r.ref !== ref) return null;
   const verdict = r.verdict;
   if (typeof verdict !== "string" || !(VERDICTS as readonly string[]).includes(verdict)) return null;
@@ -447,9 +473,10 @@ export function parseOpusReply(text: string, ref: string, last = true, drop: Rea
   if (verdict === "take-fix" && !fixes.length && !(bad.length ? bad.every((c) => c.fix) : incompleteFixes.length)) return null;
   const unproven = parsed === null ? !!body.trim() : parsed.rejected > 0 || !!unknownClaim;
   const decision = parseDecision(r.decision, drop, keepLeaky), asked = parseDoubts(r.doubts, drop, keepLeaky);
-  const doubts: Doubt[] = asked.filter((d) => !d.blocking || d.blocking.class === null).map(({ doubt, tried }) => ({ doubt, tried }));
-  const blockingDoubt = asked.find((d) => d.blocking && d.blocking.class !== null);
-  let outVerdict = verdict as ReviewVerdict, outFixes: ReviewFix[] = verdict === "take-fix" ? fixes : [], outReason = r.reason, shift = 0, doubtHold: Blocking | null = null;
+  const doubts: Doubt[] = asked.filter(notBlocking).map(({ doubt, tried }) => ({ doubt, tried }));
+  const blockingDoubt = asked.find((d) => !notBlocking(d));
+  // `doubtHold`: the hold a blocking doubt made, with the doubt's class; a doubt with no valid class holds with no class, which blocks.
+  let outVerdict = verdict as ReviewVerdict, outFixes: ReviewFix[] = verdict === "take-fix" ? fixes : [], outReason = r.reason, shift = 0, doubtHold: { hold: Blocking | undefined } | null = null;
   const notes: string[] = [];
   if (bad.length && (outVerdict === "take" || outVerdict === "take-fix")) {
     const withFix = bad.filter((c) => c.fix);
@@ -466,8 +493,9 @@ export function parseOpusReply(text: string, ref: string, last = true, drop: Rea
   }
   // A doubt the model could not rule out that would stop the merge if true is a blocking finding with no small fix: a hold of its class.
   if (blockingDoubt && (outVerdict === "take" || outVerdict === "take-fix")) {
-    outVerdict = "hold"; outFixes = []; doubtHold = { class: blockingDoubt.blocking!.class, why: blockingDoubt.blocking!.why || blockingDoubt.doubt.slice(0, BLOCKING_WHY_CHARS) };
-    outReason = `Unsettled ${blockingDoubt.blocking!.class}: ${blockingDoubt.doubt} ${r.reason}`;
+    const b = blockingDoubt.blocking;
+    outVerdict = "hold"; outFixes = []; doubtHold = { hold: b ? { class: b.class, why: b.why || blockingDoubt.doubt.slice(0, BLOCKING_WHY_CHARS) } : undefined };
+    outReason = `Unsettled ${b?.class ?? "problem"}: ${blockingDoubt.doubt} ${r.reason}`;
     notes.push(doubtRisk(blockingDoubt));
   }
   // Claims the review could not settle are doubts like its own: risks and follow-ups, never a question for a person.
@@ -478,7 +506,7 @@ export function parseOpusReply(text: string, ref: string, last = true, drop: Rea
   }
   // A take that only code-incomplete fixes made a take-fix keeps the model's recommendation: those fixes do not block.
   // A hold the claims rule made is off-purpose, one a blocking doubt made has the doubt's class; the model's own hold carries the class it gave, or none (blocking).
-  const holdClass = outVerdict !== "hold" ? undefined : verdict === "hold" ? blockingOf(r.blocking) : doubtHold ?? CLAIM_BLOCKING;
+  const holdClass = outVerdict !== "hold" ? undefined : verdict === "hold" ? blockingOf(r.blocking) : doubtHold ? doubtHold.hold : CLAIM_BLOCKING;
   const hold = holdClass && (REFERENCE_LEAK.test(holdClass.why) || drop.has(holdClass.why)) ? { ...holdClass, why: "" } : holdClass;
   return { ref, verdict: outVerdict, sure: decision === null, decision, doubts, reason: words(outReason, OPUS_REASON_WORDS), fixes: outFixes, risks: [...risks, ...notes, ...doubts.map(doubtRisk)], workflow: parseReviewWorkflow(r, (n) => {
     const i = verdict === "take-fix" ? src.indexOf(n) : -1;
@@ -509,9 +537,10 @@ const squash = (s: string) => s.replace(/\s+/g, " ").trim();
  */
 /** `classed`: the prompt asked for blocking classes (the maintainer-workflow rule was sent), so a missing one is a problem. */
 export function lintOpusReply(text: string, ref: string, unapplied: readonly UnappliedFix[] = [], body = "", classed = false): LintProblem[] | null {
-  const parsed = parseOpusReply(text, ref, true, new Set(), true);
-  if (!parsed) return null;
-  const r = replyObject(text) as Record<string, unknown>;
+  const o = replyObject(text);
+  const r = o && typeof o === "object" ? o as Record<string, unknown> : null;
+  const parsed = r && readOpusReply(r, ref, true, new Set(), true);
+  if (!r || !parsed) return null;
   const out: LintProblem[] = [];
   if (body.trim() && !Array.isArray(r.claims)) out.push({ field: "claims", message: "is missing; list every behavioural claim of the title and body with its status and file:line evidence" });
   out.push(...lintDoubtsAndDecision(r));

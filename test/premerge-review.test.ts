@@ -7,10 +7,10 @@ import { notBlocking } from "../src/premerge/types.ts";
 
 const REF = "app#1";
 const finding = (extra: Record<string, unknown> = {}) => ({ severity: "defect", file: "src/a.rs", line: 7, title: "off by one", scenario: "an empty list panics", blocking: { class: "regression", why: "an empty list worked on the base branch" }, ...extra });
-const reply = (findings: unknown[], ref = REF) => JSON.stringify({ ref, findings, searched: "callers of the changed function" });
+const reply = (findings: unknown[], ref = REF) => JSON.stringify({ ref, findings, searched: "callers of the changed function", decision: null, doubts: [] });
 
 describe("premerge claims", () => {
-  const withClaims = (claims?: unknown[]) => JSON.stringify({ ref: REF, findings: [], searched: "x", ...(claims ? { claims } : {}) });
+  const withClaims = (claims?: unknown[]) => JSON.stringify({ ref: REF, findings: [], searched: "x", decision: null, doubts: [], ...(claims ? { claims } : {}) });
   const claim = (impact: string | undefined, status = "contradicted") => ({ claim: "drop matches Place", status, evidence: "src/a.rs:10 lacks the check", impact });
   const parse = (claims?: unknown[]) => parsePremerge(withClaims(claims), REF, new Set(), [], "body")!;
 

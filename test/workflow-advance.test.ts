@@ -599,7 +599,7 @@ test("an approved PR whose review holds it and that conflicts merges the base br
 
 test("a recommendation's fix numbers follow the stored fixes, not the model's list", () => {
   const reply = JSON.stringify({
-    ref: "app#1", verdict: "take-fix", sure: true, reason: "two fixes", risks: [],
+    ref: "app#1", verdict: "take-fix", decision: null, doubts: [], reason: "two fixes", risks: [],
     fixes: [{ file: "src/a.rs", change: "guard a" }, { file: "src/b.rs", change: "guard b" }],
     claims: [{ claim: "handles empty input", status: "contradicted", evidence: "src/c.rs:3 indexes element 0", impact: "code-wrong", fix: { file: "src/c.rs", change: "check the length" } }],
     recommendation: { text: "Fix 2, then merge.", fix: [2], merge: true, close: false },

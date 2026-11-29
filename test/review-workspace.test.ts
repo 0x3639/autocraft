@@ -28,7 +28,7 @@ process.env.AUTOCRAFT_FIXUP_DIR = join(top, "fixups");
 process.env.AUTOCRAFT_DIFF_CACHE = join(top, "diffs");
 
 const DIFF = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn a() {}\n+pub fn a() -> u8 { 0 }\n";
-const take = (ref: string) => ({ ref, verdict: "take", sure: true, reason: "fine", fixes: [], risks: [], summary: "Returns a value.", why: "It is correct.", public: { summary: "Fine.", points: [] }, claims: [] });
+const take = (ref: string) => ({ ref, verdict: "take", decision: null, doubts: [], reason: "fine", fixes: [], risks: [], summary: "Returns a value.", why: "It is correct.", public: { summary: "Fine.", points: [] }, claims: [] });
 
 test("a review with `review` on runs in the PR's workspace and stores its verdict; without a workspace it runs read-only", async () => {
   const work = join(top, "work");
