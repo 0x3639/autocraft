@@ -11,7 +11,7 @@ import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadFacts } from "./facts.ts";
 import { next } from "./next.ts";
-import { applyCommands } from "../commands/apply.ts";
+import { applyCommands, seenHeadOf } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -196,14 +196,14 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       }
       break;
     case "command": {
-      const applied = fns.applyCommands(row, event.commands, event.by, { question: f?.question ?? null, head: headOf(f), live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
+      const applied = fns.applyCommands(row, event.commands, event.by, { question: f?.question ?? null, head: headOf(f), seenHead: f?.kind === "pr" ? seenHeadOf(event) : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
       return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`);
     }
     case "answer": {
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)` };
-      const applied = fns.applyCommands(row, event.commands, event.by, { question: q, head: headOf(f), live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
+      const applied = fns.applyCommands(row, event.commands, event.by, { question: q, head: headOf(f), seenHead: f?.kind === "pr" ? seenHeadOf(event) : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
       return commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`);
     }
     case "run-ended": {
@@ -585,6 +585,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     // I4: no merge is requested while a question is open.
     const send = state === "asking" ? effects.filter((e) => e.kind !== "request-merge") : effects;
+    // Effect keys are unique across items: a key that does not name its item would drop the same write on every other item.
+    const unnamed = send.find((e) => e.key !== null && !e.key.includes(itemId(e.item)));
+    if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);
     if (send.length) await d.enqueue(db, send, at);
 
     const final: ItemRow = { ...row2, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, redMain: facts.kind === "pr" ? facts.redMain : null, updatedAt: at };

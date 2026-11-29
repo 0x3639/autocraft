@@ -3,10 +3,9 @@
 // the store, the command core and the status builder all use these; nothing here touches the database.
 
 export type ItemKind = "pr" | "issue";
-export type Entry = "review" | "fixup" | "implement" | "merge";
 export type WorkflowState = "running" | "waiting" | "blocked" | "recommending" | "done" | "stopped" | "closed" | "backlog" | "superseded";
-export { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_NORMAL, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "../commands/parsed.ts";
-import type { CloseReason } from "../commands/parsed.ts";
+export { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_NORMAL, WEIGHT_WORDS, type CloseReason, type CommandPart, type Control, type Entry, type ItemRef, type Parsed, type WeightWord } from "../commands/parsed.ts";
+import type { CloseReason, Entry } from "../commands/parsed.ts";
 
 export type Surface = "github" | "discord" | "agent" | "dashboard" | "cli";
 
@@ -219,9 +218,6 @@ export type ItemWorkflow = {
 };
 
 /** An item as written in a command: `repo` is `owner/name` or a bare name, resolved against the tracked repos by the caller. */
-
-/** A registered control: a state change a panel needs that is not one of the command words. */
-export type Control = "resume-breaker" | "release-outside" | "set-automatic" | "runner-settings";
 
 /** `read`: a command a model read in a message the parser could not read, with its score and whether it ran (read.ts). */
 export type WorkflowEventKind = "started" | "approved" | "answered" | "ambiguous" | "blocked" | "stopped" | "resumed" | "weighted" | "closed" | "backlog" | "set" | "read" | "taken" | "released";
