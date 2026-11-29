@@ -118,7 +118,8 @@ export function redMainBody(o: { base: string; head: string; failing: readonly F
 export async function onMainCi(db: Db, repo: string, head: string, red: boolean, failing: FailingTest[], at: string): Promise<void> {
   const s = await redMainState(db, repo);
   if (!red) {
-    if (s.pr && s.branch) await enqueue(db, [{ kind: "close-red-main-pr", item: s.pr, as: null, key: `red-main:close:${itemId(s.pr)}`, branch: s.branch }], at);
+    // Keyed by the green head: a close skipped because main was red again by the time it was sent must not stop a later green head's close.
+    if (s.pr && s.branch) await enqueue(db, [{ kind: "close-red-main-pr", item: s.pr, as: null, key: `red-main:close:${itemId(s.pr)}@${head}`, branch: s.branch }], at);
     return;
   }
   const approval = (await loadMainFixApprovals(db, [repo])).get(repo);
