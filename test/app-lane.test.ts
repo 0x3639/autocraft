@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { setGithubIdentity } from "../src/github/identity.ts";
 import { AppNotInstalledError, TOKEN_ENV } from "../src/github/install-token.ts";
 import { ghComment, pushOwnBranch } from "../src/github/write.ts";
-import type { GuardedItem, GuardedRepo } from "../src/core/guard.ts";
+import type { GuardedItem, GuardedRepo } from "../src/github/guard.ts";
 import type { ExecOpts } from "../src/fixup/git.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";

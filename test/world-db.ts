@@ -10,13 +10,10 @@ import { join } from "node:path";
 import { acting } from "./acting.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";
 import { PREMERGE_FIX_ROUNDS } from "../src/core/rules.ts";
-import { loadPlanSet, type PlanSet } from "../src/core/plan-set.ts";
 import { diffCacheDir, recordDiffFacts } from "../src/task/review/diff.ts";
 import { savePermissions } from "../src/data/access/index.ts";
 import type { ActDeps } from "../src/act/index.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
-import { listWorkflows, startWorkflows } from "../src/data/workflow/index.ts";
-import { checkFixup } from "../src/preapproval/index.ts";
 import type { BatchDeps } from "../src/merge/batch.ts";
 import type { CommandResult, MergeDeps } from "../src/merge/index.ts";
 import type { Querier } from "../src/mirror.ts";
@@ -208,26 +205,6 @@ export async function world() {
       await acting(db, logins.length ? logins : [OPERATOR]);
       return w;
     },
-    /** A running workflow of the PR, started (and by default approved for merge) before anything the stages write (T0). */
-    async workflow(n: number, o: { entry?: "review" | "fixup" | "merge"; by?: string; approved?: boolean } = {}) {
-      const by = o.by ?? OPERATOR;
-      await startWorkflows(db, [{ repo: "app", number: n, kind: "pr", entry: o.entry ?? "review", weight: 5, startedBy: by, startedVia: "dashboard", baseHead: await headOf(n), at: BEFORE, ...(o.approved === false ? {} : { approvedBy: by, approvedVia: "dashboard" as const }) }]);
-      return w;
-    },
-    /** The merge leg of the PR's live workflow, handed over to the merge queue at its head after anything the stages wrote. */
-    async handedOver(n: number) {
-      const wf = (await listWorkflows(db, { live: true, refs: [{ repo: "app", number: n }] }))[0]!;
-      await db.run(db.k.insertInto("preapprovals").values({ repo: "app", number: n, by: wf.startedBy, at: T1, instructions: "", state: "queued", from_head: await headOf(n), head: await headOf(n), updated_at: T1, workflow_id: wf.id }));
-      return w;
-    },
-    /** The operator's fix-up of the PR's head ("rename a to b"), with the merge leg of its live workflow unless `merge` is false. */
-    async fixup(n: number, merge = true) {
-      const step = await checkFixup(db, { repo: "app", number: n, by: OPERATOR, instructions: "rename a to b", merge });
-      const id = (await listWorkflows(db, { live: true, refs: [{ repo: "app", number: n }] }))[0]?.id;
-      if (merge && id === undefined) throw new Error(`app#${n} has no live workflow`);
-      await db.write(() => step.write(id ?? 0));
-      return w;
-    },
     /** The global pipeline switch. */
     async pipeline(on: boolean) {
       await db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_enabled', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(on ? "1" : "0");
@@ -310,10 +287,6 @@ export async function world() {
     },
 
     // ---- reading back ----
-    /** The planner's pass: every PR and item decided once. */
-    async plan(): Promise<PlanSet> { return await loadPlanSet(db); },
-    /** The Plan of one PR. */
-    async prPlan(n: number) { return (await loadPlanSet(db)).prs.find((p) => p.facts.number === n)!.plan; },
     rows: async (sql: string, ...args: (string | number)[]) => (await db.prepare(sql).all(...args) as Record<string, unknown>[]).map((r) => ({ ...r })),
     close() { for (const r of restore.splice(0)) r(); },
   };

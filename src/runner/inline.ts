@@ -5,7 +5,7 @@
 // pass and leave those PRs out of their jobs; the rows are plain data, so the pass can run on the planner's thread.
 import { savePremerge, saveReviews, type PremergeSave, type SaveReviewInput } from "../data/review/index.ts";
 import { saveVerifications, type SavedVerification } from "../data/merge/index.ts";
-import { addStageEvents, type StageEventRow } from "../data/planner/index.ts";
+import { addStageEvents, type StageEventRow } from "../data/stages/index.ts";
 import type { Db } from "../db/index.ts";
 
 /** One lane's rows of a pass; `step`: the step whose job they stand in for, which a pause of the step holds back. */

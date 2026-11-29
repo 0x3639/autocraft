@@ -1,7 +1,7 @@
 // GitHub side of the Label stage: ensure the label set exists, add labels to items.
 // Every call goes through the mirror's Querier (gh api graphql, rate-limit aware).
-import { CLI_BY, type By } from "../core/gates.ts";
-import { guardItem, guardRepo, type GuardedItem } from "../core/guard.ts";
+import { CLI_BY, type By } from "../github/guard.ts";
+import { guardItem, guardRepo, type GuardedItem } from "../github/guard.ts";
 import { setTimeout as sleepMs } from "node:timers/promises";
 import { addLabels, createLabel, WritePacedError, type Writer } from "../github/write.ts";
 import { Transient, type Querier } from "../mirror.ts";
@@ -11,7 +11,7 @@ import { ALL_LABELS, type LabelDef } from "./set.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { ownerOf } from "../owners.ts";
 import { applyLocal } from "../data/mirror/index.ts";
-import { addStageEvents } from "../data/planner/index.ts";
+import { addStageEvents } from "../data/stages/index.ts";
 import type { Db } from "../db/index.ts";
 
 export const BATCH = 10;          // mutations per request

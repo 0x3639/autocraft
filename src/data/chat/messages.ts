@@ -2,7 +2,10 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { UNTITLED } from "../../workflow/chat.ts";
+import { tk } from "../../i18n/index.ts";
+
+/** The title of a conversation before its item has a goal. */
+const UNTITLED = tk("Conversation");
 import { ENTRY_LABEL } from "../../commands/vocab.ts";
 import type { ChatKind, ChatMessageRow, ChatVia, ConversationRow, NewChatMessage, Ref } from "./types.ts";
 

@@ -12,7 +12,7 @@ import { fillEmbedHashes } from "../itemhash.ts";
 import { savePriorities, rescoreReach, type PriorityRow } from "../data/triage/index.ts";
 import { settleImpact, type Impact } from "./score.ts";
 import { loadUnsure } from "../data/inference/index.ts";
-import { CLI_BY, type By } from "../core/gates.ts";
+import { CLI_BY, type By } from "../github/guard.ts";
 import { itemsOf, plannedItems, type PlannedItem } from "../core/select-items.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";

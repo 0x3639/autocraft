@@ -7,7 +7,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { repoInScope } from "../../core/scope.ts";
-import { repoScopeCols, repoScopeOf } from "../workflow/scope.ts";
+import { repoScopeCols, repoScopeOf } from "./scope.ts";
 import { MAINFIX_APPROVAL_STEP } from "./mainfix-approval.ts";
 import { SETTINGS } from "./settings.ts";
 import type { RepoGuard, RepoSwitchRow, SwitchedOn, TrackedRepo } from "./types.ts";

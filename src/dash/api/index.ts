@@ -7,7 +7,7 @@ import { mayRunRepo } from "../repo-access.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../hidden-sql.ts";
 import { prBuildView } from "../../prbuild/view.ts";
 import { loadItems, loadComments, loadFiles, loadChecks, loadRepos, loadSyncState, listItems } from "../../data/mirror/index.ts";
-import { loadStageLog, loadStageFacts, loadStageVersion } from "../../data/planner/index.ts";
+import { loadStageLog, loadStageFacts, loadStageVersion } from "../../data/stages/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
 import { loadReviewRecord } from "../../data/review/index.ts";
 import type { ReviewRecord } from "../../data/review/index.ts";

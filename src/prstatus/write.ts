@@ -3,8 +3,8 @@
 // item changed (the reducer's effects) or after a deploy. A comment written under the repo's grant, as the app; one deleted on
 // GitHub is not posted again (`final`).
 import type { Db } from "../db/index.ts";
-import { guardRepo } from "../core/guard.ts";
-import { loadStatusComments, saveStatusComments, type StatusRow } from "../data/workflow/index.ts";
+import { guardRepo } from "../github/guard.ts";
+import { loadStatusComments, saveStatusComments, type StatusRow } from "../data/github/index.ts";
 import { itemsInStates } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";

@@ -1,7 +1,7 @@
 // Ends integration batches for the merge controls: take one PR out of its batch, or end a batch. Holding the PRs is the workflow's
 // (src/workflow/batch.ts). Both close the batch's integration PR through src/github/write.ts (audited, on the GitHub activity page);
 // the exec that runs `gh` is injectable.
-import { guardRepo } from "../core/guard.ts";
+import { guardRepo } from "../github/guard.ts";
 import { repoInScope } from "../core/scope.ts";
 import { type Exec, exec as defaultExec } from "../fixup/git.ts";
 import { ghClosePr } from "../github/write.ts";
@@ -10,7 +10,9 @@ import { slugOf } from "../owners.ts";
 import { addAudit } from "../data/control/index.ts";
 import { endBatches, getBatch, loadBatchRun, updateBatches } from "../data/merge/index.ts";
 import type { BatchView } from "../data/merge/types.ts";
-import { loadPrWorkflows, loadRepoScopes } from "../data/workflow/index.ts";
+import { loadRepoScopes } from "../data/control/index.ts";
+import { loadItemRows } from "../data/item/index.ts";
+import { TERMINAL_STATES } from "../item/contract.ts";
 import type { Db } from "../db/index.ts";
 
 export class ControlError extends Error {
@@ -27,8 +29,10 @@ const refOf = (repo: string, number: number): string => `${repo}#${number}`;
 export async function afterBatch(db: Db, repo: string, numbers: readonly number[], others: boolean): Promise<string> {
   if (!numbers.length) return "";
   const rebuilt = `${others ? "The other pull requests" : "The pull requests"} are rebuilt in a new batch.`;
-  const [scopes, live] = await db.together(() => Promise.all([loadRepoScopes(db, [repo]), loadPrWorkflows(db, numbers.map((number) => ({ repo, number })))]));
-  const idle = repoInScope(scopes.get(repo), "builds") ? [] : numbers.filter((n) => !live.has(refOf(repo, n)));
+  const [scopes, rows] = await db.together(() => Promise.all([loadRepoScopes(db, [repo]), loadItemRows(db, numbers.map((number) => ({ repo, number })))]));
+  // A PR someone started holds a goal in the item core until it is merged or closed.
+  const started = (n: number): boolean => { const r = rows.get(refOf(repo, n)); return !!r?.goal && !TERMINAL_STATES.includes(r.state); };
+  const idle = repoInScope(scopes.get(repo), "builds") ? [] : numbers.filter((n) => !started(n));
   if (!idle.length) return ` ${rebuilt}`;
   const wait = `Automatic work is off for the repo, so ${idle.map((n) => `#${n}`).join(", ")} ${idle.length === 1 ? "waits until someone starts it" : "wait until someone starts them"} or automatic work is on again`;
   return ` ${wait}${idle.length < numbers.length ? "; the others are rebuilt in a new batch" : ""}.`;

@@ -10,7 +10,7 @@ import { commitIdentity, identityFor, githubIdentity, IdentityRefused, setGithub
 import { closeItem } from "../src/github/write.ts";
 import { refreshReadIdentity } from "../src/github/read.ts";
 import type { Db } from "../src/db/index.ts";
-import type { GuardedItem } from "../src/core/guard.ts";
+import type { GuardedItem } from "../src/github/guard.ts";
 import type { Querier } from "../src/mirror.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";

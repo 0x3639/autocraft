@@ -4,8 +4,8 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addJobItems } from "../jobs/index.ts";
-import { addStageEvents } from "../planner/index.ts";
-import type { StageEventRow } from "../planner/types.ts";
+import { addStageEvents } from "../stages/index.ts";
+import type { StageEventRow } from "../stages/types.ts";
 import type { CifixRerunRow, FixupSource, PatchKind, SessionClear } from "./types.ts";
 
 import { INFRA_STOP, infraStopped, RELEASED_STATE, RETRY_STATE } from "../../core/rules.ts";

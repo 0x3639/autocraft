@@ -5,7 +5,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { loadAnswers, loadLatestWorkflows, loadStatusComments } from "../workflow/index.ts";
-import { inScopeExpr } from "../workflow/fragments.ts";
+import { inScopeExpr } from "../control/started.ts";
 import { loadQuiet } from "../security/index.ts";
 import { ACTIVE_BATCH } from "../merge/types.ts";
 import { resolveKeys } from "../keys.ts";

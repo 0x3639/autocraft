@@ -7,7 +7,7 @@ import type { TaskRecord } from "../build/types.ts";
 import { addAudit } from "../control/index.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { itemHead, openItem } from "../mirror/fragments.ts";
-import { inScopeExpr } from "../workflow/fragments.ts";
+import { inScopeExpr } from "../control/started.ts";
 import { headOf } from "./read.ts";
 import { nowIso, safeJson, settleByHead } from "./settle.ts";
 import type { HeadRef, NewScreenshotRun, PendingShotRun, ScreenshotConfig, ScreenshotConfigInput, ScreenshotRun, ScreenshotSettle, VerificationTask } from "./types.ts";

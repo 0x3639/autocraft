@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
 import { editReview, type Writer } from "../src/github/write.ts";
-import type { Guarded } from "../src/core/guard.ts";
+import type { Guarded } from "../src/github/guard.ts";
 import type { Querier } from "../src/mirror.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 

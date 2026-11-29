@@ -2,8 +2,8 @@
 // and detecting the merge. Every GitHub write goes through src/github/write.ts. Nothing about a finding reaches GitHub
 // before an operator presses Land or Advisory.
 import { ownPrSelect } from "../github/adopt.ts";
-import { guardRepo } from "../core/guard.ts";
-import type { By } from "../core/gates.ts";
+import { guardRepo } from "../github/guard.ts";
+import type { By } from "../github/guard.ts";
 import { Git, type Exec } from "../fixup/git.ts";
 import { branchOf, forkOf } from "../github/fork.ts";
 import { slugOf, ownerOf } from "../owners.ts";

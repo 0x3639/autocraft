@@ -4,7 +4,6 @@
 // Words that are no qualifier are the full-text search; `#123` matches the number. `items:craft-libs/3217,designcraft/12` lists
 // items by `[owner/]repo/number`: exactly those items, and none for a repo that is not tracked. Qualifiers this file does not know
 // are returned in `unknown`, so the page can say they were not applied.
-import type { StepName } from "../workflow/status.ts";
 
 export type QueryKey =
   | "type" | "state" | "label" | "priority" | "area" | "author" | "repo" | "kind" | "size" | "discord" | "has" | "ci" | "review" | "autocraft" | "step" | "flag" | "items";
@@ -44,13 +43,13 @@ export const KIND_NAMES: Record<string, string> = Object.fromEntries(Object.entr
 /** `author`: the work waits for the item's author (a PR's push, an issue reporter's answer). */
 export const AUTOCRAFT_STATES = ["running", "waiting", "author", "stopped", "held", "backlog", "done", "none"] as const;
 /**
- * `step:` values: the step a live workflow is at, by a short name, and the step as the workflow stores it (src/workflow/status.ts
- * StepName). `recommend` is an item back with its recommendation.
+ * `step:` values: the step a live workflow is at, by a short name, and the step as the workflow stores it. `recommend` is an item
+ * back with its recommendation.
  */
 export const STEPS = {
   implement: "implement", review: "review", "fix-up": "fix-up", "review-again": "review again", update: "update from main", "fix-ci": "fix CI and conflicts",
   batch: "batch", merge: "merge", recommend: "recommend", "new-commits": "review new commits",
-} as const satisfies Record<string, StepName>;
+} as const;
 export type StepValue = keyof typeof STEPS;
 /** The `step:` value of a stored step name; null for a name it does not know. */
 export const stepValueOf = (name: string | null): StepValue | null =>

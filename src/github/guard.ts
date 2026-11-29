@@ -1,0 +1,176 @@
+// The grants: the only way to get a `Guarded` value, which every write in src/github/write.ts requires. Each grant is made right
+// before its write: the item core's grants read the item row (src/data/item), repo grants read the repo's switch and the global
+// switch, and merges read GitHub live so the head has not moved.
+import type { Querier } from "../mirror.ts";
+import { refreshChecks } from "../review/checks.ts";
+import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
+import type { Identity } from "./identity.ts";
+import { botRepo } from "../discord/filing-repos.ts";
+import type { Db } from "../db/index.ts";
+import { loadItemRow } from "../data/item/index.ts";
+import { loadTask } from "../data/task/index.ts";
+import { runsAs, TERMINAL_STATES } from "../item/contract.ts";
+import { repoOffText } from "../core/scope.ts";
+
+/** Who asks for a write: the pipeline itself, or an operator (a job they requested, or a command they ran). */
+export type By = "pipeline" | { operator: string };
+
+/** Writes from the command line are an operator's. */
+export const CLI_BY: By = { operator: "cli" };
+
+/** The writer behind a job: the runner's own jobs are the pipeline's, every other requester is an operator. */
+export const byOfJob = (requestedBy: string): By => (requestedBy === "pipeline" ? "pipeline" : { operator: requestedBy });
+
+/** The kinds of write a PR grant is made for; src/github/write.ts lets each grant make only its own kind's writes. */
+export type ActionKind =
+  | "review" | "post-review" | "approve-ci" | "merge" | "fixup" | "conflict" | "cifix" | "lint" | "followups"
+  | "classify" | "referee" | "prioritize" | "embed" | "dupes" | "label" | "act" | "implement" | "unassign";
+
+/** An action as a grant names it: its kind, and the bucket where the kind has several. */
+export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; source?: string };
+
+/** The kinds of GitHub write of a repo grant. */
+export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status";
+
+/** A repo's switch, the global switch and the repo's Fix red main approval. */
+export type RepoGate = { on: boolean; pipelineOn: boolean; mainFix: boolean };
+
+/** What a repo-level write is: a kind of write, `security` for a security fix's writes (approved per finding), or null for none of them. */
+export type RepoNeed = RepoWrite | "security" | null;
+
+declare const guarded: unique symbol;
+
+/** A PR write the grant let through: the action, the head it holds at, and the PR. */
+export type Guarded<K extends ActionKind = ActionKind> = { readonly [guarded]: true; readonly scope: "pr"; readonly action: Want<K>; readonly head: string; readonly repo: string; readonly number: number; /** Who the write is made as (src/github/identity.ts). */ readonly as: Identity };
+/** An item write (an implementation's branch and PR). */
+export type GuardedItem = { readonly [guarded]: true; readonly scope: "item"; readonly action: Want; readonly repo: string; readonly number: number; readonly as: Identity };
+/** A repo-level write (a label set, a fork, an issue, a batch branch): the repo's switch and the global switch held. Only `guardRepo` makes one. */
+export type GuardedRepo = { readonly [guarded]: true; readonly scope: "repo"; readonly need: RepoNeed; readonly repo: string; readonly as: Identity };
+/** "Submit for me" on Discord: one new issue, and its label, in `owner/repo` as the GitHub App. Only guardBotFiling makes one. */
+export type GuardedFiling = { readonly [guarded]: true; readonly scope: "filing"; readonly owner: string; readonly repo: string; readonly as: "app" };
+/** What an item or repo write accepts. A PR grant is left out, so a merge or CI grant must not type-check there. */
+export type Grant = GuardedItem | GuardedRepo;
+export type Refused = { refused: string; code?: string };
+export type Ref = { repo: string; number: number };
+
+export type LiveRead = { state: "OPEN" | "MERGED" | "CLOSED"; head: string; draft: boolean; mergeable: string };
+export type Live = (repo: string, number: number) => Promise<LiveRead | null>;
+
+/** The live read of the merge step: fetches the PR's checks (and stores them), which carry head, state, draft and mergeable. */
+export function liveOf(db: Db, q: Querier): Live {
+  return async (repo, number) => {
+    const [c] = await refreshChecks(db, q, repo, [number]);
+    return c ? { state: c.state as LiveRead["state"], head: c.head_oid, draft: c.is_draft, mergeable: c.mergeable ?? "UNKNOWN" } : null;
+  };
+}
+
+const short = (s: string | null): string => (s ?? "none").slice(0, 7);
+
+const make = <K extends ActionKind>(ref: Ref, a: Want<K>, head: string, as: Identity = "app"): Guarded<K> => ({ scope: "pr", action: a, head, repo: ref.repo, number: ref.number, as }) as unknown as Guarded<K>;
+
+/**
+ * Why a repo-level write of kind `need` is refused, or null: the pipeline's own writes need the global switch, and those of a kind
+ * (automatic work) the repo's switch. A write a person asked for, one with no kind, a security fix's and Fix red main's in a repo that
+ * has its approval need no repo switch.
+ */
+export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): string | null {
+  if (by === "pipeline" && !a.pipelineOn) return "The pipeline is off";
+  if (by !== "pipeline" || need === null || need === "security" || (need === "main-fix" && a.mainFix) || a.on) return null;
+  return need === "main-fix" ? `Fix red main is not approved for ${repo}` : repoOffText(repo);
+}
+
+/** The repo's switch, the global switch and the repo's Fix red main approval, read now (never from a settings snapshot). */
+export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
+  return (await loadRepoGuards(db, [repo])).get(repo) ?? { on: false, pipelineOn: false, mainFix: false };
+}
+
+/**
+ * Lets a repo-level write through: for automatic work (a `need` of a kind) the repo's switch and, for the pipeline's own writes, the
+ * global switch. `members`: the verdicts of the items the write serves; a "merge", "fix-issue", "status", "comment" or "labels" write
+ * passes without the repo's switch when every one of them passes, so what people started or approved one by one runs in a repo that is
+ * off. `login`: the person pressing a button right now, who acts as themselves.
+ */
+export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[] } = {}): Promise<GuardedRepo | Refused> {
+  const members = o.members ?? [];
+  const started = (need === "merge" || need === "fix-issue" || need === "status" || need === "comment" || need === "labels") && members.length > 0 && members.every((m) => m.ok);
+  const a = await repoGate(db, repo);
+  const why = gateRepo(a, started ? null : need, by, repo);
+  if (why === null) return { scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo;
+  return { refused: `${repo}: ${why}`, code: by === "pipeline" && !a.pipelineOn ? "pipeline-off" : "repo-off" };
+}
+
+/**
+ * Lets the Discord bot's issue for a reporter through: a repo the bot offers (public and tracked, or filing-only), with its owner.
+ * Filing for a reporter is the reporter's own issue, not AutoCraft's work, so the repo's switch does not apply.
+ */
+export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFiling | Refused> {
+  const r = await botRepo(db, repo);
+  return r ? ({ scope: "filing", owner: r.owner, repo: r.name, as: "app" } as unknown as GuardedFiling) : { refused: `${repo}: not open for filing from Discord` };
+}
+
+/** The item core's merge queue row of a PR: the head next() queued it at and who approved it (src/item/contract.ts runsAs). */
+async function queuedAt(db: Db, ref: Ref): Promise<{ head: string; as: Identity } | null> {
+  const row = await loadItemRow(db, ref);
+  if (!row?.mergeQueued) return null;
+  const login = runsAs(row);
+  return { head: row.mergeQueued.head, as: login ? `user:${login}` : "app" };
+}
+
+/** A live read that the PR is open at `head`, or why not. */
+async function liveAt(ref: Ref, head: string, live: Live, what = "head"): Promise<Refused | null> {
+  const name = `${ref.repo}#${ref.number}`;
+  let read: LiveRead | null;
+  try {
+    read = await live(ref.repo, ref.number);
+  } catch (e) {
+    return { refused: `${name}: live read failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)}` };
+  }
+  if (!read) return { refused: `${name}: GitHub returned no such PR` };
+  if (read.state !== "OPEN") return { refused: `${name}: no longer open on GitHub (${read.state.toLowerCase()})` };
+  return read.head === head ? null : { refused: `${name}: ${what} moved from ${short(head)} to ${short(read.head)}` };
+}
+
+/**
+ * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the PR is
+ * queued at `head` (item_state.merge_head, which next() sets only while every merge rule holds) and still open there on GitHub. It is
+ * made as the approver, or as the app for the automatic merge rule.
+ */
+export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Live): Promise<Guarded<"merge"> | Refused> {
+  const name = `${ref.repo}#${ref.number}`;
+  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
+  const queued = await queuedAt(db, ref);
+  if (!queued || queued.head !== head) return { refused: `${name}: not in the merge queue at ${short(head)}` };
+  const moved = await liveAt(ref, head, live);
+  return moved ?? make(ref, { kind: "merge" }, head, queued.as);
+}
+
+/** The item core's grant for the merge of a batch PR at its tip: every member passes guardQueuedMerge at its batched head. Made as the app. */
+export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, members: { number: number; head: string }[], live: Live): Promise<Guarded<"merge"> | Refused> {
+  for (const m of members) {
+    const r = await guardQueuedMerge(db, { repo: batch.repo, number: m.number }, m.head, live);
+    if ("refused" in r) return r;
+  }
+  return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "merge" }, batch.head);
+}
+
+/**
+ * The item core's grants for an implement task to open its PR (src/task/kinds/implement.ts): the core is on (setting core_v2),
+ * the task is the issue's running implement task, and the issue still holds goal implement (or merge, which on an issue reads
+ * as implement and merge), not parked. The item grant pushes the implementation's own branch and opens its PR; the repo grant
+ * finds or makes the fork. Both are made as the app: AutoCraft authors the change, and only merges and closes go as the approver.
+ */
+export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Promise<{ item: GuardedItem; repo: GuardedRepo } | Refused> {
+  const name = `${ref.repo}#${ref.number}`;
+  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
+  const row = await loadItemRow(db, ref);
+  if (!row || row.kind !== "issue") return { refused: `${name}: not an issue the item core holds` };
+  if (TERMINAL_STATES.includes(row.state)) return { refused: `${name}: the issue is ${row.state}` };
+  if (row.parked) return { refused: `${name}: the issue is parked (${row.parked.kind} by ${row.parked.by})` };
+  if (row.goal !== "implement" && row.goal !== "merge") return { refused: `${name}: the issue's goal is no longer implement` };
+  const task = await loadTask(db, taskId);
+  if (!task || task.item.repo !== ref.repo || task.item.number !== ref.number || task.kind !== "implement") return { refused: `${name}: task ${taskId} is not its implement task` };
+  if (task.state !== "running") return { refused: `${name}: implement task ${taskId} is ${task.state}` };
+  const item = { scope: "item", action: { kind: "implement", bucket: "build" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
+  const repo = { scope: "repo", need: "fix-issue", repo: ref.repo, as: "app" } as unknown as GuardedRepo;
+  return { item, repo };
+}

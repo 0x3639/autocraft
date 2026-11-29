@@ -18,7 +18,7 @@ const { ackDeadline, deadlineStops, isDraining, isEnabled, setEnabled } = await 
 const { failureBackoff, DEADLINE_BACKOFF_MS } = await import("../src/runner/autopilot.ts");
 const { STEP_PLANS, stepBoundMin, stepDeadlineMin } = await import("../src/runner/deadlines.ts");
 const { loadSteps } = await import("../src/runner/steps.ts");
-const { guardRepo } = await import("../src/core/guard.ts");
+const { guardRepo } = await import("../src/github/guard.ts");
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "stuck-jobs-"));

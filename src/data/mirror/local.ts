@@ -4,7 +4,7 @@ import type { Db, Param } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/audit.ts";
-import { addStageEvents } from "../planner/stages.ts";
+import { addStageEvents } from "../stages/index.ts";
 import { withdrawGoneItemCalls } from "../runners/index.ts";
 import { advanceOrgHighWater } from "./sync.ts";
 import { keepKnownMergeableExpr } from "./fragments.ts";

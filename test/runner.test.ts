@@ -28,7 +28,7 @@ const { claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
 const { setCallContext } = await import("../src/agents/call.ts");
 const { ghComment, resumeWritesForTests, stopWrites } = await import("../src/github/write.ts");
-type GuardedItem = import("../src/core/guard.ts").GuardedItem;
+type GuardedItem = import("../src/github/guard.ts").GuardedItem;
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "runner-test-"));

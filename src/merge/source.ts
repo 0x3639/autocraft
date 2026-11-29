@@ -3,7 +3,7 @@
 // The item core supplies one (src/merge/adapter.ts, from the queue next() keeps); the planner supplies the other
 // (src/core/merge-legacy.ts) until it is deleted.
 import type { BatchMember, BatchView } from "../data/merge/types.ts";
-import type { Guarded, Live, Refused } from "../core/guard.ts";
+import type { Guarded, Live, Refused } from "../github/guard.ts";
 import type { Identity } from "../github/identity.ts";
 import type { FailingTest } from "../item/contract.ts";
 

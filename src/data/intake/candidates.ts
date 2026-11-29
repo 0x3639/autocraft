@@ -6,7 +6,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { isStaff } from "../access/fragments.ts";
 import { pipelineOn, tripActiveSince } from "../control/fragments.ts";
 import { followupParentOf } from "../review/fragments.ts";
-import { liveWorkflowExpr } from "../workflow/fragments.ts";
+import { startedExpr } from "../control/started.ts";
 import { OUTSIDE_SURGE, type Candidate } from "./types.ts";
 
 type Row = { repo: string; number: number | string; kind: string; state: string; created_at: string; author: string; author_id: number | string | null; rel: string | null; adm: string | null };
@@ -41,7 +41,7 @@ export async function loadCandidates(db: Db, o: { dayAgo: string; surge: boolean
     .where("i.author", "is not", null)
     .where((eb: any) => eb.or([eb("i.created_at", ">=", o.dayAgo), ...(o.surge ? [eb("i.created_at", ">=", surgeFromSql(db, eb))] : [])]))
     .where((eb: any) => pipelineOn(eb, "i.repo"))
-    .where((eb: any) => eb.not(liveWorkflowExpr(eb, "i.repo", "i.number")));
+    .where((eb: any) => eb.not(startedExpr(eb, "i.repo", "i.number")));
   const rows = await q.all(k.selectFrom(base.as("b"))
     .leftJoin("main.outside_released as rl", (j: any) => j.onRef("rl.repo", "=", "b.repo").onRef("rl.number", "=", "b.number"))
     .leftJoin("main.outside_admitted as ad", (j: any) => j.onRef("ad.repo", "=", "b.repo").onRef("ad.number", "=", "b.number"))

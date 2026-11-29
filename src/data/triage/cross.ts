@@ -10,7 +10,8 @@ import { resolveKeys, type KeySource } from "../keys.ts";
 import * as control from "../control/fragments.ts";
 import type { HiddenRepos } from "../control/types.ts";
 import { notOwnIntegration } from "../merge/fragments.ts";
-import { autoEligibleExpr, inScopeExpr, liveWorkflowIn, withLiveLinks } from "../workflow/fragments.ts";
+import { startedExpr } from "../control/started.ts";
+import { autoEligibleExpr, inScopeExpr } from "../control/started.ts";
 import type { AreaDue, ClassifierPairRow, DupeEdge, DupeMember, EmbedDiffRow, EmbeddingMark, Pair, PairKey, SampleItem, StreamedEmbedding } from "./types.ts";
 
 
@@ -209,15 +210,15 @@ export async function dupeEdgeRows(db: Db, repo?: string): Promise<DupeEdge[]> {
 /**
  * The items on either side of an edge, in the same statement as the edge so the members need no second wave. `started` is the first half of
  * `inScopeExpr`: the materialized CTE computes it once, where a flattened subquery would plan its subqueries again for `in_scope`. It reads
- * the links from `live_links`, which the planner pass's workflow rows share in the same wave (withLiveLinks).
+ * started work as the item core holds it (startedExpr).
  */
 export async function dupeMemberRows(db: Db, repo?: string): Promise<DupeMember[]> {
   const q = queryDb(db), k = q.k as any;
   const cols = ["repo", "number", "kind", "state", "title", "head_oid", "embed_hash", "comments_count", "additions", "deletions", "closing_issues", "state_reason"];
-  const rows = await q.all(withLiveLinks(db, k).with("e", () => edgeQuery(db, repo))
+  const rows = await q.all(k.with("e", () => edgeQuery(db, repo))
     .with((cte: any) => cte("s").materialized(), () => k.selectFrom("items as i")
       .innerJoin(k.selectFrom("e").select(["e.repo", "e.a as number"]).union(k.selectFrom("e").select(["e.repo", "e.b as number"])).as("m"), onKey("m", "i"))
-      .select((eb: any) => [...cols.map((c) => `i.${c}`), liveWorkflowIn(eb, "i.repo", "i.number").as("started")]))
+      .select((eb: any) => [...cols.map((c) => `i.${c}`), startedExpr(eb, "i.repo", "i.number").as("started")]))
     .selectFrom("s")
     .select((eb: any) => [...cols.map((c) => `s.${c}`), "s.started", eb.or([eb.ref("s.started"), autoEligibleExpr(eb, "s.repo", "s.number")]).as("in_scope"),
       eb.selectFrom("duplicate_pairs as rp").select(kx.groupConcat(db, "rp.b", ",", "rp.b").as("r"))

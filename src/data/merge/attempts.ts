@@ -6,7 +6,7 @@ import { resolveKeys, type KeySource } from "../keys.ts";
 import { addAudit } from "../control/index.ts";
 import type { NewAudit } from "../control/types.ts";
 import { applyLocal } from "../mirror/index.ts";
-import { addStageEvents } from "../planner/index.ts";
+import { addStageEvents } from "../stages/index.ts";
 import { mergedInfoOf, refOf, short } from "./read.ts";
 import type { AttemptInput, MergeRow, MergedInfo, RefKey } from "./types.ts";
 

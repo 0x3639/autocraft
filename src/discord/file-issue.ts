@@ -10,7 +10,7 @@ import { GitHubProvider, type Provider } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "../fixup/git.ts";
 import { createBotIssue, createReporterIssue, IssueError, labelBotIssue, labelReporterIssue, type FiledIssue, type Note } from "../github/write.ts";
 import { githubIdentity } from "../github/identity.ts";
-import { guardBotFiling } from "../core/guard.ts";
+import { guardBotFiling } from "../github/guard.ts";
 import { botRepo } from "./filing-repos.ts";
 import { appChildEnv } from "../github/install-token.ts";
 import { openAppKeys } from "../github/app-keys.ts";

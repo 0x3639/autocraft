@@ -1,0 +1,59 @@
+// Started work as the item core holds it (item_state): an item with a goal a person set, not yet merged or closed. An issue's
+// implementation PR is started work too while the issue is (item_state.pr_number). The query fragments the kept modules use to
+// tell started work from automatic work: started work runs whatever the repo's switch says.
+import type { AliasableExpression, SqlBool } from "kysely";
+import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
+import { queryDb } from "../../db/query-db.ts";
+import { AUTO_RULE, TERMINAL_STATES } from "../../item/contract.ts";
+import * as control from "./fragments.ts";
+import * as intake from "../intake/fragments.ts";
+
+const one = (eb: kx.AnyEb) => eb.lit(1).as("one");
+const live = (x: any, a: string) => x.where(`${a}.goal`, "is not", null).where(`${a}.state`, "not in", [...TERMINAL_STATES]);
+
+/** The item holds started work, or it is the implementation PR of an issue that does. One probe per arm, each on its index. */
+export function startedExpr(eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> {
+  const t = kx.schemaEb(eb) as any, r = kx.exprOf(eb, repo), n = kx.exprOf(eb, number);
+  return eb.or([
+    eb.exists(live(t.selectFrom("main.item_state as ss").select(one(eb)).where("ss.repo", "=", r).where("ss.number", "=", n), "ss")),
+    eb.exists(live(t.selectFrom("main.item_state as si").select(one(eb)).where("si.repo", "=", r).where("si.pr_number", "=", n).where("si.kind", "=", "issue"), "si")),
+  ]);
+}
+
+/** A person ended the item: its row was closed by a command, held, or put in the backlog (parked). */
+export const parkedExpr = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> =>
+  eb.exists(kx.schemaEb(eb).selectFrom("main.item_state as ps").select(one(eb)).where("ps.repo", "=", kx.exprOf(eb, repo)).where("ps.number", "=", kx.exprOf(eb, number)).where("ps.state", "=", "parked"));
+
+/** The automatic half of `inScopeExpr`: the repo's switch is on, an outside-author hold does not keep the item back, and no person parked it. */
+export function autoEligibleExpr(eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> {
+  return eb.and([control.pipelineOn(eb, repo), eb.not(intake.heldExpr(eb, repo, number)), eb.not(parkedExpr(eb, repo, number))]);
+}
+
+/** The item is in the pipeline: started work, or automatic work the repo's switch lets run. */
+export function inScopeExpr(_db: Db, eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex): AliasableExpression<SqlBool> {
+  return eb.or([startedExpr(eb, repo, number), autoEligibleExpr(eb, repo, number)]);
+}
+
+/** The PR is in the item core's merge queue at `head` (item_state.merge_head, which next() sets only while every merge rule holds). */
+export const queuedAtExpr = (eb: kx.AnyEb, repo: kx.Ex, number: kx.Ex, head: kx.Ex): AliasableExpression<SqlBool> =>
+  eb.exists(kx.schemaEb(eb).selectFrom("main.item_state as qs").select(one(eb)).where("qs.repo", "=", kx.exprOf(eb, repo)).where("qs.number", "=", kx.exprOf(eb, number))
+    .where("qs.merge_head", "=", kx.exprOf(eb, head)));
+
+/**
+ * The refs (`repo#number`) of every item that holds started work, and of the implementation PRs of started issues. `people`: only work
+ * a person started or approved, not what the automatic merge rule took up. 1 statement.
+ */
+export async function loadStartedRefs(db: Db, o: { repos?: readonly string[]; people?: boolean } = {}): Promise<Set<string>> {
+  const q = queryDb(db);
+  const rows = await q.all((q.k as any).selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.pr_number", "s.kind"])
+    .where("s.goal", "is not", null).where("s.state", "not in", [...TERMINAL_STATES])
+    .$if(!!o.repos, (b: any) => b.where(kx.inList(db, "s.repo", [...o.repos!])))
+    .$if(!!o.people, (b: any) => b.where((eb: any) => eb.or([eb("s.started_by", "<>", AUTO_RULE), eb.and([eb("s.approved_by", "is not", null), eb("s.approved_by", "<>", AUTO_RULE)])]))), { label: "control.loadStartedRefs" }) as { repo: string; number: number; pr_number: number | null; kind: string }[];
+  const out = new Set<string>();
+  for (const r of rows) {
+    out.add(`${r.repo}#${Number(r.number)}`);
+    if (r.kind === "issue" && r.pr_number !== null) out.add(`${r.repo}#${Number(r.pr_number)}`);
+  }
+  return out;
+}

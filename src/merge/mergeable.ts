@@ -11,7 +11,7 @@ import { readEnvFor } from "../github/read.ts";
 import { loadUnknownDue, markUnknownStuck, noteMergeable as saveMergeable, removeMergeState } from "../data/merge/index.ts";
 import type { UnknownState } from "../data/merge/types.ts";
 import { loadLatestReviews } from "../data/review/index.ts";
-import { listWorkflows } from "../data/workflow/index.ts";
+import { loadItemRows } from "../data/item/index.ts";
 import type { Db } from "../db/index.ts";
 
 export type { UnknownState };
@@ -22,14 +22,15 @@ export const READS_BEFORE_REQUEST = 5;
 const known = (r: PrChecks): boolean => r.mergeable === "MERGEABLE" || r.mergeable === "CONFLICTING";
 
 /**
- * Follows PRs whose plan waits on GitHub's mergeable state: a take review at the head, or a live merge-queue start, and CI success. Counts the consecutive checks reads
+ * Follows PRs whose plan waits on GitHub's mergeable state: a take review at the head, or a PR whose goal is its merge, and CI success. Counts the consecutive checks reads
  * that still show an unknown state; a known state forgets the PR.
  */
 export async function noteMergeable(db: Db, rows: PrChecks[], at: string): Promise<void> {
   const waiting = rows.filter((r) => !known(r) && r.state === "OPEN" && r.overall === "success");
   const refs = waiting.map((r) => ({ repo: r.repo, number: r.number }));
-  const [reviews, started] = await db.together(() => Promise.all([loadLatestReviews(db, refs), listWorkflows(db, { live: true, refs })]));
-  const queued = new Set(started.filter((w) => w.entry === "merge").map((w) => `${w.repo}#${w.number}`));
+  const [reviews, items] = await db.together(() => Promise.all([loadLatestReviews(db, refs), loadItemRows(db, refs)]));
+  // A PR whose goal is its merge (approved for merge, or in the item core's merge queue).
+  const queued = new Set([...items.values()].filter((w) => w.goal === "merge").map((w) => `${w.item.repo}#${w.item.number}`));
   const taken = new Set<string>();
   for (const r of waiting) {
     const v = reviews.get(`${r.repo}#${r.number}`);

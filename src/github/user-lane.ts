@@ -14,43 +14,11 @@ import { envVar } from "../env.ts";
 import { appChildEnv } from "./install-token.ts";
 import { exec as defaultExec, type Exec } from "../fixup/git.ts";
 import { Client, GithubError, Transient, type Querier } from "../mirror.ts";
-import { ACTION_WAITS } from "../core/may.ts";
 import { slugOf } from "../owners.ts";
-import { loadAccess, loadUserTokenStatus } from "../data/access/index.ts";
-import { queueActions, retryActions, saveActions, type ActionState, type NewAction, type WorkflowAction } from "../data/workflow/index.ts";
 import type { Db } from "../db/index.ts";
-
-export type ExecState = ActionState;
-export { ACTION_WAITS as WAITING };
 
 export const SIGN_IN_REASON = "Sign in to let AutoCraft finish this as you";
 export const noWriteReason = (repo: string): string => `You have no write access to ${slugOf(repo)}`;
-
-/** Sets the state shown on the action. The module writes nothing when it is already that, so the planner is not woken for nothing. */
-export async function setExecState(db: Db, id: number, state: ActionState, reason: string | null = null, at = new Date().toISOString()): Promise<void> {
-  await saveActions(db, [{ id, state, reason, at }]);
-}
-
-/**
- * Queues person actions: pending, or waiting-token when the app identity is on and the person has no stored token set (a database
- * read only: the network checks happen when the write runs). Returns the action ids by `repo#number:kind`.
- */
-export async function queueLaneActions(db: Db, rows: NewAction[]): Promise<Map<string, number>> {
-  if (!rows.length) return new Map();
-  const app = await githubIdentity(db) === "app";
-  const tokens = app ? await loadUserTokenStatus(db, [...new Set(rows.map((r) => r.by))]) : new Map<string, string>();
-  return await queueActions(db, rows.map((r) => ({ ...r, state: r.state ?? (!app || tokens.get(r.by.toLowerCase()) === "ok" ? "pending" : "waiting-token") })));
-}
-
-/** Puts the person's waiting actions back to pending so the stages take them up again. Returns how many changed. */
-export async function retryWaiting(db: Db, login: string): Promise<number> {
-  return await retryActions(db, { login });
-}
-
-/** A waiting or failed action starts again, its tries from zero. */
-export async function retryAction(db: Db, id: number): Promise<boolean> {
-  return await retryActions(db, { ids: [id] }) > 0;
-}
 
 // ---- the lane ----------------------------------------------------------------------
 
@@ -150,30 +118,12 @@ export async function resolveLane(deps: LaneDeps, login: string, repos: string[]
   }
 }
 
-const NOT_APP_REASON = "This command was given by a maintainer and can only be carried out as that person: the repo does not use the app identity";
-
-/**
- * The lane for the person an action is made as, or null when every repo is on the box account: the caller then uses its own
- * transports and nothing changes. Only the repos on `app` are checked. A waiting action stays put until its person signs in or
- * someone retries it: no network call per run.
- */
-export async function laneForAction(db: Db, deps: LaneDeps | undefined, a: Pick<WorkflowAction, "by" | "state" | "reason">, repos: string[]): Promise<LaneResult | null> {
-  const app = (await githubIdentity(db) === "app" ? repos : []);
-  // A maintainer's command is never carried out by the box account: a repo off the app identity refuses the write.
-  if (app.length < repos.length && (await loadAccess(db, [a.by])).get(a.by.toLowerCase())?.role === "maintainer") return { state: "waiting-permission", reason: NOT_APP_REASON };
-  if (!app.length) return null;
-  if (a.state === "waiting-token" || a.state === "waiting-permission") return { state: a.state, reason: a.reason ?? SIGN_IN_REASON };
-  return resolveLane(deps ?? await defaultLaneDeps(db), a.by, app);
-}
 
 /** The lane for an operator acting right now (a conversation card), or null when every repo is on the box account. */
 export async function laneForOperator(db: Db, deps: LaneDeps | undefined, login: string, repos: string[]): Promise<LaneResult | null> {
   const app = (await githubIdentity(db) === "app" ? repos : []);
   return app.length ? resolveLane(deps ?? await defaultLaneDeps(db), login, app) : null;
 }
-
-/** An action that waits for its person's token or access: the stages leave it out of their work until it is retried. */
-export const isWaiting = (a: Pick<WorkflowAction, "state"> | null | undefined): boolean => !!a && ACTION_WAITS.includes(a.state);
 
 /**
  * How a failed write as a user is classified, from the HTTP status (a GitHub error's, or gh's own "(HTTP 403)" line in

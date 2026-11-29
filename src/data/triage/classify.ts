@@ -6,7 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { resolveKeys, type KeySource, type Ref } from "../keys.ts";
 import { addAudit } from "../control/audit.ts";
 import { itemsOfRepos, openItem } from "../mirror/fragments.ts";
-import { inScopeExpr } from "../workflow/fragments.ts";
+import { inScopeExpr } from "../control/started.ts";
 import { fromRow, settledOfRows } from "./settle.ts";
 import type { ClassifierDuplicates, ClsRow, JevFailed, RefKey, RefereeRow, RunVerdict, Settled, VerdictInput } from "./types.ts";
 
