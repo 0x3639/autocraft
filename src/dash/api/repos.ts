@@ -2,10 +2,8 @@
 import type { MaintainRepo } from "../../../web/src/api/types.ts";
 import { parseTripKey } from "../../core/push-outcome.ts";
 import * as control from "../../data/control/index.ts";
-import { openQuestionsFor } from "../../data/item/index.ts";
+import { liveCountsByRepo, openQuestionsFor } from "../../data/item/index.ts";
 import * as mirror from "../../data/mirror/index.ts";
-import * as kx from "../../db/kx.ts";
-import { queryDb } from "../../db/query-db.ts";
 import type { Db } from "../../db/index.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import type { Req } from "../types.ts";
@@ -20,20 +18,6 @@ export async function asked(db: Db, req: Req): Promise<{ count: number }> {
   return { count: (await openQuestionsFor(db, req.user.login)).length };
 }
 
-/** The started items of each repo (working, waiting or asking) and those asking a person. */
-async function liveCounts(db: Db, repos: string[]): Promise<Map<string, { started: number; waiting: number }>> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_state").select((eb) => ["repo", "state", eb.fn.countAll<number>().as("n")])
-    .where(kx.inList(db, "repo", repos)).where(kx.inList(db, "state", ["working", "waiting", "asking"])).groupBy(["repo", "state"]), { label: "dash.repoLiveCounts" });
-  const out = new Map<string, { started: number; waiting: number }>();
-  for (const r of rows) {
-    const c = out.get(r.repo) ?? out.set(r.repo, { started: 0, waiting: 0 }).get(r.repo)!;
-    c.started += Number(r.n);
-    if (r.state === "asking") c.waiting += Number(r.n);
-  }
-  return out;
-}
-
 /** The Repos page, for every role. Counts and switches are the reader's visible tracked repos; only who may act differs. */
 export async function repos(db: Db, req: Req): Promise<MaintainRepo[]> {
   const names = await allVisibleRepos(db, req);
@@ -45,7 +29,7 @@ export async function repos(db: Db, req: Req): Promise<MaintainRepo[]> {
     mirror.countItems(db, { repos: names, states: ["OPEN"] }, "repo"),
     mirror.countItems(db, { repos: names, mergedBetween: [since, FAR] }, "repo"),
     control.loadTrips(db, { active: true }),
-    liveCounts(db, names),
+    liveCountsByRepo(db, names),
   ]));
   const allTrips = [...trips.values()].sort((a, b) => a.trippedAt.localeCompare(b.trippedAt));
   const out: MaintainRepo[] = [];

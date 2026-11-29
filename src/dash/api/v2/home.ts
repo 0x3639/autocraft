@@ -4,7 +4,7 @@ import { views } from "../../../item/view.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
-import { factsOf, questionShape, reader, refOf, stateFields, veilFacts, veiled, veilState } from "./common.ts";
+import { factsOf, questionShape, reader, refOf, stateFields, veilFacts, veiled, stateFor } from "./common.ts";
 import type { HomeResponse } from "./shapes.ts";
 
 const LIST = 20;
@@ -22,7 +22,7 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
   const facts = (k: { repo: string; number: number }) => (veiled(r, k) ? veilFacts(factsOf(cards.get(refOf(k)))) : factsOf(cards.get(refOf(k))));
   const state = (k: { repo: string; number: number }) => {
     const s = stateFields(vs.get(refOf(k))!);
-    return veiled(r, k) ? veilState(s) : s;
+    return stateFor(s, r, veiled(r, k));
   };
   const inbox: HomeResponse["inbox"] = [];
   for (const k of inboxKeys) {

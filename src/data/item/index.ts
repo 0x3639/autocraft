@@ -313,6 +313,20 @@ export async function openQuestionsFor(db: Db, login: string): Promise<Question[
   return rows.map((r) => questionOf(r as QuestionDbRow)).filter((x) => x.inbox.includes(login));
 }
 
+/** The started items of each repo (working, waiting or asking) and those asking a person. */
+export async function liveCountsByRepo(db: Db, repos: string[]): Promise<Map<string, { started: number; waiting: number }>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select((eb) => ["repo", "state", eb.fn.countAll<number>().as("n")])
+    .where(kx.inList(db, "repo", repos)).where(kx.inList(db, "state", ["working", "waiting", "asking"])).groupBy(["repo", "state"]), { label: "dash.repoLiveCounts" });
+  const out = new Map<string, { started: number; waiting: number }>();
+  for (const r of rows) {
+    const c = out.get(r.repo) ?? out.set(r.repo, { started: 0, waiting: 0 }).get(r.repo)!;
+    c.started += Number(r.n);
+    if (r.state === "asking") c.waiting += Number(r.n);
+  }
+  return out;
+}
+
 export async function questionsOf(db: Db, item: ItemKey): Promise<Question[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));

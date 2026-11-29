@@ -4,6 +4,7 @@ import type { ItemCardFacts } from "../../../data/views/core-items.ts";
 import { readerOf, type Reader } from "./reader.ts";
 import type { Db } from "../../../db/index.ts";
 import type { Req } from "../../types.ts";
+import { blankIfHidden } from "../visible.ts";
 import type { ItemFacts, QuestionShape, StateFields } from "./shapes.ts";
 
 export const refOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
@@ -25,6 +26,9 @@ export const veiled = (r: Reader, i: ItemKey): boolean => r.quiet.has(refOf(i));
 
 export const veilFacts = (f: ItemFacts): ItemFacts => ({ ...f, title: "", url: null });
 export const veilState = <T extends StateFields>(s: T): T => ({ ...s, line: s.label });
+
+/** The state fields as the reader may read them: the label only for a quiet pull request, and for a line that names a repo hidden from the reader. */
+export const stateFor = <T extends StateFields>(s: T, r: Reader, quiet: boolean): T => (quiet || blankIfHidden(s.line, r.hidden) === "" ? veilState(s) : s);
 
 export async function reader(db: Db, req: Req): Promise<Reader> {
   return readerOf(db, req);
