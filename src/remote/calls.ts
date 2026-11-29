@@ -42,6 +42,7 @@ import { orderedOf, releaseSkip, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
 import { itemFilterIn, settingsOf, type RemoteView } from "./view.ts";
+import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
 
 export { judges, roleFits, runnerTakes };
@@ -76,7 +77,8 @@ export const SETUP_RETRY_MS = scaled(60_000);
  * A claim names the room left on its harness login before the login's refresh (Claim.maxTimeoutSeconds). Calls carry worst-case
  * timeouts far above their usual run time, so with at least this much room a longer call is leased anyway, with the lease's time
  * limit cut to the room; one that runs into the cut goes back to the queue without using an attempt (submitCall) and runs again
- * after the refresh. With less room a longer call is left for the refresh, and the runner shows when its login renews.
+ * after the refresh. With less room a longer call is left for the refresh, and the runner shows when its login renews
+ * (noteLoginRoom), whether or not such a call is queued: no core task is routed to it until then (src/runner/core-route.ts).
  */
 export const LOGIN_CUT_MIN_MS = 20 * 60_000;
 /**
@@ -508,6 +510,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     if (f.role !== caller.role) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "this Task Runner credential was removed or its user's role changed", reserve: set.reserve };
     accepted = x.accepted;
     const w = claimView(x, now);
+    await noteLoginRoom(db, caller, claim, w.view, nowMs, now);
     const reads = orderReadsOf(w.view, login);
     const cooled = f.cooled;
     // A cool-off holds back every call but those for work the user started or approved (started.ts), which a slot or the fast
@@ -559,8 +562,6 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
           continue;
         }
         if (!got) continue;
-        // A lease with the room again ends the wait for the login's renewal that an earlier claim recorded.
-        if ((room === null || room >= LOGIN_CUT_MIN_MS) && w.view.snapshot.runners.some((h) => h.tokenId === caller.tokenId && h.loginRenewsAt != null)) await runners.markLoginRenewal(db, caller.tokenId, null);
         return { lease: got, reserve: set.reserve };
       }
       return undefined;
@@ -577,10 +578,9 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     attempt,
     // An idle helper, with what it takes (the user's picks narrowed by the helper's list): an author's claim gives way to it
     // (idleOthers). The fast lane and the own lane say nothing about the helper's other slots.
-    // A claim that left calls for want of login room says when the login renews (the wait lines of the items).
+    // A claim that left calls for want of login room is no idle helper's (its renewal is recorded by noteLoginRoom).
     idle: async (now) => {
-      if (tooLong) await runners.markLoginRenewal(db, caller.tokenId, nowMs + claim.maxTimeoutSeconds! * 1000 + LOGIN_ROOM_SLACK_MS);
-      else if (!fast && !own && !oldHelper) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers], repos: repos ? [...repos] : null });
+      if (!tooLong && !fast && !own && !oldHelper) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers], repos: repos ? [...repos] : null });
     },
     empty: async (now, held) => ({ lease: null, retryAfter: held ? scaledS(1) : CLAIM_RETRY_S, reserve: last?.at === now ? last.reserve : settingsOf(await runners.loadRunnerSnapshot(db, now), login).reserve,
       ...(!tooLong && oldHelper && { reason: `${oldHelper} queued workspace call${oldHelper === 1 ? "" : "s"} need a helper of ${WORKSPACE_HELPER} or newer, this one is ${claim.helperVersion}: update the Task Runner` }),
@@ -588,6 +588,28 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     slots: () => last?.slots ?? 0,
   };
 }
+
+/**
+ * Records when the caller's harness login renews, from the room its claim names (Claim.maxTimeoutSeconds, counted from the claim's
+ * arrival at `nowMs`): while that room is under LOGIN_CUT_MIN_MS the runner takes no longer call before the refresh, so the
+ * renewal is known from its first claim inside that window, not only once a longer call was left; a claim with the room again
+ * ends it. A change between waiting and not re-checks the items that wait on the runner (core-events.ts), which route core tasks
+ * past it meanwhile. Claude Code refreshes a login only in its last minutes (worker/autocraft.mjs CLAUDE_REFRESH_WINDOW_MS), so
+ * the runner cannot renew earlier.
+ */
+async function noteLoginRoom(db: Db, caller: Caller, claim: Claim, v: RemoteView, nowMs: number, now: number): Promise<void> {
+  const row = v.snapshot.runners.find((h) => h.tokenId === caller.tokenId);
+  if (!row) return;
+  const room = claim.maxTimeoutSeconds === undefined ? null : claim.maxTimeoutSeconds * 1000 - (now - nowMs);
+  const at = room !== null && room < LOGIN_CUT_MIN_MS ? nowMs + claim.maxTimeoutSeconds! * 1000 + LOGIN_ROOM_SLACK_MS : null;
+  const was = row.loginRenewsAt ?? null;
+  if (at === null ? was === null : was !== null && Math.abs(was - at) < RENEWAL_SAME_MS) return;
+  await runners.markLoginRenewal(db, caller.tokenId, at);
+  if ((was !== null && was > now) !== (at !== null)) await runnerChanged(db, caller.login);
+}
+
+/** Two renewal times this close are one renewal: a later claim of the same login names its room a little differently. */
+const RENEWAL_SAME_MS = 60_000;
 
 /**
  * Leases call `r` to the caller (runners.leaseCall: one transaction under the login's lease lock, every condition in its
