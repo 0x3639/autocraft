@@ -110,6 +110,8 @@ export function createHttpApi(): Api {
       home: () => get("/api/v2/home"),
       queue: (repo) => get(`/api/v2/queue${qs({ repo })}`),
       agents: () => get("/api/v2/agents"),
+      github: (repo, number) => get(`/api/v2/items/${encodeURIComponent(repo)}/${number}/github`),
+      stats: () => get("/api/v2/stats"),
       request: (body) => post("/api/v2/request", body),
     },
     itemPeek: (repo, number) => get(`/api/items/${encodeURIComponent(repo)}/${encodeURIComponent(String(number))}/peek`),

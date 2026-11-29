@@ -9,7 +9,7 @@ const question: QuestionShape = {
   id: 7, kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
   yesRuns: [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], yesLine: "Fix the parser, then merge it when CI is green.", options: [],
 };
-const base = { goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };
+const base = { head: null, goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };
 const facts = (title: string, author: string) => ({ title, author, url: null, githubState: "open", draft: false, createdAt: "2026-11-28T10:00:00Z", updatedAt: "2026-11-29T01:00:00Z" });
 const rows: ItemsRow[] = [
   { item: { repo: "photocraft", number: 12031 }, kind: "pr", ...facts("Fix trailing byte in the PNG chunk reader", "mira"), ...base, state: "asking" as never, label: "Needs answer", line: "Needs an answer: fix the parser, then merge it when CI is green.", question, people: { ...base.people, startedBy: "mira" } },
@@ -39,6 +39,11 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       home: () => wait<HomeResponse>({ counts, inbox: rows.filter((r) => r.question).map((r) => ({ ...r, question: r.question! })), delayed: rows.filter((r) => r.delayed), repos: [], running: [], runners: [{ login: me.login, runs: 1 }] }),
       queue: () => wait({ repos: [] }),
       agents: () => wait({ queued: [], running: [], recent: [], byRunner: [] }),
+      github: (repo, number) => {
+        const r = rows.find((x) => x.item.repo === repo && x.item.number === number);
+        return wait({ item: { repo, number }, url: r?.url ?? null, author: r?.author ?? null, body: "Mock item text.", ci: null, comments: [] });
+      },
+      stats: () => wait({ now: new Date().toISOString(), days: 7, kinds: [{ kind: "review", done: 12, pushed: 0, replied: 11, nothing: 1, needsDecision: 0, failed: 0, cancelled: 0, infraFailures: 1 }], queued: 1, running: 1, cost: 4.2 }),
       request: (b) => {
         const text = b.text.trim();
         const result: RequestResult = /^(yes|approve|lgtm|go)\b/i.test(text)

@@ -45,8 +45,6 @@ export type AttentionFacts = {
 export type StatsFacts = {
   closed: { day: string; state: string; stage: string | null; kind: string; n: number }[]; created: number; backlog: number; reviewed: number; spendUsd: number;
 };
-import type { FunnelFacts } from "./funnel.ts";
-export type { FunnelFacts };
 
 export type LiveOptions = { nowMs: number; quietSteps: string[]; recentMs: number; recentMax: number; queuedMax: number; workerWindowMs: number; workerCallsMax: number };
 

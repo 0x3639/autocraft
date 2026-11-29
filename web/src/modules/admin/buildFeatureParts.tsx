@@ -7,19 +7,17 @@ import { Switch } from "../../ui/atoms/Switch";
 import { Block } from "../../ui/molecules/Block";
 import type { Write } from "./repoParts";
 
-const FEATURES: Record<BuildFeatureName, { name: string; line: string }> = {
-  screenshots: { name: "Screenshots", line: "Renders the app for a PR and compares screenshots during Verify." },
+/** The features the dashboard shows; the server still names the cut ones (screenshots, scan tests, nightly checks), which have no switch here. */
+const FEATURES: Partial<Record<BuildFeatureName, { name: string; line: string }>> = {
   "push-tests": { name: "Tests before push", line: "Runs the repo's tests before AutoCraft pushes its own fix-up." },
   "batch-build": { name: "Build batches", line: "Builds a merge batch's branch before AutoCraft opens the batch PR." },
-  nightly: { name: "Nightly checks", line: "Runs the repo's checks and benchmarks on main each night." },
   implement: { name: "Implement queued issues", line: "AutoCraft implements started issues in a workspace and opens the PR." },
   "pr-builds": { name: "Build pull requests", line: "Builds pull requests in a sandbox." },
-  "scan-tests": { name: "Run scan tests", line: "Writes and runs a test for each security finding." },
 };
 
 function FeatureRow({ r, f, write }: { r: TrackedRepo; f: RepoBuildFeature; write: Write }) {
   const api = useApi();
-  const { name, line } = FEATURES[f.feature];
+  const { name, line } = FEATURES[f.feature]!;
   const patch = (on: boolean) => (cur: TrackedRepo): Partial<TrackedRepo> => ({ buildFeatures: cur.buildFeatures.map((x) => (x.feature === f.feature ? { ...x, on } : x)) });
   return (
     <li className="border-b border-line px-4 py-3 last:border-0">
@@ -43,7 +41,7 @@ export function BuildFeatures({ r, write }: { r: TrackedRepo; write: Write }) {
   return (
     <Block className="mt-4" flush title="Build features">
       <ul>
-        {r.buildFeatures.map((f) => (
+        {r.buildFeatures.filter((f) => f.feature in FEATURES).map((f) => (
           <FeatureRow key={f.feature} r={r} f={f} write={write} />
         ))}
       </ul>

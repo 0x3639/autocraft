@@ -397,20 +397,16 @@ export interface Done {
   closedByOthers: number;
 }
 
+/** Open items by the label the item page shows. */
 export interface Funnel {
   open: number;
-  /** Settled type label (see `Settled`). */
-  classified: number;
-  /** Jev unsure, Haiku hasn't answered yet. */
-  secondOpinion: number;
-  /** Jev unsure and Haiku gave another label. */
-  disagreement: number;
-  reviewed: number;
-  take: number;
-  hold: number;
-  close: number;
+  notStarted: number;
+  working: number;
+  waitingForAuthor: number;
   waiting: number;
-  batched: number;
+  needsAnswer: number;
+  onHold: number;
+  backlog: number;
 }
 
 export interface RepoProgress {

@@ -2,7 +2,7 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor } from "./topics";
 import { usePageProject, withProject } from "./scope";
-import type { AgentsResponse, HomeResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, V2Enabled } from "./v2";
+import type { AgentsResponse, HomeResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, StatsResponse, V2Enabled } from "./v2";
 import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView } from "./types";
 import type {
   CacheReport,
@@ -119,6 +119,10 @@ export interface Api {
     home(): Promise<HomeResponse>;
     queue(repo?: RepoName): Promise<QueueResponse>;
     agents(): Promise<AgentsResponse>;
+    /** The item's text and conversation from the mirror: the GitHub tab. */
+    github(repo: RepoName, number: number): Promise<ItemGithubResponse>;
+    /** The work of the last 7 days: the task half of the Stats page. */
+    stats(): Promise<StatsResponse>;
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
     request(body: RequestBody): Promise<RequestReply>;
   };

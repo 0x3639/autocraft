@@ -1,9 +1,7 @@
 import type { FeatureModule } from "../../registry/types";
 import { lazyView } from "../../registry/lazyView";
 
-const AgentsView = lazyView(() => import("../maintain/core/gate"), "AgentsGate");
-const DetailPanel = lazyView(() => import("../maintain/core/gate"), "RunDetailGate");
-const PhoneAgents = lazyView(() => import("../maintain/core/gate"), "PhoneAgentsGate");
+const AgentsView = lazyView(() => import("../maintain/core/PagesV2"), "AgentsV2View");
 const TranscriptPage = lazyView(() => import("./transcript"), "TranscriptPage");
 
 export const agentsModule: FeatureModule = {
@@ -15,10 +13,9 @@ export const agentsModule: FeatureModule = {
       view: {
         id: "agents",
         title: "Agents",
-        phone: PhoneAgents,
+        phone: AgentsView,
         panels: [
-          { id: "main", title: "Agents", component: AgentsView, defaultSize: 62, minSize: 40 },
-          { id: "run", title: "Run", component: DetailPanel, defaultSize: 38, minSize: 24, collapsible: true },
+          { id: "main", title: "Agents", component: AgentsView, defaultSize: 100 },
         ],
       },
     },

@@ -6,13 +6,12 @@ import { live } from "./live.ts";
 import * as items from "./items.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../hidden-sql.ts";
-import { loadRepos, loadSyncState, listItems } from "../../data/mirror/index.ts";
-import { loadStageFacts, loadStageVersion } from "../../data/stages/index.ts";
+import { loadRepos, loadSyncState } from "../../data/mirror/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
 import type { Done, Funnel, Progress, RepoProgress, User } from "../../../web/src/api/types.ts";
 import { trackedNames } from "../../repos.ts";
 import { hiddenRepos, allVisibleRepos, repoOwners } from "./visible.ts";
-import { doneByRepo, funnelByRepo, trackingStart, trend, type DoneRow, type FunnelRow } from "./stats.ts";
+import { closedSince, doneByRepo, funnelByRepo, itemStateVersion, trackingStart, trend, type DoneRow, type FunnelRow } from "./stats.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res, Route } from "../types.ts";
 import * as adm from "./admin.ts";
@@ -44,6 +43,8 @@ import * as v2Item from "./v2/item.ts";
 import * as v2Home from "./v2/home.ts";
 import * as v2Queue from "./v2/queue.ts";
 import * as v2Agents from "./v2/agents.ts";
+import * as v2Stats from "./v2/stats.ts";
+import * as v2Github from "./v2/github.ts";
 import * as v2Request from "./v2/request.ts";
 import type { Db } from "../../db/index.ts";
 
@@ -89,8 +90,8 @@ async function me(db: Db, req: Req): Promise<User> {
 // ---- progress ----------------------------------------------------------------
 
 const toFunnel = (r: FunnelRow | undefined): Funnel => ({
-  open: r?.open ?? 0, classified: r?.classified ?? 0, secondOpinion: r?.second_opinion ?? 0, disagreement: r?.disagreement ?? 0, reviewed: r?.reviewed ?? 0, take: r?.take ?? 0,
-  hold: r?.hold ?? 0, close: r?.close ?? 0, waiting: r?.needs_decision ?? 0, batched: r?.batched ?? 0,
+  open: r?.open ?? 0, notStarted: r?.notStarted ?? 0, working: r?.working ?? 0, waitingForAuthor: r?.waitingForAuthor ?? 0, waiting: r?.waiting ?? 0,
+  needsAnswer: r?.needsAnswer ?? 0, onHold: r?.onHold ?? 0, backlog: r?.backlog ?? 0,
 });
 const toDone = (r: DoneRow | undefined): Done => ({
   mergedByPipeline: r?.merged_pipeline ?? 0, closedByPipeline: r?.closed_pipeline ?? 0, closedByOthers: r?.closed_others ?? 0,
@@ -107,13 +108,13 @@ const progressCache = new WeakMap<Db, Map<string, { key: string; at: number; val
 const PROGRESS_MAX_AGE = 60_000;
 
 // The item-based part of Progress: scans most of the mirror, so it is kept until
-// the mirror, the stages or the tracked repos change, or for a minute at most
-// (classifier verdicts and the hourly counts show within that minute).
+// the mirror, the item rows or the tracked repos change, or for a minute at most
+// (the hourly counts show within that minute).
 async function progressItems(db: Db, hidden: HiddenRepos): Promise<Heavy> {
-  const [repoRows, sync, stages, trackedRepos] = await db.together(() => Promise.all([loadRepos(db, { all: true }), loadSyncState(db), loadStageVersion(db), loadTrackedRepos(db)]));
+  const [repoRows, sync, itemRows, trackedRepos] = await db.together(() => Promise.all([loadRepos(db, { all: true }), loadSyncState(db), itemStateVersion(db), loadTrackedRepos(db)]));
   const sig = {
     synced: [...repoRows.values()].reduce<string | null>((m, r) => (r.synced_at !== null && (m === null || r.synced_at > m) ? r.synced_at : m), null),
-    hw: sync.org_high_water, st_count: stages.count, st_max: stages.maxRowid, tr: [...trackedRepos.keys()].sort().join(","),
+    hw: sync.org_high_water, items: itemRows, tr: [...trackedRepos.keys()].sort().join(","),
   };
   const key = JSON.stringify(sig);
   const cache = progressCache.get(db) ?? progressCache.set(db, new Map()).get(db)!;
@@ -127,10 +128,8 @@ async function progressItems(db: Db, hidden: HiddenRepos): Promise<Heavy> {
   const perHour = new Array<number>(24).fill(0);
   const perHourPipeline = new Array<number>(24).fill(0);
   const since = now - 24 * 3600_000;
-  const closed = await listItems(db, { repos: [...trackedRepos.keys()], states: ["CLOSED", "MERGED"], closedBetween: [new Date(since).toISOString(), new Date(now + 3600_000).toISOString()], hidden }, "card");
-  const latest = await loadStageFacts(db, closed.map((r) => ({ repo: r.repo, number: r.number })));
-  for (const r of closed.map((i) => ({ closed_at: i.closed_at!, ours: ["merged", "closed", "fixed-by-us"].includes(latest.get(`${i.repo}#${i.number}`)?.stage ?? "") }))) {
-    const h = Math.floor((Date.parse(r.closed_at) - since) / 3600_000);
+  for (const r of await closedSince(db, new Date(since).toISOString(), hidden)) {
+    const h = Math.floor((Date.parse(r.closedAt) - since) / 3600_000);
     if (h >= 0 && h < 24) {
       perHour[h]!++;
       if (r.ours) perHourPipeline[h]!++;
@@ -178,9 +177,11 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/v2/enabled", v2Request.enabled),
     scoped(get("/api/v2/items", v2Items.list)),
     get("/api/v2/items/:repo/:n", v2Item.get),
+    get("/api/v2/items/:repo/:n/github", v2Github.get),
     scoped(get("/api/v2/home", v2Home.get)),
     scoped(get("/api/v2/queue", v2Queue.get)),
     scoped(get("/api/v2/agents", v2Agents.get)),
+    scoped(get("/api/v2/stats", v2Stats.get)),
     post("/api/v2/request", v2Request.send),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),

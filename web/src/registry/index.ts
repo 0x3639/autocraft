@@ -16,6 +16,7 @@ import { workspacesModule } from "../modules/workspaces";
 import { connectModule } from "../modules/connect";
 import { pipelineModule } from "../modules/pipeline";
 import { mainCiModule } from "../modules/mainci";
+import { statsModule } from "../modules/progress";
 import { similarModule } from "../modules/similar";
 
 export const modules: FeatureModule[] = [
@@ -35,6 +36,7 @@ export const modules: FeatureModule[] = [
   pipelineModule,
   mainCiModule,
   similarModule,
+  statsModule,
 ];
 
 setListPages(modules.flatMap((m) => m.routes.filter((r) => r.scoped).map((r) => r.path)));

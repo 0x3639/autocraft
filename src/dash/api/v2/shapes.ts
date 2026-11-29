@@ -133,3 +133,16 @@ export type RequestReply = { result: RequestResult; /** The item's view after th
 export type V2Enabled = { on: boolean };
 
 export type { State, Goal };
+
+// ---- Stats ---------------------------------------------------------------------------------------------------------------------------
+
+/** One task kind's tasks of the last 7 days: how many ended, and how. `infraFailures` counts the tries lost to infrastructure. */
+export type StatsTaskKind = { kind: TaskKind; done: number; pushed: number; replied: number; nothing: number; needsDecision: number; failed: number; cancelled: number; infraFailures: number };
+/** `GET /api/v2/stats`: the work of the last 7 days over the repos the reader sees. The item numbers of the Stats page are in `GET /api/progress`. */
+export type StatsResponse = { now: string; days: number; kinds: StatsTaskKind[]; queued: number; running: number; /** Staff only: the cost of the runs; null for other readers. */ cost: number | null };
+
+// ---- GitHub side of an item ------------------------------------------------------------------------------------------------------
+
+export type GithubComment = { id: string; kind: string | null; author: string | null; at: string | null; body: string; /** A review's verdict. */ reviewState: string | null };
+/** `GET /api/v2/items/:repo/:n/github`: the item's text and conversation as GitHub shows them, from the mirror. Empty text for a reader who may not see the item's text. */
+export type ItemGithubResponse = { item: ItemKey; url: string | null; author: string | null; body: string; /** The mirror's CI summary of the head; pull requests only. */ ci: string | null; comments: GithubComment[] };
