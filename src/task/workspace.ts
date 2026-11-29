@@ -1,6 +1,7 @@
 // The workspace of an item session (design 3.1): a restricted pod (src/build) at the seed, the inputs as files below /work,
 // and the change read back by the harness as a diff and made into a commit in AutoCraft's own clone. The pod holds no token
-// and no network but the crate mirror; nothing in it is trusted, so every path of the diff is checked again by the gate.
+// and no network but the crate mirror, and runs the PR's code; nothing read from it is trusted, so the gate judges the diff of
+// the commit as AutoCraft's own clone computes it, never the text the pod sent.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,8 +27,11 @@ import { ownerOf } from "../owners.ts";
 import type { GateInput, ItemSession, SessionInput } from "./contract.ts";
 
 export type Seed = { at: "head" | "merge-commit" | "default-head"; ref: string | null };
-/** A ready workspace: its id (workspaces.id as text), its repo, and the commit its tree was seeded at. */
-export type WorkspaceRef = { id: string; repo: string; head: string };
+/**
+ * A ready workspace: its id (workspaces.id as text), its repo, the commit its tree was seeded at, and the dependency fetch at
+ * that seed (absent when the workspace was not seeded in this call).
+ */
+export type WorkspaceRef = { id: string; repo: string; head: string; dependencies?: DependencyFetch };
 /** A file the harness writes into the pod for the session (a CI log, the PR diff). */
 export type InputFile = { path: string; text: string };
 /** The dependency fetch at seed: none needed, needed but no crate mirror, or its outcome. */
@@ -95,6 +99,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const cur = session.workspaceId !== null ? await getWorkspace(db, Number(session.workspaceId)) : undefined;
   const usable = !!cur && cur.repo === repo && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
   let id = usable ? cur!.id : await make(cur ? `workspace ${cur.id} was ${cur.state}` : null);
+  let dependencies: DependencyFetch;
   for (;;) {
     const ready = await readyRow(e, id);
     if ("lost" in ready) {
@@ -103,7 +108,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
       continue;
     }
     if (made) {
-      await fetchIfNeeded(e, ready, at);
+      dependencies = await fetchIfNeeded(e, ready, at);
       break;
     }
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
@@ -119,10 +124,10 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     if (!await updateSession(db, session.id, { workspaceId: String(id), head: at })) throw new Error(`item session ${session.id} ended meanwhile`);
     session.head = at;
     e.log(`item session ${session.id}: workspace ${id} reseeded at ${short(at)}`);
-    await fetchIfNeeded(e, { ...ready, base_sha: at }, at);
+    dependencies = await fetchIfNeeded(e, { ...ready, base_sha: at }, at);
     break;
   }
-  return { id: String(id), repo, head: at };
+  return { id: String(id), repo, head: at, dependencies };
 }
 
 /** The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. */
@@ -182,53 +187,32 @@ export async function placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput,
 }
 
 type DiffEntry = GateInput["diff"][number];
-
-/**
- * A git diff (`--binary`, renames off) split per file: each file's path, status, the mode the change gives it (none when it
- * keeps its mode or is deleted), whether it is binary or a symlink, and its section of the patch. Pure.
- */
-export function splitDiff(diff: string): DiffEntry[] {
-  const out: DiffEntry[] = [];
-  const sections = diff.split(/^(?=diff --git )/m).filter((s) => s.startsWith("diff --git "));
-  for (const patch of sections) {
-    const head = patch.slice(0, patch.indexOf("\n") === -1 ? patch.length : patch.indexOf("\n"));
-    const m = /^diff --git a\/(.+) b\/(.+)$/.exec(head);
-    const path = m ? m[2]! : head.slice("diff --git ".length);
-    const meta = patch.split("\n").slice(1, 8);
-    const mode = (re: RegExp) => meta.map((l) => re.exec(l)?.[1]).find((x) => x !== undefined);
-    const added = mode(/^new file mode (\d+)$/), deleted = mode(/^deleted file mode (\d+)$/), changed = mode(/^new mode (\d+)$/);
-    // Only a mode the change gives the file: an added file's, or a changed one's (the gate refuses any but a new plain file).
-    const fileMode = added ?? changed;
-    const symlink = (added ?? changed ?? (deleted ? undefined : mode(/^index [0-9a-f]+\.\.[0-9a-f]+ (\d+)$/))) === "120000";
-    const entry: DiffEntry = {
-      path, status: added ? "added" : deleted ? "deleted" : "modified", patch,
-      ...(fileMode && { mode: fileMode }),
-      ...((/^GIT binary patch$/m.test(patch) || /^Binary files .* differ$/m.test(patch)) && { binary: true }),
-      ...(symlink && { symlink: true }),
-    };
-    out.push(entry);
-  }
-  return out;
-}
+/** The change read from the pod: the commit and its diff, or why the change cannot be taken (a work failure, the session is told). */
+export type ReadChange = { commit: string; diff: GateInput["diff"] } | { unusable: string };
 
 /**
  * The session's change, read from the pod by the harness (the session's claims about it count for nothing): the tree's diff
  * against the commit it was seeded at, untracked files included, made into a commit on `base` in AutoCraft's own clone with
- * `message` and AutoCraft's commit identity. Null when the tree holds no change. A diff that cannot be read is infra (layer pod
- * on a transport failure, else workspace); one that does not apply on `base` is an error of the change.
+ * `message` and AutoCraft's commit identity, and the gate's diff computed from that commit in the clone. Null when the tree holds
+ * no change. A workspace that is not ready, or a transport failure, is infra; a diff that is too large, is not text or does not
+ * apply on `base` is `unusable`, a problem of the change.
  */
-export async function readChange(db: Db, ws: WorkspaceRef, base: string, message = "AutoCraft change", api?: KubeApi): Promise<{ commit: string; diff: GateInput["diff"] } | null> {
+export async function readChange(db: Db, ws: WorkspaceRef, base: string, message = "AutoCraft change", api?: KubeApi): Promise<ReadChange | null> {
   const r = await workspaceDiff(db, api ?? clusterApi(db), Number(ws.id), Date.now, "item-session");
-  if (!r.ok) throw r.infra ? new InfraError("pod", r.reason) : new InfraError("workspace", r.reason);
+  if (!r.ok) {
+    if (r.change) return { unusable: r.reason };
+    throw new InfraError(r.infra ? "pod" : "workspace", r.reason);
+  }
   if (!r.diff.trim()) return null;
-  const commit = await commitOf(ws.repo, base, r.diff, message, await commitIdentity(db, ws.repo, () => pipelineAccount()));
-  return { commit, diff: splitDiff(r.diff) };
+  const g = new Git(exec, fixupDir(), ws.repo);
+  await g.init();
+  const made = await commitOf(g, ws.repo, base, r.diff, message, await commitIdentity(db, ws.repo, () => pipelineAccount()));
+  if ("unusable" in made) return made;
+  return { commit: made.commit, diff: await commitDiff(g, base, made.commit) };
 }
 
 /** Applies `diff` on `base` in a scratch index of AutoCraft's clone and commits the tree; the clone fetches `base` when it lacks it. */
-async function commitOf(repo: string, base: string, diff: string, message: string, who: { name: string; email: string }): Promise<string> {
-  const g = new Git(exec, fixupDir(), repo);
-  await g.init();
+async function commitOf(g: Git, repo: string, base: string, diff: string, message: string, who: { name: string; email: string }): Promise<{ commit: string } | { unusable: string }> {
   if ((await g.git(["cat-file", "-e", `${base}^{commit}`])).code !== 0) {
     try {
       await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${base}:refs/item-session/base`]);
@@ -240,12 +224,52 @@ async function commitOf(repo: string, base: string, diff: string, message: strin
   try {
     const env = { GIT_INDEX_FILE: join(dir, "index") };
     await g.must(["read-tree", base], { env });
-    await g.must(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], { input: diff, env });
+    const applied = await g.git(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], { input: diff, env });
+    if (applied.code !== 0) return { unusable: `the change does not apply on ${short(base)}: ${applied.stderr.trim().split("\n").pop() ?? `exit ${applied.code}`}` };
     const tree = (await g.must(["write-tree"], { env })).trim();
-    return await g.commit(tree, base, message, who);
+    return { commit: await g.commit(tree, base, message, who) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** Raw diff statuses (renames off) as the gate's statuses: a type change (file to symlink, say) is a modification. */
+const RAW_STATUS: Record<string, DiffEntry["status"]> = { A: "added", D: "deleted", M: "modified", T: "modified" };
+/** A path git writes in a patch header as it is: printable ASCII without quote or backslash. */
+const PLAIN_PATH = /^[\x20-\x21\x23-\x5b\x5d-\x7e]+$/;
+
+/**
+ * The diff of `commit` against `base` per file, computed in AutoCraft's clone (never read from the pod): path, status and modes
+ * from `--raw -z`, so no path is parsed from patch text, and each file's section of the `--binary --full-index` patch. `mode` is
+ * set only when the change gives the file a mode other than it had; a symlink is a file the change leaves with mode 120000.
+ */
+export async function commitDiff(g: Pick<Git, "must">, base: string, commit: string): Promise<DiffEntry[]> {
+  const raw = (await g.must(["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", base, commit])).split("\0");
+  const patch = await g.must(["diff", "--no-renames", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", base, commit]);
+  const sections = patch.split(/^(?=diff --git )/m).filter((x) => x.startsWith("diff --git "));
+  const out: DiffEntry[] = [];
+  let at = 0;
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const m = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([ADMT])$/.exec(raw[i]!);
+    const path = raw[i + 1]!;
+    if (!m) throw new Error(`git diff --raw gave an entry it cannot read: ${JSON.stringify(raw[i]!.slice(0, 80))}`);
+    const [, before, after, code] = m as unknown as [string, string, string, keyof typeof RAW_STATUS];
+    const status = RAW_STATUS[code]!;
+    // git writes a type change as two sections: the old file's deletion, then the new one's addition.
+    const own = sections.slice(at, at += code === "T" ? 2 : 1);
+    if (own.length !== (code === "T" ? 2 : 1) || (PLAIN_PATH.test(path) && !own.every((x) => x.startsWith(`diff --git a/${path} b/${path}\n`))))
+      throw new Error(`the patch of ${base.slice(0, 8)}..${commit.slice(0, 8)} does not match its file list at ${JSON.stringify(path)}`);
+    const text = own.join("");
+    const mode = status === "added" || (status === "modified" && after !== before) ? after : undefined;
+    out.push({
+      path, status, patch: text,
+      ...(mode !== undefined && { mode }),
+      ...(status !== "deleted" && after === "120000" && { symlink: true }),
+      ...((/^GIT binary patch$/m.test(text) || /^Binary files .* differ$/m.test(text)) && { binary: true }),
+    });
+  }
+  if (at !== sections.length) throw new Error(`the patch of ${base.slice(0, 8)}..${commit.slice(0, 8)} has ${sections.length} sections for ${at} listed`);
+  return out;
 }
 
 /** Ends the workspace; the launcher deletes its pod and volume. */
@@ -257,7 +281,7 @@ export async function releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void> 
 export type WorkspaceDeps = {
   workspaceFor(db: Db, session: ItemSession, seed: Seed): Promise<WorkspaceRef>;
   placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[]): Promise<void>;
-  readChange(db: Db, ws: WorkspaceRef, base: string, message: string): Promise<{ commit: string; diff: GateInput["diff"] } | null>;
+  readChange(db: Db, ws: WorkspaceRef, base: string, message: string): Promise<ReadChange | null>;
   releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void>;
 };
 export const workspaceDeps: WorkspaceDeps = {

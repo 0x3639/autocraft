@@ -1,11 +1,12 @@
 // The item session (design 3.1) driven by a stubbed runner: a pushing try whose first change the gate refuses goes back to the
 // same harness session as a follow-up and is pushed on the second; the next pushing task resumes that session and reseeds its
-// workspace at the new head; a read-only review runs in a session and workspace of its own that end with it.
+// workspace at the new head; a read-only review runs in a session and workspace of its own that end with it, and one that reports a
+// push never reaches the change or the gate; a task cancelled between turns stops before its next turn.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sessionsOf } from "../src/data/task/sessions.ts";
 import type { GateInput, GateResult, KindModule, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
-import { runTask, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
+import { runTask, TaskStoppedError, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import type { InputFile, Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { testDatabase } from "./test-db.ts";
 
@@ -36,6 +37,7 @@ test("a stubbed runner drives a pushing turn through a gate refusal, a resumed t
   const db = await t.open({ app: true });
   let wsN = 0;
   const seeds: { session: number; seed: Seed }[] = [], placed: InputFile[] = [], released: string[] = [];
+  let reads = 0;
   const workspace: WorkspaceDeps = {
     async workspaceFor(_db, s, seed) {
       seeds.push({ session: s.id, seed });
@@ -43,6 +45,7 @@ test("a stubbed runner drives a pushing turn through a gate refusal, a resumed t
     },
     async placeInputs(_db, _ws, _input, files) { placed.push(...files); },
     async readChange(_db, _ws, base) {
+      reads++;
       return { commit: `c${base.slice(1)}`, diff: [{ path: "src/lib.rs", status: "modified", patch: "diff --git a/src/lib.rs b/src/lib.rs\n" }] };
     },
     async releaseWorkspace(_db, ws) { released.push(ws.id); },
@@ -52,9 +55,12 @@ test("a stubbed runner drives a pushing turn through a gate refusal, a resumed t
   let call = 0;
   const gates: GateInput[] = [];
   let refuse = 1;
+  const cancelled = new Set<number>();
+  let cancelAfterTurn: number | null = null;
   const deps: SessionDeps = {
     async turn(o) {
       turns.push(o);
+      if (cancelAfterTurn === o.task.id) cancelled.add(o.task.id);
       return { callId: String(++call), report: replies.shift()!, cost: 0.5 };
     },
     workspace,
@@ -64,6 +70,7 @@ test("a stubbed runner drives a pushing turn through a gate refusal, a resumed t
       return { pass: true, head: PUSHED, steps: [] };
     },
     recordGate: async () => {},
+    taskState: async (_db, id) => (cancelled.has(id) ? "cancelled" : "running"),
     inputs: {
       item: async () => ({ title: "Crash on empty input", body: "", comments: [] }),
       parts: async () => [],
@@ -71,6 +78,7 @@ test("a stubbed runner drives a pushing turn through a gate refusal, a resumed t
       prDiff: async () => "diff --git a/src/lib.rs b/src/lib.rs\n",
       ciLogs: async () => [{ check: "test (ubuntu)", text: "thread panicked" }],
       ownerStatements: async () => [],
+      quiet: async () => false,
     },
   };
 
@@ -111,5 +119,22 @@ test("a stubbed runner drives a pushing turn through a gate refusal, a resumed t
   assert.equal(push.turns, 3);
   assert.equal(ro.state, "ended");
   assert.deepEqual(released, [ro.workspaceId ?? last.workspace.id], "only the review's workspace is released");
+
+  // A read-only task that reports a push fails without reading a change or reaching the gate.
+  const readsBefore = reads;
+  replies.push({ outcome: "pushed", summary: "Renamed x" });
+  const roPush = await runTask(db, task(4, { kind: "review", scope: "full", pushes: false, headAtStart: HEAD2, trigger: {} }), run(4, 4), kind("review"), deps);
+  assert.equal(roPush.end === "outcome" && roPush.outcome, "failed");
+  assert.equal(gates.length, 3, "a read-only push report never reaches the gate");
+  assert.equal(reads, readsBefore, "a read-only push report never reads a change");
+
+  // A pushing task cancelled while its turn ran stops before the gate: no outcome, no try.
+  const turnsBefore = turns.length;
+  cancelAfterTurn = 5;
+  replies.push({ outcome: "pushed", summary: "Fix part 3" });
+  await assert.rejects(runTask(db, task(5, { headAtStart: HEAD2, trigger: { parts: [3] } }), run(5, 5), kind("fix"), deps), TaskStoppedError);
+  assert.equal(turns.length, turnsBefore + 1, "no further turn is sent");
+  assert.equal(gates.length, 3, "a cancelled task never reaches the gate");
+
   await t.close();
 });

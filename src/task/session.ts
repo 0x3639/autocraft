@@ -7,8 +7,9 @@ import type { ItemKey, Part, Question } from "../item/contract.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadComments, loadItems, refKey } from "../data/mirror/index.ts";
 import {
-  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, noteRun, updateSession,
+  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, loadTask, noteRun, updateSession,
 } from "../data/task/index.ts";
+import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall } from "../build/workspace-call.ts";
 import { finishCallRun } from "../agents/runs.ts";
@@ -25,12 +26,12 @@ import { exec, fixupDir, Git } from "../fixup/git.ts";
 import {
   GATE_REFUSALS_MAX, HARNESS_KINDS, OUTCOMES,
   type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type KindModule, type RunEnd, type SessionForm, type SessionInput,
-  type SessionReport, type Task, type TaskRun,
+  type SessionReport, type Task, type TaskRun, type TaskState,
 } from "./contract.ts";
-import { gate, gateDeps } from "./gate.ts";
+import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { notBuilt, NotBuiltError } from "../item/not-built.ts";
 import { slugOf } from "../owners.ts";
-import { ciLogPath, PR_DIFF_PATH, splitDiff, workspaceDeps, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
+import { ciLogPath, PR_DIFF_PATH, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 
 /** Turns one try sends at most, whatever they are (the task, report requests, gate follow-ups); past it the try fails. */
 export const TRY_TURNS_MAX = 8;
@@ -60,6 +61,8 @@ export type InputDeps = {
   ownerStatements(db: Db, item: ItemKey): Promise<string[]>;
   /** The default branch head, for a seed at `default-head` that names no commit. */
   defaultHead(db: Db, repo: string): Promise<string>;
+  /** Whether the item is a quiet security PR, whose pushes the gate checks for giveaway wording. */
+  quiet(db: Db, item: ItemKey): Promise<boolean>;
 };
 
 /** What a session needs from outside: the runner call, the workspace pods, the gate and the item's inputs, so tests can stub them. */
@@ -70,8 +73,12 @@ export type SessionDeps = {
   workspace?: WorkspaceDeps;
   /** The gate; `gate(db, input, gateDeps)` when absent. */
   gate?: (db: Db, input: GateInput) => Promise<GateResult>;
+  /** The gate of a clean harness merge (kind update): lease and push; `mergeGate(db, input, gateDeps)` when absent. */
+  mergeGate?: (db: Db, input: GateInput) => Promise<GateResult>;
   /** Keeps a gate pass on the run; `addGateRecord` when absent. */
   recordGate?: (db: Db, runId: number, record: GateRecord) => Promise<void>;
+  /** The task's current state, null when its row is gone; read from `tasks` when absent. */
+  taskState?: (db: Db, taskId: number) => Promise<TaskState | null>;
   inputs?: Partial<InputDeps>;
   now?: () => string;
 };
@@ -148,6 +155,7 @@ export const inputDeps: InputDeps = {
     if (r.code !== 0 || !SHA.test(sha)) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
     return sha;
   },
+  quiet: async (db, item) => (await loadQuiet(db, [refKey(item.repo, item.number)])).size > 0,
 };
 
 /** The note a resumed session or a later try gets: what the session's earlier tasks did, and why earlier tries failed. */
@@ -190,6 +198,18 @@ export function refusalMessage(problems: GateProblem[]): string {
   return `AutoCraft's checks refused your change before the push:\n${lines.join("\n")}\n\nFix each problem in /work/src with your tools, or undo the part of the change that causes it, then reply with the JSON report again. If the task cannot be done without the refused change, say so in the report with outcome failed.`;
 }
 
+/** The follow-up turn for a change the harness cannot take from the tree (too large, not text, does not apply). */
+export function unusableMessage(why: string): string {
+  return `AutoCraft could not take your change from /work/src: ${why}.\n\nMake the change smaller and keep it to source text: remove build output, generated or vendored files and large data from /work/src, then reply with the JSON report again. If the task cannot be done so, say so in the report with outcome failed.`;
+}
+
+/** The note a session gets when its tree's dependencies could not all be fetched at seed: a missing crate is not the code's fault. */
+export function dependencyNote(f: DependencyFetch | undefined): string | null {
+  if (f?.state === "no-mirror") return "Note: the Cargo.lock files changed since the workspace's warm cache was built, and this workspace has no crate mirror, so the new crates were not fetched. A build that fails on a missing crate is not a fault of the code.";
+  if (f?.state === "failed") return `Note: fetching the crates of the changed Cargo.lock files failed at seed, so some may be missing. A build that fails on a missing crate is not a fault of the code. The fetch said: ${f.text.trim().split("\n").slice(-3).join(" / ").slice(0, 400)}`;
+  return null;
+}
+
 /** The commit message of a pushed change: the kind and the session's summary. */
 const commitMessage = (task: Task, report: SessionReport): string => {
   const line = report.summary.split("\n")[0]!.trim().slice(0, 72) || `AutoCraft ${task.kind}`;
@@ -197,6 +217,38 @@ const commitMessage = (task: Task, report: SessionReport): string => {
 };
 
 const failed = (why: string, cannot?: CannotBlock): RunEnd => ({ end: "outcome", outcome: "failed", why, ...(cannot && { cannot }) });
+
+/**
+ * The end of a try whose push the lease or the push itself refused: the head moved, or GitHub refused the push. That is no
+ * failure of the work, so it is not `failed`: nothing was pushed, and the work is done again at the new head, whose head-moved
+ * event resets the tries. A refusal at an unchanged head makes the trigger still hold, so the reducer counts it as a try.
+ */
+const superseded = (g: Extract<GateResult, { pass: false }>): RunEnd => ({
+  end: "outcome", outcome: "nothing-to-do",
+  result: { summary: `Nothing was pushed: the gate refused the push at ${g.step}: ${g.problems.map((p) => p.detail).join("; ") || "no reason given"}.` },
+});
+
+/**
+ * The task stopped being `running` while its try ran: cancelled (hold, backlog, close, a reopen, a person's request that replaced
+ * it, a head move) or gone. The try stops before its next turn or push; the run has no outcome and counts as no try, and the
+ * caller ends it as cancelled. A StoppedError, so a job that runs it ends as done.
+ */
+export class TaskStoppedError extends StoppedError {
+  readonly taskId: number;
+  readonly state: TaskState | null;
+  constructor(taskId: number, state: TaskState | null) {
+    super(`task ${taskId} is ${state ?? "gone"}`);
+    this.taskId = taskId;
+    this.state = state;
+  }
+}
+
+/**
+ * AutoCraft's own fault during a try: an error no layer classed and that is not the session's work (a seed that names no commit,
+ * a session row ended under it, an unbuilt seam, a bug in a kind). It is no try and asks no person: the caller stops the task
+ * with this error named and lists it on health. (contract-requests.md, T1.5 fix: a RunEnd for it.)
+ */
+export class HarnessFault extends Error {}
 
 /** The seed with its commit: the kind's, or the task's head, or the default branch head. */
 async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promise<Seed & { ref: string }> {
@@ -208,44 +260,56 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
 
 /**
  * Runs one try of a task to its end: the session (a fresh one for a later try), the workspace seeded at the kind's seed, the
- * inputs placed, then turns until the session reports. A pushing try's `pushed` report is checked by the harness: the change is
+ * inputs placed, then turns until the session reports. A report the kind ends as `pushed` is checked by the harness: the change is
  * read from the pod and passed through the gate; a refusal at steps 2–5 goes back to the same session, at most
- * GATE_REFUSALS_MAX times, and a third ends the try as failed (with `cannot` when a protected path is still named). A moved head
- * or a refused push ends the try as failed; the new head resets the tries. An error a layer raised (InfraError) ends the run as
- * infra; a seam that is not built (NotBuiltError) is rethrown, never a try. A read-only session ends with its task. A harness kind (`update`) runs no model: the seed commit is the change.
+ * GATE_REFUSALS_MAX times, and a third ends the try as failed (with `cannot` when a protected path is still named). A refused
+ * lease or push ends the try as nothing-to-do (`superseded`). An error a layer raised (InfraError) ends the run as infra; a
+ * seam that is not built (NotBuiltError) is rethrown, never a try. Before every turn and every push the task is read again:
+ * one no longer `running` throws TaskStoppedError. Any other error throws HarnessFault. A read-only session ends with its
+ * task. A harness kind (`update`) runs no model: the seed commit is the change, pushed through `mergeGate`.
  */
 export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule, deps: SessionDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
   const w = deps.workspace ?? workspaceDeps;
   const gateOf = deps.gate ?? ((d: Db, i: GateInput) => gate(d, i, gateDeps));
+  const mergeOf = deps.mergeGate ?? ((d: Db, i: GateInput) => mergeGate(d, i, gateDeps));
   const record = deps.recordGate ?? addGateRecord;
+  const stateOf = deps.taskState ?? (async (d: Db, id: number) => (await loadTask(d, id))?.state ?? null);
+  const stopIfEnded = async (): Promise<void> => {
+    const s = await stateOf(db, task.id);
+    if (s !== "running") throw new TaskStoppedError(task.id, s);
+  };
   const d: InputDeps = { ...inputDeps, ...deps.inputs };
   const form: SessionForm = task.pushes ? "push" : "read-only";
   let session: ItemSession | null = null, ws: WorkspaceRef | null = null;
   try {
     const seed = await seedOf(db, task, kind, d);
-    if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, task, run, kind, seed, gateOf, record, now);
+    if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed, mergeOf, record, now, stopIfEnded });
     session = await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
     ws = await w.workspaceFor(db, session, seed);
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs });
     await w.placeInputs(db, ws, input, files);
-    return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt: kind.prompt(input), deps, w, gateOf, record, now });
+    const quiet = task.pushes && await d.quiet(db, task.item);
+    const prompt = [kind.prompt(input), dependencyNote(ws.dependencies)].filter((x) => x !== null).join("\n\n");
+    return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded });
   } catch (e) {
-    if (e instanceof StoppedError || e instanceof NotBuiltError) throw e;
+    if (e instanceof StoppedError || e instanceof HarnessFault || e instanceof NotBuiltError) throw e;
     const layer = infraLayerOf(e);
     if (layer) return { end: "infra", layer, error: (e as Error).message };
-    return failed(`the harness failed: ${(e as Error).message}`);
+    // An error raced by a stop (the session ended because the task was cancelled) is the stop, not a fault.
+    await stopIfEnded();
+    throw new HarnessFault(`task ${task.id} (${task.kind}): ${(e as Error).message}`, { cause: e });
   } finally {
     if (session && form === "read-only") await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
   }
 }
 
 type TurnsCtx = {
-  task: Task; run: TaskRun; kind: KindModule; session: ItemSession; ws: WorkspaceRef; seed: Seed & { ref: string }; prompt: string;
+  task: Task; run: TaskRun; kind: KindModule; session: ItemSession; ws: WorkspaceRef; seed: Seed & { ref: string }; prompt: string; quiet: boolean;
   deps: SessionDeps; w: WorkspaceDeps; gateOf: (db: Db, i: GateInput) => Promise<GateResult>;
-  record: (db: Db, runId: number, r: GateRecord) => Promise<void>; now: () => string;
+  record: (db: Db, runId: number, r: GateRecord) => Promise<void>; now: () => string; stopIfEnded: () => Promise<void>;
 };
 
 async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
@@ -253,9 +317,10 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   const readOnly = !task.pushes;
   // A pushing session continues its harness session across tasks; a fresh or read-only one starts its own.
   let resume = readOnly ? null : session.lastCallId;
-  let prompt = c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0;
+  let prompt = c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0;
   for (;;) {
     if (n >= TRY_TURNS_MAX) return failed(`the turn limit (${TRY_TURNS_MAX}) was reached`);
+    await c.stopIfEnded();
     const r = await c.deps.turn({ db, session, task, run, workspace: ws, prompt, resume, readOnly });
     n++;
     await updateSession(db, session.id, { lastCallId: r.callId, addTurns: 1, addCost: r.cost });
@@ -268,8 +333,11 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       prompt = REPORT_MESSAGE;
       continue;
     }
-    if (report.outcome !== "pushed") return c.kind.end(task, report);
+    if (report.outcome !== "pushed") return kind.end(task, report);
     if (readOnly) return failed("a read-only task reported a push");
+    // The kind decides whether the report is a push before anything is pushed: an end it gives otherwise is returned as it is.
+    const end = kind.end(task, report);
+    if (end.end !== "outcome" || end.outcome !== "pushed") return end;
 
     const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, report));
     if (!change) {
@@ -277,19 +345,25 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       prompt = NO_CHANGE_MESSAGE;
       continue;
     }
+    if ("unusable" in change) {
+      if (unusableAsks++ >= 1) return failed(`the change could not be taken from the tree: ${change.unusable}`);
+      prompt = unusableMessage(change.unusable);
+      continue;
+    }
     const input: GateInput = {
       task, repo: task.item.repo, base: task.headAtStart ?? c.seed.ref, commit: change.commit, diff: change.diff,
-      scopeSentence: kind.scopeSentence(task) ?? task.instruction ?? "",
+      scopeSentence: kind.scopeSentence(task) ?? task.instruction ?? "", ...(c.quiet && { quiet: true }),
     };
+    await c.stopIfEnded();
     const g = await c.gateOf(db, input);
     await c.record(db, run.id, { at: c.now(), turn: n, result: g });
-    if (g.pass) {
-      const end = kind.end(task, report);
-      return end.end === "outcome" && end.outcome === "pushed" ? { ...end, pushedHead: g.head } : end;
-    }
+    if (g.pass) return { ...end, pushedHead: g.head };
     if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
+    if (g.step === "lease" || g.step === "push") {
+      await c.stopIfEnded();
+      return superseded(g);
+    }
     const why = g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ");
-    if (g.step === "lease" || g.step === "push") return failed(`the gate refused the push at ${g.step}: ${why}`);
     if (refusals >= GATE_REFUSALS_MAX) {
       const prot = g.problems.find((p) => p.code === "protected-path");
       return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
@@ -299,23 +373,26 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   }
 }
 
-/** A harness kind: the seed commit (a clean merge the kind made) is the change; it goes through the gate with no model turn. */
-async function harnessRun(db: Db, task: Task, run: TaskRun, kind: KindModule, seed: Seed & { ref: string }, gateOf: TurnsCtx["gateOf"], record: TurnsCtx["record"], now: () => string): Promise<RunEnd> {
+type HarnessCtx = Pick<TurnsCtx, "task" | "run" | "kind" | "seed" | "record" | "now" | "stopIfEnded"> & { mergeOf: (db: Db, i: GateInput) => Promise<GateResult> };
+
+/**
+ * A harness kind: the seed commit (a clean merge of the default branch the kind made) is the change. It needs no check (design
+ * 3.3): it goes through `mergeGate`, the lease and the push, and no model turn runs.
+ */
+async function harnessRun(db: Db, c: HarnessCtx): Promise<RunEnd> {
+  const { task, kind, seed } = c;
   const base = task.headAtStart;
-  if (!base) return failed(`task ${task.id} (${task.kind}) has no head to work from`);
+  if (!base) throw new Error(`task ${task.id} (${task.kind}) has no head to work from`);
   if (seed.ref === base) return kind.end(task, { outcome: "nothing-to-do", summary: "The head already holds the change." });
-  const g = new Git(exec, fixupDir(), task.item.repo);
-  await g.init();
-  const diff = (await g.git(["diff", "--binary", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, seed.ref])).stdout;
-  const input: GateInput = { task, repo: task.item.repo, base, commit: seed.ref, diff: splitDiff(diff), scopeSentence: kind.scopeSentence(task) ?? "" };
-  const r = await gateOf(db, input);
-  await record(db, run.id, { at: now(), turn: 0, result: r });
-  if (r.pass) {
-    const end = kind.end(task, { outcome: "pushed", summary: `Merged the default branch at ${seed.ref.slice(0, 8)}.` });
-    return end.end === "outcome" && end.outcome === "pushed" ? { ...end, pushedHead: r.head } : end;
-  }
-  if (r.infra) return { end: "infra", layer: r.infra.layer, error: r.infra.error };
-  return failed(`the gate refused the push at ${r.step}: ${r.problems.map((p) => p.detail).join("; ")}`);
+  const end = kind.end(task, { outcome: "pushed", summary: `Merged the default branch at ${seed.ref.slice(0, 8)}.` });
+  if (end.end !== "outcome" || end.outcome !== "pushed") return end;
+  await c.stopIfEnded();
+  const g = await c.mergeOf(db, { task, repo: task.item.repo, base, commit: seed.ref, diff: [], scopeSentence: "" });
+  await c.record(db, c.run.id, { at: c.now(), turn: 0, result: g });
+  if (g.pass) return { ...end, pushedHead: g.head };
+  if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
+  await c.stopIfEnded();
+  return superseded(g);
 }
 
 // ---- the real turn ----------------------------------------------------------------------------------------------------
