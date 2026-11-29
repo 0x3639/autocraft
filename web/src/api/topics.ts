@@ -20,7 +20,6 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["maintain-repos", ["core", "items", "repos", "limits", "settings", "access"]],
   // A repo's one switch: its row in the repos table.
   ["repo-switch:", ["repos", "access"]],
-  ["author-stats:", ["items", "access", "repos"]],
   ["discord-setup", ["discord", "discord-links"]],
   ["discord-account", ["discord-links"]],
   ["repos", ["repos"]],

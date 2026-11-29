@@ -20,7 +20,6 @@ import type {
   DiscordSetup,
   Health,
   MaintainRepo,
-  AuthorStats,
   AccessOverview,
   McpTokenCreated,
   McpTokens,
@@ -107,8 +106,6 @@ export interface Api {
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
     request(body: RequestBody): Promise<RequestReply>;
   };
-  /** An author's item counts in the repos the reader may see, for their page and the hover card on their name. */
-  authorStats(login: string): Promise<AuthorStats>;
   /** CI on the default branch of every synced repo the viewer may see. */
   mainCi(): Promise<MainCi>;
   /** Anyone signed in reads; writes and the preview are for operators. Override notes come only to operators. */

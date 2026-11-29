@@ -113,7 +113,6 @@ export function createHttpApi(): Api {
       stats: () => get("/api/v2/stats"),
       request: (body) => post("/api/v2/request", body),
     },
-    authorStats: (login) => get(`/api/authors/${encodeURIComponent(login)}`),
     mainCi: () => get("/api/main-ci"),
     contributors: {
       list: (filter) => get(`/api/contributors${qs(filter)}`),

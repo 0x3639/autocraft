@@ -8,7 +8,6 @@ import { createV2Mock } from "./v2Mock";
 import { createHealthMock } from "./healthMock";
 import { createMaintainMock } from "./maintainMock";
 import { createRepoSwitchMock } from "./repoSwitchMock";
-import { authorStatsFor } from "./authorsMock";
 import { createBuildMock } from "./buildMock";
 import { createWorkspacesMock } from "./workspacesMock";
 import { createPipelineMock } from "./pipelineMock";
@@ -114,7 +113,6 @@ export function createMockApi(): Api {
     }),
     repos: () => wait(REPOS, 10),
     repoOwners: () => wait(Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), 10),
-    authorStats: (login) => wait(authorStatsFor(login)),
     discord: {
       setup: () => wait(structuredClone(discord)),
       setChannel(channelId, watched) {

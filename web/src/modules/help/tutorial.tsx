@@ -1,5 +1,5 @@
-// Help → Get started: what a new maintainer sets up and needs to know, as steps and bullets, each with a link to its reference page. The sample replies come
-// from the workflow's own parser and confirmation (src/workflow), so they read as AutoCraft answers.
+// Help → Get started: what a new maintainer sets up and needs to know, as steps and bullets, each with a link to its reference page. The sample replies
+// follow the item core's confirmation and state lines, so they read as AutoCraft answers.
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeftIcon, CaretRightIcon, CheckSquareIcon } from "@phosphor-icons/react";
@@ -7,7 +7,6 @@ import { t } from "../../../../src/i18n/index.ts";
 import type { ViewLabel } from "../../../../src/item/contract.ts";
 import { HELP_COMMANDS, WEIGHT_HELP } from "../../../../src/commands/vocab.ts";
 import { useQuery } from "../../api/client";
-import type { ChatEntry } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { useSetupProgress, type SetupCheck } from "../../lib/setupProgress";
 import { LinkDiscordDialog } from "../../shell/LinkDiscord";
@@ -15,14 +14,12 @@ import { Button } from "../../ui/atoms/Button";
 import { ItemIcon } from "../../ui/atoms/ItemIcon";
 import { CodeBlock } from "../../ui/molecules/CodeBlock";
 import { Segmented } from "../../ui/molecules/Segmented";
-import { AutoCraftMessage, AutoCraftTurn } from "../../ui/molecules/chat/AutoCraftMessage";
-import { ChatBubble } from "../../ui/molecules/chat/ChatBubble";
+import { MessageSample } from "../../ui/molecules/MessageSample";
 import { ChannelMock } from "../../ui/organisms/ChannelMock";
 import { CommentThreadMock } from "../../ui/organisms/CommentThreadMock";
 import { TutorialStep } from "../../ui/organisms/TutorialStep";
 
 const WHO = "mira";
-const AT = "2026-11-28T09:31:00.000Z";
 const REPO = "photocraft";
 const ITEMS = [
   { number: 803, title: "Keep the alpha channel in PNG previews" },
@@ -222,8 +219,6 @@ function WhereStep({ mention }: { mention: string }) {
   const one = confirmation(SAID);
   const status = statusLines();
   const many = ITEMS.map((i) => `${ref(i.number)}: ${confirmation(`${SAID} ${ref(i.number)}`)}`);
-  const said: Extract<ChatEntry, { t: "said" }> = { t: "said", id: "s1", at: AT, login: WHO, via: "dashboard", body: SAID, url: null };
-  const confirmed: Extract<ChatEntry, { t: "reply" }> = { t: "reply", id: "c1", at: AT, body: one, findings: [], ask: null };
   return (
     <TutorialStep id="where" n={6} title={t("Where to send them")} refs={[{ to: "/help/start", label: t("Overview") }]}>
       <Bullets>
@@ -233,7 +228,7 @@ function WhereStep({ mention }: { mention: string }) {
         <Term term="Discord">
           <Code>/autocraft do</Code> {t("(private reply) or")} <Code>@AutoCraft</Code> {t("(reply in a thread)")}
         </Term>
-        <Term term="AutoCraft">{t("tick items on Items, or write in an item's chat")}</Term>
+        <Term term="AutoCraft">{t("tick items on Items, or write in Tell AutoCraft on an item's page")}</Term>
       </Bullets>
       <div className="grid gap-4 lg:grid-cols-2">
         <CommentThreadMock
@@ -304,13 +299,13 @@ function WhereStep({ mention }: { mention: string }) {
           </div>
         </figure>
         <figure className="flex min-w-0 flex-col gap-2">
-          <figcaption className="text-sm font-semibold">{t("On an item's page: write in its chat")}</figcaption>
-          <ol aria-label={t("Sample chat")} className="flex flex-col gap-4 rounded-md border border-line p-3">
-            <ChatBubble e={said} />
-            <AutoCraftTurn at={confirmed.at} text={confirmed.body}>
-              <AutoCraftMessage e={confirmed} open={false} />
-            </AutoCraftTurn>
-          </ol>
+          <figcaption className="text-sm font-semibold">{t("On an item's page: write in Tell AutoCraft")}</figcaption>
+          <div className="flex flex-col gap-2 rounded-md border border-line p-3">
+            <MessageSample note={t("{who}, in Tell AutoCraft", { who: WHO })}>
+              <span className="code">{SAID}</span>
+            </MessageSample>
+            <MessageSample tone="ok" note={t("AutoCraft's confirmation")}>{one}</MessageSample>
+          </div>
         </figure>
       </div>
     </TutorialStep>
@@ -318,53 +313,45 @@ function WhereStep({ mention }: { mention: string }) {
 }
 
 function TalkStep({ mention }: { mention: string }) {
-  const question: Extract<ChatEntry, { t: "said" }> = { t: "said", id: "q1", at: "2026-11-28T10:02:00.000Z", login: WHO, via: "dashboard", body: "ask why does the preview lose the alpha channel?", url: null };
-  const answer: Extract<ChatEntry, { t: "reply" }> = {
-    t: "reply", id: "r1", at: "2026-11-28T10:03:00.000Z", findings: [], ask: null,
-    body: t("The preview encoder converts to RGB before writing the PNG (`preview/encode.rs`, line 88). Writing RGBA there keeps the alpha channel; the full export already does that."),
-  };
+  const question = "ask why does the preview lose the alpha channel?";
+  const answer = t("The preview encoder converts to RGB before writing the PNG (`preview/encode.rs`, line 88). Writing RGBA there keeps the alpha channel; the full export already does that.");
   return (
     <TutorialStep id="talk" n={7} title={t("Ask the model about an item")} refs={[{ to: "/help/roles", label: t("Who can do what") }]}>
       <Bullets>
-        <li>{t("Write ask and your question in the item's chat.")}</li>
-        <li>{t("Opus reads the item, the chat and the repository's code; it changes nothing.")}</li>
+        <li>{t("Write ask and your question in Tell AutoCraft on the item's page.")}</li>
+        <li>{t("The model reads the item, its earlier turns and the repository's code in the item's session; it changes nothing.")}</li>
         <li>{t("It runs on your own Task Runner, which must be ready.")}</li>
         <li>{t("Everyone who can see the repository reads the answer.")}</li>
         <li>{t("It may recommend a command; nothing runs until someone sends it.")}</li>
-        <li>{t("You can withdraw the question until Opus answers.")}</li>
         <li>
           {t("On GitHub, ask in a comment:")} <Code>@{mention} ask &lt;question&gt;</Code>. {t("The answer comes as a reply.")}
         </li>
       </Bullets>
       <figure className="flex min-w-0 flex-col gap-2">
-        <figcaption className="text-sm font-semibold">{t("A question and Opus's answer")}</figcaption>
-        <ol aria-label={t("Sample chat")} className="flex flex-col gap-4 rounded-md border border-line p-3">
-          <ChatBubble e={question} />
-          <AutoCraftTurn at={answer.at} text={answer.body}>
-            <AutoCraftMessage e={answer} open={false} />
-          </AutoCraftTurn>
-        </ol>
+        <figcaption className="text-sm font-semibold">{t("A question and the model's answer")}</figcaption>
+        <div className="flex flex-col gap-2 rounded-md border border-line p-3">
+          <MessageSample note={t("{who}, in Tell AutoCraft", { who: WHO })}>
+            <span className="code">{question}</span>
+          </MessageSample>
+          <MessageSample tone="ok" note={t("AutoCraft's reply")}>{answer}</MessageSample>
+        </div>
       </figure>
     </TutorialStep>
   );
 }
 
 function FollowStep() {
-  const q = (query: string) => (
-    <Link to={`/items?q=${encodeURIComponent(query)}`} className="code rounded text-accent-ink underline underline-offset-2">
-      {query}
-    </Link>
-  );
+  const view = (label: ViewLabel) => <A to={`/items?label=${encodeURIComponent(label)}`}>{t(label)}</A>;
   return (
     <TutorialStep id="follow" n={8} title={t("Follow the work")} refs={[{ to: "/help/after", label: t("After a command") }]}>
       <Bullets>
-        <Term term={<A to="/">{t("Home")}</A>}>{t("your items and their last message; questions for you are marked")}</Term>
+        <Term term={<A to="/">{t("Home")}</A>}>{t("questions for you, items that wait longer than expected, and what runs now")}</Term>
         <Term term={<A to="/items">{t("Items")}</A>}>
-          {q("is:draft")}, {q("is:ready")}, {q("is:asked")}, {q("autocraft:waiting")}, {q("is:mine step:merge")}
+          {view("Needs answer")}, {view("Working")}, {view("Waiting")}, {view("Waiting for author")}, {view("On hold")}
         </Term>
-        <Term term={<A to="/queue">{t("Work queue")}</A>}>{t("what runs, what waits and why")}</Term>
-        <Term term={<A to="/agents">{t("Agents")}</A>}>{t("model calls running, waiting and finished; why a call waits")}</Term>
-        <Term term={t("An item's page")}>{t("the chat, with GitHub and Events tabs beside it")}</Term>
+        <Term term={<A to="/queue">{t("Work queue")}</A>}>{t("the tasks running and waiting, and each repo's merge queue")}</Term>
+        <Term term={<A to="/agents">{t("Agents")}</A>}>{t("tasks running, waiting and finished, and on which Task Runner")}</Term>
+        <Term term={t("An item's page")}>{t("its state line, the open question, the findings, its history and tasks; a GitHub tab beside them")}</Term>
       </Bullets>
     </TutorialStep>
   );
