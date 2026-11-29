@@ -9,7 +9,7 @@
 // instead the first commit of that branch's first-parent history that holds the merge (the merge into the branch, or the
 // pull request's merge itself when it was merged into the branch directly), so nothing else of the branch comes along; until
 // the merge reaches the branch the autorepin waits, looking again every 15 minutes, for at most 7 days. No model is involved:
-//  - the manifests are rewritten here (src/repin/manifest.ts): only `rev` strings change;
+//  - the manifests are rewritten here (src/task/kinds/repin-manifest.ts): only `rev` strings change;
 //  - Cargo.lock is written by `cargo update --workspace` in a build environment, never on this host, and is accepted only
 //    if it adds nothing but crates.io packages and the dependency at the merge commit;
 //  - the commit is pushed with a lease on the head it was made on (pushRepin in src/github/write.ts), under the repo's
@@ -40,7 +40,7 @@ import { loadQuiet } from "../data/security/index.ts";
 import { actRefusal } from "../github/identity.ts";
 import { fetchScript } from "../worker/rust.ts";
 import { BRANCH_MAX_MS, BRANCH_POLL_MS, LOCK_MAX_MS, RETRY_MS, repinsDue, type RepinRow } from "./due.ts";
-import { lockRefusal, repinManifest, safePath, type PrRef } from "./manifest.ts";
+import { lockRefusal, repinManifest, safePath, type PrRef } from "../task/kinds/repin-manifest.ts";
 import { addAudit, loadTrackedRepos } from "../data/control/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadArtifactFiles } from "../data/build/index.ts";

@@ -14,7 +14,7 @@ import type { Querier } from "../src/mirror.ts";
 import { advancePreapprovals, preapprovalOf } from "../src/preapproval/index.ts";
 import { anyRepinDue } from "../src/repin/due.ts";
 import { drainRepins, MAX_TRIES, requestRepin, type RepinDeps } from "../src/repin/index.ts";
-import { lockRefusal, parseBranch, parsePrRef, repinManifest } from "../src/repin/manifest.ts";
+import { lockRefusal, parseBranch, parsePrRef, repinManifest } from "../src/task/kinds/repin-manifest.ts";
 import { runCommand } from "../src/workflow/apply.ts";
 import { parse, parseComment } from "../src/commands/parse.ts";
 import { validating } from "./gql.ts";

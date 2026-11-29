@@ -1,6 +1,6 @@
-// The text side of autorepin (src/repin/index.ts): the pull request a command names, the `rev` of a Cargo manifest's git
+// The text side of autorepin: the pull request a command names, the branch after `via`, the `rev` of a Cargo manifest's git
 // dependencies moved to a commit, and what a lockfile written for that move may change. Pure.
-import { parseToml, type TomlTable } from "../core/toml.ts";
+import { parseToml, type TomlTable } from "../../core/toml.ts";
 
 /** A pull request as a command names it: `owner/name#12`, `name#12` (owner null: whichever owner the tracked repo has) or its GitHub URL. */
 export type PrRef = { owner: string | null; name: string; number: number };
