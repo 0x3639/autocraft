@@ -5,7 +5,7 @@ import type { Db } from "../db/index.ts";
 import type { KubeApi } from "../build/kube-api.ts";
 import { describeHeader, execInWorkspace, execWs, getWorkspace } from "../build/workspaces.ts";
 import { diffScript, MAX_CHECKPOINT_BYTES } from "../build/workspace-launch.ts";
-import { safePath, trustPath, type BuildScripts } from "../fixup/patch.ts";
+import { safePath, trustPath, type BuildScripts } from "../task/protected.ts";
 
 /** Changed text lines (added plus removed) an implementation may have. */
 export const MAX_IMPLEMENTATION_LINES = 3000;

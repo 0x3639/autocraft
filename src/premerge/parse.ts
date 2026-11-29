@@ -1,7 +1,7 @@
 // Pre-merge review reply validation. No I/O and no Node imports: the prompt registry (also loaded by the web mockup)
 // imports this file.
 import { wholeReplyJson } from "../core/reply-json.ts";
-import { safePath } from "../fixup/patch.ts";
+import { safePath } from "../task/protected.ts";
 import type { LintProblem } from "../replylint.ts";
 import { CLAIM_INCOMPLETE, DOUBT_CHARS, DOUBT_TRIED_CHARS, decisionShapeProblems, doubtAndDecisionTexts, evidenceAt, lintDoubtsAndDecision, OPUS_MAX_FIXES, parseDecision, parseDoubts, REFERENCE_LEAK, parseClaims, type Claim, type Doubt, type ParsedDoubt, parseStatementConflicts, type ReviewDecision, type StatementConflict, type OwnerStatement } from "../review/opus-parse.ts";
 import { BLOCKING_CLASSES, NO_FILE, blockingOf, notBlocking, type Blocking, type PremergeFinding } from "./types.ts";

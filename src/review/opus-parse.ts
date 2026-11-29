@@ -5,7 +5,7 @@ import { VERDICTS, type DiscussionEntry, type ReviewVerdict } from "./parse.ts";
 import { firstSentence, oneSentence, proseField, SUMMARY_MAX_WORDS, WHY_MAX_WORDS, wordCount } from "../prose.ts";
 import type { PostmergeReviewRow, RelatedItem } from "../postmerge/parse.ts";
 import type { LintProblem } from "../replylint.ts";
-import { safePath } from "../fixup/patch.ts";
+import { safePath } from "../task/protected.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { dropMarkup } from "./public-text.ts";
 import { BLOCKING_CLASSES, BLOCKING_WHY_CHARS, blockingOf, notBlocking, type Blocking } from "../premerge/types.ts";

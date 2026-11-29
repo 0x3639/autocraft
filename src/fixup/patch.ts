@@ -2,12 +2,11 @@
 // checks; whether it applies is decided by `git apply --check` in index.ts.
 
 import { cleanReason } from "../act/templates.ts";
-import { isTrustPath } from "../core/trust-paths.ts";
-import { joinPath, packageBuild } from "../core/cargo-manifest.ts";
 import { QUOTE_WORDS } from "../replylint.ts";
 import type { ShownFile } from "./excerpt.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { rustTokens, rustTokenSpans } from "../task/test-guard.ts";
+import { safePath, trustPath, type BuildScripts } from "../task/protected.ts";
 
 export const MAX_CHANGED_LINES = 300;
 /** Characters of a PR's diff a fix-up shows the model (src/fixup/index.ts holds a PR over it without a checkout, and trims it with one); a fix session's task message is held to it too. */
@@ -19,25 +18,10 @@ export const PATCH_DIFF_HOLD = `the PR diff is over the ${DIFF_CAP} character li
 
 export type PatchCheck = { ok: true; patch: string; files: string[]; changed: number } | { ok: false; reason: string };
 
-/** Paths a fix may touch: relative, inside the repo, no `..`, not under .git. */
-export function safePath(p: string): boolean {
-  if (!p || p.startsWith("/") || p.includes("\\") || p.includes("\0") || p.startsWith("-")) return false;
-  return p.split("/").every((s) => s !== "" && s !== "." && s !== ".." && s.toLowerCase() !== ".git");
-}
-
 /** Files a fix-up may edit: Rust files and Markdown files outside hidden directories, other than the trust paths. */
 export function fixupEditable(path: string, scripts: BuildScripts = null): boolean {
   if (editable(path, scripts)) return true;
   return path.toLowerCase().endsWith(".md") && !path.split("/").some((s) => s.startsWith(".")) && !trustPath(path, scripts);
-}
-
-/**
- * Files no model patch of any lane writes to: build scripts, CI workflows, cargo and tool configuration, files that
- * run on a contributor's or CI machine, files that instruct coding agents, git metadata files and unsafe paths.
- * Every model-patch lane (fix-up, CI fix, issue fix, operator fix-up, conflict resolution) refuses these.
- */
-export function trustPath(path: string, scripts: BuildScripts = null): boolean {
-  return !safePath(path) || isBuildScript(path, scripts) || isTrustPath(path);
 }
 
 /**
@@ -68,63 +52,6 @@ export function splitChanges(text: string, instructions = ""): { diff: string; c
   if (i < 0) return { diff: text, changes: [] };
   const changes = t.slice(i).split("\n").slice(1).map((l) => cleanReason(l.replace(/^\s*(?:\d+[.)]|[-*])\s*/, ""), 200) ?? "").filter((x) => x && !quotesText(x, instructions)).slice(0, 8);
   return { diff: t.slice(0, i).trimEnd(), changes };
-}
-
-/**
- * The build scripts of a checkout (paths Cargo runs at build time), or null when the checkout is unknown. With null every
- * file named `build.rs` counts as a build script.
- */
-export type BuildScripts = ReadonlySet<string> | null;
-
-export function isBuildScript(path: string, scripts: BuildScripts): boolean {
-  if (scripts === null) return path.toLowerCase() === "build.rs" || path.toLowerCase().endsWith("/build.rs");
-  return scripts.has(path);
-}
-
-/**
- * The build scripts Cargo runs in a checkout, from its file list and a reader of file contents: for every Cargo.toml with a
- * package, the path its `build` key names, `build.rs` beside it when the key is absent, nothing for `build = false`. A
- * manifest that does not parse, or whose `build` value is unclear, makes every Rust file of its crate outside `src/` a build script.
- */
-export function buildScripts(files: string[], read: (path: string) => string | null): Set<string> {
-  const out = new Set<string>();
-  for (const f of files) {
-    if (f !== "Cargo.toml" && !f.endsWith("/Cargo.toml")) continue;
-    const toml = read(f);
-    if (toml === null) continue;
-    const b = packageBuild(toml);
-    if (b === null || b === false) continue;
-    const dir = f.slice(0, -"Cargo.toml".length).replace(/\/$/, "");
-    if (b === "unreadable") {
-      const pre = dir ? `${dir}/` : "";
-      for (const g of files) if (g.startsWith(pre) && g.endsWith(".rs") && !g.startsWith(`${pre}src/`)) out.add(g);
-      continue;
-    }
-    const p = joinPath(dir, b ?? "build.rs");
-    if (p !== null) out.add(p);
-  }
-  return out;
-}
-
-/** The build scripts at commit `sha` of a bare repository; null when it can't be read (callers then refuse every build.rs). */
-// A structural type, not Git itself: this file is part of the web build, which must not pull in the git module graph.
-type TreeReader = {
-  git(args: string[]): Promise<{ code: number | null; stdout: string }>;
-  file(sha: string, path: string): Promise<{ ok: true; content: string } | { ok: false }>;
-};
-
-export async function buildScriptsAt(git: TreeReader, sha: string): Promise<BuildScripts> {
-  const ls = await git.git(["ls-tree", "-r", "--name-only", sha]);
-  if (ls.code !== 0) return null;
-  const files = ls.stdout.split("\n").filter(Boolean);
-  const tomls = files.filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml"));
-  const text = new Map<string, string>();
-  for (const f of tomls) {
-    const r = await git.file(sha, f);
-    if (r.ok) text.set(f, r.content);
-    else return null;
-  }
-  return buildScripts(files, (p) => text.get(p) ?? null);
 }
 
 /** Source files an automated fix (a CI fix or an issue fix) may edit: Rust files other than the trust paths. */

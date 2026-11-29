@@ -18,7 +18,7 @@ import { mergesFor } from "../core/may.ts";
 import { branchOf, forkOf } from "../github/fork.ts";
 import { closedByOpenPr } from "../core/open-prs.ts";
 import { EMPTY_TREE, exec as realExec, fixupDir, Git, type Exec } from "../fixup/git.ts";
-import { buildScriptsAt, type BuildScripts } from "../fixup/patch.ts";
+import { buildScriptsAt, type BuildScripts } from "../task/protected.ts";
 import { ownPrSelect } from "../github/adopt.ts";
 import { commitIdentity, githubIdentity } from "../github/identity.ts";
 import { pipelineAccount, setPipelineLogin } from "../github/pipeline-account.ts";

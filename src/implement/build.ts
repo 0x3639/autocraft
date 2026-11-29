@@ -16,7 +16,7 @@ import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import type { By } from "../core/gates.ts";
 import { assertFence } from "../db/fence.ts";
 import { fixupDir, Git, exec as realExec } from "../fixup/git.ts";
-import { buildScriptsAt } from "../fixup/patch.ts";
+import { buildScriptsAt } from "../task/protected.ts";
 import { awaitTurn, queueTurn, realCalls, settleOrphan, type CallDeps } from "../build/session-turns.ts";
 import { validateImplementation, workspaceDiff } from "./diff.ts";
 import { defaultPrDeps, openImplementationPr } from "./pr.ts";

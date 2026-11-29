@@ -1,5 +1,5 @@
 // What the fix-up step works on (the PRs come from their Plans, fixup/select.ts): candidate shapes, fix lists and tries.
-import { safePath } from "./patch.ts";
+import { safePath } from "../task/protected.ts";
 import { attemptsIn, loadPatchFacts } from "../data/changes/index.ts";
 import type { ConflictCandidate } from "./conflict-state.ts";
 import { FIXUP_MAX_ATTEMPTS } from "../core/rules.ts";

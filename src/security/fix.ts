@@ -17,7 +17,7 @@ import { whoAmI } from "../fixup/index.ts";
 import { commitIdentity } from "../github/identity.ts";
 import { branchOf } from "../github/fork.ts";
 import { editable, validateFixPatch } from "./patch.ts";
-import { buildScriptsAt } from "../fixup/patch.ts";
+import { buildScriptsAt } from "../task/protected.ts";
 import { parseCheck } from "../patchcheck/index.ts";
 import { CHECK_PATCH_CAP } from "../patchcheck/types.ts";
 import { foldFormat } from "../prepush/index.ts";

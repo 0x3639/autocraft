@@ -6,7 +6,7 @@ import {
 } from "../src/core/sensitive.ts";
 import { LOCK_ALONE_REASON, LOCK_CHECKSUM_REASON, LOCK_SOURCE_REASON } from "../src/core/lockfiles.ts";
 import { MAX_DIFF_CHARS, codeDiff } from "../src/review/diff.ts";
-import { buildScripts } from "../src/fixup/patch.ts";
+import { buildScripts } from "../src/task/protected.ts";
 import { workflowSteps } from "../src/core/workflow-runs.ts";
 import { REREADS_PER_HOUR, extrasPending, rereadPaceAt, takeRereadSlot } from "../src/review/diff.ts";
 import { mkdtempSync, rmSync } from "node:fs";

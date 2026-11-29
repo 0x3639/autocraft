@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildScripts, editable, operatorEditable } from "../src/fixup/patch.ts";
+import { editable, operatorEditable } from "../src/fixup/patch.ts";
+import { buildScripts } from "../src/task/protected.ts";
 
 const walk = (root: string, dir = ""): string[] =>
   readdirSync(join(root, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(root, join(dir, e.name)) : [join(dir, e.name)]));
