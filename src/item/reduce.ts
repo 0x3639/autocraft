@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
-import type { FailedEnd, InfraEnd, RetryDecision, RunEnd, Task, TaskResult, TaskSpec, TaskState } from "../task/contract.ts";
+import { HARNESS_KINDS, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -383,8 +383,15 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
   const d: RetryDecision = fns.retryRule(tries, end, at);
   const work = end.end === "outcome";
   const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, sessionId: null, ...patch } });
+  const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: work ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
   switch (d.type) {
     case "retry-now":
+      // A harness kind's try gives the same answer again at the same head (a conflicting update conflicts again), so its
+      // failure ends the task as a counted try and next() picks what follows: check 13 starts `conflict` (design 5.2).
+      if (work && HARNESS_KINDS.includes(task.kind)) {
+        it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
+        break;
+      }
       requeue({ tries: task.tries + (work ? 1 : 0), notBefore: null });
       break;
     case "backoff":
@@ -395,7 +402,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
       break;
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
-      it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: work ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) } });
+      it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
       it.asks.push(failedTwiceAsk(task, d.why));
       break;
   }

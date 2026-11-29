@@ -1,6 +1,7 @@
 // The harness merge kinds (design 3.3) on a real git clone: a clean update is pushed as a merge commit with no model call; a
 // conflicting update fails its try, naming the files; a conflict task seeds the item session at the merge commit with markers,
-// sends markers left behind back to the session, and pushes the resolved tree as the merge commit.
+// sends markers left behind back to the session, and pushes the resolved tree as the merge commit. Through the reducer, a
+// failed update on a conflicting PR starts `conflict` and asks nothing; a question these kinds report must read as commands.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,8 +14,13 @@ import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { runConflict } from "../src/task/kinds/conflict.ts";
 import type { TreeReader } from "../src/task/protected.ts";
-import { runUpdate, type MergeSide } from "../src/task/kinds/update.ts";
-import type { Db } from "./helpers/raw-db.ts";
+import { reportEnd, runUpdate, type MergeSide } from "../src/task/kinds/update.ts";
+import type { Facts, ItemKey } from "../src/item/contract.ts";
+import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { ownEdges, reviewFacts } from "../src/item/facts.ts";
+import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
+import { insertTask, moveTask, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { testDatabase } from "./test-db.ts";
 
 const item = { repo: "demo", number: 7 };
@@ -148,4 +154,66 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
     await t.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("a conflicting PR whose update fails starts a conflict task and asks nothing", async () => {
+  const db = await connectDb(":memory:");
+  const T0 = "2026-11-29T10:00:00.000Z";
+  const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
+  const pr: ItemKey = { repo: "org/app", number: 1 };
+  const runs = new Map<number, TaskRun>();
+  const route = { first: null, ready: true };
+  const deps: Partial<ReduceDeps> = {
+    itemKindOf: async () => "pr",
+    loadRun: async (_db, id) => structuredClone(runs.get(id) ?? null),
+    emit: async () => {},
+    loadFacts: async (db, item, now) => {
+      const row = await loadItemRow(db, item);
+      if (!row) return null;
+      const head = "h1";
+      const tasks = await tasksOf(db, item);
+      const live = tasks.filter((t) => t.state === "queued" || t.state === "running");
+      const pushing = live.find((t) => t.pushes);
+      return {
+        kind: "pr", item, row, now, question: await openQuestion(db, item),
+        live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })) },
+        tries: await triesAt(db, item, head, row.triesSince),
+        runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {},
+        pods: { workspace: true, build: true }, paused: {}, infra: {},
+        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        redMain: null,
+        ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+        review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
+        merge: { batch: null, behind: null, mergeable: "conflicting", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
+      } satisfies Facts;
+    },
+  };
+  try {
+    // Approved for merge at h1 and a final review covers it: the conflict is all that stands before the merge.
+    await reduceItem(db, { item: pr, at: T0, key: "comment:m1", kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
+    const review = await insertTask(db, { item: pr, kind: "review", scope: "final", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(1));
+    for (const t of await tasksOf(db, pr)) if (t.id !== review.id) await moveTask(db, t.id, ["queued", "running"], { state: "cancelled", at: at(1) });
+    await moveTask(db, review.id, ["queued"], { state: "done", at: at(1), outcome: "replied", result: { summary: "fine" } });
+    await recheckItem(db, pr, at(2), "recheck", { deps });
+    const update = (await tasksOf(db, pr)).find((t) => t.kind === "update");
+    assert.ok(update, "the conflict first starts the harness update");
+
+    runs.set(901, { ...run, id: 901, taskId: update.id, runner: null, endedAt: at(3), end: { end: "outcome", outcome: "failed", why: "main does not merge cleanly: conflicts in a.txt" } });
+    const r = await reduceItem(db, { item: pr, at: at(3), kind: "run-ended", taskId: update.id, runId: 901 }, deps);
+    const tasks = await tasksOf(db, pr);
+    assert.notEqual(r.after, "asking");
+    assert.equal(await openQuestion(db, pr), null, "a conflict is no question for a person");
+    assert.equal(tasks.filter((t) => t.kind === "update").length, 1, "the update is not tried again");
+    assert.ok(tasks.some((t) => t.kind === "conflict" && (t.state === "queued" || t.state === "running")), "a conflict task starts");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a question these kinds report is read as commands, and one that does not read so fails the try", () => {
+  const asked = reportEnd({ outcome: "needs-decision", summary: "Two ways", question: { text: "Keep the new name?", recommendation: ["drop 2"] as never, options: [] } }, "org/app");
+  assert.ok(asked.end === "outcome" && asked.outcome === "needs-decision");
+  assert.deepEqual(asked.result.question?.recommendation, [{ word: "drop", part: 2 }]);
+  const unreadable = reportEnd({ outcome: "needs-decision", summary: "Two ways", question: { text: "Keep it?", recommendation: [42] as never, options: [] } }, "org/app");
+  assert.equal(unreadable.end === "outcome" && unreadable.outcome, "failed");
 });

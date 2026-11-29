@@ -12,6 +12,7 @@ import { pipelineAccount } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
 import type { GateInput, GateRecord, KindModule, RunEnd, SessionReport, Task, TaskResult, TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
+import { failedOf, followUpsOf, questionOf } from "./report.ts";
 
 /** AutoCraft's clone with the PR head and the default branch head in it. */
 export type MergeSide = { git: Git; head: string; defaultBranch: string; defaultHead: string };
@@ -88,13 +89,18 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
 
 const failed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", why, result: { summary: why } });
 
-/** The end of a session's report for a kind whose result is only its summary, reply, follow-ups or question. */
-export function reportEnd(r: SessionReport): RunEnd {
-  if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: r.summary, result: { summary: r.summary }, ...(r.cannot && { cannot: r.cannot }) };
-  const result: TaskResult = {
-    summary: r.summary, ...(r.reply && { reply: r.reply }), ...(r.followUps?.length && { followUps: r.followUps }), ...(r.question && { question: r.question }),
-  };
-  return { end: "outcome", outcome: r.outcome, result };
+/**
+ * The end of a session's report for a kind whose result is only its summary, reply, follow-ups or question. The report is the
+ * model's JSON: a decision's question must read as commands (`questionOf`), or the try fails naming why.
+ */
+export function reportEnd(r: SessionReport, repo: string): RunEnd {
+  if (r.outcome === "failed") return failedOf(r);
+  const followUps = followUpsOf(r);
+  const result: TaskResult = { summary: r.summary, ...(r.reply && { reply: r.reply }), ...(followUps && { followUps }) };
+  if (r.outcome !== "needs-decision") return { end: "outcome", outcome: r.outcome, result };
+  const question = questionOf(r, repo);
+  if (!question) return failed(`the session asked for a decision without a readable question: ${r.summary.trim()}`);
+  return { end: "outcome", outcome: "needs-decision", result: { ...result, question } };
 }
 
 /** A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try. */
@@ -110,7 +116,7 @@ export const updateKind: KindModule = {
   seed: () => { throw new Error("an update task runs through runUpdate, which makes the merge itself"); },
   prompt: () => { throw new Error("an update task runs no model"); },
   scopeSentence: () => null,
-  end: (_task, report) => reportEnd(report),
+  end: (task, report) => reportEnd(report, task.item.repo),
   run: (db, task, run, deps) => runUpdate(db, task, run, { gate: deps.gate }),
 };
 
@@ -122,7 +128,7 @@ export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDep
   try {
     const side = await (deps.source ?? mergeSource)(db, task);
     const m = await mergeDefault(side);
-    if (m.state === "up-to-date") return updateKind.end(task, { outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` });
+    if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` }, task.item.repo);
     if (m.state === "conflict") return failed(`${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}`);
     return await pushCleanMerge(db, task, run, side, m.tree, deps);
   } catch (e) {

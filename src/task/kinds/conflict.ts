@@ -65,7 +65,7 @@ export const conflictKind: KindModule = {
   seed: () => { throw new Error("a conflict task runs through runConflict, which makes the merge commit it is seeded at"); },
   prompt: (input) => conflictPrompt(input, null),
   scopeSentence: () => SCOPE,
-  end: (_task, report) => reportEnd(report),
+  end: (task, report) => reportEnd(report, task.item.repo),
   run: (db, task, run, deps) => runConflict(db, task, run, { session: deps.session, gate: deps.gate }),
 };
 
@@ -97,7 +97,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   try {
     side = await (deps.source ?? mergeSource)(db, task);
     const m = await mergeDefault(side);
-    if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` });
+    if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` }, task.item.repo);
     if (m.state === "clean") return await pushCleanMerge(db, task, run, side, m.tree, deps);
     files = m.files;
     seed = (await side.git.must(["commit-tree", m.tree, "-p", side.head, "-p", side.defaultHead, "-F", "-"], { input: `Conflicts of ${mergeTitle(side)}\n`, env: SEED_ENV })).trim();
