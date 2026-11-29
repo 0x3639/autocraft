@@ -20,7 +20,7 @@ import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
 import { guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
 import { pushBranch, type Writer } from "../github/write.ts";
-import { pushFailure } from "../github/push-error.ts";
+import { PUSH_DENIED, pushFailure } from "../github/push-error.ts";
 import { Client } from "../mirror.ts";
 import { openImplementationPr } from "./kinds/implement.ts";
 
@@ -97,7 +97,7 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   const r = await pushBranch(w, git, action, g, { remote: row.head_repo, branch: row.head_ref, sha: input.commit },
     { task: input.task.id, from: input.base, to: input.commit, files: input.diff.map((f) => f.path), changed });
   if (r.code === 0) return { ok: true, head: input.commit };
-  const f = pushFailure(r.stderr, "GitHub refused the push to the pull request's branch");
+  const f = pushFailure(r.stderr, PUSH_DENIED);
   if (f.kind === "retry" && f.infra) throw new InfraError("github", oneLine(f.reason));
   if (f.kind === "denied" || f.kind === "workflows") {
     const noEdits = row.head_repo.toLowerCase() !== slugOf(repo).toLowerCase() && !row.maintainer_can_modify;

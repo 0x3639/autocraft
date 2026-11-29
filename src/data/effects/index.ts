@@ -89,3 +89,21 @@ export async function failedEffects(db: Db, limit: number): Promise<EffectRow[]>
     .where("state", "=", "failed").orderBy("id", "desc").limit(limit));
   return rows.map(rowOf);
 }
+
+/** What a retired fork-run approval's result says: GitHub refused it before the app's permissions changed. */
+export const RETIRED = "permissions changed";
+
+/**
+ * Fork-run approvals GitHub refused for good in `repos`, set aside after the app's permissions changed: their key is freed, so
+ * the item core may send the approval again, and the item's facts no longer read them as refused (src/item/facts.ts).
+ */
+export async function retireRefusedApprovals(db: Db, repos: readonly string[], at: string): Promise<number> {
+  if (!repos.length) return 0;
+  const q = queryDb(db);
+  const r = await db.write(() => q.run(q.k.updateTable("main.effects").set({ effect_key: null, result: JSON.stringify({ retired: RETIRED, at }) })
+    .where("kind", "=", "approve-runs").where("state", "=", "failed").where("repo", "in", [...repos])));
+  return r.changes;
+}
+
+/** Whether an effect row was set aside by retireRefusedApprovals. */
+export const retired = (row: { result: unknown }): boolean => (row.result as { retired?: unknown } | null)?.retired === RETIRED;

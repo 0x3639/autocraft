@@ -1,30 +1,75 @@
 // Event intake (design 2.6): the one entry point emitters call (mirror, runners, pods, switches, sign-ins, due times,
-// merge events). It stores nothing itself beyond what the reducer needs and runs nothing while core_v2 is off. T1.3.
+// merge events). It runs nothing while core_v2 is off. Inside a write transaction the events are stored with it (the
+// inbox, src/data/item/inbox.ts), so a crash after the commit or a failed reduce loses none: the item step applies what
+// is left. T1.3.
 import type { Db } from "../db/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
-import type { Event, EventKind, ItemEvent, RecheckEvent, State, Wait } from "./contract.ts";
+import { addInbox, claimDueInbox, removeInbox, retryInbox } from "../data/item/inbox.ts";
+import { INFRA_BACKOFF_MS } from "../task/contract.ts";
+import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
 
 /**
- * Hands events to the reducer: at once outside a transaction; inside a write transaction once it has committed, so an
- * emitter's own write never waits on the reducer and a rolled-back write sends nothing. A failure is logged and never
- * reaches the emitter: the sweep re-runs every item that is not idle, parked or terminal, so a lost event is a delay.
+ * Hands events to the reducer. Inside a write transaction they are stored with it and applied once it has committed, so an
+ * emitter's own write never waits on the reducer, a rolled-back write sends nothing, and a crash in between leaves them to
+ * the item step. Outside one they are applied at once. An event the reducer fails on is kept and tried again on the retry
+ * series (INFRA_BACKOFF_MS); a failure never reaches the emitter.
  */
 export async function emit(db: Db, ...events: Event[]): Promise<void> {
   if (!events.length || !(await coreOn(db))) return;
-  const apply = async () => {
-    // Loaded when an event is applied: emitters (the mirror, runners, the GitHub writer) sit below the item core, and a static
-    // import would make every module that reads them load the whole core (an import cycle).
-    const { reduce } = await import("./reduce.ts");
-    for (const e of events) {
-      try {
-        await reduce(db, e);
-      } catch (err) {
-        console.error(`core: event ${e.kind}${isItemEvent(e) ? ` on ${e.item.repo}#${e.item.number}` : ""} not applied: ${err instanceof Error ? err.message : String(err)}`);
-      }
+  const at = new Date().toISOString();
+  if (db.inTransaction("write")) {
+    const ids = await addInbox(db, events, at, new Date(Date.parse(at) + INBOX_LEASE_MS).toISOString());
+    db.afterCommit(async () => {
+      for (let i = 0; i < events.length; i++) await applyOne(db, events[i]!, { id: ids[i] ?? null, tries: 0 });
+    });
+    return;
+  }
+  for (const e of events) await applyOne(db, e, { id: null, tries: 0 });
+}
+
+/**
+ * Applies the inbox rows due by `now` (a commit that never applied its events, a retry come due). Returns how many it
+ * applied. Called by the item step (src/runner/core-steps.ts).
+ */
+export async function drainInbox(db: Db, now: string, limit = 200): Promise<number> {
+  if (!(await coreOn(db))) return 0;
+  const rows = await claimDueInbox(db, now, new Date(Date.parse(now) + INBOX_LEASE_MS).toISOString(), limit);
+  let applied = 0;
+  for (const r of rows) if (await applyOne(db, r.event, { id: r.id, tries: r.tries })) applied++;
+  return applied;
+}
+
+/** Applies one event; its inbox row is deleted once applied, or kept for a retry (one is added for an event that had none). */
+async function applyOne(db: Db, e: Event, row: { id: number | null; tries: number }): Promise<boolean> {
+  // Loaded when an event is applied: emitters (the mirror, runners, the GitHub writer) sit below the item core, and a static
+  // import would make every module that reads them load the whole core (an import cycle).
+  const { reduce } = await import("./reduce.ts");
+  try {
+    await reduce(db, e);
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    const at = new Date().toISOString();
+    const tries = row.tries + 1;
+    const nextAt = tries <= INFRA_BACKOFF_MS.length ? new Date(Date.parse(at) + INFRA_BACKOFF_MS[tries - 1]!).toISOString() : null;
+    console.error(`core: event ${e.kind}${isItemEvent(e) ? ` on ${e.item.repo}#${e.item.number}` : ""} not applied${nextAt ? `; tried again at ${nextAt}` : "; kept until new code"}: ${error}`);
+    try {
+      if (row.id === null) {
+        const [id] = await addInbox(db, [e], at, nextAt ?? at);
+        if (id !== undefined) await retryInbox(db, id, { tries, nextAt, at, error });
+      } else await retryInbox(db, row.id, { tries, nextAt, at, error });
+    } catch (keep) {
+      console.error(`core: event ${e.kind} could not be kept for a retry: ${keep instanceof Error ? keep.message : String(keep)}`);
     }
-  };
-  if (db.inTransaction("write")) db.afterCommit(apply);
-  else await apply();
+    return false;
+  }
+  if (row.id !== null) {
+    try {
+      await removeInbox(db, row.id);
+    } catch {
+      // Applied: a row left behind is applied again, which changes nothing (eventKeyOf).
+    }
+  }
+  return true;
 }
 
 async function coreOn(db: Db): Promise<boolean> {
@@ -58,6 +103,7 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "auto-eligible": return `auto-eligible:${event.at}`;
     case "effect-failed": return `effect-failed:${event.effectId}`;
     case "comment": return `comment:${event.commentId}`;
+    case "files-read": return `files:${event.head}`;
     case "merge-event": {
       const m = event.event;
       if (m.kind === "merged") return `merge:merged:${m.sha}`;
@@ -93,6 +139,7 @@ function what(event: ItemEvent): string {
     case "opened": return event.itemKind === "pr" ? "Pull request opened" : "Issue opened";
     case "head-moved": return event.own ? `AutoCraft pushed ${short(event.head)}` : `${event.pusher ?? "Someone"} pushed ${short(event.head)}`;
     case "checks-changed": return `Checks changed at ${short(event.head)}`;
+    case "files-read": return `Files read at ${short(event.head)}`;
     case "draft-changed": return event.draft ? "Marked as draft" : "Marked ready for review";
     case "base-changed": return `Base changed to ${event.base}`;
     case "mergeable-changed": return event.mergeable === "mergeable" ? "GitHub reports the branch can merge" : event.mergeable === "conflicting" ? "GitHub reports a conflict" : "GitHub has no merge state yet";
@@ -104,6 +151,7 @@ function what(event: ItemEvent): string {
     case "command": return `${event.by.login}: ${event.text}`;
     case "answer": return `${event.by.login} answered: ${event.text}`;
     case "auto-eligible": return "Started by the automatic merge rule";
+    case "permissions-granted": return `GitHub permissions on ${event.owner} changed; the refused push is tried again`;
     case "run-claimed": return event.runner ? `Task ${event.taskId} claimed by ${event.runner}'s Task Runner` : `Task ${event.taskId} started`;
     case "run-ended": return `Task ${event.taskId} ended`;
     case "run-lost": return `Task ${event.taskId} lost (${event.layer}): ${event.error}`;

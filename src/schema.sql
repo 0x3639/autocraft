@@ -3594,6 +3594,21 @@ CREATE INDEX IF NOT EXISTS item_events_item ON item_events(repo, number, id);
 CREATE INDEX IF NOT EXISTS item_events_at ON item_events(at);
 CREATE UNIQUE INDEX IF NOT EXISTS item_events_key ON item_events(repo, number, event_key) WHERE event_key IS NOT NULL;
 
+-- Events an emitter's write transaction hands to the reducer (design 2.6, src/item/events.ts): stored with the emitter's write,
+-- applied once it committed and deleted once applied, so a crash or a failed reduce between the two loses none. next_at: when
+-- the item step may apply a row that is still here (a lease past its first try, then the retry series); failed_at: the
+-- series ran out, kept for health and tried again under new code.
+CREATE TABLE IF NOT EXISTS item_event_inbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event TEXT NOT NULL,                -- JSON Event (src/item/contract.ts)
+  tries INTEGER NOT NULL DEFAULT 0,
+  next_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  failed_at TEXT,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS item_event_inbox_due ON item_event_inbox(next_at) WHERE failed_at IS NULL;
+
 -- The outbox (design 3.6): writes that are not pushes, sent through src/github/write.ts by the effects worker.
 -- state: pending | done | failed. by_login: the person it runs as; NULL for the app.
 CREATE TABLE IF NOT EXISTS effects (

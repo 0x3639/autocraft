@@ -15,6 +15,7 @@ import { answersQuestion, applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
+import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
@@ -263,6 +264,10 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       break;
     case "closed":
       row.requests = [];
+      break;
+    case "permissions-granted":
+      // The push GitHub refused for the identity's permissions is tried again: its failed-twice question's cause is gone.
+      row.triesSince = event.at;
       break;
     case "reopened":
       Object.assign(row, { goal: null, fullReview: false, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, triesSince: event.at });
@@ -786,6 +791,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     if (cancelled.length) await d.stopTasks(db, cancelled, at);
     if (entering("parked") || entering("merged") || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
+    // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
+    const assign = assignmentEffect(item, created ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
+    if (assign) effects.push(assign);
     // I4: no merge is requested while a question is open.
     const send = state === "asking" ? effects.filter((e) => e.kind !== "request-merge") : effects;
     // Effect keys are unique across items: a key that does not name its item would drop the same write on every other item.

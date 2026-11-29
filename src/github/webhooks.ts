@@ -156,7 +156,8 @@ export async function handleDelivery(db: Db, secret: string | null, headers: { s
 
 /**
  * An `installation` delivery (created, new permissions accepted, unsuspend) or `installation_repositories` (added): the permissions the app has on
- * the account's repos may have changed, so the CI runs the ci-approve step was refused the approval of there are tried again (RUNS_DENIED). Returns how many PRs had CI runs refused.
+ * the account's repos may have changed, so the CI run approvals GitHub refused there (RUNS_DENIED), the items waiting on GitHub and
+ * the pushes it refused for the identity's permissions are tried again. Returns how many PRs had CI runs refused.
  */
 export async function permissionsChanged(db: Db, event: string, payload: unknown): Promise<number> {
   const p = (payload ?? {}) as { action?: unknown; installation?: { account?: { login?: unknown } } };
@@ -164,7 +165,12 @@ export async function permissionsChanged(db: Db, event: string, payload: unknown
   const owner = p.installation?.account?.login;
   if (!acts.includes(String(p.action)) || typeof owner !== "string" || !owner) return 0;
   const mine = (repo: string) => ownedBy(repo, owner);
-  return await clearRunDenials(db, mine);
+  const cleared = await clearRunDenials(db, mine);
+  // The item core: what GitHub refused there for the identity's permissions is tried again (src/item/permissions.ts).
+  const repos = [...(await loadTrackedRepos(db)).keys()].filter(mine);
+  const { onPermissionsChanged } = await import("../item/permissions.ts");
+  await onPermissionsChanged(db, owner, repos, new Date().toISOString());
+  return cleared;
 }
 
 /** Requests older than this are dropped: the poll has read the item since. */

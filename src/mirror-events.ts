@@ -1,7 +1,9 @@
 // The mirror's events for the item core (design 2.6): what a mirror write changed on an item, as the item events the
-// reducer applies. The sync reads the items it is about to write (`mirrorBefore`) and, once the write committed, compares
-// them with what it stored (`emitMirrorChanges`). Nothing is read or sent while core_v2 is off. Each event carries a key
-// that names the change, so a change seen twice (a webhook and a poll) applies once.
+// reducer applies. The sync reads the items it is about to write (`mirrorBefore`) and, in the same write transaction,
+// compares them with what it stored (`emitMirrorChanges`), so the events commit with the write (src/item/events.ts).
+// The local writes after a GitHub write and the reconcile's gone items send theirs the same way (`emitLocal`). Nothing is
+// read or sent while core_v2 is off. Each event carries a key that names the change, so a change seen twice (a webhook
+// and a poll) applies once.
 import type { Db } from "./db/index.ts";
 import { itemId, type ItemEvent, type ItemKey } from "./item/contract.ts";
 import { emit } from "./item/events.ts";
@@ -82,6 +84,39 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
     if (known && now.state === "MERGED" && was?.state !== "MERGED") add({ item, at, kind: "merged", by: now.mergedBy, sha: null });
     if (known && now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });
   }
+  if (events.length) await emit(db, ...events);
+}
+
+/**
+ * The events of local mirror writes (src/data/mirror/local.ts): items a GitHub write or the reconcile closed or merged, and
+ * PRs whose base AutoCraft changed. Only items the core holds: a row the core never had gets none. Call inside the write.
+ */
+export async function emitLocal(db: Db, o: { ended?: { item: ItemKey; state: "CLOSED" | "MERGED"; by?: string | null }[]; based?: { item: ItemKey; base: string; head: string }[] }): Promise<void> {
+  const ended = o.ended ?? [], based = o.based ?? [];
+  if ((!ended.length && !based.length) || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
+  const core = await loadItemRows(db, [...ended, ...based].map((x) => x.item));
+  const at = new Date().toISOString();
+  const events: ItemEvent[] = [];
+  for (const e of ended) {
+    if (!core.has(itemId(e.item))) continue;
+    events.push(e.state === "MERGED" ? { item: e.item, at, kind: "merged", by: e.by ?? null, sha: null } : { item: e.item, at, kind: "closed", by: e.by ?? null });
+  }
+  for (const b of based) if (core.has(itemId(b.item))) events.push({ item: b.item, at, key: `base:${b.base}:${b.head}`, kind: "base-changed", base: b.base });
+  if (events.length) await emit(db, ...events);
+}
+
+/** The states whose next() reads a PR's stored files: started work. */
+const FILES_READ_BY: readonly string[] = ["working", "waiting", "asking"];
+
+/**
+ * After the activity read stored PR files (src/data/mirror/activity.ts, inside its write): `files-read` for each PR the core
+ * works on, at the head it read, so a fact built on them is not left at "none read" until the sweep.
+ */
+export async function emitFilesRead(db: Db, reads: { item: ItemKey; head: string }[]): Promise<void> {
+  if (!reads.length || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
+  const core = await loadItemRows(db, reads.map((r) => r.item));
+  const at = new Date().toISOString();
+  const events = reads.filter((r) => FILES_READ_BY.includes(core.get(itemId(r.item))?.state ?? "")).map((r): ItemEvent => ({ item: r.item, at, kind: "files-read", head: r.head }));
   if (events.length) await emit(db, ...events);
 }
 

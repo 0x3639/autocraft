@@ -7,7 +7,7 @@ import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
-  "open-issue", "open-red-main-pr", "close-red-main-pr", "ask-author", "notify", "request-merge",
+  "open-issue", "open-red-main-pr", "close-red-main-pr", "ask-author", "notify", "request-merge", "assignment",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -50,6 +50,11 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * (`ItemRow.mergeQueued`); this effect only wakes the pass, and its outcome never reports a refusal.
    */
   | { kind: "request-merge"; head: string; mode: "direct" | "batch" }
+  /**
+   * The pipeline's account assigned while AutoCraft works the item, unassigned once it stops for a person, so someone else
+   * may pick it up (src/effects/assignment.ts). The writer acts only while the item is still that way.
+   */
+  | { kind: "assignment"; assign: boolean }
 );
 
 export type EffectState = "pending" | "done" | "failed";
@@ -77,3 +82,6 @@ export type EffectOutcome =
 
 /** Effect retries follow the infra rule's series (design 3.6); the failure after the last is final: the row is failed and health lists it. */
 export const EFFECT_BACKOFF_MS: readonly number[] = INFRA_BACKOFF_MS;
+
+/** When a write GitHub's rate limit refused is tried again (src/effects/paced.ts): GitHub's answer names no reset time. */
+export const RATE_LIMIT_RETRY_MS = 60_000;

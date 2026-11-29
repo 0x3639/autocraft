@@ -1,10 +1,12 @@
 // Writes the status comment of a started item (design 3.6, 7.3): the sender of the `status-comment` effect, and the pass that
-// queues the effect for every started item whose rendered line differs from the posted one. No timer: the pass runs when an
-// item changed (the reducer's effects) and in the sweep. A comment written under the repo's grant, as the app; one deleted on
+// queues the effect for every started item whose rendered line differs from the posted one, first posts under the daily
+// limit of the `pr-status` step. No timer: the pass runs when an item changed (the reducer's effects) and in the sweep. A comment written under the repo's grant, as the app; one deleted on
 // GitHub is not posted again, and one showing the merged or closed line is final until the item is open and started again.
 import type { Db } from "../db/index.ts";
 import { guardRepo } from "../github/guard.ts";
-import { loadStatusRows, saveStatusComments, type StatusRow } from "../data/github/index.ts";
+import { countPendingFirstPosts, loadStatusRows, saveStatusComments, type StatusRow } from "../data/github/index.ts";
+import { countAudit, loadStageLimits } from "../data/control/index.ts";
+import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "./limit.ts";
 import { statusCandidates } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
@@ -46,16 +48,33 @@ async function statusOf(db: Db, v: View, _now?: string): Promise<ReturnType<type
  * runs twice queues it once. Returns how many were queued.
  */
 export async function queueStatusEffects(db: Db, at: string, o: { changedSince?: string; items?: readonly ItemKey[] } = {}): Promise<number> {
-  const effects: Effect[] = [];
+  const edits: Effect[] = [];
+  const firsts: { effect: Effect; person: boolean }[] = [];
   for (const { item, line } of await statusCandidates(db, o)) {
     const v = await view(db, item, { now: at });
     // Started: a person (or the automatic rule) gave it a goal, or it has a comment already.
     if (!v || (v.state === "idle" && v.goal === null && line === null)) continue;
     const s = await statusOf(db, v, at);
     if (line === s.line) continue;
-    effects.push({ item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body });
+    const effect: Effect = { item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body };
+    if (line === null) firsts.push({ effect, person: byPerson(v.people.startedBy) || byPerson(v.people.approvedBy) });
+    else edits.push(effect);
   }
+  // First posts within the day's limit, those of items a person started or approved first; the rest are queued by a later
+  // pass (every item change and the sweep) once the day turns, the count is reset or the limit is raised.
+  const room = firsts.length ? await firstPostRoom(db, at) : 0;
+  const effects = [...edits, ...[...firsts.filter((f) => f.person), ...firsts.filter((f) => !f.person)].slice(0, room).map((f) => f.effect)];
   return effects.length ? (await enqueue(db, effects, at)).length : 0;
+}
+
+/** How many first status comments may still be queued today: the `pr-status` limit less those posted today and those pending. */
+async function firstPostRoom(db: Db, at: string): Promise<number> {
+  const limit = (await loadStageLimits(db, { [PR_STATUS_STEP]: PR_STATUS_PER_DAY })).get(PR_STATUS_STEP);
+  if (!limit || limit.perDay === null) return Number.POSITIVE_INFINITY;
+  const day = `${at.slice(0, 10)}T00:00:00.000Z`;
+  const since = limit.resetAt && limit.resetAt > day ? limit.resetAt : day;
+  const [posted, pending] = await Promise.all([countAudit(db, { action: "pr-status-comment", since, not: { state: "failed" } }), countPendingFirstPosts(db)]);
+  return Math.max(0, limit.perDay - posted - pending);
 }
 
 const byPerson = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;

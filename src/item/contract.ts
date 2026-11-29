@@ -205,6 +205,8 @@ export const BUILD_CHECK_NAME = "AutoCraft build and test";
 
 /** The one recheck interval of an infra wait (design 3.5). */
 export const INFRA_RECHECK_MS = 60 * 60_000;
+/** How long an event a write transaction stored is left to that commit before the item step applies it (src/item/events.ts). */
+export const INBOX_LEASE_MS = 5 * 60_000;
 
 /** The poll of a `github` wait on an autorepin's upstream (`what: "upstream"`): first at the next item step, then each period. */
 export const UPSTREAM_POLL_MS = 5 * 60_000;
@@ -524,10 +526,15 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
   return login === AUTO_RULE ? null : login;
 }
 
+/** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
+export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };
+
 type FactsBase = {
   item: ItemKey;
   row: ItemRow;
   now: string;
+  /** The item's pending effects held back by GitHub's write budget or rate limit; absent or empty: none. */
+  paced?: PacedEffect[];
   question: Question | null;
   live: LiveTasks;
   /** Retry counts at the current head since `row.triesSince`, by `triesKey`. */
@@ -623,6 +630,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "opened"; itemKind: ItemKind }
   | { kind: "head-moved"; head: string; own: boolean; pusher: string | null }
   | { kind: "checks-changed"; head: string }
+  /** The activity read stored the files of the PR's head (src/data/mirror/activity.ts): facts read from them are current. */
+  | { kind: "files-read"; head: string }
   | { kind: "draft-changed"; draft: boolean }
   /** The PR's base branch changed on GitHub: next() re-reads the base, so a base question whose cause is gone is withdrawn. */
   | { kind: "base-changed"; base: string }
@@ -635,6 +644,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | CommandEvent
   | AnswerEvent
   | { kind: "auto-eligible" }
+  /** The app's permissions on the owner's repositories changed, and the item's failed-twice question came from a push GitHub refused for them: the tries reset. */
+  | { kind: "permissions-granted"; owner: string }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   | { kind: "run-ended"; taskId: number; runId: number }
   | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string }
@@ -660,6 +671,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `switch-changed`, `breaker-changed`, `limit-changed`: `{ kind: "paused", ref }` as in the wait ref table; a
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`.
+ * - `permissions-changed`: `{ kind: "github", ref: "item:<repo>#<n>" }` of the owner's items that wait on GitHub.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.
  * - `time-due`: the items `waitsDue` returns (backoff, paused with a limit, infra every INFRA_RECHECK_MS); no keys.
@@ -677,6 +689,8 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "breaker-changed"; ref: `breaker:${string}` }
   | { kind: "limit-changed"; ref: `limit:${string}` }
   | { kind: "health-changed"; layer: InfraLayer; healthy: boolean }
+  /** The app's permissions on an owner's repositories changed (an installation webhook): what GitHub refused may pass now. */
+  | { kind: "permissions-changed"; owner: string }
   | { kind: "github-budget"; ref: Exclude<WaitRefs["github"], `item:${string}`> }
   | { kind: "time-due" }
 );

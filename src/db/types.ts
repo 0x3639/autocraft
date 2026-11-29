@@ -1259,6 +1259,16 @@ export interface ItemEmbeddings {
   at: string;
 }
 
+export interface ItemEventInbox {
+  id: Generated<number>;
+  event: string;
+  tries: Generated<number>;
+  next_at: string;
+  created_at: string;
+  failed_at: string | null;
+  error: string | null;
+}
+
 export interface ItemEvents {
   id: Generated<number>;
   repo: string;
@@ -3188,6 +3198,7 @@ export interface DB {
   item_areas: ItemAreas;
   item_changes: ItemChanges;
   item_embeddings: ItemEmbeddings;
+  item_event_inbox: ItemEventInbox;
   item_events: ItemEvents;
   item_plans: ItemPlans;
   item_plans_rev: ItemPlansRev;
@@ -3426,6 +3437,7 @@ export interface DB {
   "main.item_areas": ItemAreas;
   "main.item_changes": ItemChanges;
   "main.item_embeddings": ItemEmbeddings;
+  "main.item_event_inbox": ItemEventInbox;
   "main.item_events": ItemEvents;
   "main.item_plans": ItemPlans;
   "main.item_plans_rev": ItemPlansRev;
@@ -3668,6 +3680,7 @@ export const COLUMNS = {
   item_areas: ["repo", "number", "area", "source", "confidence", "list_version", "at"],
   item_changes: ["seq", "repo", "number"],
   item_embeddings: ["repo", "number", "model", "hash", "vec", "at"],
+  item_event_inbox: ["id", "event", "tries", "next_at", "created_at", "failed_at", "error"],
   item_events: ["id", "repo", "number", "at", "kind", "event_key", "actor", "via", "data", "state_before", "state_after", "line"],
   item_plans: ["repo", "number", "kind", "head", "state", "item_state", "actions", "wait", "reasons", "note", "view", "planned_at"],
   item_plans_rev: ["id", "rev"],

@@ -87,6 +87,12 @@ export async function saveActivity(db: Db, o: { reads: ActivityRead[]; attempts:
     for (const part of kx.batches([...sync.values()])) {
       await q.run(k.insertInto("main.activity_sync").values(part).onConflict((oc: any) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "updated_at", "read_at", "error", "retry_at"]))));
     }
+    // The item core hears of the files in this transaction (src/mirror-events.ts).
+    const read = o.reads.flatMap((r) => (r.pr ? [{ item: { repo: r.repo, number: r.number }, head: r.pr.head }] : []));
+    if (read.length) {
+      const { emitFilesRead } = await import("../../mirror-events.ts");
+      await emitFilesRead(db, read);
+    }
   });
 }
 
