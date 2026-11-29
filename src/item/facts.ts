@@ -6,7 +6,7 @@ import {
   AUTO_RULE, itemId, refs, runsAs, type CiFacts, type CiState, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type ReviewFacts, type RunnerFacts, type CloseRefused,
 } from "./contract.ts";
-import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind } from "../task/contract.ts";
+import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { effectsOf, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveTasksMany, tasksOf, triesAt } from "../data/task/index.ts";
@@ -23,7 +23,8 @@ import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { redMainHead } from "./red-main.ts";
-import { implementedCloseKey } from "./next.ts";
+import { implementedCloseKey, type RepinsFacts } from "./next.ts";
+import { repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
@@ -389,6 +390,9 @@ const headOf = (repo: string, number: number, head: string): string => `${repo}#
 const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduce<string | null>((a, x) => (x && (a === null || x > a) ? x : a), null);
 const dayStartOf = (now: string): string => `${now.slice(0, 10)}T00:00:00.000Z`;
 const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) + 86_400_000).toISOString();
+/** The instructions of the autorepins among these tasks and specs. */
+const repinTextsOf = (specs: readonly (Task | TaskSpec)[]): string[] =>
+  specs.flatMap((s) => (s.kind === "do" && s.trigger.preset === "autorepin" && s.instruction !== null && (!("state" in s) || s.state === "queued" || s.state === "running") ? [s.instruction] : []));
 const prState = (s: string | null | undefined): "open" | "merged" | "closed" => (s === "OPEN" ? "open" : s === "MERGED" ? "merged" : "closed");
 /** A head from another repository; an unknown owner counts as a fork, the stricter reading for fork runs. */
 const isFork = (repo: string, headRepo: string | null): boolean => {
@@ -423,13 +427,18 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const issueKeys = present.filter((k) => rowOf(k).kind === "issue");
   const implKeys = issueKeys.flatMap((k) => { const n = rowOf(k).prNumber; return n === null ? [] : [{ repo: k.repo, number: n }]; });
   const permPairs = present.flatMap((k) => { const as = runsAs(rowOf(k)); return as ? [{ login: as, repo: k.repo }] : []; });
+  // The upstream pull requests of live and requested autorepins (design 7.1), in any tracked repository.
+  const repinTexts = new Map(present.map((k) => [keyOf(k), repinTextsOf([...(live.get(keyOf(k)) ?? []), ...rowOf(k).requests])]));
+  const allTracked = [...repinTexts.values()].some((x) => x.length) ? [...(await loadTrackedRepos(db)).keys()] : [];
+  const upstreamOf = (text: string): ItemKey | null => { const r = repinTarget(text); return r && r !== "off" ? trackedDep(allTracked, r.ref) : null; };
+  const upKeys = [...new Map([...repinTexts.values()].flat().flatMap((x) => { const u = upstreamOf(x); return u ? [[keyOf(u), u] as const] : []; })).values()];
   const mergeLimit = limits.get("merge")?.perDay ?? null;
   const limitSince = maxIso(dayStartOf(now), limits.get("merge")?.resetAt) ?? dayStartOf(now);
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner snapshot reads no started work:
   // v2 routes by the row's approver and starter.
-  const [prs, issues, impls, checks, commits, files, made, approvals, batches, perms, tokens, snapshot, envs, merged, own] = await db.together(() => Promise.all([
-    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, tokens, snapshot, envs, merged, own] = await db.together(() => Promise.all([
+    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs), loadUserTokenStatus(db, [...new Set(permPairs.map((p) => p.login))]),
     loadRunnerSnapshot(db, nowMs, { started: async () => ({ live: [], prs: [] }), denials: loadPermissionDenials }),
@@ -487,7 +496,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
-    const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra };
+    const repins: RepinsFacts = {};
+    for (const text of repinTexts.get(key) ?? []) {
+      const u = upstreamOf(text), m = u ? upstreams.get(keyOf(u)) : undefined;
+      if (u && m) repins[text] = { item: u, state: prState(m.state) };
+    }
+    const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, repins };
 
     if (row.kind === "issue") {
       const it = issues.get(key);

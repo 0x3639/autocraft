@@ -131,9 +131,10 @@ export type DoPrepared = { task: Task } | { end: RunEnd };
 
 /**
  * Prepares a do task for its run. Anything but an autorepin runs as it is. An autorepin reads its pin from GitHub: ready, the
- * task runs with the exact instruction; still waiting on the upstream pull request, the run ends nothing-to-do with the reason
- * (next() is meant to hold the task in wait `item` until then); ended, or `off`, it replies why nothing is repinned. A GitHub
- * read that fails throws its InfraError.
+ * task runs with the exact instruction; ended, or `off`, it replies why nothing is repinned. While the mirror has the upstream
+ * pull request open the task is not claimed (queuedHold, wait `item`), so a run that finds no pin yet is one the mirror cannot
+ * see: a merge not yet on the `via` branch, or a mirror behind GitHub. It replies with the reason, so the maintainer knows the
+ * autorepin did nothing. A GitHub read that fails throws its InfraError.
  */
 export async function prepareDo(db: Db, task: Task, deps: RepinDeps = repinDeps): Promise<DoPrepared> {
   if (task.kind !== "do" || task.trigger.preset !== "autorepin") return { task };
@@ -143,6 +144,6 @@ export async function prepareDo(db: Db, task: Task, deps: RepinDeps = repinDeps)
   if (!target) return reply(t("Autorepin needs a pull request to follow, written as owner/name#12, name#12 or its link."));
   const pin = await repinPin(db, target, deps);
   if (pin.state === "ended") return reply(t("Nothing was repinned: {why}", { why: pin.why }));
-  if (pin.state === "wait") return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary: pin.why } } };
+  if (pin.state === "wait") return reply(t("Nothing was repinned yet: {why} Send the autorepin again once it is.", { why: pin.why }));
   return { task: { ...task, instruction: autorepinInstruction(pin) } };
 }

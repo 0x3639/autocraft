@@ -1,6 +1,8 @@
 // The text side of autorepin: the pull request a command names, the branch after `via`, the `rev` of a Cargo manifest's git
 // dependencies moved to a commit, and what a lockfile written for that move may change. Pure.
 import { parseToml, type TomlTable } from "../../core/toml.ts";
+import type { ItemKey } from "../../item/contract.ts";
+import { ownedBy } from "../../owners.ts";
 
 /** A pull request as a command names it: `owner/name#12`, `name#12` (owner null: whichever owner the tracked repo has) or its GitHub URL. */
 export type PrRef = { owner: string | null; name: string; number: number };
@@ -27,6 +29,26 @@ export function parseBranch(s: string): string | null {
   if (s.length > 100 || /^(?:HEAD|refs)(?:\/|$)/.test(s)) return null;
   const parts = s.split("/");
   return parts.every((p) => COMPONENT.test(p)) ? s : null;
+}
+
+/** The pull request an autorepin follows, and the branch it pins through. */
+export type RepinTarget = { ref: PrRef; via: string | null };
+
+/** The command's argument as written (`<pull request> [via <branch>]`, or `off`); null when it is neither. */
+export function repinTarget(text: string | null): RepinTarget | "off" | null {
+  const m = /^\s*(\S+)(?:\s+via\s+(\S+))?\s*$/i.exec(text ?? "");
+  if (!m) return null;
+  if (m[1]!.toLowerCase() === "off") return m[2] === undefined ? "off" : null;
+  const ref = parsePrRef(m[1]!);
+  const via = m[2] === undefined ? null : parseBranch(m[2]);
+  return ref && (m[2] === undefined || via) ? { ref, via } : null;
+}
+
+/** The tracked repository a command's pull request names (case-insensitive name; the owner, when written, must match). */
+export function trackedDep(tracked: readonly string[], ref: PrRef): ItemKey | null {
+  const name = tracked.find((n) => n.toLowerCase() === ref.name.toLowerCase());
+  if (!name || (ref.owner !== null && !ownedBy(name, ref.owner))) return null;
+  return { repo: name, number: ref.number };
 }
 
 const isTable = (v: unknown): v is TomlTable => !!v && typeof v === "object" && !Array.isArray(v);

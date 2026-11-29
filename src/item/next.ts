@@ -239,7 +239,8 @@ function layersOf(kind: TaskKind): InfraLayer[] {
 /**
  * The one computation of what holds a queued task until a run is claimed (check 4 for a live task, start-task's `hold` for
  * a new one); facts only supply its inputs. In order: a pause covering the kind (`paused`); infra failures past the last
- * retry, or the layer unhealthy (`infra`); `task.notBefore` ahead (`backoff`); no pod of the pool the task needs (`pod`);
+ * retry, or the layer unhealthy (`infra`); `task.notBefore` ahead (`backoff`); an autorepin's upstream pull request still
+ * open (`item`); no pod of the pool the task needs (`pod`);
  * otherwise `runner` (the requester's own runner for a person's task, else the item's route), until a runner claims it.
  * `"harness"` for a harness kind (HARNESS_KINDS) that nothing holds: the reducer claims it at once. Pure.
  *
@@ -269,6 +270,12 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     const ref = refs.task(task.id);
     return { kind: "backoff", ref, since: since(f, "backoff", ref), until: task.notBefore, detail: { taskId: task.id, infraFailures: task.infraFailures, layer: tries?.lastLayer } };
   }
+  // item: an autorepin whose upstream pull request is still open waits until it merges or closes (design 7.1).
+  const upstream = repinUpstream(task, f);
+  if (upstream?.state === "open") {
+    const ref = itemId(upstream.item);
+    return { kind: "item", ref, since: since(f, "item", ref), detail: { item: upstream.item, why: "upstream-pr" } };
+  }
   // pod
   if (!f.pods.workspace) {
     const ref = refs.pool("workspace", f.item.repo);
@@ -284,6 +291,20 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     kind: "runner", ref, since: since(f, "runner", ref),
     detail: { task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in" },
   };
+}
+
+/** The mirror's state of the upstream pull request an autorepin follows. */
+export type RepinFacts = { item: ItemKey; state: "open" | "merged" | "closed" };
+/**
+ * The upstream pull requests of the item's live and requested autorepins, keyed by the task's instruction (the target as
+ * written); none for a target that names no tracked repository or no mirrored pull request, whose run answers why. The
+ * facts carry it as `repins` (contract request T2.5 fix 2r: `FactsBase.repins`).
+ */
+export type RepinsFacts = Record<string, RepinFacts>;
+
+function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined {
+  if (task.kind !== "do" || task.trigger.preset !== "autorepin" || task.instruction === null) return undefined;
+  return (f as Facts & { repins?: RepinsFacts }).repins?.[task.instruction];
 }
 
 /**
