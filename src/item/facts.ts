@@ -20,7 +20,7 @@ import { optionalChecksOf } from "../optional-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
-import { noNewFailures } from "../mainci/no-new.ts";
+import { noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { redMainHead } from "./red-main.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
@@ -37,10 +37,12 @@ import type { StoredCheck } from "../review/checks.ts";
 export type FactsDeps = {
   freshness: FreshnessRead;
   layerHealthy: (layer: InfraLayer) => Promise<boolean>;
+  /** Reads a PR head's failed check logs (the no-new-failures rule turns failing checks into tests with it). */
+  readHead: HeadRead;
 };
 
 let realFreshness: FreshnessRead | null = null;
-const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy });
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy, readHead });
 
 /** Freshness answers by `<repo>#<n>@<head>@<default head>`: the rule reads git, and its answer holds while both heads stay. */
 const freshCache = new Map<string, boolean>();
@@ -181,13 +183,13 @@ function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean
 }
 
 /** The no-new-failures reading of a red head (design 4.3). A red-main PR's targets count as red: a failing target check, or targets not yet read, is no pass. */
-async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null): Promise<boolean | "unknown"> {
+async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null, read: HeadRead): Promise<boolean | "unknown"> {
   if (redMain) {
     if (!redMain.length) return false;
     const targetChecks = new Set(redMain.flatMap((t) => (t.check ? [t.check] : [])));
     if (failingChecks.some((c) => targetChecks.has(c))) return false;
   }
-  return await noNewFailures(db, repo, { head, base: null }, failing);
+  return await noNewFailures(db, repo, { head, base: null }, failing, null, Date.now(), read);
 }
 
 // ---- pure: live tasks ---------------------------------------------------------------------------------------------------------
@@ -406,7 +408,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
-      noNewFailures: sum.state !== "red" ? true : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain),
+      noNewFailures: sum.state !== "red" ? true : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead),
       fresh: "unknown",
       forkRunsAwaiting: fork.awaiting,
       forkApprovalRefused: refusedRun ?? fork.denied,
@@ -480,7 +482,8 @@ export async function headAccepted(db: Db, row: ItemRow, head: string): Promise<
  * The CI summary at a head, with transient signatures and the no-new-failures reading. Freshness and `touchesWorkflows`
  * need the item's row and git, so loadFacts fills them; here they read `unknown` and false.
  */
-export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: FailingTest[] | null): Promise<CiFacts> {
+export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: FailingTest[] | null, depsIn?: Partial<FactsDeps>): Promise<CiFacts> {
+  const read = depsIn?.readHead ?? readHead;
   const [checks, approvals, optionalOf, noCi, effects] = await db.together(() => Promise.all([
     loadChecks(db, [item]), loadRunApprovals(db, [item]), optionalChecksOf(db), reposWithNoCi(db), effectsOf(db, item),
   ]));
@@ -494,7 +497,7 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
   const fork = forkRuns(approval, head);
   return {
     ...sum, rerunsAtHead: reruns,
-    noNewFailures: sum.state !== "red" ? true : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain),
+    noNewFailures: sum.state !== "red" ? true : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain, read),
     fresh: "unknown", forkRunsAwaiting: fork.awaiting, forkApprovalRefused: refused ?? fork.denied, touchesWorkflows: false,
   };
 }
