@@ -16,10 +16,11 @@ const ref = (i: SessionInput): string => `${i.task.item.repo}#${i.task.item.numb
 export const listOf = (ns: readonly (number | string)[]): string => ns.length <= 1 ? ns.join("") : `${ns.slice(0, -1).join(", ")} and ${ns.at(-1)}`;
 
 /** The tree the session starts from and where the pull request's diff is. */
-function treeLines(i: SessionInput, merged?: { branch: string; sha: string }): string[] {
+function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batch?: number }): string[] {
   const head = i.task.headAtStart ? ` at ${i.task.headAtStart}` : "";
+  const tested = merged?.batch !== undefined ? `as merge batch ${merged.batch} tested its changes on ${merged.branch}` : "the tree its pull_request CI run tested";
   const tree = merged
-    ? `/work/src holds the pull request's head${head} merged with ${merged.branch} at ${merged.sha}, the tree its pull_request CI run tested, committed as a clean tree; AutoCraft pushes that merge with your change.`
+    ? `/work/src holds the pull request's head${head} merged with ${merged.branch} at ${merged.sha}, ${tested}, committed as a clean tree; AutoCraft pushes that merge with your change.`
     : `/work/src holds the pull request's head${head}, a clean tree.`;
   return [
     `${tree}${i.diff !== null ? ` The pull request's diff against its base is at ${PR_DIFF_PATH}.` : ""}`,
@@ -83,7 +84,7 @@ export function fixText(i: SessionInput): string {
  * The ci-fix task (task.ci-fix): read the failing logs, find the cause and fix it. `redMain`: the pull request exists to fix the default
  * branch's failing tests, so the failure is never "not the PR's".
  */
-export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string } }): string {
+export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string; batch?: number } }): string {
   const trigger = i.task.trigger;
   // A merge batch the PR failed alone in: its own CI passes at this head, and the failure is on the batch commit.
   const batch = trigger.failedBatch;

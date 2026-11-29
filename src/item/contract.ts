@@ -447,7 +447,8 @@ export type CiFacts = {
  * the last at `lostAt` with `error`.
  */
 export type BuildCheck = {
-  state: "none" | "running" | "passed" | "failed";
+  /** `unread`: whether the head has the build AutoCraft runs is not read yet. */
+  state: "unread" | "none" | "running" | "passed" | "failed";
   taskId: number | null;
   tries: number;
   lost: number;

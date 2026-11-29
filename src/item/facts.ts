@@ -22,12 +22,12 @@ import { mergeBreakerKey } from "./merge-breaker.ts";
 import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
-import { readBuildTest, type BuildTestRead } from "../task/build-check.ts";
+import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
-import { reposWithNoCi } from "../merge/no-ci.ts";
+import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { SHARED_NAME } from "../sandbox/command.ts";
@@ -70,6 +70,8 @@ export type FactsDeps = {
   pins: ReadonlyMap<string, string | null>;
   /** The sensitive-content reasons of a PR head from GitHub (`prefetchSensitive` calls it, outside any transaction). */
   sensitive: SensitiveRead;
+  /** Whether a PR head in a repo with no CI has the build AutoCraft runs, from GitHub (outside any transaction). */
+  knownBuild: KnownBuildRead;
   /**
    * Called for each freshness answer the merge rule wanted inside a transaction and the cache did not hold: the reducer
    * reads it after the commit (`fetchFreshness`) and re-checks the item once it lands.
@@ -99,7 +101,7 @@ let realSensitive: SensitiveRead | null = null;
 let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), ...installed });
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -163,6 +165,25 @@ const sensitiveCache = new Map<string, string[]>();
 const SENSITIVE_CACHE_MAX = 5_000;
 const sensitiveKey = (item: ItemKey, head: string): string => `${keyOf(item)}@${head}`;
 
+/**
+ * Whether a head has the build AutoCraft runs, by `<repo>@<head>`: a commit's tree does not change, so the answer holds. GitHub is
+ * never read inside a transaction: `prefetchReads` fills this before the reducer's, and a step that still misses it hands the read
+ * to `readLater`.
+ */
+const knownBuildCache = new Map<string, boolean>();
+const KNOWN_BUILD_CACHE_MAX = 5_000;
+
+async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: string): Promise<boolean | null> {
+  const key = `${repo}@${head}`;
+  const hit = knownBuildCache.get(key);
+  if (hit !== undefined) return hit;
+  const r = await read(repo, head).catch(() => null);
+  if (r === null) return null;
+  if (knownBuildCache.size >= KNOWN_BUILD_CACHE_MAX) { const oldest = knownBuildCache.keys().next().value; if (oldest !== undefined) knownBuildCache.delete(oldest); }
+  knownBuildCache.set(key, r);
+  return r;
+}
+
 /** A goal-merge PR whose only approval is the automatic rule's: the merge rule's content limits hold at every head. */
 const ruleApprovedMerge = (row: ItemRow): boolean => row.kind === "pr" && row.goal === "merge" && row.approved?.login === AUTO_RULE;
 
@@ -207,6 +228,8 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
     return r;
   };
   const ci = await ciFacts(db, item, head, null, { readHead });
+  // Whether a head in a repo with no CI has the build AutoCraft runs as its check (GitHub).
+  if (row.goal === "merge" && ci.total === 0 && (await repoHasNoCi(db, item.repo))) await readKnownBuildInto(deps.knownBuild, item.repo, head);
   // What the tree CI tested holds (git, GitHub), for the update of a red head whose failures the default branch brought in.
   if (row.goal === "merge" && !row.redMain && ci.state === "red" && ci.noNewFailures === false) {
     const current = (await loadLatestMainHeads(db, [item.repo])).get(item.repo)?.head_sha ?? null;
@@ -552,6 +575,9 @@ export async function buildCheckOf(db: Db, o: { head: string; builds: readonly T
   }
   return { ...base, state: "none" };
 }
+
+/** The build check of a head whose build is not read yet (next() waits for the read). */
+const UNREAD_BUILD: BuildCheck = { state: "unread", taskId: null, tries: 0, lost: 0, lostAt: null, error: null };
 
 /** The CI summary a build check gives: one check, AutoCraft's build and test, read in place of GitHub's (design Q5). */
 export function buildSummary(head: string, b: BuildCheck): Pick<CiFacts, "head" | "state" | "total" | "running" | "failing" | "failingChecks" | "failingRunIds" | "transient"> {
@@ -1045,6 +1071,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const health = new Map<InfraLayer, Promise<boolean>>();
   const healthy = (l: InfraLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l, db)).get(l)!;
   const deferred = deps.readLater !== undefined && db.inTransaction();
+  const knownBuildAt = async (repo: string, head: string): Promise<boolean | "unread"> => {
+    const hit = knownBuildCache.get(`${repo}@${head}`);
+    if (hit !== undefined) return hit;
+    if (deferred) { deps.readLater!(`known-build:${repo}@${head}`, () => readKnownBuildInto(deps.knownBuild, repo, head)); return "unread"; }
+    return (await readKnownBuildInto(deps.knownBuild, repo, head)) ?? "unread";
+  };
 
   for (const { k, question, tasks, effects } of own) {
     const key = keyOf(k), row = rowOf(k);
@@ -1099,8 +1131,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const approval = approvals.get(headOf(k.repo, k.number, head));
     const { reruns, rerunInFlight, refused: refusedRun } = ciEffects(effects, head, atHead?.fetched_at ?? null);
     const madeHere = made.get(key) ?? [];
-    const build = noCi.has(k.repo) && row.goal === "merge" && !parseStoredChecks(atHead?.checks).length
-      ? await buildCheckOf(db, { head, builds: builds.get(key) ?? [], effects, made: madeHere, tasks }) : undefined;
+    // A head without the build AutoCraft runs has no check at all in a repo with no CI; while that is unread, the build waits.
+    const known = noCi.has(k.repo) && row.goal === "merge" && !parseStoredChecks(atHead?.checks).length ? await knownBuildAt(k.repo, head) : false;
+    const build = known === "unread" ? UNREAD_BUILD
+      : known ? await buildCheckOf(db, { head, builds: builds.get(key) ?? [], effects, made: madeHere, tasks }) : undefined;
     const sum = build ? buildSummary(head, build) : withRerun(ciSummary({
       head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending: !!approval?.approved.length,
       stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,

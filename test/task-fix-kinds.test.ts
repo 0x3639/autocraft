@@ -6,7 +6,9 @@ import { test } from "node:test";
 import { itemId, type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
 import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
-import { ciFixKind } from "../src/task/kinds/ci-fix.ts";
+import { ciFixKind, mergedSeed } from "../src/task/kinds/ci-fix.ts";
+import { openBatch } from "../src/data/merge/index.ts";
+import type { Git } from "../src/github/git.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { runTask, type SessionDeps } from "../src/task/session.ts";
 import { testDatabase } from "./test-db.ts";
@@ -197,6 +199,37 @@ test("ci-fix: a push ends pushed; a failure that is not the PR's counts as a try
     assert.equal(w2.s.asked.length, 1);
     assert.equal(w2.s.asked[0]!.kind, "failed-twice");
     assert.ok(itemId(w2.s.asked[0]!.item) === itemId(item));
+  } finally {
+    await t.close();
+  }
+});
+
+test("ci-fix: a PR that failed alone in a merge batch is seeded at its head merged with the default-branch commit the batch was built on", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const BASE = "3".repeat(40), MAIN = "4".repeat(40), BATCH = "5".repeat(40), MERGED = "6".repeat(40);
+    const { id: batch } = await openBatch(db, { repo: item.repo, baseSha: BASE, commitSha: BATCH, parentId: null, taskId: null, members: [{ number: item.number, head_oid: HEAD }], at: T0, build: null, runId: "1", prs: [item.number] });
+    const parents: string[][] = [];
+    // AutoCraft's clone: the default branch is at MAIN, which holds BASE; the PR head holds neither.
+    const git = {
+      git: async (args: string[]) => ({ code: args[1] === "--is-ancestor" && args[2] === BASE && args[3] === MAIN ? 0 : 1, stdout: "", stderr: "" }),
+      must: async () => "",
+      mergeTreeOf: async () => ({ clean: true, tree: "7".repeat(40), conflicted: [] }),
+      commitMerge: async (_tree: string, p: string[]) => (parents.push(p), MERGED),
+    } as unknown as Git;
+    const task: Task = {
+      item, kind: "ci-fix", scope: null, pushes: true, instruction: null, requestedBy: null, headAtStart: HEAD,
+      trigger: { failingChecks: ["gate / test"], failingTests: ["decode_empty"], failedBatch: { id: batch, summary: null }, ciAt: BATCH },
+      id: 1, state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+    };
+    const seed = await mergedSeed(db, task, {
+      source: async () => ({ git, head: HEAD, defaultBranch: "main", defaultHead: MAIN }),
+      tested: async () => { throw new Error("a batch's failure reads no pull_request run"); },
+      identity: async () => ({ name: "AutoCraft", email: "autocraft@example.invalid" }),
+    });
+    assert.equal(seed?.commit, MERGED, "the batch's failure is reproduced on a merge, not at the bare head");
+    assert.deepEqual(parents, [[HEAD, BASE]], "the head is merged with the commit the batch was built on");
   } finally {
     await t.close();
   }
