@@ -139,7 +139,16 @@ function waitText(wait: Wait): string {
       const d = wait.detail;
       switch (d.what) {
         case "mergeable": return t("Waiting for GitHub to report whether the PR can merge; ends when it does.");
-        case "refused": return t("GitHub refused the merge{reason}; ends when that rule clears.", { reason: d.reason ? ` (${oneLine(d.reason, 120)})` : "" });
+        case "refused": {
+          // `subject` is the contract request of core-v2-gf7: which call GitHub refused. Without it the line names no call.
+          const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
+          switch ((d as { subject?: string }).subject) {
+            case "merge": return t("GitHub refused the merge{reason}; ends when that rule clears.", { reason });
+            case "fork-runs": return t("GitHub refused to approve the fork's CI runs{reason}; ends when the runs start or the head changes.", { reason });
+            case "close": return t("GitHub refused to close the issue{reason}; ends when the issue is closed.", { reason });
+          }
+          return t("GitHub refused the request for this item{reason}; ends when that rule clears.", { reason });
+        }
         case "rate-limit": return t("Waiting for GitHub's rate limit to reset; ends when requests are allowed again.");
         case "budget": return t("Waiting for GitHub's write limit ({action}) to lift; ends when it does.", { action: wait.ref.startsWith("budget:") ? refTail(wait.ref) : "write" });
         case "log": return t("Waiting for GitHub to provide the CI log; ends when it is readable.");
@@ -171,14 +180,17 @@ function waitText(wait: Wait): string {
     case "paused": {
       if (wait.detail.by === "limit")
         return t("Paused by the daily {action} limit; ends at {until} or when the limit is raised.", { action: refTail(wait.ref), until: when((wait as { until: string }).until) });
-      if (wait.detail.by === "switch") return t("Automatic work is switched off for {repo}; ends when a maintainer switches it on.", { repo: refTail(wait.ref) });
+      if (wait.detail.by === "switch")
+        return wait.ref === "switch:*"
+          ? t("Automatic work is switched off everywhere; ends when an operator switches it on.")
+          : t("Automatic work is switched off for {repo}; ends when a maintainer switches it on.", { repo: refTail(wait.ref) });
       if (wait.detail.by === "breaker") return t("The {step} breaker is open; ends when a maintainer resumes it.", { step: refTail(wait.ref) });
       return t("The outside-surge breaker is open; ends when an operator resumes it.");
     }
     case "backoff":
       return t("Retrying after a failure{layer}; ends at {until}.", { layer: wait.detail.layer ? t(" in the {layer} layer", { layer: wait.detail.layer }) : "", until: when(wait.until) });
     case "infra":
-      return t("Waiting for the {layer} layer, which is unhealthy{error}; ends when its health check passes (checked hourly).", {
+      return t("Waiting for the {layer} layer{error}; ends when its health check passes (checked hourly).", {
         layer: wait.detail.layer,
         error: wait.detail.error ? ` (${oneLine(wait.detail.error, 120)})` : "",
       });

@@ -4,6 +4,7 @@ import type { EventLine, ItemKey, ItemRow, Question, View, ViewLabel } from "./c
 import { itemId } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import { issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
+import { ciMedianMsOf } from "../data/item/ci-duration.ts";
 import { liveTasks, runsOf } from "../data/task/index.ts";
 import { queueOf } from "../merge/adapter.ts";
 import { commandsText, delayed, stateLine } from "./line.ts";
@@ -32,6 +33,7 @@ async function queueFor(db: Db, row: ItemRow): Promise<View["queue"]> {
 async function assemble(db: Db, row: ItemRow, o: { ciMedianMs?: number | null; now?: string }): Promise<View> {
   const [question, tasks, history, queue] = await Promise.all([openQuestion(db, row.item), liveTasks(db, row.item), eventLines(db, row.item), queueFor(db, row)]);
   const task = shownTask(tasks);
+  const ciMedianMs = o.ciMedianMs !== undefined ? o.ciMedianMs : row.state === "waiting" && row.wait?.kind === "ci" ? await ciMedianMsOf(db, row.item.repo) : null;
   return viewOf({
     row,
     question,
@@ -41,7 +43,7 @@ async function assemble(db: Db, row: ItemRow, o: { ciMedianMs?: number | null; n
     link: row.kind === "issue" ? (row.prNumber !== null ? { repo: row.item.repo, number: row.prNumber } : null) : await issueOfPr(db, row.item),
     history,
     now: o.now ?? new Date().toISOString(),
-    ciMedianMs: o.ciMedianMs ?? null,
+    ciMedianMs,
   });
 }
 
