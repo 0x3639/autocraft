@@ -47,6 +47,7 @@ import { liveGateChecked } from "./changes-requested.ts";
 import { headFailures } from "../mainci/no-new.ts";
 import type { FailingTest } from "../item/contract.ts";
 import { optionalChecks } from "../optional-checks.ts";
+import { repoHasNoCi } from "./no-ci.ts";
 import type { BatchCand, MemberInfo, MergeSource } from "./source.ts";
 import { envVar } from "../env.ts";
 import { jobItem } from "../runner/job-items.ts";
@@ -979,7 +980,10 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     // A red-main PR's targets count as red: main failing them too excuses nothing (design 4.4 step 3).
     const targets = targetsOf(members);
     // While main is red, failures that are all main's at the train's root or at its current head (by test) let the batch PR merge.
-    const { ci, unread } = await ciNow(db, repo, ch, rootOf(b), targets);
+    const read = await ciNow(db, repo, ch, rootOf(b), targets);
+    const { unread } = read;
+    // A repo with no CI reports no check on the batch PR either: its members' heads passed AutoCraft's build and test (design Q5).
+    const ci = read.ci === "none" && await repoHasNoCi(db, repo) ? "success" : read.ci;
     if (unread) { log(`  ${b.branch}: a failing check's log is not read yet; waits`); s.waiting.push(b.branch); return; }
     if (ci === "failure") return red(b, members, ch.checks.filter((c) => c.state === "failure").map((c) => c.name));
     if (ch.mergeable === "CONFLICTING") return supersede(b, members, `the batch PR conflicts with ${branch}`);
