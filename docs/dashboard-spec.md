@@ -30,7 +30,7 @@ Every reader signs in with GitHub. See [Accounts and access](#accounts-and-acces
 
 Read from the SQLite mirror (`src/schema.sql`, opened with `src/db.ts`). Mirror tables (`repos`, `items`, `comments`) are filled by `autocraft-server sync`; work tables are written by the pipeline and by the dashboard. Schema changes go in `src/schema.sql` as `CREATE ... IF NOT EXISTS` or additive `ALTER`s, and must keep existing rows.
 
-A person's starts and answers live in the workflow tables: `item_workflows` (one live row per item: entry, weight, state, recommendation and parts, blocker, who started it and who approved the merge), `workflow_events` (every start, answer, stop and weight change, with who, where and the text as read) and `workflow_actions` (merges and closes to make as a person). See docs/pipeline.md, Starting and answering.
+A person's starts and answers live in the item tables: `item_state` (one row per open item: state, goal, whether a full review comes first, weight, parts, who started it and who approved the merge, the wait or hold), `questions` (each question with its recommendation and answer), `item_events` (every state change, with who, where and the sentence people read) and `effects` (writes to make, such as a close as a person). `view(item)` reads them for every surface. See docs/pipeline.md, Starting and answering and Item states.
 
 Stage vocabulary (`stages.stage`, latest row per item wins): `classified`, `reviewed`, `take`, `hold`, `close`, `batched`, `merged`, `closed`, `fixed-by-us`. The funnel for open items, as displayed:
 
