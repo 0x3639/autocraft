@@ -3419,8 +3419,9 @@ CREATE TABLE IF NOT EXISTS item_state (
   merge_head TEXT,                    -- in the merge queue: next() last returned merge at this head (the queue is these rows)
   merge_mode TEXT CHECK (merge_mode IN ('direct', 'batch')),
   merge_queued_at TEXT,
-  merge_started_head TEXT,            -- a merge call in flight (MergeEvent merge-started, no result yet): the item is working
+  merge_started_head TEXT,            -- a merge call started (MergeEvent merge-started, no result yet): working while the call is live
   merge_started_at TEXT,
+  merge_started_call TEXT,            -- JSON MergeCall: the pass's job (id, resumes) or the landing batch, what mergeCallLive checks
   merge_refused TEXT,                 -- JSON {head, at, reason, canClear, missingToken}: the last merge call the mechanics refused
   tries_since TEXT,                   -- the retry counts' reset point: the last head move, answer or person's command
   wait_kind TEXT CHECK (wait_kind IN ('ci', 'runner', 'pod', 'github', 'author', 'item', 'access', 'paused', 'backoff', 'infra')),
@@ -3443,7 +3444,7 @@ CREATE TABLE IF NOT EXISTS item_state (
   CHECK ((author_ask_by IS NULL) = (author_ask_at IS NULL)),
   CHECK ((merge_head IS NULL) = (merge_mode IS NULL) AND (merge_head IS NULL) = (merge_queued_at IS NULL)),
   CHECK (merge_head IS NULL OR state IN ('waiting', 'working')),
-  CHECK ((merge_started_head IS NULL) = (merge_started_at IS NULL))
+  CHECK ((merge_started_head IS NULL) = (merge_started_at IS NULL) AND (merge_started_head IS NULL) = (merge_started_call IS NULL))
 ) WITHOUT ROWID;
 -- The re-check index: an event that carries a (kind, ref) key re-runs exactly the items waiting on it.
 CREATE INDEX IF NOT EXISTS item_state_wait ON item_state(wait_kind, wait_ref) WHERE state = 'waiting';
@@ -3457,7 +3458,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   number INTEGER NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('review', 'fix', 'ci-fix', 'conflict', 'update', 'implement', 'do')),
   scope TEXT,
-  pushes INTEGER NOT NULL DEFAULT 0,  -- 1: the task may push (or open a PR); one such task is live per item
+  pushes INTEGER NOT NULL DEFAULT 0,  -- 1: the task may push (or open a PR); one such task is live per item. Fixed by kind (PUSHES)
   instruction TEXT,                   -- a person's words for a do task, or the preset's fixed instruction
   trigger TEXT,                       -- JSON TaskTrigger: what started it (review id, failing checks, parts)
   requested_by TEXT,                  -- the person who asked for it; NULL when next() started it
@@ -3474,7 +3475,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_at TEXT NOT NULL,
   ended_at TEXT,
   CHECK ((state IN ('done', 'cancelled')) = (ended_at IS NOT NULL)),
-  CHECK (outcome IS NULL OR state = 'done')
+  CHECK (outcome IS NULL OR state = 'done'),
+  CHECK (kind <> 'do' OR (scope IS NOT NULL AND scope IN ('push', 'read-only'))),
+  CHECK ((pushes = 1) = (kind IN ('fix', 'ci-fix', 'conflict', 'update', 'implement') OR (kind = 'do' AND scope = 'push')))
 );
 CREATE INDEX IF NOT EXISTS tasks_item ON tasks(repo, number, id);
 CREATE INDEX IF NOT EXISTS tasks_live ON tasks(state, created_at) WHERE state IN ('queued', 'running');

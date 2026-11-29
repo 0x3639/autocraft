@@ -1,6 +1,6 @@
 // Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; seven kinds; five
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
-import type { By, ItemKey, Part, Question } from "../item/contract.ts";
+import type { By, CannotRule, ItemKey, Part, Question } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
@@ -13,6 +13,18 @@ export type ReviewScope = (typeof REVIEW_SCOPES)[number];
 /** A do task pushes when its instructions ask for a change; `ask` and questions run read-only. */
 export type DoForm = "push" | "read-only";
 export type TaskScope = ReviewScope | DoForm;
+
+/**
+ * Whether a kind pushes (design 3.3, column Push): `implement` counts as pushing (it opens a PR); `do` pushes by its form.
+ * `TaskSpec.pushes` and tasks.pushes are always `pushesOf(kind, scope)`, never the caller's choice (schema CHECK on tasks).
+ */
+export const PUSHES: Record<TaskKind, boolean | "by-form"> = {
+  review: false, fix: true, "ci-fix": true, conflict: true, update: true, implement: true, do: "by-form",
+};
+export function pushesOf(kind: TaskKind, scope: TaskScope | null): boolean {
+  const p = PUSHES[kind];
+  return p === "by-form" ? scope === "push" : p;
+}
 
 /** The kinds that run without a model: the harness does the work (a clean merge of the default branch). */
 export const HARNESS_KINDS: readonly TaskKind[] = ["update"];
@@ -52,6 +64,7 @@ export type TaskSpec = {
    * The task may push (or open a PR). One such task is live per item (I10). A person's pushing task meets a live one so:
    * a queued pushing task next() started (requestedBy null) is cancelled and the person's takes its place; behind a running
    * one, or one another person queued, it waits on the row (`ItemRow.requests`) and next() check 5 starts it after.
+   * Always `pushesOf(kind, scope)`.
    */
   pushes: boolean;
   instruction: string | null;
@@ -95,6 +108,8 @@ export type TaskResult = {
   openedPr?: number;
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
+  /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
+  cannot?: CannotBlock;
 };
 
 export type Task = {
@@ -131,7 +146,15 @@ export type InfraLayer = (typeof INFRA_LAYERS)[number];
  * `failed` is the one encoding of a work failure: it counts as a try and goes to the retry rule.
  */
 export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; result: TaskResult; pushedHead?: string };
-export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult };
+/**
+ * A work failure. With `cannot`, the work needs something only a person can do (design 5.2): the reducer asks `cannot` with
+ * that rule instead of applying the retry rule, and the run counts as no try. A try ends so when the gate refused a push
+ * for a protected path the change needs (rule `protected-file`: the session reports it cannot be done without that file,
+ * or the third refusal still names the path), never for a problem the session can fix.
+ */
+export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult; cannot?: CannotBlock };
+/** A person-only blocker found during a task. */
+export type CannotBlock = { rule: CannotRule; detail: string };
 export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
 export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd;
 
@@ -251,4 +274,4 @@ export type KindModule = {
 };
 
 /** The report a session returns (design 3.1). */
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean };
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock };

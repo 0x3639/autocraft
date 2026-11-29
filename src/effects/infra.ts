@@ -14,7 +14,7 @@ export class InfraError extends Error {
 
 /** The layer of a failure, or null for a work failure. */
 export function infraLayerOf(error: unknown): InfraLayer | null {
-  return error instanceof InfraError ? error.layer : notBuilt("infraLayerOf for errors that are not InfraError");
+  return error instanceof InfraError ? error.layer : null;
 }
 
 /** Whether a layer's health check passes now: the end of an infra wait. */

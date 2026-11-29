@@ -25,6 +25,7 @@ export const BOOKKEEPING_COLUMNS: Record<string, string[]> = {
   lane_next: ["at"],
   item_workflows: ["updated_at", "version"],
   classify_state: ["at"],
+  item_state: ["version", "updated_at"],
 };
 
 /** Settings the runner, the sync and the planner write for their own use; the dashboard shows none of them. */
@@ -59,7 +60,7 @@ export const TOPICS: string[] = [
   "outside", "plans", "jobs", "limits", "usage", "agents", "envs", "build-features", "pr-builds", "nightly", "workspaces", "tasks", "actions",
   "conversations", "fixes", "verify", "preapprovals", "discord", "discord-links", "discord-verify", "downloads", "security", "postmerge", "access", "settings",
   "steps", "rank-inputs", "trace", "remote-helpers", "remote-queue", "remote-room", "remote-calls", "plan-inputs", "job-ends", "task-ends", "github", "auto-stops",
-  "statement-sources", "chat", "prompts",
+  "statement-sources", "chat", "prompts", "core",
 ];
 
 /** Topics that read tables other topics already watch: their triggers have names of their own. */

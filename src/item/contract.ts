@@ -4,14 +4,15 @@
 import type { Command } from "../commands/contract.ts";
 import type { InfraLayer, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import type { BatchChange, MergeEvent } from "../merge/adapter.ts";
+import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
 // ---- identity ------------------------------------------------------------------------------------------------------------
 
 export type ItemKind = "pr" | "issue";
 export type ItemKey = { repo: string; number: number };
 /** `<repo>#<n>`: an item's map key, and the ref of a wait on it. */
-export const itemId = (k: ItemKey): string => `${k.repo}#${k.number}`;
+export type ItemId = `${string}#${number}`;
+export const itemId = (k: ItemKey): ItemId => `${k.repo}#${k.number}`;
 /** Where a person acted. */
 export type Surface = "github" | "discord" | "agent" | "dashboard" | "cli";
 /** Where an intent came from: a person on a surface, the automatic merge rule, the Fix red main approval, or the cut-over. */
@@ -81,17 +82,17 @@ export type WaitKind = (typeof WAIT_KINDS)[number];
 
 /**
  * A wait's `ref` names the thing waited on; together with the kind it is the re-check key: an event that carries the same
- * key re-runs exactly the items waiting on it (index item_state_wait). Forms by kind:
+ * key re-runs exactly the items waiting on it (index item_state_wait). Forms by kind (WaitRefs; build them with `refs`):
  *
  * | kind | ref |
  * |---|---|
- * | ci | the head sha; `batch:<id>` for a merge batch's CI; `queue:<repo>` for a ready item the queue has not yet put in a batch |
- * | runner | the login whose Task Runner the task goes to first, or `repo:<repo>` for any runner opted in for the repo |
+ * | ci | `head:<sha>` for checks at a head; `batch:<id>` for a merge batch's CI; `queue:<repo>` for a ready item the queue has not yet put in a batch |
+ * | runner | `login:<login>` whose Task Runner the task goes to first, or `repo:<repo>` for any runner opted in for the repo |
  * | pod | `workspace:<repo>` or `build:<repo>` (the pool for the repo's environment) |
  * | github | `item:<repo>#<n>` for data about this item (mergeable state, a reviewer's requested changes, a log), `rate-limit` (GitHub's API rate limit), `budget:<action>` (a write budget GitHub imposes, such as its secondary limit on content creation) |
- * | author | the author's login |
+ * | author | `login:<login>` of the author |
  * | item | `<repo>#<n>` of the other item, or `batch:<id>` |
- * | access | the login whose sign-in the write needs |
+ * | access | `login:<login>` whose sign-in the write needs |
  * | paused | `switch:<repo>`, `breaker:<step>`, `breaker:<step>:<repo>`, `surge`, `limit:<action>` (AutoCraft's own owner-approved daily write limit, such as merge or review-post; it carries `until`) |
  * | backoff | `task:<id>` |
  * | infra | the InfraLayer |
@@ -100,9 +101,38 @@ export type WaitKind = (typeof WAIT_KINDS)[number];
  * imposes and reports. Re-check triggers by kind are in RecheckEvent; `backoff`, `paused` with a limit and `infra` (every
  * INFRA_RECHECK_MS) also come due by time (`waitsDue`, src/data/item/index.ts).
  */
-export type RecheckKey = { kind: WaitKind; ref: string };
+export type WaitRefs = {
+  ci: `head:${string}` | `batch:${number}` | `queue:${string}`;
+  runner: `login:${string}` | `repo:${string}`;
+  pod: `workspace:${string}` | `build:${string}`;
+  github: `item:${ItemId}` | "rate-limit" | `budget:${string}`;
+  author: `login:${string}`;
+  item: ItemId | `batch:${number}`;
+  access: `login:${string}`;
+  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}`;
+  backoff: `task:${number}`;
+  infra: InfraLayer;
+};
+/** The re-check key of one wait kind: emitters and waiters share this one checked form. */
+export type RecheckKey = { [K in WaitKind]: { kind: K; ref: WaitRefs[K] } }[WaitKind];
 
-type WaitBase<K extends WaitKind, D> = { kind: K; ref: string; since: string; detail: D };
+/** The ref forms of WaitRefs, built in one place. */
+export const refs = {
+  head: (sha: string) => `head:${sha}` as const,
+  batch: (id: number) => `batch:${id}` as const,
+  queue: (repo: string) => `queue:${repo}` as const,
+  login: (login: string) => `login:${login}` as const,
+  repo: (repo: string) => `repo:${repo}` as const,
+  pool: (pool: "workspace" | "build", repo: string): WaitRefs["pod"] => `${pool}:${repo}`,
+  item: (k: ItemKey) => `item:${itemId(k)}` as const,
+  budget: (action: string) => `budget:${action}` as const,
+  switch: (repo: string) => `switch:${repo}` as const,
+  breaker: (step: string, repo?: string) => (repo ? `breaker:${step}:${repo}` : `breaker:${step}`) as `breaker:${string}`,
+  limit: (action: string) => `limit:${action}` as const,
+  task: (id: number) => `task:${id}` as const,
+};
+
+type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: string; detail: D };
 export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number }>;
 export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: "offline" | "busy" | "not-opted-in" | "manual-only" }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string }>;
@@ -112,8 +142,8 @@ export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
 /** `until` only for a limit, and always there (design I7): a switch, breaker or surge pause carries no time. */
 export type PausedWait =
-  | (WaitBase<"paused", { by: "limit"; step?: string }> & { until: string })
-  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { until?: never });
+  | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
+  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}`>; until?: never });
 export type BackoffWait = WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer }> & { until: string };
 export type InfraWait = WaitBase<"infra", { layer: InfraLayer; taskId?: number; error?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
@@ -159,7 +189,10 @@ export const INFRA_RECHECK_MS = 60 * 60_000;
 export const QUESTION_KINDS = ["recommendation", "decision", "author-work", "failed-twice", "cannot"] as const;
 export type QuestionKind = (typeof QUESTION_KINDS)[number];
 
-/** What a `cannot` question says only a person can do: the four rules of design 5.2 and nothing else. */
+/**
+ * What a `cannot` question says only a person can do: the four rules of design 5.2 and nothing else. `protected-file` comes
+ * from a task's end (`FailedEnd.cannot`, src/task/contract.ts); the other three from the merge facts.
+ */
 export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default";
 
 /**
@@ -171,7 +204,8 @@ export type Cause =
   | { kind: "decision"; head: string | null; taskId: number }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
-  | { kind: "cannot"; head: string | null; rule: CannotRule; detail?: string };
+  /** `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. */
+  | { kind: "cannot"; head: string | null; rule: CannotRule; detail?: string; taskId?: number };
 
 export type QuestionOption = { label: string; commands: Command[] };
 export type QuestionState = "open" | "answered" | "withdrawn";
@@ -208,8 +242,11 @@ export type AuthorAsk = { by: By; at: string; text?: string };
 /** The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). */
 export type MergeQueued = { head: string; mode: "direct" | "batch"; at: string };
 
-/** A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. */
-export type MergeStarted = { head: string; at: string };
+/**
+ * A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. `call` is what the
+ * merge mechanics can check is still live (`mergeCallLive`, src/merge/adapter.ts): the row alone never proves it.
+ */
+export type MergeStarted = { head: string; at: string; call: MergeCall };
 
 /** The last merge call the mechanics refused (MergeEvent `refused`), as next() reads it (design 3.6). */
 export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean };
@@ -241,9 +278,12 @@ export type ItemRow = {
    */
   mergeQueued: MergeQueued | null;
   /**
-   * Set by the reducer from MergeEvent `merge-started`; cleared by the item's `merged`, `refused` or `left-batch` event and
-   * when the head moves. While set the item is working (I2). Kept apart from `mergeQueued`, which next() clears once it
-   * returns done.
+   * Set by the reducer from MergeEvent `merge-started`; cleared by the item's `merged`, `refused` or `left-batch` event, when
+   * the head moves, and when the facts find the call lost (`MergeFacts.inFlight` null while this is set: a crash or restart
+   * ended the call with no result). The item is working only while the call is live (I2); a lost call writes a history
+   * line, and next() puts the item back in the queue (a repeat is safe: the mechanics' head check and the mirror's merged
+   * event). The sweep re-runs working rows, so a lost call is found within SWEEP_EVERY_MS. Kept apart from `mergeQueued`,
+   * which next() clears once it returns done.
    */
   mergeStarted: MergeStarted | null;
   /**
@@ -286,7 +326,8 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
 /**
  * The retry counts of one task kind at one head (design 3.5), counted over the tasks created at or after `since`
  * (`ItemRow.triesSince`): a new head, an answer or a person's command resets both counts. A `do` task counts on its own
- * (key `do:<taskId>`, `triesKey`), so each instruction has its own counts.
+ * (key `do:<taskId>`, `triesKey`), so each instruction has its own counts. A failed run that ended on a person-only
+ * blocker (`FailedEnd.cannot`) asks `cannot` and counts as no try.
  */
 export type Tries = { head: string | null; since: string | null; work: number; infra: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
@@ -313,8 +354,8 @@ export type PodFacts = { workspace: boolean; build: boolean };
 
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
 export type Pause =
-  | { ref: string; by: "limit"; step?: string; until: string }
-  | { ref: string; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
+  | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
+  | { ref: Exclude<WaitRefs["paused"], `limit:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
 
 export type CiState = "pending" | "unreported" | "green" | "red";
 export type CiFacts = {
@@ -368,7 +409,10 @@ export type MergeFacts = {
   behind: ItemKey | null;
   /** From the mirror: GitHub says it can be merged now. */
   mergeable: "mergeable" | "conflicting" | "unknown";
-  /** `ItemRow.mergeStarted` at the current head: the merge call is in flight, so the item is working (I2). */
+  /**
+   * `ItemRow.mergeStarted` at the current head whose call `mergeCallLive` (src/merge/adapter.ts) finds live: the merge call
+   * is in flight, so the item is working (I2). Null when the row has none, or its call is lost.
+   */
   inFlight: { head: string; since: string } | null;
   /** `ItemRow.mergeRefused` at the current head. A missing-token refusal counts only while the approver has not signed in since. */
   refused: { reason: string; canClear: boolean; at: string; missingToken: boolean } | null;
@@ -500,9 +544,9 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `batch-changed`: `{ kind: "ci", ref: "batch:<id>" }` and `{ kind: "item", ref: "batch:<id>" }` (members and the cars
  *   behind it), and `{ kind: "ci", ref: "queue:<repo>" }` when a batch forms.
  * - `main-ci`: also opens or closes the repo's red-main PR (src/item/red-main.ts).
- * - `runner-changed`, `opt-in-changed`: `{ kind: "runner", ref }` of the login, and `repo:<repo>` for each repo it serves.
+ * - `runner-changed`, `opt-in-changed`: `{ kind: "runner", ref: "login:<login>" }`, and `repo:<repo>` for each repo it serves.
  * - `pod-ready`, `capacity-freed`: `{ kind: "pod", ref: "<pool>:<repo>" }`; a ready workspace also `{ kind: "infra", ref: "workspace" }`.
- * - `signed-in`: `{ kind: "access", ref: <login> }`.
+ * - `signed-in`: `{ kind: "access", ref: "login:<login>" }`.
  * - `switch-changed`, `breaker-changed`, `limit-changed`: `{ kind: "paused", ref }` as in the wait ref table.
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
@@ -519,10 +563,10 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "capacity-freed" }
   | { kind: "signed-in"; login: string }
   | { kind: "switch-changed"; repo: string | null }
-  | { kind: "breaker-changed"; ref: string }
-  | { kind: "limit-changed"; ref: string }
+  | { kind: "breaker-changed"; ref: `breaker:${string}` }
+  | { kind: "limit-changed"; ref: `limit:${string}` }
   | { kind: "health-changed"; layer: InfraLayer; healthy: boolean }
-  | { kind: "github-budget"; ref: "rate-limit" | `budget:${string}` }
+  | { kind: "github-budget"; ref: Exclude<WaitRefs["github"], `item:${string}`> }
   | { kind: "time-due" }
 );
 
