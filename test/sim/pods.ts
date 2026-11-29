@@ -59,6 +59,12 @@ export function fakePods(state: SimState): SimPods {
       if (ready === !down.has(k)) return;
       if (ready) down.delete(k);
       else down.add(k);
+      // The cluster probe reports the session environment's health (src/build/launcher.ts): a workspace pool that cannot
+      // start pods fails it, so next() waits on the pool before it claims a run.
+      if (pool === "workspace") {
+        const health = ready ? null : JSON.stringify({ state: "fail", text: `no workspace pod for ${repo} can start`, since: state.clock.now() });
+        await state.q.run(state.q.k.updateTable("main.build_envs").set({ health }).where("id", "=", "sim"));
+      }
       if (!ready) return;
       const keys: RecheckKey[] = [{ kind: "pod", ref: refs.pool(pool, repo) }];
       if (pool === "workspace") keys.push({ kind: "infra", ref: "workspace" });

@@ -91,8 +91,8 @@ export function rowViolations(r: Row): { invariant: string; detail: string }[] {
 
 /**
  * The generator's moves that can end a wait in this world, by its ref: ENDS narrowed to what the generator can actually do
- * (it connects, signs in and comments as the history's maintainers only, flips only the history repo's switch, and never
- * resumes a breaker or opts a Task Runner in for a repo). Empty: no move of the generator ends it.
+ * (it connects, signs in and comments as the history's maintainers only, flips only the history repo's switch, trips and
+ * resumes only the history repo's breakers, and never opts a Task Runner in for a repo). Empty: no move of the generator ends it.
  */
 export function exitMoves(kind: WaitKind, ref: string): MoveKind[] {
   const ours = (login: string) => (HISTORY_MAINTAINERS as readonly string[]).includes(login);
@@ -101,8 +101,9 @@ export function exitMoves(kind: WaitKind, ref: string): MoveKind[] {
     case "runner": return ref.startsWith("login:") && ours(ref.slice(6)) ? base : [];
     case "access": return ref.startsWith("login:") && ours(ref.slice(6)) ? base : [];
     case "paused":
-      if (ref === `switch:${HISTORY_REPO}` || ref === "switch:*") return ref === "switch:*" ? [] : base;
+      if (ref === `switch:${HISTORY_REPO}` || ref === "switch:*") return ref === "switch:*" ? [] : base.filter((m) => m !== "breaker");
       if (ref.startsWith("limit:")) return ["wait"];
+      if (ref === `breaker:fixup:${HISTORY_REPO}` || ref === `breaker:merge:${HISTORY_REPO}`) return ["breaker"];
       return [];
     default: return base;
   }
@@ -252,6 +253,7 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
         else if (mk === "runner") await go({ kind: "runner", login: ref.slice(6), online: true });
         else if (mk === "sign-in") await go({ kind: "sign-in", login: ref.slice(6) });
         else if (mk === "switch") await go({ kind: "switch", on: true });
+        else if (mk === "breaker") await go({ kind: "breaker", stage: ref.split(":")[1] as "fixup" | "merge", on: false });
         else if (mk === "pod") { await go({ kind: "pod", pool: "workspace", ready: true }); await go({ kind: "pod", pool: "build", ready: true }); }
         else if (mk === "close" || mk === "merge-by-hand") {
           // An item wait ends when the other item moves: the probe closes the one it names.

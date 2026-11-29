@@ -3,7 +3,7 @@
 // through three seams: the gate's push, the effect sender and the merge adapter.
 import type { EffectOutcome, EffectRow } from "../../src/effects/contract.ts";
 import type { EffectSender } from "../../src/effects/outbox.ts";
-import { itemId, refs, type FailingTest, type ItemKey } from "../../src/item/contract.ts";
+import { AUTO_RULE, itemId, refs, type FailingTest, type ItemKey } from "../../src/item/contract.ts";
 import type { MergeAdapter, MergeEvent, MergePass, MergeQueue } from "../../src/merge/adapter.ts";
 import type { GateDeps } from "../../src/task/gate.ts";
 import type { Surface } from "../../src/item/contract.ts";
@@ -24,6 +24,10 @@ export type SimGithub = FakeGithub & {
   draft(item: ItemKey, draft: boolean): Promise<void>;
   /** A person signs in to AutoCraft: writes made as them can run. */
   signIn(login: string): Promise<void>;
+  /** A person's user token stops refreshing: writes made as them wait until they sign in again. */
+  signOut(login: string): Promise<void>;
+  /** A circuit breaker (a stage_trips key, `<stage>:<repo>`) trips, or a person resumes it. */
+  breaker(key: string, tripped: boolean): Promise<void>;
   /** A maintainer flips the repo's switch for automatic work. */
   switchRepo(repo: string, on: boolean, by: string): Promise<void>;
   /** The next batch CI of the repo fails. */
@@ -207,7 +211,9 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     const it = itemOf(k);
     if (it.kind === "pr" && it.head !== input.base) return { ok: false, detail: "the head moved" };
     const w: Write = { at: now(), item: k, kind: "push", as: null, head: input.commit, detail: input.task.kind };
-    await checkI8(w, k, input.base, false);
+    // A `do` task a maintainer asked for carries their own authority at the head they asked at (the gate's item lease), so I8's goal and accepted-head rule does not apply to its push.
+    const asked = input.task.kind === "do" && input.task.requestedBy !== null && input.task.requestedBy.login !== AUTO_RULE;
+    if (!asked) await checkI8(w, k, input.base, false);
     state.writes.push(w);
     if (it.kind === "issue") {
       // An implement task's push opens the issue's pull request.
@@ -434,6 +440,18 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     async signIn(login) {
       await q.run(q.k.insertInto("main.user_tokens").values({ login, github_id: githubId(login), token_enc: "sim", updated_at: now() }).onConflict((oc) => oc.column("login").doUpdateSet({ status: "ok", updated_at: now() })));
       await send(state, { kind: "signed-in", at: now(), login, keys: [{ kind: "access", ref: refs.login(login) }] });
+    },
+    async signOut(login) {
+      await q.run(q.k.updateTable("main.user_tokens").set({ status: "refresh-failed", updated_at: now() }).where("login", "=", login));
+    },
+    async breaker(key, tripped) {
+      if (tripped) {
+        await q.run(q.k.insertInto("main.stage_trips").values({ stage: key, active: 1, reason: "sim", evidence: "[]", tripped_at: now() })
+          .onConflict((oc) => oc.column("stage").doUpdateSet({ active: 1, tripped_at: now(), cleared_at: null, cleared_by: null })));
+      } else {
+        await q.run(q.k.updateTable("main.stage_trips").set({ active: 0, cleared_at: now(), cleared_by: "sim" }).where("stage", "=", key));
+      }
+      await send(state, { kind: "breaker-changed", ref: `breaker:${key}`, at: now(), keys: [{ kind: "paused", ref: `breaker:${key}` }] });
     },
     async switchRepo(repo, on, by) {
       await setRepoSwitches(state.db, [{ repo, on }], by);

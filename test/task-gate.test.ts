@@ -17,6 +17,7 @@ import { cancelTasks, failQueuedTasks } from "../src/data/build/index.ts";
 import { awaitBuildTask, LINT_STEP } from "../src/task/build-check.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
 import type { Exec } from "../src/github/git.ts";
+import { reloadRepoOwners } from "../src/repos.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
 import type { By, ItemRow } from "../src/item/contract.ts";
@@ -165,6 +166,7 @@ test("the push goes to the PR's branch with the lease on the task's head, and a 
   const raw = db as unknown as RawDb;
   await raw.prepare("UPDATE items SET head_repo = 'someone/app', head_ref = 'feature' WHERE repo = 'app' AND number = 7").run();
   await raw.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
+  await reloadRepoOwners(db);
   const pushes: string[][] = [];
   const exec: Exec = async (_cmd, args) => {
     if (args.includes("push")) pushes.push(args);

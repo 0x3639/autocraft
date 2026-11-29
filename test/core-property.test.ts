@@ -3,6 +3,7 @@
 // waiting state has a move of the generator that ends it, and no history ends in a state with no exit. The histories run
 // in child processes, a few seeds each, so a failing seed reproduces on its own: `node test/sim/property.ts <seed>`.
 // PROPERTY_SEEDS (a count, or `a-b`) and PROPERTY_JOBS change the run; PROPERTY_OUT keeps every history's result as JSON lines.
+// The suite runs the first 60 seeds; the switch gate (design 10.2) runs PROPERTY_SEEDS=2000.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
@@ -15,7 +16,7 @@ const SCRIPT = fileURLToPath(new URL("./sim/property.ts", import.meta.url));
 const CHUNK = 5;
 
 function seedList(): number[] {
-  const spec = process.env.PROPERTY_SEEDS ?? "2000";
+  const spec = process.env.PROPERTY_SEEDS ?? "60";
   const m = /^(\d+)-(\d+)$/.exec(spec);
   const [lo, hi] = m ? [Number(m[1]), Number(m[2])] : [1, Number(spec)];
   return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);

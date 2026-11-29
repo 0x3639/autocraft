@@ -48,6 +48,8 @@ export type Move =
   | { kind: "main-ci"; red: boolean }
   | { kind: "switch"; on: boolean }
   | { kind: "sign-in"; login: string }
+  | { kind: "sign-out"; login: string }
+  | { kind: "breaker"; stage: "fixup" | "merge"; on: boolean }
   | { kind: "close"; item: number }
   | { kind: "merge-by-hand"; item: number }
   | { kind: "wait"; ms: number };
@@ -65,13 +67,13 @@ export const ENDS: Record<WaitKind, readonly MoveKind[]> = {
   author: ["push", "author-comment", "draft"],
   item: ["close", "merge-by-hand", "push", "ci", "command"],
   access: ["sign-in"],
-  paused: ["switch", "wait"],
+  paused: ["switch", "breaker", "wait"],
   backoff: ["wait"],
   infra: ["pod", "wait"],
 };
 
 /** The move kinds `randomHistory` can produce. */
-export const MOVE_KINDS: readonly MoveKind[] = ["push", "ci", "mergeable", "command", "author-comment", "draft", "outcome", "runner", "pod", "pod-fail", "main-ci", "switch", "sign-in", "close", "merge-by-hand", "wait"];
+export const MOVE_KINDS: readonly MoveKind[] = ["push", "ci", "mergeable", "command", "author-comment", "draft", "outcome", "runner", "pod", "pod-fail", "main-ci", "switch", "sign-in", "sign-out", "breaker", "close", "merge-by-hand", "wait"];
 
 export const HISTORY_REPO = "app";
 export const HISTORY_MAINTAINERS = ["mira", "tomas"] as const;
@@ -89,7 +91,9 @@ function randomEnd(r: Rng, task: TaskKind): SessionReport | InfraLayer {
   if (r.chance(0.15)) return r.pick(LAYERS);
   const x = r.float();
   if (task === "review") {
-    if (x < 0.5) return { outcome: "replied", summary: "Looks right.", findings: [], accepted: true, recommendation: { text: "Merge it.", commands: [{ word: "merge", fullReview: false }] } };
+    if (x < 0.45) return { outcome: "replied", summary: "Looks right.", findings: [], accepted: true, recommendation: { text: "Merge it.", commands: [{ word: "merge", fullReview: false }] } };
+    // A delta review that does not accept the author's new commits asks the maintainer (question kind author-work).
+    if (x < 0.55) return { outcome: "replied", summary: "The new commits add work nobody asked for.", findings: [], accepted: false };
     if (x < 0.8) return { outcome: "replied", summary: "Findings.", findings: [{ title: "A finding", detail: "Detail.", blocking: r.chance(0.5), file: "src/lib.rs", line: 3 }], accepted: r.chance(0.8) };
     if (x < 0.9) return { outcome: "needs-decision", summary: "Scope.", question: { kind: "decision", text: "Keep the second change?", recommendation: [{ word: "drop", part: 2 }], options: [] } };
     return { outcome: "failed", summary: "The review failed." };
@@ -119,6 +123,10 @@ function randomMove(r: Rng, items: number): Move {
     case "main-ci": return { kind: "main-ci", red: r.chance(0.4) };
     case "switch": return { kind: "switch", on: r.chance(0.7) };
     case "sign-in": return { kind: "sign-in", login: r.pick(HISTORY_MAINTAINERS) };
+    // A maintainer's user token stops refreshing: a merge that runs as them waits on access until they sign in again.
+    case "sign-out": return r.chance(0.3) ? { kind: "sign-out", login: r.pick(HISTORY_MAINTAINERS) } : { kind: "wait", ms: 5 * MIN };
+    // The repo's fix-up or merge breaker trips or a maintainer resumes it.
+    case "breaker": return r.chance(0.5) ? { kind: "breaker", stage: r.chance(0.5) ? "fixup" : "merge", on: r.chance(0.5) } : { kind: "wait", ms: 5 * MIN };
     case "close": return r.chance(0.2) ? { kind: "close", item } : { kind: "wait", ms: 5 * MIN };
     case "merge-by-hand": return r.chance(0.1) ? { kind: "merge-by-hand", item: 0 } : { kind: "wait", ms: 5 * MIN };
     case "wait": return { kind: "wait", ms: r.pick([MIN, 5 * MIN, 20 * MIN, HOUR, 3 * HOUR]) };
@@ -143,6 +151,8 @@ export async function applyMove(w: SimWorld, items: ItemKey[], m: Move): Promise
     case "main-ci": await w.github.mainCi(HISTORY_REPO, { red: m.red, ...(m.red ? { failing: [{ id: "test app::flaky", check: SIM_CHECK }] } : {}) }); return;
     case "switch": await s.github.switchRepo(HISTORY_REPO, m.on, HISTORY_MAINTAINERS[0]); return;
     case "sign-in": await s.github.signIn(m.login); return;
+    case "sign-out": await s.github.signOut(m.login); return;
+    case "breaker": await s.github.breaker(`${m.stage}:${HISTORY_REPO}`, m.on); return;
     case "close": if (open(m.item)) await s.github.close(items[m.item]!, HISTORY_MAINTAINERS[1]); return;
     case "merge-by-hand": if (open(m.item)) await s.github.mergeByHand(items[m.item]!, HISTORY_MAINTAINERS[1]); return;
     case "wait": return;
