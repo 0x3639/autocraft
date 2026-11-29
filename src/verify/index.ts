@@ -28,14 +28,14 @@ import { type VerifyPlan } from "./plan.ts";
 import { repoChecksKnown, repoHasNoCi } from "../merge/no-ci.ts";
 import { queueTasks, queueWarmBuild } from "./tasks.ts";
 import { maybeScreenshot, type ScreenshotDeps } from "./screenshots.ts";
-import { getConfig } from "./screenshot-config.ts";
-import { featureOn } from "../build/features.ts";
+import { loadConfigs } from "./screenshot-config.ts";
+import { repoSwitches } from "../build/features.ts";
 import type { PrFacts } from "../core/plan.ts";
 import { regressionName, type Crate, type VerifyPlanInput } from "./types.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { slugOf } from "../owners.ts";
 import { restampVerifyErrors, saveVerifications as saveMerged, type SavedVerification, type VerificationState } from "../data/merge/index.ts";
-import { loadRepos } from "../data/mirror/index.ts";
+import { loadRepoCiSignals, loadRepos, type RepoCiSignals } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
@@ -128,14 +128,15 @@ export type VerifyDue = { repo: string; number: number; head: string; bucket: st
  */
 export async function verifyRowsWithoutJob(db: Db, due: readonly VerifyDue[], at: string = now()): Promise<Map<string, SavedVerification>> {
   const out = new Map<string, SavedVerification>();
-  const repos = new Map<string, Promise<{ known: boolean; ci: boolean; shots: boolean }>>();
+  // The repos' CI signals, screenshot configs and switches in one read each, whatever the number of repos.
+  const names = [...new Set(due.filter((d) => d.bucket !== "carry" || !d.carry).map((d) => d.repo))];
+  const [signals, configs, switches] = names.length
+    ? await Promise.all([loadRepoCiSignals(db, names), loadConfigs(db, names), repoSwitches(db)])
+    : [new Map<string, RepoCiSignals>(), new Map<string, unknown>(), () => false];
   const repoOf = (repo: string) => {
-    let r = repos.get(repo);
-    if (!r) repos.set(repo, (r = (async () => {
-      const known = await repoChecksKnown(db, repo);
-      return { known, ci: known && !await repoHasNoCi(db, repo), shots: await featureOn(db, "screenshots", repo) && !!await getConfig(db, repo) };
-    })()));
-    return r;
+    const sig = signals.get(repo);
+    const known = !!sig?.known;
+    return { known, ci: known && !sig!.noCi, shots: switches("screenshots", repo) && configs.has(repo) };
   };
   for (const d of due) {
     const c = { repo: d.repo, number: d.number, head_oid: d.head };
@@ -144,7 +145,7 @@ export async function verifyRowsWithoutJob(db: Db, due: readonly VerifyDue[], at
       const reason = `carried from ${d.carry.from.slice(0, 7)}: only our merges of the base branch, which left the PR's own diff unchanged, came since`;
       v = { kind: d.carry.kind ?? d.carry.state, reason, plan: null, model: null, headTask: null, baseTask: null, baseSha: null, state: d.carry.state, summary: d.carry.summary ?? reason, carried: true };
     } else {
-      const r = await repoOf(d.repo);
+      const r = repoOf(d.repo);
       if (!r.known) continue;
       if (d.bucket === "unavailable" && d.unavailable) v = unavailableRow(d.unavailable);
       else if (d.bucket === "plan" && r.ci && d.label !== "bugfix" && !r.shots) v = { kind: "ci-enough", reason: CI_REASON, plan: null, model: null, headTask: null, baseTask: null, baseSha: null, state: "ci-enough", summary: CI_REASON };

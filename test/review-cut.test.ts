@@ -34,20 +34,22 @@ test("an approved PR whose pre-merge fix-up passed its check merges on green CI,
   await w.synced(1, "sha1b");
   await w.db.run(w.db.k.updateTable("pr_checks").set({ overall: "pending" }).where("number", "=", 1));
   await tick(w);
-  // The review carries, with no model call; nothing else is planned before CI is green.
-  for (const k of ["review", "premerge", "verify", "merge"]) assert.ok(!(await kinds(w, 1)).includes(k), `${k} before CI is green: ${await kinds(w, 1)}`);
+  // The review carries, with no model call; nothing else is planned before it.
+  for (const k of ["review", "premerge", "verify", "merge"]) assert.ok(!(await kinds(w, 1)).includes(k), `${k} before the carry: ${await kinds(w, 1)}`);
   assert.equal(await runCarry(w.db, "app", quiet), 1);
   await tick(w);
-  for (const k of ["review", "premerge", "verify", "merge"]) assert.ok(!(await kinds(w, 1)).includes(k), `${k} before CI is green: ${await kinds(w, 1)}`);
-
-  await w.db.run(w.db.k.updateTable("pr_checks").set({ overall: "success" }).where("number", "=", 1));
-
+  // The pre-merge review runs while CI runs, with no model call; the merge waits for green CI.
+  for (const k of ["review", "merge"]) assert.ok(!(await kinds(w, 1)).includes(k), `${k} before CI is green: ${await kinds(w, 1)}`);
   let calls = 0;
   await w.models(() => { calls++; return undefined; });
   const deps: PremergeDeps = { fetchDiff: async () => { calls++; return { ok: false, tooLarge: false, error: "no model call expected" }; }, model: "opus", maxChars: 120_000 };
   assert.ok((await kinds(w, 1)).includes("premerge"));
   const s = await runPremerge(w.db, { repo: "app" }, quiet, deps);
   assert.deepEqual([s.carried, s.reviewed, calls], [1, 0, 0]);
+  await tick(w);
+  assert.ok(!(await kinds(w, 1)).includes("merge"), `merge before CI is green: ${await kinds(w, 1)}`);
+
+  await w.db.run(w.db.k.updateTable("pr_checks").set({ overall: "success" }).where("number", "=", 1));
 
   // Verified once, at the head that merges, then handed over and merged as the approver.
   assert.ok((await kinds(w, 1)).includes("verify"));

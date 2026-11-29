@@ -182,7 +182,7 @@ test("a commit that holds a file outside the session's change is refused, and a 
   assert.deepEqual(pushes(t.w.log), []);
 });
 
-test("a session workspace that fails to start a second time at the head fails the step, and none is made there again until the head or an environment changes", async () => {
+test("a session workspace that fails to start a second time at the head ends the step as a retry, and none is made there again until the head or an environment changes", async () => {
   const s = await sessionWorld(README);
   s.pod.model(() => ({ [README]: "# App\n- two\n" }));
   // The session's pod is gone, and every new one fails to start (the launcher's part).
@@ -197,8 +197,9 @@ test("a session workspace that fails to start a second time at the head fails th
     await s.run();
     assert.deepEqual(await s.rows(), [], `the first start failure is a wait: ${s.out.join("\n")}`);
     await s.run();
+    // A start failure is AutoCraft's own, not a failed try of the fix-up: a retry row, run again after its backoff.
     const [row] = await s.rows();
-    assert.equal(row?.state, "failed", s.out.join("\n"));
+    assert.equal(row?.state, "retry", s.out.join("\n"));
     assert.equal(s.pod.queued.length, 0, "no turn ran");
     const reading = await fixWorkspaceReading(s.db), count = await made();
     // Planned again (its second try), the step makes no new workspace at this head, records nothing, and the lane's reading stays.

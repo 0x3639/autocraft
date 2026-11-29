@@ -26,7 +26,7 @@ const codeVersion = (id: ClaudePromptId | JevPromptId): string =>
  * ones is what they recorded before their templates got the line. A deliberate change to one of these templates updates its entry here.
  */
 const BEFORE_SLOT: Record<(typeof GUIDANCE_PROMPTS)[number], string> = {
-  "review.opus": "39d27a37c9", "premerge.opus": "de590c35f4", "postmerge.opus": "2be1b31b30", "review.issue": "6fcdf12ad8",
+  "review.opus": "e3c6c38106", "premerge.opus": "0ef221dba5", "postmerge.opus": "2be1b31b30", "review.issue": "6fcdf12ad8",
   "fixup.patch": "72ead667fc", "cifix.patch": "a942377ddd", "fixup.conflict": "946e1e8281", "fix.session": "163e90a8d0",
 };
 

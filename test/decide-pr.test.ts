@@ -312,7 +312,7 @@ const rows: Row[] = [
   { name: "a reviewed auto-path PR whose diff the rule leaves to a person asks for an answer", facts: { ...UNSTARTED, sensitive: ["changes the README"], ruledOut: ["changes the README"] }, expect: { state: "needs-decision", actions: [] } },
   { name: "our push that broke CI on an auto-path PR is repaired, whatever its diff holds", facts: { ...UNSTARTED, head: "pushed1", ci: "unknown", brokeByUs: true, cifix: cifix(), reviewHold: { kind: "ci", wait: "CI", red: true }, ruledOut: ["changes the README"] }, expect: { actions: ["cifix:work"] } },
   { name: "an auto-eligible PR merges by rule", facts: UNSTARTED, expect: { state: "ready", path: "rule", actions: ["merge"], eligible: true } },
-  { name: "merge entry is verified without a review", facts: { ...SIZE_L, workflow: MERGE_ENTRY, review: null, verification: null, premerge: null }, expect: { state: "waiting-verify", path: "maintainer", actions: ["verify:plan"] } },
+  { name: "merge entry is verified without a review, with its pre-merge review beside Verify", facts: { ...SIZE_L, workflow: MERGE_ENTRY, review: null, verification: null, premerge: null }, expect: { state: "waiting-verify", path: "maintainer", actions: ["premerge", "verify:plan"] } },
   { name: "merge entry gets its pre-merge review, not an Opus review", facts: { ...SIZE_L, workflow: MERGE_ENTRY, review: null, premerge: null }, expect: { state: "waiting-premerge", path: "maintainer", actions: ["premerge"], eligible: false } },
 ];
 
