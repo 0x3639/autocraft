@@ -1,21 +1,32 @@
-// The gate (design 3.2): a refusal names every problem the harness steps find, and only a change they pass reaches lint, the
-// push check and the push.
+// The gate (design 3.2): a refusal names every problem the harness steps find, only a change they pass reaches lint, the push
+// check and the push, an exception holds only for what the instruction names, and a held, cancelled or goal-less item gets no push.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
-import { gate, type GateDeps } from "../src/task/gate.ts";
+import type { Db } from "../src/db/index.ts";
+import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { insertTask, moveTask } from "../src/data/task/index.ts";
+import { changeContext, dependencies, gate, mechanical, type GateDeps } from "../src/task/gate.ts";
+import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
+import type { By, ItemRow } from "../src/item/contract.ts";
 
 const BASE = "a".repeat(40), MOVED = "b".repeat(40), PUSHED = "c".repeat(40);
+const AT = "2026-11-29T00:00:00Z";
+const MIRA: By = { login: "mira", at: AT, via: "github" };
 
-const task = (kind: TaskKind, instruction: string | null = null): Task => ({
-  id: 1, item: { repo: "app", number: 7 }, kind, scope: kind === "do" ? "push" : null, pushes: true, instruction, trigger: {}, requestedBy: null,
-  headAtStart: BASE, state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: 1,
-  createdAt: "2026-11-29T00:00:00Z", endedAt: null,
-});
+const MANIFEST = "[package]\nname = \"app\"\n\n[dependencies]\nserde = \"1\"\n";
+/** A tree per commit: the base, and the commit the session made on it. */
+function tree(commit: Record<string, string>, base: Record<string, string> = { "Cargo.toml": MANIFEST, "src/lib.rs": "" }): TreeReader {
+  const at: Record<string, Record<string, string>> = { [BASE]: base, [PUSHED]: { ...base, ...commit } };
+  return {
+    git: async (args) => ({ code: 0, stdout: Object.keys(at[args[3]!] ?? {}).join("\n") }),
+    file: async (sha, path) => (at[sha]?.[path] !== undefined ? { ok: true, content: at[sha]![path]! } : { ok: false }),
+  };
+}
 
 /** A Rust file whose change drops one test's attribute and function, ignores another and silences a lint split over lines. */
 const LIB = [
@@ -37,11 +48,20 @@ const LIB = [
   "     }",
   " }",
 ].join("\n");
+const ROUNDTRIP = { path: "tests/roundtrip.rs", status: "deleted", patch: "@@ -1,2 +0,0 @@\n-#[test]\n-fn roundtrip() {}" } as const;
+const REGEX = { path: "Cargo.toml", status: "modified", patch: "@@ -4,2 +4,3 @@ [dependencies]\n [dependencies]\n serde = \"1\"\n+regex = \"1\"" } as const;
+const WITH_REGEX = { "Cargo.toml": `${MANIFEST}regex = "1"\n` };
 
+const taskOf = (kind: TaskKind, instruction: string | null = null, requestedBy: By | null = null): Task => ({
+  id: 1, item: { repo: "app", number: 7 }, kind, scope: kind === "do" ? "push" : null, pushes: true, instruction, trigger: {}, requestedBy,
+  headAtStart: BASE, state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: 1,
+  createdAt: AT, endedAt: null,
+});
 const input = (t: Task, diff: GateInput["diff"]): GateInput => ({ task: t, repo: "app", base: BASE, commit: PUSHED, diff, scopeSentence: "Fixes parts 1 and nothing else." });
 
-function deps(calls: string[], licence: string | null = "MIT OR Apache-2.0"): GateDeps {
+function deps(calls: string[], files: Record<string, string> = {}, licence: string | null = "MIT OR Apache-2.0"): GateDeps {
   return {
+    tree: async () => tree(files),
     lint: async () => { calls.push("lint"); return []; },
     pushCheck: async () => { calls.push("push-check"); return []; },
     push: async () => { calls.push("push"); return { ok: true, head: PUSHED }; },
@@ -49,39 +69,85 @@ function deps(calls: string[], licence: string | null = "MIT OR Apache-2.0"): Ga
   };
 }
 
-test("a refusal names every problem the harness finds, and nothing past it runs", async () => {
+/** A PR at `head` whose row has goal merge from mira at BASE, and a running task of `kind`. */
+async function world(head: string, kind: TaskKind, o: { requestedBy?: By | null; instruction?: string | null; row?: Partial<ItemRow> } = {}): Promise<{ db: Db; task: Task }> {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
-  await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('app', 7, 'pr', 'OPEN', 't', 'b', ?)").run(MOVED);
+  await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('app', 7, 'pr', 'OPEN', 't', 'b', ?)").run(head);
+  const row = await ensureItemRow(db, { repo: "app", number: 7 }, "pr", AT);
+  await writeItemRow(db, { ...row, state: "working", goal: "merge", started: MIRA, approved: MIRA, acceptedHead: BASE, ...o.row }, row.version);
+  const spec = { item: { repo: "app", number: 7 }, kind, scope: kind === "do" ? "push" as const : null, pushes: true, instruction: o.instruction ?? null, trigger: {}, requestedBy: o.requestedBy ?? null, headAtStart: BASE };
+  const t = await insertTask(db, spec, AT);
+  await moveTask(db, t.id, ["queued"], { state: "running", at: AT });
+  return { db, task: { ...t, state: "running" } };
+}
+
+const codes = (ps: { code: string; path?: string }[]): string[] => ps.map((p) => `${p.code}${p.path ? ` ${p.path}` : ""}`);
+
+test("a refusal names every problem the harness finds, and nothing past it runs", async () => {
   const calls: string[] = [];
-  const r = await gate(db, input(task("ci-fix"), [
-    { path: ".github/workflows/ci.yml", status: "modified", patch: "@@ -1 +1 @@\n-on: push\n+on: pull_request" },
-    { path: "src/lib.rs", status: "modified", patch: LIB },
-    { path: "tests/roundtrip.rs", status: "deleted", patch: "@@ -1,2 +0,0 @@\n-#[test]\n-fn roundtrip() {}" },
-    { path: "Cargo.toml", status: "modified", patch: "@@ -8,2 +8,3 @@ [dependencies]\n [dependencies]\n serde = \"1\"\n+regex = \"1\"" },
-  ]), deps(calls));
+  const w = await world(MOVED, "ci-fix");
+  const r = await gate(w.db, input(w.task, [{ path: ".github/workflows/ci.yml", status: "modified", patch: "@@ -1 +1 @@\n-on: push\n+on: pull_request" }, { path: "src/lib.rs", status: "modified", patch: LIB }, ROUNDTRIP, REGEX]), deps(calls, WITH_REGEX));
   assert.equal(r.pass, false);
   if (r.pass) return;
   assert.equal(r.step, "lease", "the first step that refused");
-  const codes = r.problems.map((p) => `${p.code}${p.path ? ` ${p.path}` : ""}`);
   for (const want of ["head-moved", "protected-path .github/workflows/ci.yml", "test-deleted tests/roundtrip.rs", "test-deleted", "allow-attribute src/lib.rs", "test-ignored src/lib.rs", "dependency-kind Cargo.toml"])
-    assert.ok(codes.includes(want), `${want} named in ${codes.join(", ")}`);
+    assert.ok(codes(r.problems).includes(want), `${want} named in ${codes(r.problems).join(", ")}`);
   assert.ok(r.problems.some((p) => p.code === "test-deleted" && p.detail.includes("parses_empty")), "the deleted test is named");
   assert.ok(!r.problems.some((p) => p.detail.includes("roundtrip()")), "a deleted test file is named once, as the file");
   assert.deepEqual(calls, [], "no pod, model call or push for a refused change");
 
   // The same test change asked for in so many words, at the current head, by a maintainer's instruction: it passes every step and pushes.
-  await db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = 7").run(BASE);
-  const ok = await gate(db, input(task("do", "Remove the test parses_empty, delete the roundtrip test file, add #[allow(dead_code)] on helper, ignore parses_long and add regex"), [
-    { path: "src/lib.rs", status: "modified", patch: LIB },
-    { path: "tests/roundtrip.rs", status: "deleted", patch: "@@ -1,2 +0,0 @@\n-#[test]\n-fn roundtrip() {}" },
-    { path: "Cargo.toml", status: "modified", patch: "@@ -8,2 +8,3 @@ [dependencies]\n [dependencies]\n serde = \"1\"\n+regex = \"1\"" },
-  ]), deps(calls));
-  assert.equal(ok.pass, true, JSON.stringify(ok));
+  const say = "Remove the test parses_empty, delete tests/roundtrip.rs, add #[allow(dead_code)] on helper, ignore parses_long and add regex";
+  const ok = await world(BASE, "do", { requestedBy: MIRA, instruction: say });
+  const pass = await gate(ok.db, input(ok.task, [{ path: "src/lib.rs", status: "modified", patch: LIB }, ROUNDTRIP, REGEX]), deps(calls, WITH_REGEX));
+  assert.equal(pass.pass, true, JSON.stringify(pass));
   assert.deepEqual(calls, ["licences", "lint", "push-check", "push"]);
 
-  // A dependency with a licence off the allowed list is refused before the build pod and the push check.
+  // A licence off the allowed list is named in the same refusal as a moved head, before the build pod and the push check.
   calls.length = 0;
-  const gpl = await gate(db, input(task("do", "add regex"), [{ path: "Cargo.toml", status: "modified", patch: "@@ -8,2 +8,3 @@\n [dependencies]\n serde = \"1\"\n+regex = \"1\"" }]), deps(calls, "GPL-3.0-only"));
-  assert.ok(!gpl.pass && gpl.step === "dependencies" && gpl.problems.some((p) => p.code === "dependency-licence" && p.detail.includes("regex")));
+  const g = await world(MOVED, "do", { requestedBy: MIRA, instruction: "add regex" });
+  const gpl = await gate(g.db, input(g.task, [REGEX]), deps(calls, WITH_REGEX, "GPL-3.0-only"));
+  assert.ok(!gpl.pass && gpl.step === "lease" && gpl.problems.some((p) => p.code === "dependency-licence" && p.detail.includes("regex")), JSON.stringify(gpl));
   assert.deepEqual(calls, ["licences"]);
+});
+
+test("an exception holds only for the lint, test, file or module the instruction names", async () => {
+  const refused = async (kind: TaskKind, instruction: string, diff: GateInput["diff"], files: Record<string, string>, want: string[]) => {
+    const i = input(taskOf(kind, instruction, MIRA), diff);
+    const ctx = await changeContext(tree(files), i);
+    const found = [...mechanical(i, ctx), ...await dependencies(i, deps([], files), ctx)];
+    for (const w of want) assert.ok(codes(found).includes(w), `"${instruction}": ${w} named in ${codes(found).join(", ")}`);
+  };
+  const rs = (patch: string) => [{ path: "src/lib.rs", status: "modified" as const, patch }];
+  const lints = `${MANIFEST}\n[lints.clippy]\nall = "allow"\n`;
+  await refused("do", "use expect() instead of unwrap", rs("@@ -1,0 +1,1 @@\n+#![allow(clippy::all)]"), {}, ["allow-attribute src/lib.rs"]);
+  await refused("do", "fix the clippy warnings, do not allow lints", [{ path: "Cargo.toml", status: "modified", patch: "@@ -5,0 +6,3 @@\n+\n+[lints.clippy]\n+all = \"allow\"" }], { "Cargo.toml": lints }, ["allow-attribute Cargo.toml"]);
+  await refused("do", "do not allow dead_code", rs("@@ -1,0 +1,1 @@\n+#[allow(dead_code)]"), {}, ["allow-attribute src/lib.rs"]);
+  await refused("do", "fix the test; ignore the formatting nits", rs(LIB), {}, ["test-ignored src/lib.rs"]);
+  await refused("do", "remove the unused import in the tests module", [...rs(LIB), ROUNDTRIP], {}, ["test-deleted tests/roundtrip.rs", "test-deleted"]);
+  // Tests switched off without deleting them: a conditional ignore, an unlisted test module, a test cfg rewritten.
+  await refused("fix", "fix part 1", rs("@@ -1,3 +1,4 @@\n #[test]\n+#[cfg_attr(windows, ignore)]\n fn parses_long() {\n }"), {}, ["test-ignored src/lib.rs"]);
+  await refused("fix", "fix part 1", rs("@@ -1,2 +1,1 @@\n pub fn parse() {}\n-mod tests;"), {}, ["test-deleted"]);
+  await refused("fix", "fix part 1", rs("@@ -1,3 +1,3 @@\n-#[cfg(test)]\n+#[cfg(any())]\n mod tests {\n }"), {}, ["test-deleted src/lib.rs"]);
+  await refused("fix", "fix part 1", rs("@@ -1,3 +1,3 @@\n-#[cfg(test)]\n+#[cfg(feature = \"never\")]\n mod checks {\n }"), {}, ["test-deleted src/lib.rs", "test-deleted"]);
+  // A build script named by the manifest, a dotted workspace dependency, a source out of the repository.
+  await refused("fix", "fix part 1", [
+    { path: "Cargo.toml", status: "modified", patch: "@@ -2,1 +2,2 @@\n name = \"app\"\n+build = \"src/gen.rs\"" }, { path: "src/gen.rs", status: "added", patch: "@@ -0,0 +1 @@\n+fn main() {}" },
+  ], { "Cargo.toml": MANIFEST.replace("name = \"app\"\n", "name = \"app\"\nbuild = \"src/gen.rs\"\n"), "src/gen.rs": "fn main() {}" }, ["protected-path src/gen.rs", "protected-path Cargo.toml"]);
+  await refused("ci-fix", "make CI pass", [{ path: "Cargo.toml", status: "modified", patch: "@@ -1,2 +1,3 @@\n serde = \"1\"\n+serde_json.workspace = true" }], { "Cargo.toml": `${MANIFEST}serde_json.workspace = true\n` }, ["dependency-kind Cargo.toml"]);
+  await refused("do", "add the x crate", [{ path: "Cargo.toml", status: "modified", patch: "@@ -5,1 +5,2 @@\n serde = \"1\"\n+x = { path = \"../../x\" }" }], { "Cargo.toml": `${MANIFEST}x = { path = "../../x" }\n` }, ["protected-path Cargo.toml"]);
+});
+
+test("a cancelled task, a held item or a goal nobody set gets no push", async () => {
+  const calls: string[] = [];
+  const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
+  const held = await world(BASE, "fix", { row: { state: "parked", parked: { kind: "hold", by: "mira", at: AT } } });
+  await moveTask(held.db, held.task.id, ["running"], { state: "cancelled", at: AT });
+  const r = await gate(held.db, input(held.task, clean), deps(calls));
+  assert.ok(!r.pass && r.step === "lease", JSON.stringify(r));
+  for (const want of ["task-ended", "item-parked"]) assert.ok(codes(r.problems).includes(want), `${want} named in ${codes(r.problems).join(", ")}`);
+  const idle = await world(BASE, "fix", { row: { state: "idle", goal: null, started: null, approved: null, acceptedHead: null } });
+  const n = await gate(idle.db, input(idle.task, clean), deps(calls));
+  assert.ok(!n.pass && codes(n.problems).includes("no-goal") && codes(n.problems).includes("head-not-accepted"), JSON.stringify(n));
+  assert.deepEqual(calls, []);
 });

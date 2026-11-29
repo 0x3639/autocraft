@@ -311,8 +311,14 @@ export function formattingOnly(path: string, before: string, after: string): str
 
 /** One line of a hunk side: its text, whether the change made it (added on the new side, removed on the old), its file line. */
 type SideLine = { text: string; changed: boolean; line: number };
-/** An attribute on one side of a hunk: `line` is the file line of its `#`, `fn` the function it sits on when the hunk shows it. */
-type HunkAttr = { name: string; last: string; idents: Set<string>; changed: boolean; line: number; text: string; fn: string | null };
+/**
+ * An attribute on one side of a hunk: `line` is the file line of its `#`, `fn` the function and `mod` the module it sits on when
+ * the hunk shows it, `body` its tokens, `lints` the lint paths an `allow(...)` or `expect(...)` inside it names.
+ */
+type HunkAttr = {
+  name: string; last: string; idents: Set<string>; inner: boolean; changed: boolean; line: number; text: string; fn: string | null; mod: string | null;
+  body: string; lints: string[];
+};
 
 /** The two sides of each hunk of one file's patch (hunk bodies only; file headers are skipped). */
 function hunkSides(patch: string): { old: SideLine[]; now: SideLine[] }[] {
@@ -364,49 +370,126 @@ function sideAttrs(lines: SideLine[]): HunkAttr[] {
     const name = ident(body[0]?.t) ?? "";
     let last = name;
     for (let k = 1; body[k]?.t === "p::" && body[k + 1]?.t === "~:"; k += 3) last = ident(body[k + 2]?.t) ?? last;
-    let fn: string | null = null;
-    for (let j = end; j < code.length; j++) {
+    const inner = code[i + 1]!.t === "p:!";
+    let fn: string | null = null, mod: string | null = null;
+    for (let j = end; !inner && j < code.length; j++) {
       const t = code[j]!.t;
       const skip = past(j);
       if (skip >= 0) { j = skip - 1; continue; }
       if (ident(t) === "fn") { fn = ident(code[j + 1]?.t); break; }
+      if (ident(t) === "mod") { mod = ident(code[j + 1]?.t); break; }
       if (t === "p:;" || t === "p:{" || t === "p:}") break;
     }
     const from = code[i]!.line, to = code[Math.min(end, code.length) - 1]!.line;
     out.push({
-      name, last, idents: new Set(body.flatMap((x) => ident(x.t) ?? [])), fn,
+      name, last, idents: new Set(body.flatMap((x) => ident(x.t) ?? [])), inner, fn, mod, body: body.map((x) => x.t).join(" "), lints: lintPaths(body),
       changed: lines.slice(from, to + 1).some((l) => l.changed), line: lines[from]!.line, text: lines[from]!.text.trim().slice(0, 160),
     });
   }
   return out;
 }
 
+/** The lint paths (`dead_code`, `clippy::too_many_arguments`) inside every `allow(...)` and `expect(...)` of an attribute body; a `reason = "..."` is not one. */
+function lintPaths(body: Code): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < body.length; i++) {
+    const w = ident(body[i]!.t);
+    if ((w !== "allow" && w !== "expect") || body[i + 1]?.t !== "p:(") continue;
+    const close = closing(body, i + 1);
+    const inside = body.slice(i + 2, close < 0 ? body.length : close);
+    let path: string[] = [];
+    const flush = (k: number) => { if (path.length && inside[k]?.t !== "p:=") out.push(path.join("::")); path = []; };
+    for (let k = 0; k < inside.length; k++) {
+      const t = inside[k]!.t, id = ident(t);
+      if (id !== null) path.push(id);
+      else if (t === "p::" && inside[k + 1]?.t === "~:") k++;
+      else if (t === "p:,") flush(k);
+      else if (t === "p:=") { path = []; while (k + 1 < inside.length && inside[k + 1]!.t !== "p:,") k++; }
+    }
+    flush(inside.length);
+    if (close >= 0) i = close;
+  }
+  return out;
+}
+
 /** What a change does to one Rust file's lint and test attributes, read from the patch's own hunks. */
 export type RustAttrChange = {
-  /** Attributes on changed lines that switch a lint off: `allow`, `expect`, or a `cfg_attr` that holds one. */
-  silencing: { line: number; text: string }[];
-  /** `ignore` attributes on changed lines, with the test function they sit on when the hunk shows it. */
+  /** Attributes on changed lines that switch a lint off: `allow`, `expect`, or a `cfg_attr` that holds one; `lints` are the lints it names. */
+  silencing: { line: number; text: string; lints: string[] }[];
+  /** `ignore` attributes, or `cfg_attr`s that hold one, on changed lines, with the test function they sit on when the hunk shows it. */
   ignored: { line: number; test: string | null }[];
   /** The test functions (under an attribute whose last segment is `test`) the hunks show before and after the change. */
   testsBefore: string[];
   testsAfter: string[];
+  /** The test modules (a `mod` under `cfg(test)`, or named like a test module) the hunks show before and after the change. */
+  testModsBefore: string[];
+  testModsAfter: string[];
+  /**
+   * Configuration attributes on test code that the change alters: a `cfg` with `test` the change removes or rewrites, and a `cfg`
+   * (or a `cfg_attr` holding one) it adds on a test function or test module, or, in a test file, at the file's top. `target` is
+   * the test function or `mod <name>` it guards when the hunk shows it.
+   */
+  testCfg: { line: number; text: string; target: string | null }[];
 };
 
 const silences = (a: HunkAttr): boolean => a.name === "allow" || a.name === "expect" || (a.name === "cfg_attr" && (a.idents.has("allow") || a.idents.has("expect")));
+const ignores = (a: HunkAttr): boolean => a.name === "ignore" || (a.name === "cfg_attr" && a.idents.has("ignore"));
+const gates = (a: HunkAttr): boolean => a.name === "cfg" || (a.name === "cfg_attr" && a.idents.has("cfg"));
+const testCfg = (a: HunkAttr): boolean => a.name === "cfg" && a.idents.has("test");
+/** Names a module holding tests usually has: `tests`, `test`, `foo_tests`, `test_foo`. */
+const TEST_MOD = /^tests?$|_tests?$|^tests?_/;
+
+/** The modules a hunk side declares (`mod x;` or `mod x {`), with whether a `cfg(test)` attribute guards them on that side. */
+function sideMods(lines: SideLine[], attrs: HunkAttr[]): { name: string; test: boolean }[] {
+  const code = sideTokens(lines);
+  const out: { name: string; test: boolean }[] = [];
+  for (let i = 0; i + 2 < code.length; i++) {
+    if (ident(code[i]!.t) !== "mod") continue;
+    const name = ident(code[i + 1]!.t);
+    if (name === null || (code[i + 2]!.t !== "p:;" && code[i + 2]!.t !== "p:{")) continue;
+    out.push({ name, test: TEST_MOD.test(name) || attrs.some((a) => a.mod === name && testCfg(a) && !a.idents.has("not")) });
+  }
+  return out;
+}
 
 /**
- * The lint and test attributes a change to a Rust file adds, and the tests its hunks show on each side. Read on tokens, so a split
- * or commented attribute counts as written; a test that loses its attribute, or its function, is in `testsBefore` only.
+ * The lint and test attributes a change to a Rust file adds, and the tests and test modules its hunks show on each side. Read on
+ * tokens, so a split or commented attribute counts as written; a test that loses its attribute, or its function, is in
+ * `testsBefore` only. `testFile`: the file is a test file (TEST_PATH), so a configuration attribute added at its top switches its tests off.
  */
-export function rustAttrChange(patch: string): RustAttrChange {
-  const out: RustAttrChange = { silencing: [], ignored: [], testsBefore: [], testsAfter: [] };
+export function rustAttrChange(patch: string, o: { testFile?: boolean } = {}): RustAttrChange {
+  const out: RustAttrChange = { silencing: [], ignored: [], testsBefore: [], testsAfter: [], testModsBefore: [], testModsAfter: [], testCfg: [] };
   for (const h of hunkSides(patch)) {
-    for (const a of sideAttrs(h.old)) if (a.last === "test" && a.fn) out.testsBefore.push(a.fn);
-    for (const a of sideAttrs(h.now)) {
+    const was = sideAttrs(h.old), is = sideAttrs(h.now);
+    const wasMods = sideMods(h.old, was), isMods = sideMods(h.now, is);
+    for (const a of was) if (a.last === "test" && a.fn) out.testsBefore.push(a.fn);
+    for (const m of wasMods) if (m.test) out.testModsBefore.push(m.name);
+    for (const m of isMods) if (m.test) out.testModsAfter.push(m.name);
+    const tests = new Set(is.filter((a) => a.last === "test" && a.fn).map((a) => a.fn!));
+    const mods = new Set(isMods.filter((m) => m.test).map((m) => m.name));
+    const target = (a: HunkAttr): string | null => (a.fn ? a.fn : a.mod ? `mod ${a.mod}` : null);
+    // A configuration attribute rewritten in place, or only moved, keeps its body: only bodies the other side lacks count.
+    const left = new Map<string, number>();
+    for (const a of is) if (a.changed && gates(a)) left.set(a.body, (left.get(a.body) ?? 0) + 1);
+    const gone = new Map<string, number>();
+    for (const a of was) if (a.changed && gates(a)) gone.set(a.body, (gone.get(a.body) ?? 0) + 1);
+    for (const a of was) {
+      if (!a.changed || !testCfg(a)) continue;
+      const n = left.get(a.body) ?? 0;
+      if (n > 0) { left.set(a.body, n - 1); continue; }
+      out.testCfg.push({ line: a.line, text: a.text, target: target(a) });
+    }
+    for (const a of is) {
       if (a.last === "test" && a.fn) out.testsAfter.push(a.fn);
       if (!a.changed) continue;
-      if (silences(a)) out.silencing.push({ line: a.line, text: a.text });
-      if (a.name === "ignore") out.ignored.push({ line: a.line, test: a.fn });
+      if (silences(a)) out.silencing.push({ line: a.line, text: a.text, lints: a.lints });
+      if (ignores(a)) out.ignored.push({ line: a.line, test: a.fn });
+      if (!gates(a)) continue;
+      const n = gone.get(a.body) ?? 0;
+      if (n > 0) { gone.set(a.body, n - 1); continue; }
+      const onTest = (a.fn !== null && tests.has(a.fn)) || (a.mod !== null && mods.has(a.mod)) || (a.inner && !!o.testFile);
+      // A test cfg rewritten in place is one change, named once by its old side.
+      if (onTest && !out.testCfg.some((c) => c.target !== null && c.target === target(a))) out.testCfg.push({ line: a.line, text: a.text, target: target(a) });
     }
   }
   return out;

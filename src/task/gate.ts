@@ -1,15 +1,23 @@
 // The gate (design 3.2): one for every push. Head lease, mechanical checks, dependency rule, lint on a fresh build pod,
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
 import type { Db } from "../db/index.ts";
+import { AUTO_RULE } from "../item/contract.ts";
 import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type TaskKind } from "./contract.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
+import { loadItemRow, openQuestion } from "../data/item/index.ts";
+import { loadTask } from "../data/task/index.ts";
+import { headAccepted } from "../item/facts.ts";
 import { infraLayerOf } from "../effects/infra.ts";
+import { exec, fixupDir, Git } from "../fixup/git.ts";
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
-import { isLicenceOrOwnership, trustPath } from "./protected.ts";
+import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
+import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { rustAttrChange, TEST_PATH } from "./test-guard.ts";
 import { notBuilt } from "../item/not-built.ts";
 
 export type GateDeps = {
+  /** AutoCraft's clone of the repository, which holds the base and the session's commit (src/task/workspace.ts commitOf). */
+  tree(input: GateInput): Promise<TreeReader>;
   /** fmt and clippy for the changed crates on a fresh build pod. */
   lint(input: GateInput): Promise<GateProblem[]>;
   /** One read-only model call judging the diff against the scope sentence. */
@@ -20,8 +28,16 @@ export type GateDeps = {
   licences(input: GateInput, crates: string[]): Promise<Map<string, string | null>>;
 };
 
-/** The real seam: lint on a build pod, the push check call, the push through src/github/write.ts. */
+/**
+ * The real seam. lint, pushCheck, push and licences are carried to wave 2 (core-v2/contract-requests.md, T1.6); until then
+ * they throw NotBuiltError, which runTask rethrows instead of counting a try.
+ */
 export const gateDeps: GateDeps = {
+  tree: async (input) => {
+    const g = new Git(exec, fixupDir(), input.repo);
+    await g.init();
+    return g;
+  },
   lint: async () => notBuilt("gateDeps.lint"),
   pushCheck: async () => notBuilt("gateDeps.pushCheck"),
   push: async () => notBuilt("gateDeps.push"),
@@ -31,30 +47,34 @@ export const gateDeps: GateDeps = {
 /**
  * Runs the steps in order. The harness steps (lease, mechanical, dependencies) all run, so a refusal there names every problem
  * they find, at the first step that refused. Lint, the push check and the push run only on a change the harness passed, each
- * after the one before it passed. A failure a layer raises (InfraError) ends the pass with that layer and no problems.
+ * after the one before it passed; the lease is read again right before the push. A failure a layer raises (InfraError) ends
+ * the pass with that layer and no problems.
  */
 export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<GateResult> {
   let step: GateStep = "lease";
-  const found: GateProblem[] = [];
   try {
-    const harness: [GateStep, () => Promise<GateProblem[]> | GateProblem[]][] = [
-      ["lease", () => headLease(db, input)], ["mechanical", () => mechanical(input)],
-      // The licence lookup needs a build pod: only for a change the earlier steps passed.
-      ["dependencies", () => dependencies(input, deps, { lookup: found.length === 0 })],
-    ];
+    const found: GateProblem[] = [];
     let refused: GateStep | null = null;
-    for (const [s, run] of harness) {
-      step = s;
-      const problems = await run();
+    const note = (s: GateStep, problems: GateProblem[]) => {
       if (problems.length && refused === null) refused = s;
       found.push(...problems);
-    }
+    };
+    note("lease", await lease(db, input));
+    step = "mechanical";
+    const ctx = await changeContext(await deps.tree(input), input);
+    note("mechanical", mechanical(input, ctx));
+    step = "dependencies";
+    note("dependencies", await dependencies(input, deps, ctx));
     if (refused !== null) return { pass: false, step: refused, problems: found };
     for (const [s, run] of [["lint", deps.lint], ["push-check", deps.pushCheck]] as const) {
       step = s;
       const problems = await run(input);
       if (problems.length) return { pass: false, step: s, problems };
     }
+    // Lint and the push check take minutes: a person may have held, reopened or asked meanwhile.
+    step = "lease";
+    const late = await lease(db, input);
+    if (late.length) return { pass: false, step, problems: late };
     step = "push";
     const pushed = await deps.push(input);
     if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };
@@ -70,7 +90,12 @@ const problem = (step: GateStep, code: GateProblemCode, detail: string, at: { pa
   ({ step, code, ...(at.path !== undefined && { path: at.path }), ...(at.line !== undefined && { line: at.line }), detail });
 const short = (sha: string | null | undefined): string => (sha ? sha.slice(0, 8) : "none");
 
-/** Step 1: the item's head is still the one the task started from. An issue has no head: its task opens a PR of its own. */
+/** Step 1: the head lease and the item's own conditions for a push (I4, I8). */
+export async function lease(db: Db, input: GateInput): Promise<GateProblem[]> {
+  return [...await headLease(db, input), ...await itemLease(db, input)];
+}
+
+/** The head: the item's head is still the one the task started from. An issue has no head: its task opens a PR of its own. */
 export async function headLease(db: Db, input: GateInput): Promise<GateProblem[]> {
   const { repo, number } = input.task.item;
   const row = (await loadItems(db, [{ repo, number }], "pr")).get(refKey(repo, number));
@@ -82,73 +107,200 @@ export async function headLease(db: Db, input: GateInput): Promise<GateProblem[]
   return [];
 }
 
-/** What a task's instruction asks for in so many words: the one way past the attribute and test checks. */
+/** The item conditions a push needs. contract-requests.md (T1.6) adds these codes to GateProblemCode. */
+type ItemLeaseCode = "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
+const leaseCode = (c: ItemLeaseCode): GateProblemCode => c as string as GateProblemCode;
+
+/**
+ * The item: the task is still running (a hold, a reopen or a replacing command cancels it), the item is neither parked nor
+ * closed, no question is open (I4), and the push is one I8 allows. A task a person asked for (`requestedBy`, whose write access
+ * request() checked) carries its own authority at the head they asked at, which the head lease holds. Any other task needs a
+ * goal that a person or the automatic rule set, and a starting head that is the accepted head or reached from it by
+ * AutoCraft's own pushes.
+ */
+export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]> {
+  const { task } = input;
+  const ref = `${task.item.repo}#${task.item.number}`;
+  const out: GateProblem[] = [];
+  const add = (code: ItemLeaseCode, detail: string) => out.push(problem("lease", leaseCode(code), detail));
+  const now = await loadTask(db, task.id);
+  if (now?.state !== "running") add("task-ended", now ? `task ${task.id} is ${now.state}` : `task ${task.id} is gone`);
+  const row = await loadItemRow(db, task.item);
+  if (!row) {
+    add("no-goal", `${ref} has no item row`);
+    return out;
+  }
+  if (row.state === "merged" || row.state === "closed") add("item-closed", `${ref} is ${row.state}`);
+  if (row.state === "parked" || row.parked)
+    add("item-parked", `${ref} is ${row.parked?.kind === "backlog" ? "in the backlog" : "on hold"}${row.parked ? ` (${row.parked.by})` : ""}`);
+  const question = await openQuestion(db, task.item);
+  if (question || row.state === "asking") add("question-open", question ? `question ${question.id} is open on ${ref}` : `${ref} is asking a question`);
+  const person = task.requestedBy !== null && task.requestedBy.login !== AUTO_RULE;
+  if (person) return out;
+  if (row.goal === null || (row.approved ?? row.started) === null) add("no-goal", `nobody set a goal on ${ref}`);
+  if (row.kind === "pr" && !(await headAccepted(db, row, input.base)))
+    add("head-not-accepted", `the head ${short(input.base)} is not the accepted head ${short(row.acceptedHead)} or reached from it by AutoCraft's own pushes`);
+  return out;
+}
+
+/** What the mechanical and dependency steps read from AutoCraft's clone. */
+export type ChangeContext = {
+  /** The build scripts Cargo runs at the base and at the commit; null when that side could not be read. */
+  scripts: { base: BuildScripts; commit: BuildScripts };
+  /** Each changed Cargo.toml at the base and at the commit (null: no such file); "unreadable" when the clone could not give it. */
+  manifests: Map<string, { before: string | null; after: string | null } | "unreadable">;
+};
+
+const MANIFEST = /(^|\/)Cargo\.toml$/;
+
+/** The build scripts at `sha` that exist there: Cargo's default `build.rs` beside a manifest counts only when the file is there. */
+async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
+  const scripts = await buildScriptsAt(tree, sha);
+  const ls = await tree.git(["ls-tree", "-r", "--name-only", sha]);
+  if (scripts === null || ls.code !== 0) return null;
+  const files = new Set(ls.stdout.split("\n").filter(Boolean));
+  return new Set([...scripts].filter((p) => files.has(p)));
+}
+
+export async function changeContext(tree: TreeReader, input: GateInput): Promise<ChangeContext> {
+  const scripts = { base: await scriptsAt(tree, input.base), commit: await scriptsAt(tree, input.commit) };
+  const manifests: ChangeContext["manifests"] = new Map();
+  const read = async (sha: string, path: string): Promise<string | undefined> => {
+    const r = await tree.file(sha, path);
+    return r.ok ? r.content : undefined;
+  };
+  for (const f of input.diff) {
+    if (!MANIFEST.test(f.path) && !(f.from && MANIFEST.test(f.from))) continue;
+    const before = f.status === "added" || (f.from !== undefined && !MANIFEST.test(f.from)) ? null : await read(input.base, f.from ?? f.path);
+    const after = f.status === "deleted" || !MANIFEST.test(f.path) ? null : await read(input.commit, f.path);
+    manifests.set(f.path, before === undefined || after === undefined ? "unreadable" : { before, after });
+  }
+  return { scripts, manifests };
+}
+
+/** An instruction's sentences: `.`, `;`, `!` or `?` ends one only before a space or the end, so paths and lint names stay whole. */
+const sentences = (t: string): string[] => t.split(/[.;!?](?=\s|$)|\n/);
+/** A negation just before a verb: "do not allow", "never ignore", "don't remove the". */
+const NEGATED = /\b(not|never|don'?t|no|without)\s+(?:\w+\s+){0,2}$/i;
+const ALLOW_VERB = /\b(allow|expect|silence|suppress)\b/gi;
+const IGNORE_VERB = /\bignored?\b/gi;
+const DELETE_VERB = /\b(delete|remove|drop|rename)\b/gi;
+const CFG_WORD = /\bcfg\b/gi;
+const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Whether one sentence of the instruction has the verb, not negated, and names `name` exactly (not as part of a longer name or path). */
+function said(instruction: string, verb: RegExp, name: string): boolean {
+  if (!name) return false;
+  const named = new RegExp(`(^|[^\\w:/.-])${escape(name)}($|[^\\w:/-])`);
+  return sentences(instruction).some((s) => named.test(s) && [...s.matchAll(verb)].some((m) => !NEGATED.test(s.slice(0, m.index))));
+}
+
+/** The names an instruction may use for a lint: its path, and for a tool's lint with a specific name (`clippy::too_many_lines`) that name alone. */
+const lintNames = (lint: string): string[] => {
+  const last = lint.split("::").pop()!;
+  return last !== lint && last.includes("_") ? [lint, last] : [lint];
+};
+
+/**
+ * What a task's instruction asks for in so many words: the one way past the attribute and test checks, per named target. A
+ * silenced lint needs its name beside allow, expect, silence or suppress; an ignored test its name beside ignore; a deleted
+ * test its name, a test file its path or file name, a test module `mod <name>`, beside delete, remove, drop or rename; a
+ * changed test configuration the test or `mod <name>` it guards beside `cfg`. Each in one sentence, the verb not negated.
+ */
 function asked(instruction: string | null) {
   const t = instruction ?? "";
-  const removes = /\b(delete|remove|drop|rename)\b/i.test(t);
   return {
-    allow: /#!?\[\s*(allow|expect)\b|\b(allow|expect)\s*\(|\b(silence|suppress|allow)\b[^.\n]*\b(lint|warning|clippy)/i.test(t),
-    ignore: (test: string | null): boolean => /#\[\s*ignore\b/i.test(t) || (/\bignore\b/i.test(t) && (/\btests?\b/i.test(t) || (test !== null && t.includes(test)))),
-    deletes: (name: string): boolean => (removes && t.includes(name)) || /\b(delete|remove|drop)\b[^.\n]*\btests?\b/i.test(t),
+    allow: (lints: string[]): boolean => lints.length > 0 && lints.every((l) => lintNames(l).some((n) => said(t, ALLOW_VERB, n))),
+    ignore: (test: string | null): boolean => test !== null && said(t, IGNORE_VERB, test),
+    deletes: (...names: string[]): boolean => names.some((n) => said(t, DELETE_VERB, n)),
+    cfg: (target: string | null): boolean => target !== null && said(t, CFG_WORD, target),
   };
 }
 
-const MANIFEST = /(^|\/)Cargo\.toml$/;
-/** A manifest line that sets a lint level to allow (`[lints]`, `[workspace.lints]`, a `level = "allow"` table). */
-const LINT_ALLOW = /=\s*["']allow["']/i;
-
 /** A file the change leaves with a mode other than it had: any mode git reports, except a new plain file's. */
 const modeChanged = (f: GateInput["diff"][number]): boolean => f.status !== "deleted" && f.mode !== undefined && !(f.status === "added" && f.mode === "100644");
+const fileName = (p: string): string => p.split("/").pop() ?? p;
 
-/** Step 2: protected paths, symlinks, binaries, modes, allow attributes, deleted or ignored tests, giveaway wording. Pure. */
-export function mechanical(input: GateInput): GateProblem[] {
+/**
+ * Step 2: protected paths (the trust paths, licence and ownership files, the build scripts at the base and at the commit),
+ * build-time and source settings of a manifest, symlinks, binaries, modes, silenced lints, deleted, ignored or configured-out
+ * tests, giveaway wording. Pure over what the clone gave.
+ */
+export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] {
   const out: GateProblem[] = [];
   const add = (code: GateProblemCode, detail: string, at: { path?: string; line?: number } = {}) => out.push(problem("mechanical", code, detail, at));
   const asks = asked(input.task.instruction);
-  const before = new Map<string, number>(), after = new Map<string, number>();
+  const { base: scriptsBase, commit: scriptsCommit } = ctx.scripts;
+  const before = new Map<string, number>(), after = new Map<string, number>(), modsBefore = new Map<string, number>(), modsAfter = new Map<string, number>();
   const count = (m: Map<string, number>, names: string[]) => { for (const n of names) m.set(n, (m.get(n) ?? 0) + 1); };
+  for (const [sha, s] of [[input.base, scriptsBase], [input.commit, scriptsCommit]] as const)
+    if (s === null) add("protected-path", `the build scripts at ${short(sha)} could not be read to check the change`);
+  const touched = new Set(input.diff.flatMap((f) => [f.from, f.path].filter((x): x is string => !!x)));
+  if (scriptsBase && scriptsCommit)
+    for (const p of new Set([...scriptsBase, ...scriptsCommit]))
+      if (scriptsBase.has(p) !== scriptsCommit.has(p) && !touched.has(p)) add("protected-path", `${p} ${scriptsCommit.has(p) ? "becomes" : "stops being"} a build script`, { path: p });
   for (const f of input.diff) {
     for (const p of new Set([f.from, f.path].filter((x): x is string => !!x)))
-      if (trustPath(p) || isLicenceOrOwnership(p)) add("protected-path", `${p} is a protected file`, { path: p });
+      if (trustPath(p, scriptsBase) || trustPath(p, scriptsCommit) || isLicenceOrOwnership(p)) add("protected-path", `${p} is a protected file`, { path: p });
     if (f.symlink) add("symlink", `${f.path} is a symbolic link`, { path: f.path });
     if (f.binary) add("binary", `${f.path} is a binary file`, { path: f.path });
     if (modeChanged(f)) add("mode-change", `${f.path} gets file mode ${f.mode}`, { path: f.path });
     if (input.quiet && (patchGiveaway(f.patch) || (f.status !== "modified" && nameGiveaway(f.path)))) add("giveaway-wording", QUIET_PATCH_REFUSAL, { path: f.path });
     const gone = f.status === "deleted" ? f.path : f.status === "renamed" && f.from && !TEST_PATH.test(f.path) ? f.from : null;
     if (gone !== null && TEST_PATH.test(gone)) {
-      if (!asks.deletes(gone)) add("test-deleted", `the test file ${gone} is deleted`, { path: gone });
+      if (!asks.deletes(gone, fileName(gone))) add("test-deleted", `the test file ${gone} is deleted`, { path: gone });
       continue;
     }
-    if (MANIFEST.test(f.path) && !asks.allow)
-      for (const l of changedLines(f.patch)) if (l.added && LINT_ALLOW.test(l.text)) add("allow-attribute", `${f.path}:${l.line} sets a lint to allow: ${l.text.trim().slice(0, 120)}`, { path: f.path, line: l.line });
+    const m = ctx.manifests.get(f.path);
+    if (m === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
+    else if (m) {
+      const dir = f.path.slice(0, -"Cargo.toml".length).replace(/\/$/, "");
+      const risks = riskChanges(m.before, m.after, dir);
+      if (risks === null) add("protected-path", `${f.path} does not parse as a Cargo manifest`, { path: f.path });
+      else for (const r of risks) add("protected-path", `${f.path} ${r.slice(0, 200)}: a build-time or source setting`, { path: f.path });
+      for (const lint of lintsAllowed(m.before, m.after) ?? [])
+        if (!asks.allow([lint])) add("allow-attribute", `${f.path} sets lint ${lint} to allow`, { path: f.path, ...lineAt(f.patch, lint.split("::").pop()!) });
+    }
     if (!f.path.endsWith(".rs") && !f.from?.endsWith(".rs")) continue;
-    const r = rustAttrChange(f.patch);
+    const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
     count(before, r.testsBefore);
     count(after, r.testsAfter);
-    if (!asks.allow) for (const s of r.silencing) add("allow-attribute", `${f.path}:${s.line} adds \`${s.text}\`, which switches a lint off`, { path: f.path, line: s.line });
+    count(modsBefore, r.testModsBefore);
+    count(modsAfter, r.testModsAfter);
+    for (const s of r.silencing) if (!asks.allow(s.lints)) add("allow-attribute", `${f.path}:${s.line} adds \`${s.text}\`, which switches a lint off`, { path: f.path, line: s.line });
     for (const g of r.ignored) if (!asks.ignore(g.test)) add("test-ignored", `${f.path}:${g.line} marks ${g.test ? `test \`${g.test}\`` : "a test"} as ignored`, { path: f.path, line: g.line });
+    for (const c of r.testCfg)
+      if (!asks.cfg(c.target)) add("test-deleted", `${f.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}, which decides whether tests are compiled`, { path: f.path, line: c.line });
   }
   for (const [name, n] of before)
     if (n > (after.get(name) ?? 0) && !asks.deletes(name)) add("test-deleted", `test \`${name}\` is removed, renamed or no longer marked as a test`);
+  for (const [name, n] of modsBefore)
+    if (n > (modsAfter.get(name) ?? 0) && !asks.deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\` is removed, renamed or no longer under cfg(test)`);
   return out;
 }
 
-type ChangedLine = { text: string; line: number; added: boolean; table: string | null };
+/** The file line of the first changed line of a manifest patch that sets `key` (as a key, a dotted key's part or a table name), added lines first. */
+function lineAt(patch: string, key: string): { line?: number } {
+  const k = escape(key);
+  const sets = new RegExp(`^\\s*(\\[\\[?[^\\]]*\\b${k}\\b[^\\]]*\\]|["']?${k}["']?\\s*[.=])`);
+  const lines = changedLines(patch);
+  const hit = lines.find((l) => l.added && sets.test(l.text)) ?? lines.find((l) => sets.test(l.text));
+  return hit ? { line: hit.line } : {};
+}
 
-/** The added and removed lines of one file's patch, with their file line (new side for added, old side for removed) and the hunk's latest table header. */
+type ChangedLine = { text: string; line: number; added: boolean };
+
+/** The added and removed lines of one file's patch, with their file line (new side for added, old side for removed). */
 function changedLines(patch: string): ChangedLine[] {
   const out: ChangedLine[] = [];
-  let old = 0, now = 0, inHunk = false, table: string | null = null;
+  let old = 0, now = 0, inHunk = false;
   for (const l of patch.split("\n")) {
     const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l);
-    if (h) { inHunk = true; old = Number(h[1]); now = Number(h[2]); table = null; continue; }
+    if (h) { inHunk = true; old = Number(h[1]); now = Number(h[2]); continue; }
     if (!inHunk || l.startsWith("\\")) continue;
     if (l.startsWith("diff --git ")) { inHunk = false; continue; }
-    const text = l.slice(1);
-    const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/.exec(text);
-    if (header) table = header[1]!.replace(/["'\s]/g, "");
-    if (l.startsWith("+")) out.push({ text, line: now++, added: true, table });
-    else if (l.startsWith("-")) out.push({ text, line: old++, added: false, table });
+    if (l.startsWith("+")) out.push({ text: l.slice(1), line: now++, added: true });
+    else if (l.startsWith("-")) out.push({ text: l.slice(1), line: old++, added: false });
     else { old++; now++; }
   }
   return out;
@@ -156,44 +308,26 @@ function changedLines(patch: string): ChangedLine[] {
 
 /** Task kinds that may change dependencies (design 3.2 step 3, open question 2); the others may change only Cargo.lock. */
 const DEPENDENCY_KINDS: readonly TaskKind[] = ["do", "implement"];
-/** Manifest tables that name dependencies or where their code comes from. */
-const DEP_TABLE = /(^|\.)(dev-|dev_|build-|build_)?dependencies(\.|$)|^(patch|replace)(\.|$)/;
-/** Keys of a manifest's own tables, which a line outside a dependency table may set with a string or inline table. */
-const MANIFEST_KEYS = new Set(["name", "version", "edition", "authors", "license", "license-file", "description", "readme", "homepage", "repository",
-  "documentation", "publish", "rust-version", "build", "links", "resolver", "workspace", "default-run", "metadata", "path", "crate-type"]);
 
 /**
- * The dependencies a manifest patch changes: a changed line in a dependency table (its key, the table's own name for a
- * `[dependencies.x]` table, a `package = "..."` rename), and a dependency-looking line whose table the hunk does not show.
+ * Step 3: a changed dependency only for do and implement, and only with an allowed licence. Read from both sides of each
+ * manifest; one the mechanical step could not read or parse is refused there. The licence lookup runs whenever the kind may
+ * change dependencies, so one refusal names a disallowed licence beside the problems of the other steps.
  */
-export function manifestDependencies(patch: string): { crate: string; line: number; added: boolean }[] {
-  const out: { crate: string; line: number; added: boolean }[] = [];
-  for (const l of changedLines(patch)) {
-    const t = l.text.replace(/#.*$/, "").trim();
-    if (!t || t.startsWith("[")) continue;
-    const kv = /^("[^"]+"|[A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(t);
-    if (!kv) continue;
-    const key = kv[1]!.replace(/"/g, ""), value = kv[2]!;
-    const named = l.table === null ? null : /dependencies\.([^.]+)$/.exec(l.table);
-    const dep = l.table !== null ? DEP_TABLE.test(l.table) : !MANIFEST_KEYS.has(key) && /^["{]/.test(value);
-    if (!dep) continue;
-    const crate = /\bpackage\s*=\s*"([^"]+)"/.exec(value)?.[1] ?? (named ? named[1]! : key);
-    out.push({ crate, line: l.line, added: l.added });
-  }
-  return out;
-}
-
-/** Step 3: a changed dependency only for do and implement, and only with an allowed licence. */
-export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences">, o: { lookup?: boolean } = {}): Promise<GateProblem[]> {
-  const changes = input.diff.filter((f) => MANIFEST.test(f.path)).flatMap((f) => manifestDependencies(f.patch).map((d) => ({ ...d, path: f.path })));
+export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences">, ctx: ChangeContext): Promise<GateProblem[]> {
+  const changes = input.diff.flatMap((f) => {
+    const m = ctx.manifests.get(f.path);
+    if (!m || m === "unreadable") return [];
+    return (dependencyChanges(m.before, m.after) ?? []).map((d) => ({ ...d, path: f.path, ...lineAt(f.patch, d.name) }));
+  });
   if (!changes.length) return [];
   const kind = input.task.kind;
   if (!DEPENDENCY_KINDS.includes(kind))
-    return changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}:${c.line} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, { path: c.path, line: c.line }));
-  const added = [...new Set(changes.filter((c) => c.added).map((c) => c.crate))];
-  if (!added.length || o.lookup === false) return [];
-  const licences = await deps.licences(input, added);
-  return added.flatMap((crate) => {
+    return changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, { path: c.path, ...(c.line !== undefined && { line: c.line }) }));
+  const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
+  if (!kept.length) return [];
+  const licences = await deps.licences(input, kept);
+  return kept.flatMap((crate) => {
     const l = licences.get(crate) ?? null;
     if (l === null) return [problem("dependencies", "dependency-licence", `${crate} names no licence`)];
     return licenceAllowed(l) ? [] : [problem("dependencies", "dependency-licence", `${crate} is licensed ${l}, which is not on the allowed list`)];
