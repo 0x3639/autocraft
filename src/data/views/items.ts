@@ -58,16 +58,3 @@ export async function loadQuickSearch(db: Db, scope: Pick<Scope, "hidden">, quer
   const have = new Set(byAuthor.map((r) => `${r.repo}#${r.number}`));
   return [...byAuthor, ...hits.filter((r) => !have.has(`${r.repo}#${r.number}`))].slice(0, o.limit);
 }
-
-export type PeekRow = {
-  repo: string; number: number; kind: string; state: string; title: string | null; author: string | null; labels: string | null; created_at: string | null;
-  updated_at: string | null; merged_at: string | null; closed_at: string | null; closing_issues: string | null;
-};
-
-/** The columns of the hover card; null when the item is not in the mirror. */
-export async function loadItemPeek(db: Db, ref: { repo: string; number: number }): Promise<PeekRow | null> {
-  const q = queryDb(db);
-  return (await q.get(q.k.selectFrom("main.items as i")
-    .select(["i.repo", "i.number", "i.kind", "i.state", "i.title", "i.author", "i.labels", "i.created_at", "i.updated_at", "i.merged_at", "i.closed_at", "i.closing_issues"])
-    .where("i.repo", "=", ref.repo).where("i.number", "=", ref.number))) ?? null;
-}

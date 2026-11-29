@@ -2,7 +2,6 @@
 // server has already checked the session, and on POSTs the Origin, the CSRF
 // header and the per-session limits; these handlers check roles and GitHub
 // permissions themselves. Item and comment text is returned as data only.
-import { live } from "./live.ts";
 import * as items from "./items.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../hidden-sql.ts";
@@ -26,12 +25,10 @@ import * as authors from "./authors.ts";
 import * as repoPage from "./repos.ts";
 import * as runners from "./runners.ts";
 import * as modelQueue from "./model-queue.ts";
-import * as insight from "./insight.ts";
 import * as pipeline from "./pipeline.ts";
 import * as outside from "./outside.ts";
 import * as prompts from "./prompts.ts";
 import { health } from "./health.ts";
-import { downloads } from "./downloads.ts";
 import * as sim from "./similar.ts";
 import * as inference from "./inference.ts";
 import { localEmbedder, type Embedder } from "../../embed/model.ts";
@@ -186,8 +183,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
     post("/api/mcp/tokens/revoke", mcp.revoke),
-    // The Items page: three lists of the open items, the Backlog or the closed items, with filters and search.
-    // The Items browser: one page of the items matching a search with qualifiers, presets and quick-filter values.
     // An author's item counts, for their page and the hover card on their name.
     get("/api/authors/:login", authors.stats),
     get("/api/me/settings", userSettings.settings),
@@ -202,8 +197,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/model-queue", modelQueue.get),
     post("/api/model-queue/:id/pick", modelQueue.pick),
     post("/api/model-queue/:id/unpick", modelQueue.unpick),
-    get("/api/items/:repo/:n/peek", items.peek),
-    get("/api/downloads", downloads),
     heavy(get("/api/search", async (db, req) => req.query.get("mode") === "semantic" ? sim.semanticSearch(db, req, vectors) : items.quickSearch(db, req)), (q) => q.get("mode") === "semantic"),
     get("/api/progress", async (db, req) => await progress(db, await hiddenRepos(db, req))),
     get("/api/main-ci", async (db, req) => {
@@ -251,9 +244,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "POST", pattern: "/api/access/sessions/revoke", operator: true, handler: ok(adm.revokeSession) },
     { method: "POST", pattern: "/api/access/tokens/revoke", operator: true, handler: ok(adm.revokeAgentToken) },
     get("/api/audit", adm.auditLog),
-    get("/api/classifiers", insight.classifiersReport),
-    get("/api/classifiers/disagreements", insight.disagreements),
-    get("/api/cost", insight.cost),
     get("/api/pipeline", pipeline.overview),
     get("/api/pipeline/jobs", pipeline.jobs),
     get("/api/pipeline/jobs/:id", pipeline.job),
@@ -268,7 +258,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "PUT", pattern: "/api/pipeline/outside-limits", operator: true, handler: ok(outside.putLimits) },
     { method: "GET", pattern: "/api/pipeline/outside/held", operator: true, handler: ok(outside.held) },
     { method: "POST", pattern: "/api/pipeline/outside/release", operator: true, handler: ok(outside.releaseAll) },
-    { method: "POST", pattern: "/api/items/:repo/:n/release-outside", handler: ok(outside.release) },
     get("/api/prompts", prompts.prompts),
     get("/api/prompts/:id", prompts.prompt),
     get("/api/prompts/:id/history", prompts.history),
@@ -282,9 +271,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/:repo/guidance", prompts.saveGuidance),
     post("/api/repos/:repo/guidance/check", prompts.checkGuidance),
     post("/api/repos/:repo/guidance/rollback", prompts.rollbackGuidance),
-    get("/api/agents", agents.list),
-    get("/api/agents/refusals", agents.refusals),
-    get("/api/agents/:id", agents.detail),
     // A transcript is read from the store and inflated (up to RAW_MAX): each read spends the expensive-GET budget.
     heavy({ method: "GET", pattern: "/api/agents/:id/transcripts/:tid", external: true, handler: ok(agents.transcript) }),
     heavy({ method: "GET", pattern: "/api/agents/:id/transcripts/:tid/download", external: true, handler: agents.transcriptDownload }),
@@ -292,7 +278,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "PUT", pattern: "/api/admin/transcript-store", operator: true, handler: ok(agents.storePut) },
     { method: "DELETE", pattern: "/api/admin/transcript-store", operator: true, handler: ok(agents.storeClear) },
     { method: "POST", pattern: "/api/admin/transcript-store/test", operator: true, external: true, handler: ok(agents.storeTest) },
-    get("/api/rates", agents.rates),
     get("/api/envs", build.envs),
     get("/api/envs/caches", build.caches),
     { method: "POST", pattern: "/api/envs", operator: true, handler: ok(build.postEnv) },
@@ -307,12 +292,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/tasks/:id", build.task),
     { method: "POST", pattern: "/api/tasks/:id/cancel", handler: ok(build.cancel) },
     { method: "GET", pattern: "/api/tasks/:id/artifacts/:name", external: true, handler: build.artifact },
-    { method: "GET", pattern: "/api/implementations/:id/shots/:file", external: true, handler: build.implementationShot },
-    get("/api/build/summary", build.buildSummary),
     get("/api/build/features", build.features),
     { method: "POST", pattern: "/api/build/features", handler: ok(build.postFeature) },
-    scoped(get("/api/live-board", live)),
     get("/api/health", health),
-    heavy(get("/api/similar/:repo/:n", async (db, req) => sim.similar(db, req, vectors))),
   ];
 }

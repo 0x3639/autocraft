@@ -100,10 +100,9 @@ test("viewers get a quiet pull request as its label only, and nobody reads an un
 
 test("a maintainer who cannot see a repo finds its name in no item, queue, job or model call", async () => {
   const boss = await signIn("boss"), maint = await signIn("maint");
-  assert.match(await boss("/api/agents"), /dupes/);
   assert.match(await boss("/api/pipeline/jobs/1"), /vault#7 failed/);
   assert.match(await boss("/api/v2/items/open-app/1"), /vault#7/);
   for (const path of ["/api/v2/items", "/api/v2/home", "/api/v2/queue", "/api/v2/agents", "/api/maintain/repos",
-    "/api/v2/items/open-app/1", "/api/items/open-app/1/peek", "/api/agents", "/api/pipeline", "/api/pipeline/jobs", "/api/pipeline/jobs/1"])
+    "/api/v2/items/open-app/1", "/api/pipeline", "/api/pipeline/jobs", "/api/pipeline/jobs/1"])
     assert.doesNotMatch(await maint(path), /vault/, path);
 });

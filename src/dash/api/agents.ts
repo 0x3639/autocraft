@@ -1,15 +1,13 @@
 // Agent runs and rates over JSON; everyone signed in reads. Refused runs and their counts are for operators and maintainers.
-import type { AgentRunFilter, RefusalWindow } from "../../../web/src/api/types.ts";
-import { getRun, listRuns, rates as ratesOf, refusals as refusalsOf, RunQueryError } from "../../agents/runs.ts";
+import { getRun, RunQueryError } from "../../agents/runs.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { hiddenRepos } from "./visible.ts";
 import { canSeeInternals } from "./staff.ts";
-import { SECURITY_STEP } from "../../security/rules.ts";
 import type { Db } from "../../db/index.ts";
 import type { Res } from "../types.ts";
-import { loadRunTranscripts, loadTranscript, type TranscriptRow } from "../../data/inference/index.ts";
-import { saveStore, storeStatus, summaryOf, testStore, transcriptObject, transcriptsOn, transcriptView } from "../../transcripts/index.ts";
+import { loadTranscript, type TranscriptRow } from "../../data/inference/index.ts";
+import { saveStore, storeStatus, testStore, transcriptObject, transcriptView } from "../../transcripts/index.ts";
 
 const wrap = async <T>(f: () => Promise<T | Promise<T>>): Promise<T> => {
   try {
@@ -19,31 +17,6 @@ const wrap = async <T>(f: () => Promise<T | Promise<T>>): Promise<T> => {
     throw e;
   }
 };
-
-function intParam(req: Req, name: string): number | undefined {
-  const v = req.query.get(name);
-  if (v === null || v === "") return undefined;
-  if (!/^\d{1,6}$/.test(v)) throw new HttpError(400, `${name} must be a whole number`);
-  return Number(v);
-}
-
-export const list = async (db: Db, req: Req) => wrap(async () => {
-  const q = (k: string) => req.query.get(k) || undefined;
-  const f: AgentRunFilter = {
-    state: q("state") as AgentRunFilter["state"], step: q("step"), repo: q("repo"), person: q("person"), runner: q("runner"), cursor: q("cursor"), limit: intParam(req, "limit"),
-    refused: req.query.get("refused") === "1" || undefined, window: q("window") as RefusalWindow | undefined,
-  };
-  return await listRuns(db, f, await hiddenRepos(db, req), canSeeInternals(req), Date.now(), req.user.login);
-});
-
-// The prompt and output texts hold item and comment text verbatim: operators and maintainers only.
-export const detail = async (db: Db, req: Req) => wrap(async () => {
-  if (!/^\d{1,15}$/.test(req.params.id ?? "")) throw new HttpError(400, "not a run id");
-  const staff = canSeeInternals(req);
-  const run = await getRun(db, Number(req.params.id), { hidden: await hiddenRepos(db, req), texts: staff, reader: req.user.login });
-  if (!staff) return run;
-  return { ...run, transcripts: (await loadRunTranscripts(db, run.id)).map(summaryOf), ...(!(await transcriptsOn(db)) && { transcriptsOff: true }) };
-});
 
 /** A transcript the requester may read: operators and maintainers, of a run in a repo they see. Throws HttpError. */
 async function readable(db: Db, req: Req): Promise<TranscriptRow> {
@@ -85,14 +58,3 @@ export const storeClear = async (db: Db, req: Req) => {
   return await storeStatus(db);
 };
 export const storeTest = async (db: Db, req: Req) => await testStore(db, req.json && typeof req.json === "object" && Object.keys(req.json).length ? req.json : null);
-
-export const rates = async (db: Db, req: Req) => wrap(async () => {
-  const r = await ratesOf(db, req.query.get("window") ?? "24h", Date.now(), await hiddenRepos(db, req));
-  return canSeeInternals(req) ? r : { ...r, stages: r.stages.filter((s) => s.step !== SECURITY_STEP) };
-});
-
-// Which runs a safety filter declined, by whom and on what: operators and maintainers only, like the errors themselves.
-export const refusals = async (db: Db, req: Req) => wrap(async () => {
-  if (!canSeeInternals(req)) throw new HttpError(403, "operators and maintainers only");
-  return await refusalsOf(db, req.query.get("window") ?? "7d", await hiddenRepos(db, req));
-});

@@ -13,10 +13,11 @@ import { loadConfig } from "../src/dash/server/config.ts";
 import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { bundleOf, claimCall, enqueueCall, submitCall, type Caller } from "../src/remote/calls.ts";
+import { loadRunTranscripts } from "../src/data/inference/index.ts";
 import { saveStore, transcriptsStored } from "../src/transcripts/index.ts";
 import { prepareTranscript } from "../src/transcripts/prepare.ts";
 import { PROTOCOL_VERSION, ROUTES, type TaskBundle } from "../src/remote/protocol.ts";
-import type { AgentRunDetail, TranscriptView } from "../web/src/api/types.ts";
+import type { TranscriptView } from "../web/src/api/types.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -87,17 +88,16 @@ after(async () => {
 test("a submitted transcript is stored and read back whole by maintainers, never by viewers", async () => {
   assert.equal(readdirSync(store, { recursive: true }).some((f) => String(f).endsWith(".jsonl.gz")), true);
   const bob = await signIn("bob");
-  const run = (await (await bob(`/api/agents/${runId}`)).json()) as AgentRunDetail;
-  assert.equal(run.transcripts?.length, 1);
-  assert.equal(run.transcripts![0]!.toolCount, 1);
-  const view = (await (await bob(`/api/agents/${runId}/transcripts/${run.transcripts![0]!.id}`)).json()) as TranscriptView;
+  const stored = await loadRunTranscripts(db, runId);
+  assert.equal(stored.length, 1);
+  const tid = stored[0]!.id;
+  const view = (await (await bob(`/api/agents/${runId}/transcripts/${tid}`)).json()) as TranscriptView;
   assert.ok(view.entries.some((e) => e.kind === "result" && e.text.includes("the whole file, not just its size")));
   assert.ok(view.entries.some((e) => e.kind === "tool" && e.name === "Read"));
 
   const carol = await signIn("carol");
-  assert.equal(((await (await carol(`/api/agents/${runId}`)).json()) as AgentRunDetail).transcripts, undefined);
-  assert.equal((await carol(`/api/agents/${runId}/transcripts/${run.transcripts![0]!.id}`)).status, 403);
-  assert.equal((await carol(`/api/agents/${runId}/transcripts/${run.transcripts![0]!.id}/download`)).status, 403);
+  assert.equal((await carol(`/api/agents/${runId}/transcripts/${tid}`)).status, 403);
+  assert.equal((await carol(`/api/agents/${runId}/transcripts/${tid}/download`)).status, 403);
 });
 
 test("the claim root goes from string values also where the JSON text escapes it", () => {

@@ -1,12 +1,11 @@
 // The outside-author protections over JSON (src/outside.ts): the three numbers, and the operator's releases.
 import { listHeldAuthors } from "../../data/intake/index.ts";
 import type { HeldAuthor } from "../../../web/src/api/types.ts";
-import { OutsideError, releaseAuthor, releaseOutside, setOutsideLimits } from "../../outside.ts";
+import { OutsideError, releaseAuthor, setOutsideLimits } from "../../outside.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
-import { hiddenRepos, needVisible } from "./visible.ts";
+import { hiddenRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
-import { mayRunRepo } from "../repo-access.ts";
 
 const operator = (req: Req, what: string): void => {
   if (req.user.role !== "operator") throw new HttpError(403, `only operators ${what}`);
@@ -25,17 +24,6 @@ const wrap = async <T>(f: () => Promise<T>): Promise<T> => {
 export async function putLimits(db: Db, req: Req) {
   operator(req, "change the outside-author limits");
   return await wrap(async () => await setOutsideLimits(db, req.user.login, req.json));
-}
-
-/** Exempts one held item; the requester must run the repo. */
-export async function release(db: Db, req: Req) {
-  const repo = req.params.repo!;
-  if (!(await mayRunRepo(req.user, repo))) throw new HttpError(403, "no write access to this repo");
-  const n = Number(req.params.n);
-  if (!Number.isInteger(n)) throw new HttpError(400, "not an item number");
-  await needVisible(db, req, repo);
-  await wrap(async () => await releaseOutside(db, req.user.login, repo, n));
-  return { ok: true };
 }
 
 /** Operator: exempts every item now held for one author. */

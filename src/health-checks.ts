@@ -2,7 +2,7 @@
 // Every check reads rows the runner, the sync and the build workers already write; none starts work or wakes the planner.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/step-title.ts";
-import { itemPath, itemsListPath } from "../web/src/lib/links.ts";
+import { itemPath } from "../web/src/lib/links.ts";
 import { knownOwner } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";
 import { readAppSecrets } from "./github/install-token.ts";
@@ -286,7 +286,7 @@ async function coreCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   const oldest = waits.find((w) => w.kind === "infra" || delayed(waitOf(w), now, null));
   return [{
     id: "core", state: broken.length || stale ? "fail" : "warn", count, of: waits.length, since: oldest?.since ?? sweep?.at ?? null,
-    to: oldest ? itemsListPath([{ repo: oldest.repo, number: oldest.number }]) : "/items",
+    to: oldest ? itemPath(oldest.repo, oldest.number) : "/items",
     text: `Item core: ${parts.join("; ")}`, brief: broken.length || stale ? "The item core is not keeping its items right" : "Some items wait longer than they should",
   }];
 }
