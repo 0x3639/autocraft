@@ -22,7 +22,7 @@ import { coreSimDeps } from "../core-sim.ts";
 import { settle } from "./clock.ts";
 import { classFindings, report, type ClassFinding, type SimReportFull } from "./check.ts";
 import { dayScenario, type DayOptions } from "./generate.ts";
-import { simWorld, type Sim, type SimCore } from "./world.ts";
+import { pairKey, simWorld, type Sim, type SimCore } from "./world.ts";
 
 const MIN = 60_000;
 
@@ -172,13 +172,20 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
   };
 
   // The freshness rule of src/merge/fresh.ts without git: a PR's green CI is stale once a commit the default branch gained
-  // after the CI started touches the PR's units, which each commit does with chance `touch` (a hash, so it replays).
+  // after the CI started touches the PR's units, which each commit does with chance `touch` (a hash, so it replays). The scenario's
+  // own moves always do: the default branch moving in what the PR touches (`touch`), and a partner PR landing, since two PRs that
+  // fail together or touch the same lines share a unit.
   const touch = o.touch ?? 0.15;
   const freshness: FreshnessRead = async (repo, number, head) => {
     const it = world?.state.items.get(itemId({ repo, number }));
     const since = it?.heads.find((h) => h.sha === head)?.at;
     if (!it || !since) return { unknown: "no such head" };
     const from = Date.parse(since);
+    if (it.touchedAt !== null && it.touchedAt > from) return { fresh: false, why: "the default branch moved in the units the PR touches" };
+    const id = itemId(it.key);
+    for (const [other, at] of world!.state.repos.get(repo)?.landed ?? []) {
+      if (at > from && (world!.state.semantic.has(pairKey(id, other)) || world!.state.textual.has(pairKey(id, other)))) return { fresh: false, why: `${other} landed in the units the PR touches` };
+    }
     for (const c of mainLog.get(repo) ?? []) {
       if (c.at <= from) continue;
       const h = createHash("sha1").update(`${c.sha}:${repo}#${number}`).digest().readUInt32BE(0) / 2 ** 32;

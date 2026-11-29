@@ -6,7 +6,7 @@ import { addAudit } from "../control/index.ts";
 import { applyLocal } from "../mirror/index.ts";
 import { addStageEvents } from "../stages/index.ts";
 import { batchViews, headOf, holdsMembers, refOf, short, toBatchView } from "./read.ts";
-import { ACTIVE_BATCH, MAX_BATCH, PUBLISH_FAILED, START_BATCH } from "./types.ts";
+import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_BATCH, PUBLISH_FAILED, START_BATCH } from "./types.ts";
 import type { BatchByTask, BatchLanded, BatchPageView, BatchRun, BatchState, BatchUpdate, BatchView, HeadRef, NewBatch } from "./types.ts";
 
 const sizeOf = (n: number | undefined): number => (n !== undefined && Number.isInteger(n) && n >= 1 && n <= MAX_BATCH ? n : START_BATCH);
@@ -332,4 +332,22 @@ export async function releaseFailedBatch(db: Db, by: string, key: { repo: string
 /** The failed batch holding each head of the PRs. 1 statement. */
 export async function loadFailedBatches(db: Db, refs: { repo: string; number: number }[]): Promise<Map<HeadRef, { id: number; summary: string | null }>> {
   return await failedHolding(db, refs);
+}
+
+/**
+ * The heads of the PRs whose failed batch was set aside (`batch-again`: a CI fix found nothing of the PR's, or a person said to batch
+ * it again) after it failed with them alone; a hold a person made (a closed batch PR, requested changes) is no CI failure. 1 statement.
+ */
+export async function loadReleasedHeads(db: Db, refs: { repo: string; number: number }[]): Promise<Set<HeadRef>> {
+  if (!refs.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("audit").select(["target", "details"]).where("action", "=", "batch-again")
+    .where(kx.inList(db, "target", [...new Set(refs.map((r) => refOf(r.repo, r.number)))])));
+  const out = new Set<HeadRef>();
+  for (const r of rows) {
+    let d: { head?: string; summary?: string | null } | null = null;
+    try { d = JSON.parse(r.details ?? "null"); } catch { d = null; }
+    if (r.target && d?.head && d.summary !== CLOSED_BY_PERSON && d.summary !== BLOCKED_BY_REVIEW) out.add(`${r.target}@${d.head}`);
+  }
+  return out;
 }

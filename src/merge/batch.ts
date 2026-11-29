@@ -111,7 +111,12 @@ export type BatchDeps = {
   /** Replace how the app's bot is read and the app lane's token (tests). */
   bot?: BotDeps;
   writer?: Pick<Writer, "mint" | "appClient">;
+  /** The rule of src/merge/fresh.ts on commits in the cache (default: read from git there; the simulator gives its world's rule). */
+  fresh?: CarFreshness;
 };
+
+/** Whether a car's CI holds on the default branch at `mainTip` (`at`), and once PR head `head` merged into it (`afterMerge`). */
+export type CarFreshness = { at: typeof freshnessAt; afterMerge: typeof freshAfterMerge };
 
 export type BatchParams = {
   repo: string;
@@ -287,7 +292,7 @@ export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (l
           await git.fetchPr(org, repo, pick.number).catch(() => null);
           if (!await git.fetchCommit(org, repo, pick.head)) return held(`${pick.head.slice(0, 7)} could not be fetched to compare it with the batch`);
         }
-        const f = await freshAfterMerge(git, car.commit_sha, pick.head, now);
+        const f = await (d.fresh?.afterMerge ?? freshAfterMerge)(git, car.commit_sha, pick.head, now);
         if (!f.fresh) return held(`this merge would make its CI stale (${f.why})`);
       } catch (e) {
         mainTip = null;
@@ -651,7 +656,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       if (!await git.mergeTree(now, b.commit_sha)) return `${branch} moved to ${short(now)} and conflicts with the batch`;
       if (await belowOf(b)) return null;
       if (await fromFailed(db, b)) return `${MOVED_REBUILT} (${branch} is at ${short(now)}), and its PRs come from a failed batch, so only CI on the new head counts; rebuilt on it`;
-      const f = await freshnessAt(git, b.commit_sha, now);
+      const f = await (d.fresh?.at ?? freshnessAt)(git, b.commit_sha, now);
       return f.fresh ? null : `${MOVED_REBUILT} (${branch} is at ${short(now)}), and ${f.why}; rebuilt on it`;
     } catch (e) {
       log(`  ${b.branch}: could not compare it with ${branch} at ${short(head)}: ${oneLine(String((e as Error).message ?? e), 120)}; waits`);

@@ -578,7 +578,9 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       itemOf(k).touchedAt = clock.ms();
     },
     failsWithMain(k, failing) {
-      itemOf(k).mergeOnly = failing;
+      const it = itemOf(k);
+      it.mergeOnly = failing;
+      it.touchedAt = clock.ms();
     },
     pair(a, b, kind) {
       (kind === "semantic" ? state.semantic : state.textual).add(pairKey(itemId(a), itemId(b)));
