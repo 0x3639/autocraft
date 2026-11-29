@@ -8,7 +8,6 @@ import { resolvePushes } from "../data/control/index.ts";
 import { recordRuns } from "../data/merge/index.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { noteMergeable } from "../merge/mergeable.ts";
-import { settlePushing } from "../prepush/settle.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 
 /** PRs per query: 100 check contexts each keeps a query well under GitHub's node limit. */
@@ -141,7 +140,6 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
   })), at);
   // Under the box identity no event says its permissions changed: a refused approval is tried again once a sync reads other waiting runs.
   await recordRuns(db, rows, at, { recheckDenied: await githubIdentity(db) === "box" });
-  await settlePushing(db, rows, at);
   await resolvePushes(db, rows.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, checks: JSON.stringify(r.checks) })), at);
   await noteMergeable(db, rows, at);
   await emitChecks(db, rows.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks) })));

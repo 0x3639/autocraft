@@ -1,5 +1,5 @@
 // Pure rules of the outside-author budgets; no handle (M15 intake part).
-import { isBotLogin } from "../../review/bots.ts";
+import { isBotLogin } from "../../github/bots.ts";
 import { DAY_MS, HOUR_MS, MAX_LIMIT, authorKey } from "./constants.ts";
 import { OutsideError } from "./types.ts";
 import type { AuthorRef, Candidate, Hold, HoldInfo, HoldInput, HoldResult, OutsideAuthorRow, OutsideLimits } from "./types.ts";

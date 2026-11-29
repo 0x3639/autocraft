@@ -6,7 +6,7 @@ import type { Ref } from "../keys.ts";
 import { loadOverrides, loadOwnLogins } from "../access/index.ts";
 import { addAudit, loadTrip, saveSettings, tripStage } from "../control/index.ts";
 import { loadAuthorHistory, loadAuthorIds } from "../mirror/index.ts";
-import { reviewBots } from "../../review/bots.ts";
+import { reviewBots } from "../../github/bots.ts";
 import { loadCandidates } from "./candidates.ts";
 import { DAY_MS } from "./constants.ts";
 import { KEY_OF, limitsOf, ruleOf } from "./limits.ts";

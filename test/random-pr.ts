@@ -8,7 +8,7 @@ import { ownPushes, neededReview } from "../src/core/evidence.ts";
 import { workflowGate } from "../src/core/may.ts";
 import type { EndedWorkflow, PrFacts, StandingFact } from "../src/core/plan.ts";
 import { FIXUP_MAX_ATTEMPTS, sizeOf } from "../src/core/rules.ts";
-import type { ImplementationState } from "../src/implement/types.ts";
+import type { ImplementationState } from "../src/data/implement/types.ts";
 import type { Blocker, ItemWorkflow } from "../src/workflow/types.ts";
 import { NOW } from "./world.ts";
 

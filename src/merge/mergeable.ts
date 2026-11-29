@@ -2,7 +2,7 @@
 // shows UNKNOWN after READS_BEFORE_REQUEST reads, the PR is read again (GitHub computes the merge state when a PR is requested), at most
 // UNKNOWN_REREADS times. A PR still unknown then is marked stuck for the planner (src/core/decide.ts).
 import type { Querier } from "../mirror.ts";
-import { refreshChecks, type PrChecks } from "../review/checks.ts";
+import { refreshChecks, type PrChecks } from "../github/pr-checks.ts";
 
 import { spawn } from "node:child_process";
 import { slugOf } from "../owners.ts";

@@ -17,7 +17,7 @@ import { currentAttempt, writeStep } from "../src/implement/attempt.ts";
 import { openQuestion } from "../src/implement/questions.ts";
 import { startAttempt } from "../src/data/implement/index.ts";
 import { recordPlan } from "../src/implement/plan.ts";
-import type { PlanReply } from "../src/implement/types.ts";
+import type { PlanReply } from "../src/data/implement/types.ts";
 
 let current: World | undefined;
 /** Closes `w` after the test. */

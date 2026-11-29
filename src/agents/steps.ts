@@ -17,10 +17,10 @@ import { lintEvalReply, parseEvalReply, type EvalFinding, type EvalInput } from 
 import { lintIssueReview, parseIssueReview, type IssueReview, type IssueReviewInput } from "../issuereview/prompt.ts";
 import { commentTexts, parseReply, type Parsed as ConversationReply } from "../conversations/cards.ts";
 import type { ConversationInput } from "../conversations/types.ts";
-import { parseCompareReply, parsePlanReply, parseScreenshotReply, type CompareParsed, type Parsed as PlanReply, type ScreenshotParsed } from "../verify/plan.ts";
-import type { ScreenshotConfigBody } from "../verify/screenshot-config.ts";
-import type { Crate } from "../verify/types.ts";
-import type { ScreenshotCompareInput, ScreenshotPlanInput, VerifyPlanInput } from "../verify/types.ts";
+import { parseCompareReply, parsePlanReply, parseScreenshotReply, type CompareParsed, type Parsed as PlanReply, type ScreenshotParsed } from "../security/plan.ts";
+import type { ScreenshotConfigBody } from "../security/screenshot-config.ts";
+import type { Crate } from "../security/types.ts";
+import type { ScreenshotCompareInput, ScreenshotPlanInput, VerifyPlanInput } from "../security/types.ts";
 import { referenceProblems, statementProblems, type SemanticDeps } from "../reference-lint.ts";
 import { dropTexts } from "../replylint.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";

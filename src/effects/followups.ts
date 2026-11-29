@@ -7,8 +7,8 @@ import { tasksOf } from "../data/task/index.ts";
 import type { Db } from "../db/index.ts";
 import { emit } from "../item/events.ts";
 import { AUTO_RULE, itemId, type ItemKey, type ItemRow } from "../item/contract.ts";
-import { pipelineLogin } from "../review/discussion.ts";
-import { issueBody, issueTitle, refusal } from "../postmerge/template.ts";
+import { pipelineLogin } from "../github/pipeline-account.ts";
+import { issueBody, issueTitle, refusal } from "./followup-template.ts";
 import type { Effect } from "./contract.ts";
 
 /**

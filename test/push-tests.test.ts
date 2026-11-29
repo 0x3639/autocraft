@@ -7,7 +7,7 @@ import { setFeature } from "../src/build/features.ts";
 import { getTask } from "../src/build/tasks.ts";
 import { CLIPPY_ARTIFACT, lintPlan, queueLintFor, readLint } from "../src/prepush/index.ts";
 import { lintVerdict, testCrates } from "../src/prepush/tests.ts";
-import type { CratesFetcher } from "../src/verify/crates.ts";
+import type { CratesFetcher } from "../src/github/crates.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 

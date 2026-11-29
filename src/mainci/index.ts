@@ -2,7 +2,7 @@
 // main_ci keeps one row per head seen, and the dashboard shows the state of each repo and when it turned red.
 // Read-only: nothing is written to GitHub.
 import type { Querier } from "../mirror.ts";
-import { contextState, type CheckState } from "../review/checks.ts";
+import { contextState, type CheckState } from "../github/pr-checks.ts";
 import { trackedNames } from "../repos.ts";
 import { optionalChecks, optionalChecksOf } from "../optional-checks.ts";
 import { loadTrips, resumeTripsIf, tripMergeBreakers } from "../data/control/index.ts";
@@ -19,8 +19,6 @@ import { openDb } from "../db/open.ts";
 import { warmPass } from "../build/warm-queue.ts";
 import { refreshMirrorSources } from "../build/mirror-sources.ts";
 import type { RedMain } from "./no-new.ts";
-import { liftPostmergeTrips } from "../postmerge/breaker.ts";
-import { queueFollowupFixes } from "../postmerge/fix-followups.ts";
 
 /** Branch prefix of the PRs AutoCraft opens to fix a red main. */
 export const MAIN_FIX_BRANCH_PREFIX = "autocraft/main-ci-";
@@ -142,11 +140,6 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
     }));
   }
   await resumeMainCiTrips(db, rows, log);
-  // A pause of a post-merge review lifts once its defects are classed as not pausing, fixed on the default branch or reverted, with any
-  // red-main cause beside it over too; a regression or off-purpose defect's follow-up issue starts its implementation.
-  const passing = new Set(rows.filter((r) => r.state === "green" || r.state === "optional").map((r) => r.repo));
-  await liftPostmergeTrips(db, (repo, e) => mainCiForm(repo).test(e) && passing.has(repo), (line) => log(line));
-  await queueFollowupFixes(db, (line) => log(line));
   if (!only) await saveSyncState(db, { main_ci_polled_at: new Date().toISOString() });
   // A new head, or a new toolchain image of the warm producer, queues the repo's warm build.
   const warm = await warmPass(db);

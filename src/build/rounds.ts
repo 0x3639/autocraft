@@ -6,8 +6,8 @@ import { tasksFor } from "./fix-tasks.ts";
 import { readLint } from "../prepush/index.ts";
 import { loadLogTails } from "../data/build/index.ts";
 import { inRepoScope } from "../runner/scope.ts";
-import { queueWarmBuild } from "../verify/tasks.ts";
-import { outcomeOf } from "../verify/results.ts";
+import { queueWarmBuild } from "./warm-build.ts";
+import { outcomeOf } from "./outcome.ts";
 import { mapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 

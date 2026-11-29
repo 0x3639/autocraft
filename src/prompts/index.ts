@@ -55,7 +55,7 @@ import { PLAN_ACCEPTANCE_MAX, PLAN_BODY_CHARS, PLAN_COMMENT_CHARS, PLAN_COMMENTS
 import { REASON_WORDS as MAINFIX_REASON_WORDS, SAMPLE_MAIN_FIX, type MainFixInput } from "../mainfix/types.ts";
 import { EVAL_FIELDS, EVAL_OUTPUT, EVAL_TEMPLATE, EVAL_VALIDATION, SAMPLE_EVAL, type EvalInput } from "../eval/prompt.ts";
 import { ISSUE_REVIEW_FIELDS, ISSUE_REVIEW_OUTPUT, ISSUE_REVIEW_TEMPLATE, ISSUE_REVIEW_VALIDATION, SAMPLE_ISSUE_REVIEW, type IssueReviewInput } from "../issuereview/prompt.ts";
-import { MAX_COMPARE_WORDS, MAX_CRATES, MAX_FILTERS, MAX_SHOT_REASON_WORDS, MAX_SHOT_STEPS, MAX_SHOTS, MAX_SUMMARY_WORDS, MAX_TEST_LINES, PLAN_BODY_LIMIT, SAMPLE_SCREENSHOT_COMPARE, SAMPLE_SCREENSHOT_PLAN, SAMPLE_VERIFY_PLAN, SAMPLE_VERIFY_SUMMARY, SUMMARY_LOG_BYTES, type ScreenshotCompareInput, type ScreenshotPlanInput, type VerifyPlanInput, type VerifySummaryInput } from "../verify/types.ts";
+import { MAX_COMPARE_WORDS, MAX_CRATES, MAX_FILTERS, MAX_SHOT_REASON_WORDS, MAX_SHOT_STEPS, MAX_SHOTS, MAX_SUMMARY_WORDS, MAX_TEST_LINES, PLAN_BODY_LIMIT, SAMPLE_SCREENSHOT_COMPARE, SAMPLE_SCREENSHOT_PLAN, SAMPLE_VERIFY_PLAN, SAMPLE_VERIFY_SUMMARY, SUMMARY_LOG_BYTES, type ScreenshotCompareInput, type ScreenshotPlanInput, type VerifyPlanInput, type VerifySummaryInput } from "../security/types.ts";
 
 /** Jev calls at once unless the `jev_parallel` setting says otherwise (Jev has no accounts, so no slots limit it). */
 export const JEV_PARALLEL_DEFAULT = 4;

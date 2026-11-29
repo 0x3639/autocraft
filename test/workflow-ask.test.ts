@@ -8,7 +8,7 @@ import { startAttempt } from "../src/data/implement/index.ts";
 import { implementStep } from "../src/core/decide-item.ts";
 import { loadItemFact } from "../src/core/issue-facts.ts";
 import { textHash } from "../src/core/open-prs.ts";
-import type { PrChecks } from "../src/review/checks.ts";
+import type { PrChecks } from "../src/github/pr-checks.ts";
 import { mergeVerdicts } from "../src/core/merge-approval.ts";
 import { noteMergeable, unknownOf } from "../src/merge/mergeable.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";

@@ -14,7 +14,7 @@ import { optionalChecks } from "../optional-checks.ts";
 import { failureIds, failureKey, loadMainFailures, loadOwnIntegration, loadVsMain, loadVsMainAt, saveMainFailures, saveVsMain, type CheckFailures, type VsMainRow } from "../data/merge/index.ts";
 import { loadLatestMainHeads, loadMainCiAt } from "../data/mirror/index.ts";
 import { redMainHeads } from "./index.ts";
-import type { PrChecks } from "../review/checks.ts";
+import type { PrChecks } from "../github/pr-checks.ts";
 import type { KeySource } from "../data/keys.ts";
 import type { Db } from "../db/index.ts";
 import { slugOf } from "../owners.ts";

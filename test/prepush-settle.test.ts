@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { addOwnPush, landOwnPush } from "../src/data/control/index.ts";
 import { takeLeases } from "../src/data/jobs/index.ts";
-import { saveChecks, type PrChecks } from "../src/review/checks.ts";
+import { saveChecks, type PrChecks } from "../src/github/pr-checks.ts";
 import { LANES, planCtx } from "../src/runner/autopilot.ts";
 import { T0, world, type World } from "./world-db.ts";
 

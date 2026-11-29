@@ -8,7 +8,7 @@ import { workflowOf, type WorkflowRow } from "../src/data/workflow/rows.ts";
 import type { Db } from "../src/db/index.ts";
 import * as kx from "../src/db/kx.ts";
 import { queryDb } from "../src/db/query-db.ts";
-import { ENDED_STATES } from "../src/implement/types.ts";
+import { ENDED_STATES } from "../src/data/implement/types.ts";
 import type { ItemWorkflow } from "../src/workflow/types.ts";
 
 const LIVE_STATES = ["running", "waiting", "blocked", "recommending"];

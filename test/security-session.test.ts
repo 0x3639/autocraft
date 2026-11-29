@@ -13,7 +13,7 @@ import { exec } from "../src/fixup/git.ts";
 import { setFixSessions } from "../src/fixsession/switch.ts";
 import { runFix, type FixDeps } from "../src/security/fix.ts";
 import { FIX_RUN_BASE, securityRepo } from "../src/security/rules.ts";
-import { regressionName } from "../src/verify/types.ts";
+import { regressionName } from "../src/security/types.ts";
 import { callId, fixPod } from "./helpers/fix-pod.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";

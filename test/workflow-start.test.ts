@@ -11,7 +11,7 @@ import type { Req } from "../src/dash/types.ts";
 import { preapprovalOf } from "../src/preapproval/index.ts";
 import { insertWorkflow, liveWorkflow, updateWorkflow } from "../src/workflow/store.ts";
 import { noteMergeable, unknownOf } from "../src/merge/mergeable.ts";
-import type { PrChecks } from "../src/review/checks.ts";
+import type { PrChecks } from "../src/github/pr-checks.ts";
 import { T0, T1, type World } from "./world-db.ts";
 import { before, earlier, implementing, legs8, MAINT, mergesAsPerson, press, pushed, review, run, send, settle, unstarted } from "./workflow-start-world.ts";
 

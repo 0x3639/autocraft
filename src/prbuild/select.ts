@@ -4,7 +4,7 @@ import { loadHolds, isOutsideAuthor, loadInsiders } from "../data/intake/index.t
 import { config, readConfig, saveSettings, withConfig } from "../data/control/index.ts";
 import { loadPrBuildStates } from "../data/merge/index.ts";
 import { listItems, loadRepos, openItemKeys } from "../data/mirror/index.ts";
-import { cachedRust, type RustCheck } from "../verify/candidates.ts";
+import { cachedRust, type RustCheck } from "./candidates.ts";
 import type { Db } from "../db/index.ts";
 
 export type PrBuildScope = "outside" | "all";

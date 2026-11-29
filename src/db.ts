@@ -1,4 +1,4 @@
-import { isBotCommand, isBotLogin } from "./review/bots.ts";
+import { isBotCommand, isBotLogin } from "./github/bots.ts";
 import { HOME_OWNER_KEY, loadOwners, type OwnerRow, type OwnerTable } from "./owners.ts";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";

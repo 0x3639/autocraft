@@ -16,8 +16,8 @@ import { claimForWork } from "../github/claim.ts";
 import { pipelineMe } from "../github/pipeline-account.ts";
 import { mergeViaCommand, MERGE_RECORDED_ENV, type Writer } from "../github/write.ts";
 import { Client, type Querier } from "../mirror.ts";
-import { refreshChecks, type PrChecks } from "../review/checks.ts";
-import { liveGateChecked } from "../review/discussion.ts";
+import { refreshChecks, type PrChecks } from "../github/pr-checks.ts";
+import { liveGateChecked } from "./changes-requested.ts";
 import { envVar } from "../env.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { mainsFailuresAt } from "../mainci/no-new.ts";
@@ -314,12 +314,6 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     const gate = await liveGateChecked(db, d.querier, repo, e.number, e.head, log);
     if (gate === null) { await notNow(e, "its reviews could not be read from GitHub; left for the next round"); continue; }
     if (gate.blocked) { await notNow(e, `${gate.blocked}; not merged`); continue; }
-    // Not a refusal: no merges row, so the queue keeps the PR and takes it up again once it is reviewed again.
-    if (gate.moved && source.discussionHolds) {
-      await addAudit(db, [{ login: ACTOR, action: "merge-held-for-discussion", target: refOf(key(e)), details: { run: runId, head: e.head, path: e.path } }]);
-      log(`  ${refOf(key(e))}: new comments or reviews since the final review; not merged, it is reviewed again first`);
-      continue;
-    }
     const ag = await guardRepo(db, repo, "merge", by, undefined, { members: [may] });
     if ("refused" in ag) log(`  ${refOf(key(e))}: not assigned: ${ag.refused}`);
     else await claimForWork(w, ag, d.querier, repo, e.number, "pr", () => pipelineMe(log), { run: runId }, log);

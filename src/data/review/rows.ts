@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
-import { storedDecision, storedDoubts } from "../../review/opus-parse.ts";
+import { storedDecision, storedDoubts } from "./stored.ts";
 import type { HeadKey, HeadRef, HistoryRow, ReviewFinding, ReviewRow, ReviewWorkflow, RefKey, StoredReview, Verdict } from "./types.ts";
 
 export const refKey = (repo: string, number: number): RefKey => `${repo}#${number}`;

@@ -5,7 +5,8 @@
 //
 // A cause is `filing` before the create and `filed` after it. A create that sent nothing puts it back; one whose outcome is
 // unknown stays `filing` until its audit row settles it (settleStuck).
-import { HELD_STUCK_MS } from "../conversations/held.ts";
+/** How long a held filing may sit before it counts as stuck. */
+const HELD_STUCK_MS = 10 * 60_000;
 import type { By } from "../core/gates.ts";
 import { guardRepo, type GuardedRepo } from "../core/guard.ts";
 import { exec as realExec, type Exec } from "../fixup/git.ts";
@@ -17,7 +18,7 @@ import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { REINVESTIGATE_MS } from "./causes.ts";
 import { findingOf, type EvalFinding } from "./prompt.ts";
 import { loadScrubber, scrubFinding, type Scrub } from "./public.ts";
-import { ISSUE_TITLE_MAX } from "../postmerge/template.ts";
+import { ISSUE_TITLE_MAX } from "../effects/followup-template.ts";
 import { EVAL_LABEL, evalComment, evalIssueBody, evalIssueTitle } from "./template.ts";
 
 export const ACTOR = "eval";

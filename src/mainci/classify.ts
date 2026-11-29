@@ -1,6 +1,6 @@
 // State of a default-branch head from its checks, and what a repo's head history says about when it
 // turned red. Pure: no database, no GitHub.
-import type { CheckState } from "../review/checks.ts";
+import type { CheckState } from "../github/pr-checks.ts";
 
 export type MainCiState = "green" | "red" | "optional" | "running" | "none";
 export type MainCheck = { name: string; state: CheckState; url: string | null };

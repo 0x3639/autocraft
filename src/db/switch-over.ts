@@ -33,7 +33,7 @@ import { attemptOf } from "../data/workflow/fragments.ts";
 import { endWorkspace } from "../build/workspaces.ts";
 import { LIMIT_IMPLEMENT, type QuestionOption } from "../implement/questions.ts";
 import { MAX_ATTEMPTS_PER_TEXT, STUCK_CAUSES, STUCK_OPTIONS } from "../implement/stuck.ts";
-import { ENDED_STATES } from "../implement/types.ts";
+import { ENDED_STATES } from "../data/implement/types.ts";
 import { openQuestionOf, viewOf } from "../workflow/question.ts";
 import { WEIGHT_NORMAL, type Parsed, type PlanPart } from "../workflow/types.ts";
 import type { Db, Statement } from "./index.ts";

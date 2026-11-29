@@ -10,7 +10,7 @@ import { fakeTaskRunner, type FakeCall } from "./fake-runner.ts";
 import { runHaiku, runJev, setRunner, type Runner } from "../src/classify/run.ts";
 import { JEV_ARGS, claudeArgs, claudeParts, renderClaude, renderJev, untrustedJson } from "../src/prompts/index.ts";
 import { SAMPLE_ITEMS } from "../src/prompts/samples.ts";
-import { SAMPLE_VERIFY_PLAN } from "../src/verify/types.ts";
+import { SAMPLE_VERIFY_PLAN } from "../src/security/types.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 

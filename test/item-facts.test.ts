@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ciSummary, ownEdges, reachedByOwn, reviewFacts, workflowsSinceSeen } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
-import { storedCheck } from "../src/review/checks.ts";
+import { storedCheck } from "../src/github/pr-checks.ts";
 import type { OwnDiffReader } from "../src/task/review/own-diffs.ts";
 import type { ItemRow, PrFacts } from "../src/item/contract.ts";
 import type { Task } from "../src/task/contract.ts";

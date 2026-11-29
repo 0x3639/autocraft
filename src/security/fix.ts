@@ -25,9 +25,9 @@ import { RESUME_WINDOW_MS, SessionLedger, parseSessions, storeSessions, touchSto
 import { ownerOf } from "../owners.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { checkoutForCommit } from "../sandbox/index.ts";
-import { cachedCrates, ghCrates, type CratesFetcher } from "../verify/crates.ts";
-import { regressionPath } from "../verify/plan.ts";
-import { regressionName, type Crate } from "../verify/types.ts";
+import { cachedCrates, ghCrates, type CratesFetcher } from "../github/crates.ts";
+import { regressionPath } from "./plan.ts";
+import { regressionName, type Crate } from "./types.ts";
 import {
   FIX_RUN_BASE, FIX_ROUNDS, fixBranch, giveaway, parseFixReply, patchGiveaway, quietProblem, securityRepo,
   type SecurityFixCheckInput, type SecurityFixInput,

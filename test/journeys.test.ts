@@ -6,7 +6,7 @@ import { CLI_BY } from "../src/core/gates.ts";
 import { guard, liveOf } from "../src/core/guard.ts";
 import { runFixup } from "../src/fixup/index.ts";
 import { runBatches, runMerge } from "../src/core/merge-legacy.ts";
-import { refreshChecks } from "../src/review/checks.ts";
+import { refreshChecks } from "../src/github/pr-checks.ts";
 import { prepareOpusInput, type OpusDeps } from "../src/review/opus.ts";
 import { runPremerge } from "../src/premerge/review.ts";
 import type { LaneDeps } from "../src/github/user-lane.ts";

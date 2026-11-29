@@ -12,7 +12,7 @@ import { runPrStatus, statusDue } from "../src/prstatus/index.ts";
 import type { Exec } from "../src/fixup/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { recordPlan } from "../src/implement/plan.ts";
-import type { PlanReply } from "../src/implement/types.ts";
+import type { PlanReply } from "../src/data/implement/types.ts";
 import { loadImplementFacts } from "../src/data/implement/index.ts";
 import { openQuestionOf, viewOf } from "../src/workflow/question.ts";
 import { textHash } from "../src/core/open-prs.ts";

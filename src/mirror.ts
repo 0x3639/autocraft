@@ -1,5 +1,5 @@
 // Mirror of every issue and PR of the tracked owners (storytold and any other owner of a tracked repo) into SQLite, via `gh api graphql`.
-import { isCounted } from "./review/discussion.ts";
+import { isCounted } from "./github/counted.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
@@ -1198,13 +1198,6 @@ async function sync(args: string[]): Promise<void> {
       if (pollsMainCi) await chore("main-ci", () => mainCi.run(), stuck);
       // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
       if (chores) await chore("releases", async () => void await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)), stuck);
-      // Implement breakers that failures of AutoCraft's own tripped lift themselves after their backoff.
-      if (chores) {
-        await chore("implement: breaker lift", async () => {
-          const lifted = await (await import("./implement/stuck.ts")).liftOwnTrips(db);
-          if (lifted.length) console.log(`implement: lifted ${lifted.join(", ")}`);
-        }, stuck);
-      }
       // GitHub App installations on accounts that are not allowed owners.
       if (chores) await chore("github app: sweep", async () => void await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db), stuck);
       // Findings whose fix is landing: a merged pull request, or a fix that reached the default branch through an advisory.

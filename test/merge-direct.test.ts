@@ -16,7 +16,7 @@ import type { LaneDeps } from "../src/github/user-lane.ts";
 import type { Querier } from "../src/mirror.ts";
 import { gitWorld, premergeDeps, sh } from "./journeys-world.ts";
 import { runPremerge } from "../src/premerge/review.ts";
-import { refreshChecks } from "../src/review/checks.ts";
+import { refreshChecks } from "../src/github/pr-checks.ts";
 import { HEAD, prFacts } from "./world.ts";
 import { T1, untilQuiet, world, type World } from "./world-db.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";

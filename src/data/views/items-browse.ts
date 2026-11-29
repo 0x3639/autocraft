@@ -10,7 +10,7 @@ import { parseSearch } from "../../db/search.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemOfValue, KINDS, STEPS, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
 import { ownedBy } from "../../owners.ts";
-import { reviewBots } from "../../review/bots.ts";
+import { reviewBots } from "../../github/bots.ts";
 import { hiddenRepos } from "../control/fragments.ts";
 import { heldExpr } from "../intake/fragments.ts";
 import { stuckItem } from "../planner/fragments.ts";

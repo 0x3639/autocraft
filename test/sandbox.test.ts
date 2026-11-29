@@ -10,7 +10,7 @@ import { claudeArgs, claudeParts } from "../src/prompts/index.ts";
 import { SAMPLE_OPUS_PRS } from "../src/prompts/samples.ts";
 import { SAMPLE_FIXUP_CHECK } from "../src/patchcheck/types.ts";
 import { SAMPLE_FIXUP_PRS } from "../src/prompts/samples.ts";
-import { SAMPLE_VERIFY_PLAN } from "../src/verify/types.ts";
+import { SAMPLE_VERIFY_PLAN } from "../src/security/types.ts";
 import { BatchReader, buildCheckout, holdCheckouts, pruneCheckouts, safePath } from "../src/sandbox/checkout.ts";
 import { REPO_PATH, sandboxCommand } from "../src/sandbox/command.ts";
 import type { SessionAsk } from "../src/prepush/resume.ts";

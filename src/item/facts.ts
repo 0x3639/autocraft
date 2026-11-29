@@ -28,7 +28,7 @@ import { layerHealthy } from "../effects/infra.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { knownOwner } from "../owners.ts";
-import type { StoredCheck } from "../review/checks.ts";
+import type { StoredCheck } from "../github/pr-checks.ts";
 
 // ---- seams ------------------------------------------------------------------------------------------------------------------
 
