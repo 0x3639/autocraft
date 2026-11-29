@@ -19,7 +19,15 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
       repo: e.item.repo, number: e.item.number, kind: e.kind, effect_key: e.key, payload: JSON.stringify(e), by_login: e.as,
       state: "pending", tries: 0, next_at: at, created_at: at,
     }).onConflict((oc) => oc.doNothing()).returning("id"));
-    if (res) ids.push(res.id);
+    if (res) {
+      ids.push(res.id);
+      // One status comment per item: an older one still waiting would overwrite this state line with a stale one.
+      if (e.kind === "status-comment") {
+        await q.run(q.k.updateTable("main.effects").set({ state: "done", done_at: at, result: JSON.stringify({ superseded: res.id }) })
+          .where("repo", "=", e.item.repo).where("number", "=", e.item.number).where("kind", "=", "status-comment")
+          .where("state", "=", "pending").where("id", "<", res.id));
+      }
+    }
   }
   return ids;
 }
@@ -30,6 +38,24 @@ export async function dueEffects(db: Db, now: string, limit: number): Promise<Ef
   const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "payload", "state", "tries", "next_at", "created_at", "done_at", "error", "result"])
     .where("state", "=", "pending").where("next_at", "<=", now).orderBy("id").limit(limit));
   return rows.map(rowOf);
+}
+
+/**
+ * Claims a due effect before it is sent: moves its next_at to the end of a lease, only if it is still pending at the next_at the
+ * caller read. False when another worker claimed or settled it first. A row whose worker died is due again when the lease ends.
+ */
+export async function claimEffect(db: Db, id: number, readNextAt: string, leaseUntil: string): Promise<boolean> {
+  const q = queryDb(db);
+  const r = await q.run(q.k.updateTable("main.effects").set({ next_at: leaseUntil }).where("id", "=", id).where("state", "=", "pending").where("next_at", "=", readNextAt));
+  return r.changes > 0;
+}
+
+/** Whether an earlier effect of the same kind on the item is still pending and not due (backing off or leased): this one waits for it. */
+export async function hasEarlierPending(db: Db, row: EffectRow, now: string): Promise<boolean> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.effects").select("id").where("repo", "=", row.effect.item.repo).where("number", "=", row.effect.item.number)
+    .where("kind", "=", row.effect.kind).where("state", "=", "pending").where("id", "<", row.id).where("next_at", ">", now).limit(1));
+  return !!r;
 }
 
 /** Moves a pending effect; false when it was not pending any more (another worker took it). */

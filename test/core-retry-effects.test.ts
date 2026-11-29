@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { connectDb } from "../src/db/open.ts";
 import { retryRule, resetTries } from "../src/task/retry.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
+import { writeSetting } from "../src/data/control/index.ts";
 import type { Effect } from "../src/effects/contract.ts";
 
 const T0 = "2026-01-01T00:00:00.000Z";
@@ -32,6 +33,7 @@ test("a second work failure at a head asks failed-twice; a new head starts over"
 
 test("the outbox sends once per key, retries on the 1, 5, 15 series and then fails for good", async () => {
   const db = await connectDb(":memory:");
+  await writeSetting(db, "core_v2", "1");
   const e: Effect = { item: { repo: "o/r", number: 1 }, as: null, key: "k1", kind: "comment", body: "hi" };
   assert.equal((await enqueue(db, [e, e], T0)).length, 1);
   let calls = 0;
@@ -48,4 +50,26 @@ test("the outbox sends once per key, retries on the 1, 5, 15 series and then fai
   const ok = await enqueue(db, [{ ...e, key: "k2" }], T0);
   assert.equal((await runOutbox(db, T0, { send: async () => ({ ok: true, result: 7 }) })).sent, 1);
   assert.equal(ok.length, 1);
+});
+
+test("overlapping outbox runs send a row once, a thrown error is retried, and an older status line never follows a newer one", async () => {
+  const db = await connectDb(":memory:");
+  await writeSetting(db, "core_v2", "1");
+  const item = { repo: "o/r", number: 2 };
+  await enqueue(db, [{ item, as: null, key: "c1", kind: "comment", body: "hi" }], T0);
+  let sends = 0;
+  const send = async () => { sends++; await new Promise((r) => setTimeout(r, 20)); return { ok: true as const, result: 1 }; };
+  await Promise.all([runOutbox(db, T0, { send }), runOutbox(db, T0, { send })]);
+  assert.equal(sends, 1);
+
+  await enqueue(db, [{ item, as: null, key: "t1", kind: "comment", body: "x" }], T0);
+  const thrown = await runOutbox(db, T0, { send: async () => { throw new Error("502"); } });
+  assert.equal(thrown.retried, 1);
+
+  const line = (n: number): Effect => ({ item, as: null, key: `s${n}`, kind: "status-comment", line: `l${n}`, body: `b${n}` });
+  await enqueue(db, [line(1)], T0);
+  await enqueue(db, [line(2)], T0);
+  const seen: string[] = [];
+  await runOutbox(db, T0, { send: async (_d, row) => (seen.push(row.effect.kind === "status-comment" ? row.effect.line : ""), { ok: true, result: null }) });
+  assert.deepEqual(seen.filter(Boolean), ["l2"]);
 });
