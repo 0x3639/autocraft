@@ -22,7 +22,7 @@ export type CommentRequest = {
 };
 
 /** `ok`: the request ran on the item. `line`: the confirmation, the refusal, or what AutoCraft understood; the same on every surface. */
-export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: boolean; line: string }> {
+export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: boolean; line: string; coreOff?: true }> {
   const res = await request(db, {
     actor: { login: o.login, githubId: o.githubId },
     on: { repo: o.repo, number: o.number },
@@ -35,6 +35,6 @@ export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: bool
   switch (res.kind) {
     case "applied": return { ok: res.items.some((i) => i.ok), line: res.items.map((i) => i.line).join(" ") };
     case "ambiguous": return { ok: false, line: res.line };
-    case "refused": return { ok: false, line: res.line };
+    case "refused": return { ok: false, line: res.line, ...(res.code === "core-off" ? { coreOff: true as const } : {}) };
   }
 }

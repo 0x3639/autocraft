@@ -14,6 +14,7 @@
 import { actorOf, type AccessRow } from "../data/access/index.ts";
 import { requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
+import { setting, SETTINGS } from "../data/control/index.ts";
 import { sendRequest } from "./commands-request.ts";
 import { loadCommandWork, loadNudges, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
 import { guardRepo } from "./guard.ts";
@@ -323,6 +324,8 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   if (line !== null) { await settle(db, d, r, "refused", line, now, { reply, allowed }); return "settled"; }
   try {
     const out = await sendRequest(db, { repo: r.repo, number: r.number, login: r.login, githubId: Number(r.github_id), commentId: Number(r.comment_id), text, names, canWrite: perm === "ok", ...(head ? { head } : {}), now: () => clock().toISOString() });
+    // While core_v2 is off nothing is settled or posted: the command stays queued and runs once the core is on.
+    if (out.coreOff) return "wait";
     await settle(db, d, r, out.ok ? "done" : "refused", out.line, now, { reply, allowed });
   } catch (e) {
     deps.log?.(`github command ${ref}: ${oneLine(String((e as Error)?.message ?? e))}`);
@@ -405,11 +408,14 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
   const { openPrsClosing } = await import("../dash/api/queue-page.ts");
   const d: Drain = { settled: new Map(), closing: openPrsClosing };
   let settled = 0, calls = 0;
+  // Until core_v2 is on, queued commands are neither carried out, expired nor answered: no GitHub call or comment comes from the new code.
+  const coreOn = SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name));
   for (const r0 of rows) {
     if (calls >= (deps.limit ?? 10)) break;
     const now = clock();
     let r = r0;
     if (r.state === "queued") {
+      if (!coreOn) continue;
       if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) await expire(db, d, r, now);
       // No GitHub call while the PR waits for a read since the comment (see waitsForRead); a command that pins no head does not wait.
       else if (pinned(r) && await waitsForRead(db, r, now)) continue;
