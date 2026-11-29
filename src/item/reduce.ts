@@ -9,7 +9,7 @@ import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
-import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
+import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
@@ -66,6 +66,8 @@ export type ReduceDeps = {
   fetchFreshness: typeof fetchFreshness;
   /** A rule-approved PR head's sensitive-content reasons from GitHub into the loader's cache, before the transaction. */
   prefetchSensitive: typeof prefetchSensitive;
+  /** An open PR's failed head logs and unseen workflow diffs from GitHub and git into the loader's caches, before the transaction. */
+  prefetchReads: typeof prefetchReads;
 };
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
@@ -82,7 +84,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
-  releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive,
+  releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive, prefetchReads,
 };
 
 const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
@@ -331,11 +333,12 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
 
 /**
  * A command's intent. The tries window restarts (design 3.5: a new instruction or an answer resets the counts) only when
- * the commands change the work: an answer, a task, or any intent but the weight. A weight or a command that applied nothing
- * keeps it, so the failed tries of the work already running still reach failed-twice.
+ * the commands change the work: an answer, a pushing task, or any intent but the weight. A weight, a read-only task (an
+ * `ask`: a question about the item is no answer to its open question) or a command that applied nothing keeps it, so the
+ * failed tries of the work already running still reach failed-twice and the failed-twice question stays open.
  */
 function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at: string, line: string, answered: boolean): Intent {
-  const changesWork = answered || applied.tasks.length > 0 || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0
+  const changesWork = answered || applied.tasks.some((s) => s.pushes) || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0
     || intentOf(applied.row) !== intentOf(it.row);
   const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
@@ -578,13 +581,20 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
   const tried = db.inTransaction() ? [] : await d.prefetchFreshness(db, item, { mayMerge: event !== null && MAY_MERGE.includes(event.kind) });
   // So does the sensitive-content check of a rule-approved head (GitHub); a step inside a caller's transaction reads it unread.
   if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible" });
+  // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
+  const headRead = await d.prefetchReads(db, item);
   const missed: FreshWant[] = [];
-  const factsDeps = { ...(pins?.size ? { pins } : {}), freshRead: tried, freshMissed: (w: FreshWant) => { missed.push(w); } };
+  const later = new Map<string, () => Promise<unknown>>();
+  const factsDeps = {
+    ...(pins?.size ? { pins } : {}), freshRead: tried, freshMissed: (w: FreshWant) => { missed.push(w); },
+    headRead, readLater: (k: string, read: () => Promise<unknown>) => { if (!later.has(k)) later.set(k, read); },
+  };
   return await db.write(async () => {
-    // After the commit, outside the transaction: an answer the facts missed is read, and once it lands the item is reduced again.
+    // After the commit, outside the transaction: what the facts missed is read, and once it lands the item is reduced again.
     db.afterCommit(async () => {
-      if (!missed.length || !(await d.fetchFreshness(missed, tried))) return;
-      if (again) await step(db, item, at, null, "checks-changed", d, undefined, false);
+      const fresh = missed.length > 0 && (await d.fetchFreshness(missed, tried));
+      for (const read of later.values()) await read().catch(() => undefined);
+      if ((fresh || later.size > 0) && again) await step(db, item, at, null, "checks-changed", d, undefined, false);
     });
     const key = event ? eventKeyOf(event) : null;
     let row = await d.lockItemRow(db, item);

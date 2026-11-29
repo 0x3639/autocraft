@@ -90,13 +90,14 @@ function end(task: Task, r: SessionReport): RunEnd {
     case "needs-decision":
     {
       // The report is the model's JSON: the question's commands must read as commands, so a later yes runs what it says.
+      // Its options are optional: the maintainer answers in words.
       const question = questionOf(r, task.item.repo);
-      if (!question?.options.length) {
+      if (!question) {
         // The model's report goes on the failed end: the run's history and try 2's note show what it asked.
         const raw = r.question as { text?: unknown } | undefined;
         const asked = (typeof raw?.text === "string" && raw.text.trim() ? raw.text : r.summary).replace(/\s+/g, " ").trim().slice(0, ASKED_CHARS);
         return {
-          end: "outcome", outcome: "failed", why: `the session asked for a decision without a readable question and its options; it asked: ${asked}`,
+          end: "outcome", outcome: "failed", why: `the session asked for a decision without a readable question; it asked: ${asked}`,
           result: { ...base, unreadQuestion: r.question ?? null },
         };
       }

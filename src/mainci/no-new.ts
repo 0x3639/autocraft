@@ -101,6 +101,15 @@ const readHeadLive: HeadRead = async (db, repo, head) => {
 };
 export const readHead: HeadRead = readHeadLive;
 
+/**
+ * How noNewFailures reads a PR head's logs inside a transaction. With `missed`, it never reads GitHub there: it takes the
+ * reading `given` holds for the head (read before the transaction, by `headReadKey`), or calls `missed` and answers unknown.
+ * Without it, the logs are read in place.
+ */
+export type HeadReadsInTx = { given?: ReadonlyMap<string, Reading>; missed?: () => void };
+
+export const headReadKey = (repo: string, head: string): string => `${repo}@${head}`;
+
 /** Parsed failures of PR heads already read, by `<repo>@<head>`; a head's logs do not change once its CI is red. Unread ones are not kept. */
 const headReads = new Map<string, HeadFailures>();
 const HEAD_READS_MAX = 500;
@@ -125,12 +134,12 @@ function entriesOf(c: CheckFailures | undefined): FailingTest[] | null {
  * longer serves, one that names nothing or one over the comparison's limit makes it new. `targets` are a red-main PR's target
  * failures (design 4.4): they count as red, never as not new.
  */
-export async function noNewFailures(db: Db, repo: string, at: { head: string; base: string | null }, failingIn: FailingTest[], targets: FailingTest[] | null = null, now: number = Date.now(), read: HeadRead = readHead): Promise<boolean | "unknown"> {
+export async function noNewFailures(db: Db, repo: string, at: { head: string; base: string | null }, failingIn: FailingTest[], targets: FailingTest[] | null = null, now: number = Date.now(), read: HeadRead = readHead, o: HeadReadsInTx = {}): Promise<boolean | "unknown"> {
   if (!failingIn.length) return true;
   const isCheck = (f: FailingTest): boolean => f.id.startsWith("check:") && f.check !== undefined;
   let failing = failingIn;
   if (failingIn.some(isCheck)) {
-    const key = `${repo}@${at.head}`;
+    const key = headReadKey(repo, at.head);
     const remember = (keys: HeadFailures): HeadFailures => {
       if (headReads.size >= HEAD_READS_MAX) headReads.delete(headReads.keys().next().value!);
       headReads.set(key, keys);
@@ -141,7 +150,13 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
     const stored = pr ? null : await loadPrHeadFailures(db, repo, at.head);
     if (!pr && stored?.state === "read") pr = remember(stored.keys);
     if (!pr) {
-      const r = await read(db, repo, at.head);
+      const given = o.missed && db.inTransaction() ? o.given?.get(key) : undefined;
+      if (o.missed && db.inTransaction() && !given) {
+        // GitHub is not read under the transaction's locks: the caller reads the head after its commit.
+        o.missed();
+        return stored?.state === "unread" && now - Date.parse(stored.readAt) >= UNREAD_BOUND_MS ? false : "unknown";
+      }
+      const r = given ?? (await read(db, repo, at.head));
       const stamp = new Date(now).toISOString();
       if (r.kind === "failure") {
         pr = remember(headFailures(r.failure));

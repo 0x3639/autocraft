@@ -25,7 +25,8 @@ import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
-import { noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
+import { headReadKey, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
+import type { Reading } from "../task/ci-logs.ts";
 import { redMainHead, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
@@ -63,6 +64,14 @@ export type FactsDeps = {
   freshMissed?: (want: FreshWant) => void;
   /** The answers the reducer read before this step's transaction (`prefetchFreshness`); only uncached ones are read from here. */
   freshRead?: readonly FreshWant[];
+  /** The PR head logs the reducer read before this step's transaction (`prefetchReads`), by `headReadKey`. */
+  headRead?: ReadonlyMap<string, Reading>;
+  /**
+   * Set by the reducer: inside a transaction the loader reads no GitHub or git (a head's failed logs, the diffs of unseen
+   * commits) it does not hold already. It answers as for a read not yet made and hands the read here, by key, to run after
+   * the commit; the item is then reduced again. Unset, the loader reads in place.
+   */
+  readLater?: (key: string, read: () => Promise<unknown>) => void;
 };
 
 /**
@@ -159,6 +168,38 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   if (!reasons) return;
   if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
   sensitiveCache.set(sensitiveKey(item, head), reasons);
+}
+
+/**
+ * The GitHub and git reads the loader makes for an open PR, before the reducer's transaction, so none runs under its locks:
+ * the failed logs of a red head (the no-new-failures reading) and, while fork runs wait for approval at an accepted head,
+ * whether commits a person has not seen change workflow files. Failures read and diffs land in the loader's caches; every
+ * head reading is returned, by `headReadKey`, for the step's loader (`FactsDeps.headRead`).
+ */
+export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<FactsDeps> } = {}): Promise<Map<string, Reading>> {
+  const out = new Map<string, Reading>();
+  if (db.inTransaction()) return out;
+  const deps: FactsDeps = { ...realDeps(), ...o.deps };
+  const key = keyOf(item);
+  const [rows, prs, approvals, repos] = await db.together(() => Promise.all([
+    loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRunApprovals(db, [item]), loadRepos(db, { names: [item.repo] }),
+  ]));
+  const row = rows.get(key), pr = prs.get(key)?.item, head = pr?.head_oid;
+  if (row?.kind !== "pr" || !pr || !head || pr.state !== "OPEN") return out;
+  const readHead: HeadRead = async (d, repo, h) => {
+    const r = await deps.readHead(d, repo, h);
+    out.set(headReadKey(repo, h), r);
+    return r;
+  };
+  await ciFacts(db, item, head, null, { readHead });
+  if (forkRuns(approvals.get(headOf(item.repo, item.number, head)), head).awaiting) {
+    const [made, tasks, reads] = await db.together(() => Promise.all([loadMadePushes(db, [item]), tasksOf(db, item, { limit: 500 }), loadItemReads(db, [item])]));
+    const edges = ownEdges(made.get(key) ?? [], tasks);
+    if (acceptedBy(edges, row.acceptedHead, head, reads.get(key) ?? null)) {
+      await workflowsSinceSeen(deps.ownDiffs, { row, head, baseRef: pr.base_ref ?? repos.get(item.repo)?.default_branch ?? "", edges, tasks });
+    }
+  }
+  return out;
 }
 
 /**
@@ -447,13 +488,13 @@ function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean
 }
 
 /** The no-new-failures reading of a red head (design 4.3). A red-main PR's targets count as red: a failing target check, or targets not yet read, is no pass. */
-async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null, read: HeadRead): Promise<boolean | "unknown"> {
+async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null, read: HeadRead, inTx: Parameters<typeof noNewFailures>[7] = {}): Promise<boolean | "unknown"> {
   if (redMain) {
     if (!redMain.length) return false;
     const targetChecks = new Set(redMain.flatMap((t) => (t.check ? [t.check] : [])));
     if (failingChecks.some((c) => targetChecks.has(c))) return false;
   }
-  return await noNewFailures(db, repo, { head, base: null }, failing, null, Date.now(), read);
+  return await noNewFailures(db, repo, { head, base: null }, failing, null, Date.now(), read, inTx);
 }
 
 // ---- pure: live tasks ---------------------------------------------------------------------------------------------------------
@@ -761,6 +802,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const tripSet = new Set(trips.keys());
   const health = new Map<InfraLayer, Promise<boolean>>();
   const healthy = (l: InfraLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l, db)).get(l)!;
+  const deferred = deps.readLater !== undefined && db.inTransaction();
 
   for (const { k, question, tasks, effects } of own) {
     const key = keyOf(k), row = rowOf(k);
@@ -825,11 +867,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const accepted = acceptedBy(edges, row.acceptedHead, head, readAt);
     // Check 14 reads it only for fork runs awaiting approval at an accepted head; elsewhere it is not read from git.
     const touchesWorkflows = !accepted || !fork.awaiting ? !accepted && (files.get(key) ?? []).some((f) => f.path.startsWith(".github/"))
-      : await workflowsSinceSeen(deps.ownDiffs, { row, head, baseRef: it.base_ref ?? defaultBranch, edges, tasks });
+      : await workflowsSinceSeen(deps.ownDiffs, { row, head, baseRef: it.base_ref ?? defaultBranch, edges, tasks }, deferred ? (read) => deps.readLater!(`workflows:${keyOf(k)}@${head}`, read) : undefined);
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
-      noNewFailures: sum.state !== "red" ? true : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead),
+      noNewFailures: sum.state !== "red" ? true : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
+        given: deps.headRead,
+        missed: () => deps.readLater!(`logs:${headReadKey(k.repo, head)}`, () => noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead)),
+      } : {}),
       fresh: "unknown",
       forkRunsAwaiting: fork.awaiting,
       forkApprovalRefused: refusedRun ?? fork.denied,
@@ -900,7 +945,7 @@ async function freshAt(db: Db, deps: FactsDeps, k: ItemKey, head: string, branch
  * accepted author commits since (the owner approved fork runs only at the head a person saw). Diffs that cannot be read count
  * as touching.
  */
-export async function workflowsSinceSeen(read: OwnDiffReader, o: { row: ItemRow; head: string; baseRef: string; edges: readonly OwnEdge[]; tasks: readonly Task[] }): Promise<boolean> {
+export async function workflowsSinceSeen(read: OwnDiffReader, o: { row: ItemRow; head: string; baseRef: string; edges: readonly OwnEdge[]; tasks: readonly Task[] }, later?: (read: () => Promise<unknown>) => void): Promise<boolean> {
   const { head, baseRef } = o, k = o.row.item;
   const seen = unseenBase(o.row, head, o.edges, o.tasks);
   if (seen === "none") return false;
@@ -908,6 +953,11 @@ export async function workflowsSinceSeen(read: OwnDiffReader, o: { row: ItemRow;
   const key = `${keyOf(k)}@${seen.base}@${head}`;
   const known = workflowCache.get(key);
   if (known !== undefined) return known;
+  // `later`: not read here (inside a transaction); unread diffs count as touching until the read after the commit lands.
+  if (later) {
+    later(() => workflowsSinceSeen(read, o));
+    return true;
+  }
   const r = await read(k.repo, k.number, baseRef, seen.base, head).catch(() => null);
   if (!r?.ok) return true;
   const changed = workflowDiffChanged(r.before, r.after);

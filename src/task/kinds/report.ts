@@ -41,9 +41,14 @@ export function commandsFrom(v: unknown, repo: string): Command[] | null {
   return out;
 }
 
-/** The report's question, checked: its text, and commands that read as commands. Null when it is missing or unreadable. */
+/**
+ * The report's question, checked: its text, and commands that read as commands. Maintainers answer in words (owner, 11-24),
+ * so options are optional: a question given as plain text is a decision with none. Null when it is missing or unreadable.
+ */
 export function questionOf(r: SessionReport, repo: string): NonNullable<TaskResult["question"]> | null {
-  const q = r.question as Record<string, unknown> | undefined;
+  const raw: unknown = r.question;
+  if (str(raw)) return { kind: "decision", text: raw.trim(), recommendation: [], options: [] };
+  const q = raw as Record<string, unknown> | undefined;
   if (!q || typeof q !== "object" || !str(q.text)) return null;
   const recommendation = commandsFrom(q.recommendation, repo);
   if (recommendation === null) return null;

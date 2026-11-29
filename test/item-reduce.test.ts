@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId } from "../src/item/contract.ts";
 import type { Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Wait } from "../src/item/contract.ts";
-import type { RunEnd, Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
+import type { RunEnd, SessionReport, Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
+import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
@@ -108,6 +109,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     emit: async () => {},
     prefetchFreshness: async () => [],
     prefetchSensitive: async () => {},
+    prefetchReads: async () => new Map(),
     fetchFreshness: async () => false,
   };
   return { s, deps };
@@ -273,6 +275,17 @@ test("two failed tries at one head ask once, and nothing more starts", async () 
     for (const min of [5, 6]) assert.equal((await recheckItem(db, key(1), at(min), "sweep", { deps })).after, "asking");
     assert.equal((await tasksOf(db, key(1))).filter((t) => t.kind === "fix").length, 1, "no new fix task starts");
     assert.equal((await questionsOf(db, key(1))).length, 1, "the question is not withdrawn and asked again");
+
+    // An ask is a question about the item, not an answer: it runs beside the open question, which stays open with its tries.
+    const window = (await loadItemRow(db, key(1)))?.triesSince;
+    const asked = await reduceItem(db, { item: key(1), at: at(7), key: "comment:m2", kind: "command", by: { ...by, at: at(7) }, commands: [{ word: "do", form: "read-only", instructions: "why does the fix keep failing?" }], text: "ask why does the fix keep failing?" }, deps);
+    assert.equal(asked.after, "asking");
+    assert.equal((await loadItemRow(db, key(1)))?.triesSince, window, "the ask keeps the tries window");
+    assert.equal((await openQuestion(db, key(1)))?.id, q.id, "the failed-twice question stays open");
+    assert.equal((await questionsOf(db, key(1))).length, 1);
+    const tasks = await tasksOf(db, key(1));
+    assert.ok(tasks.some((t) => t.kind === "do" && t.scope === "read-only" && t.state === "queued"), "the ask runs");
+    assert.equal(tasks.filter((t) => t.kind === "fix").length, 1, "the failed fix does not start again");
   } finally {
     await db.close();
   }
@@ -300,8 +313,8 @@ test("a weight keeps the tries window, and a task queued before a reset still re
     const window = (await loadItemRow(db, key(1)))?.triesSince;
     await command(2, [{ word: "weight", weight: 6 }], "weight 6");
     assert.equal((await loadItemRow(db, key(1)))?.triesSince, window, "a weight does not reset the tries window");
-    await command(3, [{ ...ask, instructions: "and which one is shorter?" }], "ask");
-    assert.notEqual((await loadItemRow(db, key(1)))?.triesSince, window, "a new do resets it");
+    await command(3, [{ word: "do", form: "push", instructions: "use the shorter one" }], "do use the shorter one");
+    assert.notEqual((await loadItemRow(db, key(1)))?.triesSince, window, "a new do that changes the work resets it");
     const second = (await tasksOf(db, key(1))).find((t) => t.kind === "do" && t.id !== first.id)!;
     assert.equal((await triesAt(db, key(1), "h1", at(3)))[`do:${second.id}`]?.work ?? 0, 0, "the new do starts with no tries");
 
@@ -313,6 +326,19 @@ test("a weight keeps the tries window, and a task queued before a reset still re
   } finally {
     await db.close();
   }
+});
+
+test("a do decision asked in plain text is a question, and structured options are kept", () => {
+  const task = { id: 9, item: key(1), kind: "do", scope: "push", pushes: true, instruction: "ask me which wording", trigger: {}, requestedBy: null, headAtStart: "h1",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null } satisfies Task;
+  const text = "Which wording do you want? Option A: hello, world. Option B: hi, world. Reply with A or B.";
+  const plain = doKind.end(task, { outcome: "needs-decision", summary: "two wordings", question: text as unknown as SessionReport["question"] });
+  assert.ok(plain.end === "outcome" && plain.outcome === "needs-decision", "a plain-text question asks, it does not fail the try");
+  assert.equal(plain.result?.question?.text, text);
+  const options = [{ label: "A", commands: [{ word: "do", form: "push", instructions: "use hello, world" }] }];
+  const structured = doKind.end(task, { outcome: "needs-decision", summary: "two wordings", question: { text, options } as unknown as SessionReport["question"] });
+  assert.ok(structured.end === "outcome" && structured.outcome === "needs-decision");
+  assert.deepEqual(structured.result?.question?.options.map((o) => o.label), ["A"]);
 });
 
 test("a run's end and a review move only what they prove", () => {
