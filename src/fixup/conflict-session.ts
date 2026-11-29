@@ -12,7 +12,8 @@ import type { ConflictTurn } from "../fixsession/messages.ts";
 import { lintParent, prStep, runStep, type StepEnv, type StepOutcome } from "../fixsession/turn.ts";
 import { endSessionWorkspaces, openSession, WorkspaceUnavailable } from "../fixsession/workspace.ts";
 import type { Git } from "./git.ts";
-import { answersFromFile, endNewline, hasMarkers, spliceSections, type BuildScripts, type ConflictFile, type Resolution } from "./patch.ts";
+import { answersFromFile, endNewline, hasMarkers, spliceSections, type ConflictFile, type Resolution } from "./patch.ts";
+import type { BuildScripts } from "../task/protected.ts";
 import type { FixSessionDeps } from "./session.ts";
 
 /** A conflicted file as the merge tree holds it: its sections, its text with LF line ends, its mode and whether it had CRLF ones. */

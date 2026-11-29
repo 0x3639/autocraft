@@ -1,5 +1,6 @@
 // Validation of the fix patches that security fixes return. Pure text checks.
-import { MAX_CHANGED_LINES, editable, extractDiff, validatePatch, type BuildScripts } from "../fixup/patch.ts";
+import { MAX_CHANGED_LINES, editable, extractDiff, validatePatch } from "../fixup/patch.ts";
+import type { BuildScripts } from "../task/protected.ts";
 import { patchFor, patchProblem } from "../verify/plan.ts";
 
 export { editable };

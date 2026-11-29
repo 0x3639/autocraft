@@ -15,7 +15,8 @@ import { DIFF_CAP, FILE_CAP, TOTAL_CAP, defaultDeps, type FixupDeps } from "./in
 import { checkoutDiff } from "./diff-view.ts";
 import { shownSize, viewFile } from "./excerpt.ts";
 import { Git } from "./git.ts";
-import { buildScriptsAt, fixupEditable, validatePatch, type FixupPr } from "./patch.ts";
+import { fixupEditable, validatePatch, type FixupPr } from "./patch.ts";
+import { buildScriptsAt } from "../task/protected.ts";
 import { TERMINAL, loadTaskStates } from "../data/build/index.ts";
 import { loadModelChecksAfter, maxModelCheckId } from "../data/changes/index.ts";
 import { listRuns } from "../data/inference/index.ts";

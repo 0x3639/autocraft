@@ -12,7 +12,7 @@ import { lintParent, prStep, runStep, type StepEnv, type StepOutcome } from "../
 import { endSessionWorkspaces, openSession, WorkspaceUnavailable } from "../fixsession/workspace.ts";
 import type { FixCandidate } from "./candidates.ts";
 import type { Git } from "./git.ts";
-import type { BuildScripts } from "./patch.ts";
+import type { BuildScripts } from "../task/protected.ts";
 
 /** What a fix-up step's session turns run on: the cluster, and for tests the calls, checks and pods. */
 export type FixSessionDeps = Omit<StepEnv, "db" | "log" | "movedStat" | "by">;

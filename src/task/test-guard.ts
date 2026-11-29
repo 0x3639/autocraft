@@ -308,3 +308,106 @@ export function formattingOnly(path: string, before: string, after: string): str
   if (a.length !== b.length || a.some((t, i) => t !== b[i])) return `the formatter changed more than whitespace in ${path}`;
   return null;
 }
+
+/** One line of a hunk side: its text, whether the change made it (added on the new side, removed on the old), its file line. */
+type SideLine = { text: string; changed: boolean; line: number };
+/** An attribute on one side of a hunk: `line` is the file line of its `#`, `fn` the function it sits on when the hunk shows it. */
+type HunkAttr = { name: string; last: string; idents: Set<string>; changed: boolean; line: number; text: string; fn: string | null };
+
+/** The two sides of each hunk of one file's patch (hunk bodies only; file headers are skipped). */
+function hunkSides(patch: string): { old: SideLine[]; now: SideLine[] }[] {
+  const out: { old: SideLine[]; now: SideLine[] }[] = [];
+  let cur: { old: SideLine[]; now: SideLine[] } | null = null, old = 0, now = 0;
+  for (const l of patch.split("\n")) {
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l);
+    if (h) { cur = { old: [], now: [] }; out.push(cur); old = Number(h[1]); now = Number(h[2]); continue; }
+    if (!cur || l.startsWith("\\")) continue;
+    if (l.startsWith("diff --git ")) { cur = null; continue; }
+    const text = l.slice(1);
+    if (l.startsWith("-")) cur.old.push({ text, changed: true, line: old++ });
+    else if (l.startsWith("+")) cur.now.push({ text, changed: true, line: now++ });
+    else { cur.old.push({ text, changed: false, line: old++ }); cur.now.push({ text, changed: false, line: now++ }); }
+  }
+  return out;
+}
+
+/**
+ * The code tokens of a hunk side, each with the index of its side line. A side is a fragment of the file, so it may start inside a
+ * string or comment; then each line is read alone, and an attribute split over lines is not seen there.
+ */
+function sideTokens(lines: SideLine[]): Code {
+  const keep = (t: string) => !t.startsWith("c:") && !t.startsWith("C:");
+  const text = lines.map((l) => l.text).join("\n");
+  const spans = rustTokenSpans(text);
+  if (!spans) return lines.flatMap((l, k) => (rustTokenSpans(l.text) ?? []).filter((x) => keep(x.t)).map((x) => ({ t: x.t, line: k })));
+  const starts = [0];
+  for (const l of lines) starts.push(starts[starts.length - 1]! + l.text.length + 1);
+  let k = 0;
+  return spans.filter((x) => keep(x.t)).map((x) => { while (starts[k + 1]! <= x.at) k++; return { t: x.t, line: k }; });
+}
+
+/** The attributes of a hunk side, an attribute the side cuts off running to the side's end. */
+function sideAttrs(lines: SideLine[]): HunkAttr[] {
+  const code = sideTokens(lines);
+  const out: HunkAttr[] = [];
+  /** The index past the attribute whose `#` is at `i`, or -1 when `i` starts none. */
+  const past = (i: number): number => {
+    const open = code[i + 1]?.t === "p:!" ? i + 2 : i + 1;
+    if (code[i]?.t !== "p:#" || code[open]?.t !== "p:[") return -1;
+    const close = closing(code, open);
+    return close < 0 ? code.length : close + 1;
+  };
+  for (let i = 0; i < code.length; i++) {
+    const end = past(i);
+    if (end < 0) continue;
+    const body = code.slice(code[i + 1]!.t === "p:!" ? i + 3 : i + 2, code[end - 1]!.t === "p:]" ? end - 1 : end);
+    const name = ident(body[0]?.t) ?? "";
+    let last = name;
+    for (let k = 1; body[k]?.t === "p::" && body[k + 1]?.t === "~:"; k += 3) last = ident(body[k + 2]?.t) ?? last;
+    let fn: string | null = null;
+    for (let j = end; j < code.length; j++) {
+      const t = code[j]!.t;
+      const skip = past(j);
+      if (skip >= 0) { j = skip - 1; continue; }
+      if (ident(t) === "fn") { fn = ident(code[j + 1]?.t); break; }
+      if (t === "p:;" || t === "p:{" || t === "p:}") break;
+    }
+    const from = code[i]!.line, to = code[Math.min(end, code.length) - 1]!.line;
+    out.push({
+      name, last, idents: new Set(body.flatMap((x) => ident(x.t) ?? [])), fn,
+      changed: lines.slice(from, to + 1).some((l) => l.changed), line: lines[from]!.line, text: lines[from]!.text.trim().slice(0, 160),
+    });
+  }
+  return out;
+}
+
+/** What a change does to one Rust file's lint and test attributes, read from the patch's own hunks. */
+export type RustAttrChange = {
+  /** Attributes on changed lines that switch a lint off: `allow`, `expect`, or a `cfg_attr` that holds one. */
+  silencing: { line: number; text: string }[];
+  /** `ignore` attributes on changed lines, with the test function they sit on when the hunk shows it. */
+  ignored: { line: number; test: string | null }[];
+  /** The test functions (under an attribute whose last segment is `test`) the hunks show before and after the change. */
+  testsBefore: string[];
+  testsAfter: string[];
+};
+
+const silences = (a: HunkAttr): boolean => a.name === "allow" || a.name === "expect" || (a.name === "cfg_attr" && (a.idents.has("allow") || a.idents.has("expect")));
+
+/**
+ * The lint and test attributes a change to a Rust file adds, and the tests its hunks show on each side. Read on tokens, so a split
+ * or commented attribute counts as written; a test that loses its attribute, or its function, is in `testsBefore` only.
+ */
+export function rustAttrChange(patch: string): RustAttrChange {
+  const out: RustAttrChange = { silencing: [], ignored: [], testsBefore: [], testsAfter: [] };
+  for (const h of hunkSides(patch)) {
+    for (const a of sideAttrs(h.old)) if (a.last === "test" && a.fn) out.testsBefore.push(a.fn);
+    for (const a of sideAttrs(h.now)) {
+      if (a.last === "test" && a.fn) out.testsAfter.push(a.fn);
+      if (!a.changed) continue;
+      if (silences(a)) out.silencing.push({ line: a.line, text: a.text });
+      if (a.name === "ignore") out.ignored.push({ line: a.line, test: a.fn });
+    }
+  }
+  return out;
+}
