@@ -26,7 +26,7 @@ import { connectUrl, loadRunnerRoom } from "../core/runner-room.ts";
 import type { Tier } from "../remote/protocol.ts";
 import type { Db } from "../db/index.ts";
 import type { Exec } from "../fixup/git.ts";
-import { ownedBy, slugOf } from "../owners.ts";
+import { knownOwner, ownedBy, slugOf } from "../owners.ts";
 import { claimLevels } from "../remote/level.ts";
 import { actRefusal } from "../github/identity.ts";
 import { dropFixParts, mirrorBehind } from "../preapproval/index.ts";
@@ -79,7 +79,11 @@ const OPEN_ACTIONS = ["pending", "waiting-token", "waiting-permission"] as const
 export const COMMAND_LIMITS: Record<Surface, number> = { dashboard: 200, agent: 200, discord: 60, github: 30, cli: Number.POSITIVE_INFINITY };
 const HOUR_MS = 3_600_000;
 
-const refText = (repo: string, n: number): string => `${slugOf(repo)}#${n}`;
+/** A ref as a reply shows it: as written when it names an owner, else under the repo's known owner, else bare. */
+const refText = (repo: string, n: number): string => {
+  const owner = repo.includes("/") ? null : knownOwner(repo);
+  return `${owner ? `${owner}/` : ""}${repo}#${n}`;
+};
 
 async function refusalOf(r: access.ActRefusal, actor: Actor, repo: string): Promise<string> {
   const why = r === "no-write" ? await actor.writeError?.(repo).catch(() => null) : null;
