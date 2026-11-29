@@ -259,7 +259,11 @@ export async function loadReplay(source: Db, o: { since: string; until?: string;
     // Each old review stands for the reviews v2 runs from shortly before it (20 minutes, not before the previous old review)
     // until the next: v2 runs its own number of reviews, so a queue in order would pair them with the wrong heads. A carried
     // review is the old record of an earlier review copied to a new head, not a model run.
-    const ran = reviews.filter((r) => r.mode !== "carried");
+    // A held review whose own recommendation (the old core's next question or line within an hour) was to merge found
+    // nothing blocking under the owner's rules of 11-26: its findings are follow-ups. Other holds need a person.
+    const recOf = (at: string): string => events.find((e) => (e.kind === "blocked" || e.kind === "set") && e.at >= at && Date.parse(e.at) - Date.parse(at) <= 3_600_000)?.line ?? "";
+    const mergeRec = (line: string) => /\bmerge\b/i.test(line) && !/(don't|do not|not) merge/i.test(line);
+    const ran = reviews.filter((r) => r.mode !== "carried").map((r) => (r.verdict === "hold" && r.mode !== "delta" && mergeRec(recOf(r.at)) ? { ...r, verdict: "take-fix", fixes: JSON.stringify([{ change: r.reason ?? "Follow-up" }]) } : r));
     if (ran.length) scripted.review = ran.length;
     let prevAt = openAt;
     for (const [n, r] of ran.entries()) {
