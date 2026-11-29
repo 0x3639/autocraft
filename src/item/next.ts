@@ -335,7 +335,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   if (f.pods.misconfigured) return infraWait(f, "workspace", id, f.pods.misconfigured);
   if (!f.pods.workspace) {
     const ref = refs.pool("workspace", f.item.repo);
-    return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace" } };
+    return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}) } };
   }
   if (HARNESS_KINDS.includes(task.kind)) return "harness";
   // runner: a person's task goes to their own runner first (a `do` task only there); any other then to the approver's or
@@ -360,8 +360,8 @@ function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined 
 
 /**
  * What a queued merge waits on until the adapter reports `merge-started`: `direct` → `github` on `item:<repo>#<n>` (what
- * `mergeable`); `batch` → `ci` on `batch:<id>` once the queue placed it (MergeFacts.batch), else on `queue:<repo>`; a car
- * behind another waits `item` on the item ahead (design 4.2). Pure.
+ * `mergeable`); `batch` → `ci` on `batch:<id>` once the queue placed it (MergeFacts.batch: its checks, and its one rerun
+ * once made), else on `queue:<repo>`; a car behind another waits `item` on the item ahead (design 4.2). Pure.
  */
 export function mergeHold(facts: PrFacts, mode: "direct" | "batch"): Wait {
   const f = facts;
@@ -372,7 +372,11 @@ export function mergeHold(facts: PrFacts, mode: "direct" | "batch"): Wait {
     return { kind: "item", ref, since: since(f, "item", ref), detail: { item: f.merge.behind, batch: batch.id, why: "car-ahead" } };
   }
   const ref = batch ? refs.batch(batch.id) : refs.queue(f.item.repo);
-  return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: 0, total: 0, batch: batch?.id } };
+  const ci = batch?.ci;
+  return {
+    kind: "ci", ref, since: since(f, "ci", ref),
+    detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch?.id, ...(batch?.rerun ? { reruns: 1 } : {}) },
+  };
 }
 
 // ---- question causes (6.2) -----------------------------------------------------------------------------------------------
