@@ -1,0 +1,66 @@
+// The agent's side of the core v2 request path (design 7.3): `command` sends the same request() as GitHub, Discord and the
+// dashboard, and `get_item` and `my_items` return the same view() as data. Used only while core_v2 is on; imports nothing from
+// src/workflow.
+import { request } from "../../commands/request.ts";
+import type { Request, RequestResult } from "../../commands/contract.ts";
+import { openQuestionsFor, itemsInStates } from "../../data/item/index.ts";
+import { view, views } from "../../item/view.ts";
+import { itemId, type ItemKey, type View } from "../../item/contract.ts";
+import { loadItems } from "../../data/mirror/index.ts";
+import { loadQuiet } from "../../data/security/index.ts";
+import type { Db } from "../../db/index.ts";
+import { t } from "../../i18n/index.ts";
+import type { User } from "../types.ts";
+
+const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
+
+/** A view as the data an agent reads: the fields every surface shows, with the open question and what a yes runs. */
+export function viewData(v: View): Record<string, unknown> {
+  return {
+    item: refOf(v.item), kind: v.kind, state: v.label, line: v.line, delayed: v.delayed, goal: v.goal, fullReview: v.fullReview, weight: v.weight,
+    people: v.people,
+    question: v.question ? { id: v.question.id, kind: v.question.kind, text: v.question.text, yes: v.question.yesLine, options: v.question.options } : null,
+    parts: v.parts, task: v.task, queue: v.queue, link: v.link ? refOf(v.link) : null,
+    history: v.history.slice(-10),
+  };
+}
+
+/** `get_item`: the view, or null when AutoCraft has no row for the item. A quiet item shows a viewer its state only. */
+export async function getItemV2(db: Db, user: User, item: ItemKey): Promise<{ header: string; data: Record<string, unknown> } | null> {
+  const v = await view(db, item);
+  const ref = refOf(item);
+  if (!v) return null;
+  const staff = user.role === "operator" || user.role === "maintainer";
+  if (!staff && (await loadQuiet(db, [ref])).has(ref)) return { header: `${ref}: ${v.label}`, data: { item: ref, kind: v.kind, state: v.label } };
+  const ask = v.question ? ` ${t("{ref} waits for an answer. Show your user the recommendation; send \"yes\" with command only if they agree, or what they want instead.", { ref })}` : "";
+  return { header: `${ref}: ${v.line}${ask}`, data: viewData(v) };
+}
+
+/** `my_items`: the open questions addressed to the user, and the user's own open items, newest first. */
+export async function myItemsV2(db: Db, user: User): Promise<{ header: string; data: Record<string, unknown> }> {
+  const asked = await openQuestionsFor(db, user.login);
+  const keys = await itemsInStates(db, ["working", "asking", "parked"], { limit: 500 });
+  const [askedViews, openViews] = await Promise.all([views(db, asked.map((q) => ({ repo: q.item.repo, number: q.item.number }))), views(db, keys)]);
+  const login = user.login.toLowerCase();
+  const mine = [...openViews.values()].filter((v) => [v.people.startedBy, v.people.approvedBy, v.people.heldBy].some((p) => p?.toLowerCase() === login));
+  const titles = await loadItems(db, [...askedViews.values(), ...mine].map((v) => v.item), "card");
+  const row = (v: View) => ({ item: refOf(v.item), title: titles.get(itemId(v.item))?.title ?? null, state: v.label, line: v.line, weight: v.weight });
+  const data = { mine: mine.slice(0, 25).map(row), mineTotal: mine.length, askedOfYou: [...askedViews.values()].map(row) };
+  const n = data.askedOfYou.length;
+  return { header: `${n} item${n === 1 ? "" : "s"} waiting for your user's answer; ${data.mine.length} of their ${mine.length} open items.`, data };
+}
+
+/** `command`: the same request() as every other surface. `question`: the id get_item gave with the recommendation your user read. */
+export async function sendCommandV2(db: Db, user: User, o: { item: ItemKey; text: string; question?: number }): Promise<string> {
+  const req: Request = {
+    actor: { login: user.login, githubId: null },
+    on: o.item,
+    items: [],
+    text: o.text,
+    via: "agent",
+    ...(o.question !== undefined ? { questionId: o.question } : {}),
+  };
+  const result: RequestResult = await request(db, req, { canWrite: (repo) => user.canWrite(repo) });
+  if (result.kind !== "applied") return result.line;
+  return result.items.map((r) => (r.ok && r.view.line && !r.line.includes(r.view.line) ? `${r.line}\n${r.view.line}` : r.line)).join("\n");
+}

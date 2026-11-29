@@ -38,6 +38,8 @@ import { loadLegPass, loadPrWorkflows } from "../../data/workflow/index.ts";
 import { loadQuiet } from "../../data/security/index.ts";
 import { onRepos } from "../../data/control/index.ts";
 import { runControl } from "../../workflow/apply.ts";
+import { setting, SETTINGS } from "../../data/control/index.ts";
+import { getItemV2, myItemsV2, sendCommandV2 } from "./v2.ts";
 import { loadUserRuns } from "../../data/inference/index.ts";
 import { loadHeldFixups } from "../../data/views/held-fixups.ts";
 import { queuedOfItems } from "../../runner/why-queued.ts";
@@ -221,7 +223,7 @@ export const WORKFLOW_COMMAND_TOOLS = [
       properties: {
         item: { type: "string", description: ITEM_HELP },
         text: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "The command in words, e.g. \"fix-up and merge\", \"urgent\", \"yes\", \"drop 2\". Send only what your user chose." },
-        asked: { type: "string", maxLength: 40, description: "With an answer to a recommendation: the workflow.open.asked that came with the recommendation your user read. An answer to one that was replaced since runs nothing." },
+        asked: { type: "string", maxLength: 40, description: "With an answer to a recommendation: the question id (or, on the old core, the workflow.open.asked) that came with the recommendation your user read. An answer to one that was replaced since runs nothing." },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -418,10 +420,17 @@ async function needWorkflowItem(env: McpEnv, r: { repo: string }): Promise<User>
   return user;
 }
 
+const coreV2 = async (env: McpEnv): Promise<boolean> => SETTINGS.coreV2.read(await setting(env.db, SETTINGS.coreV2.name));
+
 async function getWorkflowItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const r = itemArg(args(raw, { item: "item" }, ["item"]).item);
   const ref = refText(r);
   const { role } = await needWorkflowItem(env, r);
+  if (await coreV2(env)) {
+    const got = await getItemV2(env.db, await env.user(false), r);
+    if (!got) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref }));
+    return show(got.header, "item", { ...got.data, link: link(env, itemPath(r.repo, r.number)) });
+  }
   const [found, quiet, works, said] = await env.db.together(() => Promise.all([loadItems(env.db, [r], "card"), loadQuiet(env.db, [ref]), loadPrWorkflows(env.db, [r]), eventsOf(env.db, r.repo, r.number)]));
   // A PR that its issue's live workflow works on shows that one: commands on the PR act on it.
   const wf = works.get(ref) ?? null;
@@ -459,6 +468,10 @@ async function getWorkflowItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
 async function myItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   args(raw, {});
   const user = await env.user(false);
+  if (await coreV2(env)) {
+    const mine = await myItemsV2(env.db, user);
+    return show(mine.header, "my items", mine.data);
+  }
   const req = reqOf(user);
   const [h, askedOfMe] = await Promise.all([home(env.db, req), askedRows(env.db, req)]);
   // Home's rows (GET /api/maintain/home), with the fields an agent uses.
@@ -489,10 +502,16 @@ async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
   const a = args(raw, { item: "item", text: "text", asked: "text" }, ["item", "text"]);
-  if (a.asked !== undefined && Number.isNaN(Date.parse(a.asked as string))) throw new BadArgs(`"asked" must be the time get_item gave`);
+  if (a.asked !== undefined && !/^\d{1,12}$/.test(a.asked as string) && Number.isNaN(Date.parse(a.asked as string))) throw new BadArgs(`"asked" must be what get_item gave`);
   const r = itemArg(a.item);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);
+  if (await coreV2(env)) {
+    const q = a.asked === undefined ? undefined : Number(a.asked);
+    if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
+    const text = await sendCommandV2(env.db, user, { item: r, text: a.text as string, ...(q !== undefined ? { question: q } : {}) });
+    return { text: /has no write access to/.test(text) ? text + PERMISSION_HINT : text };
+  }
   const req = reqOf(user);
   const repos = new Set(await allVisibleRepos(env.db, req));
   const parsed = parse(a.text as string, { repo: r.repo });

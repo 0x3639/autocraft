@@ -50,6 +50,7 @@ import { CREATE_PUBLIC_THREADS, READ_MESSAGE_HISTORY, SEND_MESSAGES_IN_THREADS, 
 import type { DiscordRest } from "./rest.ts";
 import { follow, followOf, replyTarget, threadTarget, type Follow, type FollowTarget } from "./threads.ts";
 import { WindowLimits } from "./window-limit.ts";
+import { coreV2On, discordRequest, publicShown, type Shown } from "./request-v2.ts";
 
 /** The least time between two refusal replies to one sender. */
 export const REFUSAL_GAP_MS = 10 * 60_000;
@@ -208,6 +209,7 @@ export class AtCommands {
     const login = await loginOf(db, keys, userId);
     if (!login) return await this.#refuse(m, t("Link your Discord account with /autocraft account action:link to send commands. Nothing ran."));
     if (!await mayCommand(db, keys, userId, login)) return await this.#refuse(m, t("Commands need an AutoCraft login with write access. Nothing ran."));
+    if (await coreV2On(db)) return await this.#runV2(m, said, here, replied, login);
     const settled = await settle(db, keys, said, { channelId: m.channel_id, replied, thread: here, userId, login, nowMs: (this.#d.now ?? Date.now)() });
     if (settled.kind === "ask") {
       await this.#d.rest.createMessage(m.channel_id, { content: settled.line, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
@@ -237,6 +239,23 @@ export class AtCommands {
     if (result.items.some((o) => o.outcome === "run")) this.#d.followed?.();
   }
 
+  /**
+   * The core v2 path: the same request() as every surface. Its confirmation and state lines are posted as the old path's are (a
+   * thread that follows what ran, or a reply). A question (`ask`) is answered by a reply to its message, so it starts no thread.
+   */
+  async #runV2(m: AtMessage, said: DoText, here: Follow | null, replied: readonly ItemRef[], login: string): Promise<void> {
+    const { db } = this.#d;
+    const items = said.named.length ? [] : replied.length ? replied : said.context;
+    const shown = await discordRequest(db, { login, text: said.written, items, messageId: m.id, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) });
+    if (shown.readOnly) {
+      const content = (await publicShown(db, shown)).join("\n").slice(0, 1990) || t("Nothing ran.");
+      await this.#d.rest.createMessage(m.channel_id, { content, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
+      return;
+    }
+    await this.#answer(m, said, shown, here, login);
+    if (shown.items.some((o) => o.outcome === "run")) this.#d.followed?.();
+  }
+
   /** One short public reply per sender within REFUSAL_GAP_MS; later ones are dropped. */
   async #refuse(m: AtMessage, line: string): Promise<void> {
     const now = (this.#d.now ?? Date.now)();
@@ -244,9 +263,9 @@ export class AtCommands {
     await this.#d.rest.createMessage(m.channel_id, { content: line, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
   }
 
-  async #answer(m: AtMessage, d: DoText, result: CommandResult, here: Follow | null, login: string): Promise<void> {
+  async #answer(m: AtMessage, d: DoText, result: CommandResult | Shown, here: Follow | null, login: string): Promise<void> {
     const { db, keys, rest } = this.#d;
-    const content = (await publicLines(db, result)).join("\n").slice(0, 1990) || t("Nothing ran.");
+    const content = (await ("v2" in result ? publicShown(db, result) : publicLines(db, result))).join("\n").slice(0, 1990) || t("Nothing ran.");
     const ran = result.items.filter((o) => o.outcome === "run").map((o) => ({ repo: o.repo, number: o.number }));
     const command = commandLabel(d.parsed);
     const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);
