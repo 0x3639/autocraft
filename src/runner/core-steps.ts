@@ -8,6 +8,7 @@ import { effectWritersInstalled, installEffectWriters, runOutbox, sendEffect, ty
 import { coreWriters } from "../effects/writers.ts";
 import { mergeAdapter, queueOf, type MergeAdapter, type MergeEvent, type MergeJob, type MergePass } from "../merge/adapter.ts";
 import { queueStatusEffects } from "../prstatus/write.ts";
+import { reposChangedSince } from "../data/item/index.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
@@ -294,8 +295,16 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
   };
+  // The status comments of the repos whose items changed since the last pass (all of them on the first pass after a start).
+  // A caller that brings its own sender (the simulator, tests) gets no comments.
+  let queued = 0;
+  if (!deps?.send) {
+    const since = statusMark.get(db) ?? null;
+    statusMark.set(db, now);
+    for (const repo of await reposChangedSince(db, since)) queued += await queueStatusEffects(db, repo, now);
+  }
   const sent = await runOutbox(db, now, { send: wrapped });
-  let did = sent.sent + sent.failed + sent.retried;
+  let did = queued + sent.sent + sent.failed + sent.retried;
   const merge = deps?.merge ?? mergeAdapter;
   const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
   let applied = 0;
@@ -313,6 +322,9 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   for (const repo of touchedRepos) await queueStatusEffects(db, repo, clock()).catch((e) => log(`status comments of ${repo}: ${e instanceof Error ? e.message : String(e)}`));
   return { did: did + applied };
 }
+
+/** When each database's status-comment pass last ran. */
+const statusMark = new WeakMap<object, string>();
 
 /** The repos a merge pass is due for: those `woken`, and those with a queue or an active batch. */
 async function queueRepos(db: Db, woken: ReadonlySet<string>): Promise<string[]> {

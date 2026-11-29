@@ -105,6 +105,12 @@ export function installEffectWriters(w: EffectWriters, l: EffectLookups = {}): v
   installed = true;
 }
 
+/** Adds writers to the installed ones (a kind installed twice keeps the later one). */
+export function addEffectWriters(w: EffectWriters): void {
+  writers = { ...writers, ...w };
+  installed = true;
+}
+
 /** The hidden marker a writer puts in the text it posts (comment, issue, PR) so a resend finds it first. */
 export function effectMarker(row: EffectRow): string {
   return `<!-- autocraft-effect:${row.effect.key ?? `id-${row.id}`} -->`;

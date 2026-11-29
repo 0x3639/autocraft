@@ -198,6 +198,14 @@ export async function itemsInStates(db: Db, states: readonly State[], o?: { repo
   return (await q.all(sel)).map((r) => ({ repo: r.repo, number: Number(r.number) }));
 }
 
+/** The repos with an item whose row changed at or after `since` (all repos with items when null). */
+export async function reposChangedSince(db: Db, since: string | null): Promise<string[]> {
+  const q = queryDb(db);
+  let sel = q.k.selectFrom("item_state").select("repo").distinct();
+  if (since !== null) sel = sel.where("updated_at", ">=", since);
+  return (await q.all(sel.orderBy("repo"))).map((r) => r.repo);
+}
+
 /**
  * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, and infra waits at each
  * INFRA_RECHECK_MS mark after their `wait_since`. `after` is the previous call's `now`; without it only `until` waits due by

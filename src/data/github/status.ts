@@ -19,6 +19,12 @@ export async function loadStatusComments(db: Db, repos: readonly string[]): Prom
     .orderBy("c.repo").orderBy("c.number")) as StatusRow[];
 }
 
+/** Every row of the repo, final ones included (a final row is never written again). */
+export async function loadStatusRows(db: Db, repo: string): Promise<StatusRow[]> {
+  const q = queryDb(db);
+  return await q.all(q.k.selectFrom("main.pr_status_comments as c").select(kx.cols(T, "c")).where("c.repo", "=", repo).orderBy("c.number")) as StatusRow[];
+}
+
 /** Batched upsert of whole rows, one per item (the last given wins). */
 export async function saveStatusComments(db: Db, rows: StatusRow[]): Promise<void> {
   const unique = [...new Map(rows.map((r) => [`${r.repo}#${r.number}`, r])).values()];

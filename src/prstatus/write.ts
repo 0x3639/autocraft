@@ -4,16 +4,16 @@
 // GitHub is not posted again (`final`).
 import type { Db } from "../db/index.ts";
 import { guardRepo } from "../github/guard.ts";
-import { loadStatusComments, saveStatusComments, type StatusRow } from "../data/github/index.ts";
+import { loadStatusRows, saveStatusComments, type StatusRow } from "../data/github/index.ts";
 import { itemsInStates } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
-import { exec as realExec, type Exec } from "../github/git.ts";
+import { exec as realExec, type Exec } from "../github/exec.ts";
 import { appSlug } from "../github/identity.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { ghComment, ghEditComment, type Writer } from "../github/write.ts";
 import { envVar } from "../env.ts";
-import { itemId, type ItemKey } from "../item/contract.ts";
+import { itemId, type ItemKey, type View } from "../item/contract.ts";
 import { view } from "../item/view.ts";
 import { statusText } from "./status.ts";
 
@@ -31,7 +31,10 @@ const hash = (s: string): string => {
 /** What the comment shows now for an item, from its view; null when the item has no row. */
 export async function statusFor(db: Db, item: ItemKey, now?: string): Promise<ReturnType<typeof statusText> | null> {
   const v = await view(db, item, now ? { now } : {});
-  if (!v) return null;
+  return v ? await statusOf(db, v, now) : null;
+}
+
+async function statusOf(db: Db, v: View, _now?: string): Promise<ReturnType<typeof statusText>> {
   const slug = shownMention(appSlug(), await mentionName(db));
   return statusText(v, { slug, base: envVar("BASE_URL")?.replace(/\/+$/, "") || null });
 }
@@ -41,16 +44,17 @@ export async function statusFor(db: Db, item: ItemKey, now?: string): Promise<Re
  * one. The key holds the line's hash, so a pass that runs twice queues it once. Returns how many were queued.
  */
 export async function queueStatusEffects(db: Db, repo: string, at: string): Promise<number> {
-  const items = await itemsInStates(db, ["idle", "working", "waiting", "asking", "parked", "merged", "closed"], { repo });
-  const posted = new Map((await loadStatusComments(db, [repo])).map((r) => [r.number, r]));
+  const posted = new Map((await loadStatusRows(db, repo)).map((r) => [r.number, r]));
+  // A merged or closed item whose comment is final is never scanned again.
+  const items = (await itemsInStates(db, ["idle", "working", "waiting", "asking", "parked", "merged", "closed"], { repo })).filter((i) => !posted.get(i.number)?.final);
   const effects: Effect[] = [];
   for (const item of items) {
     const v = await view(db, item, { now: at });
     // Started: a person (or the automatic rule) gave it a goal, or it ended with a comment already on it.
     if (!v || (v.state === "idle" && v.goal === null && !posted.has(item.number))) continue;
-    const s = await statusFor(db, item, at);
+    const s = await statusOf(db, v, at);
     const prev = posted.get(item.number);
-    if (!s || prev?.line === s.line) continue;
+    if (prev?.line === s.line) continue;
     effects.push({ item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body });
   }
   return effects.length ? (await enqueue(db, effects, at)).length : 0;
@@ -59,7 +63,7 @@ export async function queueStatusEffects(db: Db, repo: string, at: string): Prom
 /** The sender of the `status-comment` effect (install it with installEffectWriters). */
 export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; runId?: string } = {}): Promise<{ commentId: string | null }> {
   const { repo, number } = e.item;
-  const prev = (await loadStatusComments(db, [repo])).find((r) => r.number === number) ?? null;
+  const prev = (await loadStatusRows(db, repo)).find((r) => r.number === number) ?? null;
   const at = (o.now?.() ?? new Date()).toISOString();
   const v = await view(db, e.item);
   // An item a person started or approved needs no repo switch for its comment: their start is its approval.

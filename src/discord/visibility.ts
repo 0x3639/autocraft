@@ -3,7 +3,7 @@
 import { loadQuiet } from "../data/security/index.ts";
 import type { Db } from "../db/index.ts";
 import { publicRepoNames } from "../public/status.ts";
-import type { ItemRef } from "../workflow/types.ts";
+import type { ItemRef } from "../commands/parsed.ts";
 
 /** `full`: results may be posted as they are on GitHub; `status`: only status lines and links. */
 export type DiscordDetail = "full" | "status";
