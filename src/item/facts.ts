@@ -849,7 +849,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const r = row.mergeRefused && row.mergeRefused.head === head && !(row.mergeRefused.missingToken && tokenOk) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
     const merge: MergeFacts = {
-      batch: membership ? { id: membership.batchId, ref: membership.branch } : null,
+      batch: membership ? { id: membership.batchId, ref: membership.branch, ...(Number(batchRows.get(membership.batchId)?.ci_reruns ?? 0) > 0 ? { rerun: true } : {}) } : null,
       behind: car?.pr_number != null ? { repo: k.repo, number: car.pr_number } : null,
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
