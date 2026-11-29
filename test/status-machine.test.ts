@@ -8,7 +8,7 @@ import { decideItem } from "../src/core/decide-item.ts";
 import { decidePr } from "../src/core/decide.ts";
 import { planRows } from "../src/core/plan-cache.ts";
 import type { PlanSet } from "../src/core/plan-set.ts";
-import { deriveAll, gateKey, isBackground, STEP_OF, type Executors, type JobRef, type PrevRow, type StateInput, type StatusRow, type WorkflowView } from "../src/core/status/derive.ts";
+import { delayed, deriveAll, gateKey, isBackground, STEP_OF, TAKERS, type Executors, type JobRef, type PrevRow, type StateInput, type StatusRow, type WorkflowView } from "../src/core/status/derive.ts";
 import { byItem } from "../src/core/status/pass.ts";
 import { allowedMove, deadlineTarget, isParked, isTerminal, LABELS, labelOf, NO_HOLDER_MS, ONS, STATE_KINDS, STATES, EXTERNAL_KINDS, type DeadlineCtx } from "../src/core/status/states.ts";
 import { diffItemStatus } from "../src/data/planner/status.ts";
@@ -148,6 +148,12 @@ test("the cases the review reproduced derive to the state that says what moves t
   assert.deepEqual([jRow.on, jRow.holder, jRow.flags], ["timer", `until:${at(NOW + 3600_000)}`, null]);
   const m = one({ ...base, planState: "review-stale", wait: "next review after 14:00", waitKind: "system", waitCode: "review-hold", waitUntil: NOW + 7200_000 });
   assert.deepEqual([m.state, m.on], ["queued", "timer"]);
+
+  // N: started work whose queued job no Task Runner may take waits for the takers, with the reason, and reads Delayed past its limit.
+  const noTaker = new Map([["r#1", [{ kind: "review", why: "capacity" as const, refusal: null, blocked: "no Task Runner takes r" }]]]);
+  const n = one({ ...review, workflow: wf({ approvedBy: "mira", approved: true }) }, ex([job({ requestedAt: at(NOW - 3600_000) })], { lanes: noTaker }));
+  assert.deepEqual([n.label, n.on, n.holder?.startsWith(TAKERS), n.detail?.includes("no Task Runner takes r")], ["Working", "capacity", true, true]);
+  assert.ok(delayed(n, NOW), "started work no runner may take is late after its capacity limit");
 
   // K: a held PR still in a building batch is carried by the batch.
   assert.deepEqual([one({ ...base, ended: "stopped", train: true }).executor], ["car"]);

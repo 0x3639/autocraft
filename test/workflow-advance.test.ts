@@ -455,7 +455,7 @@ test("an approved merge goes on past an unsure pre-merge review with no defect; 
       // Waiting in ci for a pre-merge check no Task Runner can take: the state line says so.
       for (let i = 0; i < 2; i++) await advancePreapprovals(db);
       assert.equal(await legState(w), "ci");
-      assert.equal(await legWait(db, (await liveWorkflow(db, "app", 1))!), "Waiting for the pre-merge check: no Task Runner can take it");
+      assert.equal(await legWait(db, (await liveWorkflow(db, "app", 1))!), "No Task Runner may take this: mira has no Task Runner; no Task Runner that opted in to app is ready");
       // The approver's runner takes it: the state line names it while it cannot claim, and goes back to the steps once it can.
       const token = (await createToken(db, MAINT, "runner", { kind: "runner" })).row.id;
       // Read past the window the runner snapshot is kept for, so the new credential shows.
@@ -465,7 +465,7 @@ test("an approved merge goes on past an unsure pre-merge review with no defect; 
       await report("quota-held");
       assert.equal(await line(), "Waiting for mira's Task Runner (usage limit)");
       await report("ready");
-      assert.equal(await line(), null);
+      assert.match((await line())!, /^Queued: /, "it can claim: the step waits to start, and no job of it runs yet");
     }
     await w.premerge(1, kind, false);
     if (kind === "defect") await w.premergeRoundsSpent(1);

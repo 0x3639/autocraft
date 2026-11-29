@@ -3057,6 +3057,8 @@ export interface BrowseRow {
   step: { name: StepValue; state: BrowseStepState } | null;
   /** The open question of its workflow is addressed to the reader. */
   asksYou: boolean;
+  /** Work the reader started or approved waits because no Task Runner may take it: theirs is not ready and none that opted in to the repo is. */
+  waitsForRunner: boolean;
   approved: boolean;
   duplicate: boolean;
   createdAt: string;

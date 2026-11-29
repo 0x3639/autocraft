@@ -210,7 +210,7 @@ function factsOf(r: BrowseRow, compact = false) {
   const word = AUTOCRAFT_WORD[r.autocraft];
   const size = r.size ? t("Size {s}", { s: r.size }) : "";
   return {
-    asks: r.asksYou && <Badge tone="accent">{t("Asks you")}</Badge>,
+    asks: r.asksYou ? <Badge tone="accent">{t("Asks you")}</Badge> : r.waitsForRunner && <Badge tone="warn">{t("No Task Runner")}</Badge>,
     // A workflow that waits for its author's push says so, whatever step it stands at.
     state: (short: boolean) => r.step && r.autocraft !== "author" ? <StepBadge r={r} step={r.step} short={short} className={pad} /> : word && (
       <span title={t(AUTOCRAFT_TITLE[r.autocraft])} className="relative z-10">
@@ -321,7 +321,7 @@ function PhoneFacts({ r, byCreated }: { r: BrowseRow; byCreated: boolean }) {
   const f = factsOf(r, true);
   const slot = (node: ReactNode, width: string) => node && <span className={cn("flex shrink-0 items-center", width)}>{node}</span>;
   // The markers take a label's place, so line 3 keeps to what fits.
-  const shownLabels = Math.max(0, PHONE_LABELS - (r.asksYou ? 1 : 0) - (r.duplicate ? 1 : 0));
+  const shownLabels = Math.max(0, PHONE_LABELS - (r.asksYou || r.waitsForRunner ? 1 : 0) - (r.duplicate ? 1 : 0));
   const more = r.labels.length - shownLabels;
   return (
     <div className={cn("mt-1 flex flex-col gap-1.5 text-xs text-ink/70", UNDER_TITLE)}>
