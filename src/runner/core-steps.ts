@@ -29,7 +29,7 @@ import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTas
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadBatchRun } from "../data/merge/index.ts";
 import { loadLaneState, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
-import { loadRouteView, pickRunner } from "./core-route.ts";
+import { loadRouteView, routeTasks } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
 import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
@@ -138,27 +138,40 @@ export async function itemWork(db: Db, now: string): Promise<boolean> {
 const executing = new Set<number>();
 
 /**
- * The queued tasks a Task Runner may claim now, each with the login it goes to, heaviest item first: a task whose hold
- * (src/item/next.ts queuedHold) is the runner wait and for which src/runner/core-route.ts finds a runner. A pause, a
- * backoff, an infra or a pod wait keeps a task queued. Harness tasks are claimed by the reducer itself.
+ * Every queued model task a Task Runner may take now with the login it is bound to, in claim order (core-route.ts routeTasks:
+ * heaviest item first, each person's own work on their runner before work nobody asked them for): a read-only task whatever
+ * its item waits on, a pushing one of an item that works or waits for a runner, none in its backoff. The schedule and every
+ * task job read the same order over all queued tasks, so a job claims only what this order gives its task.
  */
-async function claimable(db: Db, now: string, queued: Task[]): Promise<{ task: Task; login: string }[]> {
-  const model = queued.filter((t) => !HARNESS_KINDS.includes(t.kind));
-  if (!model.length) return [];
-  const rows = await loadItemRows(db, model.map((t) => t.item));
-  model.sort((a, b) => (rows.get(itemId(b.item))?.weight ?? 0) - (rows.get(itemId(a.item))?.weight ?? 0) || a.id - b.id);
-  const view = await loadRouteView(db, Date.parse(now));
+async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Task; login: string }>> {
+  const queued = (await queuedTasks(db, { limit: 500 })).filter((t) => !HARNESS_KINDS.includes(t.kind) && !(t.notBefore !== null && t.notBefore > now));
+  if (!queued.length) return new Map();
+  const rows = await loadItemRows(db, queued.map((t) => t.item));
+  const cands = queued.flatMap((task) => {
+    const row = rows.get(itemId(task.item));
+    return row && (!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner")) ? [{ task, row }] : [];
+  });
+  cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
+  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands);
+  return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
+}
+
+/**
+ * The queued tasks a Task Runner may claim now (routedTasks), each with the login it goes to, of those `only` names (every one
+ * when absent): a task whose hold (src/item/next.ts queuedHold) is the runner wait. A pause, a backoff, an infra or a pod
+ * wait keeps a task queued. Harness tasks are claimed by the reducer itself.
+ */
+async function claimable(db: Db, now: string, only?: number): Promise<{ task: Task; login: string }[]> {
+  const routed = [...(await routedTasks(db, now)).values()].filter(({ task }) => only === undefined || task.id === only);
   const facts = new Map<string, Facts | null>();
   const out: { task: Task; login: string }[] = [];
-  for (const task of model) {
-    const id = itemId(task.item);
-    if (!facts.has(id)) facts.set(id, await loadFacts(db, task.item, now));
-    const f = facts.get(id), row = rows.get(id);
-    if (!f || !row) continue;
-    const hold = queuedHold(task, f);
-    if (hold === "harness" || hold.kind !== "runner") continue;
-    const runner = pickRunner(view, task, row, { redMain: f.kind === "pr" && f.redMain !== null });
-    if (runner) out.push({ task, login: runner.login });
+  for (const r of routed) {
+    const id = itemId(r.task.item);
+    if (!facts.has(id)) facts.set(id, await loadFacts(db, r.task.item, now));
+    const f = facts.get(id);
+    if (!f) continue;
+    const hold = queuedHold(r.task, f);
+    if (hold !== "harness" && hold.kind === "runner") out.push(r);
   }
   return out;
 }
@@ -196,10 +209,7 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     else if (await lose(db, task, run, clock(), "the job that ran it ended or restarted")) lost++;
   }
 
-  const queued = o.taskId !== undefined
-    ? [await loadTask(db, o.taskId)].filter((t): t is Task => t?.state === "queued")
-    : await queuedTasks(db, { limit: 500 });
-  for (const { task, login } of await claimable(db, now, queued)) {
+  for (const { task, login } of await claimable(db, now, o.taskId)) {
     try {
       const claimed = await claim(db, task, login, clock());
       if (claimed) work.push(claimed);
@@ -311,16 +321,7 @@ function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent
  */
 export async function taskWork(db: Db, now: string): Promise<Task[]> {
   const out = new Map<number, Task>();
-  const queued = (await queuedTasks(db, { limit: 500 })).filter((t) => !HARNESS_KINDS.includes(t.kind));
-  if (queued.length) {
-    const rows = await loadItemRows(db, queued.map((t) => t.item));
-    const view = await loadRouteView(db, Date.parse(now));
-    for (const task of queued) {
-      const row = rows.get(itemId(task.item));
-      if (!row || !(!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner"))) continue;
-      if (pickRunner(view, task, row, { redMain: row.redMain !== null })) out.set(task.id, task);
-    }
-  }
+  for (const { task } of (await routedTasks(db, now)).values()) out.set(task.id, task);
   for (const run of [...(await liveRuns(db)), ...(await endedRunsOfRunningTasks(db))]) {
     if (out.has(run.taskId)) continue;
     const task = await loadTask(db, run.taskId);

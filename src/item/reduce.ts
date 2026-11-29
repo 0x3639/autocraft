@@ -253,7 +253,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       // The automatic rule takes up only a PR some runner opted in for the repo can review now; otherwise it stays idle
       // (design 2.4, 10.4). Its head is the one the rule judged, so check 11's final review covers it, not a delta review.
       const head = headOf(f);
-      const optedIn = f?.runner.review?.ready === true;
+      const optedIn = f?.runner.review?.ready === true || (f?.runner.review?.first === null && f.runner.review.why === "busy");
       if (row.kind === "pr" && head !== null && optedIn && row.state === "idle" && row.goal === null && row.parked === null) {
         const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
         Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: head });

@@ -41,9 +41,9 @@ const endsAhead = (until: number, now: number): boolean => until > now && until 
 
 /** The My tasks ids (my-tasks.ts) of the steps an item of each goal runs. */
 const GOAL_TASKS: Record<Goal, ReadonlySet<string>> = {
-  review: new Set(["core"]),
-  implement: new Set(["core"]),
-  merge: new Set(["core"]),
+  review: new Set(["review"]),
+  implement: new Set(["fix", "fixup", "review"]),
+  merge: new Set(["review", "fixup", "postmerge"]),
 };
 /** Item states in which AutoCraft works on the item; in the others it waits for a person or is parked. */
 const WORKING = new Set(["working", "waiting"]);

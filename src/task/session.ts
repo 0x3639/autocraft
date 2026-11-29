@@ -13,7 +13,8 @@ import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall } from "../build/workspace-call.ts";
 import { finishCallRun } from "../agents/runs.ts";
-import { NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
+import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
+import { giveBackCheck } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
@@ -476,14 +477,17 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
   });
   let id: number, out: CallOutcome;
+  // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts).
+  const wait = { log: () => {}, maxWaitMs: TURN_QUEUE_WAIT_MS, giveBack: giveBackCheck(db, login, o.task.item.repo, tier) };
   try {
     id = await queue(o.resume);
-    out = await awaitCall(db, id, { log: () => {}, maxWaitMs: TURN_QUEUE_WAIT_MS });
+    out = await awaitCall(db, id, wait);
     if (out.state === "unclaimed" && o.resume !== null) {
       id = await queue(null);
-      out = await awaitCall(db, id, { log: () => {}, maxWaitMs: TURN_QUEUE_WAIT_MS });
+      out = await awaitCall(db, id, wait);
     }
   } catch (e) {
+    if (e instanceof GivenBackError) throw new InfraError("runner", `call given back: ${e.message}`, { cause: e });
     if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", (e as Error).message, { cause: e });
     throw e;
   }

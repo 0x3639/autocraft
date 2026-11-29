@@ -78,13 +78,14 @@ export function parseStatus(raw: unknown): HelperStatus {
 /** Keeps a helper's status as the last one of its credential, with the machine it names. Rows of deleted credentials go with the dashboard's minute maintenance (pruneRemote). */
 export async function storeStatus(db: Db, tokenId: number, login: string, s: HelperStatus, nowMs: number = Date.now()): Promise<void> {
   // The item core re-checks the items waiting on this login's runners when one of them can take work now or no longer can
-  // (fresh and ready, not cooled off), not on every report. While the core is off nothing more is read.
+  // (fresh and ready, not cooled off) or offers other models, not on every report. While the core is off nothing more is read.
   if (!(await readConfig(db, [SETTINGS.coreV2.name])).coreV2) {
     await runners.saveHelperStatus(db, tokenId, login, s, nowMs);
     return;
   }
   const takes = async (): Promise<string> => [...((await runners.loadHelpers(db, [login], nowMs)).get(login.toLowerCase()) ?? [])]
-    .filter((h) => h.fresh && h.readiness === "ready" && h.cooledUntil === null).map((h) => h.tokenId).sort((a, b) => a - b).join(",");
+    .filter((h) => h.fresh && h.readiness === "ready" && h.cooledUntil === null).sort((a, b) => a.tokenId - b.tokenId)
+    .map((h) => `${h.tokenId}:${Object.entries(h.models).sort().join("/")}`).join(",");
   const was = await takes();
   await runners.saveHelperStatus(db, tokenId, login, s, nowMs);
   if (was !== (await takes())) await runnerChanged(db, login);

@@ -70,7 +70,9 @@ export type StartedWork = {
 };
 export type RunnerSnapshot = {
   at: number; runners: RunnerRow[]; settings: Map<LowerLogin, UserSettings>; cooled: Map<LowerLogin, { until: string; reason: string }>;
-  denied: ReadonlySet<string>; leasedByLogin: Map<LowerLogin, { leased: number; interactive: number }>; started: StartedWork;
+  denied: ReadonlySet<string>;
+  /** Leases by user outside the own lane (`leased`), of them those of calls bound to the user (`bound`: NewCall.forLogin), and own-lane interactive ones. */
+  leasedByLogin: Map<LowerLogin, { leased: number; interactive: number; bound: number }>; started: StartedWork;
 };
 export type LiveLease = {
   id: number; jobId: number | null; runId: number | null; login: string; promptId: string; items: ItemRef[]; repo: string | null; root: string | null;

@@ -120,7 +120,8 @@ export const refs = {
 type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: string; detail: D };
 export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number }>;
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
-export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "not-opted-in" | "manual-only";
+/** `no-model`: the runner offers no accepted model of a tier the task needs. */
+export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
 export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
 /**

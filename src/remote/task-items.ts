@@ -1,6 +1,7 @@
 // Each user's item choice for their Task Runners: which items the runners take work on, next to My tasks (my-tasks.ts). "all"
-// takes every item; "started" only items with work someone started or approved in the maintainer workflow (src/workflow);
-// "mine" only the items whose work the user started or approved. Stored in the runners user settings (`task_items`); no row
+// takes every item; "started" only items with work a person started or approved (the item core's rows, not the automatic
+// merge rule's); "mine" only the items whose work the user started or approved. The item core's tasks go by the same choice
+// (src/runner/core-route.ts), read from the item's row. Stored in the runners user settings (`task_items`); no row
 // means "all". Picks ("Run on my Task Runner") and follow-ups of the user's own sessions do not go by it, as with My tasks and
 // My repos.
 //
@@ -9,6 +10,8 @@
 // (batchKey in takers.ts), so a batch matches a filtered user only when every item in it does. A question asked before the items are known
 // (a job about to start, a repo's takers) counts a filtered runner only for the repos that have a matching item.
 import type { Db } from "../db/index.ts";
+import { AUTO_RULE } from "../item/contract.ts";
+import { runnerChanged } from "./core-events.ts";
 import { loadRunnerSnapshot, loadUserSettings, saveUserSettings, type StartedWork } from "../data/runners/index.ts";
 
 export const TASK_ITEMS_KEY = "task_items";
@@ -29,9 +32,11 @@ export function parseTaskItems(raw: unknown): TaskItems {
   return raw;
 }
 
-/** Stores the item choice ("all" removes the row); a change is audited. */
+/** Stores the item choice ("all" removes the row); a change is audited, and the items waiting on their runners are re-checked. */
 export async function setUserTaskItems(db: Db, login: string, v: TaskItems): Promise<TaskItems> {
-  return (await saveUserSettings(db, login, { taskItems: v }, login)).taskItems;
+  const saved = (await saveUserSettings(db, login, { taskItems: v }, login)).taskItems;
+  await runnerChanged(db, login);
+  return saved;
 }
 
 /** The open items a filtered user takes (`refs`, as `repo#number`) and their repos; null for a user who takes every item. */
@@ -48,7 +53,11 @@ export async function itemFilter(db: Db, login: string): Promise<ItemFilter> {
 export function itemFilterOf(started: StartedWork, login: string, choice: TaskItems): ItemFilter {
   if (choice === "all") return null;
   const self = login.toLowerCase();
-  const mine = (r: { started_by: string; approved_by: string | null }): boolean => choice !== "mine" || r.started_by.toLowerCase() === self || r.approved_by?.toLowerCase() === self;
+  // Work the automatic merge rule took up is nobody's started work.
+  const person = (l: string | null): boolean => l !== null && l !== AUTO_RULE;
+  const mine = (r: { started_by: string; approved_by: string | null }): boolean => choice === "mine"
+    ? r.started_by.toLowerCase() === self || r.approved_by?.toLowerCase() === self
+    : person(r.started_by) || person(r.approved_by);
   const refs = [...started.live.filter(mine).map((r) => ({ repo: r.repo, number: r.number })), ...started.prs.filter(mine).map((r) => ({ repo: r.repo, number: r.prNumber }))];
   return { refs: new Set(refs.map((r) => `${r.repo}#${r.number}`)), repos: new Set(refs.map((r) => r.repo)) };
 }

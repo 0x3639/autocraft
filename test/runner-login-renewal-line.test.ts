@@ -11,7 +11,7 @@ import { claimCall, enqueueCall } from "../src/remote/calls.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { queueView } from "../src/remote/queue-view.ts";
-import { loadRouteView, ownRunner, pickRunner } from "../src/runner/core-route.ts";
+import { loadRouteView, ownRunner, routeTasks } from "../src/runner/core-route.ts";
 import type { ItemRow } from "../src/item/contract.ts";
 import type { Task } from "../src/task/contract.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -50,16 +50,16 @@ test("a runner whose claims name too little login room gets no core task until a
   await db.run(db.k.insertInto("access").values({ login: "olga", role: "operator" }));
   const tokenId = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, tokenId, "olga", parseStatus({ readiness: "ready", slots: 2, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
-  const task = { id: 1, kind: "review", item: { repo: "photocraft", number: 1 }, requestedBy: null } as unknown as Task;
+  const task = { id: 1, kind: "review", scope: null, item: { repo: "photocraft", number: 1 }, requestedBy: null } as unknown as Task;
   const row = { approved: { login: "olga" }, started: null } as unknown as ItemRow;
-  const route = async () => pickRunner(await loadRouteView(db, Date.now()), task, row, { redMain: false })?.login ?? null;
+  const route = async () => routeTasks(await loadRouteView(db, Date.now()), [{ task, row }]).get(task.id)?.login ?? null;
   const claim = async (requestId: string, room?: number) => await claimCall(db, { tokenId, login: "olga", role: "operator" },
     { requestId, protocol: PROTOCOL_VERSION, helperVersion: "1.4.2", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, ...(room !== undefined && { maxTimeoutSeconds: room }) }, async () => true);
 
   assert.equal(await route(), "olga", "a ready runner with no known login limit takes the approver's task");
   await claim("short-room", 600);
   assert.equal(await route(), null, "with no long call queued, the short room alone keeps the task off the runner");
-  assert.equal(ownRunner((await loadRouteView(db, Date.now())).snapshot, "olga", "photocraft", Date.now()).why, "login-refresh", "the item says it waits for the login");
+  assert.equal(ownRunner(await loadRouteView(db, Date.now()), "olga", "photocraft", "review").why, "login-refresh", "the item says it waits for the login");
   await claim("room-again");
   assert.equal(await route(), "olga", "a claim with room again routes the task to the runner");
   await db.close();
