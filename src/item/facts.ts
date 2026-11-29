@@ -19,7 +19,7 @@ import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, lo
 import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
+import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
@@ -1033,13 +1033,22 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const head = headOfItem(k), b = head ? failedBatches.get(headOf(k.repo, k.number, head)) : undefined;
     return b && b.summary !== CLOSED_BY_PERSON && b.summary !== BLOCKED_BY_REVIEW ? [[keyOf(k), b.id] as const] : [];
   }));
-  const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set(aloneOf.values())]) : new Map<number, never>();
-  // Once a ci-fix at this head did not clear the failure and the default branch moved past the batch's base, the failure may be
-  // gone with the change on it: the PR is batched again on the new base, and a failure that is its own fails alone again there.
-  // A first failure keeps its ci-fix: a busy default branch moves before most CI fixes would start.
+  const [aloneBatches, released] = await db.together(() => Promise.all([
+    aloneOf.size ? loadBatches(db, [...new Set(aloneOf.values())]) : Promise.resolve(new Map<number, never>()),
+    loadReleasedHeads(db, prKeys),
+  ]));
+  // A head that failed alone in a batch, whether the batch still holds it or was set aside: the batch tested it on a newer default
+  // branch than its own CI did and found it red there, so its own CI says nothing about merging it now (design 4.2: the queue tests it
+  // again in a batch).
+  const failedAloneHere = new Set([...aloneOf.keys(), ...prKeys.flatMap((k) => { const head = headOfItem(k); return head && released.has(headOf(k.repo, k.number, head)) ? [keyOf(k)] : []; })]);
+  // Once a ci-fix of this failure ended without clearing it and the default branch moved past the batch's base, the failure may be
+  // gone with the change on it: the PR is batched again on the new base, and a failure that is its own fails alone again there,
+  // where it gets its own ci-fix (and the retry rule's question). Every failure gets its ci-fix before the PR joins another batch.
+  const tasksOfKey = new Map(own.map((o) => [keyOf(o.k), o.tasks] as const));
   for (const [key, batch] of aloneOf) {
     const b = aloneBatches.get(batch), main = latestMain.get(key.slice(0, key.lastIndexOf("#")))?.head_sha ?? null;
-    if (b && main && main !== (b.root_sha ?? b.base_sha) && (tries.get(key)?.["ci-fix"]?.work ?? 0) > 0) aloneOf.delete(key);
+    const fixEnded = (tasksOfKey.get(key) ?? []).some((t) => t.kind === "ci-fix" && t.trigger.failedBatch?.id === batch && t.state === "done");
+    if (b && main && main !== (b.root_sha ?? b.base_sha) && fixEnded) aloneOf.delete(key);
   }
   const failedAlone = new Map(await db.together(() => Promise.all([...aloneOf].map(async ([key, batch]) => {
     const k = present.find((x) => keyOf(x) === key)!;
@@ -1174,7 +1183,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     }
     // Freshness reads git: only where the merge rule can use it.
     if (row.goal === "merge" && defaultBranch && (ci.state === "green" || (ci.state === "red" && ci.noNewFailures === true)))
-      ci.fresh = await freshAt(db, deps, k, head, defaultBranch, latestMain.get(k.repo)?.head_sha ?? null);
+      ci.fresh = failedAloneHere.has(key) ? false : await freshAt(db, deps, k, head, defaultBranch, latestMain.get(k.repo)?.head_sha ?? null);
 
     const membership = batches.get(key);
     const car = membership ? below.get(batchRows.get(membership.batchId)?.below_id ?? -1) : undefined;

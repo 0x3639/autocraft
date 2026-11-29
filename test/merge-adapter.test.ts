@@ -6,7 +6,9 @@ import { afterEach, test } from "node:test";
 import { runQueue } from "../src/merge/adapter.ts";
 import type { MergeEvent, MergeQueue } from "../src/merge/adapter.ts";
 import { AUTO_RULE, type FailingTest } from "../src/item/contract.ts";
-import { installFactsDeps } from "../src/item/facts.ts";
+import { installFactsDeps, loadFacts } from "../src/item/facts.ts";
+import { next } from "../src/item/next.ts";
+import { releaseFailedBatch } from "../src/data/merge/index.ts";
 import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -193,4 +195,21 @@ test("a PR that failed alone in a batch goes to its CI fix: no new batch takes i
   assert.deepEqual(of(pass.events, "joined-batch"), [], "the queue's row at the same head is not batched again");
   assert.equal(w.gh.writesOf("pr").length, 1, "no second one-PR batch is opened");
   assert.deepEqual((await batchRows(w)).filter((b) => b.state !== "failed"), []);
+});
+
+test("a PR whose batch failed with it alone never merges directly on its own older CI, also once that batch is set aside", async () => {
+  const w = await setup([7], { fresh: [7] });
+  const deps = { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps({ cars: { ci: "pending" } }), log: () => {} };
+  await runQueue(w.db, queueOf([], [7]), JOB, deps);
+  await redCar(w, await openCar(w));
+  await runQueue(w.db, queueOf([], [7]), JOB, deps);
+  const failed = (await w.rows("SELECT id FROM merge_batches WHERE state = 'failed'"))[0] as { id: number };
+  const item = { repo: "app", number: 7 };
+  // Its CI fix found nothing of the PR's to fix: the core sets the failed batch aside, so the queue tests the PR again.
+  assert.ok(await releaseFailedBatch(w.db, "core", { ...item, head: "sha7" }, failed.id, "the CI fix found nothing to fix"));
+  // A PR number no other test uses: the freshness answers are cached by PR, head and default-branch head.
+  const f = await loadFacts(w.db, item, T1);
+  assert.ok(f?.kind === "pr" && f.merge.failedAlone === null, "the batch no longer holds it");
+  const n = next(f!);
+  assert.ok(n.type === "merge" && n.mode === "batch", `the batch that failed it tested it on a newer default branch than its own CI: ${JSON.stringify(n)}`);
 });

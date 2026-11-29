@@ -9,7 +9,7 @@ import { SCRATCH } from "../scratch.ts";
 import type { ExecResult, Exec } from "../../src/github/git.ts";
 import { itemId, type ItemId, type ItemKey } from "../../src/item/contract.ts";
 import { runQueue, type MergeAdapter } from "../../src/merge/adapter.ts";
-import type { BatchDeps } from "../../src/merge/batch.ts";
+import type { BatchDeps, CarFreshness } from "../../src/merge/batch.ts";
 import type { FreshnessRead } from "../../src/merge/fresh.ts";
 import type { CommandResult, MergeDeps } from "../../src/merge/index.ts";
 import type { LaneDeps } from "../../src/github/user-lane.ts";
@@ -47,6 +47,8 @@ export function realMerge(state: SimState, gh: SimGithub, freshness: FreshnessRe
 
   // ---- git: a commit is the set of PRs it holds
   const content = new Map<string, Set<ItemId>>();
+  /** When each commit the fakes made was made: a PR touched after a car was built has that car's CI stale. */
+  const madeAt = new Map<string, number>();
   const trees = new Map<string, Set<ItemId>>();
   const branches = new Map<string, string>();
   const itemAt = (repo: string, sha: string): ItemSim | undefined => [...state.items.values()].find((i) => i.key.repo === repo && i.heads.some((h) => h.sha === sha));
@@ -103,6 +105,7 @@ export function realMerge(state: SimState, gh: SimGithub, freshness: FreshnessRe
         const parents = a.flatMap((x, i) => (x === "-p" ? [a[i + 1]!] : []));
         const sha = `c${state.seq++}`.padEnd(40, "0");
         content.set(sha, trees.get(tree) ?? new Set(parents.flatMap((p) => [...contentOf(repo, p)])));
+        madeAt.set(sha, clock.ms());
         return ok(`${sha}\n`);
       }
       case "push": {
@@ -128,6 +131,24 @@ export function realMerge(state: SimState, gh: SimGithub, freshness: FreshnessRe
     const slug = a[a.indexOf("--repo") + 1] ?? "";
     const repo = slug.split("/")[1] ?? "";
     if (a[0] === "api" && a[1] === "user") return fail("gh: Resource not accessible by integration (HTTP 403)");
+    // The check runs of a commit (a batch tip): the one simulated check of the PR at that head.
+    const runsOf = /^repos\/[^/]+\/([^/]+)\/commits\/([0-9a-f]{40})\/check-runs/.exec(a[1] ?? "");
+    if (a[0] === "api" && runsOf) {
+      const [, r, sha] = runsOf as unknown as [string, string, string];
+      const it = itemAt(r, sha);
+      const ci = it?.ci.get(sha);
+      const run = ci ? [{ id: simRunId(sha), name: SIM_CHECK, details_url: `https://github.com/sim/${r}/actions/runs/${simRunId(sha)}/job/${simRunId(sha)}`,
+        ...(ci.state === "pending" ? { status: "in_progress", conclusion: null } : { status: "completed", conclusion: ci.state === "green" ? "success" : ci.transient ? "timed_out" : "failure", completed_at: now().toISOString() }) }] : [];
+      return ok(JSON.stringify({ check_runs: run }));
+    }
+    // A failed run's log: each failing test on a line of the test step.
+    if (a[0] === "run" && a[1] === "view" && a.includes("--log-failed")) {
+      const id = Number(a[2]);
+      const it = [...state.items.values()].find((i) => i.key.repo === repo && i.head !== null && simRunId(i.head) === id);
+      const ci = it?.head ? it.ci.get(it.head) : undefined;
+      const job = SIM_CHECK.split(" / ").pop()!;
+      return ok((ci?.failing ?? []).map((t) => `${job}\tRun tests\t${t.id} ... FAILED`).join("\n") + "\n");
+    }
     if (a[0] === "api" && /\/actions\/runs\/\d+$/.test(a[1] ?? "")) return ok(JSON.stringify({ status: "completed" }));
     if (a[0] === "api" && /\/rules\/branches\//.test(a[1] ?? "")) return ok("[]");
     if (a[0] === "api" && /\/protection\//.test(a[1] ?? "")) return fail("gh: Not Found (HTTP 404)");
@@ -250,10 +271,34 @@ export function realMerge(state: SimState, gh: SimGithub, freshness: FreshnessRe
     transports: () => ({ querier, exec: exec(() => "") }),
   };
 
-  let passRepo = "";
   const mergeDeps: MergeDeps = { querier, run: mergeCommand, now, mergeCommand: "sim-merge", lane, upToDate: async () => false, freshness };
-  const batchDeps: BatchDeps = {
-    exec: exec(() => passRepo), querier, run: mergeCommand, mergeCommand: "sim-merge", now, root: mkdtempSync(join(SCRATCH, "sim-merge-")),
+  // The world's rule for a car (src/merge/fresh.ts's seam): its CI no longer holds once a PR that fails together with one of its members
+  // or touches the same lines landed beside it, or once the default branch moved in what a member touches after the car was built.
+  const partners = (a: ItemId, b: ItemId): boolean => { const k = a < b ? `${a}|${b}` : `${b}|${a}`; return state.semantic.has(k) || state.textual.has(k); };
+  const carFresh = (repo: string): CarFreshness => ({
+    at: async (_git, car, mainTip) => {
+      const inCar = contentOf(repo, car), onMain = contentOf(repo, mainTip);
+      const built = madeAt.get(car) ?? 0;
+      for (const m of inCar) {
+        if (onMain.has(m)) continue;
+        const touched = state.items.get(m)?.touchedAt;
+        if (touched != null && touched > built) return { fresh: false, why: `the default branch moved in what ${m} touches` };
+        for (const x of onMain) if (!inCar.has(x) && partners(m, x)) return { fresh: false, why: `${x} landed in what ${m} touches` };
+      }
+      return { fresh: true };
+    },
+    afterMerge: async (_git, car, head, mainTip) => {
+      const pr = itemAt(repo, head);
+      if (!pr) return { fresh: true };
+      const id = itemId(pr.key), onMain = contentOf(repo, mainTip);
+      for (const m of contentOf(repo, car)) if (!onMain.has(m) && partners(m, id)) return { fresh: false, why: `${id} touches what ${m} touches` };
+      return { fresh: true };
+    },
+  });
+  const root = mkdtempSync(join(SCRATCH, "sim-merge-"));
+  // Bound to the pass's repo: passes of several repos run at once, and git's local commands name no repo.
+  const batchDepsOf = (repo: string): BatchDeps => ({
+    exec: exec(() => repo), querier, fresh: carFresh(repo), run: mergeCommand, mergeCommand: "sim-merge", now, root,
     mainHead: async (repo) => state.repos.get(repo)?.mainHead ?? null,
     // GitHub's answer through the app, written to repo_permissions as appPermission writes it: the maintainer's access as set up.
     permission: async (_db, login, repo) => {
@@ -265,13 +310,12 @@ export function realMerge(state: SimState, gh: SimGithub, freshness: FreshnessRe
     },
     bot: { slug: () => "autocraft-sim", botId: async () => 99 },
     writer: { mint: async () => "sim-installation-token", appClient: () => querier },
-  };
+  });
 
   const adapter: MergeAdapter = {
     run: (db: Db, queue, job, apply) => atSimTime(clock, async () => {
-      passRepo = queue.repo;
       return await runQueue(db, queue, job, {
-        merge: mergeDeps, batch: batchDeps, log: process.env.SIM_MERGE_LOG ? (l) => process.stderr.write(`merge ${clock.now().slice(11, 16)} ${l}\n`) : () => {},
+        merge: mergeDeps, batch: batchDepsOf(queue.repo), log: process.env.SIM_MERGE_LOG ? (l) => process.stderr.write(`merge ${clock.now().slice(11, 16)} ${l}\n`) : () => {},
         apply: async (e) => {
           if (e.kind === "merge-started") calls.set(itemId(e.item), e.call.by);
           if (apply) await apply(e);

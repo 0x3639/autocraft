@@ -15,8 +15,8 @@ import { TURN_CALL } from "../../src/task/session.ts";
 import { LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS } from "../../src/remote/calls.ts";
 import { GIVE_BACK_AFTER_MS } from "../../src/runner/core-route.ts";
 import { markLoginRenewal } from "../../src/data/runners/index.ts";
-import { claudeLoginRoom } from "../../worker/autocraft.mjs";
-import { send, type SimState } from "./world.ts";
+import { claudeLoginRoom, claudeLoginToken } from "../../worker/autocraft.mjs";
+import { pairKey, send, type SimState } from "./world.ts";
 
 /** A Claude login that expires (`lifetimeMs` after each refresh), as the Task Runner's harness login; `gen` counts its schedules. */
 export type LoginSim = { expiresAt: number; lifetimeMs: number; gen: number };
@@ -193,6 +193,12 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
         : defaultReport(kind, readOnly));
       if (report.outcome === "pushed") {
         if (fixes && it) it.mergeOnly = null;
+        // A push whose CI the simulator runs green at the new head, after a partner it fails with landed (G9): the push fixed the
+        // combination, since that run tests the PR merged with the default branch holding the partner.
+        if (it) {
+          const id = itemId(k);
+          for (const x of state.repos.get(k.repo)?.landed.keys() ?? []) state.semantic.delete(pairKey(id, x));
+        }
         pods.change(k);
       }
       return { callId: `sim-call-${state.seq++}`, report, cost: 0.01 };
