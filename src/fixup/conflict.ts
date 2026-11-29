@@ -25,8 +25,8 @@ import { CLAUDE_PROMPTS, untrustedJson } from "../prompts/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { BASE_NAME, type ConflictCandidate } from "./conflict-state.ts";
-import { pushFailure, transientError } from "./push-error.ts";
-import { RETRY_STATE } from "../core/rules.ts";
+import { infraFailure, pushFailure, transientError } from "./push-error.ts";
+import { infraHoldReason, RETRY_STATE } from "../core/rules.ts";
 import type { Git } from "./git.ts";
 import { dropSessions, sessionAsk, storeSessions, type Kept, type SessionLedger } from "../prepush/resume.ts";
 import { noteLive, type FixupDeps, type FixupSummary, type PrNode } from "./index.ts";
@@ -271,18 +271,20 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
   /**
    * A failure of AutoCraft's own or GitHub's: no try; the merge runs again after its backoff, from a fresh read of the PR (retryOf),
    * with the stored resolution unless `keep` is false (it no longer fits the merge). Once the retries at the head are spent
-   * (retriesSpent) the failure is a failed try.
+   * (retriesSpent) the failure is a failed try, unless it is the workspace infrastructure's (`infra`): then the merge waits, asking
+   * nobody, until a workspace gets ready again (INFRA_HOLD).
    */
-  const retry = async (raw: string, keep = true) => {
+  const retry = async (raw: string, keep = true, infra = false) => {
     const rows = (await loadPatchFacts(db, [{ repo: x.repo, number: c.number }])).get(ref)?.conflicts ?? [];
     const spent = retriesSpent(rows, c.head, Date.parse(x.at()));
-    if (spent) { await fail("failed", `${raw} (${spent})`); return; }
-    const reason = x.scrub(raw);
+    if (spent && !infra) { await fail("failed", `${raw} (${spent})`); return; }
+    const reason = x.scrub(spent ? infraHoldReason(spent, raw) : raw);
     const at = x.at();
     await retryPatch(db, { kind: "conflict", repo: c.repo, number: c.number, head: c.head, reason, files, storedId: c.lint?.rowid, keep, attempt: c.attempt, baseSha, at,
       note: { repo: c.repo, number: c.number, stage: "take", at, actor: "fixup", note: `conflict merge ${RETRY_STATE} at ${short(c.head)}: ${reason}` } });
-    x.summary.held.push({ ref, reason: `tried again later: ${reason}` });
-    x.log(`  ${ref}: conflict merge tried again later: ${reason}`);
+    const why = spent ? `waits for a workspace: ${reason}` : `tried again later: ${reason}`;
+    x.summary.held.push({ ref, reason: why });
+    x.log(`  ${ref}: conflict merge ${why}`);
   };
   const held = async (state: "push-denied" | "skipped", reason: string) => {
     await record(db, x.at(), c, state, reason, files, baseSha);
@@ -409,7 +411,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
           x.log(`  ${ref}: waiting: ${x.scrub(oneLine(got.reason))}`);
           return;
         }
-        if (got.kind === "retry") { await retry(got.reason); return; }
+        if (got.kind === "retry") { await retry(got.reason, true, !!got.infra); return; }
         if (got.kind !== "ok") { await fail(got.kind, got.reason); return; }
         sessionAnswers = got.answers;
         sessionWhole = got.whole;
@@ -538,7 +540,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
     if (isHalt(e)) { halted = true; throw e; }
     if (merged) { x.log(`  ${ref}: after the push: ${x.scrub(oneLine(String((e as Error).message ?? e)))}`); return; }
     const msg = oneLine(String((e as Error).message ?? e));
-    if (transientError(e)) await retry(msg);
+    if (transientError(e)) await retry(msg, true, infraFailure(e));
     else await fail("failed", msg);
   } finally {
     try {

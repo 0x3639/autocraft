@@ -1,6 +1,8 @@
 // What a refused push of a fix-up or conflict merge says, from git's stderr, and which exceptions of the two steps pass. Shared by both
 // steps so they record the same cause.
 import { GithubError, Transient } from "../mirror.ts";
+import { KubeError } from "../build/kube-api.ts";
+import { WorkspaceInfraError } from "../build/workspaces.ts";
 import { WORKFLOWS_REASON, WORKFLOWS_REFUSAL } from "../core/rules.ts";
 
 export { WORKFLOWS_REASON, WORKFLOWS_REFUSAL };
@@ -38,10 +40,18 @@ const TRANSIENT_PUSH = /\b(?:HTTP|error:?|returned error:?) ?(?:5\d\d|429)\b|\b(
  * workspace or Task Runner that went away. Any other one (a code error among them) is a failed try with its message.
  */
 export function transientError(e: unknown): boolean {
-  if (e instanceof Transient) return true;
+  if (e instanceof Transient || infraFailure(e)) return true;
   if (e instanceof GithubError) return e.status === 429 || e.status >= 500;
   const msg = String((e as Error)?.message ?? e);
   return (!LASTING_PUSH.test(msg) && TRANSIENT_PUSH.test(msg)) || TRANSIENT_ERROR.test(msg) || (e as { code?: unknown })?.code === "ECONNRESET";
+}
+/**
+ * An exception of the workspace's infrastructure, by the layer that raised it, whatever its words: the cluster API refused or failed
+ * (an exec that could not be opened, an API server or kubelet error), the exec connection closed before the command's exit status, or
+ * the workspace's pod is gone or not running. Never the output of a command that ran.
+ */
+export function infraFailure(e: unknown): boolean {
+  return e instanceof WorkspaceInfraError || e instanceof KubeError;
 }
 /** Words of a workspace pod or Task Runner that went away, and of Node's network errors. */
 const TRANSIENT_ERROR = /socket hang up|fetch failed|ENOTFOUND|EPIPE|the workspace did not come back|workspace (?:pod )?(?:was )?(?:lost|gone|evicted|deleted)|pod (?:was )?(?:lost|evicted|deleted)|runner (?:was )?(?:lost|gone)|lease (?:was )?(?:lost|expired)/i;

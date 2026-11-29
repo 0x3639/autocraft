@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { conflictBucketOf, conflictStopOf, retriesSpent } from "../src/data/changes/index.ts";
 import type { ConflictRow } from "../src/data/changes/types.ts";
-import { pushFailure, transientError } from "../src/fixup/push-error.ts";
+import { infraFailure, pushFailure, transientError } from "../src/fixup/push-error.ts";
+import { KubeError } from "../src/build/kube-api.ts";
+import { WorkspaceInfraError } from "../src/build/workspaces.ts";
+import { infraHoldReason } from "../src/core/rules.ts";
 
 const HEAD = "a".repeat(40);
 const T0 = Date.parse("2026-11-28T21:20:00Z");
@@ -57,4 +60,26 @@ test("retries at one head end in a failed try, after three or two hours; a refus
   assert.equal(pushFailure("remote: Internal Server Error\nfatal: unable to access: The requested URL returned error: 502", "x").kind, "retry");
   assert.equal(transientError(new TypeError("Cannot read properties of undefined (reading 'head')")), false);
   assert.equal(transientError(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })), true);
+});
+
+test("a conflict merge that fails on the workspace infrastructure is tried again, then waits for a workspace instead of asking a person", () => {
+  // The exec connection closed, the kubelet proxy failed, the pod is gone: the layer that raised it decides, not its words.
+  const closed = new WorkspaceInfraError(502, "implement-checks: no helper header: the stream closed without an exit status (1006)");
+  const dialing = new KubeError(500, "exec in ws-28: HTTP 500 error dialing backend: proxy error, code 502: 502 Bad Gateway");
+  const gone = new KubeError(404, "exec in ws-28: pods \"ws-28\" not found");
+  for (const e of [closed, dialing, gone]) assert.ok(transientError(e) && infraFailure(e), e.message);
+  // The same words in a command's own output are no infrastructure failure.
+  assert.equal(infraFailure(new Error("the stream closed without an exit status (1006)")), false);
+
+  const tries = [row("retry", closed.message, T0), row("retry", dialing.message, T0 + 2 * 60_000), row("retry", gone.message, T0 + 12 * 60_000)];
+  const spent = retriesSpent(tries, HEAD, T0 + 45 * 60_000);
+  assert.ok(spent);
+  const held = [...tries, row("retry", infraHoldReason(spent, closed.message), T0 + 45 * 60_000)];
+  for (const now of [T0 + 46 * 60_000, T0 + 30 * 3600_000]) {
+    assert.equal(bucket(held, now), "infra");
+    assert.match(conflictStopOf(held, { head: HEAD, pushable: true }, now) ?? "", /workspace infrastructure failed/);
+  }
+  // A workspace that gets ready supersedes the hold: the merge runs once more.
+  const released = [...tries, { ...held.at(-1)!, state: "superseded" }];
+  assert.equal(bucket(released, T0 + 3 * 3600_000), "merge");
 });

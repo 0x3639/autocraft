@@ -208,9 +208,10 @@ export type StepResult =
   | { kind: "ended"; reason: string }
   /**
    * `startFailed`: the session's workspace failed to start FIX_START_FAILURES times at the step's commit (WorkspaceFailed). `transient`: a
-   * failure of AutoCraft's own or the Task Runner's (calls that ended without a reply, a change that could not be read or put back), not of the model's work.
+   * failure of AutoCraft's own or the Task Runner's (calls that ended without a reply, a change that could not be read or put back), not of the model's work;
+   * `infra` too when it was the workspace infrastructure's (the workspace not ready, its exec connection failed).
    */
-  | { kind: "failed"; reason: string; startFailed?: true; transient?: true }
+  | { kind: "failed"; reason: string; startFailed?: true; transient?: true; infra?: true }
   /** The report says none or blocked: nothing to push. */
   | { kind: "report"; report: SecurityReport; callId: number }
   /** The report says done and the tree holds no change. */
@@ -266,7 +267,7 @@ export async function putRepoDocs(env: FixWorkspaceEnv, workspaceId: number, doc
  * The tree's change against the workspace's base commit (`git add -A -N`, `git diff --binary --no-renames`), at most
  * SESSION_DIFF_MAX_BYTES, as UTF-8 text; a diff over the cap or not UTF-8 is refused with the reason.
  */
-export async function collectDiff(env: FixWorkspaceEnv, workspaceId: number): Promise<{ ok: true; diff: string } | { ok: false; reason: string }> {
+export async function collectDiff(env: FixWorkspaceEnv, workspaceId: number): Promise<{ ok: true; diff: string } | { ok: false; reason: string; infra?: true }> {
   const d = await workspaceDiff(env.db, env.api, workspaceId, env.now, "fix-session");
   if (!d.ok) return d;
   if (Buffer.byteLength(d.diff) > SESSION_DIFF_MAX_BYTES) return { ok: false, reason: `the diff is over ${SESSION_DIFF_MAX_BYTES / 1024 ** 2} MiB` };
@@ -385,7 +386,7 @@ async function leasedStep(env: StepEnv, session: FixSession, spec: StepSpec): Pr
     // A lint follow-up's tree is the head plus the stored change, also when another step's turn changed the tree since.
     if (spec.lint) {
       const back = await restorePatch(env, ws.workspaceId, { diff: spec.lint.patch, head: spec.head });
-      if (!back.ok) return done({ kind: "failed", reason: `the stored change could not be put back in the workspace: ${back.reason}`, transient: true }, ws.workspaceId);
+      if (!back.ok) return done({ kind: "failed", reason: `the stored change could not be put back in the workspace: ${back.reason}`, transient: true, ...(back.infra && { infra: true as const }) }, ws.workspaceId);
       if (s.lastCallId !== null && s.lastCallId !== spec.lint.parentId) {
         if (!await updateSession(db, s.id, { lastCallId: null }) || !await reload()) return done({ kind: "ended", reason: `fix session ${s.id} ended` }, ws.workspaceId);
       }
@@ -502,7 +503,7 @@ async function leasedStep(env: StepEnv, session: FixSession, spec: StepSpec): Pr
     }
 
     const d = await collectDiff(env, ws.workspaceId);
-    if (!d.ok && !CHANGE_REFUSAL.test(d.reason)) return done({ kind: "failed", reason: `the change could not be read from the workspace: ${d.reason}`, transient: true }, ws.workspaceId);
+    if (!d.ok && !CHANGE_REFUSAL.test(d.reason)) return done({ kind: "failed", reason: `the change could not be read from the workspace: ${d.reason}`, transient: true, ...(d.infra && { infra: true as const }) }, ws.workspaceId);
     const diff = d.ok ? d.diff : null;
     const diffHash = diff === null ? "" : createHash("sha256").update(diff).digest("hex");
     if (diff !== null) {

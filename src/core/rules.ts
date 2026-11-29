@@ -171,6 +171,7 @@ export function conflictNote(bucket: string, base: string): string | null {
     case "capped": return "conflict: merge cap for today reached";
     case "retry": return `conflict: merging ${base} again`;
     case "permission": return "conflict: the push waits for the Workflows permission";
+    case "infra": return "conflict: waits for a workspace to get ready";
     default: return null;
   }
 }
@@ -217,6 +218,15 @@ export const PATCH_RETRY_MAX = PATCH_RETRY_DELAYS_MS.length;
 export const PATCH_RETRY_SPAN_MS = 2 * 60 * 60_000;
 /** The row state of such a failure. */
 export const RETRY_STATE = "retry";
+/**
+ * The reason prefix of the `retry` row a fix-up or conflict merge records when its retries at a head are spent and the failure is the
+ * workspace infrastructure's (src/fixup/push-error.ts infraFailure): no try, and no person is asked; the step waits until a workspace
+ * gets ready again (src/build/workspace-launch.ts supersedes the row), then runs once more.
+ */
+export const INFRA_HOLD = "the workspace infrastructure failed";
+/** The text of such a row's reason: the hold, how many times the step was tried, and the last failure. */
+export const infraHoldReason = (spent: string, last: string): string => `${INFRA_HOLD} (${spent}; last: ${last})`;
+export const infraHeld = (reason: string | null | undefined): boolean => !!reason?.startsWith(INFRA_HOLD);
 
 /** When the next try after the `n`th (1-based) of a series is due: `delays` in turn, then the last one again for every further try. */
 export const repeatAfter = (lastMs: number, n: number, delays: readonly number[]): number => lastMs + delays[Math.min(Math.max(n, 1), delays.length) - 1]!;

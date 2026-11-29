@@ -82,12 +82,13 @@ export type CifixFacts = {
   /** Reads of the head's failure log that found none to read yet (`unread` rows), the first one's time, and when the next read is due (ms) while it waits. */
   unreads: number; unreadSince: string | null; readAgainAt?: number;
 };
-export type FixupAtHead = { recorded: string[]; unsent?: UnsentAsk; /** The reason of the head's latest hold row (too-large, cannot-push, push-denied), which says why the fix-up made nothing there. */ held?: string; retry?: PatchRetry };
+export type FixupAtHead = { recorded: string[]; unsent?: UnsentAsk; /** The reason of the head's latest hold row (too-large, cannot-push, push-denied), which says why the fix-up made nothing there. */ held?: string; retry?: PatchRetry; /** The reason of the head's infrastructure hold (INFRA_HOLD): the fix-up waits for a workspace to get ready. */ infra?: string };
 /** A `retry` row's backoff at a head (src/core/rules.ts PATCH_RETRY_DELAYS_MS): the step runs again at `at` (ms); `why` is the failure. */
 export type PatchRetry = { at: number; why: string };
 /** retry: the last merge failed for a reason of AutoCraft's own or GitHub's and runs again after its backoff. */
 /** `permission`: GitHub refused the push for a permission the GitHub App lacks (grantFixes); the merge runs again once it is granted. */
-export type ConflictBucket = "merge" | "ask" | "ask-retry" | "asked" | "held" | "unapproved" | "linting" | "capped" | "retry" | "permission" | "done";
+/** `infra`: the retries at the head failed on the workspace infrastructure (INFRA_HOLD); the merge runs again once a workspace gets ready. */
+export type ConflictBucket = "merge" | "ask" | "ask-retry" | "asked" | "held" | "unapproved" | "linting" | "capped" | "retry" | "permission" | "infra" | "done";
 export type LintFactOf = { step: PatchKind; source: FixupSource | "carry"; ended: boolean };
 export type MadeBy = { kind: PatchKind; from: string; id: number; source: FixupSource | null; reason: string | null; ciKind: string | null };
 export type OutcomeRow = { kind: PatchKind; state: string; reason: string | null; createdAt: string; unsent: number };

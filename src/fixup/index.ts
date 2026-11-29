@@ -66,8 +66,8 @@ import { diffFiles, type DiffFile } from "../fixsession/gates.ts";
 import { fixSessionsOn } from "../fixsession/switch.ts";
 import { inCheckWorkspace, workspacePatch } from "../fixsession/check.ts";
 import { endStepPod } from "../fixsession/park.ts";
-import { pushFailure, transientError } from "./push-error.ts";
-import { RETRY_STATE } from "../core/rules.ts";
+import { infraFailure, pushFailure, transientError } from "./push-error.ts";
+import { infraHoldReason, RETRY_STATE } from "../core/rules.ts";
 import { defaultSessionDeps, sessionFixup, sessionPatch, storedSessionPatch, type FixSessionDeps } from "./session.ts";
 
 export { MAX_ATTEMPTS, type FixCandidate, type FixSelection } from "./candidates.ts";
@@ -416,18 +416,20 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
     /**
      * A failure of AutoCraft's own or GitHub's: the review's fix-up records no try and runs again after its backoff, from a fresh read of
      * the PR (fixup.retry), its stored patch kept (`relint`: its lint task is queued again first). Once the retries at the head are
-     * spent (retriesSpent) the failure is a failed try. A person's or the pre-merge review's fix-up, which has no such backoff, counts
-     * it as a failed try at once.
+     * spent (retriesSpent) the failure is a failed try, unless it is the workspace infrastructure's (`infra`): then the fix-up waits,
+     * asking nobody, until a workspace gets ready again (INFRA_HOLD). A person's or the pre-merge review's fix-up, which has no such
+     * backoff, counts it as a failed try at once.
      */
-    const retry = async (raw: string, relint = false) => {
+    const retry = async (raw: string, relint = false, infra = false) => {
       if (c.source !== undefined) { await fail("failed", raw); return; }
       const rows = (await loadPatchFacts(db, [{ repo, number: c.number }])).get(`${repo}#${c.number}`)?.fixups.filter((r) => r.source === null) ?? [];
       const spent = retriesSpent(rows, c.head, Date.parse(at()));
-      if (spent) { await fail("failed", `${raw} (${spent})`); return; }
-      const reason = scrubReason(raw, d.root);
+      if (spent && !infra) { await fail("failed", `${raw} (${spent})`); return; }
+      const reason = scrubReason(spent ? infraHoldReason(spent, raw) : raw, d.root);
       await rec.retry(c, reason, files, true, relint);
-      summary.held.push({ ref, reason: `tried again later: ${reason}` });
-      await jobItem(db, repo, c.number, `tried again later: ${reason}`, log);
+      const why = spent ? `waits for a workspace: ${reason}` : `tried again later: ${reason}`;
+      summary.held.push({ ref, reason: why });
+      await jobItem(db, repo, c.number, why, log);
     };
     const hold = async (state: "cannot-push" | "too-large" | "push-denied", raw: string) => {
       const reason = scrubReason(raw, d.root);
@@ -553,7 +555,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
             log(`  ${ref}: waiting: ${got.reason}`);
             return;
           }
-          if (got.kind === "retry") { await retry(got.reason); return; }
+          if (got.kind === "retry") { await retry(got.reason, false, !!got.infra); return; }
           if (got.kind !== "ok") { await fail(got.kind, got.reason); return; }
           v = got;
           split = { diff: got.patch, changes: got.changes };
@@ -677,7 +679,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
       if (isHalt(e)) { halted = true; throw e; }
       if (pushed) { log(`  ${ref}: after the push: ${scrubReason(oneLine(String((e as Error).message ?? e)), d.root)}`); return; }
       const msg = oneLine(String((e as Error).message ?? e));
-      if (transientError(e)) await retry(msg);
+      if (transientError(e)) await retry(msg, false, infraFailure(e));
       else await fail("failed", msg);
     } finally {
       try {

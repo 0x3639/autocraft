@@ -300,7 +300,8 @@ export async function fetchIfNeeded(env: FixWorkspaceEnv, w: WorkspaceRow, at: s
   return { state: r.isError ? "failed" : "fetched", text: r.text };
 }
 
-export type RestoreResult = { ok: true } | { ok: false; reason: string; stale: boolean };
+/** `infra`: the workspace is not ready, or the exec connection failed (ExecResult.transport). */
+export type RestoreResult = { ok: true } | { ok: false; reason: string; stale: boolean; infra?: true };
 
 /**
  * Makes a ready workspace's tree its base commit plus a stored patch (a lint follow-up after the pod was lost): the calls and apps
@@ -310,18 +311,18 @@ export type RestoreResult = { ok: true } | { ok: false; reason: string; stale: b
 export async function restorePatch(env: FixWorkspaceEnv, workspaceId: number, patch: { diff: Uint8Array | string; head: string }): Promise<RestoreResult> {
   const db = env.db;
   const w = await getWorkspace(db, workspaceId);
-  if (w?.state !== "ready" || !w.base_commit || !SHA.test(w.base_commit)) return { ok: false, stale: false, reason: `workspace ${workspaceId} is ${w?.state ?? "gone"}` };
+  if (w?.state !== "ready" || !w.base_commit || !SHA.test(w.base_commit)) return { ok: false, stale: false, reason: `workspace ${workspaceId} is ${w?.state ?? "gone"}`, infra: true };
   if (w.base_sha !== patch.head) return { ok: false, stale: true, reason: `the patch was made on ${short(patch.head)}; the workspace is at ${short(w.base_sha)}` };
   const diff = typeof patch.diff === "string" ? Buffer.from(patch.diff) : Buffer.from(patch.diff);
   // The calls and apps still running work on the tree that is about to be put back. A helper without `stop` (an older image) has
   // nothing of an earlier turn running: such a pod is never reseeded, so it holds no session of a fix step.
   const stop = await execWs(db, env.api, workspaceId, ["stop"], { tool: "seed", args: { restore: "stop" }, timeoutMs: 120_000, touch: true }, env.now);
-  if (stop.header?.kind !== "ok" && !(stop.header?.kind === "error" && stop.header.code === "usage")) return { ok: false, stale: false, reason: `the running calls could not be stopped: ${stop.error ?? describeHeader(stop.header)}` };
+  if (stop.header?.kind !== "ok" && !(stop.header?.kind === "error" && stop.header.code === "usage")) return { ok: false, stale: false, reason: `the running calls could not be stopped: ${stop.error ?? describeHeader(stop.header)}`, ...(stop.transport && { infra: true as const }) };
   const put = await execWs(db, env.api, workspaceId, ["put", RESTORE_FILE], { tool: "seed", args: { restore: "patch", bytes: diff.length }, stdin: diff, timeoutMs: 120_000, touch: true }, env.now);
-  if (put.header?.kind !== "ok") return { ok: false, stale: false, reason: `the patch could not be copied in: ${put.error ?? describeHeader(put.header)}` };
+  if (put.header?.kind !== "ok") return { ok: false, stale: false, reason: `the patch could not be copied in: ${put.error ?? describeHeader(put.header)}`, ...(put.transport && { infra: true as const }) };
   const r = await execWs(db, env.api, workspaceId, ["run", "300", "--", "sh", "-c", RESTORE_SH, "restore", w.base_commit], { tool: "seed", args: { restore: "apply" }, timeoutMs: 310_000, touch: true }, env.now);
   if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) {
-    return { ok: false, stale: false, reason: `the patch does not apply (${r.error ?? describeHeader(r.header)})${r.output.trim() ? `: ${r.output.trim().split("\n").pop()!.slice(0, 300)}` : ""}` };
+    return { ok: false, stale: false, reason: `the patch does not apply (${r.error ?? describeHeader(r.header)})${r.output.trim() ? `: ${r.output.trim().split("\n").pop()!.slice(0, 300)}` : ""}`, ...(r.transport && { infra: true as const }) };
   }
   // A checkpoint read before the restore does not hold (its compare-and-set), and a keepTree step sees the tree as whole.
   const at = new Date((env.now ?? Date.now)()).toISOString();

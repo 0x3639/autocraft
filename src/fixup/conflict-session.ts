@@ -102,8 +102,8 @@ export type ConflictSessionResult =
    */
   | { kind: "ok"; answers: Map<string, Map<number, string>>; whole: Map<string, string>; turnId: number }
   | { kind: "failed" | "refused"; reason: string }
-  /** A failure of AutoCraft's own or the Task Runner's: no try, the step runs again after its backoff. */
-  | { kind: "retry"; reason: string }
+  /** A failure of AutoCraft's own or the Task Runner's: no try, the step runs again after its backoff. `infra`: the workspace infrastructure's. */
+  | { kind: "retry"; reason: string; infra?: true }
   /** Nothing recorded and no try (as SessionPatch's wait). */
   | { kind: "wait"; reason: string };
 
@@ -140,7 +140,7 @@ export async function sessionResolution(r: { db: Db; deps: FixSessionDeps; git: 
       return { kind: "wait", reason: out.reason };
     }
     case "failed":
-      return { kind: out.startFailed || out.transient ? "retry" : "failed", reason: `fix session: ${out.reason}` };
+      return out.startFailed || out.transient ? { kind: "retry", reason: `fix session: ${out.reason}`, ...(out.infra && { infra: true as const }) } : { kind: "failed", reason: `fix session: ${out.reason}` };
     case "report":
       return { kind: "failed", reason: out.report.status === "blocked" ? `the fix session is blocked: ${out.report.blocked_reason ?? out.report.summary}` : `the fix session resolved nothing: ${out.report.summary}` };
     case "empty":

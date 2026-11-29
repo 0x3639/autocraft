@@ -345,7 +345,7 @@ export type PrFacts = {
   /** Failed tries at combining this head with the PRs it overlaps in a batch (src/merge/overlap.ts); absent when none failed. */
   overlapFailed?: { failures: number; reason: string | null };
   /** Fix-up of a take-fix review at the current head: its usable fixes, the tries used (since the merge approval on a PR approved for merge) and the final rows recorded at the head (fixups.state, no source). */
-  fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string; /** A failure of AutoCraft's own or GitHub's at the head: the fix-up runs again at `at`. */ retry?: { at: number; why: string } } | null;
+  fixup: { fixes: number; attempts: number; recorded: string[]; /** Ask comments at the head that never reached GitHub: the next one is due at `until` (ms), or the asks are final. */ unsent?: UnsentAsk; /** The reason of the latest hold row at the head (src/data/changes FixupAtHead). */ held?: string; /** A failure of AutoCraft's own or GitHub's at the head: the fix-up runs again at `at`. */ retry?: { at: number; why: string }; /** The reason of the head's infrastructure hold (INFRA_HOLD). */ infra?: string } | null;
   /**
    * An operator's fix-up (src/preapproval): `fix` is the queued one for the current head with the tries the PR's operator fix-ups used;
    * `hold` is true while a pre-approved merge waits for its fix-up, review or CI (or an operator fix-up request is still worked), so nothing merges meanwhile.
