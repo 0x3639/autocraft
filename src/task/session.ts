@@ -139,9 +139,12 @@ export const inputDeps: InputDeps = {
     return r.text;
   },
   async ciLogs(_db, task) {
-    const want = task.trigger.failingChecks;
+    const want = task.trigger.failingChecks ?? [];
     const at = task.trigger.ciAt ?? task.headAtStart;
-    if (!want?.length || !at) return [];
+    // A batch commit's failure with no check named (the history no longer holds its tests, or the log named none): every
+    // check that failed there.
+    const every = !want.length && task.trigger.ciAt !== undefined;
+    if ((!want.length && !every) || !at) return [];
     let r: Awaited<ReturnType<typeof readFailure>>;
     try {
       r = await readFailure(ghText, task.item.repo, at, [], { cap: CI_LOG_CAP });
@@ -149,7 +152,7 @@ export const inputDeps: InputDeps = {
       throw new InfraError("github", `the CI logs of ${task.item.repo}@${at.slice(0, 8)} could not be read: ${(e as Error).message}`);
     }
     if (r.kind === "skip") return [];
-    return r.failure.checks.filter((c) => want.includes(c.name))
+    return r.failure.checks.filter((c) => every || want.includes(c.name))
       .map((c) => ({ check: c.name, text: c.steps.map((s) => `==> ${s.job} / ${s.step}\n${s.tail}\n`).join("\n") || "(no failed step's log could be read)\n" }));
   },
   ownerStatements: async (db, item) => (await relatedStatements(db, item.repo, item.number)).map((s) => `${s.where} (${s.at.slice(0, 10)}): ${s.text}`),

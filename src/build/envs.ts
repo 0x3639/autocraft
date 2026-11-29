@@ -196,3 +196,9 @@ export async function kubeReport(db: Db, id: string, caps: Capabilities, slots: 
   const priorHealth = health ? (await loadEnvs(db, { ids: [id] }))[0]?.health ?? null : null;
   await reportKubeEnv(db, { id, caps, slots, health, priorHealth, reachable, at: new Date().toISOString() });
 }
+
+/** Why item sessions have no environment, given how many are eligible (src/task/workspace.ts sessionEnv); null when exactly one is. */
+export function sessionEnvProblem(eligible: number): string | null {
+  if (eligible === 1) return null;
+  return eligible ? `${eligible} kubernetes environments are enabled; item sessions need exactly one` : "no kubernetes environment is enabled";
+}

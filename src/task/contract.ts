@@ -49,6 +49,8 @@ export type TaskTrigger = {
   failingTests?: string[];
   /** `ci-fix`: the commit whose CI the failing checks come from when it is not the task's head (a batch the PR failed alone in). */
   ciAt?: string;
+  /** `ci-fix`: the merge batch the PR failed alone in, with its summary (the failure's tail when no check names it). */
+  failedBatch?: { id: number; summary: string | null };
   /** `review` delta: the commits since the accepted head. */
   from?: string;
   /** The review task whose findings a fix makes, or the question an answer came from. */

@@ -145,11 +145,16 @@ export function nextPr(f: PrFacts): Next {
     }
   }
   // 18a. The PR's own CI passes, but it failed alone in a batch on the default branch at this head: the batch's failures are
-  // its to fix, never another batch (a new head clears it).
+  // its to fix. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's yes on its failed-twice
+  // question, sets the batch aside (reduce.ts); and after a ci-fix, the default branch moving past the batch's base (facts).
   const alone = f.merge.failedAlone;
   if (alone && !f.merge.batch) {
     const checks = [...new Set(alone.failing.flatMap((t) => (t.check ? [t.check] : [])))];
-    return start(f, "ci-fix", null, { failingChecks: checks, failingTests: alone.failing.map((t) => t.id), ...(alone.commit ? { ciAt: alone.commit } : {}), ...(f.redMain ? { redMain: true as const } : {}) }, `Failed alone in merge batch ${alone.batch}`);
+    const trigger: TaskTrigger = {
+      failingChecks: checks, failingTests: alone.failing.map((t) => t.id), failedBatch: { id: alone.batch, summary: alone.summary },
+      ...(alone.commit ? { ciAt: alone.commit } : {}), ...(f.redMain ? { redMain: true as const } : {}),
+    };
+    return start(f, "ci-fix", null, trigger, `Failed alone in merge batch ${alone.batch}`);
   }
   // CI is green, or red with no new failures. A rule only a person can satisfy refuses a batched merge as well as a direct
   // one, so check 22 and the approver's access come before the queue.
@@ -280,13 +285,19 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     const ref = refs.task(task.id);
     return { kind: "backoff", ref, since: since(f, "backoff", ref), until: task.notBefore, detail: { taskId: task.id, infraFailures: task.infraFailures, layer: tries?.lastLayer } };
   }
-  // item: an autorepin waits on its upstream pull request until it merges or closes, and with `via` until the merge is on that branch (design 7.1).
+  // item: an autorepin waits on its open upstream pull request until it merges or closes; github: on what only GitHub can say,
+  // the merge reaching its `via` branch or an upstream the mirror does not have, read by the registered poll (design 7.1).
   const upstream = repinUpstream(task, f);
   if (upstream?.waits) {
+    if (upstream.on === "github") {
+      const ref = refs.item(upstream.item);
+      return { kind: "github", ref, since: since(f, "github", ref), detail: { what: "upstream", item: upstream.item, reason: upstream.waits, ...(upstream.via ? { branch: upstream.via } : {}) } };
+    }
     const ref = itemId(upstream.item);
     return { kind: "item", ref, since: since(f, "item", ref), detail: { item: upstream.item, why: "upstream-pr" } };
   }
-  // pod
+  // pod: no usable session environment at all is a misconfiguration (infra), not a pod without room.
+  if (f.pods.misconfigured) return infraWait(f, "workspace", id, f.pods.misconfigured);
   if (!f.pods.workspace) {
     const ref = refs.pool("workspace", f.item.repo);
     return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace" } };
@@ -461,11 +472,16 @@ export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction"
   const again: Command[] = task.kind === "do" && task.instruction ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }] : [];
   const what = `${KIND_WORDS[task.kind]}${task.kind === "review" && task.scope ? ` (${task.scope})` : ""}`;
   const checks = task.trigger.failingChecks;
+  // A ci-fix for a batch the PR failed alone in: a yes sets that batch aside and the queue tests the PR again (reduce.ts).
+  const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
+  const at = task.headAtStart ? short(task.headAtStart) : "the head";
   return {
     kind: "failed-twice",
-    text: `${what} failed twice at ${task.headAtStart ? short(task.headAtStart) : "the head"}${why ? `: ${why}` : ""}. Try again, or answer with instructions?`,
+    text: batch
+      ? `${what} failed twice at ${at}${why ? `: ${why}` : ""}. The PR failed alone in merge batch ${batch.id}. Batch it again, or answer with instructions?`
+      : `${what} failed twice at ${at}${why ? `: ${why}` : ""}. Try again, or answer with instructions?`,
     recommendation: again,
-    options: [{ label: "Try again", commands: again }, { label: "Hold", commands: [{ word: "hold" }] }],
+    options: [{ label: batch ? "Batch again" : "Try again", commands: again }, { label: "Hold", commands: [{ word: "hold" }] }],
     cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}) },
   };
 }

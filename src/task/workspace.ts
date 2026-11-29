@@ -10,7 +10,7 @@ import { assertFence } from "../db/fence.ts";
 import { addWorkspaceCalls, loadEnvs, markCalls } from "../data/build/index.ts";
 import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
-import { envSettings, listEnvs } from "../build/envs.ts";
+import { envSettings, listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { FETCH_CALL_MS, fetchDependencies } from "../build/workspace-fetch.ts";
 import { cargoLocksDiffer, READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
@@ -63,7 +63,8 @@ export function clusterApi(db: Db): KubeApi {
  */
 export async function sessionEnv(db: Db): Promise<string> {
   const k = (await listEnvs(db)).filter((e) => e.kind === "kubernetes" && e.enabled && !e.confidential && !e.settings?.warmWriter);
-  if (k.length !== 1) throw new InfraError("workspace", k.length ? `${k.length} kubernetes environments are enabled; item sessions need exactly one` : "no kubernetes environment is enabled");
+  const problem = sessionEnvProblem(k.length);
+  if (problem) throw new InfraError("workspace", problem);
   return k[0]!.id;
 }
 

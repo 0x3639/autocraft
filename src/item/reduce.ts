@@ -8,7 +8,8 @@ import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { headAccepted, loadFacts } from "./facts.ts";
+import { releaseFailedBatch } from "../data/merge/index.ts";
+import { headAccepted, loadFacts, readPins } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
 import { applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
@@ -53,6 +54,10 @@ export type ReduceDeps = {
   followUpEffects: typeof followUpEffects;
   postMergeReviewDue: typeof postMergeReviewDue;
   emit: typeof emit;
+  /** Sets aside the failed batch a PR failed alone in, when it still holds the head (Intent.release). */
+  releaseFailedBatch: typeof releaseFailedBatch;
+  /** An item's autorepin pins from GitHub, for the registered poll; called outside the transaction. */
+  readPins: typeof readPins;
 };
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
@@ -69,6 +74,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   loadFacts, headAccepted, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
+  releaseFailedBatch, readPins,
 };
 
 const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
@@ -94,7 +100,9 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
     const id = itemId(item);
     if (seen.has(id)) continue;
     seen.add(id);
-    out.push(await step(db, item, event.at, null, event.kind, d));
+    // The registered poll of an autorepin's upstream: GitHub is read here, before the step's write transaction.
+    const pins = event.kind === "time-due" ? await d.readPins(db, item) : undefined;
+    out.push(await step(db, item, event.at, null, event.kind, d, pins));
   }
   return out;
 }
@@ -132,6 +140,11 @@ export type Intent = {
   merged: string | null;
   /** The event was refused or read as nothing (an answer to a question that is not open, an ambiguous answer): it changes nothing. */
   refused: string | null;
+  /**
+   * The failed batch the PR failed alone in at `head` is set aside, so next() reads no failed-alone and the queue tests the PR
+   * again: its ci-fix found the failure is not the PR's, or a person answered yes on that ci-fix's failed-twice question.
+   */
+  release: { batch: number; head: string; by: string; why: string } | null;
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -141,13 +154,15 @@ export type ApplyCtx = {
   end?: RunEnd | null;
   /** For a run's end: the task's start head was accepted (I8). Absent: only when it is the row's accepted head itself. */
   startAccepted?: boolean;
+  /** For an answer: the task its question's cause names (a failed-twice question's task). */
+  causeTask?: Task | null;
   fns?: PureFns;
 };
 
 /** The pure functions of other modules applyIntent calls (the real ones unless a test passes its own). */
 type PureFns = Pick<ReduceDeps, "applyCommands" | "retryRule">;
 
-const blank = (row: ItemRow): Intent => ({ row, tasks: [], cancel: [], moves: [], asks: [], effects: [], line: null, merged: null, refused: null });
+const blank = (row: ItemRow): Intent => ({ row, tasks: [], cancel: [], moves: [], asks: [], effects: [], line: null, merged: null, refused: null, release: null });
 
 /** The intent an event changes on the row (commands, answers, outcomes, pushes), before next() runs. Pure. */
 export function applyEvent(row: ItemRow, event: ItemEvent, ctx: ApplyCtx = { facts: null }): ItemRow {
@@ -226,13 +241,29 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)` };
       const applied = fns.applyCommands(row, event.commands, event.by, { question: q, head: headOf(f), seenHead: f?.kind === "pr" ? event.head ?? null : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
-      return commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`);
+      const out = commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`);
+      // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
+      // same ci-fix at the same head would find the same nothing.
+      const batch = q.kind === "failed-twice" && q.cause.kind === "failed-twice" && q.cause.task === "ci-fix" && ctx.causeTask?.id === q.cause.taskId ? ctx.causeTask.trigger.failedBatch : undefined;
+      const yes = event.commands.every((c) => c.word === "yes" || c.word === "merge");
+      if (batch && yes && f?.kind === "pr" && f.merge.failedAlone?.batch === batch.id) {
+        out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${event.by.login} answered: ${event.text}` };
+      }
+      return out;
     }
     case "run-ended": {
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !LIVE.includes(task.state)) break;
       onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead));
+      // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
+      // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
+      // at the head counts as the failed try that asks.
+      const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
+      if (batch && end.end === "outcome" && end.outcome === "nothing-to-do" && f?.kind === "pr" && f.merge.failedAlone?.batch === batch.id
+        && task.headAtStart === f.github.head && triesOf(f, task).work === 0) {
+        it.release = { batch: batch.id, head: f.github.head, by: "core", why: end.result?.notThePrs ? "the CI fix found the failure is not the PR's" : "the CI fix found nothing to fix" };
+      }
       break;
     }
     case "run-lost": {
@@ -482,7 +513,8 @@ function viaOf(event: ItemEvent | null): Via | null {
  * write the state, the event line and the effects, all in one write transaction (I2, I9). A state change sends
  * `item-moved` for the items that wait on this one, after the commit.
  */
-async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps): Promise<Reduced> {
+async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>): Promise<Reduced> {
+  const factsDeps = pins?.size ? { pins } : undefined;
   return await db.write(async () => {
     const key = event ? eventKeyOf(event) : null;
     let row = await d.lockItemRow(db, item);
@@ -499,7 +531,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     const original = row;
     const unchanged = (why: string): Reduced => ({ item, before: original.state, after: original.state, next: nextOfRow(original, why), changed: false, line: null });
     if (key && (await d.eventApplied(db, item, key))) return unchanged("the event was applied before");
-    const facts0 = await d.loadFacts(db, item, at);
+    const facts0 = await d.loadFacts(db, item, at, factsDeps);
     if (!facts0) return unchanged("the item is not in the mirror or its repo is not tracked");
 
     // 1. The event's intent.
@@ -511,7 +543,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     if (task?.headAtStart && end?.end === "outcome" && end.outcome === "pushed" && original.kind === "pr") {
       startAccepted = task.headAtStart === original.acceptedHead || (await d.headAccepted(db, original, task.headAtStart));
     }
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, fns: d }) : blank(original);
+    const q0 = facts0.question;
+    const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId) : null;
+    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, causeTask, fns: d }) : blank(original);
     let wrote = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
@@ -532,6 +566,10 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) wrote = true;
     for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) wrote = true;
     for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
+    if (it.release && (await d.releaseFailedBatch(db, it.release.by, { ...item, head: it.release.head }, it.release.batch, it.release.why))) {
+      wrote = true;
+      notes.push(`merge batch ${it.release.batch} set aside (${it.release.why}); back in the merge queue`);
+    }
     let asked: Question | null = null;
     if (it.asks.length) {
       if (facts0.question && facts0.question.state === "open") await d.withdraw(db, facts0.question, "a newer question replaces it", at);
@@ -546,7 +584,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       version++;
       wrote = true;
     }
-    const facts1 = wrote ? await d.loadFacts(db, item, at) : facts0;
+    const facts1 = wrote ? await d.loadFacts(db, item, at, factsDeps) : facts0;
     // next() reads the event's row: the stored row's state and wait may be provisional.
     const facts: Facts = withFailedAlone(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
 

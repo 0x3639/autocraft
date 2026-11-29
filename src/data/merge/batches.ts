@@ -366,6 +366,21 @@ export async function supersedeFailedBatch(db: Db, by: string, key: { repo: stri
   });
 }
 
+/**
+ * Supersedes failed batch `batch` when it still holds the head, with the `batch-again` audit row naming `why`: the core sets
+ * aside a batch failure that is not the PR's. False when another batch, or none, holds the head.
+ */
+export async function releaseFailedBatch(db: Db, by: string, key: { repo: string; number: number; head: string }, batch: number, why: string): Promise<boolean> {
+  return await db.write(async () => {
+    const b = (await failedHolding(db, [key])).get(headOf(key.repo, key.number, key.head));
+    if (!b || b.id !== batch) return false;
+    const at = new Date().toISOString();
+    await applyUpdates(db, [{ id: b.id, at, set: { state: "superseded" } }]);
+    await addAudit(db, [{ login: by, action: "batch-again", target: refOf(key.repo, key.number), at, details: { head: key.head, batch: b.id, summary: b.summary, why } }]);
+    return true;
+  });
+}
+
 /** The failed batch holding each head of the PRs. 1 statement. */
 export async function loadFailedBatches(db: Db, refs: { repo: string; number: number }[]): Promise<Map<HeadRef, { id: number; summary: string | null }>> {
   return await failedHolding(db, refs);
