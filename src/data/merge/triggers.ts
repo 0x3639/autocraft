@@ -13,16 +13,14 @@ registerTriggerSource("queue",
   { table: "overlap_tries" },
 );
 
-// The build feature switches (settings rows `build_feature:*`); not planner input.
-registerTriggerSource("build-features",
-  { table: "screenshot_config" },
-);
-
 // Our workspace builds of PR heads (pr-builds feature); read by the item page and queue cards, not planner input.
 registerTriggerSource("pr-builds",
   { table: "pr_builds" },
 );
 
-registerTriggerSource("verify",
-  { table: "verifications" },
+// What decides an item's next pipeline step and its place in line: the merges and batches it is in.
+registerTriggerSource("steps",
+  { table: "merges" },
+  { table: "merge_batches" },
+  { table: "merge_batch_prs" },
 );

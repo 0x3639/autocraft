@@ -18,3 +18,11 @@ registerTriggerSource("nightly",
   { table: "nightly_results" },
   { table: "nightly_bench" },
 );
+
+// What the item trace reads that no page topic watches. A model call's progress line is not a change here.
+registerTriggerSource("trace",
+  { table: "agent_run_items" },
+  { table: "agent_run_tools" },
+  { table: "agent_runs", ops: ["INSERT"] },
+  { table: "agent_runs", ops: ["UPDATE"], when: "old.state IS NOT new.state OR old.ended_at IS NOT new.ended_at OR old.cost_usd IS NOT new.cost_usd OR old.summary IS NOT new.summary" },
+);

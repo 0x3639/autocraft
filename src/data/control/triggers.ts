@@ -32,3 +32,15 @@ registerTriggerSource("github",
 registerTriggerSource("access",
   { table: "audit", ops: ["DELETE"] },
 );
+
+// What decides an item's next pipeline step: its repo's switch, the breakers and the pipeline login.
+registerTriggerSource("steps",
+  { table: "stage_trips" },
+  { table: "tracked_repos" },
+  { table: "settings", when: "new_key = 'pipeline_login'" },
+);
+
+// What runRank reads (src/rank/index.ts): which repos are tracked.
+registerTriggerSource("rank-inputs",
+  { table: "tracked_repos" },
+);

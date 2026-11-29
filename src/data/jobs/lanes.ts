@@ -1,4 +1,4 @@
-// Lane lists, lane state and the planner's gate inputs (M07 jobs).
+// Lane state and the planner's gate inputs (M07 jobs).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
@@ -6,8 +6,8 @@ import { itemsStartedSince, limitResets } from "./cross.ts";
 import { loadHeldLeaseKeys } from "./leases.ts";
 import { PACED_SUMMARY, RUNNER_STOPPED } from "./fragments.ts";
 import { loadLiveJobs } from "./queue.ts";
-import { approvedOf, nowIso, numberOf, perItemOf } from "./sql.ts";
-import type { EndedJob, FpRecord, JobState, LaneInputs, LaneRun, LaneStateKind, LaneStatePut, LaneStateRow, StoredLane, StoredLaneItems, StallRecord, StreakRow, WorkflowFailure } from "./types.ts";
+import { nowIso, numberOf, perItemOf } from "./sql.ts";
+import type { EndedJob, FpRecord, JobState, LaneInputs, LaneStateKind, LaneStatePut, LaneStateRow, StreakRow } from "./types.ts";
 
 const PIPELINE_USER = "pipeline";
 /** Pipeline jobs of the last this-many ids are looked at for failure streaks; older failures no longer delay anything. */
@@ -73,49 +73,10 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
   };
 }
 
-/**
- * Lanes with items are upserted and lanes with none are deleted; with `keepOthers` false every stored lane not named is
- * deleted too. A caller that holds the stored lists passes only the changed lanes with `keepOthers` true. One `db.write`.
- */
-export async function saveLanes(db: Db, lanes: { lane: string; total: number; items: unknown[]; at: string }[], keepOthers = false): Promise<void> {
-  const q = queryDb(db);
-  const full = lanes.filter((l) => l.items.length > 0);
-  const empty = lanes.filter((l) => l.items.length === 0).map((l) => l.lane);
-  if (keepOthers && !lanes.length) return;
-  await db.write(async () => {
-    for (const part of kx.batches(full)) {
-      await q.run(q.k.insertInto("lane_next").values(part.map((l) => ({ lane: l.lane, total: l.total, items: JSON.stringify(l.items), at: l.at })))
-        .onConflict((oc) => oc.column("lane").doUpdateSet(kx.excluded(["total", "items", "at"]))));
-    }
-    if (!keepOthers) await q.run(q.k.deleteFrom("lane_next").where(kx.inList(db, "lane", full.map((l) => l.lane), "text", true)));
-    else if (empty.length) await q.run(q.k.deleteFrom("lane_next").where(kx.inList(db, "lane", empty)));
-  });
-}
-
-/** The stored lane lists, by lane name. */
-export async function loadLanes(db: Db, names?: string[]): Promise<StoredLaneItems> {
-  const out: StoredLaneItems = new Map();
-  if (names && !names.length) return out;
-  const q = queryDb(db);
-  for (const r of await q.all(q.k.selectFrom("lane_next").select(["lane", "total", "items", "at"]).$if(!!names, (b) => b.where(kx.inList(db, "lane", names!))))) {
-    out.set(r.lane, { lane: r.lane, total: Number(r.total), items: JSON.parse(r.items) as unknown[], at: r.at } satisfies StoredLane);
-  }
-  return out;
-}
-
-/** One upsert for everything a pass or an apply writes: fingerprints, resets, cursors, marks. The last row of a key wins. */
-/** The step name under which a per-item job's input fingerprint is kept (one per step and PR). */
-export const itemFpStep = (step: string, number: number): string => `${step}:pr:${number}`;
-/** A per-item fingerprint row: itemFpStep, or the name approved-lane jobs kept theirs under before. */
+/** A per-item fingerprint row (`<step>:pr:<n>`), or the name approved-lane jobs kept theirs under before. */
 const itemFp = (db: Db, eb: kx.AnyEb) => eb.or([kx.like(db, eb.ref("step"), eb.val("%:pr:%")), kx.like(db, eb.ref("step"), eb.val("%:approved:%"))]);
 
-/** Deletes the per-item fingerprints of jobs older than the streak window: their ends are no longer read (loadLaneInputs). */
-export async function pruneItemFps(db: Db): Promise<number> {
-  const q = queryDb(db);
-  return (await q.run(q.k.deleteFrom("lane_state").where("kind", "=", "fp").where((eb) => itemFp(db, eb))
-    .where((eb) => eb.or([eb("job_id", "is", null), eb("job_id", "<=", eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STREAK_WINDOW))])))).changes;
-}
-
+/** One upsert for everything a pass or an apply writes: fingerprints, resets, cursors, marks. The last row of a key wins. */
 export async function saveLaneState(db: Db, rows: LaneStatePut[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
@@ -146,98 +107,6 @@ export async function loadLaneState(db: Db, kinds?: LaneStateKind[]): Promise<Ma
   const rows = await q.all(q.k.selectFrom("lane_state").select(["kind", "step", "repo", "value", "job_id", "at"]).$narrowType<{ kind: LaneStateKind }>()
     .$if(!!kinds, (b) => b.where("kind", "in", kinds!)));
   return new Map(rows.map((r) => [`${r.kind}|${r.step}|${r.repo}`, r]));
-}
-
-/**
- * Compare-and-set on a `lane_state` row of kind `mark`: sets the time only when the stored one is older than
- * `minGapMs` (or there is none); true when this caller won.
- */
-export async function claimMark(db: Db, name: string, nowMs: number, minGapMs: number): Promise<boolean> {
-  const q = queryDb(db);
-  const at = new Date(nowMs).toISOString(), threshold = new Date(nowMs - minGapMs).toISOString();
-  const won = await q.all(q.k.insertInto("lane_state").values({ kind: "mark", step: name, repo: "", value: at, job_id: null, at })
-    .onConflict((oc) => oc.columns(["kind", "step", "repo"]).doUpdateSet(kx.excluded(["value", "at"])).where("lane_state.value", "<=", threshold)).returning("step"));
-  return won.length > 0;
-}
-
-/**
- * The pipeline's ended jobs of the approved lane (one PR each) of `steps` for the PRs `refs` that ended after `since`, among the last
- * STREAK_WINDOW job ids, oldest first. Which count as the item's own failures is the workflow's call (src/workflow/advance.ts laneFailures).
- */
-export async function loadLaneRuns(db: Db, refs: readonly { repo: string; number: number }[], since: string, steps: readonly string[]): Promise<LaneRun[]> {
-  if (!refs.length || !steps.length) return [];
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("jobs").select(["repo", "step", "id", "state", "ended_at", "error"]).select(() => [numberOf(db).as("number"), kx.jsonText(db, "params", "$.head").as("head")])
-    .where("id", ">", (eb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STREAK_WINDOW))
-    .where("requested_by", "=", PIPELINE_USER).where("ended_at", ">", since).where("state", "in", ["done", "failed"])
-    .where((eb) => kx.inList(db, eb.ref("step"), steps)).where((eb) => kx.inList(db, eb.ref("repo"), [...new Set(refs.map((r) => r.repo))]))
-    .where(kx.inList(db, numberOf(db), [...new Set(refs.map((r) => r.number))], "bigint"))
-    .where((eb) => approvedOf(db, eb)).where((eb) => notPaced(db, eb))
-    .orderBy("id"));
-  const wanted = new Set(refs.map((r) => `${r.repo}#${r.number}`));
-  return rows.flatMap((r) => {
-    const number = r.number === null ? NaN : Number(r.number);
-    return r.repo !== null && r.ended_at !== null && wanted.has(`${r.repo}#${number}`)
-      ? [{ repo: r.repo, number, step: r.step, id: Number(r.id), state: r.state as LaneRun["state"], endedAt: r.ended_at, head: (r.head as string | null) ?? null, error: r.error }] : [];
-  });
-}
-
-/** The lane_state mark of the live workflows whose check keeps failing (src/workflow/advance.ts), as the runner stored them last. */
-export const WORKFLOW_FAILURES_MARK = "workflow_failures";
-
-/** Parses the stored mark; an empty or unreadable one is none. */
-export function workflowFailuresOf(value: string | null | undefined): WorkflowFailure[] {
-  if (!value) return [];
-  try {
-    const v = JSON.parse(value) as unknown;
-    return Array.isArray(v) ? v.filter((x): x is WorkflowFailure => !!x && typeof x === "object" && typeof (x as WorkflowFailure).id === "number" && typeof (x as WorkflowFailure).ref === "string") : [];
-  } catch { return []; }
-}
-
-export async function saveWorkflowFailures(db: Db, list: readonly WorkflowFailure[]): Promise<void> {
-  await saveLaneState(db, [{ kind: "mark", step: WORKFLOW_FAILURES_MARK, value: list.length ? JSON.stringify(list) : "" }]);
-}
-
-export async function loadWorkflowFailures(db: Db): Promise<WorkflowFailure[]> {
-  const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("lane_state").select("value").where("kind", "=", "mark").where("step", "=", WORKFLOW_FAILURES_MARK).where("repo", "=", ""));
-  return workflowFailuresOf(r?.value);
-}
-
-/** The lane_state mark of the workflows and batches the stall guard tracks (src/workflow/stall-guard.ts), as the runner stored them last. */
-export const STALLS_MARK = "stalls";
-
-/** Parses the stored mark; an empty or unreadable one is none. */
-export function stallsOf(value: string | null | undefined): StallRecord[] {
-  if (!value) return [];
-  try {
-    const v = JSON.parse(value) as unknown;
-    return Array.isArray(v) ? v.filter((x): x is StallRecord => !!x && typeof x === "object" && typeof (x as StallRecord).key === "string" && typeof (x as StallRecord).since === "string") : [];
-  } catch { return []; }
-}
-
-export async function saveStalls(db: Db, list: readonly StallRecord[]): Promise<void> {
-  await saveLaneState(db, [{ kind: "mark", step: STALLS_MARK, value: list.length ? JSON.stringify(list) : "" }]);
-}
-
-export async function loadStalls(db: Db): Promise<StallRecord[]> {
-  const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("lane_state").select("value").where("kind", "=", "mark").where("step", "=", STALLS_MARK).where("repo", "=", ""));
-  return stallsOf(r?.value);
-}
-
-/**
- * Deletes the job fingerprints that could hold an item back as unchanged since a job that handled nothing (the stall guard's re-plan):
- * the per-item ones of its `numbers` (itemFpStep), and the repo jobs' of the `steps` whose lanes work its due actions.
- */
-export async function dropItemFps(db: Db, items: readonly { repo: string; numbers: readonly number[]; steps: readonly string[] }[]): Promise<number> {
-  const wanted = items.filter((i) => i.numbers.length || i.steps.length);
-  if (!wanted.length) return 0;
-  const q = queryDb(db);
-  return (await q.run(q.k.deleteFrom("lane_state").where("kind", "=", "fp").where((eb) => eb.or(wanted.map((i) => eb.and([
-    eb("repo", "=", i.repo),
-    eb.or([...i.numbers.map((n) => kx.like(db, eb.ref("step"), eb.val(`%:pr:${n}`))), ...(i.steps.length ? [kx.inList(db, "step", [...i.steps])] : [])]),
-  ])))))).changes;
 }
 
 /** The lane_state mark of the item core's last sweep (src/runner/core-steps.ts sweepStep): what it corrected and the invariants it found broken. */

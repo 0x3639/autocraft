@@ -47,8 +47,10 @@ before(async () => {
   await e.run("pdfcraft", 1, "m", "h", vec(0, 1), "t");
   await src.prepare("INSERT INTO settings VALUES ('secret_setting', 'SETTING-VALUE')").run();
   await src.prepare("INSERT INTO audit (at, login, action, details) VALUES ('t', 'a', 'x', 'AUDIT-VALUE')").run();
-  await src.prepare(`INSERT INTO decisions (id, kind, repo, number, question, options, asked_at, answer, answer_note, answered_by, answered_at)
-    VALUES ('d1', 'scope', 'photocraft', 7, 'Take it?', '[{"key":"take","label":"Take it"}]', 't', 'take', ?, 'op', '2026-02-01T00:00:00Z')`).run(PRIVATE);
+  await src.prepare(`INSERT INTO questions (repo, number, kind, text, recommendation, cause, asked_at, state, answered_by, answered_at, answer_text)
+    VALUES ('photocraft', 7, 'decision', 'Take it?', '[]', '{}', 't', 'answered', 'op', '2026-02-01T00:00:00Z', ?)`).run(PRIVATE);
+  await src.prepare("INSERT INTO item_events (repo, number, at, kind, actor, state_after, line) VALUES ('photocraft', 7, 't', 'answer', 'op', 'idle', ?)").run(PRIVATE);
+  await src.prepare("INSERT INTO tasks (repo, number, kind, scope, instruction, state, created_at) VALUES ('photocraft', 7, 'do', 'read-only', ?, 'queued', 't')").run(PRIVATE);
   await src.close();
   first = await writeTestSnapshot(join(dir, "mirror.db"), snap);
   db = openDb(snap);
@@ -57,7 +59,7 @@ before(async () => {
 describe("snapshot", () => {
   test("holds items and comments, and nothing private", () => {
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((t) => t.name);
-    for (const t of ["settings", "audit", "access", "sessions", "decisions", "decision_comments", "decision_opinions", "decision_outcomes"]) assert.ok(!tables.includes(t), t);
+    for (const t of ["settings", "audit", "access", "sessions", "questions", "item_events", "item_state", "tasks", "task_runs"]) assert.ok(!tables.includes(t), t);
     const dump = JSON.stringify(db.prepare("SELECT * FROM meta").all());
     assert.ok(!dump.includes(PRIVATE) && !dump.includes("SETTING-VALUE") && !dump.includes("AUDIT-VALUE"));
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM comments").get() as { n: number }).n, 2);

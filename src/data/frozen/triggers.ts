@@ -1,5 +1,6 @@
 // The live topics of the old core's tables, frozen at the cut-over (design 8.2): nothing writes them under the item core, and their
-// triggers stay as they are until the tables are dropped after the rollback window, so the schema does not change with the deletion.
+// triggers stay as they are until the tables are dropped after the rollback window, so the schema does not change with the deletion
+// and a release pinned for a rollback finds the triggers it made. The sources of the kept tables are their own modules'.
 import { registerTriggerSource } from "../../db/live.ts";
 
 /** The candidate states of src/workflow/auto-stop.ts, on a plan of a PR the automatic merge rule takes up by itself (PlanView.auto). */
@@ -21,67 +22,27 @@ registerTriggerSource("auto-stops",
   { table: "item_plans", ops: ["UPDATE"], when: `${AUTO_STOP} AND (old.state IS NOT new.state OR old.reasons IS NOT new.reasons OR old.view NOT ${AUTO})` },
 );
 
-// What decides an item's next pipeline step and its place in line (src/rank/position.ts). Narrower than the page topics:
-// no comment writes, and only the item columns that change a step.
+// The old core's tables among what decides an item's next pipeline step and its place in line.
 registerTriggerSource("steps",
-  { table: "items", ops: ["INSERT","DELETE"] },
-  { table: "items", ops: ["UPDATE"], when: "old.state IS NOT new.state OR old.head_oid IS NOT new.head_oid OR old.kind IS NOT new.kind OR old.author IS NOT new.author" },
-  { table: "dupe_group_items" },
-  { table: "item_rank" },
-  { table: "classifications", ops: ["INSERT","DELETE"] },
-  { table: "classifications", ops: ["UPDATE"], when: "old.classifier IS NOT new.classifier OR old.run_id IS NOT new.run_id OR old.at IS NOT new.at OR old.type_label IS NOT new.type_label OR old.want IS NOT new.want OR old.reference IS NOT new.reference OR old.flags IS NOT new.flags OR old.dup_of IS NOT new.dup_of OR old.reason IS NOT new.reason OR old.probs IS NOT new.probs OR old.input_hash IS NOT new.input_hash" },
-  { table: "opus_reviews" },
   { table: "verifications" },
   { table: "implementations" },
   { table: "postmerge_followups" },
   { table: "premerge_reviews" },
   { table: "premerge_followups" },
   { table: "review_followups" },
-  { table: "pr_checks" },
   { table: "push_outcomes" },
-  { table: "stage_trips" },
-  { table: "merges" },
-  { table: "merge_batches" },
-  { table: "merge_batch_prs" },
-  { table: "tracked_repos" },
   { table: "item_workflows" },
-  { table: "settings", when: "new_key = 'pipeline_login'" },
-  { table: "classify_state", ops: ["INSERT","UPDATE"], when: "new.kind = 'current_run'" },
-  { table: "classify_state", ops: ["DELETE"], when: "old.kind = 'current_run'" },
 );
 
-// What runRank reads (src/rank/index.ts): the rank lane's work test. Only the columns and settings that move a score.
-registerTriggerSource("rank-inputs",
-  { table: "items", ops: ["INSERT","DELETE"] },
-  { table: "items", ops: ["UPDATE"], when: "old.state IS NOT new.state OR old.kind IS NOT new.kind OR old.additions IS NOT new.additions OR old.deletions IS NOT new.deletions" },
-  { table: "item_priority", ops: ["INSERT","DELETE"] },
-  { table: "item_priority", ops: ["UPDATE"], when: "old.impact IS NOT new.impact OR old.score IS NOT new.score" },
-  { table: "classifications" },
-  { table: "tracked_repos" },
-  { table: "classify_state", ops: ["INSERT","UPDATE"], when: "new.kind = 'current_run'" },
-  { table: "classify_state", ops: ["DELETE"], when: "old.kind = 'current_run'" },
-);
-
-// What the item trace reads that no page topic watches. A model call's progress line is not a change here.
+// The old core's tables the item trace reads.
 registerTriggerSource("trace",
   { table: "model_checks" },
   { table: "conflict_merges" },
-  { table: "job_items" },
-  { table: "opus_review_history" },
   { table: "plan_history" },
   { table: "patch_checks" },
-  { table: "pr_files" },
-  { table: "pr_commits" },
   { table: "screenshot_runs" },
-  { table: "item_activity" },
-  { table: "agent_run_items" },
-  { table: "agent_run_tools" },
   { table: "workflow_events", ops: ["INSERT", "UPDATE"], when: "new.kind <> 'archived'" },
   { table: "workflow_events", ops: ["DELETE"], when: "old.kind <> 'archived'" },
-  { table: "agent_runs", ops: ["INSERT"] },
-  { table: "jobs", ops: ["INSERT"] },
-  { table: "jobs", ops: ["UPDATE"], when: "old.state IS NOT new.state OR old.started_at IS NOT new.started_at OR old.ended_at IS NOT new.ended_at" },
-  { table: "agent_runs", ops: ["UPDATE"], when: "old.state IS NOT new.state OR old.ended_at IS NOT new.ended_at OR old.cost_usd IS NOT new.cost_usd OR old.summary IS NOT new.summary" },
 );
 
 // Started items of the maintainer workflow: entry, approval, weight, plan, blocker, recommendation. Planner input.
@@ -106,7 +67,60 @@ registerTriggerSource("actions",
   { table: "workflow_actions" },
 );
 
-// A Task Runner taken onto an item's work changes which runners may claim its queued calls: what a held claim reacts to. Not planner input.
-registerTriggerSource("remote-queue",
-  { table: "item_runners" },
+// The planner's lane fingerprints.
+registerTriggerSource("plans",
+  { table: "lane_next" },
+);
+
+// The stage log's latest row per item, kept by a trigger for the old planner.
+registerTriggerSource("stages",
+  { table: "item_stage" },
+);
+
+registerTriggerSource("mainci",
+  { table: "main_fixes" },
+);
+
+// The screenshot setup of the Verify step.
+registerTriggerSource("build-features",
+  { table: "screenshot_config" },
+);
+
+// Issue implementations, their checks and reviews, and the Implement switches.
+registerTriggerSource("fixes",
+  { table: "patch_checks" },
+  { table: "implementations" },
+  { table: "implementation_rounds" },
+  { table: "settings", when: "new_key LIKE 'build\\_feature:implement%' ESCAPE '\\'" },
+  { table: "issue_reviews" },
+);
+
+registerTriggerSource("verify",
+  { table: "fixups" },
+  { table: "ci_fixes" },
+  { table: "verifications" },
+);
+
+registerTriggerSource("postmerge",
+  { table: "postmerge_reviews" },
+  { table: "postmerge_followups" },
+  { table: "premerge_reviews" },
+  { table: "premerge_followups" },
+  { table: "review_followups" },
+);
+
+registerTriggerSource("conversations",
+  { table: "conversations" },
+  { table: "conversation_turns" },
+  { table: "conversation_cards" },
+);
+
+// The old core's planner inputs (src/db/plan-inputs.ts): a conflict merge, a stale review, a review gate read.
+registerTriggerSource("plan-inputs",
+  { table: "conflict_merges" },
+  { table: "review_state", ops: ["INSERT"], when: "new.stale_at IS NOT NULL" },
+  { table: "review_state", ops: ["UPDATE"], when: "old.stale_at IS NOT new.stale_at" },
+  { table: "review_gates", ops: ["INSERT"], when: "new.read_at IS NOT NULL" },
+  { table: "review_gates", ops: ["UPDATE"], when: `old.blocked IS NOT new.blocked OR old.by_login IS NOT new.by_login
+    OR (old.read_at IS NOT new.read_at AND EXISTS (SELECT 1 FROM items gi WHERE gi.repo = new.repo AND gi.number = new.number AND COALESCE(gi.updated_at, '') >= COALESCE(old.read_at, '')))` },
 );

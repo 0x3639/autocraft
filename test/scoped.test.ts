@@ -10,15 +10,11 @@ test("a scoped handle sees tracked repos only and writes through main. to every 
     const item = db.prepare("INSERT INTO main.items (repo, number, kind, state, title, updated_at) VALUES (?, ?, 'issue', 'OPEN', 't', '2026-01-01')");
     await item.run("app", 1);
     await item.run("other", 2);
-    const batch = db.prepare("INSERT INTO main.decisions (id, kind, repo, number, items, question, options, asked_at) VALUES (?, 'merge', NULL, NULL, ?, 'q', '[]', '2026-01-01')");
-    await batch.run("b-app", JSON.stringify([{ repo: "app", number: 1 }]));
-    await batch.run("b-mixed", JSON.stringify([{ repo: "app", number: 1 }, { repo: "other", number: 2 }]));
     await db.scope();
 
     const repos = async (sql: string) => (await db.prepare(sql).all() as { repo: string }[]).map((r) => r.repo).sort();
     assert.deepEqual(await repos("SELECT repo FROM items"), ["app"]);
     assert.deepEqual(await repos("SELECT repo FROM main.items"), ["app", "other"]);
-    assert.deepEqual((await db.prepare("SELECT id FROM decisions ORDER BY id").all()).map((r) => r.id), ["b-app"], "a batch with an untracked item is hidden");
 
     await item.run("other", 3);
     assert.deepEqual(await repos("SELECT repo FROM main.items WHERE number = 3"), ["other"]);

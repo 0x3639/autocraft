@@ -11,7 +11,6 @@
 // writes each answer to DIR. Drops the database at the end. `scripts/pg-test.sh start` gives a throwaway server.
 import { randomBytes } from "node:crypto";
 import { apiRoutes } from "../src/dash/api/index.ts";
-import { live } from "../src/dash/api/live.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { TokenBox } from "../src/dash/server/crypto.ts";
@@ -19,7 +18,6 @@ import { createApp, SESSION_COOKIE } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { createSession } from "../src/dash/server/sessions.ts";
 import type { DbStats } from "../src/db/index.ts";
-import { refreshPlanCache } from "../src/core/plan-cache.ts";
 import * as kx from "../src/db/kx.ts";
 import { connectDb } from "../src/db/open.ts";
 import { queryDb, type QueryDb as Db } from "../src/db/query-db.ts";
@@ -95,35 +93,39 @@ async function seed(db: Db): Promise<void> {
   await insertAll(db, "classifications", classes);
   await insertAll(db, "pr_checks", checks);
   await insertAll(db, "pr_files", files);
-  const workflows: Record<string, unknown>[] = [];
+  // Started items of the core: two in three ask a question, the others have a running task; each has its history lines.
+  const states: Record<string, unknown>[] = [], questions: Record<string, unknown>[] = [], tasks: Record<string, unknown>[] = [], events: Record<string, unknown>[] = [];
   for (let i = 0; i < Math.min(300, REPOS * ITEMS); i++) {
     const repo = repos[i % REPOS]!, number = Math.floor(i / REPOS) + 1;
-    const pr = number <= PRS, rec = i % 3 !== 0;
-    workflows.push({ repo, number, kind: pr ? "pr" : "issue", entry: pr ? "review" : "implement", state: rec ? "recommending" : "running", started_by: "op", started_at: iso(i * 11 + 5), started_via: "dashboard",
-      rec: rec ? JSON.stringify({ text: "Looks right.", parts: { fix: [], drop: [] }, merges: pr }) : null, rec_at: rec ? iso(i * 11) : null, updated_at: iso(i * 11) });
+    const pr = number <= PRS, asking = i % 3 !== 0, at = iso(i * 11);
+    states.push({ repo, number, kind: pr ? "pr" : "issue", state: asking ? "asking" : "working", goal: pr ? "merge" : "implement", full_review: pr ? 1 : 0,
+      started_by: "op", started_at: iso(i * 11 + 5), started_via: "dashboard", updated_at: at });
+    if (asking) questions.push({ repo, number, kind: "recommendation", text: "Looks right. Merge it?", recommendation: JSON.stringify([{ word: "merge", fullReview: false }]), cause: "{}", asked_at: at, inbox: '["op"]', state: "open" });
+    else tasks.push({ repo, number, kind: pr ? "review" : "implement", pushes: pr ? 0 : 1, state: "running", head_at_start: pr ? `h${number}` : null, created_at: at });
+    events.push({ repo, number, at: iso(i * 11 + 5), kind: "command", actor: "op", via: "dashboard", state_before: "idle", state_after: "working", line: `op started ${pr ? "review and merge" : "implement"}` });
+    if (asking) events.push({ repo, number, at, kind: "run-ended", state_before: "working", state_after: "asking", line: "AutoCraft asked: Looks right. Merge it?" });
   }
-  await insertAll(db, "item_workflows", workflows);
+  await insertAll(db, "item_state", states);
+  await insertAll(db, "questions", questions);
+  await insertAll(db, "tasks", tasks);
+  await insertAll(db, "item_events", events);
   const jobs: Record<string, unknown>[] = [];
   for (let i = 0; i < 2000; i++) {
     const running = i < 10, queued = !running && i < 50;
-    jobs.push({ step: ["opus-review", "classify", "fixup", "sync"][i % 4], params: "{}", requested_by: "pipeline", requested_at: iso(i * 3 + 1), state: running ? "running" : queued ? "queued" : i % 9 ? "done" : "failed",
+    jobs.push({ step: ["task", "classify", "item", "sync"][i % 4], params: "{}", requested_by: "pipeline", requested_at: iso(i * 3 + 1), state: running ? "running" : queued ? "queued" : i % 9 ? "done" : "failed",
       started_at: queued ? null : iso(i * 3 + 1), ended_at: running || queued ? null : iso(i * 3), repo: repos[i % REPOS], progress: running ? "working" : null, error: i % 9 ? null : "exit 1" });
   }
   await insertAll(db, "jobs", jobs);
   const ids = (await db.all(db.k.selectFrom("jobs").select(["id", "repo"]).orderBy("id"))) as { id: number; repo: string }[];
   await insertAll(db, "job_items", ids.map((j, i) => ({ job_id: j.id, repo: j.repo, number: (i % ITEMS) + 1, at: iso(i * 3) })));
   const runRows: Record<string, unknown>[] = ids.slice(0, 1500).map((j, i) => ({
-    job_id: j.id, step: "opus-review", stage: 5, prompt_id: "p", prompt_version: "1", provider: "claude", model: "opus",
+    job_id: j.id, step: "task", stage: 5, prompt_id: "task.review.full", prompt_version: "1", provider: "claude", model: "opus",
     items: JSON.stringify([{ repo: j.repo, number: (i % ITEMS) + 1 }]), item_count: 1, state: i < 4 ? "running" : "done", started_at: iso(i * 3 + 1), ended_at: i < 4 ? null : iso(i * 3), cost_usd: 0.12,
   }));
   await insertAll(db, "agent_runs", runRows);
   const runIds = (await db.all(db.k.selectFrom("agent_runs").select(["id", "items"]).orderBy("id"))) as { id: number; items: string }[];
   await insertAll(db, "agent_run_items", runIds.map((r) => ({ run_id: r.id, ...(JSON.parse(r.items) as { repo: string; number: number }[])[0] })));
   await insertAll(db, "sync_runs", Array.from({ length: 50 }, (_, i) => ({ started_at: iso(i * 10 + 1), ended_at: iso(i * 10), mode: "full", items: 10, error: null })));
-  await insertAll(db, "settings", [{ key: "liveness_at", value: iso(5) }, { key: "liveness_open", value: "4000" }]);
-  await insertAll(db, "liveness_items", Array.from({ length: 150 }, (_, i) => ({
-    repo: repos[i % REPOS], number: (i % ITEMS) + 1, kind: "pr", verdict: i % 3 ? "long" : "stuck", cause: "no-wait", state: "OPEN", wait: null, phase: "review", since: iso(i * 30 + 600), checked_at: iso(5),
-  })));
   await insertAll(db, "build_envs", Array.from({ length: 3 }, (_, i) => ({ id: `env${i}`, label: `Env ${i}`, kind: "pod", slots: 4, key_hash: `k${i}`, created_at: iso(1000) })));
   await insertAll(db, "build_tasks", Array.from({ length: 300 }, (_, i) => ({
     step: "prbuild", repo: repos[i % REPOS], number: (i % ITEMS) + 1, head_sha: `h${(i % ITEMS) + 1}`, requires: "{}", plan: "{}", state: i < 5 ? "running" : "done", queued_at: iso(i * 5 + 2),
@@ -132,8 +134,8 @@ async function seed(db: Db): Promise<void> {
 
 /** Waiting model calls, and Task Runners that asked for work a moment ago; every second repo holds a merge batch. */
 async function seedCalls(db: Db): Promise<void> {
-  const bundle: Omit<TaskBundle, "callId"> = { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 600, maxTurns: 10, stdin: "x".repeat(20_000), system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
-  for (let i = 0; i < 30; i++) await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", bundle, items: [{ repo: `repo${i % REPOS}`, number: i % PRS + 1 }], level: i % 5, maxAttempts: 2 }, Date.now());
+  const bundle: Omit<TaskBundle, "callId"> = { promptId: "task.review.full", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 600, maxTurns: 10, stdin: "x".repeat(20_000), system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
+  for (let i = 0; i < 30; i++) await enqueueCall(db, { promptId: "task.review.full", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", bundle, items: [{ repo: `repo${i % REPOS}`, number: i % PRS + 1 }], level: i % 5, maxAttempts: 2 }, Date.now());
   const helpers: Record<string, unknown>[] = [];
   for (let i = 0; i < 4; i++) {
     const login = i % 2 ? "mt" : "op";
@@ -150,16 +152,14 @@ async function seedCalls(db: Db): Promise<void> {
 
 const ROUTES: [string, Record<string, string>, string?][] = [
   ["/api/me", {}], ["/api/me/settings", {}], ["/api/repos", {}], ["/api/repos/owners", {}], ["/api/progress", {}], ["/api/account/discord", {}], ["/api/mention", {}],
-  // The live board's data: GET /api/live itself is the event stream. And the MCP tools an agent polls (a POST to /mcp).
-  ["/api/bench/live", {}], ["mcp:get_item", { item: "repo1#1" }], ["mcp:my_items", {}], ["mcp:list_merge_queue", {}],
-  ["/api/maintain/home", {}], ["/api/maintain/items", {}], ["/api/maintain/items", {}, "q=item"], ["/api/maintain/items/:repo/:n", { repo: "repo1", n: "1" }],
-  ["/api/maintain/queue", {}], ["/api/maintain/repos", {}], ["/api/maintain/stats", {}],
-  ["/api/items/:repo/:n/page", { repo: "repo1", n: "1" }], ["/api/items/:repo/:n/page", { repo: "repo1", n: "1" }, "since=<stamp>"], ["/api/items/:repo/:n", { repo: "repo1", n: "1" }], ["/api/items/:repo/:n/peek", { repo: "repo1", n: "1" }],
-  ["/api/items/:repo/:n/trace", { repo: "repo1", n: "1" }], ["/api/items/:repo/:n/chat", { repo: "repo1", n: "1" }], ["/api/similar/:repo/:n", { repo: "repo1", n: "1" }],
-  ["/api/queue/page", {}], ["/api/next", {}], ["/api/model-queue", {}], ["/api/runners", {}], ["/api/activity", {}], ["/api/activity", {}, "since=<stamp>"], ["/api/agents", {}], ["/api/agents/:id", { id: "20" }],
+  // The MCP tools an agent polls (a POST to /mcp).
+  ["mcp:get_item", { item: "repo1#1" }], ["mcp:my_items", {}], ["mcp:list_merge_queue", {}],
+  ["/api/v2/home", {}], ["/api/v2/items", {}], ["/api/v2/items", {}, "q=item"], ["/api/v2/items", {}, "label=Needs answer"], ["/api/v2/items/:repo/:n", { repo: "repo1", n: "1" }],
+  ["/api/v2/items/:repo/:n/github", { repo: "repo1", n: "1" }], ["/api/v2/queue", {}], ["/api/v2/agents", {}], ["/api/v2/stats", {}], ["/api/v2/enabled", {}],
+  ["/api/maintain/asked", {}], ["/api/maintain/repos", {}], ["/api/model-queue", {}], ["/api/runners", {}],
   ["/api/search", {}, "q=item"], ["/api/repos/all", {}], ["/api/envs", {}], ["/api/envs/caches", {}], ["/api/tasks", {}], ["/api/workspaces", {}], ["/api/main-ci", {}], ["/api/main-ci/summary", {}],
-  ["/api/pipeline", {}], ["/api/pipeline/jobs", {}], ["/api/pipeline/jobs/:id", { id: "20" }], ["/api/pipeline/state", {}], ["/api/rates", {}], ["/api/prompts", {}], ["/api/audit", {}], ["/api/cost", {}], ["/api/classifiers", {}], ["/api/contributors", {}],
-  ["/api/downloads", {}], ["/api/build/summary", {}], ["/api/build/features", {}], ["/api/batches/:id", { id: "1" }], ["/api/mcp/tokens", {}],
+  ["/api/pipeline", {}], ["/api/pipeline/jobs", {}], ["/api/pipeline/jobs/:id", { id: "20" }], ["/api/pipeline/state", {}], ["/api/prompts", {}], ["/api/audit", {}], ["/api/contributors", {}],
+  ["/api/build/features", {}], ["/api/mcp/tokens", {}],
   ["/api/health", {}], ["/api/access", {}], ["/api/admin/discord", {}], ["/api/settings/inference", {}], ["/api/settings/jev", {}], ["/api/pipeline/outside/held", {}],
 ];
 
@@ -177,14 +177,13 @@ try {
   const seedDb = queryDb(await connectDb(direct.toString(), { role: "cli" }));
   await seed(seedDb);
   await seedCalls(seedDb);
-  await refreshPlanCache(seedDb);
   const cookie = `${SESSION_COOKIE}=${await createSession(seedDb, new TokenBox(config.secrets.sessionKey), as, { access: "a", refresh: "r", expiresAt: Date.now() + 3_600_000, refreshExpiresAt: Date.now() + 3_600_000 } as never, "bench")}`;
   const { token } = await createToken(seedDb, as, "bench agent");
   await seedDb.script("ANALYZE");
   await seedDb.close();
   const db = await connectDb(slow.toString(), { role: "dashboard" });
   const provider = Object.assign(new FakeProvider(null), { permission: async () => { console.log("permission asked of the provider"); return as === "vw" ? "read" : "write"; } });
-  const app = await createApp({ config, db, provider, routes: [...apiRoutes(), { method: "GET", pattern: "/api/bench/live", handler: async (d, r) => ({ json: await live(d, r) }) }] });
+  const app = await createApp({ config, db, provider, routes: apiRoutes() });
   // The stats of the request being served; what the server's timers do meanwhile is not in them.
   let stats: DbStats | undefined;
   const web = createServer((q, r) => void db.meter(() => app.handle(q, r)).then((m) => { stats = m.stats; }));

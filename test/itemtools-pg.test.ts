@@ -30,8 +30,10 @@ async function fill(db: Db): Promise<void> {
   const e = db.prepare("INSERT INTO item_embeddings (repo, number, model, hash, vec, at) VALUES (?,?,?,?,?,?)");
   await e.run("photocraft", 7, "m", "h", vec(1, 0), "t");
   await e.run("photocraft", 8, "m", "h", vec(0.9, 0.1), "t");
-  await db.prepare(`INSERT INTO decisions (id, kind, repo, number, question, options, asked_at, answer, answered_by, answered_at)
-    VALUES ('d1', 'scope', 'photocraft', 7, 'Take it?', '[{"key":"take","label":"Take it"}]', 't', 'take', 'op', '2026-02-01T00:00:00Z')`).run();
+  await db.prepare(`INSERT INTO questions (repo, number, kind, text, recommendation, cause, asked_at, state, answered_by, answered_at, answer_text)
+    VALUES ('photocraft', 7, 'decision', 'Take it?', '[]', '{}', 't', 'answered', 'op', '2026-02-01T00:00:00Z', 'take it')`).run();
+  await db.prepare("INSERT INTO item_events (repo, number, at, kind, actor, state_after, line) VALUES ('photocraft', 7, 't', 'answer', 'op', 'idle', 'op answered take it')").run();
+  await db.prepare("INSERT INTO tasks (repo, number, kind, scope, instruction, state, created_at) VALUES ('photocraft', 7, 'do', 'read-only', 'take it', 'queued', 't')").run();
 }
 
 function dump(file: string): Record<string, unknown[]> {
@@ -86,9 +88,10 @@ test("the snapshot built from Postgres has the rows of the one built from SQLite
     // An embed run moves no change counter: only the vectors are compared and rewritten.
     await pdb.prepare("UPDATE item_embeddings SET vec = ?, at = 't1' WHERE repo = 'photocraft' AND number = 8").run(vec(0.5, 0.5));
     assert.deepEqual((await writeSnapshotFromDb(pdb, file, 2)).changed, { items: 0, comments: 0, embeddings: 1 });
-    // A decision answered alone changes nothing in the snapshot.
-    await pdb.prepare(`INSERT INTO decisions (id, kind, repo, number, question, options, asked_at, answer, answered_by, answered_at)
-      VALUES ('d2', 'scope', 'photocraft', 8, 'Take it?', '[{"key":"backlog","label":"Backlog"}]', 't', 'backlog', 'op', '2026-02-02T00:00:00Z')`).run();
+    // A question answered alone, with its history line, changes nothing in the snapshot.
+    await pdb.prepare(`INSERT INTO questions (repo, number, kind, text, recommendation, cause, asked_at, state, answered_by, answered_at, answer_text)
+      VALUES ('photocraft', 8, 'decision', 'Take it?', '[]', '{}', 't', 'answered', 'op', '2026-02-02T00:00:00Z', 'backlog')`).run();
+    await pdb.prepare("INSERT INTO item_events (repo, number, at, kind, actor, state_after, line) VALUES ('photocraft', 8, 't', 'answer', 'op', 'parked', 'op answered backlog')").run();
     assert.deepEqual((await writeSnapshotFromDb(pdb, file, 2)).changed, { items: 0, comments: 0, embeddings: 0 });
 
     // A changed and a deleted item, comment and vector are applied in place, and the file then equals a fresh build.

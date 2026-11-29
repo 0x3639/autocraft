@@ -7,7 +7,7 @@ import { TEST_PG_URL } from "../test-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { loadDuplicateCounts, loadPriorities, loadRankScores, loadRanks, savePriorities, saveRanks } from "../../src/data/triage/index.ts";
 import type { PriorityRow, RankBreakdown, RankPut } from "../../src/data/triage/index.ts";
-import { AT, both, openApp } from "./planner-helpers.ts";
+import { AT, both, openApp } from "./app-db.ts";
 
 const prio = (number: number, o: Partial<PriorityRow> = {}): PriorityRow => ({
   repo: "o/a", number, impact: "P2", textHash: "h", jevImpact: "P2", jevP: 0.9, haikuImpact: null, score: 0, model: "jev", reason: "P2 0.90", at: AT, ...o,

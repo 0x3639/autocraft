@@ -54,11 +54,6 @@ export type ItemsByBucket = { step: string; bucket: string; items: number };
 export type EndedJob = { step: string; repo: string | null; requested_by: string; id: number; state: JobState; error: string | null; ended_at: string | null; items: number | null; acted: number | null; lease_skips: number | null; lease_skip_keys: string | null; lane_number: number | null };
 export type StreakRow = { step: string; repo: string | null; id: number; state: JobState; error: string | null; ended_at: string | null; lane_number: number | null };
 export type FpRecord = { job: number | null; fp: string };
-/** A live workflow whose check, or the write of what it found, failed several passes in a row: since when, and the latest error (operators only). */
-/** An ended job of the approved lane: the one PR it worked, the PR's head when it was queued (null for a job queued before jobs named it), and its error. */
-export type LaneRun = { repo: string; number: number; step: string; id: number; state: "done" | "failed"; endedAt: string; head: string | null; error: string | null };
-
-export type WorkflowFailure = { id: number; ref: string; since: string; error: string };
 export type LaneInputs = {
   live: LiveJob[];
   usedToday: Map<string, number>;
@@ -72,19 +67,6 @@ export type LaneInputs = {
 export type LaneStateKind = "fp" | "reset" | "cursor" | "mark";
 export type LaneStateRow = { kind: LaneStateKind; step: string; repo: string; value: string; job_id: number | null; at: string };
 export type LaneStatePut = { kind: LaneStateKind; step: string; repo?: string; value: string; job_id?: number | null };
-/** `items` are the planner's lane items, stored as JSON. */
-export type StoredLane = { lane: string; total: number; items: unknown[]; at: string };
-export type StoredLaneItems = Map<string, StoredLane>;
 
 export type StatRow = { scope: string; minute: string; statements: number; round_trips: number; ms: number; calls: number };
 export type StepQueryStat = { step: string; items: number; effects: number; statements: number; round_trips: number; ms: number; started_at: string };
-
-/**
- * A live workflow or an open merge batch that nothing moves (src/workflow/stall-guard.ts): no job, model call or build works on it
- * and nothing it waits for is known, also after a fresh re-plan. `key`: `item:<repo>#<n>` or `batch:<id>`. `last`: the last thing that
- * happened to it, as the guard read it. `detail`: the plan facts at the stall, for the diagnosis.
- */
-export type StallRecord = {
-  key: string; kind: "item" | "batch"; repo: string; number: number | null; workflowId: number | null; batchId: number | null;
-  since: string; replannedAt: string | null; stalledAt: string | null; last: string | null; detail: string;
-};

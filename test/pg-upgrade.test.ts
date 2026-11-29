@@ -20,20 +20,6 @@ const SEED: [table: string, rows: Record<string, Cell>[]][] = [
   ["items", ([[1, "issue"], [2, "pr"], [3, "pr"], [4, "pr"], [5, "issue"], [6, "pr"]] as const).map(([number, kind]) => ({
     repo: "demo", number, kind, state: "OPEN", title: `t${number}`, head_oid: kind === "pr" ? `h${number}` : null, updated_at: AT, jev_failed_hash: number === 5 ? "j" : null,
   }))],
-  ["decisions", [
-    { id: "merge:2", kind: "merge", repo: "demo", number: 2, question: "Merge?", options: '[{"key":"take","label":"Take it"}]', asked_at: AT, answer: "take", answered_by: "alice", answered_at: LATER },
-    { id: "hold:3", kind: "hold", repo: "demo", number: 3, question: "Hold?", options: "[]", asked_at: AT },
-    { id: "scope:5", kind: "scope", repo: "demo", number: 5, question: "Scope?", options: "[]", asked_at: AT, answer: "backlog", answered_by: "carol", answered_at: LATER },
-  ]],
-  ["actions", [{ decision_id: "merge:2", repo: "demo", number: 2, kind: "comment-close", state: "done", created_at: LATER }]],
-  ["fast_track", [{ repo: "demo", number: 1, added_by: "dave", added_at: AT, weight: 8 }, { repo: "demo", number: 4, added_by: "dave", added_at: AT, weight: 5 }]],
-  // Two active legs of PR 2, which the earlier schema allowed, and a stopped one of PR 6's running workflow.
-  ["preapprovals", [
-    { id: 1, repo: "demo", number: 2, by: "bob", at: AT, instructions: "", state: "review", from_head: "h2", head: "h2", updated_at: AT },
-    { id: 2, repo: "demo", number: 2, by: "erin", at: LATER, instructions: "", state: "queued", from_head: "h2", head: "h2", updated_at: LATER },
-    { id: 3, repo: "demo", number: 6, by: "erin", at: AT, instructions: "", state: "asked", from_head: "h6", head: "h6", reason: "CI failed", updated_at: LATER, workflow_id: 7 },
-  ]],
-  ["item_workflows", [{ id: 7, repo: "demo", number: 6, kind: "pr", entry: "review", state: "running", started_by: "erin", started_at: AT, started_via: "github", approved_by: "erin", approved_at: AT, updated_at: AT }]],
   ["agent_runs", [{ id: 1, step: "review", stage: 1, prompt_id: "p", prompt_version: "1", provider: "claude", model: "m", state: "done", started_at: AT }]],
   ["agent_run_items", [{ run_id: 1, repo: "demo", number: 3 }]],
   ["dupe_groups", [{ decision_id: "demo:dupegroup:3", repo: "demo", source: "model" }]],
@@ -46,8 +32,8 @@ const SEED: [table: string, rows: Record<string, Cell>[]][] = [
   ["remote_calls", [{ step: "review", stage: 1, prompt_id: "p", prompt_version: "1", tier: "opus", effort: "medium", asked_model: "m", bundle: "{}", state: "queued", items: '[{"repo":"demo","number":4}]', since: 1, seen_at: 1, max_attempts: 1, timeout_ms: 1 }]],
   ["user_settings", [{ login: "alice", key: "task_items", value: "fast", updated_at: AT }]],
   ["settings", [
-    { key: "runner_heartbeat", value: LATER }, { key: "pipeline_fp:review|demo", value: '{"fp":"f","job":3}' }, { key: "merge_approved:demo", value: JSON.stringify({ by: "op", at: AT }) },
-    { key: "limit_reset_at:merge", value: AT }, { key: "review_stale:demo#3", value: AT }, { key: "batch_size:demo", value: "4" }, { key: "org_high_water", value: AT },
+    { key: "runner_heartbeat", value: LATER }, { key: "merge_approved:demo", value: JSON.stringify({ by: "op", at: AT }) },
+    { key: "limit_reset_at:merge", value: AT }, { key: "batch_size:demo", value: "4" }, { key: "org_high_water", value: AT },
   ]],
 ];
 
@@ -60,7 +46,7 @@ const CATALOG = `SELECT 'column ' || table_schema || '.' || table_name || '.' ||
     WHERE pronamespace = 'public'::regnamespace AND proname LIKE 'ac\\_%'`;
 const catalog = async (db: Db): Promise<string[]> => (await db.prepare(CATALOG).all()).map((r) => r.o as string).sort();
 
-const TABLES = [...SEED.map(([t]) => t), "workflow_events", "repo_step_approvals", "lane_state", "review_state", "classify_state", "stage_limits", "merge_repo_state", "sync_state", "remote_call_items", "audit", "item_plans"];
+const TABLES = [...SEED.map(([t]) => t), "repo_step_approvals", "lane_state", "classify_state", "stage_limits", "merge_repo_state", "sync_state", "remote_call_items", "audit"];
 const snapshot = async (db: Db): Promise<Record<string, string[]>> => {
   const out: Record<string, string[]> = {};
   for (const t of TABLES) out[t] = (await db.prepare(`SELECT * FROM main.${t}`).all()).map((r) => JSON.stringify(r)).sort();
@@ -99,10 +85,8 @@ test("a database of an earlier release comes to the current schema once", { skip
     assert.equal(Number(await one("SELECT value FROM main.settings WHERE key = 'schema_generation'")), PG_SCHEMA_GENERATION.generation);
     assert.ok(await one(`SELECT value FROM main.settings WHERE key = '${STATE_COPY_DONE}'`));
     // The state copy and the columns it fills.
-    assert.deepEqual(await rows("SELECT step, repo, value, job_id FROM main.lane_state WHERE kind = 'fp'"), [{ step: "review", repo: "demo", value: "f", job_id: 3 }]);
     assert.deepEqual(await rows("SELECT repo, step, by FROM main.repo_step_approvals"), [{ repo: "demo", step: "merge", by: "op" }]);
     assert.equal(await one("SELECT reset_at FROM main.stage_limits WHERE step = 'merge'"), AT);
-    assert.equal(await one("SELECT stale_at FROM main.review_state WHERE number = 3"), AT);
     assert.equal(await one("SELECT batch_size FROM main.merge_repo_state WHERE repo = 'demo'"), 4);
     assert.equal(await one("SELECT org_high_water FROM main.sync_state"), AT);
     assert.equal(await one("SELECT value FROM main.classify_state WHERE kind = 'jev_failed' AND number = 5"), "j");

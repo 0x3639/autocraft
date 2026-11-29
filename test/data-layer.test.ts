@@ -71,22 +71,55 @@ test("the scan flags query calls, SQL text and imports of query internals, and p
   assert.equal(violation("src/x.ts", 'import { v } from "./data/views/snapshot.ts";'), null);
 });
 
-test("one place maps pull requests to workflows: nothing else joins implementations to item_workflows or reads the attempt rule", () => {
-  // The change log names the PRs of an issue's attempts, linked or not; the switch-over and the core v2 cut-over convert
-  // rows once, and the conversion of merge holds runs inside a migration, on workflows that no release has linked.
-  const allowed = new Set(["src/data/workflow/link.ts", "src/data/workflow/fragments.ts", "src/db/plan-inputs.ts", "src/db/switch-over.ts", "src/db/core-v2-cutover.ts", "src/db/holds-to-items.ts"]);
-  const names = (text: string, table: string) => new RegExp(`(?:From|[jJ]oin)\\(\\s*["'](?:main\\.)?${table}\\b|\\b(?:FROM|JOIN)\\s+(?:main\\.)?${table}\\b`).test(text);
+/**
+ * The old core's tables, frozen at the cut-over (design 8.2) and dropped after the rollback window. `lane_state` is left out: the
+ * runner keeps its marks there.
+ */
+const FROZEN_TABLES = [
+  "item_workflows", "workflow_events", "workflow_actions", "preapprovals", "operator_fixups", "item_plans", "item_plans_rev", "plan_history", "lane_next",
+  "item_status", "item_status_moves", "liveness_items", "liveness_state", "item_settled", "item_settled_runs", "item_settled_dirty", "review_gates", "review_state",
+  "merge_state", "merge_holds", "fast_track", "fixups", "ci_fixes", "conflict_merges", "main_fixes", "fix_attempts", "patch_checks", "model_checks", "push_outcomes",
+  "fix_sessions", "fix_session_turns", "implementations", "implementation_rounds", "verifications", "screenshot_config", "screenshot_runs", "premerge_reviews",
+  "premerge_followups", "review_followups", "postmerge_reviews", "postmerge_followups", "held_followups", "opus_carried_fixes", "conversations", "conversation_turns",
+  "conversation_cards", "conversation_includes", "autorepins", "autorepin_offs", "decisions", "decision_prepares", "decision_opinions", "decision_comments",
+  "decision_claims", "decision_choices", "decision_items",
+];
+
+/** Files that read or write the frozen tables: the item core's one-time move off them, the rollback intent, their live topics. */
+const FROZEN_READERS = new Set(["src/item/migrate.ts", "src/item/export-intent.ts", "src/db/core-v2-cutover.ts", "src/data/frozen/triggers.ts"]);
+
+/** The frozen table that `text` reads, writes, names as a table (`main.<t>`, `<t> as x`) or registers a live topic source on, or null. */
+function frozenTableOf(text: string): string | null {
+  for (const t of FROZEN_TABLES) {
+    const query = new RegExp(`\\b(?:selectFrom|insertInto|updateTable|deleteFrom|replaceInto|mergeInto|innerJoin|leftJoin|rightJoin|fullJoin)\\(\\s*["'\`](?:main\\.)?${t}\\b`
+      + `|\\b(?:FROM|JOIN|INTO|UPDATE)\\s+(?:main\\.)?${t}\\b|\\btable:\\s*["']${t}["']|["'\`](?:main\\.${t}\\b|${t} as \\w)`);
+    if (query.test(text)) return t;
+  }
+  return null;
+}
+
+test("nothing but the cut-over and the schema reads or writes the old core's frozen tables", () => {
   const found: string[] = [];
   const walk = (dir: string) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const p = join(dir, e.name), file = relative(ROOT, p);
       if (e.isDirectory()) walk(p);
-      else if (p.endsWith(".ts") && !allowed.has(file)) {
-        const text = readFileSync(p, "utf8");
-        if (/\battemptOf\b/.test(text) || (names(text, "implementations") && names(text, "item_workflows"))) found.push(file);
+      // src/db.ts and src/db/ hold the schema, its migrations and the copy, which keep the tables until the drop migration.
+      else if (p.endsWith(".ts") && !FROZEN_READERS.has(file) && file !== "src/db.ts" && !file.startsWith("src/db/")) {
+        const t = frozenTableOf(readFileSync(p, "utf8"));
+        if (t) found.push(`${file}: ${t}`);
       }
     }
   };
   walk(join(ROOT, "src"));
   assert.deepEqual(found, []);
+});
+
+test("the frozen-table scan flags reads, writes and topic sources, and passes the same name in prose and in longer names", () => {
+  assert.equal(frozenTableOf('q.k.selectFrom("main.decisions as d")'), "decisions");
+  assert.equal(frozenTableOf("db.prepare(`UPDATE fixups SET state = 'x'`)"), "fixups");
+  assert.equal(frozenTableOf('{ table: "item_workflows" }'), "item_workflows");
+  assert.equal(frozenTableOf('const T = "main.preapprovals";'), "preapprovals");
+  assert.equal(frozenTableOf("// a question replaces the old decisions; from fixups to tasks"), null);
+  assert.equal(frozenTableOf('q.k.selectFrom("decision_items_view")'), null);
 });

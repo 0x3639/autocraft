@@ -97,11 +97,14 @@ export async function planCtx(db: Db): Promise<PlanCtx> {
   return ctx;
 }
 
+/** The old core's topics (src/data/frozen/triggers.ts) and its planner's inputs: no lane reads them, so they call for no pass. */
+const FROZEN_TOPICS = ["workflows", "workflow-events", "preapprovals", "actions", "conversations", "fixes", "verify", "postmerge", "plan-inputs", "plans", "auto-stops"];
+
 /**
  * Topics whose changes call for a pass: content the lanes read. Job logs, usage, agent runs, sandbox environments and tasks, audit entries,
- * the limits topic (its tables are already read through the jobs topic) and the item core's own tables do not.
+ * the limits topic (its tables are already read through the jobs topic), the item core's own tables and the frozen topics do not.
  */
-export const INPUT_TOPICS = TOPICS.filter((t) => !["jobs", "usage", "agents", "envs", "tasks", "workspaces", "access", "github", "plans", "trace", "limits", "security", "discord", "discord-links", "discord-verify", "downloads", "build-features", "pr-builds", "nightly", "remote-helpers", "remote-queue", "remote-room", "remote-calls", "rank-inputs", "workflow-events", "job-ends", "task-ends", "auto-stops", "statement-sources", "chat", "prompts", "core"].includes(t));
+export const INPUT_TOPICS = TOPICS.filter((t) => !FROZEN_TOPICS.includes(t) && !["jobs", "usage", "agents", "envs", "tasks", "workspaces", "access", "github", "trace", "limits", "security", "discord", "discord-links", "discord-verify", "downloads", "build-features", "pr-builds", "nightly", "remote-helpers", "remote-queue", "remote-room", "remote-calls", "rank-inputs", "job-ends", "task-ends", "statement-sources", "chat", "prompts", "core"].includes(t));
 
 /**
  * Topics that make the planner due. Ended jobs and returned leases let held-back work start, but are no new input to a lane whose job

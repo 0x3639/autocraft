@@ -16,7 +16,7 @@ import { loadOwnIntegration } from "../data/merge/index.ts";
 import { loadItems, loadItemsWithHashes, openItemKeys } from "../data/mirror/index.ts";
 import type { KeySource } from "../data/keys.ts";
 import { listQuietPrs } from "../data/security/index.ts";
-import { loadStageFacts } from "../data/stages/index.ts";
+import { loadLabeledNotes } from "../data/stages/index.ts";
 import { classifyRun, loadTriageFacts } from "../data/triage/index.ts";
 import type { ClsRow } from "../data/triage/types.ts";
 import type { Db } from "../db/index.ts";
@@ -138,7 +138,7 @@ export async function loadTriage(db: Db, o: TriageLoad = {}): Promise<Triaged[]>
   const [cfg, tracked, items, triage, inScope, started, backlog, own, batchPrs, quiet, stages] = await db.together(() => Promise.all([
     freshConfig(db, [SETTINGS.pipelineEnabled.name]), loadTrackedRepos(db, repos), loadItemsWithHashes(db, keys), loadTriageFacts(db, keys, { model, run, nowMs: now }),
     loadInScope(db, keys), loadStartedRefs(db, { ...(repos ? { repos } : {}), people: true }), loadBacklogRefs(db, o.repo ? { repo: o.repo } : {}), loadOwnLogins(db),
-    loadOwnIntegration(db, repos), listQuietPrs(db, o.repo ? { repo: o.repo } : {}), loadStageFacts(db, keys),
+    loadOwnIntegration(db, repos), listQuietPrs(db, o.repo ? { repo: o.repo } : {}), loadLabeledNotes(db, keys),
   ]));
   const rows = [...items].filter(([ref, i]) => i.state === "OPEN" && triage.facts.has(ref) && (!o.repo || i.repo === o.repo))
     .sort(([, a], [, b]) => (a.repo === b.repo ? a.number - b.number : a.repo < b.repo ? -1 : 1));
@@ -182,7 +182,7 @@ export async function loadTriage(db: Db, o: TriageLoad = {}): Promise<Triaged[]>
       },
       embedHash: r.embed_hash ?? hashOfText(text!.title, text!.body), embeddedHash: t.embeddedHash, priorityHash: t.priority?.hash ?? null, scannedHash: t.scannedHash,
       pairsToCheck: t.pairsToCheck, inCompareSet: t.compare !== null,
-      labels: { quietFix: quiet.has(ref), existing: json<unknown[]>(r.labels, []).map(String), labeledNote: stages.get(ref)?.labeledNote ?? null },
+      labels: { quietFix: quiet.has(ref), existing: json<unknown[]>(r.labels, []).map(String), labeledNote: stages.get(ref) ?? null },
     };
     return { facts, actions: triageActions(facts) };
   });
