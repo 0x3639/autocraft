@@ -91,7 +91,7 @@ export type MergeFacts = {
   /** When the batch of each `batch-failed` head failed. */
   batchFailedAt: Map<HeadRef, string>;
   /** Per PR, the batches it failed alone in on CI (one member, not closed by a person or by a review), oldest first: the head, when, and the batch's summary. */
-  aloneFailures: Map<RefKey, { head: string; at: string; reason: string }[]>;
+  aloneFailures: Map<RefKey, { batch: number; head: string; at: string; reason: string }[]>;
   /** Heads whose screenshots show a clear regression, and when that was found. */
   regressions: Map<HeadRef, { summary: string | null; at: string }>;
   /** Members of a checking or open batch. */

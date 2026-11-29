@@ -386,9 +386,10 @@ export type PrFacts = {
   batch: "batch-checking" | "in-batch" | "batch-failed" | null;
   /**
    * The batch of the reviewed head failed on CI with only this PR in it, and no hand-over came after: the PR fails on the default branch as it
-   * was then. `reason`: the batch's summary; `count`: the batches it failed alone in since its workflow started (this one included).
+   * was then. `reason`: the batch's summary; `count`: the batches it failed alone in that its person had not seen when they last went on with
+   * it (this one included).
    */
-  failedAlone?: { reason: string; count: number } | null;
+  failedAlone?: { reason: string; count: number; /** The failed batch at the head and when it failed (its row's `updated_at`). */ batch: number; at: string } | null;
   /** The PR is one AutoCraft opened to fix main CI. */
   mainFix: boolean;
   /**

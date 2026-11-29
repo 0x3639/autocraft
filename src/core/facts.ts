@@ -618,15 +618,16 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
     }
   }
   base.batch = d.merge.batchStates.get(`${ref}@${qh}`) ?? null;
-  // A hand-over after a person answered past the batch failure: the merge is tried again. A leg that went on by itself (a resumed one) is no answer.
+  // A hand-over after a person answered past the batch failure: the merge is tried again. A leg that went on by itself (a resumed one) is no
+  // answer. The question about a failure is dated no earlier than the failure (ask.ts questionFor `showed`), so its answer has seen it.
   const failedAt = d.merge.batchFailedAt.get(`${ref}@${qh}`) ?? "";
-  if (base.batch === "batch-failed" && handed && handed.updated_at > failedAt && (wfFact?.since ?? "") > failedAt) base.batch = null;
+  if (base.batch === "batch-failed" && handed && handed.updated_at > failedAt && (wfFact?.since ?? "") >= failedAt) base.batch = null;
   // A batch that failed on CI with only this PR in it: the PR fails on the default branch as it was then (src/core/decide.ts baseUpdateDue).
-  // Only failures since its person last went on with it count: one they had seen when they answered, they chose to go on past.
+  // Only failures after its person last went on with it count: one at or before what they had seen when they answered, they chose to go on past.
   const from = wfFact?.since ?? "";
-  const alone = base.batch === "batch-failed" ? d.merge.aloneFailures.get(ref)?.filter((x) => x.at >= from) : undefined;
+  const alone = base.batch === "batch-failed" ? d.merge.aloneFailures.get(ref)?.filter((x) => x.at > from) : undefined;
   const here = alone?.findLast((x) => x.head === qh);
-  if (alone && here) base.failedAlone = { reason: here.reason, count: alone.length };
+  if (alone && here) base.failedAlone = { reason: here.reason, count: alone.length, batch: here.batch, at: here.at };
   conflictFacts();
   if (!mx && verdict === "take-fix") base.fixup = { fixes: parseFixes(JSON.stringify(fixes)).length, attempts: attemptsIn(patch.fixups, owned ?? undefined), ...fixupAtHead(patch.fixups, qh, now) };
   for (const l of lintAt(qh, base.brokeByUs || base.gateRed ? head ?? qh : qh)) if (l.source === "review" || l.source === "premerge") base.lint.push({ ...l, source: l.source });

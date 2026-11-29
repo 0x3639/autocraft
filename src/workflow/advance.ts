@@ -211,12 +211,14 @@ function recounted(pass: Pass, w: ItemWorkflow, ref: string, head: string, f: Pr
  * again, so the two cannot alternate on every pass. Past it the cause is checked again: a cause the facts misread costs this, not a stop.
  */
 export const CLOSED_WAIT_MS = 60 * 60_000;
+/** Times a step wait's question may close by itself at one head (each close is one entry of `closedWaits.waits`); then only an answer or a new head ends it. */
+export const STEP_CLOSES = 3;
 /** When the question with `cause` at `head` may close by itself again (ms), or null when it may now. A record without its time (stored before it had one) has run out. */
 export function closedUntil(closed: ClosedWaits | null, cause: Recommendation["cause"], head: string | null, at: string): number | null {
   const k = closeKey(cause), keyHead = closeHead(cause, head);
   if (k === null || keyHead === null || closed?.head !== keyHead || !closed.waits.includes(k) || closed.at === undefined) return null;
-  // A step wait closed once without an answer at this head stays with its question when it comes back there: a new head or an answer ends it.
-  if (STEP_WAITS.has(k)) return Number.POSITIVE_INFINITY;
+  // A step wait that closed by itself STEP_CLOSES times at this head stays with its question when it comes back there: an answer or a new head ends it.
+  if (STEP_WAITS.has(k) && closed.waits.filter((x) => x === k).length >= STEP_CLOSES) return Number.POSITIVE_INFINITY;
   const until = Date.parse(closed.at) + CLOSED_WAIT_MS;
   return until > Date.parse(at) ? until : null;
 }
@@ -639,7 +641,10 @@ async function advanceOne(db: Db, pass: Pass, writes: Writes, w0: ItemWorkflow):
     const c = cause, k = closeKey(c), keyHead = closeHead(c, head);
     // The time of the chain's last delivered question: the same question coming back within a day of it pings nobody (quiet.ts).
     const last = closedChain(w, w.recAt !== null && await questionDelivered(db, w.repo, w.number, w.id, w.recAt));
-    const closedWaits = k !== null && keyHead !== null ? { head: keyHead, waits: [...new Set([...(w.closedWaits?.head === keyHead ? w.closedWaits.waits : []), k])], at: pass.at, ...(last ? { last } : {}) } : w.closedWaits;
+    // A step wait keeps one entry per close, so its closes at the head are counted (closedUntil); any other wait is kept once.
+    const before = w.closedWaits?.head === keyHead ? w.closedWaits.waits : [];
+    const waits = k === null ? before : STEP_WAITS.has(k) ? [...before, k] : [...new Set([...before, k])];
+    const closedWaits = k !== null && keyHead !== null ? { head: keyHead, waits, at: pass.at, ...(last ? { last } : {}) } : w.closedWaits;
     const on = { state: "running", rec: null, recAt: null, recHead: null, blocker: null, blockerParams: null, closedWaits } as const satisfies WorkflowPatch;
     Object.assign(base, on);
     w = { ...w, ...on };

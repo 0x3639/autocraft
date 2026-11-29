@@ -108,7 +108,7 @@ export async function loadMergeFacts(db: Db, keys: KeySource): Promise<MergeFact
       facts.batchStates.set(headOf(b.repo, m.number, m.head_oid), b.state === "checking" ? "batch-checking" : b.state === "open" ? "in-batch" : "batch-failed");
       if (b.state === "failed") facts.batchFailedAt.set(headOf(b.repo, m.number, m.head_oid), b.updated_at);
       if (b.state === "failed" && b.members.length === 1 && b.summary !== CLOSED_BY_PERSON && b.summary !== BLOCKED_BY_REVIEW) {
-        (facts.aloneFailures.get(ref) ?? facts.aloneFailures.set(ref, []).get(ref)!).push({ head: m.head_oid, at: b.updated_at, reason: b.summary ?? "CI failed on the batch PR" });
+        (facts.aloneFailures.get(ref) ?? facts.aloneFailures.set(ref, []).get(ref)!).push({ batch: Number(b.id), head: m.head_oid, at: b.updated_at, reason: b.summary ?? "CI failed on the batch PR" });
       }
       if (active) facts.activeBatched.add(ref);
       if (active && batchOutrun(b.summary)) facts.outrunBatched.add(ref);

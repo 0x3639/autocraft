@@ -282,12 +282,15 @@ export function questionFor(f: PrFacts, p: Plan, o: Asked): Question | null {
   // Blocking fixes of an approved PR that nobody can make: a fix that could not be made. So is red CI the CI fix cannot repair, and a merge
   // batch the PR failed alone in that its branch update did not settle: a step that failed, named with what failed.
   const step = !o.approved ? null : code === "answer" || code === "ask-failed" ? "fix-up" : RED_CI.has(code) ? "CI fix" : code === "batch-failed" && f.failedAlone ? "merge batch" : null;
-  const named = step === "CI fix" && f.cifix?.failing.length ? { failing: f.cifix.failing.slice(0, 3) } : step === "merge batch" ? { count: f.failedAlone!.count } : {};
+  const named = step === "CI fix" && f.cifix?.failing.length ? { failing: f.cifix.failing.slice(0, 3) } : step === "merge batch" ? { count: f.failedAlone!.count, batch: f.failedAlone!.batch, failedAt: f.failedAlone!.at } : {};
   // A step that failed twice is settled by an answer or a new head, never by its wait reading differently: red CI still closes once CI is green.
   const rec = step && asked.cause?.code === "wait" ? (({ cause: _c, ...r }) => (RED_CI.has(code) ? { ...r, cause: { code: "red-ci" as const } } : r))(asked) : asked;
+  // A question about a batch failure is dated no earlier than the failure, which the merge job may write after the pass began: its answer has
+  // seen that failure and every one before it (src/core/facts.ts failedAlone).
+  const showed = code === "batch-failed" && f.failedAlone ? { showed: f.failedAlone.at } : {};
   return {
     blocker: step ? "failed-twice" : "other",
-    params: { code, reason: (p.wait ?? code).replace(/^a person: /, ""), ...(step ? { step, ...named } : {}) }, rec: rec.goes ? rec : onConflict(rec, o.conflict),
+    params: { code, reason: (p.wait ?? code).replace(/^a person: /, ""), ...(step ? { step, ...named } : {}) }, rec: rec.goes ? rec : onConflict(rec, o.conflict), ...showed,
   };
 }
 
