@@ -2,7 +2,7 @@
 // blocking ones of an item approved for merge are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { FINDING_CLASSES, REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
+import { REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
@@ -13,6 +13,7 @@ import { reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
 import { lintReview, stripReview } from "../review/lint.ts";
 import { classifyPostMerge } from "../review/classify.ts";
+import { findingClassOf } from "../review/blocking-ask.ts";
 import { runTask } from "../session.ts";
 
 export const FINDINGS_MAX = 30;
@@ -27,17 +28,21 @@ const failed = (why: string, result?: TaskResult): FailedEnd => ({ end: "outcome
 const text = (v: unknown, max: number): string => (typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, max) : "");
 const short = (sha: string | null | undefined): string => (sha ? sha.slice(0, 7) : "");
 
-/** A report's class: one of FINDING_CLASSES, null for "does not block", undefined when absent or not one. */
-export function classOf(v: unknown): FindingClass | null | undefined {
+/**
+ * A report's class: a class word read loosely (findingClassOf), null for "does not block", `unknown` for a word that names no
+ * class, undefined when absent.
+ */
+export function classOf(v: unknown): FindingClass | null | "unknown" | undefined {
   if (v === null) return null;
-  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
-  if (s === "none" || s === "null") return null;
-  return (FINDING_CLASSES as readonly string[]).includes(s) ? s as FindingClass : undefined;
+  if (typeof v !== "string" || !v.trim()) return undefined;
+  const c = findingClassOf(v);
+  return c === undefined ? "unknown" : c;
 }
 
 /**
- * The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. A valid class makes a
- * finding blocking and null makes it not; without a valid class, `blocking: true` keeps it blocking with no class.
+ * The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. A class makes a finding
+ * blocking and null makes it not. A class word that names none keeps the finding blocking with no class, so the post-merge
+ * classifier or a person reads it; with no class at all, `blocking: true` keeps it blocking with no class.
  */
 export function findingsOf(v: unknown): Finding[] {
   if (!Array.isArray(v)) return [];
@@ -50,8 +55,9 @@ export function findingsOf(v: unknown): Finding[] {
     if (!title) continue;
     const file = text(o.file, 300).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
-    const cls = classOf(o.class);
-    const blocking = cls === undefined ? o.blocking === true : cls !== null;
+    const read = classOf(o.class);
+    const cls = read === "unknown" ? undefined : read;
+    const blocking = read === "unknown" || (read === undefined ? o.blocking === true : read !== null);
     const why = cls ? text(o.why, WHY_CHARS) : "";
     out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }) });
   }

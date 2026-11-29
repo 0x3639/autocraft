@@ -112,6 +112,18 @@ export async function tripStage(db: Db, rowsIn: { key: string; reason: string; e
   return out;
 }
 
+/**
+ * Rewrites an active trip's reason, one part per cause, while its evidence is still `evidence` (a cause added meanwhile keeps
+ * the stored reason until the next call). The reason changes no pause, so no breaker event follows. Returns whether it changed.
+ */
+export async function rewordTrip(db: Db, key: string, reasons: readonly string[], evidence: readonly string[]): Promise<boolean> {
+  const q = queryDb(db);
+  const reason = reasons.join(TRIP_REASON_SEPARATOR);
+  const done = await db.write(() => q.all(q.k.updateTable("main.stage_trips").set({ reason })
+    .where("stage", "=", key).where("active", "=", 1).where("evidence", "=", JSON.stringify(evidence)).where("reason", "<>", reason).returning("stage")));
+  return done.length > 0;
+}
+
 /** Clears active trips (`cleared_at`, `cleared_by`) and audits each; returns the ones that were active. */
 export async function resumeTrips(db: Db, keys: string[], by: string): Promise<{ key: string; reason: string }[]> {
   if (!keys.length) return [];

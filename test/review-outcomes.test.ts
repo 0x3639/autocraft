@@ -4,10 +4,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { findingsOf } from "../src/task/kinds/review.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
-import { pausingFindings } from "../src/item/merge-breaker.ts";
+import { liftMergeBreakers, pausingFindings, tripForPostMerge } from "../src/item/merge-breaker.ts";
+import { classifyPostMerge, type BlockingJudge, type Reading } from "../src/task/review/classify.ts";
+import type { BlockingRead } from "../src/task/review/blocking-ask.ts";
+import { loadFacts, type FactsDeps } from "../src/item/facts.ts";
+import { postMergeEffects } from "../src/effects/followups.ts";
+import { ensureItemRow } from "../src/data/item/index.ts";
+import { insertTask, moveTask } from "../src/data/task/index.ts";
+import { insertEffects, settleEffect } from "../src/data/effects/index.ts";
+import { loadOwners } from "../src/owners.ts";
+import { testDatabase } from "./test-db.ts";
 import { causeHolds, next } from "../src/item/next.ts";
 import { AUTO_RULE, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
-import type { Task } from "../src/task/contract.ts";
+import type { FindingClass, RunEnd, Task, TaskResult } from "../src/task/contract.ts";
 import type { Db } from "../src/db/index.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -65,13 +74,74 @@ test("a finding's class says whether it blocks and whether it pauses merges afte
     { title: "Old menu breaks", detail: "d", class: "regression" },
     { title: "Rename later", detail: "d", class: null, blocking: true },
     { title: "Unclassed", detail: "d", blocking: true },
-    { title: "Bad class", detail: "d", class: "style", blocking: false },
+    { title: "Loose words", detail: "d", class: "Data Loss" },
+    { title: "Post words", detail: "d", class: "not what the PR says" },
+    { title: "Unknown class", detail: "d", class: "style", blocking: false },
   ]);
-  assert.deepEqual(f.map((x) => x.blocking), [true, true, true, false, true, false]);
+  assert.deepEqual(f.map((x) => x.blocking), [true, true, true, false, true, true, true, true]);
   assert.equal(f[0]!.class, "security");
   assert.equal(f[4]!.class, undefined, "a blocking finding without a valid class stays unclassed");
+  assert.deepEqual([f[5]!.class, f[6]!.class, f[7]!.class], ["data-loss", "off-purpose", undefined], "class words are read loosely; an unknown one blocks unclassed");
   // Security, data loss and unclassed pause the repo's merges; a regression is fixed while merges go on.
-  assert.deepEqual(pausingFindings(f).map((p) => p.f.title), ["Token logged", "Drops rows", "Unclassed"]);
+  assert.deepEqual(pausingFindings(f).map((p) => p.f.title), ["Token logged", "Drops rows", "Unclassed", "Loose words", "Unknown class"]);
+});
+
+test("a blocking finding no reader could read pauses nothing; one both read and could not class pauses", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const end: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Odd", detail: "d", blocking: true }] } };
+  const pm = task({ scope: "post-merge" });
+  const judge = (jev: Reading<FindingClass | null>, haiku: Reading<BlockingRead>): BlockingJudge => ({ jev: async () => jev, haiku: async () => haiku });
+  const findings = async (j: BlockingJudge) => { const r = await classifyPostMerge(db, pm, end, j); return r.end === "outcome" ? r.result?.findings ?? [] : []; };
+  assert.equal(pausingFindings(await findings(judge("unread", "unread"))).length, 0, "an outage files a plain follow-up");
+  assert.equal(pausingFindings(await findings(judge("unsure", "unread"))).length, 0, "no runner took the call");
+  assert.equal(pausingFindings(await findings({ jev: async () => "unsure", haiku: async () => { throw new Error("runner lost"); } })).length, 0);
+  assert.equal(pausingFindings(await findings(judge("unsure", "unsure"))).length, 1, "both read it and could not class it");
+  assert.equal((await findings(judge("security", "unread")))[0]!.class, "security");
+  await t.close();
+});
+
+test("a paused repo still merges what ends the pause, and the pause lifts once the follow-up's fix merged", async () => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const at = "2026-11-29T08:00:00.000Z";
+  await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('demo', 'op', ?, 1)").run(at);
+  await db.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('demo', 'acme', 'main')").run();
+  const items = [
+    [7, "pr", "MERGED", "Use the new API", "", "[]"], [20, "issue", "OPEN", "Token printed in the log", "", "[]"],
+    [30, "pr", "OPEN", "Stop printing the token", "Fixes #20", "[20]"], [31, "pr", "OPEN", "Add a menu", "", "[]"],
+    [32, "pr", "OPEN", "Revert \"Use the new API\"", "This reverts #7.", "[]"],
+  ] as const;
+  for (const [n, kind, state, title, body, closing] of items) {
+    await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title, body, closing_issues) VALUES ('demo', ?, ?, ?, ?, 'lee', ?, ?, ?)").run(n, kind, state, kind === "pr" ? HEAD : null, title, body, closing);
+    await ensureItemRow(db, { repo: "demo", number: n }, kind, at);
+  }
+  const merged = { repo: "demo", number: 7 };
+  const result: TaskResult = { summary: "s", findings: [{ title: "Token printed in the log", detail: "d", blocking: true, class: "security" }] };
+  const review = await insertTask(db, { item: merged, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, at);
+  await moveTask(db, review.id, ["queued"], { state: "done", at, outcome: "replied", result });
+  const effects = await postMergeEffects(db, merged, review.id, result);
+  const [id] = await insertEffects(db, effects, at);
+  await tripForPostMerge(db, merged, review.id, result, at, new Set(effects.map((e) => e.key!)));
+  const deps: Partial<FactsDeps> = {
+    freshness: async () => ({ unknown: "no git in this test" }), layerHealthy: async () => true,
+    ownDiffs: async () => ({ ok: false, error: "no git in this test" }), readHead: async () => { throw new Error("no CI logs in this test"); },
+  };
+  const pausedMerge = async (n: number) => (await loadFacts(db, { repo: "demo", number: n }, NOW, deps))!.paused.merge?.ref ?? null;
+  assert.ok(await pausedMerge(31), "another merge of the repo is paused");
+  assert.ok(await pausedMerge(30), "the follow-up issue is not filed yet");
+  assert.equal(await pausedMerge(32), null, "the revert of the paused PR may merge");
+  await settleEffect(db, id!, { state: "done", tries: 1, doneAt: at, result: { number: 20 } });
+  assert.equal(await pausedMerge(30), null, "the PR that closes the follow-up issue may merge");
+  assert.equal(await pausedMerge(20), null, "so may the follow-up issue's own implementation");
+  assert.ok(await pausedMerge(31));
+  assert.deepEqual(await liftMergeBreakers(db, ["demo"]), [], "the follow-up is still open");
+  await db.prepare("UPDATE items SET state = 'MERGED' WHERE repo = 'demo' AND number = 30").run();
+  await db.prepare("UPDATE items SET state = 'CLOSED', state_reason = 'COMPLETED' WHERE repo = 'demo' AND number = 20").run();
+  assert.deepEqual(await liftMergeBreakers(db, ["demo"]), ["merge:demo"]);
+  assert.equal(await pausedMerge(31), null, "merges go on once the fix merged");
+  await t.close();
 });
 
 test("a change too large to review automatically asks a person; commits that cannot be separated are judged in the whole diff", async () => {

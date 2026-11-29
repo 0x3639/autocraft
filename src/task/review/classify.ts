@@ -1,10 +1,12 @@
 // Classes the blocking findings a post-merge review reported without a class, so the merged PR's follow-ups get the right
 // treatment (src/effects/followups.ts, src/item/merge-breaker.ts): Jev reads the finding's text first; where Jev is unsure or
 // unavailable, Haiku does, on the Task Runner of the person who approved the merged PR, else any runner. Runs at the end of
-// the review's run, before the reducer reads its result. A finding neither could class stays without one: it pauses the
-// repo's merges like a security finding, and the pause says that a person who has read it resumes them.
+// the review's run, before the reducer reads its result. A finding both read and could not class stays without one: it
+// pauses the repo's merges like a security finding, and the pause says that a person who has read it resumes them. A finding
+// either could not read (an outage, a busy runner pool, a failed call) is marked `unread`: an outage is no hard blocker, so it
+// is filed as a plain follow-up issue and pauses nothing.
 import { NoTakerError, WaitLimitError } from "../../agents/call.ts";
-import { runModelStep, type ClaudeStep, type JevStep } from "../../agents/step.ts";
+import { NO_VALID_ANSWER, runModelStep, type ClaudeStep, type JevStep } from "../../agents/step.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { loadItemRow } from "../../data/item/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -16,10 +18,16 @@ import { blockingState, jevBlocking, parseBlockingReply, type BlockingAsk, type 
 /** How long the Haiku call waits for a Task Runner to take it. */
 const TAKE_WAIT_MS = 15_000;
 
-/** The two readings; tests replace them. Each gives undefined when it could not decide. */
+/**
+ * What one reader gave: a class (null: it does not block), `unsure` when it read the finding and gave no usable class, or
+ * `unread` when it could not read it (unavailable, no Task Runner took the call, the call failed).
+ */
+export type Reading<T> = T | "unsure" | "unread";
+
+/** The two readings; tests replace them. */
 export type BlockingJudge = {
-  jev: (db: Db, a: BlockingAsk) => Promise<FindingClass | null | undefined>;
-  haiku: (db: Db, a: BlockingAsk, forLogin: string | null) => Promise<BlockingRead | undefined>;
+  jev: (db: Db, a: BlockingAsk) => Promise<Reading<FindingClass | null>>;
+  haiku: (db: Db, a: BlockingAsk, forLogin: string | null) => Promise<Reading<BlockingRead>>;
 };
 
 const JEV_STEP: JevStep<BlockingAsk, FindingClass | null> = {
@@ -39,39 +47,52 @@ const HAIKU_STEP: ClaudeStep<BlockingAsk, BlockingRead> = {
   },
 };
 
+const missed = (error: string): "unsure" | "unread" => (error === NO_VALID_ANSWER ? "unsure" : "unread");
+
 export const modelBlockingJudge: BlockingJudge = {
   jev: async (db, a) => {
     const r = await runModelStep(db, JEV_STEP, a);
-    return r.ok ? r.value : undefined;
+    return r.ok ? r.value : missed(r.error);
   },
   haiku: async (db, a, forLogin) => {
+    let own: "unsure" | "unread" = "unread";
     if (forLogin) {
       // The approver's own Task Runner first; none that takes it in time leaves the call to any runner.
-      const own = await runModelStep(db, HAIKU_STEP, a, { maxWaitMs: TAKE_WAIT_MS, forLogin }).catch((e: unknown) => {
+      const r = await runModelStep(db, HAIKU_STEP, a, { maxWaitMs: TAKE_WAIT_MS, forLogin }).catch((e: unknown) => {
         if (e instanceof NoTakerError || e instanceof WaitLimitError) return null;
         throw e;
       });
-      if (own?.ok) return own.value;
+      if (r?.ok) return r.value;
+      if (r) own = missed(r.error);
     }
-    const r = await runModelStep(db, HAIKU_STEP, a, { maxWaitMs: TAKE_WAIT_MS });
-    return r.ok ? r.value : undefined;
+    const r = await runModelStep(db, HAIKU_STEP, a, { maxWaitMs: TAKE_WAIT_MS }).catch((e: unknown) => {
+      if (e instanceof NoTakerError || e instanceof WaitLimitError) return null;
+      throw e;
+    });
+    if (r?.ok) return r.value;
+    return own === "unsure" || (r && missed(r.error) === "unsure") ? "unsure" : "unread";
   },
 };
 
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e).slice(0, 200);
 
-/** The finding with the class read (null: it does not block after all), or as it was when neither reading decided. */
+/**
+ * The finding with the class read (null: it does not block after all). One that both readers read and could not class stays
+ * as it was; one either could not read is marked `unread`, so it is filed as a plain follow-up and pauses nothing.
+ */
 async function classed(db: Db, f: Finding, ask: BlockingAsk, forLogin: string | null, judge: BlockingJudge): Promise<Finding> {
+  const apply = (read: BlockingRead): Finding => (read.class === null ? { ...f, blocking: false } : { ...f, class: read.class, ...(read.why && { why: read.why }) });
   try {
     const c = await judge.jev(db, ask);
-    const read: BlockingRead | undefined = c !== undefined ? { class: c, why: "Classed by Jev from the review's text." } : await judge.haiku(db, ask, forLogin);
-    if (!read) return f;
-    if (read.class === null) return { ...f, blocking: false };
-    return { ...f, class: read.class, ...(read.why && { why: read.why }) };
+    if (c !== "unsure" && c !== "unread") return apply({ class: c, why: "Classed by Jev from the review's text." });
+    const h = await judge.haiku(db, ask, forLogin);
+    if (h !== "unsure" && h !== "unread") return apply(h);
+    if (c === "unsure" && h === "unsure") return f;
+    console.error(`post-merge: a finding of ${ask.repo}#${ask.number} could not be read for its class (Jev ${c}, Haiku ${h}); filed without pausing merges`);
   } catch (e) {
-    console.error(`post-merge: classing a finding of ${ask.repo}#${ask.number} failed: ${errorText(e)}`);
-    return f;
+    console.error(`post-merge: classing a finding of ${ask.repo}#${ask.number} failed: ${errorText(e)}; filed without pausing merges`);
   }
+  return { ...f, unread: true };
 }
 
 /**

@@ -718,8 +718,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     let row2: ItemRow = { ...row1, version };
     const effects: Effect[] = [...it.effects];
     if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
-      effects.push(...(await postMergeEffects(db, item, task.id, end.result)));
-      await d.tripForPostMerge(db, item, task.id, end.result, at);
+      const filed = await postMergeEffects(db, item, task.id, end.result);
+      effects.push(...filed);
+      await d.tripForPostMerge(db, item, task.id, end.result, at, new Set(filed.flatMap((e) => (e.key === null ? [] : [e.key]))));
     }
     let queued = row2.mergeQueued;
     let started = false;

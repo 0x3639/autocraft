@@ -106,9 +106,10 @@ export type FindingClass = (typeof FINDING_CLASSES)[number];
 /**
  * A finding of a review, as the session reports it with its file and line claim. `class`: why it blocks, with `why` in one
  * sentence; absent on a blocking finding the review gave no valid class (a post-merge one is classed after the review,
- * src/task/review/classify.ts) and on every non-blocking one.
+ * src/task/review/classify.ts) and on every non-blocking one. `unread`: a blocking post-merge finding with no class that Jev
+ * and Haiku could not read (an outage, no Task Runner took the call), as opposed to one both read and could not class.
  */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number };
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true };
 export type FollowUp = { title: string; body: string };
 
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
