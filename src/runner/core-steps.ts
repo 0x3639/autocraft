@@ -12,8 +12,8 @@ import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
-import { reduce, reduceItem } from "../item/reduce.ts";
-import { loadFacts, prefetchFreshness } from "../item/facts.ts";
+import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
+import { loadFacts, prefetchFreshness, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
@@ -220,15 +220,22 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
 
 /**
  * Binds a queued task to a runner in one transaction with the claim's event: the task is running, its run claimed and the
- * item working, or none of it (I2).
+ * item working, or none of it (I2). The workspace slot is checked inside that transaction, as claimable() read it before
+ * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait.
  */
 async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
+  let full = false;
   const run = await db.write(async () => {
+    if (!(await workspaceSlotFree(db, task.item, Date.parse(at)))) {
+      full = true;
+      return null;
+    }
     if (!(await moveTask(db, task.id, ["queued"], { state: "running", at }))) return null;
     const r = await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
     await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: login });
     return r;
   });
+  if (full) await recheckItem(db, task.item, at, "recheck");
   if (!run) return null;
   return { task: { ...task, state: "running" }, run };
 }

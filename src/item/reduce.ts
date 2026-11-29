@@ -9,7 +9,7 @@ import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
-import { fetchFreshness, headAccepted, loadFacts, prefetchFreshness, readPins, type FreshWant } from "./facts.ts";
+import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
@@ -43,6 +43,8 @@ export type ReduceDeps = {
   loadFacts: typeof loadFacts;
   /** Whether a head is the row's accepted head or reached from it by AutoCraft's own pushes (I8). */
   headAccepted: typeof headAccepted;
+  /** For someone else's push: the heads of our own pushes it dropped, when the branch went back under the accepted head. */
+  droppedPushes: typeof droppedPushes;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -75,7 +77,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine,
   insertTask: taskData.insertTask, loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, headAccepted, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness,
@@ -163,6 +165,11 @@ export type ApplyCtx = {
   startAccepted?: boolean;
   /** For an answer: the task its question's cause names (a failed-twice question's task). */
   causeTask?: Task | null;
+  /**
+   * For someone else's push: the heads of our own pushes the new head lies under (the accepted head among them), when the
+   * branch went back under the accepted head (a force-push of a stale branch); null or absent otherwise.
+   */
+  dropped?: readonly string[] | null;
   fns?: PureFns;
 };
 
@@ -197,6 +204,16 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
         for (const t of liveList(f)) {
           if (t.headAtStart === event.head) continue;
           if (t.pushes || (t.kind === "review" && t.scope !== "post-merge")) it.moves.push(cancelMove(t.id, event.at));
+        }
+        // The branch went back under our own pushes: the new head is accepted, as it was before them, and the parts those
+        // pushes fixed are planned again. Otherwise the accepted head would stay ahead of a mirror that has synced already.
+        const dropped = new Set(ctx.dropped ?? []);
+        if (dropped.size && row.kind === "pr") {
+          const from = row.acceptedHead;
+          row.acceptedHead = event.head;
+          const again = row.parts.filter((p) => p.state === "fixed" && p.fixedAt !== undefined && dropped.has(p.fixedAt)).map((p) => p.n);
+          if (again.length) row.parts = row.parts.map((p) => (again.includes(p.n) ? { ...p, state: "planned", fixedAt: undefined } : p));
+          it.line = `${event.pusher ?? "Someone"} pushed ${short(event.head)}, under our push ${short(from)}: the branch went back${again.length ? `; part${again.length > 1 ? "s" : ""} ${again.join(", ")} planned again` : ""}`;
         }
       }
       clearable();
@@ -240,7 +257,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       break;
     }
     case "command": {
-      const applied = fns.applyCommands(row, event.commands, event.by, { question: f?.question ?? null, head: headOf(f), seenHead: f?.kind === "pr" ? event.head ?? null : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
+      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null });
       const answered = !!f?.question && answersQuestion(event.commands);
       return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered);
     }
@@ -248,7 +265,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)` };
-      const applied = fns.applyCommands(row, event.commands, event.by, { question: q, head: headOf(f), seenHead: f?.kind === "pr" ? event.head ?? null : null, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
+      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null });
       const out = commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
       // same ci-fix at the same head would find the same nothing.
@@ -325,6 +342,19 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
 
 /** The row's intent a command can change, without the weight and the head the person saw. */
 const intentOf = ({ weight: _w, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
+
+/**
+ * applyCommands at the head the commands work from. While our push is ahead of the mirror (next() waits for the mirror) that
+ * is the accepted head, not the mirror's head under it: a task they queue is seeded with our push, and a goal they start keeps
+ * the accepted head rather than moving it back under our push to the head the mirror shows.
+ */
+function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof applyCommands>[1], by: Parameters<typeof applyCommands>[2], f: Facts | null, o: { question: Question | null; seenHead: string | null }): ReturnType<typeof applyCommands> {
+  const under = f?.kind === "pr" && f.review.aheadOfMirror === true && row.acceptedHead !== null ? f.github.head : null;
+  const head = under !== null ? row.acceptedHead : headOf(f);
+  const applied = fns.applyCommands(row, commands, by, { question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
+  if (under === null || applied.row.acceptedHead !== under) return applied;
+  return { ...applied, row: { ...applied.row, acceptedHead: row.acceptedHead } };
+}
 
 const headOf = (f: Facts | null): string | null => (f ? (f.kind === "pr" ? f.github.head : f.github.defaultHead) : null);
 
@@ -575,13 +605,14 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     let end: RunEnd | null = null;
     if (event?.kind === "run-ended" || event?.kind === "run-lost") task = await d.loadTask(db, event.taskId);
     if (event?.kind === "run-ended") end = (await d.loadRun(db, event.runId))?.end ?? null;
+    const dropped = event?.kind === "head-moved" && !event.own && original.kind === "pr" ? await d.droppedPushes(db, original, event.head) : null;
     let startAccepted: boolean | undefined;
     if (task?.headAtStart && end?.end === "outcome" && end.outcome === "pushed" && original.kind === "pr") {
       startAccepted = task.headAtStart === original.acceptedHead || (await d.headAccepted(db, original, task.headAtStart));
     }
     const q0 = facts0.question;
     const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId) : null;
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, causeTask, fns: d }) : blank(original);
+    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, causeTask, dropped, fns: d }) : blank(original);
     let wrote = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);

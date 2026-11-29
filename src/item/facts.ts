@@ -10,13 +10,13 @@ import {
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { effectsOf, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
-import { liveSessions, liveTasksMany, tasksOf, triesAt } from "../data/task/index.ts";
+import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItems, loadLatestMainHeads, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
 import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissionDenials, loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
 import { loadRunnerSnapshot } from "../data/runners/index.ts";
-import { loadEnvs, loadWorkspaces, POD_STATES, type EnvRecord } from "../data/build/index.ts";
+import { loadEnvs, loadWorkspaces, POD_STATES, type EnvRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
@@ -165,13 +165,18 @@ export function reachedByOwn(edges: readonly OwnEdge[], base: string | null, hea
 
 /**
  * Our push the mirror has not seen yet: the accepted head is reached from the mirror's head by our own pushes alone. The
- * reducer moves the accepted head to the pushed commit when the push ends, before the mirror's next sync.
+ * reducer moves the accepted head to the pushed commit when the push ends, before the mirror's next sync. A branch forced
+ * back under our push moves it back to the new head (src/item/reduce.ts, droppedPushes), so this holds only while the mirror lags.
  */
 export function aheadOfMirror(edges: readonly OwnEdge[], accepted: string | null, head: string): boolean {
   return accepted !== null && accepted !== head && reachedByOwn(edges, head, accepted);
 }
 
-/** Whether `head` is accepted (I8): reached from the accepted head by our own pushes, or under it by our own pushes alone. */
+/**
+ * Whether `head` counts as accepted for reviewFacts and next(): reached from the accepted head by our own pushes, or under it
+ * by those alone while the mirror has not seen our push yet (next() then waits for the mirror). The gate and the reducer's
+ * start check read headAccepted, which takes only the first.
+ */
 export function acceptedBy(edges: readonly OwnEdge[], accepted: string | null, head: string): boolean {
   return reachedByOwn(edges, accepted, head) || aheadOfMirror(edges, accepted, head);
 }
@@ -502,19 +507,53 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   return { workspace: ok(env) && (pool.active < envSettings(env).workspaceSlots || !!pool.holds), build };
 }
 
+/** The workspace states that hold a slot of the session environment: requested ones too, which start as soon as they can. */
+const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
+
 /**
- * The session environment's slot use for podsOf: the workspaces that hold a slot, and, only when none is free, the items whose
- * live pushing session holds a ready one (by `<repo>#<n>`).
+ * The session environment's slot use for podsOf: the workspaces that hold a slot, plus the claimed model runs that have none
+ * yet (a run's workspace is recorded only once it is ready) and whose session holds no workspace counted already; and, only
+ * when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
+ * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim.
  */
 async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string> }> {
   const session = sessionEnvs(envs);
   if (session.length !== 1) return { active: 0, holders: new Set() };
   const env = session[0]!;
-  const rows = [...(await loadWorkspaces(db, { env: env.id, states: POD_STATES })).values()];
-  if (rows.length < envSettings(env).workspaceSlots) return { active: rows.length, holders: new Set() };
+  const slots = envSettings(env).workspaceSlots;
+  const rows = [...(await loadWorkspaces(db, { env: env.id, states: SLOT_STATES })).values()];
+  let active = rows.length;
+  if (active >= slots) return { active, holders: await holdersOf(db, rows) };
+  const unplaced = (await liveRuns(db)).filter((r) => r.runner !== null && r.workspaceId === null);
+  if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set() };
+  const counted = new Set(rows.map((w) => String(w.id)));
+  const sessions = await liveSessions(db);
+  const holding = new Set(sessions.filter((s) => s.workspaceId !== null && counted.has(s.workspaceId)).map((s) => s.id));
+  const formHolding = new Set(sessions.filter((s) => holding.has(s.id)).map((s) => `${keyOf(s.item)} ${s.form}`));
+  for (const r of unplaced) {
+    const t = await loadTask(db, r.taskId);
+    if (!t || HARNESS_KINDS.includes(t.kind)) continue;
+    // The run's session reuses (or is making) a workspace counted above.
+    if ((t.sessionId !== null && holding.has(t.sessionId)) || formHolding.has(`${keyOf(t.item)} ${t.pushes ? "push" : "read-only"}`)) continue;
+    active++;
+  }
+  return { active, holders: active >= slots ? await holdersOf(db, rows) : new Set() };
+}
+
+/** The items whose live pushing session holds a ready workspace among `rows` (by `<repo>#<n>`): their next task reuses it. */
+async function holdersOf(db: Db, rows: readonly { id: number; state: string }[]): Promise<Set<string>> {
   const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
-  const holders = new Set((await liveSessions(db)).filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
-  return { active: rows.length, holders };
+  return new Set((await liveSessions(db)).filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
+}
+
+/**
+ * Whether a model task of `item` may take a workspace now (podsOf's workspace fact, read afresh). A claim calls it inside its
+ * write transaction, which every writer takes in turn, so it sees every claim before it.
+ */
+export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number): Promise<boolean> {
+  const envs = await loadEnvs(db, { enabled: true, nowMs });
+  const pool = await workspacePool(db, envs);
+  return podsOf(envs, { active: pool.active, holds: pool.holders.has(keyOf(item)) }).workspace;
 }
 
 /** The items among `keys` whose author is outside (src/data/intake isOutsideAuthor), by `<repo>#<n>`. */
@@ -810,12 +849,37 @@ export async function workflowsSinceSeen(read: OwnDiffReader, o: { row: ItemRow;
   return changed;
 }
 
-/** Whether `head` is the accepted head, reached from it by AutoCraft's own pushes, or under it by those alone (I8). */
+/**
+ * Whether `head` is the accepted head or reached from it by AutoCraft's own pushes (I8), for the gate's lease and the
+ * reducer's start check. A head under the accepted head does not count: a push from it would drop our own pushes.
+ */
 export async function headAccepted(db: Db, row: ItemRow, head: string): Promise<boolean> {
   if (row.acceptedHead === null) return false;
   if (row.acceptedHead === head) return true;
+  return reachedByOwn(await itemEdges(db, row), row.acceptedHead, head);
+}
+
+async function itemEdges(db: Db, row: ItemRow): Promise<OwnEdge[]> {
   const [made, tasks] = await db.together(() => Promise.all([loadMadePushes(db, [row.item]), tasksOf(db, row.item, { limit: 500 })]));
-  return acceptedBy(ownEdges(made.get(keyOf(row.item)) ?? [], tasks), row.acceptedHead, head);
+  return ownEdges(made.get(keyOf(row.item)) ?? [], tasks);
+}
+
+/**
+ * The branch went back under the accepted head: `head` lies under it by our own pushes alone, and the mirror saw `head` move
+ * there as someone else's push (a force-push of a stale branch). Returns the heads of the dropped pushes (the accepted head
+ * among them), or null when `head` is not under the accepted head.
+ */
+export async function droppedPushes(db: Db, row: ItemRow, head: string): Promise<string[] | null> {
+  if (row.acceptedHead === null || row.acceptedHead === head) return null;
+  return pushesBetween(await itemEdges(db, row), head, row.acceptedHead);
+}
+
+/** The heads of our own pushes on the way from `base` up to `top` (`top` included, `base` not), or null when `top` is not reached from `base` by them alone. */
+export function pushesBetween(edges: readonly OwnEdge[], base: string, top: string): string[] | null {
+  if (base === top || !reachedByOwn(edges, base, top)) return null;
+  const out = new Set([top]);
+  for (const h of out) for (const e of edges) if (e.to === h && e.from !== base && !out.has(e.from) && reachedByOwn(edges, base, e.from)) out.add(e.from);
+  return [...out];
 }
 
 /**

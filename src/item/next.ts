@@ -24,11 +24,13 @@ function common(f: Facts): Next | null {
   if (f.question && f.question.state === "open" && causeHolds(f.question, f)) {
     return { type: "done", state: "asking", why: `Question ${f.question.id} (${f.question.kind}) is open and its cause holds` };
   }
-  const live = liveDecision(f);
-  if (live) return live;
   // Our push the mirror has not seen yet: every later check would read the head under it (a delta review of our own push
-  // read backwards, a request seeded without it, green CI at the old head merging it without our fix). The sync ends it.
-  if (f.kind === "pr" && aheadOfMirror(f)) {
+  // read backwards, a queued task or request seeded without it, green CI at the old head merging it without our fix). Only
+  // running work goes on; the sync ends the wait.
+  const lagging = f.kind === "pr" && aheadOfMirror(f);
+  const live = lagging && !runningWork(f) ? null : liveDecision(f);
+  if (live) return live;
+  if (lagging) {
     return githubWait(f, { what: "mirror", reason: `Our push ${short(f.row.acceptedHead)} is not in the mirror yet` }, `The accepted head ${short(f.row.acceptedHead)} is ahead of the mirror's head ${short(f.github.head)}`);
   }
   // 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was
@@ -64,6 +66,10 @@ function liveDecision(f: Facts): Next | null {
 }
 
 const aheadOfMirror = (f: PrFacts): boolean => f.review.aheadOfMirror === true;
+
+/** A claimed task or a merge call in flight: liveDecision gives working for it. */
+const runningWork = (f: Facts): boolean =>
+  !!f.live.pushing?.claimed || f.live.readOnly.some((t) => t.claimed) || (f.kind === "pr" && f.merge.inFlight !== null);
 
 const isChat = (task: Task): boolean => task.kind === "do" && !task.pushes;
 
@@ -101,13 +107,14 @@ export function nextPr(f: PrFacts): Next {
     const ref = refs.login(gh.author);
     return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "ready" } }, [], "Draft: waits until marked ready");
   }
+  // A PR AutoCraft cannot merge gets no model call: goal merge asks for the base before any review (a delta review of later
+  // commits too) or fix.
+  if (goal === "merge" && gh.base !== gh.defaultBranch) {
+    return { type: "ask", ask: cannotAsk(f, "base-not-default", `The PR targets ${gh.base}, not the default branch ${gh.defaultBranch}. AutoCraft merges only into the default branch: change the base on GitHub.`, []), why: "The base is not the default branch" };
+  }
   // 8
   if (!f.review.headAccepted) {
     return start(f, "review", "delta", { from: f.row.acceptedHead ?? undefined }, `Commits after the accepted head ${short(f.row.acceptedHead)}`);
-  }
-  // A PR AutoCraft cannot merge gets no model call: goal merge asks for the base before any review or fix.
-  if (goal === "merge" && gh.base !== gh.defaultBranch) {
-    return { type: "ask", ask: cannotAsk(f, "base-not-default", `The PR targets ${gh.base}, not the default branch ${gh.defaultBranch}. AutoCraft merges only into the default branch: change the base on GitHub.`, []), why: "The base is not the default branch" };
   }
   // 9. A red-main PR's only code is AutoCraft's own gated pushes: its first task is ci-fix (design 3.3), not a review.
   const fullDue = goal === "review" || (goal === "merge" && f.row.fullReview);
