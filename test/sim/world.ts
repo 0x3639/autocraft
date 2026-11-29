@@ -19,6 +19,8 @@ export const SIM_APP = "autocraft-sim[bot]";
 export const SIM_MENTION = "@autocraft-sim";
 /** The one required check of every simulated repo. */
 export const SIM_CHECK = "ci / test";
+/** The workflow run of the simulated check at a head. */
+export const simRunId = (head: string): number => Number.parseInt(head.slice(0, 8), 16);
 export const DEFAULT_CI_MS = 10 * 60_000;
 
 /** The core's two entry points the fakes call: events (the mirror's, the runners', the pods') and a person's request. */

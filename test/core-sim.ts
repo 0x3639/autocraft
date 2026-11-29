@@ -1,6 +1,6 @@
 // What a simulated world needs beyond test/sim to run the real core steps (src/runner/core-steps.ts): the simulated clock
 // for what the steps stamp, the session's inputs from the simulator instead of GitHub, CI freshness without git (every
-// head's CI counts as fresh, so merges go direct), writes made as the person through
+// head's CI counts as fresh, so merges go direct), a red head's failed log as the simulated check names it, writes made as the person through
 // the GitHub App, an enabled environment so pods can start, Task Runners that report their status, and stand-ins for the
 // task kinds whose tracks build them.
 import { itemId, type ItemId } from "../src/item/contract.ts";
@@ -9,7 +9,8 @@ import { TASK_KINDS, type KindModule, type RunEnd, type TaskKind } from "../src/
 import { installFactsDeps } from "../src/item/facts.ts";
 import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
-import type { Sim } from "./sim/world.ts";
+import { SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
+import type { HeadRead } from "../src/mainci/no-new.ts";
 
 /**
  * Stand-ins for the task kinds: each seeds at the item's head (an issue at the default branch), and its end is the
@@ -34,6 +35,26 @@ function standIns(opened: ReadonlyMap<ItemId, number>): Record<TaskKind, KindMod
       };
     },
   }])) as Record<TaskKind, KindModule>;
+}
+
+/**
+ * A red head's failed check as GitHub's log would show it: a cargo test summary naming the scenario's failing tests, and a
+ * panic line per failing location. A transient failure (a time-out) names nothing. A head the simulator never saw red has
+ * no failed check.
+ */
+function simHeadRead(world: Sim): HeadRead {
+  return async (_db, repo, head) => {
+    const it = [...world.state.items.values()].find((i) => i.key.repo === repo && i.ci.has(head));
+    const ci = it?.ci.get(head);
+    if (!ci || ci.state !== "red") return { kind: "failure", failure: { head, checks: [] } };
+    const tests = ci.failing.filter((f) => f.id.startsWith("test ")).map((f) => f.id.slice(5));
+    const places = ci.failing.flatMap((f) => (f.id.startsWith("test ") ? [] : [f.location ?? f.id]));
+    const tail = ci.transient ? "The job has exceeded the maximum execution time." : [
+      ...places.map((p) => `thread 'main' panicked at ${p}:1:`),
+      ...(tests.length ? ["", "failures:", ...tests.map((t) => `    ${t}`), "", `test result: FAILED. 0 passed; ${tests.length} failed`] : []),
+    ].join("\n");
+    return { kind: "failure", failure: { head, checks: [{ name: SIM_CHECK, conclusion: ci.transient ? "timed_out" : "failure", runId: simRunId(head), steps: [{ job: "test", step: "test", tail }] }] } };
+  };
 }
 
 export async function coreSimDeps(world: Sim): Promise<void> {
@@ -67,7 +88,7 @@ export async function coreSimDeps(world: Sim): Promise<void> {
     now: () => clock.now(),
     kinds: standIns(opened),
   };
-  installFactsDeps({ freshness: async () => ({ fresh: true }) });
+  installFactsDeps({ freshness: async () => ({ fresh: true }), readHead: simHeadRead(world) });
   await saveSettings(world.db, [{ key: "github_identity", value: "app" }], "test");
   await q.run(q.k.insertInto("main.build_envs").values({ id: "sim", label: "sim", kind: "kubernetes", enabled: 1, slots: 8, key_hash: "sim", created_at: clock.now() }));
   // A connected Task Runner reports its status every few minutes; the fake writes it only on connect and disconnect.
