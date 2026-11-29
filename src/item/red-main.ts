@@ -8,7 +8,7 @@ import type { Command } from "../commands/contract.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { itemId, WEIGHT_MAX, type FailingTest, type ItemEvent, type ItemKey } from "./contract.ts";
 import { effectsOf, eventApplied } from "../data/item/index.ts";
-import { loadItems, loadMainCi, loadRepos } from "../data/mirror/index.ts";
+import { loadItems, loadMainCi, loadRepos, openPrsOnBranch } from "../data/mirror/index.ts";
 import { loadMainFixApprovals } from "../data/control/index.ts";
 import { derive, type MainCiState } from "../mainci/classify.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -45,7 +45,9 @@ export type RedMainOpened = { number: number; url: string };
 
 /**
  * The repo's red-main PR as its open effects record it: `pr` the newest one opened whose PR is open (or not yet in the
- * mirror), with its branch; `opening` while an open effect is still being sent.
+ * mirror), with its branch; `opening` while an open effect is still being sent. An effect still being sent names its PR
+ * once the PR carries its intent: the writer opens the PR and applies the intent before the effect is done, and only
+ * AutoCraft's own writer sends that intent, so an open PR on the effect's branch with it applied is the one it opened.
  */
 export type RedMainState = { pr: ItemKey | null; branch: string | null; opening: boolean };
 
@@ -62,7 +64,15 @@ export async function redMainState(db: Db, repo: string): Promise<RedMainState> 
     const open = opened.find((o) => { const it = mirror.get(itemId(o.key)); return !it || it.state === "OPEN"; });
     if (open) return { pr: open.key, branch: open.branch, opening: false };
   }
-  return { pr: null, branch: null, opening: opens.some((r) => r.state === "pending") };
+  const pending = opens.filter((r) => r.state === "pending");
+  for (const r of pending) {
+    const branch = (r.effect as OpenEffect).branch;
+    for (const number of await openPrsOnBranch(db, repo, branch)) {
+      const key = { repo, number };
+      if (await eventApplied(db, key, redMainIntentKey(key))) return { pr: key, branch, opening: true };
+    }
+  }
+  return { pr: null, branch: null, opening: pending.length > 0 };
 }
 
 /** The repo's open red-main PR, if any. */

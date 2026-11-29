@@ -9,9 +9,10 @@ import {
 } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
-import { effectsOf, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { effectsOf, eventApplied, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } from "../data/task/index.ts";
-import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
+import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
+import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
 import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissionDenials, loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
@@ -26,7 +27,7 @@ import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
-import { redMainHead, redMainState } from "./red-main.ts";
+import { redMainHead, redMainIntentKey, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
@@ -446,6 +447,26 @@ function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean
   return { awaiting: a.runs.length > 0, denied: RUNS_DENIED in a.failed ? { at: a.checkedAt, reason: "GitHub refused the approval of the workflow runs" } : null };
 }
 
+/** The most earlier red default-branch heads `fromDefault` compares a PR's failures with, newest first. */
+const FROM_DEFAULT_HEADS = 10;
+const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "optional"].includes(h.state) ? h.state : h.settled_state);
+
+/**
+ * The earlier red default-branch head whose stored failures hold every failure of the PR's red head, while the current
+ * default head (`current`) is green: the failures came in with the default branch and left it since. Null otherwise, or when
+ * a log is unread. `heads` caches the repo's stored default-branch heads for one load.
+ */
+async function fromDefault(db: Db, heads: Map<string, Promise<MainHeadSummary[]>>, repo: string, head: string, failing: FailingTest[], current: string | null, nowMs: number, read: HeadRead): Promise<string | null> {
+  if (!current || !failing.length) return null;
+  const rows = await (heads.get(repo) ?? heads.set(repo, loadMainCi(db, { repos: [repo] }).then((m) => m.get(repo) ?? [])).get(repo)!);
+  const now = rows.find((h) => h.head_sha === current);
+  if (!now || !["green", "optional"].includes(settledOf(now) ?? "")) return null;
+  const red = rows.filter((h) => h.head_sha !== current && settledOf(h) === "red")
+    .sort((a, b) => (b.committed_at ?? b.first_seen_at).localeCompare(a.committed_at ?? a.first_seen_at)).slice(0, FROM_DEFAULT_HEADS);
+  for (const r of red) if ((await noNewFailures(db, repo, { head, base: r.head_sha }, failing, null, nowMs, read)) === true) return r.head_sha;
+  return null;
+}
+
 /** The no-new-failures reading of a red head (design 4.3). A red-main PR's targets count as red: a failing target check, or targets not yet read, is no pass. */
 async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null, read: HeadRead): Promise<boolean | "unknown"> {
   if (redMain) {
@@ -647,14 +668,16 @@ const isFork = (repo: string, headRepo: string | null): boolean => {
 };
 
 /**
- * The red-main PRs among `prs`, by `<repo>#<n>`, with the default-branch head each was cut from. A PR is one only when the
- * repo's done open-red-main-pr effect names it (`opened`, from redMainState), its branch is a red-main branch, and its head
- * lives in the repo itself or in the pipeline account's fork: anyone can open a fork PR from a branch with that name.
+ * The red-main PRs among `prs`, by `<repo>#<n>`, with the default-branch head each was cut from. A PR is one only when AutoCraft
+ * opened it, its branch is a red-main branch, and its head lives in the repo itself or in the pipeline account's fork: anyone can
+ * open a fork PR from a branch with that name. AutoCraft opened it when the repo's done open-red-main-pr effect names it
+ * (`opened`, from redMainState) or the PR carries the red-main intent (`intent`): the open effect's writer applies the intent
+ * while the effect is still pending, so the facts of the PR's first step know it only from the intent.
  */
-export function redMainPrs(prs: { item: ItemKey; headRef: string | null; headRepo: string | null }[], opened: ReadonlyMap<string, ItemKey | null>, pipelineLogin: string | null): Map<string, string> {
+export function redMainPrs(prs: { item: ItemKey; headRef: string | null; headRepo: string | null; intent?: boolean }[], opened: ReadonlyMap<string, ItemKey | null>, pipelineLogin: string | null): Map<string, string> {
   const out = new Map<string, string>();
   for (const p of prs) {
-    if (opened.get(p.item.repo)?.number !== p.item.number) continue;
+    if (opened.get(p.item.repo)?.number !== p.item.number && !p.intent) continue;
     const head = p.headRef ? redMainHead(p.headRef) : null;
     if (!head || !p.headRepo) continue;
     const headOwner = p.headRepo.split("/")[0]!.toLowerCase();
@@ -663,6 +686,9 @@ export function redMainPrs(prs: { item: ItemKey; headRef: string | null; headRep
   }
   return out;
 }
+
+/** The row carries the red-main intent: only src/item/red-main.ts gives a command with via `red-main`, and the reducer keeps the targets it found. */
+const redIntentOf = (row: ItemRow): boolean => row.redMain !== null || row.approved?.via === "red-main" || row.started?.via === "red-main";
 
 /** The facts of one item; null when the item is not in the mirror, its repo is not tracked, or it has no item_state row. */
 export async function loadFacts(db: Db, item: ItemKey, now: string, deps?: Partial<FactsDeps>): Promise<Facts | null> {
@@ -721,9 +747,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const byAuthor = new Map<string, ItemKey[]>();
   for (const k of present) { const a = authorOf.get(keyOf(k)); if (a) (byAuthor.get(a) ?? byAuthor.set(a, []).get(a)!).push(k); }
   // Only repos with a PR on a red-main branch name read their red-main state; the branch name alone proves nothing.
-  const redRepos = [...new Set(prKeys.filter((k) => redMainHead(prs.get(keyOf(k))?.item.head_ref ?? "")).map((k) => k.repo))];
+  const onRedBranch = prKeys.filter((k) => redMainHead(prs.get(keyOf(k))?.item.head_ref ?? ""));
+  const redRepos = [...new Set(onRedBranch.map((k) => k.repo))];
   const redStates = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, (await redMainState(db, r)).pr] as const))));
-  const redHeads = redMainPrs(prKeys.flatMap((k) => { const it = prs.get(keyOf(k))?.item; return it ? [{ item: k, headRef: it.head_ref, headRepo: it.head_repo }] : []; }),
+  const intents = new Set(await db.together(() => Promise.all(onRedBranch.map(async (k) => (redIntentOf(rowOf(k)) || (await eventApplied(db, k, redMainIntentKey(k))) ? [keyOf(k)] : []))).then((xs) => xs.flat())));
+  const redHeads = redMainPrs(prKeys.flatMap((k) => { const it = prs.get(keyOf(k))?.item; return it ? [{ item: k, headRef: it.head_ref, headRepo: it.head_repo, intent: intents.has(keyOf(k)) }] : []; }),
     redStates, cfg.pipelineLogin);
   const headOfItem = (k: ItemKey): string | null => (rowOf(k).kind === "pr" ? prs.get(keyOf(k))?.item.head_oid ?? null : null);
   // The surge breaker pauses automatic work on outside authors' items only: who is outside is read only while it is tripped.
@@ -757,6 +785,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const belowIds = [...new Set([...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])))];
   const below = belowIds.length ? await loadBatches(db, belowIds) : new Map<number, never>();
 
+  const mainHeads = new Map<string, Promise<MainHeadSummary[]>>();
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
   const health = new Map<InfraLayer, Promise<boolean>>();
@@ -835,6 +864,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       forkApprovalRefused: refusedRun ?? fork.denied,
       touchesWorkflows,
     };
+    // A red head with new failures may have taken them in with the default branch: only where the merge rule can use it.
+    if (row.goal === "merge" && !redMain && ci.state === "red" && ci.noNewFailures === false) {
+      const from = await fromDefault(db, mainHeads, k.repo, head, sum.failing, latestMain.get(k.repo)?.head_sha ?? null, nowMs, deps.readHead);
+      if (from) ci.fromDefault = from;
+    }
     // Freshness reads git: only where the merge rule can use it.
     if (row.goal === "merge" && defaultBranch && (ci.state === "green" || (ci.state === "red" && ci.noNewFailures === true)))
       ci.fresh = await freshAt(db, deps, k, head, defaultBranch, latestMain.get(k.repo)?.head_sha ?? null);

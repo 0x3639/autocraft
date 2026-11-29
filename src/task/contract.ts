@@ -56,6 +56,8 @@ export type TaskTrigger = {
   /** The review task whose findings a fix makes, or the question an answer came from. */
   taskId?: number;
   questionId?: number;
+  /** `ci-fix`: the earlier red default-branch head whose failures are these (`CiFacts.fromDefault`); its failed-twice question says so. */
+  fromDefault?: string;
   /** `ci-fix` on the repo's red-main PR: the failure is its task, so it never ends "not the PR's". */
   redMain?: true;
   /** A preset of `do` (autorepin). */

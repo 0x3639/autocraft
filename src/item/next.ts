@@ -170,8 +170,16 @@ export function nextPr(f: PrFacts): Next {
       }
       // Whether the failures are new is unknown while a log is unread (design 4.3).
       if (ci.noNewFailures === "unknown" && !targetsFail) return githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet");
+      // The failures came in with the default branch, which is green again: merging it clears them (once per head; an
+      // update that finds the branch already holding it leaves them to ci-fix).
+      if (ci.fromDefault && workTries(f.tries.update) === 0) {
+        return start(f, "update", null, {}, `CI is red with failures of the default branch at ${short(ci.fromDefault)}, which is green again`);
+      }
       // 18
-      return start(f, "ci-fix", null, { failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id), ...(f.redMain ? { redMain: true as const } : {}) }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
+      return start(f, "ci-fix", null, {
+        failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id),
+        ...(ci.fromDefault ? { fromDefault: ci.fromDefault } : {}), ...(f.redMain ? { redMain: true as const } : {}),
+      }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
     }
   }
   // 18a. The PR's own CI passes, but it failed alone in a batch on the default branch at this head: the batch's failures are
@@ -514,11 +522,13 @@ export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction"
   // A ci-fix for a batch the PR failed alone in: a yes sets that batch aside and the queue tests the PR again (reduce.ts).
   const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
   const at = task.headAtStart ? short(task.headAtStart) : "the head";
+  const fromDefault = task.kind === "ci-fix" ? task.trigger.fromDefault : undefined;
+  const whose = fromDefault ? ` The failures are the default branch's: they also failed there at ${short(fromDefault)}.` : "";
   return {
     kind: "failed-twice",
     text: batch
-      ? `${what} failed twice at ${at}${why ? `: ${why}` : ""}. The PR failed alone in merge batch ${batch.id}. Batch it again, or answer with instructions?`
-      : `${what} failed twice at ${at}${why ? `: ${why}` : ""}. Try again, or answer with instructions?`,
+      ? `${what} failed twice at ${at}${why ? `: ${why}` : ""}.${whose} The PR failed alone in merge batch ${batch.id}. Batch it again, or answer with instructions?`
+      : `${what} failed twice at ${at}${why ? `: ${why}` : ""}.${whose} Try again, or answer with instructions?`,
     recommendation: again,
     options: [{ label: batch ? "Batch again" : "Try again", commands: again }, { label: "Hold", commands: [{ word: "hold" }] }],
     cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}) },
