@@ -97,6 +97,16 @@ describe("next() on a pull request", () => {
     const backoff = decide(pr({ row: approved({ parts }), review: covered, live: { pushing: { task: task("fix", { notBefore: "2026-11-29T10:05:00.000Z", infraFailures: 1 }), claimed: false }, readOnly: [] } }));
     assert.ok(backoff.type === "wait" && backoff.wait.kind === "backoff" && backoff.wait.until > NOW);
 
+    // A claimed read-only task beside a queued push keeps the item working (I2), whether the push waits on a backoff or a
+    // runner; a push the harness can start now still starts.
+    const beside = (push: Task) => decide(pr({ row: approved({ parts }), review: covered, live: { pushing: { task: push, claimed: false }, readOnly: [{ task: task("review", { id: 42 }), claimed: true }] } }));
+    for (const push of [task("fix", { notBefore: "2026-11-29T10:05:00.000Z", infraFailures: 1 }), task("fix")]) {
+      const n = beside(push);
+      assert.ok(n.type === "done" && n.state === "working", JSON.stringify(n));
+    }
+    const update = beside(task("update"));
+    assert.ok(update.type === "start-task" && update.hold === "harness" && update.task.kind === "update");
+
     // Pushed: the part is fixed and CI runs at the new head.
     const fixed = [{ ...parts[0], state: "fixed" as const }];
     const at = (ci: Partial<PrFacts["ci"]>, merge: Partial<PrFacts["merge"]> = {}) =>

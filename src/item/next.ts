@@ -44,16 +44,21 @@ function common(f: Facts): Next | null {
 }
 
 /**
- * Check 4: the pushing task decides while it is live; then a merge call in flight; then read-only tasks (a claimed one
- * gives working, else the oldest queued one's hold). A queued chat (a read-only `do`) decides nothing: it waits for its
- * asker's runner, which may be offline for hours, and an approved item goes on to merge while the answer arrives on its own.
+ * Check 4, in an order that keeps `working` exactly when a run is claimed or a merge call is in flight (I2): a claimed
+ * pushing task; a queued pushing task the harness starts now (its run is inserted in the same step); a merge call in flight;
+ * a claimed read-only task. Only then does a queued pushing task's wait show, and last the oldest queued read-only task's
+ * hold. A read-only task runs beside a queued pushing one, which a Task Runner can still claim while the row is working.
+ * A queued chat (a read-only `do`) decides nothing: it waits for its asker's runner, which may be offline for hours, and an
+ * approved item goes on to merge while the answer arrives on its own.
  */
 function liveDecision(f: Facts): Next | null {
   const { pushing, readOnly } = f.live;
-  if (pushing) return liveTask(f, pushing.task, pushing.claimed);
+  if (pushing?.claimed) return liveTask(f, pushing.task, true);
+  if (pushing && queuedHold(pushing.task, f) === "harness") return liveTask(f, pushing.task, false);
   if (f.kind === "pr" && f.merge.inFlight) return { type: "done", state: "working", why: `Merge call in flight at ${short(f.merge.inFlight.head)}` };
   const claimed = readOnly.find((t) => t.claimed);
   if (claimed) return liveTask(f, claimed.task, true);
+  if (pushing) return liveTask(f, pushing.task, false);
   const oldest = oldestQueued(readOnly.filter((t) => !isChat(t.task)));
   return oldest ? liveTask(f, oldest, false) : null;
 }
