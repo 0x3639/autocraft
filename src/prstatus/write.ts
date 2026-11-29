@@ -1,11 +1,11 @@
 // Writes the status comment of a started item (design 3.6, 7.3): the sender of the `status-comment` effect, and the pass that
 // queues the effect for every started item whose rendered line differs from the posted one. No timer: the pass runs when an
-// item changed (the reducer's effects) or after a deploy. A comment written under the repo's grant, as the app; one deleted on
-// GitHub is not posted again (`final`).
+// item changed (the reducer's effects) and in the sweep. A comment written under the repo's grant, as the app; one deleted on
+// GitHub is not posted again, and one showing the merged or closed line is final until the item is open and started again.
 import type { Db } from "../db/index.ts";
 import { guardRepo } from "../github/guard.ts";
 import { loadStatusRows, saveStatusComments, type StatusRow } from "../data/github/index.ts";
-import { itemsInStates } from "../data/item/index.ts";
+import { statusCandidates } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
@@ -40,21 +40,19 @@ async function statusOf(db: Db, v: View, _now?: string): Promise<ReturnType<type
 }
 
 /**
- * Queues a `status-comment` effect for each started item of `repo` (not idle without a goal) whose line differs from the posted
- * one. The key holds the line's hash, so a pass that runs twice queues it once. Returns how many were queued.
+ * Queues a `status-comment` effect for each candidate item (src/data/item/index.ts statusCandidates: a posted comment that
+ * is not final, or an open started item with none yet) whose line differs from the posted one; `o` narrows the candidates to
+ * rows changed since a time or named items. Only candidates are rendered. The key holds the line's hash, so a pass that
+ * runs twice queues it once. Returns how many were queued.
  */
-export async function queueStatusEffects(db: Db, repo: string, at: string): Promise<number> {
-  const posted = new Map((await loadStatusRows(db, repo)).map((r) => [r.number, r]));
-  // A merged or closed item whose comment is final is never scanned again.
-  const items = (await itemsInStates(db, ["idle", "working", "waiting", "asking", "parked", "merged", "closed"], { repo })).filter((i) => !posted.get(i.number)?.final);
+export async function queueStatusEffects(db: Db, at: string, o: { changedSince?: string; items?: readonly ItemKey[] } = {}): Promise<number> {
   const effects: Effect[] = [];
-  for (const item of items) {
+  for (const { item, line } of await statusCandidates(db, o)) {
     const v = await view(db, item, { now: at });
-    // Started: a person (or the automatic rule) gave it a goal, or it ended with a comment already on it.
-    if (!v || (v.state === "idle" && v.goal === null && !posted.has(item.number))) continue;
+    // Started: a person (or the automatic rule) gave it a goal, or it has a comment already.
+    if (!v || (v.state === "idle" && v.goal === null && line === null)) continue;
     const s = await statusOf(db, v, at);
-    const prev = posted.get(item.number);
-    if (prev?.line === s.line) continue;
+    if (line === s.line) continue;
     effects.push({ item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body });
   }
   return effects.length ? (await enqueue(db, effects, at)).length : 0;
@@ -64,6 +62,8 @@ export async function queueStatusEffects(db: Db, repo: string, at: string): Prom
 export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; runId?: string } = {}): Promise<{ commentId: string | null }> {
   const { repo, number } = e.item;
   const prev = (await loadStatusRows(db, repo)).find((r) => r.number === number) ?? null;
+  // Deleted on GitHub (final with no comment id): never posted again.
+  if (prev?.final && prev.comment_id === null && prev.line !== null) return { commentId: null };
   const at = (o.now?.() ?? new Date()).toISOString();
   const v = await view(db, e.item);
   // An item a person started or approved needs no repo switch for its comment: their start is its approval.
@@ -78,14 +78,14 @@ export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow
     : await ghComment(w, g, run, "pr-status-comment", { repo, number, pr: !issue }, { by: "fixed" }, e.body, details);
   if (r.code !== 0) {
     if (prev?.comment_id && /404|not found/i.test(`${r.stderr} ${r.stdout}`)) {
-      // Deleted on GitHub: never posted again on this item.
-      await saveStatusComments(db, [{ ...(prev as StatusRow), final: 1, failures: 0, retry_at: null, updated_at: at }]);
-      return { commentId: prev.comment_id };
+      // Deleted on GitHub: final with no comment id, never posted again on this item.
+      await saveStatusComments(db, [{ ...(prev as StatusRow), comment_id: null, final: 1, failures: 0, retry_at: null, updated_at: at }]);
+      return { commentId: null };
     }
     throw new Error(oneLine(r.stderr || r.stdout) || `exit code ${r.code}`);
   }
   const commentId = prev?.comment_id ?? commentIdOf(r.stdout);
   const base: StatusRow = prev ?? { repo, number, comment_id: null, author: null, line: null, steps: "[]", final: 0, failures: 0, retry_at: null, updated_at: at, pinged: null, ping_failures: 0 };
-  await saveStatusComments(db, [{ ...base, comment_id: commentId, line: e.line, final: v?.state === "merged" ? 1 : 0, failures: 0, retry_at: null, updated_at: at }]);
+  await saveStatusComments(db, [{ ...base, comment_id: commentId, line: e.line, final: v?.state === "merged" || v?.state === "closed" ? 1 : 0, failures: 0, retry_at: null, updated_at: at }]);
   return { commentId };
 }

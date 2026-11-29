@@ -30,7 +30,6 @@ import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { layerHealthy } from "../effects/infra.ts";
-import { harnessHealthy } from "../runner/core-health.ts";
 import { ownRunner, runnerRoute } from "../runner/core-route.ts";
 import { knownOwner } from "../owners.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
@@ -55,7 +54,7 @@ export type FactsDeps = {
 
 let realFreshness: FreshnessRead | null = null;
 let installed: Partial<FactsDeps> = {};
-const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => (layer === "harness" ? harnessHealthy(db) : layerHealthy(layer));
+const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
 const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, repinPin: (db, target) => repinPin(db, target), ...installed });
 
 /**

@@ -8,42 +8,43 @@ import { effectWritersInstalled, installEffectWriters, runOutbox, sendEffect, ty
 import { coreWriters } from "../effects/writers.ts";
 import { mergeAdapter, queueOf, type MergeAdapter, type MergeEvent, type MergeJob, type MergePass } from "../merge/adapter.ts";
 import { queueStatusEffects } from "../prstatus/write.ts";
-import { reposChangedSince } from "../data/item/index.ts";
 import { KINDS } from "../task/kinds/index.ts";
-import { HARNESS_KINDS, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
+import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
-import { reduce } from "../item/reduce.ts";
+import { reduce, reduceItem } from "../item/reduce.ts";
 import { loadFacts } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
-import { unbuiltSeams, type SeamGroup } from "../item/not-built.ts";
 import { StoppedError } from "../agents/call.ts";
 import { HarnessFault } from "../task/session.ts";
-import { NotBuiltError } from "../item/not-built.ts";
-import { recordFault, releaseFaults } from "./core-health.ts";
+import { codeVersion, loadCoreHealth, recordFault, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
-import { probedLayers, layerHealthy } from "../effects/infra.ts";
-import { itemsInStates, loadItemRows } from "../data/item/index.ts";
+import { probedLayers, probeLayers } from "../effects/infra.ts";
+import { infraWaitLayers, itemsInStates, loadItemRows, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadBatchRun } from "../data/merge/index.ts";
-import { saveSweepMark } from "../data/jobs/index.ts";
+import { loadLaneState, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
 import { loadRouteView, pickRunner } from "./core-route.ts";
 
 export type StepReport = { did: number; note?: string };
 
 /**
  * The seams below the core steps: Task Runner turns and workspace pods (`session`), the gate's lint, push check and push
- * (`gate`), the effect sender (`send`) and the merge mechanics (`merge`). Each absent one is the real one (`sessionDeps`,
- * `gateDeps`, `sendEffect`, `mergeAdapter`); the simulator and the smoke scenario pass fakes. `now` is the clock the steps
- * stamp what happens after their start with (a claim, a run's end, a merge pass's events); the wall clock when absent.
- * `kinds` replaces task kinds (src/task/kinds) by name.
+ * (`gate`), the effect sender (`send`), the merge mechanics (`merge`) and the layers' health checks (`probe`). Each absent
+ * one is the real one (`sessionDeps`, `gateDeps`, `sendEffect`, `mergeAdapter`, `probeLayers`), except `probe` when a fake
+ * `session` is given: the simulator and the smoke scenario check no real layer. `now` is the clock the steps stamp what
+ * happens after their start with (a claim, a run's end, a merge pass's events); the wall clock when absent. `kinds` replaces
+ * task kinds (src/task/kinds) by name. `codeVersion` is the version of the running code (codeVersion when absent).
  */
-export type CoreDeps = { session: SessionDeps; gate: GateDeps; send: EffectSender; merge: MergeAdapter; now?: () => string; kinds?: Partial<Record<TaskKind, KindModule>> };
+export type CoreDeps = {
+  session: SessionDeps; gate: GateDeps; send: EffectSender; merge: MergeAdapter; probe?: typeof probeLayers;
+  now?: () => string; kinds?: Partial<Record<TaskKind, KindModule>>; codeVersion?: string;
+};
 
 /** What a step's job adds: the job a merge pass runs in, the one task a task job works, and the job's log. */
 export type StepOptions = {
@@ -61,65 +62,67 @@ export async function coreOn(db: Db): Promise<boolean> {
   return (await freshConfig(db, [SETTINGS.coreV2.name])).coreV2;
 }
 
-/**
- * The real seams the core would run on with `deps` that are not built yet (src/item/not-built.ts): the gate's when `deps` has no
- * gate, the session's when it has no session. While any remains the task step claims nothing and the schedule queues no job, so
- * the core cannot act in production on a seam that only throws.
- */
-export function unbuiltCoreSeams(deps?: Partial<CoreDeps>): string[] {
-  const groups: SeamGroup[] = [...(deps?.gate ? [] : ["gate" as const]), ...(deps?.session ? [] : ["session" as const])];
-  return groups.length ? unbuiltSeams(groups) : [];
-}
-
 // ---- item ---------------------------------------------------------------------------------------------------------------
+
+/** Least time between two runs of a layer's health check while an item waits on the layer or its last check failed. */
+export const LAYER_PROBE_MS = 5 * 60_000;
 
 /**
  * The time-due re-check: every item whose wait comes due by time between the previous run's `now` and this one (a backoff,
- * a limit's `until`, an infra wait's hourly mark) goes through the reducer again. Events themselves are applied where they
- * are emitted (src/item/events.ts); this is the one time-driven re-check.
+ * a limit's `until`, an infra wait's hourly mark) goes through the reducer again, after the layers' health (healthFlips).
+ * Events themselves are applied where they are emitted (src/item/events.ts); this is the one time-driven re-check.
  */
-export async function itemStep(db: Db, now: string, _deps?: Partial<CoreDeps>, _o?: StepOptions): Promise<StepReport> {
+export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o?: StepOptions): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  const flips = await healthFlips(db, now, deps);
   const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
-  if (mark !== null && mark >= now) return { did: 0 };
+  if (mark !== null && mark >= now) return { did: flips };
   const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
   await writeSetting(db, SETTINGS.coreDueAt.name, now);
-  return { did: out.filter((r) => r.changed).length + (await healthFlips(db, now)) };
+  return { did: out.filter((r) => r.changed).length + flips };
 }
 
-/** Each probed layer's health as this process last saw it. */
-const layerSeen = new Map<string, boolean>();
-
-/** The database handles of this process that released AutoCraft's own faults (src/runner/core-health.ts): a new process has new ones. */
-const released = new WeakSet<Db>();
-
 /**
- * `health-changed` for each layer whose health check (src/effects/infra.ts) flipped since the last item step: an infra wait on
- * it ends when it passes. The first item step of a process (a deploy) releases AutoCraft's own faults and re-checks every
- * item that waits on layer `harness`.
+ * `health-changed` for each layer whose health changed, as stored in the database (src/runner/core-health.ts), so a flip is
+ * seen once whichever job finds it. The first item step under new code releases AutoCraft's own faults and re-checks every
+ * item that waits on layer `harness`; a restart of the same code does not. Then the checks due (layersToProbe) run, and an
+ * infra wait on a layer whose result flipped is re-checked.
  */
-async function healthFlips(db: Db, now: string): Promise<number> {
+async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<number> {
   let n = 0;
-  if (!released.has(db)) {
-    await releaseFaults(db, now);
-    released.add(db);
+  if (await releaseFaults(db, deps?.codeVersion ?? codeVersion(), now)) {
     await emit(db, { kind: "health-changed", layer: "harness", healthy: true, at: now, keys: [{ kind: "infra", ref: "harness" }] });
     n++;
   }
-  for (const layer of probedLayers()) {
-    const healthy = await layerHealthy(layer);
-    const was = layerSeen.get(layer);
-    layerSeen.set(layer, healthy);
-    if (was === undefined || was === healthy) continue;
+  const probe = deps?.probe ?? (deps?.session ? null : probeLayers);
+  if (!probe) return n;
+  const layers = await layersToProbe(db, Date.parse(now));
+  if (!layers.length) return n;
+  for (const { layer, healthy } of await storeLayerHealth(db, await probe(db, layers), now)) {
     await emit(db, { kind: "health-changed", layer, healthy, at: now, keys: [{ kind: "infra", ref: layer }] });
     n++;
   }
   return n;
 }
 
-/** Whether a time-due re-check has work: a wait comes due after the last one's mark. */
+/**
+ * The layers whose health check is due: a layer with a check that an item waits on in an infra wait, or whose last check
+ * failed, and that was not checked in the last LAYER_PROBE_MS. Layers nothing waits on are not checked.
+ */
+async function layersToProbe(db: Db, nowMs: number): Promise<InfraLayer[]> {
+  const seen = (await loadCoreHealth(db)).layers;
+  const waited = new Set<string>(await infraWaitLayers(db));
+  return probedLayers().filter((l) => {
+    const s = seen[l];
+    if (!waited.has(l) && s?.healthy !== false) return false;
+    return !s || nowMs - Date.parse(s.at) >= LAYER_PROBE_MS;
+  });
+}
+
+/** Whether an item step has work: a wait comes due after the last one's mark, new code to release faults, or a health check due. */
 export async function itemWork(db: Db, now: string): Promise<boolean> {
-  const { waitsDue } = await import("../data/item/index.ts");
+  if ((await loadCoreHealth(db)).releasedFor !== codeVersion()) return true;
+  if ((await layersToProbe(db, Date.parse(now))).length) return true;
   const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
   if (mark !== null && mark >= now) return false;
   return (await waitsDue(db, now, { ...(mark !== null && { after: mark }), limit: 1 })).length > 0;
@@ -166,8 +169,6 @@ async function claimable(db: Db, now: string, queued: Task[]): Promise<{ task: T
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
-  const missing = unbuiltCoreSeams(deps);
-  if (missing.length) return { did: 0, note: `the core runs no task: not built: ${missing.join("; ")}` };
   const clock = deps?.now ?? wall;
   const log = o.log ?? (() => {});
   const work: { task: Task; run: TaskRun }[] = [];
@@ -195,8 +196,12 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     ? [await loadTask(db, o.taskId)].filter((t): t is Task => t?.state === "queued")
     : await queuedTasks(db, { limit: 500 });
   for (const { task, login } of await claimable(db, now, queued)) {
-    const claimed = await claim(db, task, login, clock());
-    if (claimed) work.push(claimed);
+    try {
+      const claimed = await claim(db, task, login, clock());
+      if (claimed) work.push(claimed);
+    } catch (e) {
+      log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: not claimed: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   await Promise.all(work.map(async ({ task, run }) => {
@@ -209,14 +214,18 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   return { did: work.length + lost };
 }
 
-/** Binds a queued task to a runner: the task is running and its run claimed, then the claim's event (the item is working). */
+/**
+ * Binds a queued task to a runner in one transaction with the claim's event: the task is running, its run claimed and the
+ * item working, or none of it (I2).
+ */
 async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
   const run = await db.write(async () => {
     if (!(await moveTask(db, task.id, ["queued"], { state: "running", at }))) return null;
-    return await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
+    const r = await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
+    await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: login });
+    return r;
   });
   if (!run) return null;
-  await emit(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: run.id, runner: login });
   return { task: { ...task, state: "running" }, run };
 }
 
@@ -230,11 +239,11 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     const kind = deps?.kinds?.[task.kind] ?? KINDS[task.kind];
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
-    // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault, an
-    // unbuilt seam) and a fault before it ran. An own fault ends on layer `harness`: listed on health, and the task waits for
-    // a deploy (src/runner/core-health.ts harnessHealthy), with no backoff and no try.
+    // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
+    // fault before it ran. An own fault ends on layer `harness`: listed on health, and the task waits for a deploy of new code
+    // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
     const message = e instanceof Error ? e.message : String(e);
-    const own = e instanceof HarnessFault || e instanceof NotBuiltError;
+    const own = e instanceof HarnessFault;
     if (own) await recordFault(db, { at: clock(), taskId: task.id, kind: task.kind, item: task.item, error: message }).catch(() => {});
     end = own
       ? { end: "infra", layer: "harness", error: `AutoCraft's own fault: ${message}` }
@@ -303,22 +312,23 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const send = deps?.send ?? sendEffect;
   const log = o.log ?? (() => {});
   const woken = new Set<string>();
-  // The repos whose items an effect or a merge pass touched: their status comments are brought up to date after the pass.
-  const touchedRepos = new Set<string>();
+  // The items an effect or a merge pass touched: their status comments are brought up to date after the pass.
+  const touched = new Map<string, ItemKey>();
+  const touch = (item: ItemKey) => { if (item.number !== 0) touched.set(itemId(item), item); };
   // A request-merge only wakes the repo's pass; its outcome never reports a refusal (design 3.6).
   const wrapped: EffectSender = async (d, row) => {
-    if (row.effect.kind !== "status-comment" && row.effect.item.number !== 0) touchedRepos.add(row.effect.item.repo);
+    if (row.effect.kind !== "status-comment") touch(row.effect.item);
     if (row.effect.kind !== "request-merge") return await send(d, row);
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
   };
-  // The status comments of the repos whose items changed since the last pass (all of them on the first pass after a start).
+  // The status comments of the items whose rows changed since the last pass (STATUS_MARK; all candidates on the first pass).
   // A caller that brings its own sender (the simulator, tests) gets no comments.
   let queued = 0;
   if (!deps?.send) {
-    const since = statusMark.get(db) ?? null;
-    statusMark.set(db, now);
-    for (const repo of await reposChangedSince(db, since)) queued += await queueStatusEffects(db, repo, now);
+    const since = (await loadLaneState(db, ["mark"])).get(`mark|${STATUS_MARK}|`)?.value || undefined;
+    queued += await queueStatusEffects(db, now, since !== undefined ? { changedSince: since } : {});
+    await saveLaneState(db, [{ kind: "mark", step: STATUS_MARK, value: now }]);
   }
   const sent = await runOutbox(db, now, { send: wrapped });
   let did = queued + sent.sent + sent.failed + sent.retried;
@@ -328,20 +338,22 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   // Each merge event is applied as it happens: a merge-started is written before the merge call it names (I2).
   const apply = async (e: MergeEvent) => {
     applied++;
+    touch(e.item);
     await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e });
   };
   for (const repo of await queueRepos(db, woken)) {
-    touchedRepos.add(repo);
     const pass = await merge.run(db, await queueOf(db, repo), job, apply);
     did += pass.events.length + pass.batches.length;
+    for (const e of pass.events) touch(e.item);
     await emitPass(db, pass, clock());
   }
-  for (const repo of touchedRepos) await queueStatusEffects(db, repo, clock()).catch((e) => log(`status comments of ${repo}: ${e instanceof Error ? e.message : String(e)}`));
+  // Rows the pass itself changed (a batch's members, the cars behind it) and the items it touched.
+  await queueStatusEffects(db, clock(), { changedSince: now, items: [...touched.values()] }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
   return { did: did + applied };
 }
 
-/** When each database's status-comment pass last ran. */
-const statusMark = new WeakMap<object, string>();
+/** The lane_state mark of the effects step's status-comment pass: the `now` of the last pass. */
+const STATUS_MARK = "core_status";
 
 /** The repos a merge pass is due for: those `woken`, and those with a queue or an active batch. */
 async function queueRepos(db: Db, woken: ReadonlySet<string>): Promise<string[]> {
@@ -385,10 +397,8 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   const log = o.log ?? (() => {});
   // The automatic rule's new work: idle PRs that meet it now (a verdict, an opt-in, a switch or a tier changed since).
   const eligible = await emitAutoEligible(db, now).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
-  // Status comments whose state line changed without an effect or a merge pass in the repo since.
-  for (const repo of [...(await loadTrackedRepos(db)).keys()].sort()) {
-    await queueStatusEffects(db, repo, now).catch((e) => log(`status comments of ${repo}: ${e instanceof Error ? e.message : String(e)}`));
-  }
+  // Status comments whose state line changed without a row change (CI counts, a runner's state), over every candidate.
+  await queueStatusEffects(db, now).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);

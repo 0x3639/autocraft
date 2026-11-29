@@ -198,12 +198,44 @@ export async function itemsInStates(db: Db, states: readonly State[], o?: { repo
   return (await q.all(sel)).map((r) => ({ repo: r.repo, number: Number(r.number) }));
 }
 
-/** The repos with an item whose row changed at or after `since` (all repos with items when null). */
-export async function reposChangedSince(db: Db, since: string | null): Promise<string[]> {
+/** What the status-comment pass (src/prstatus/write.ts) may render for: an item and the line its comment shows (null before the first post). */
+export type StatusCandidate = { item: ItemKey; line: string | null };
+
+/**
+ * The items whose status comment may need a write: those with a posted comment that is not final, and open ones a person or
+ * the automatic rule started (a goal or a starter) with no comment yet or a final one that was not deleted. With `changedSince` or `items`, only those whose row
+ * changed at or after it, or that are named.
+ */
+export async function statusCandidates(db: Db, o: { changedSince?: string; items?: readonly ItemKey[] } = {}): Promise<StatusCandidate[]> {
+  const since = o.changedSince, named = o.items?.length ? o.items : undefined;
+  if (since === undefined && o.items !== undefined && named === undefined) return [];
   const q = queryDb(db);
-  let sel = q.k.selectFrom("item_state").select("repo").distinct();
-  if (since !== null) sel = sel.where("updated_at", ">=", since);
-  return (await q.all(sel.orderBy("repo"))).map((r) => r.repo);
+  let sel = q.k.selectFrom("main.item_state as s")
+    .leftJoin("main.pr_status_comments as c", (j) => j.onRef("c.repo", "=", "s.repo").onRef("c.number", "=", "s.number"))
+    .select(["s.repo", "s.number", "c.line"])
+    .where((eb) => eb.or([
+      eb.and([eb("c.line", "is not", null), eb("c.final", "=", 0)]),
+      // Open and started with no comment yet, or with a final one from when it was closed (reopened since).
+      eb.and([
+        eb.or([eb("c.line", "is", null), eb.and([eb("c.final", "=", 1), eb("c.comment_id", "is not", null)])]),
+        kx.inList(db, "s.state", ["merged", "closed"], "text", true),
+        eb.or([eb("s.goal", "is not", null), eb("s.started_by", "is not", null)]),
+      ]),
+    ]));
+  if (since !== undefined || named !== undefined) {
+    sel = sel.where((eb) => eb.or([
+      ...(since !== undefined ? [eb("s.updated_at", ">=", since)] : []),
+      ...(named ? [kx.refIn(db, "s", named.map((i): [string, number] => [i.repo, i.number]))] : []),
+    ]));
+  }
+  return (await q.all(sel.orderBy("s.repo").orderBy("s.number"))).map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, line: r.line ?? null }));
+}
+
+/** The layers that items wait on in an infra wait. */
+export async function infraWaitLayers(db: Db): Promise<string[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select("wait_ref").distinct().where("state", "=", "waiting").where("wait_kind", "=", "infra"));
+  return rows.map((r) => r.wait_ref).filter((x): x is string => typeof x === "string");
 }
 
 /** Items in any of the states that `login` started, approved or put on hold, most recently changed first. */
@@ -271,6 +303,21 @@ export async function openQuestion(db: Db, item: ItemKey): Promise<Question | nu
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("questions").select(QUESTION_COLS).where("repo", "=", item.repo).where("number", "=", item.number).where("state", "=", "open"));
   return r ? questionOf(r as QuestionDbRow) : null;
+}
+
+/** The open question of each item that has one, by `repo#number`. */
+export async function openQuestionsOf(db: Db, items: readonly ItemKey[]): Promise<Map<string, Question>> {
+  const out = new Map<string, Question>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where(kx.refIn(db, "questions", part)));
+    for (const r of rows) {
+      const question = questionOf(r as QuestionDbRow);
+      out.set(keyOf(question.item), question);
+    }
+  }
+  return out;
 }
 
 export async function loadQuestion(db: Db, id: number): Promise<Question | null> {

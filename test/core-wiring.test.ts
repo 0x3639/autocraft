@@ -13,7 +13,8 @@ import type { Db } from "../src/db/index.ts";
 import type { ItemKey } from "../src/item/contract.ts";
 import type { Exec } from "../src/github/git.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
-import { effectsOf, ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { effectsOf, ensureItemRow, statusCandidates, writeItemRow } from "../src/data/item/index.ts";
+import { layerHealthy } from "../src/effects/infra.ts";
 import { endRun, insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
 import { enqueue, installEffectWriters } from "../src/effects/outbox.ts";
 import { coreWriters } from "../src/effects/writers.ts";
@@ -112,12 +113,12 @@ test("a run whose end was written but whose event was lost still ends its task",
   }
 });
 
-test("a task stopped by AutoCraft's own fault waits for a deploy, with no backoff and no try", async () => {
+test("a task stopped by AutoCraft's own fault waits for a deploy of new code, with no backoff and no try", async () => {
   const t = await testDatabase("", "sqlite");
   try {
     const { db, item } = await startedPr(t);
-    // This handle's first item step is the process start: it releases the faults recorded before it.
-    await itemStep(db, START);
+    // The first item step under this code releases the faults recorded before it.
+    await itemStep(db, START, { codeVersion: "v1" });
     const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
     assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
     const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
@@ -136,12 +137,60 @@ test("a task stopped by AutoCraft's own fault waits for a deploy, with no backof
     assert.equal(queued?.infraFailures, task.infraFailures);
     assert.equal(queued?.notBefore ?? null, null);
 
-    // The hourly re-check of the same process keeps it waiting; a new process (another handle) releases it.
-    await itemStep(db, "2026-12-01T09:10:00.000Z");
+    // The hourly re-check keeps it waiting, and so does a restart of the same code (another handle); new code releases it.
+    await itemStep(db, "2026-12-01T09:10:00.000Z", { codeVersion: "v1" });
     assert.equal((await loadItemRow(db, item))?.wait?.ref, "harness");
     const next = await t.open({ app: true });
-    await itemStep(next, "2026-12-01T09:20:00.000Z");
+    await itemStep(next, "2026-12-01T09:20:00.000Z", { codeVersion: "v1" });
+    assert.equal((await loadItemRow(next, item))?.wait?.ref, "harness");
+    await itemStep(next, "2026-12-01T09:30:00.000Z", { codeVersion: "v2" });
     assert.notEqual((await loadItemRow(next, item))?.wait?.ref, "harness");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a layer's health flip is seen once across processes, and its check runs only while something needs it", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const row = (await loadItemRow(db, item))!;
+    const wait = { kind: "infra" as const, ref: "github" as const, since: START, detail: { layer: "github" as const } };
+    assert.ok(await writeItemRow(db, { ...row, state: "waiting", wait }, row.version));
+    let checks = 0;
+    const github = (healthy: boolean) => ({ codeVersion: "v1", probe: async () => (checks++, new Map([["github" as const, healthy]])) });
+    await itemStep(db, START, github(false));
+    assert.equal(await layerHealthy("github", db), false);
+    // Another process finds it healthy again: the flip is reported once, then nothing waits on the layer.
+    const other = await t.open({ app: true });
+    const back = await itemStep(other, "2026-12-01T08:06:00.000Z", github(true));
+    assert.ok(back.did > 0);
+    assert.equal(await layerHealthy("github", db), true);
+    const fresh = (await loadItemRow(db, item))!;
+    assert.ok(await writeItemRow(db, { ...fresh, state: "working", wait: null }, fresh.version));
+    const before = checks;
+    await itemStep(db, "2026-12-01T08:20:00.000Z", github(true));
+    assert.equal(checks, before);
+  } finally {
+    await t.close();
+  }
+});
+
+test("status comments render only for started items and comments still open, never for a final one", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    const idle = { repo: "app", number: 2 }, closed = { repo: "app", number: 3 }, commented = { repo: "app", number: 4 };
+    for (const i of [idle, closed, commented]) await ensureItemRow(db, i, "pr", START);
+    const c = (await loadItemRow(db, closed))!;
+    assert.ok(await writeItemRow(db, { ...c, state: "closed", started: { login: "maint", at: START, via: "github" } }, c.version));
+    const status = (number: number, line: string, final: number) => ({ repo: "app", number, comment_id: String(number), line, final, updated_at: START });
+    await q.run(q.k.insertInto("main.pr_status_comments").values([status(3, "Closed", 1), status(4, "Waiting", 0)]));
+    const keys = (await statusCandidates(db)).map((x) => itemId(x.item));
+    assert.deepEqual(keys, [itemId(item), itemId(commented)]);
+    assert.deepEqual((await statusCandidates(db, { changedSince: "2027-01-01T00:00:00.000Z" })).map((x) => itemId(x.item)), []);
   } finally {
     await t.close();
   }

@@ -26,7 +26,7 @@ export type SweepDeps = {
   loadItemRow: typeof itemData.loadItemRow;
   loadItemRows: typeof itemData.loadItemRows;
   ensureItemRow: typeof itemData.ensureItemRow;
-  openQuestion: typeof itemData.openQuestion;
+  openQuestionsOf: typeof itemData.openQuestionsOf;
   liveTasksMany: typeof taskData.liveTasksMany;
   liveRuns: typeof taskData.liveRuns;
   recheckItem: (db: Db, item: ItemKey, at: string) => ReturnType<typeof recheckItem>;
@@ -45,7 +45,7 @@ async function openItems(db: Db): Promise<{ item: ItemKey; kind: ItemRow["kind"]
 
 export const SWEEP_DEPS: SweepDeps = {
   itemsInStates: itemData.itemsInStates, loadItemRow: itemData.loadItemRow, loadItemRows: itemData.loadItemRows,
-  ensureItemRow: itemData.ensureItemRow, openQuestion: itemData.openQuestion,
+  ensureItemRow: itemData.ensureItemRow, openQuestionsOf: itemData.openQuestionsOf,
   liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
   recheckItem: (db, item, at) => recheckItem(db, item, at, "sweep"),
   mergeCallLive, openItems,
@@ -78,13 +78,13 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Pro
     const [rows, tasks, questions] = await db.together(() => Promise.all([
       d.loadItemRows(db, page),
       d.liveTasksMany(db, page),
-      Promise.all(page.map((item) => d.openQuestion(db, item))),
+      d.openQuestionsOf(db, page),
     ]));
-    for (const [i, item] of page.entries()) {
+    for (const item of page) {
       const row = rows.get(itemId(item));
       if (!row) continue;
       const live = tasks.get(itemId(item)) ?? [];
-      const q = questions[i];
+      const q = questions.get(itemId(item));
       const mergeInFlight = row.mergeStarted ? await d.mergeCallLive(db, row.mergeStarted) : false;
       const claimedRuns = live.reduce((n, t) => n + (runsByTask.get(t.id) ?? 0), 0);
       report.violations.push(...invariants(row, { tasks: live, claimedRuns, mergeInFlight, questions: q ? [q] : [] }));
