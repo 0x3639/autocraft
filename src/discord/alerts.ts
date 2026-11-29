@@ -18,6 +18,7 @@ import { RestError, type DiscordRest } from "./rest.ts";
 import { ghPermission, type PermissionReader } from "../github/author-permission.ts";
 import { exclusive } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
+import type { NoticeSender } from "../effects/notice.ts";
 
 /** What the alerts need from Discord beyond messages: the direct-message channel of a user. */
 export type DmRest = DiscordRest & { createDm(userId: string): Promise<{ id: string }> };
@@ -103,6 +104,28 @@ export function buildQuestionMessage(q: Question, title: string, baseUrl: string
   }
   if (baseUrl) lines.push(`${baseUrl.replace(/\/+$/, "")}/items/${encodeURIComponent(q.item.repo)}/${q.item.number}`);
   return lines.join("\n").slice(0, 1990);
+}
+
+/**
+ * The notice channel of the item core's `notify` effects (src/effects/notice.ts): a direct message to each linked Discord
+ * account of the login that turned alerts on. A login with none, or whose direct messages are closed, is not reached.
+ */
+export function noticeSenderOf(keys: DiscordKeys, rest: DiscordRest): NoticeSender {
+  return async (db, login, text) => {
+    const { alerters } = await loadAlertState(db, { sinceIso: new Date().toISOString() });
+    const channels = alerters.filter((a) => a.login.toLowerCase() === login.toLowerCase()).flatMap((a) => keys.open(a.sealed, aad(a.userHash))?.channelId ?? []);
+    if (!channels.length) return { sent: false, why: `${login} has no Discord alerts turned on` };
+    let sent = 0;
+    for (const channelId of channels) {
+      try {
+        await rest.createMessage(channelId, { content: soft(text, 1900), allowed_mentions: { parse: [] } });
+        sent++;
+      } catch (e) {
+        if (!(e instanceof RestError && e.status === 403)) throw e;
+      }
+    }
+    return sent ? { sent: true } : { sent: false, why: `the direct messages of ${login} are closed` };
+  };
 }
 
 export type AlertDeps = {

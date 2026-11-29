@@ -26,6 +26,7 @@ import { redMainHead, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
 import { layerHealthy } from "../effects/infra.ts";
+import { harnessHealthy } from "../runner/core-health.ts";
 import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { knownOwner } from "../owners.ts";
@@ -39,7 +40,8 @@ import type { StoredCheck } from "../github/pr-checks.ts";
  */
 export type FactsDeps = {
   freshness: FreshnessRead;
-  layerHealthy: (layer: InfraLayer) => Promise<boolean>;
+  /** A layer's health check; `harness` reads AutoCraft's own faults from the database (src/runner/core-health.ts), in every process. */
+  layerHealthy: (layer: InfraLayer, db: Db) => Promise<boolean>;
   /** The PR's own diffs at two heads, for the workflow files of commits a person has not seen. */
   ownDiffs: OwnDiffReader;
   /** Reads a PR head's failed check logs (the no-new-failures rule turns failing checks into tests with it). */
@@ -48,7 +50,8 @@ export type FactsDeps = {
 
 let realFreshness: FreshnessRead | null = null;
 let installed: Partial<FactsDeps> = {};
-const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy, ownDiffs: roundOwnDiffs, readHead, ...installed });
+const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => (layer === "harness" ? harnessHealthy(db) : layerHealthy(layer));
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -495,7 +498,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
   const health = new Map<InfraLayer, Promise<boolean>>();
-  const healthy = (l: InfraLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l)).get(l)!;
+  const healthy = (l: InfraLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l, db)).get(l)!;
 
   for (const { k, question, tasks, effects } of own) {
     const key = keyOf(k), row = rowOf(k);

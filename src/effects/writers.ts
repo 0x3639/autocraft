@@ -9,6 +9,7 @@ import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { onRegression } from "./followups.ts";
+import { noticeSender } from "./notice.ts";
 import { guardCoreEffect, guardCoreRuns } from "../github/guard.ts";
 import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, httpStatus, type CloseHow } from "../github/write.ts";
 import type { Note } from "../github/note.ts";
@@ -178,9 +179,17 @@ async function editComment(db: Db, d: WriterDeps, e: Of<"comment-edit">, row: Ef
 }
 
 /**
- * Every writer the core sends through. `notify` has none: no notice channel to a person exists yet, so a notify effect fails
- * with "no writer for notify". `request-merge` never reaches a writer (the effects step runs the merge pass instead).
+ * A notice to a person through the installed channel (src/effects/notice.ts). A person the channel cannot reach is recorded
+ * in the result, since no retry reaches them; a process without the channel fails the effect, and the outbox retries it.
  */
+async function notify(db: Db, e: Of<"notify">): Promise<unknown> {
+  const send = noticeSender();
+  if (!send) throw new Error("no notice channel: Discord is not running in this process");
+  const r = await send(db, e.login, e.text);
+  return r.sent ? { notified: e.login } : { notified: null, why: r.why };
+}
+
+/** Every writer the core sends through. `request-merge` never reaches a writer (the effects step runs the merge pass instead). */
 export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   let client: Querier | undefined;
   const d: WriterDeps = { exec: deps?.exec ?? realExec, querier: deps?.querier ?? (() => (client ??= new Client(1000))) };
@@ -195,6 +204,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     "delete-branch": (db, e, row) => deleteBranch(db, d, e, row),
     "open-issue": (db, e, row) => openIssue(db, d, e, row),
     "ask-author": (db, e, row) => askAuthor(db, d, e, row),
+    notify: (db, e) => notify(db, e),
     ...redMainWriters(),
   };
 }

@@ -19,7 +19,11 @@ import { enqueue, installEffectWriters } from "../src/effects/outbox.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
-import { effectsStep, taskStep } from "../src/runner/core-steps.ts";
+import { effectsStep, itemStep, taskStep } from "../src/runner/core-steps.ts";
+import { recordFault } from "../src/runner/core-health.ts";
+import { emit } from "../src/item/events.ts";
+import { loadItemRow } from "../src/data/item/index.ts";
+import { overdueNotices } from "../src/item/notices.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const HEAD = "a".repeat(40);
@@ -102,6 +106,70 @@ test("a run whose end was written but whose event was lost still ends its task",
     assert.equal((await loadTask(db, task.id))?.state, "running");
     await taskStep(db, START, {}, { taskId: task.id });
     assert.notEqual((await loadTask(db, task.id))?.state, "running");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a task stopped by AutoCraft's own fault waits for a deploy, with no backoff and no try", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    // This handle's first item step is the process start: it releases the faults recorded before it.
+    await itemStep(db, START);
+    const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    const at = "2026-12-01T08:05:00.000Z";
+    await recordFault(db, { at, taskId: task.id, kind: "review", item, error: "the seed names no commit" });
+    const error = "AutoCraft's own fault: the seed names no commit";
+    assert.ok(await endRun(db, run.id, { end: "infra", layer: "harness", error }, { at }));
+    await emit(db, { item, at, kind: "run-lost", taskId: task.id, runId: run.id, layer: "harness", error });
+
+    const held = await loadItemRow(db, item);
+    assert.equal(held?.wait?.kind, "infra", JSON.stringify(held?.wait));
+    assert.equal(held?.wait?.ref, "harness");
+    const queued = await loadTask(db, task.id);
+    assert.equal(queued?.state, "queued");
+    assert.equal(queued?.tries, task.tries);
+    assert.equal(queued?.infraFailures, task.infraFailures);
+    assert.equal(queued?.notBefore ?? null, null);
+
+    // The hourly re-check of the same process keeps it waiting; a new process (another handle) releases it.
+    await itemStep(db, "2026-12-01T09:10:00.000Z");
+    assert.equal((await loadItemRow(db, item))?.wait?.ref, "harness");
+    const next = await t.open({ app: true });
+    await itemStep(next, "2026-12-01T09:20:00.000Z");
+    assert.notEqual((await loadItemRow(next, item))?.wait?.ref, "harness");
+  } finally {
+    await t.close();
+  }
+});
+
+test("waits past their bound tell their holder once: the approver daily for a runner, the person once for a sign-in", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const row = (await loadItemRow(db, item))!;
+    const approved = { ...row, state: "waiting" as const, approved: { login: "ann", at: START, via: "github" as const } };
+    const runner = (number: number, since: string) => ({
+      ...approved, item: { repo: "app", number },
+      wait: { kind: "runner" as const, ref: "login:ann" as const, since, detail: { task: "review" as const, login: "ann" } },
+    });
+    const access = { ...approved, item: { repo: "app", number: 4 }, wait: { kind: "access" as const, ref: "login:bob" as const, since: START, detail: { login: "bob", write: "merge" as const } } };
+    const now = "2026-12-01T09:00:00.000Z";
+    const fresh = runner(3, "2026-12-01T08:50:00.000Z");
+    const first = overdueNotices([runner(1, START), runner(2, START), fresh, access], now);
+    // Two of ann's items are past 30 minutes: one notice names both; bob's sign-in is not a day old yet.
+    assert.deepEqual(first.map((e) => e.kind === "notify" && e.login), ["ann"]);
+    assert.match(first[0]!.kind === "notify" ? first[0]!.text : "", /app#1, app#2/);
+    const later = overdueNotices([runner(1, START), runner(2, START), fresh, access], "2026-12-01T20:00:00.000Z");
+    assert.equal(later.find((e) => e.kind === "notify" && e.login === "ann")?.key, first[0]!.key, "a second notice the same day");
+    const nextDay = overdueNotices([runner(1, START), access], "2026-12-02T09:00:00.000Z");
+    assert.notEqual(nextDay.find((e) => e.kind === "notify" && e.login === "ann")?.key, first[0]!.key);
+    const bob = nextDay.find((e) => e.kind === "notify" && e.login === "bob");
+    assert.ok(bob);
+    assert.equal(overdueNotices([access], "2026-12-05T09:00:00.000Z")[0]?.key, bob.key, "a sign-in wait tells once");
   } finally {
     await t.close();
   }

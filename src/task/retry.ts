@@ -1,5 +1,6 @@
 // The one retry rule (design 3.5): infra failures 1–3 at a head retry after 1, 5, 15 minutes and do not count as tries; the
-// fourth is wait infra. Work failures start try 2 at once in a fresh session; two at one head ask failed-twice. T1.7.
+// fourth is wait infra; a fault of AutoCraft's own (layer harness) is wait infra at once and counts as neither. Work
+// failures start try 2 at once in a fresh session; two at one head ask failed-twice. T1.7.
 import type { Tries } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, type FailedEnd, type InfraEnd, type RetryDecision } from "./contract.ts";
 
@@ -9,6 +10,8 @@ import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, type FailedEnd, t
  */
 export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | { end: "trigger-holds" }, now: string): RetryDecision {
   if (end.end === "infra") {
+    // AutoCraft's own fault: no layer failed and no retry series helps; the task waits for a deploy (queuedHold).
+    if (end.layer === "harness") return { type: "infra", layer: "harness", infraFailures: tries.infra };
     const n = tries.infra + 1;
     if (n >= INFRA_FAILURES_MAX) return { type: "infra", layer: end.layer, infraFailures: n };
     return { type: "backoff", until: new Date(Date.parse(now) + INFRA_BACKOFF_MS[n - 1]).toISOString(), infraFailures: n };
