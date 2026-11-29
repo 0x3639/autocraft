@@ -37,10 +37,11 @@ export class ConnectionLost extends Error {
 const LOST_SOCKET = new Set(["ECONNRESET", "EPIPE", "ECONNREFUSED", "ECONNABORTED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "ENOTFOUND", "EAI_AGAIN"]);
 /**
  * Server and proxy codes of a session that ended: class 08 (connection exception, which poolers such as PgBouncer also send when
- * they drop or refuse a client), admin, crash and immediate shutdown (57P01-57P03), idle-session timeout (57P05), and too many
+ * they drop or refuse a client), admin, crash and immediate shutdown (57P01-57P03), idle-session timeout (57P05), the
+ * idle-in-transaction timeout (25P03, which ends the session; the transaction is lost and never run again), and too many
  * connections (53300), which refuses a connection before any statement.
  */
-const LOST_SQLSTATE = /^(?:08[0-9A-Z]{3}|57P0[1235]|53300)$/;
+const LOST_SQLSTATE = /^(?:08[0-9A-Z]{3}|57P0[1235]|25P03|53300)$/;
 /** The driver's own texts for a connection that broke, timed out while opening, or was already closed when a statement came. */
 const LOST_TEXT = /^Connection terminated unexpectedly$|^Connection terminated due to connection timeout$|is not queryable$|^Postgres connection has been discarded$/;
 

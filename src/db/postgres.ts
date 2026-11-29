@@ -178,6 +178,9 @@ export function readsOnly(text: string): boolean {
   return !!head && READ_HEADS.has(head) && !writesRows(text) && !/;\s*\S/.test(text);
 }
 
+/** Statements that begin or end a transaction or a savepoint. */
+const TX_CONTROL = /^\s*(?:begin|start|commit|end|rollback|abort|savepoint|release|prepare|set\s+transaction)\b/i;
+
 /** Waits before each new try of a statement or transaction whose connection broke (retryLost); one try more than waits. */
 export const LOST_RETRY_MS = [200, 500, 1_000];
 
@@ -359,8 +362,10 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         } catch (e) {
           // Kysely refuses a discarded connection itself, before the client sees the statement.
           markBroken(e);
-          // A lone write in autocommit may have committed before the connection broke.
-          throw safeIf(e, !inTx && (readsOnly(q.sql) || neverSent(e)));
+          // A lone write in autocommit may have committed before the connection broke. Transaction control is never run
+          // again: Kysely's ROLLBACK after a failed COMMIT comes once the connection has left `inTransaction`, and running its
+          // transaction again would run the callback twice.
+          throw safeIf(e, !inTx && !TX_CONTROL.test(q.sql) && (readsOnly(q.sql) || neverSent(e)));
         }
       }
       let committing = false;
