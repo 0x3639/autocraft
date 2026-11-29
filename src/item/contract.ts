@@ -399,9 +399,10 @@ export type ReviewFacts = {
 export type MergeFacts = {
   /**
    * From the kept merge mechanics' batch tables: the batch the item is in; null when it is in none. `rerun`: the batch's CI failed and
-   * its one rerun of the failed runs was made; the batch waits for that rerun's result.
+   * its one rerun of the failed runs was made; the batch waits for that rerun's result. `ci`: from the batch PR's stored checks at
+   * the batch commit, with the repo's optional checks left out, how many still run of how many; absent while none are stored there.
    */
-  batch: { id: number; ref: string; rerun?: boolean } | null;
+  batch: { id: number; ref: string; rerun?: boolean; ci?: { running: number; total: number } } | null;
   /** From the same tables: the item ahead whose car this one waits behind. */
   behind: ItemKey | null;
   /** From the mirror: GitHub says it can be merged now. */
