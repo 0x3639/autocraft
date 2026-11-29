@@ -26,10 +26,12 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import {
   GATE_REFUSALS_MAX, HARNESS_KINDS, OUTCOMES,
   type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type KindModule, type RunEnd, type SessionForm, type SessionInput,
-  type SessionReport, type Task, type TaskRun, type TaskState,
+  type SessionReport, type Task, type TaskKind, type TaskRun, type TaskState,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
-import { NotBuiltError, unbuiltSeam } from "../item/not-built.ts";
+import { NotBuiltError } from "../item/not-built.ts";
+import { ensurePrompts } from "../data/prompts/index.ts";
+import { claudeParts, claudePromptOf } from "../prompts/index.ts";
 import { slugOf } from "../owners.ts";
 import { ciLogPath, PR_DIFF_PATH, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 
@@ -432,10 +434,24 @@ export function parseReport(text: string): { report: SessionReport } | { error: 
 }
 
 /**
- * The item session's registered prompt. Registering `item.session` in src/prompts/index.ts is still open (contract-requests.md,
- * T1.5): an unbuilt seam, so the core runs no task on the real session seam while it remains (src/runner/core-steps.ts).
+ * The model and effort of each kind's session: Opus for the kinds that judge or write new work (reviews, implementations, a
+ * maintainer's own instructions), Sonnet for fixes, CI fixes and conflicts, as their earlier fix sessions ran; high effort for all.
  */
-export const itemSessionPrompt: () => Promise<SessionPrompt> = unbuiltSeam("session", "the item.session prompt (src/prompts/index.ts)");
+export const SESSION_MODELS: Record<TaskKind, { model: string; effort: SessionPrompt["effort"] }> = {
+  review: { model: "opus", effort: "high" }, implement: { model: "opus", effort: "high" }, do: { model: "opus", effort: "high" },
+  fix: { model: "sonnet", effort: "high" }, "ci-fix": { model: "sonnet", effort: "high" }, conflict: { model: "sonnet", effort: "high" },
+  update: { model: "sonnet", effort: "high" },
+};
+
+/** The item session's registered prompt (item.session) as it runs now: its fixed text is the system part; the kind's task message is stdin. */
+export async function itemSessionPrompt(db: Db, kind: TaskKind): Promise<SessionPrompt> {
+  await ensurePrompts(db);
+  const parts = claudeParts(ITEM_SESSION_ID, [{ ref: "", task: "" }], false);
+  const { model, effort } = SESSION_MODELS[kind];
+  if (!claudePromptOf(ITEM_SESSION_ID).models.includes(model)) throw new Error(`${ITEM_SESSION_ID} is not registered for ${model}`);
+  return { id: ITEM_SESSION_ID, version: parts.version, model, effort, system: parts.system ?? "" };
+}
+const ITEM_SESSION_ID = "item.session";
 
 /**
  * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's own do task
@@ -472,4 +488,4 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }) };
 }
 
-export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(), o) };
+export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task.kind), o) };

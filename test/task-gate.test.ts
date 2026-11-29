@@ -12,6 +12,10 @@ import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
 import { writeSetting } from "../src/data/control/index.ts";
+import { createTask } from "../src/build/tasks.ts";
+import { cancelTasks, failQueuedTasks } from "../src/data/build/index.ts";
+import { awaitBuildTask, LINT_STEP } from "../src/task/build-check.ts";
+import { lintPlan } from "../src/task/lint/index.ts";
 import type { Exec } from "../src/github/git.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
@@ -118,7 +122,7 @@ test("an exception holds only for the lint, test, file or module the instruction
   const refused = async (kind: TaskKind, instruction: string, diff: GateInput["diff"], files: Record<string, string>, want: string[]) => {
     const i = input(taskOf(kind, instruction, MIRA), diff);
     const ctx = await changeContext(tree(files), i);
-    const found = [...mechanical(i, ctx), ...await dependencies(i, deps([], files), ctx)];
+    const found = [...mechanical(i, ctx), ...await dependencies(i, deps([], files), ctx, {} as Db)];
     for (const w of want) assert.ok(codes(found).includes(w), `"${instruction}": ${w} named in ${codes(found).join(", ")}`);
   };
   const rs = (patch: string) => [{ path: "src/lib.rs", status: "modified" as const, patch }];
@@ -187,4 +191,18 @@ test("the push goes to the PR's branch with the lease on the task's head, and a 
   const ended = await pushPrHead(db, input(task, clean), at(BASE));
   assert.ok(!ended.ok && /cancelled/.test(ended.detail), JSON.stringify(ended));
   assert.equal(pushes.length, 1);
+});
+
+test("the gate's wait for its build task ends when any write ends the task, with no timer", { timeout: 10_000 }, async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  const queue = async () => await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
+  for (const end of [(id: number) => cancelTasks(db, { ids: [id] }, "mira"), (id: number) => failQueuedTasks(db, [{ id, summary: "no environment" }], AT)]) {
+    const id = await queue();
+    let ended = false;
+    const wait = awaitBuildTask(db, id).then(() => { ended = true; });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(ended, false, "a queued task holds the wait");
+    await end(id);
+    await wait;
+  }
 });

@@ -4,6 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
 import { removeArtifactRows } from "./artifacts.ts";
+import { taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
 import { loadCancelIds, loadCloneSources, loadTasks } from "./tasks-load.ts";
 import { ARTIFACT_KEEP_MS, KEEP_MS, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_LOG_BYTES, MAX_QUEUED, QueueFullError, TaskAccessError, TERMINAL } from "./types.ts";
@@ -58,7 +59,7 @@ export async function cloneTasks(db: Db, ids: number[], jobId: number | null): P
 export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: string; repo?: string }, by: string, summaryOf?: (t: { id: number; repo: string; was: TaskState }) => string | null): Promise<CancelOutcome[]> {
   if ("ids" in sel && sel.ids.length === 0) return [];
   const q = queryDb(db);
-  return await db.write(async () => {
+  const out = await db.write(async () => {
     const found = await q.all(q.k.selectFrom("build_tasks").select(["id", "repo", "state"])
       .$if("ids" in sel, (s) => s.where(kx.inList(db, "id", (sel as { ids: number[] }).ids, "bigint")))
       .$if(!("ids" in sel), (s) => s.where("step", "=", (sel as { step: string }).step).where("state", "not in", [...TERMINAL]).$if(!!(sel as { repo?: string }).repo, (r) => r.where("repo", "=", (sel as { repo: string }).repo)))
@@ -86,6 +87,8 @@ export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: strin
       return t ? { id, repo: t.repo, was: t.state as TaskState, result: won.has(id) ? "cancelled" : "already" } : { id, repo: "", was: "queued", result: "missing" };
     });
   });
+  await taskEnded(db, out.filter((o) => o.result === "cancelled").map((o) => o.id));
+  return out;
 }
 
 /**
@@ -124,8 +127,10 @@ export async function claimTasks(db: Db, envId: string, picks: { id: number; hea
 export async function failQueuedTasks(db: Db, rows: { id: number; summary: string }[], at: string): Promise<number> {
   if (rows.length === 0) return 0;
   const q = queryDb(db);
-  return (await q.run(q.k.updateTable("build_tasks").set({ state: "failed", ended_at: at, summary: kx.caseOf("id", rows.map((r) => [r.id, r.summary.slice(0, 300)] as const)) })
+  const n = (await q.run(q.k.updateTable("build_tasks").set({ state: "failed", ended_at: at, summary: kx.caseOf("id", rows.map((r) => [r.id, r.summary.slice(0, 300)] as const)) })
     .where(kx.inList(db, "id", rows.map((r) => r.id), "bigint")).where("state", "=", "queued"))).changes;
+  if (n) await taskEnded(db, rows.map((r) => r.id));
+  return n;
 }
 
 /** Queues tasks of this environment again with the claim not counted and their logs removed; returns how many. 2 statements. */
@@ -169,7 +174,10 @@ export async function finishTask(db: Db, envId: string, id: number, r: { results
     state: eb.case().when("cancel_requested_at", "is not", null).then("cancelled").else(ok ? "done" : "failed").end(),
     ended_at: new Date().toISOString(), results: JSON.stringify(r.results), summary: r.summary, sandbox_env: r.sandbox ? JSON.stringify(r.sandbox) : null,
   })).where("id", "=", id).where("env_id", "=", envId).where("state", "in", OPEN).returning("state"));
-  if (done) return { state: done.state as TaskState };
+  if (done) {
+    await taskEnded(db, [id]);
+    return { state: done.state as TaskState };
+  }
   const now = await q.get(q.k.selectFrom("build_tasks").select(["state", "env_id"]).where("id", "=", id));
   if (!now) throw new TaskAccessError(404, "no such task");
   if (now.env_id === envId && (TERMINAL as readonly string[]).includes(now.state)) return { state: now.state as TaskState };
@@ -226,7 +234,8 @@ export async function appendTaskLogs(db: Db, envId: string, id: number, step: st
 export async function loseTasks(db: Db, rows: { id: number; reason: string; cancelled?: string }[], nowMs: number): Promise<{ lost: number; files: number[] }> {
   if (rows.length === 0) return { lost: 0, files: [] };
   const q = queryDb(db);
-  return await db.write(async () => {
+  let ended: number[] = [];
+  const out = await db.write(async () => {
     const live = await q.all(q.k.selectFrom("build_tasks").select(["id", "attempts", "cancel_requested_at"]).where(kx.inList(db, "id", rows.map((r) => r.id), "bigint")).where("state", "in", OPEN));
     if (live.length === 0) return { lost: 0, files: [] };
     const files = await removeArtifactRows(db, live.map((t) => t.id));
@@ -245,8 +254,11 @@ export async function loseTasks(db: Db, rows: { id: number; reason: string; canc
         summary: kx.caseOf("id", end.map((t) => [t.id, text(t)] as const)),
       })).where(kx.inList(db, "id", end.map((t) => t.id), "bigint")).where("state", "in", OPEN));
     }
+    ended = end.map((t) => t.id);
     return { lost: live.length, files };
   });
+  await taskEnded(db, ended);
+  return out;
 }
 
 /** The claimed or running tasks that have no pod run (the pod launcher owns those) and no heartbeat for LOST_AFTER_MS. */

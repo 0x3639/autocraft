@@ -13,7 +13,8 @@ import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/ru
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { rustAttrChange, TEST_PATH } from "./test-guard.ts";
-import { unbuiltSeam } from "../item/not-built.ts";
+import { licencesOnPod, lintOnPod } from "./build-check.ts";
+import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
 import { guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
 import { pushBranch, type Writer } from "../github/write.ts";
@@ -24,7 +25,7 @@ import { openImplementationPr } from "./kinds/implement.ts";
 export type GateDeps = {
   /** AutoCraft's clone of the repository, which holds the base and the session's commit (src/task/workspace.ts commitOf). */
   tree(input: GateInput): Promise<TreeReader>;
-  /** fmt and clippy for the changed crates on a fresh build pod. */
+  /** rustfmt and clippy on the change, on a fresh build pod; the gate waits for the build task's end event. */
   lint(input: GateInput, db: Db): Promise<GateProblem[]>;
   /** One read-only model call judging the diff against the scope sentence. */
   pushCheck(input: GateInput, db: Db): Promise<GateProblem[]>;
@@ -33,25 +34,30 @@ export type GateDeps = {
    * `ok: false`; GitHub or the network failing for a moment throws InfraError("github").
    */
   push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string }>;
-  /** The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none. */
-  licences(input: GateInput, crates: string[]): Promise<Map<string, string | null>>;
+  /**
+   * The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none.
+   * `failed`: Cargo could not resolve the change's dependencies.
+   */
+  licences(input: GateInput, crates: string[], db: Db): Promise<Map<string, string | null> | { failed: string }>;
+};
+
+const cloneOf = async (input: GateInput): Promise<Git> => {
+  const g = new Git(exec, fixupDir(), input.repo);
+  await g.init();
+  return g;
 };
 
 /**
- * The real seam. An implement task's push opens its own PR (`openImplementationPr`); every other push goes to the PR's branch
- * (`pushPrHead`). lint, pushCheck and licences are not built (core-v2/contract-requests.md, T1.6): they are registered
- * unbuilt seams, so the core runs no task on these seams while they remain (src/runner/core-steps.ts).
+ * The real seam. Lint and the licence lookup are build tasks on a fresh build pod (src/task/build-check.ts), the push check a
+ * call on the task's Task Runner (src/task/push-check.ts). An implement task's push opens its own PR (`openImplementationPr`);
+ * every other push goes to the PR's branch (`pushPrHead`).
  */
 export const gateDeps: GateDeps = {
-  tree: async (input) => {
-    const g = new Git(exec, fixupDir(), input.repo);
-    await g.init();
-    return g;
-  },
-  lint: unbuiltSeam("gate", "gateDeps.lint (fmt and clippy on a fresh build pod)"),
-  pushCheck: unbuiltSeam("gate", "gateDeps.pushCheck (the push check model call)"),
+  tree: cloneOf,
+  lint: async (input, db) => await lintOnPod(db, input, await cloneOf(input)),
+  pushCheck: async (input, db) => await pushCheck(input, db),
   push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
-  licences: unbuiltSeam("gate", "gateDeps.licences (cargo metadata on a fresh build pod)"),
+  licences: async (input, crates, db) => await licencesOnPod(db, input, crates, await cloneOf(input), licenceAllowed),
 };
 
 /** `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. */
@@ -106,7 +112,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     const ctx = await changeContext(await deps.tree(input), input);
     note("mechanical", mechanical(input, ctx));
     step = "dependencies";
-    note("dependencies", await dependencies(input, deps, ctx));
+    note("dependencies", await dependencies(input, deps, ctx, db));
     if (refused !== null) return { pass: false, step: refused, problems: found };
     for (const [s, run] of [["lint", deps.lint], ["push-check", deps.pushCheck]] as const) {
       step = s;
@@ -377,7 +383,7 @@ const DEPENDENCY_KINDS: readonly TaskKind[] = ["do", "implement"];
  * manifest; one the mechanical step could not read or parse is refused there. The licence lookup runs whenever the kind may
  * change dependencies, so one refusal names a disallowed licence beside the problems of the other steps.
  */
-export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences">, ctx: ChangeContext): Promise<GateProblem[]> {
+export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
   const changes = input.diff.flatMap((f) => {
     const m = ctx.manifests.get(f.path);
     if (!m || m === "unreadable") return [];
@@ -389,7 +395,8 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     return changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, { path: c.path, ...(c.line !== undefined && { line: c.line }) }));
   const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
   if (!kept.length) return [];
-  const licences = await deps.licences(input, kept);
+  const licences = await deps.licences(input, kept, db);
+  if (!(licences instanceof Map)) return [problem("dependencies", "dependency-licence", licences.failed)];
   return kept.flatMap((crate) => {
     const l = licences.get(crate) ?? null;
     if (l === null) return [problem("dependencies", "dependency-licence", `${crate} names no licence`)];
