@@ -209,6 +209,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
           planned.push(p.n);
         }
         if (r.goal === null) start("review");
+        else if (c.parts === null && !planned.length && r.goal === "merge") r.fullReview = true;
         if (planned.length) lines.push(t("Planned: part {parts}.", { parts: listOf(planned) }));
         if (done.length) lines.push(t("Part {parts} is fixed already.", { parts: listOf(done) }));
         if (c.parts === null && !planned.length && !done.length) lines.push(t("Nothing is listed to fix yet: a full review finds what to fix first."));

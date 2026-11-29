@@ -391,7 +391,7 @@ function addressedText(body: string, names: readonly string[]): string {
 }
 
 /**
- * Reads an answer the parser could not read with a model (src/commands/read.ts runText), off the drain, which would otherwise wait for the
+ * Reads an answer the parser could not read with a model (src/commands/run-text.ts runText), off the drain, which would otherwise wait for the
  * call; then settles the command and posts its answer. Just before a command the reading runs, the comment is read again, as a typed one
  * is: deleted or changed meanwhile, the command ends unanswered; when GitHub cannot give it, the command stays queued and is tried again. It is pinned to the PR's head at the comment, as a typed one is. The row
  * stays queued meanwhile, and the drain passes over it (`reading`); after a restart the drain reads it again.

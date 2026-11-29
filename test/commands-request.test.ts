@@ -1,0 +1,105 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { applyCommands } from "../src/commands/apply.ts";
+import { request, type RequestStore } from "../src/commands/request.ts";
+import type { Request } from "../src/commands/contract.ts";
+import type { Facts, ItemEvent, ItemRow, Part, Question, Reduced, View } from "../src/item/contract.ts";
+
+const ITEM = { repo: "photocraft", number: 12 };
+const AT = "2026-11-29T10:00:00.000Z";
+
+const part = (n: number, title: string): Part => ({ n, title, source: "review", blocking: false, state: "listed" });
+
+function rowOf(o: Partial<ItemRow> = {}): ItemRow {
+  return {
+    item: ITEM, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, weight: 5,
+    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
+    parked: null, prNumber: null, version: 1, updatedAt: AT, ...o,
+  };
+}
+
+function recommendation(): Question {
+  return {
+    id: 7, item: ITEM, kind: "recommendation", text: "Fix 1 and 2, then merge?", recommendation: [{ word: "fix", parts: [1, 2] }, { word: "merge", fullReview: false }],
+    options: [], cause: { kind: "recommendation", head: "h1", taskId: 3 }, taskId: 3, askedAt: AT, inbox: ["mira"], state: "open",
+  };
+}
+
+const factsOf = (row: ItemRow, question: Question | null): Facts =>
+  ({ item: ITEM, kind: "pr", row, question, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" } }) as unknown as Facts;
+
+/** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
+function world(row: ItemRow, question: Question | null, o: { asked?: Question } = {}) {
+  const events: ItemEvent[] = [];
+  let state = { row, question };
+  const store: Partial<RequestStore> = {
+    enabled: async () => true,
+    tracked: async () => new Set(["photocraft"]),
+    facts: async () => factsOf(state.row, state.question),
+    question: async (_db, id) => (o.asked?.id === id ? o.asked : null),
+    questions: async () => (o.asked ? [o.asked] : []),
+    quiet: async () => new Set(),
+    refusal: async () => null,
+    reduce: async (_db, e) => {
+      events.push(e);
+      if ((e.kind === "command" || e.kind === "answer") && e.commands) {
+        const q = e.kind === "answer" ? state.question : null;
+        state = { row: applyCommands(state.row, e.commands, e.by, { question: q, head: "h1", live: { pushing: null, readOnly: [] } }).row, question: e.kind === "answer" ? null : state.question };
+      }
+      return {} as Reduced;
+    },
+    view: async () => ({}) as View,
+  };
+  return { store, events, now: () => state };
+}
+
+const send = (text: string, w: ReturnType<typeof world>, extra: Partial<Request> = {}) =>
+  request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text, via: "github", ...extra }, { store: w.store, readers: false, now: () => AT });
+
+test("merge approves without a full review; review and merge asks for one first", async () => {
+  const a = world(rowOf(), null);
+  const ra = await send("merge", a);
+  assert.equal(ra.kind, "applied");
+  assert.equal(a.events[0]!.kind, "command");
+  assert.deepEqual([a.now().row.goal, a.now().row.approved?.login, a.now().row.fullReview], ["merge", "mira", false]);
+
+  const b = world(rowOf(), null);
+  await send("review and merge", b);
+  assert.deepEqual([b.now().row.goal, b.now().row.approved?.login, b.now().row.fullReview], ["merge", "mira", true]);
+});
+
+test("fix 1, drop 2, then merge answers the open recommendation as written", async () => {
+  const w = world(rowOf({ goal: "review", state: "asking", parts: [part(1, "Seam normals"), part(2, "Export dialog"), part(3, "Lint")] }), recommendation());
+  const r = await send("fix 1, drop 2, then merge", w);
+  assert.equal(r.kind, "applied");
+  const e = w.events[0]!;
+  assert.equal(e.kind, "answer");
+  assert.equal(e.kind === "answer" && e.questionId, 7);
+  const row = w.now().row;
+  assert.deepEqual(row.parts.map((p) => p.state), ["planned", "dropped", "listed"]);
+  assert.equal(row.parts[1]!.droppedBy, "mira");
+  assert.deepEqual([row.goal, row.approved?.login], ["merge", "mira"]);
+});
+
+test("an ambiguous answer runs nothing and is kept on the question", async () => {
+  const before = rowOf({ goal: "review", state: "asking", parts: [part(1, "Seam normals")] });
+  const w = world(before, recommendation());
+  const r = await send("maybe merge it?", w);
+  assert.equal(r.kind, "ambiguous");
+  assert.ok(r.kind === "ambiguous" && r.line.length > 0);
+  assert.equal(w.events.length, 1);
+  const e = w.events[0]!;
+  assert.ok(e.kind === "answer" && e.commands === null);
+  assert.deepEqual(w.now().row, before);
+});
+
+test("a second answer to an answered question is refused", async () => {
+  const answered: Question = { ...recommendation(), state: "answered", answer: { by: { login: "ola", at: AT, via: "discord" }, text: "yes", commands: [{ word: "yes" }] } };
+  const w = world(rowOf({ goal: "merge", state: "working", approved: { login: "ola", at: AT, via: "discord" } }), null, { asked: answered });
+  const named = await send("yes", w, { questionId: 7 });
+  assert.equal(named.kind, "refused");
+  assert.equal(named.kind === "refused" && named.code, "already-answered");
+  const bare = await send("drop 1", w, { questionId: 7 });
+  assert.equal(bare.kind === "refused" && bare.code, "already-answered");
+  assert.equal(w.events.length, 0);
+});

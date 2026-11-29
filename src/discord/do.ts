@@ -1,5 +1,5 @@
 // A command written in Discord, run the same way from `/autocraft do` and from an @-command (src/discord/at-commands.ts): the workflow
-// parser, the model reading of text it cannot read with its refusal rules (src/commands/read.ts runText), the sender's linked login
+// parser, the model reading of text it cannot read with its refusal rules (src/commands/run-text.ts runText), the sender's linked login
 // with their write permission (freshWrite: cached a minute, else asked through the GitHub App), and the questions the sender's alerts
 // showed. `/autocraft do` has no items of its own, so the text must name them; an @-command may have context items (the replied-to
 // message's, or its thread's), which a command naming none acts on.

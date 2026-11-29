@@ -234,7 +234,7 @@ async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOpti
   return await modelReading(db, req, s, o, targets);
 }
 
-/** The refusal of a whole request (every item refused alike, or nothing to act on). */
+/** The refusal of a whole request: nothing to act on, or every item refused (the first item's code, every item's line). */
 const refused = (code: RefusedCode, line: string): RequestResult => ({ kind: "refused", code, line });
 
 /** A yes, or a request naming a question, that has no open question to answer: why, or null when it does. */
@@ -283,10 +283,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
     if (!facts) { results.push({ item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) }); continue; }
     targets.push({ key, facts });
   }
-  if (!targets.length) {
-    const first = results[0] as Extract<ItemResult, { ok: false }>;
-    return refused(first.code, results.map((x) => x.line).join(" "));
-  }
+  if (!targets.length) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
 
   const reading = await readTargets(db, req, s, o, targets);
   const eventKey = req.replyTo ? `request:${req.via}:${req.replyTo}` : undefined;
@@ -302,10 +299,10 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   const note = reading.reader === "parser" ? "" : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
   for (const { key, facts } of targets) {
     const row = facts.row;
-    const ok = applicable(row, reading.commands);
-    if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const no = await questionRefusal(db, s, req, facts, reading.commands);
     if (no) { results.push({ item: key, ok: false, ...no }); continue; }
+    const ok = applicable(row, reading.commands);
+    if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const question = facts.question?.state === "open" ? facts.question : null;
     const head = facts.kind === "pr" ? facts.github.head : null;
     const applied = applyCommands(row, reading.commands, by, { question, head, live: facts.live, author: facts.github.author });
@@ -314,5 +311,6 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
     const v = await s.view(db, key);
     results.push(v ? { item: key, ok: true, commands: reading.commands, line: applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) });
   }
+  if (!results.some((x) => x.ok)) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
   return { kind: "applied", reading, items: results };
 }
