@@ -69,6 +69,10 @@ export function fakePods(state: SimState): SimPods {
     },
     workspace,
     gate: {
+      // The fake change touches no manifest, so the clone shows no Cargo.toml and no build script.
+      async tree() {
+        return { git: async () => ({ code: 0, stdout: "" }), file: async () => ({ ok: false as const }) };
+      },
       async lint(input) {
         start("build", input.repo);
         return [];

@@ -28,7 +28,7 @@ import {
   type SessionReport, type Task, type TaskRun,
 } from "./contract.ts";
 import { gate, gateDeps } from "./gate.ts";
-import { notBuilt } from "../item/not-built.ts";
+import { notBuilt, NotBuiltError } from "../item/not-built.ts";
 import { slugOf } from "../owners.ts";
 import { ciLogPath, PR_DIFF_PATH, splitDiff, workspaceDeps, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 
@@ -212,7 +212,7 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
  * read from the pod and passed through the gate; a refusal at steps 2–5 goes back to the same session, at most
  * GATE_REFUSALS_MAX times, and a third ends the try as failed (with `cannot` when a protected path is still named). A moved head
  * or a refused push ends the try as failed; the new head resets the tries. An error a layer raised (InfraError) ends the run as
- * infra. A read-only session ends with its task. A harness kind (`update`) runs no model: the seed commit is the change.
+ * infra; a seam that is not built (NotBuiltError) is rethrown, never a try. A read-only session ends with its task. A harness kind (`update`) runs no model: the seed commit is the change.
  */
 export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule, deps: SessionDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
@@ -233,7 +233,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await w.placeInputs(db, ws, input, files);
     return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt: kind.prompt(input), deps, w, gateOf, record, now });
   } catch (e) {
-    if (e instanceof StoppedError) throw e;
+    if (e instanceof StoppedError || e instanceof NotBuiltError) throw e;
     const layer = infraLayerOf(e);
     if (layer) return { end: "infra", layer, error: (e as Error).message };
     return failed(`the harness failed: ${(e as Error).message}`);
