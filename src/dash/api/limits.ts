@@ -1,6 +1,6 @@
 // The pipeline switch and the paused stages, as the health list and the Needs page show them: a few reads, not the Pipeline page's full stage state.
 import { PIPELINE_DRAIN } from "../../core/rules.ts";
-import { DEFAULT_PER_DAY, KEY_AT, KEY_BY, KEY_ENABLED, LIMIT_STEPS } from "../../runner/autopilot.ts";
+import { CORE_LIMITS, DEFAULT_PER_DAY, KEY_AT, KEY_BY, KEY_ENABLED, LIMIT_STEPS } from "../../runner/autopilot.ts";
 import { loadSteps } from "../../runner/steps.ts";
 import type { Db } from "../../db/index.ts";
 import { loadStageLimits, settings } from "../../data/control/index.ts";
@@ -18,5 +18,5 @@ export async function zeroLimits(db: Db): Promise<{ step: string; title: string 
   const limits = await loadStageLimits(db, DEFAULT_PER_DAY);
   return LIMIT_STEPS
     .filter((step) => (limits.get(step)?.perDay ?? null) === 0)
-    .map((step) => ({ step, title: steps.get(step)?.title ?? step }));
+    .map((step) => ({ step, title: steps.get(step)?.title ?? CORE_LIMITS.find((l) => l.step === step)?.label ?? step }));
 }

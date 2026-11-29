@@ -88,14 +88,16 @@ export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
 /**
  * Lets a repo-level write through: for automatic work (a `need` of a kind) the repo's switch and, for the pipeline's own writes, the
  * global switch. `members`: the verdicts of the items the write serves; a "merge", "fix-issue", "status", "comment" or "labels" write
- * passes without the repo's switch when every one of them passes, so what people started or approved one by one runs in a repo that is
- * off. `login`: the person pressing a button right now, who acts as themselves.
+ * passes without the repo's switch and the global switch when every one of them passes, so what people started or approved one by one
+ * runs in a repo that is off or while the pipeline is off. `login`: the person pressing a button right now, who acts as themselves.
  */
 export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[] } = {}): Promise<GuardedRepo | Refused> {
   const members = o.members ?? [];
   const started = (need === "merge" || need === "fix-issue" || need === "status" || need === "comment" || need === "labels") && members.length > 0 && members.every((m) => m.ok);
+  // What people started or approved is not automatic work: neither the global switch nor the repo's refuses it.
+  if (started) return { scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo;
   const a = await repoGate(db, repo);
-  const why = gateRepo(a, started ? null : need, by, repo);
+  const why = gateRepo(a, need, by, repo);
   if (why === null) return { scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo;
   return { refused: `${repo}: ${why}`, code: by === "pipeline" && !a.pipelineOn ? "pipeline-off" : "repo-off" };
 }
