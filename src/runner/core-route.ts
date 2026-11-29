@@ -124,22 +124,22 @@ export function ownRunner(v: RouteView, login: string, repo: string, kind: TaskK
 }
 
 /**
- * Whether some Task Runner, online or not, has opted in for the repo's automatic `kind` tasks: the condition of the automatic
- * merge rule (design 2.4), whose work goes only to opted-in runners.
+ * Whether the automatic merge rule takes up a PR with this review route (design 2.4, 10.4): an opted-in runner can review it
+ * now, or every opted-in runner that could is busy, so the review waits for a slot. Offline, not ready or without the model,
+ * the PR stays idle. The reducer's `auto-eligible` and the cut-over's rule check both go by it.
  */
-export function optedInFor(s: RunnerSnapshot, repo: string, kind: TaskKind): boolean {
-  const canWrite = canWriteOf(s);
-  return loginsOf(s).some((login) => canWrite(login, repo) && takesUnasked(settingsOf(s, login), login, { repo, kind, scope: null, row: null }));
+export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
+  return r?.ready === true || (r?.first === null && r.why === "busy");
 }
 
 /**
  * The route of one model kind of an item: the approver's or starter's runner first, then the opted-in runners. Ready while one
  * of them can take the task now; opted-in runners whose slots are all taken read `busy`. `redMain`: the item is a red-main PR
- * (the row's mark when absent).
+ * (the row's mark when absent). A null row is automatic work not yet taken up.
  */
-export function runnerRoute(v: RouteView, o: { row: ItemRow; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean }): RunnerFacts {
+export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean }): RunnerFacts {
   const scope = o.scope ?? null, tiers = tiersFor(o.kind, scope);
-  const first = firstLogin(o.row);
+  const first = o.row ? firstLogin(o.row) : null;
   const own = first ? ownRunner(v, first, o.repo, o.kind, scope) : null;
   if (own?.ready) return own;
   const opted = loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo: o.repo, kind: o.kind, scope, row: o.row, redMain: o.redMain }));
