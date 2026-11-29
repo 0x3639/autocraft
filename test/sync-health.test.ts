@@ -129,3 +129,16 @@ test("GET /healthz/checks answers 503 with a stale worker and shows no repo name
     server.close();
   }
 });
+
+test("a tracked repo with no known owner is one failing repo: the sync records it, and the checks of the others still answer", async () => {
+  const db = await scratchDb();
+  await putRepos(db, { name: "a", synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" });
+  await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
+  const client = { spent: 0, remaining: 4000 as number | null, async query() { return { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } }; } };
+  await runSync(db, client, { only: [], all: false, full: false, perRepo: false }, new Date("2026-11-02T10:05:00Z"));
+  const checks = await computeChecks(db, Date.parse("2026-11-02T10:06:00Z"));
+  const b = checks.find((c) => c.id === "sync-repo:b");
+  assert.equal(b?.state, "warn");
+  assert.match(b!.text, /owner unknown/);
+  assert.ok(!checks.some((c) => c.id === "sync-repo:a"), "the repo with an owner syncs");
+});
