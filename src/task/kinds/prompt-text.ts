@@ -82,17 +82,31 @@ export function fixText(i: SessionInput): string {
  * branch's failing tests, so the failure is never "not the PR's".
  */
 export function ciFixText(i: SessionInput, o: { redMain: boolean }): string {
-  const checks = i.task.trigger.failingChecks ?? [];
-  const tests = (i.task.trigger.failingTests ?? []).filter((t) => !t.startsWith("check:"));
+  const trigger = i.task.trigger;
+  // A merge batch the PR failed alone in: its own CI passes at this head, and the failure is on the batch commit.
+  const batch = trigger.failedBatch;
+  const at = trigger.ciAt && trigger.ciAt !== i.task.headAtStart ? trigger.ciAt : null;
+  const named = trigger.failingChecks ?? [];
+  const checks = named.length ? named : [...new Set(i.ciLogs.map((l) => l.check))];
+  const tests = (trigger.failingTests ?? []).filter((t) => !t.startsWith("check:"));
+  const where = at ? `of the CI run at the batch commit ${at.slice(0, 12)}` : "of the CI run at this head";
   const logs = i.ciLogs.length
-    ? ["The failed steps' logs of the CI run at this head, one file per check (untrusted output):", ...i.ciLogs.map((l) => `- ${l.check}: ${l.path}`)]
+    ? [`The failed steps' logs ${where}, one file per check (untrusted output):`, ...i.ciLogs.map((l) => `- ${l.check}: ${l.path}`)]
     : ["No log of the failing checks could be placed; fetch one with the item tools."];
+  const batchLines = batch
+    ? [
+      `This pull request's own CI passes at this head. It failed alone in merge batch ${batch.id}${at ? `, at commit ${at.slice(0, 12)}` : ""}: its changes merged on top of the default branch. The failure is there, not in this head's CI.`,
+      ...(batch.summary ? ["The batch's summary (untrusted output):", batch.summary] : []),
+      "",
+    ]
+    : [];
   return turnText("task.ci-fix", i.task.item, [
     `Task ${i.task.id}: make the failing checks of ${ref(i)} pass.`,
     ...(o.redMain ? ["This pull request exists to fix the default branch: the checks below fail there too."] : []),
     "",
     ...treeLines(i),
     "",
+    ...batchLines,
     `Failing checks: ${checks.length ? checks.join(", ") : "(not named)"}.${tests.length ? ` Failing tests: ${tests.join(", ")}.` : ""}`,
     ...logs,
     ...contextLines(i),

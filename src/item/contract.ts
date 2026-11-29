@@ -121,8 +121,12 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
 export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number }>;
 export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: "offline" | "busy" | "not-opted-in" | "manual-only" }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string }>;
-/** `subject`: which call GitHub refused, for `what: "refused"`. */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string }>;
+/**
+ * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
+ * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
+ * and `reason` the last reading; the registered poll re-reads it.
+ */
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line" }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
@@ -159,16 +163,20 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
 
 /**
  * One wait's bound before the row reads Delayed: the kind's, except where design 5.1 sets none by detail: a reviewer's
- * requested changes (github) and a switch or breaker (paused; only a limit's `until` bounds it).
+ * requested changes (github) and a switch or breaker (paused; only a limit's `until` bounds it). An autorepin's upstream
+ * (github) has none either: another repository's merges and branches set its pace, and the task itself ends it after 7 days.
  */
 export function delayedAfter(wait: Wait): WaitBound {
-  if (wait.kind === "github" && wait.detail.what === "changes-requested") return null;
+  if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream")) return null;
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
 
 /** The one recheck interval of an infra wait (design 3.5). */
 export const INFRA_RECHECK_MS = 60 * 60_000;
+
+/** The poll of a `github` wait on an autorepin's upstream (`what: "upstream"`): first at the next item step, then each period. */
+export const UPSTREAM_POLL_MS = 5 * 60_000;
 
 // ---- questions (6) --------------------------------------------------------------------------------------------------------
 
@@ -317,8 +325,11 @@ export type RunnerFacts = {
   why?: "offline" | "busy" | "not-opted-in" | "manual-only";
 };
 
-/** Whether a pod of each pool can start now (`podsOf`, src/item/facts.ts); a pod wait until one can. */
-export type PodFacts = { workspace: boolean; build: boolean };
+/**
+ * Whether a pod of each pool can start now (`podsOf`, src/item/facts.ts); a pod wait until one can. `misconfigured`: why no
+ * workspace can start whatever the capacity (not exactly one session environment), an infra wait on layer workspace.
+ */
+export type PodFacts = { workspace: boolean; build: boolean; misconfigured?: string };
 
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
 export type Pause =
@@ -395,9 +406,10 @@ export type MergeFacts = {
   humanRule: CannotRule | null;
   /**
    * The newest batch the PR failed alone in at its current head: the batch commit whose CI failed, and the tests that failed
-   * there (from its failed-alone event).
+   * there (from its failed-alone event), and the batch's summary (the failure's tail when it failed before CI, at the combined
+   * tree's build). Null once the default branch moved past the batch's base: the PR is batched again on the new one.
    */
-  failedAlone: { batch: number; commit: string | null; failing: FailingTest[] } | null;
+  failedAlone: { batch: number; commit: string | null; summary: string | null; failing: FailingTest[] } | null;
 };
 
 /**
@@ -436,8 +448,12 @@ type FactsBase = {
   repins: Record<string, RepinFacts>;
 };
 
-/** The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). */
-export type RepinFacts = { item: ItemKey; waits: string | null };
+/**
+ * The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). `on: "github"`:
+ * only GitHub can say when it ends (merged, and `via` must hold its commit; or the mirror does not have it), so it waits
+ * `github` with the registered poll; otherwise it waits `item` on the upstream while the mirror has it open.
+ */
+export type RepinFacts = { item: ItemKey; waits: string | null; on?: "github"; via?: string };
 
 export type PrFacts = FactsBase & {
   kind: "pr";

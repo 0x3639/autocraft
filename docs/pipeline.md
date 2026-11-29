@@ -553,6 +553,7 @@ An item waits only for one of the ten kinds below, and its state line names the 
 | Merge queue poll | A merge queue or batch waits on CI or mergeable state, which move outside AutoCraft; the effects job polls them | 1 min | The item's `ci` or `github` wait |
 | Sweep | The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices | 10 min | Health check `core` |
 | Infra re-check | A task waiting on an unhealthy layer is checked again after each period at the layer's health check | 1 h | The item's `infra` wait |
+| Upstream poll | An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period | 5 min | The item's `github` wait (upstream) |
 | Effect retry series | A write that failed is retried after each period in turn; the next failure after the last is final and health lists it | 1 min, 5 min, 15 min | History line; health check `core` |
 <!-- stages:end waits -->
 

@@ -6,6 +6,7 @@ import { loadFailedBatches, loadVerifications, supersedeFailedBatch } from "./da
 import { headOf } from "./core/rules.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
+import { emit } from "./item/events.ts";
 
 export class ActionError extends Error {
   status: number;
@@ -53,11 +54,15 @@ export async function batchAgain(db: Db, by: string, repo: string, n: number): P
   const it = await openItem(db, repo, n);
   if (it.kind !== "pr") throw new ActionError(409, `${repo}#${n} is not a pull request`);
   if (!it.head) throw new ActionError(409, `${repo}#${n} is not held by a failed batch at its current head`);
+  let batch: number;
   try {
-    await supersedeFailedBatch(db, by, { repo, number: n, head: it.head });
+    batch = (await supersedeFailedBatch(db, by, { repo, number: n, head: it.head })).id;
   } catch (e) {
     throw new ActionError(409, (e as Error).message);
   }
+  // The core re-reads the item at once: nothing else it waits on marks the release.
+  const item = { repo, number: n };
+  await emit(db, { item, at: new Date().toISOString(), key: `batch-again:${batch}`, kind: "merge-event", event: { kind: "left-batch", item, batch, reason: `${by} set the failed batch aside` } });
 }
 
 export const commands = {

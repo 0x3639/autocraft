@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { next } from "../src/item/next.ts";
-import { pausesOf } from "../src/item/facts.ts";
+import { pausesOf, podsOf } from "../src/item/facts.ts";
+import { applyIntent } from "../src/item/reduce.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -210,7 +211,7 @@ describe("next() on a pull request", () => {
   test("a PR that failed alone in a batch goes to its CI fix, and a re-approval keeps the full review", () => {
     const covered = { ...pr().review, finalCovered: true };
     const failing = [{ id: "test suite::adds", check: "test" }, { id: "test suite::subs", check: "test" }];
-    const alone = { ...pr().merge, failedAlone: { batch: 8, commit: "ddd4444", failing } };
+    const alone = { ...pr().merge, failedAlone: { batch: 8, commit: "ddd4444", summary: null, failing } };
     // Its own CI is green and stale: without the batch failure it would join the next batch.
     const stale = { ...pr().ci, fresh: false as const };
     const fix = decide(pr({ row: approved(), review: covered, ci: stale, merge: alone }));
@@ -225,6 +226,19 @@ describe("next() on a pull request", () => {
     const held = decide(pr({ row: approved(), review: covered, ci: stale, merge: alone, tries, question: q }));
     assert.ok(held.type === "done" && held.state === "asking");
 
+    // The ci-fix finds the failure is not the PR's: the first such end at the head sets the batch aside (the queue tests it
+    // again); one after a counted try does not, and the failed-twice question it leads to batches again on a yes.
+    const facts = pr({ row: approved(), review: covered, ci: stale, merge: alone });
+    const fixTask = task("ci-fix", { id: 50, state: "running", trigger: fix.type === "start-task" ? fix.task.trigger : {} });
+    const notMine = { end: "outcome" as const, outcome: "nothing-to-do" as const, result: { summary: "flaky", notThePrs: true } };
+    const ended = (f: PrFacts) => applyIntent(f.row, { item: f.item, at: NOW, kind: "run-ended", taskId: 50, runId: 1 }, { facts: f, task: fixTask, end: notMine });
+    assert.equal(ended(facts).release?.batch, 8);
+    assert.equal(ended({ ...facts, tries: { "ci-fix": { head: "aaa1111", since: null, work: 1, infra: 0 } } }).release, null);
+    const yes = (commands: Question["recommendation"]) => applyIntent(facts.row, { item: facts.item, at: NOW, kind: "answer", by: MIRA, questionId: 6, text: "yes", commands },
+      { facts: { ...facts, question: q }, causeTask: { ...fixTask, id: q.cause.kind === "failed-twice" ? q.cause.taskId : 0 } });
+    assert.equal(yes([]).release?.batch, 8);
+    assert.equal(yes([{ word: "hold" }]).release, null);
+
     // The approver lost write access: a yes approves again as `review and merge` when that was what they sent.
     const lost = decide(pr({ row: approved({ fullReview: true }), review: { ...covered, fullCovered: true }, merge: { ...pr().merge, approverCanWrite: false } }));
     assert.ok(lost.type === "ask" && lost.ask.kind === "cannot");
@@ -236,8 +250,11 @@ describe("next() on a pull request", () => {
     const repin = task("do", { requestedBy: MIRA, instruction: text, trigger: { preset: "autorepin" }, scope: "push" });
     const live = { pushing: { task: repin, claimed: false }, readOnly: [] };
     const upstream = { repo: "acme/craft-libs", number: 12 };
-    const waits = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: "merged but not on next yet" } } }));
-    assert.ok(waits.type === "wait" && waits.wait.kind === "item" && waits.wait.ref === "acme/craft-libs#12");
+    const open = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: "the upstream pull request is open" } } }));
+    assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "acme/craft-libs#12");
+    // Merged but not on its via branch: only GitHub can say when that ends, so the wait names the branch for the poll.
+    const via = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: "merged but not on next yet", on: "github", via: "next" } } }));
+    assert.ok(via.type === "wait" && via.wait.kind === "github" && via.wait.detail.what === "upstream" && via.wait.detail.branch === "next");
     const runs = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: null } } }));
     assert.ok(runs.type === "wait" && runs.wait.kind === "runner", "once the pin is ready only a runner holds it");
 
@@ -246,6 +263,12 @@ describe("next() on a pull request", () => {
     assert.equal(surge(row({ goal: "merge", started: AUTO, approved: AUTO }), true).review?.by, "surge");
     assert.equal(surge(row({ goal: "merge", started: AUTO, approved: AUTO }), false).review, undefined, "a member's item goes on");
     assert.equal(surge(row({ goal: "merge", started: MIRA, approved: AUTO }), true).review, undefined, "work a person started is theirs");
+  });
+
+  test("no session environment is an infra wait on the workspace layer, not a pod wait", () => {
+    const pods = podsOf([]);
+    const n = decide(pr({ row: approved(), pods }));
+    assert.ok(n.type === "start-task" && n.hold !== "harness" && n.hold.kind === "infra" && n.hold.ref === "workspace");
   });
 
   test("re-running next() on its own wait changes nothing", () => {

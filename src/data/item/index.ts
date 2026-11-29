@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import {
-  INFRA_RECHECK_MS, type By, type Cause, type EventKind, type EventLine, type FailingTest, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type By, type Cause, type EventKind, type EventLine, type FailingTest, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -255,9 +255,9 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
 }
 
 /**
- * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, and infra waits at each
- * INFRA_RECHECK_MS mark after their `wait_since`. `after` is the previous call's `now`; without it only `until` waits due by
- * `now` are returned.
+ * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, infra waits at each
+ * INFRA_RECHECK_MS mark after their `wait_since`, and `github` waits on an autorepin's upstream at their start and each
+ * UPSTREAM_POLL_MS mark after it. `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
   const q = queryDb(db);
@@ -273,6 +273,14 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
       const since = Date.parse(r.wait_since as string);
       // A mark falls in (after, now] when the count of whole periods since `since` is higher at `now` than at `after`.
       const marks = (t: number): number => Math.max(0, Math.floor((t - since) / INFRA_RECHECK_MS));
+      if (marks(nowMs) > marks(afterMs)) out.push({ repo: r.repo, number: Number(r.number) });
+    }
+    const upstream = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "github"));
+    for (const r of upstream) {
+      if (parse<{ what?: string }>(r.wait_detail as string | null, {}).what !== "upstream") continue;
+      const since = Date.parse(r.wait_since as string);
+      // The start counts as a mark, so the first reading comes at the next call after the wait began.
+      const marks = (t: number): number => (t < since ? 0 : Math.floor((t - since) / UPSTREAM_POLL_MS) + 1);
       if (marks(nowMs) > marks(afterMs)) out.push({ repo: r.repo, number: Number(r.number) });
     }
   }

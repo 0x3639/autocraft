@@ -1,6 +1,6 @@
 // The one state line (design 5.1, 8.3), for every state, wait kind and question kind, through i18n. Each names what ends it. T1.9.
 import type { ItemRow, Question, Wait } from "./contract.ts";
-import { delayedAfter } from "./contract.ts";
+import { delayedAfter, UPSTREAM_POLL_MS } from "./contract.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Task } from "../task/contract.ts";
 import { locale as activeLocale, setLocale, t } from "../i18n/index.ts";
@@ -154,6 +154,13 @@ function waitText(wait: Wait): string {
         case "log": return t("Waiting for GitHub to provide the CI log; ends when it is readable.");
         case "changes-requested": return t("{reviewer} requested changes; ends when they approve or dismiss the review.", { reviewer: d.reviewer ?? t("A reviewer") });
         case "mirror": return t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives.");
+        case "upstream": {
+          const other = d.item ? itemName(d.item) : refTail(wait.ref);
+          const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
+          return d.branch
+            ? t("Waiting for the merge of {other} to reach {branch}{reason}; ends when it does. GitHub is re-read every {minutes} minutes.", { other, branch: d.branch, reason, minutes: UPSTREAM_POLL_MS / 60_000 })
+            : t("Waiting for GitHub to report on the upstream PR {other}{reason}; ends when it is merged or closed. GitHub is re-read every {minutes} minutes.", { other, reason, minutes: UPSTREAM_POLL_MS / 60_000 });
+        }
       }
       return t("Waiting for GitHub; ends when the data arrives.");
     }

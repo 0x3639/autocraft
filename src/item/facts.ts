@@ -5,7 +5,7 @@
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, itemId, refs, runsAs, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused,
+  type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type Wait,
 } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
@@ -17,7 +17,7 @@ import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatc
 import { loadPermissionDenials, loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
 import { loadRunnerSnapshot } from "../data/runners/index.ts";
 import { loadEnvs, type EnvRecord } from "../data/build/index.ts";
-import { envSettings } from "../build/envs.ts";
+import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
@@ -48,14 +48,17 @@ export type FactsDeps = {
   ownDiffs: OwnDiffReader;
   /** Reads a PR head's failed check logs (the no-new-failures rule turns failing checks into tests with it). */
   readHead: HeadRead;
-  /** An autorepin's pin as GitHub has it now (src/task/kinds/autorepin.ts). */
-  repinPin: (db: Db, target: RepinTarget) => Promise<RepinPin>;
+  /**
+   * Readings of autorepin pins GitHub gave outside the reducer's transaction (`readPins`), by instruction: why it still waits,
+   * or null once it can run. An autorepin with none keeps the reading its wait holds.
+   */
+  pins: ReadonlyMap<string, string | null>;
 };
 
 let realFreshness: FreshnessRead | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, repinPin: (db, target) => repinPin(db, target), ...installed });
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, pins: new Map(), ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -349,17 +352,43 @@ export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipel
 }
 
 /**
- * Why an autorepin still waits on its upstream pull request, or null once it can run (design 7.1). The mirror decides
- * while it has the pull request open, closed, or merged with no `via`. GitHub decides when the mirror does not have it, or
- * it merged and the commit must reach a `via` branch first: no event marks that, so the sweep's re-run reads it again. A
- * GitHub read that fails lets the task run, whose own read then fails as infra.
+ * Why an autorepin still waits on its upstream pull request (design 7.1), with what ends the wait. The mirror decides while it
+ * has the pull request open (an `item` wait its merge or close ends), closed, or merged with no `via`. GitHub decides when the
+ * mirror does not have it, or it merged and the commit must reach a `via` branch first: no event marks either, so it waits
+ * `github` and the registered poll reads the pin outside the reducer's transaction (`readPins`). Until a reading exists, the
+ * wait's own last reading stands. No GitHub read happens here.
  */
-async function repinWaits(db: Db, deps: FactsDeps, text: string, mirrored: string | null | undefined): Promise<string | null> {
-  if (mirrored === "OPEN") return "the upstream pull request is open";
+function repinWaits(deps: FactsDeps, text: string, mirrored: string | null | undefined, wait: Wait | null, upstream: ItemKey): Omit<RepinFacts, "item"> {
+  if (mirrored === "OPEN") return { waits: "the upstream pull request is open" };
   const target = repinTarget(text);
-  if (!target || target === "off" || (mirrored !== undefined && (mirrored !== "MERGED" || target.via === null))) return null;
-  const pin = await deps.repinPin(db, target).catch(() => null);
-  return pin?.state === "wait" ? pin.why : null;
+  if (!target || target === "off" || (mirrored !== undefined && (mirrored !== "MERGED" || target.via === null))) return { waits: null };
+  const via = target.via === null ? {} : { via: target.via };
+  if (deps.pins.has(text)) {
+    const why = deps.pins.get(text) ?? null;
+    return why === null ? { waits: null } : { waits: why, on: "github", ...via };
+  }
+  const last = wait?.kind === "github" && wait.detail.what === "upstream" && wait.detail.item && itemId(wait.detail.item) === itemId(upstream) ? wait.detail.reason : undefined;
+  return { waits: last ?? "not read from GitHub yet", on: "github", ...via };
+}
+
+/**
+ * Reads the pins of an item's live autorepins from GitHub while it waits `github` on an upstream (the registered poll), outside
+ * any transaction; the reducer passes them in as FactsDeps.pins. Empty for an item in any other wait. A failed read gives no
+ * reading, so the wait's last one stands and the next poll reads again.
+ */
+export async function readPins(db: Db, item: ItemKey, o?: { read?: (db: Db, target: RepinTarget) => Promise<RepinPin> }): Promise<Map<string, string | null>> {
+  const out = new Map<string, string | null>();
+  const row = (await loadItemRows(db, [item])).get(keyOf(item));
+  if (!row || row.wait?.kind !== "github" || row.wait.detail.what !== "upstream") return out;
+  const read = o?.read ?? ((d: Db, t: RepinTarget) => repinPin(d, t));
+  const live = (await liveTasksMany(db, [item])).get(keyOf(item)) ?? [];
+  for (const text of new Set(repinTextsOf([...live, ...row.requests]))) {
+    const target = repinTarget(text);
+    if (!target || target === "off") continue;
+    const pin = await read(db, target).catch(() => null);
+    if (pin) out.set(text, pin.state === "wait" ? pin.why : null);
+  }
+  return out;
 }
 
 /** How far back the item's history is read for a failed-alone event's tests. */
@@ -382,7 +411,10 @@ function failingAlone(lines: readonly EventLine[], batch: number): FailingTest[]
 export function podsOf(envs: readonly EnvRecord[]): PodFacts {
   const ok = (e: EnvRecord): boolean => e.enabled && e.health?.state !== "fail";
   const session = envs.filter((e) => e.enabled && e.kind === "kubernetes" && !e.confidential && !envSettings(e).warmWriter);
-  return { workspace: session.length === 1 && ok(session[0]!), build: envs.some((e) => !e.confidential && ok(e)) };
+  // Not exactly one session environment is a misconfiguration no pod event ends: an infra wait on layer workspace.
+  const misconfigured = sessionEnvProblem(session.length);
+  const build = envs.some((e) => !e.confidential && ok(e));
+  return misconfigured ? { workspace: false, build, misconfigured } : { workspace: ok(session[0]!), build };
 }
 
 /** The items among `keys` whose author is outside (src/data/intake isOutsideAuthor), by `<repo>#<n>`. */
@@ -505,9 +537,17 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     return b && b.summary !== CLOSED_BY_PERSON && b.summary !== BLOCKED_BY_REVIEW ? [[keyOf(k), b.id] as const] : [];
   }));
   const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set(aloneOf.values())]) : new Map<number, never>();
+  // Once a ci-fix at this head did not clear the failure and the default branch moved past the batch's base, the failure may be
+  // gone with the change on it: the PR is batched again on the new base, and a failure that is its own fails alone again there.
+  // A first failure keeps its ci-fix: a busy default branch moves before most CI fixes would start.
+  for (const [key, batch] of aloneOf) {
+    const b = aloneBatches.get(batch), main = latestMain.get(key.slice(0, key.lastIndexOf("#")))?.head_sha ?? null;
+    if (b && main && main !== (b.root_sha ?? b.base_sha) && (tries.get(key)?.["ci-fix"]?.work ?? 0) > 0) aloneOf.delete(key);
+  }
   const failedAlone = new Map(await db.together(() => Promise.all([...aloneOf].map(async ([key, batch]) => {
     const k = present.find((x) => keyOf(x) === key)!;
-    return [key, { batch, commit: aloneBatches.get(batch)?.commit_sha ?? null, failing: failingAlone(await eventLines(db, k, { limit: ALONE_LINES }), batch) }] as const;
+    const b = aloneBatches.get(batch);
+    return [key, { batch, commit: b?.commit_sha ?? null, summary: b?.summary ?? null, failing: failingAlone(await eventLines(db, k, { limit: ALONE_LINES }), batch) }] as const;
   }))));
   const belowIds = [...new Set([...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])))];
   const below = belowIds.length ? await loadBatches(db, belowIds) : new Map<number, never>();
@@ -541,7 +581,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const repins: Record<string, RepinFacts> = {};
     for (const text of repinTexts.get(key) ?? []) {
       const u = upstreamOf(text);
-      if (u) repins[text] = { item: u, waits: await repinWaits(db, deps, text, upstreams.get(keyOf(u))?.state) };
+      if (u) repins[text] = { item: u, ...repinWaits(deps, text, upstreams.get(keyOf(u))?.state, row.wait, u) };
     }
     const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, repins };
 
