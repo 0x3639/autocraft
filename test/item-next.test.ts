@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { next } from "../src/item/next.ts";
-import { pausesOf, podsOf } from "../src/item/facts.ts";
+import { pausesOf, podsOf, reviewFacts } from "../src/item/facts.ts";
+import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 
@@ -269,6 +270,37 @@ describe("next() on a pull request", () => {
     const pods = podsOf([]);
     const n = decide(pr({ row: approved(), pods }));
     assert.ok(n.type === "start-task" && n.hold !== "harness" && n.hold.kind === "infra" && n.hold.ref === "workspace");
+  });
+
+  test("our push the mirror has not seen yet waits for the mirror, then goes on to CI and the merge without a delta review", () => {
+    const [c0, c1] = ["c000000", "c111111"];
+    const final = task("review", { id: 50, scope: "final", state: "done", outcome: "replied", headAtStart: c0, endedAt: NOW });
+    const fix = task("fix", { id: 51, state: "done", outcome: "pushed", headAtStart: c0, pushedHead: c1, endedAt: NOW });
+    const r = approved({ acceptedHead: c1 });
+    const at = (head: string, ci: Partial<PrFacts["ci"]> = {}) => pr({
+      row: r, review: reviewFacts(r, head, [final, fix], [{ from: c0, to: c1 }]),
+      github: { ...pr().github, head }, ci: { ...pr().ci, head, ...ci },
+    });
+
+    const lagging = decide(at(c0));
+    assert.ok(lagging.type === "wait" && lagging.wait.kind === "github" && lagging.wait.detail.what === "mirror", "no delta review of our own push");
+    const requested = decide({ ...at(c0), row: { ...r, requests: [{ item: r.item, kind: "fix", scope: null, pushes: true, instruction: "tidy", trigger: {}, requestedBy: MIRA, headAtStart: c0 }] } });
+    assert.ok(requested.type === "wait" && requested.wait.kind === "github", "a person's request does not start at the head under our push");
+
+    const pending = decide(at(c1, { state: "pending" }));
+    assert.ok(pending.type === "wait" && pending.wait.kind === "ci");
+    assert.equal(decide(at(c1)).type, "merge");
+  });
+
+  test("goal merge asks for the base before any model call, and a full pod pool is a pod wait", () => {
+    const base = decide(pr({ row: approved(), github: { ...pr().github, base: "staging-base" } }));
+    assert.ok(base.type === "ask" && base.ask.kind === "cannot" && base.ask.cause.kind === "cannot" && base.ask.cause.rule === "base-not-default");
+
+    const env = { id: "k", kind: "kubernetes", enabled: true, confidential: false, health: null, settings: { workspaceSlots: 2 } } as unknown as EnvRecord;
+    const full = decide(pr({ row: approved(), pods: podsOf([env], { active: 2 }) }));
+    assert.ok(full.type === "start-task" && full.hold !== "harness" && full.hold.kind === "pod");
+    const holds = decide(pr({ row: approved(), pods: podsOf([env], { active: 2, holds: true }) }));
+    assert.ok(holds.type === "start-task" && holds.hold !== "harness" && holds.hold.kind === "runner", "its own ready workspace is reused");
   });
 
   test("re-running next() on its own wait changes nothing", () => {

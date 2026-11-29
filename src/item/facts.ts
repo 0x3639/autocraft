@@ -10,13 +10,13 @@ import {
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { effectsOf, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
-import { liveTasksMany, tasksOf, triesAt } from "../data/task/index.ts";
+import { liveSessions, liveTasksMany, tasksOf, triesAt } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItems, loadLatestMainHeads, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
 import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissionDenials, loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
 import { loadRunnerSnapshot } from "../data/runners/index.ts";
-import { loadEnvs, type EnvRecord } from "../data/build/index.ts";
+import { loadEnvs, loadWorkspaces, POD_STATES, type EnvRecord } from "../data/build/index.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
@@ -163,6 +163,19 @@ export function reachedByOwn(edges: readonly OwnEdge[], base: string | null, hea
   return false;
 }
 
+/**
+ * Our push the mirror has not seen yet: the accepted head is reached from the mirror's head by our own pushes alone. The
+ * reducer moves the accepted head to the pushed commit when the push ends, before the mirror's next sync.
+ */
+export function aheadOfMirror(edges: readonly OwnEdge[], accepted: string | null, head: string): boolean {
+  return accepted !== null && accepted !== head && reachedByOwn(edges, head, accepted);
+}
+
+/** Whether `head` is accepted (I8): reached from the accepted head by our own pushes, or under it by our own pushes alone. */
+export function acceptedBy(edges: readonly OwnEdge[], accepted: string | null, head: string): boolean {
+  return reachedByOwn(edges, accepted, head) || aheadOfMirror(edges, accepted, head);
+}
+
 /** Own pushes from both records: own_pushes rows (any source; written before every push, kept for rollback) and v2 tasks that pushed. */
 export function ownEdges(made: readonly { from: string; to: string }[], tasks: readonly Task[]): OwnEdge[] {
   const out = new Map<string, OwnEdge>();
@@ -243,15 +256,17 @@ const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done"
  * our own pushes or author commits a delta review accepted (else check 8 comes first). `finalCovered`: a final, full or
  * accepted delta review at a head the current head is reached from by our own pushes alone: our fix-up after it owes no
  * new review (owner, 11-26). `reviewDone`: goal review, a full review done since the goal started gave its recommendation.
+ * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (check 8 waits for the mirror).
  */
-export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts {
+export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts & { aheadOfMirror: boolean } {
   const since = row.started?.at ?? null;
   const reviews = tasks.filter((t) => readCode(t) && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
   const full = reviews.filter((t) => t.scope === "full");
   const covers = (t: Task) => t.headAtStart !== null && reachedByOwn(edges, t.headAtStart, head);
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
   return {
-    headAccepted: reachedByOwn(edges, row.acceptedHead, head),
+    headAccepted: acceptedBy(edges, row.acceptedHead, head),
+    aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head),
     fullCovered: full.length > 0,
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
@@ -466,18 +481,40 @@ function failingAlone(lines: readonly EventLine[], batch: number): FailingTest[]
   return [];
 }
 
+/** The environments item sessions may run in (src/task/workspace.ts sessionEnv): enabled, kubernetes, neither confidential nor a warm producer. */
+const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
+  envs.filter((e) => e.enabled && e.kind === "kubernetes" && !e.confidential && !envSettings(e).warmWriter);
+
 /**
- * Whether pods can start. Every repo's workspace runs in the one environment item sessions use (src/task/workspace.ts
- * sessionEnv: enabled, kubernetes, neither confidential nor a warm producer): ready while it is the only one and its health
- * check does not fail. A build pod (lint) runs on any enabled environment that takes PR code.
+ * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
+ * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces starting, seeding
+ * or ready, below its `workspaceSlots`), or the item's live pushing session already holds a ready workspace (`pool.holds`),
+ * which its next task reuses. A build pod (lint) runs on any enabled environment that takes PR code.
  */
-export function podsOf(envs: readonly EnvRecord[]): PodFacts {
+export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds?: boolean } = { active: 0 }): PodFacts {
   const ok = (e: EnvRecord): boolean => e.enabled && e.health?.state !== "fail";
-  const session = envs.filter((e) => e.enabled && e.kind === "kubernetes" && !e.confidential && !envSettings(e).warmWriter);
+  const session = sessionEnvs(envs);
   // Not exactly one session environment is a misconfiguration no pod event ends: an infra wait on layer workspace.
   const misconfigured = sessionEnvProblem(session.length);
   const build = envs.some((e) => !e.confidential && ok(e));
-  return misconfigured ? { workspace: false, build, misconfigured } : { workspace: ok(session[0]!), build };
+  if (misconfigured) return { workspace: false, build, misconfigured };
+  const env = session[0]!;
+  return { workspace: ok(env) && (pool.active < envSettings(env).workspaceSlots || !!pool.holds), build };
+}
+
+/**
+ * The session environment's slot use for podsOf: the workspaces that hold a slot, and, only when none is free, the items whose
+ * live pushing session holds a ready one (by `<repo>#<n>`).
+ */
+async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string> }> {
+  const session = sessionEnvs(envs);
+  if (session.length !== 1) return { active: 0, holders: new Set() };
+  const env = session[0]!;
+  const rows = [...(await loadWorkspaces(db, { env: env.id, states: POD_STATES })).values()];
+  if (rows.length < envSettings(env).workspaceSlots) return { active: rows.length, holders: new Set() };
+  const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
+  const holders = new Set((await liveSessions(db)).filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
+  return { active: rows.length, holders };
 }
 
 /** The items among `keys` whose author is outside (src/data/intake isOutsideAuthor), by `<repo>#<n>`. */
@@ -587,12 +624,13 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const headOfItem = (k: ItemKey): string | null => (rowOf(k).kind === "pr" ? prs.get(keyOf(k))?.item.head_oid ?? null : null);
   // The surge breaker pauses automatic work on outside authors' items only: who is outside is read only while it is tripped.
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
-  const [commentStats, batchRows, mainFails, tries, outside] = await db.together(() => Promise.all([
+  const [commentStats, batchRows, mainFails, tries, outside, pool] = await db.together(() => Promise.all([
     Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...redHeads].map(async ([key, sha]) => [key, await loadMainFailures(db, key.slice(0, key.lastIndexOf("#")), sha)] as const)).then((xs) => new Map(xs)),
     Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince)] as const)).then((xs) => new Map(xs)),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
+    workspacePool(db, envs),
   ]));
   // A batch that failed with this PR alone at its head; a person's close or requested changes is a refusal, not a CI failure.
   const aloneOf = new Map(prKeys.flatMap((k) => {
@@ -615,7 +653,6 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const belowIds = [...new Set([...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])))];
   const below = belowIds.length ? await loadBatches(db, belowIds) : new Map<number, never>();
 
-  const pods = podsOf(envs);
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
   const health = new Map<InfraLayer, Promise<boolean>>();
@@ -646,6 +683,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       const u = upstreamOf(text);
       if (u) repins[text] = { item: u, ...repinWaits(deps, text, upstreams.get(keyOf(u))?.state, row.wait, u) };
     }
+    const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key) });
     const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, repins };
 
     if (row.kind === "issue") {
@@ -679,7 +717,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const fails = mainFails.get(key);
     const redMain = isRedMain ? (fails?.state === "read" ? failuresOf(fails.keys) : []) : null;
     const fork = forkRuns(approval, head);
-    const accepted = reachedByOwn(edges, row.acceptedHead, head);
+    const accepted = acceptedBy(edges, row.acceptedHead, head);
     // Check 14 reads it only for fork runs awaiting approval at an accepted head; elsewhere it is not read from git.
     const touchesWorkflows = !accepted || !fork.awaiting ? !accepted && (files.get(key) ?? []).some((f) => f.path.startsWith(".github/"))
       : await workflowsSinceSeen(deps.ownDiffs, { row, head, baseRef: it.base_ref ?? defaultBranch, edges, tasks });
@@ -772,12 +810,12 @@ export async function workflowsSinceSeen(read: OwnDiffReader, o: { row: ItemRow;
   return changed;
 }
 
-/** Whether `head` is the accepted head or reached from it by AutoCraft's own pushes (I8). */
+/** Whether `head` is the accepted head, reached from it by AutoCraft's own pushes, or under it by those alone (I8). */
 export async function headAccepted(db: Db, row: ItemRow, head: string): Promise<boolean> {
   if (row.acceptedHead === null) return false;
   if (row.acceptedHead === head) return true;
   const [made, tasks] = await db.together(() => Promise.all([loadMadePushes(db, [row.item]), tasksOf(db, row.item, { limit: 500 })]));
-  return reachedByOwn(ownEdges(made.get(keyOf(row.item)) ?? [], tasks), row.acceptedHead, head);
+  return acceptedBy(ownEdges(made.get(keyOf(row.item)) ?? [], tasks), row.acceptedHead, head);
 }
 
 /**
