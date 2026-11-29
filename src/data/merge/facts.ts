@@ -6,7 +6,7 @@ import { resolveKeys, type KeySource } from "../keys.ts";
 import { finalTakeAtLatestHead, premergeClean } from "../review/fragments.ts";
 import { handedOverAt } from "../workflow/fragments.ts";
 import { batchViews, headOf, holdsMembers, mergedInfoOf, refOf, toBatchView } from "./read.ts";
-import { ACTIVE_BATCH } from "./types.ts";
+import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON } from "./types.ts";
 import { batchOutrun } from "../../core/rules.ts";
 import type { BatchMembership, BatchOfPr, MergeAttempt, MergeFacts, RefKey, RunApproval, UnknownState, VerificationFact, VerificationState, WaitingRun } from "./types.ts";
 
@@ -54,7 +54,7 @@ export async function loadMergeFacts(db: Db, keys: KeySource): Promise<MergeFact
   ]));
 
   const facts: MergeFacts = {
-    attempts: new Map(), merged, verifications: new Map(), runs: new Map(), unknown: new Map(), batchStates: new Map(), batchFailedAt: new Map(), regressions: new Map(),
+    attempts: new Map(), merged, verifications: new Map(), runs: new Map(), unknown: new Map(), batchStates: new Map(), batchFailedAt: new Map(), aloneFailures: new Map(), regressions: new Map(),
     activeBatched: new Set(), outrunBatched: new Set(), integration: new Map(), batchPrs: new Set(batchPrs.map((r) => refOf(r.repo, r.pr_number))), overlapFailures: new Map(), combinedHeads: new Set(),
   };
   for (const r of overlaps) {
@@ -107,6 +107,9 @@ export async function loadMergeFacts(db: Db, keys: KeySource): Promise<MergeFact
       if (Array.isArray(keys) && !wanted.has(ref)) continue;
       facts.batchStates.set(headOf(b.repo, m.number, m.head_oid), b.state === "checking" ? "batch-checking" : b.state === "open" ? "in-batch" : "batch-failed");
       if (b.state === "failed") facts.batchFailedAt.set(headOf(b.repo, m.number, m.head_oid), b.updated_at);
+      if (b.state === "failed" && b.members.length === 1 && b.summary !== CLOSED_BY_PERSON && b.summary !== BLOCKED_BY_REVIEW) {
+        (facts.aloneFailures.get(ref) ?? facts.aloneFailures.set(ref, []).get(ref)!).push({ head: m.head_oid, at: b.updated_at, reason: b.summary ?? "CI failed on the batch PR" });
+      }
       if (active) facts.activeBatched.add(ref);
       if (active && batchOutrun(b.summary)) facts.outrunBatched.add(ref);
     }

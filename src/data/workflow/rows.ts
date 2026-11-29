@@ -55,7 +55,15 @@ const RETIRED_WAITS: readonly unknown[] = ["verification-failed", "screenshots",
  * the limit of our pushes per approval, or a finding AutoCraft now fixes before the merge.
  */
 export const retiredStop = (blocker: unknown, params: Record<string, unknown> | null | undefined): boolean =>
-  typeof blocker === "string" && (RETIRED_BLOCKERS.includes(blocker) || (blocker === "other" && (params?.limit === "pushes" || RETIRED_WAITS.includes(params?.code))));
+  typeof blocker === "string" && (RETIRED_BLOCKERS.includes(blocker) || (blocker === "other" && (params?.limit === "pushes" || RETIRED_WAITS.includes(params?.code) || retiredRedStop(params))));
+
+/**
+ * Stops of an approved item an earlier release asked about as `other` that this one settles itself or asks about as a step that failed: a merge
+ * batch it failed alone in (its branch is updated from the default branch, and the CI fix works on the failure; the release wrote the wait
+ * "its batch"), and red CI the CI fix had nothing to fix (a cancelled run is rerun now; what is left asks as a failed CI fix).
+ */
+const retiredRedStop = (params: Record<string, unknown> | null | undefined): boolean =>
+  params?.code === "ci-nothing-to-fix" || (params?.code === "batch-failed" && params.reason === "its batch");
 
 /** What a held row goes back to: a question at a retired stop is no question any more, so a resume runs on. */
 function heldParams(p: Record<string, unknown> | null): Record<string, unknown> | null {

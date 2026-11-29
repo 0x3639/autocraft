@@ -2,7 +2,7 @@
 import {
   BATCHABLE, OFF_DEFAULT_REASON, passesNote, autoEligible, PREMERGE_DEFECT_REASON, PREMERGE_UNSURE_REASON, PREMERGE_FAILED_REASON, PREMERGE_MAX_TRIES, premergeRetryAt, RETRY_AFTER_MS,
   RULE_LABELS, RULE_SIZES, RULE_TIERS, UNSURE_REASON, VERIFY_UNAVAILABLE, ciAllows, conflictNote, verifyAllows, verifyOk,
-  FIXUP_MAX_ATTEMPTS, CIFIX_FINAL_STATES, CIFIX_MAX_PUSHES_PER_PR, CIFIX_MAX_TRIES, CIFIX_MAX_TRIES_PER_PR, RUNS_PERMISSION, STATE_REFUSAL, TRANSIENT_REFUSAL, BASE_UPDATES_BEFORE_BATCH,
+  FIXUP_MAX_ATTEMPTS, CIFIX_FINAL_STATES, CIFIX_INFRA_RERUNS, BATCH_ALONE_FAILS, CIFIX_MAX_PUSHES_PER_PR, CIFIX_MAX_TRIES, CIFIX_MAX_TRIES_PER_PR, RUNS_PERMISSION, STATE_REFUSAL, TRANSIENT_REFUSAL, BASE_UPDATES_BEFORE_BATCH,
 } from "./rules.ts";
 import { IMPLEMENT_RETRIES } from "./backoff.ts";
 import { UNCHECKED_REASON } from "./sensitive.ts";
@@ -315,8 +315,9 @@ const AUTHOR_FIXES = contributor("fix-contributor", "the contributor's fixes");
 const WAITS: Partial<Record<QueueState, Wait>> = {
   "waiting-ci": system("ci", "CI or GitHub's mergeable state"), "waiting-premerge": system("premerge", "the pre-merge review"), "waiting-verify": system("verification", "verification"),
   "needs-decision": ANSWER, "in-batch": BATCH, "batch-checking": BATCH,
-  // Nothing puts the PR into a batch again but a person: their answer hands it over anew.
-  "batch-failed": person("batch-failed", "its batch"),
+  // A batch a person or a review closed: nothing puts the PR into a batch again but a person, whose answer hands it over anew. A batch it failed
+  // alone in on CI has its own wait (aloneWait).
+  "batch-failed": person("batch-failed", "a person: its merge batch was closed before it merged"),
   "verify-failed": person("verification-failed", "a person: verification failed"), "verify-error": person("verification-error", "a person: verification errored"),
   "changes-requested": person("changes-requested", "the maintainer's review"), refused: system("refusal-retry", "a change in CI or mergeable state"),
 };
@@ -467,14 +468,42 @@ const aloneWhy = (f: PrFacts): string | null =>
  * Verify and the merge wait for the updated head.
  */
 export const baseUpdateDue = (f: PrFacts): boolean =>
-  (f.behind || f.staleCi) && f.mergeable === "MERGEABLE" && ciAllows(f.ci) && (f.baseUpdates < BASE_UPDATES_BEFORE_BATCH || (f.behind && aloneWhy(f) !== null)) && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
-  && !f.draft && fixAllowed(f) && conflictWanted(f) && pushAllowed(f, "conflict");
+  (((f.behind || f.staleCi) && (f.baseUpdates < BASE_UPDATES_BEFORE_BATCH || (f.behind && aloneWhy(f) !== null))) || aloneUpdate(f)) && f.mergeable === "MERGEABLE" && ciAllows(f.ci)
+  && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch && !f.draft && fixAllowed(f) && conflictWanted(f) && pushAllowed(f, "conflict");
+
+/**
+ * The PR failed alone in an integration batch, fewer than BATCH_ALONE_FAILS times in its workflow: a failure of its own on the default branch
+ * as it is now, which no new batch changes. Its branch is updated from the default branch (baseUpdateDue), so its CI runs there, and a red
+ * result goes to the CI fix like any other.
+ */
+const aloneUpdate = (f: PrFacts): boolean => !!f.failedAlone && f.failedAlone.count < BATCH_ALONE_FAILS;
+
+/**
+ * What a PR that failed alone in a batch waits on while its branch update is not due: a person once it failed alone again after AutoCraft
+ * updated its branch, or when its branch cannot be updated at all; else what the update waits for.
+ */
+function aloneWait(f: PrFacts): Wait {
+  const a = f.failedAlone!, c = f.conflict;
+  const failed = `it failed alone in a merge batch${a.count > 1 ? ` ${a.count} times` : ""} (${excerpt(a.reason)})`;
+  if (!aloneUpdate(f)) return person("batch-failed", `a person: ${failed}, also after AutoCraft updated its branch from the default branch`);
+  if (!f.pushable || !c?.baseOk || ["ask", "ask-retry", "asked", "held"].includes(c.bucket)) {
+    const why = c?.stop ? `: ${excerpt(c.stop)}` : !f.pushable ? ": it may not push to it" : "";
+    return person("batch-failed", `a person: ${failed}, and AutoCraft cannot update its branch from the default branch${why}`);
+  }
+  if (!fixAllowed(f) || !pushAllowed(f, "conflict") || c.bucket === "unapproved") return pushOff(f);
+  if (c.bucket === "retry") return conflictRetry(c);
+  if (c.bucket === "capped") return system("conflict-cap", "conflict merge cap for today reached; next merge tomorrow");
+  if (c.bucket === "linting") return system("lint", "the lint run of the update of its branch");
+  // Pushed and not in the mirror yet, or CI and GitHub's mergeable state still to settle at the head.
+  return system("base-update", `the update of its branch from the default branch, ${updateWhy(f)}`);
+}
 
 /** A PR found behind (or with stale CI) that no update of ours brings up to date in time (or at all): it merges through an integration batch, built on the default branch. */
 const batchFallback = (f: PrFacts): boolean => (f.behind || f.staleCi) && !baseUpdateDue(f);
 
 /** Why the PR's branch is updated from the default branch, for its wait. */
-const updateWhy = (f: PrFacts): string => (f.behind ? "which requires up-to-date branches" : "which changed what it touches since its CI ran");
+const updateWhy = (f: PrFacts): string => (aloneUpdate(f) ? "as it failed alone in a merge batch: its CI runs on the default branch as it is now"
+  : f.behind ? "which requires up-to-date branches" : "which changed what it touches since its CI ran");
 
 /**
  * What a PR that merges only on its own waits on when it is behind a default branch that requires up-to-date branches (or its CI is stale)
@@ -580,7 +609,8 @@ export function cifixBucket(f: PrFacts): CifixBucket | null {
   // Nothing is read or rerun before every required check at the head has ended.
   if (c.running) return "ci-running";
   if (c.readAgainAt !== undefined) return "read-wait";
-  if (c.infraRuns && c.rerunAt === null) return "rerun";
+  // A transient failure read since the latest rerun gets the next one, up to CIFIX_INFRA_RERUNS per head (the step records a failed try past them).
+  if (c.infraRuns && (c.reruns ?? (c.rerunAt === null ? 0 : 1)) < CIFIX_INFRA_RERUNS) return "rerun";
   if (c.rerunAt !== null && !(c.checksAt && c.checksAt > c.rerunAt)) return "rerun-wait";
   if (!f.pushable && (!writesOn(f) || f.quiet)) return "cannot-push";
   if (f.pushable && !pushAllowed(f, "cifix")) return "unapproved";
@@ -741,10 +771,12 @@ function unassignOf(f: PrFacts, state: PlanState, actions: Action[]): Action[] {
   const conflictStuck = f.mergeable === "CONFLICTING" && !!f.conflict && !["merge", "linting", "capped", "ask-retry", "retry"].includes(f.conflict.bucket);
   // A comment that did not reach GitHub is posted again by the pipeline after its backoff: the PR stays ours meanwhile.
   const retrying = (f.mergeable === "CONFLICTING" && (f.conflict?.bucket === "ask-retry" || f.conflict?.bucket === "retry")) || fx?.bucket === "ask-retry" || fx?.bucket === "retry" || cf === "comment-wait";
-  const gaveUp = state === "opus-close" || state === "verify-failed" || state === "verify-error" || state === "batch-failed" || conflictStuck
+  // A PR that failed alone in a batch is still worked while its branch update runs or waits for something other than a person.
+  const batchGaveUp = state === "batch-failed" && !(f.failedAlone && aloneUpdate(f) && aloneWait(f).who !== "person");
+  const gaveUp = state === "opus-close" || state === "verify-failed" || state === "verify-error" || batchGaveUp || conflictStuck
     || (!!fx && (fx.bucket === "cannot-push" || fx.bucket === "asked" || (fx.bucket === "hold" && !fx.done))) || cf === "failed" || cf === "capped" || cf === "cannot-push" || cf === "done"
     || (state === "ci-approval" && !writesOn(f)) || ownImplementation(f)?.state === "stuck";
-  const keep = working || retrying || (!gaveUp && (waitingToReview || PROGRESS_STATES.has(state)));
+  const keep = working || retrying || (!gaveUp && (waitingToReview || PROGRESS_STATES.has(state) || state === "batch-failed"));
   return unassignActions(f.assignment, f.ghState === "OPEN", !keep);
 }
 
@@ -1174,6 +1206,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold,
     }
     // The leg of an approved merge carries these past a person's answer, which its hand-over makes good: until then they are no question.
     if ((st === "batch-failed" || (st === "refused" && refusalStuck(f))) && legWorks(f)) return LEG;
+    if (st === "batch-failed" && f.failedAlone) return aloneWait(f);
     // The leg carries a merge its person approved past what keeps the PR off the rule; a merge state that stays unknown stops the leg too.
     if (st === "needs-decision" && legWorks(f)) return stuckState() ?? LEG;
     // In a repo that is on, only a person's end of its work or a duplicate keeps a PR nobody started from merging (src/core/may.ts handsOff).
@@ -1190,7 +1223,7 @@ export function decidePr(f: PrFacts, pass: PassFacts = NO_PASS, hold?: LineHold,
   // A PR the checks read as no longer open (gone) is a draft until the mirror shows it closed, with or without a queue entry.
   const draftWait: Wait | null = state !== "draft" || !f.draft ? null : f.gone ? system("mirror", "the mirror to show that it is closed") : contributor("draft", "the pull request to be marked ready for review");
   // A hold review waits for a maintainer's answer to the workflow's recommendation.
-  const holdWait: Wait | null = !holdState ? null : idleCi ? person("ci-nothing-to-fix", MAINTAINER_ANSWER_WAIT) : ANSWER;
+  const holdWait: Wait | null = !holdState ? null : idleCi ? person("ci-nothing-to-fix", `a person: ${idleCi}`) : ANSWER;
   // A review that says close: a started PR's workflow asks its maintainer (src/workflow/ask.ts); one nobody started waits for someone to take it up.
   const closeWait: Wait | null = state !== "opus-close" || !r || held ? null : workflowOf(f) ? ANSWER : person("not-started", "a maintainer: the review says close");
   // An implementation PR whose session revises it, or whose revision is stuck: that is what it waits on, whatever the queue state.

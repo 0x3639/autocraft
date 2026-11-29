@@ -6,7 +6,7 @@ import { implementStep } from "../core/decide-item.ts";
 import type { Action, ItemFacts, Plan, PrFacts, StandingFact } from "../core/plan.ts";
 import { t } from "../i18n/index.ts";
 import { fixPath, nobodyFixes, nobodyFixesFor } from "../preapproval/paths.ts";
-import { FIXUP_MAX_ATTEMPTS } from "../core/rules.ts";
+import { BATCH_ALONE_FAILS, CIFIX_INFRA_AGAIN_REASON, FIXUP_MAX_ATTEMPTS } from "../core/rules.ts";
 import { afterSteps, droppedOf, onConflict, planned, some, textFor, unmade, type Conflict, type ReviewView, type Unmade } from "./recommend.ts";
 import { earlierReview, listText } from "./status.ts";
 import { asSentence, clipText } from "../prose.ts";
@@ -53,9 +53,29 @@ const REVIEW_AGAIN: Partial<Record<WaitCode, (f?: PrFacts) => string>> = {
   "ask-failed": () => t("AutoCraft could not post its comment to the contributor."),
   "ci-fix-failed": (f) => ciFixTried(f, t("CI fails, and the CI fix could not repair it.")),
   "ci-own-breakage": (f) => ciFixTried(f, f?.brokeByDrift ? t("CI fails since the base branch moved, and the CI fix could not repair it.") : t("CI fails since a push of AutoCraft's, and the CI fix could not repair it.")),
-  "ci-nothing-to-fix": () => t("CI fails, and the CI fix has nothing to fix there."),
   "revision-failed": () => t("The implementation session ended, and its pull request is not ready to merge."),
 };
+
+/** The failing checks as a sentence, where the facts name them. */
+const failingText = (f?: PrFacts): string => (f?.cifix?.failing.length ? ` ${t("Failing: {checks}.", { checks: listText(f.cifix.failing.slice(0, 3).map((x) => `\`${x}\``)) })}` : "");
+
+/**
+ * Red CI that no step of AutoCraft's changes at the head: the CI fix has nothing to fix there (`ci-nothing-to-fix`), or the failure still
+ * looks transient after the reruns of the failed jobs. A review would change nothing: a person fixes it on the branch or on GitHub, and the
+ * question closes by itself once CI passes. Null for red CI the CI fix tried to repair.
+ */
+function redCiByHand(code: WaitCode, f: PrFacts | undefined, parts: Recommendation["parts"], merges: boolean): Recommendation | null {
+  const then = t("Fix it on the pull request's branch or on GitHub; the merge stays approved, and AutoCraft goes on once CI passes.");
+  const go = (said: string): Recommendation => ({ text: `${said}${failingText(f)} ${then}`, parts, merges, goes: "look", cause: { code: "red-ci" } });
+  if (code === "ci-nothing-to-fix") {
+    const why = f?.cifix?.skipReason;
+    return go(why ? t("CI fails, and the CI fix has nothing to fix there: {why}.", { why: why.replace(/[.\s]+$/, "") }) : t("CI fails, and the CI fix has nothing to fix there."));
+  }
+  if ((code === "ci-fix-failed" || code === "ci-own-breakage") && f?.cifix?.lastTry === CIFIX_INFRA_AGAIN_REASON) {
+    return go(t("CI fails with what looks like an infrastructure error (a timed-out, cancelled or lost run, a network or runner error), also after AutoCraft reran the failed jobs twice."));
+  }
+  return null;
+}
 
 type GithubCode = "base-off-default" | "no-ci" | "mergeable-stuck" | "ci-approval-failed" | "ci-approval-denied";
 /** What only a person can change on GitHub. */
@@ -71,12 +91,27 @@ const onGithub = (code: WaitCode): code is GithubCode => Object.hasOwn(ON_GITHUB
 
 /** What the pull request may be merged past, once a person says so. */
 const MERGE_PAST: Partial<Record<WaitCode, (f: PrFacts) => string>> = {
-  "batch-failed": () => t("It failed alone in a merge batch: merge it again in a new one."),
+  "batch-failed": (f) => batchFailed(f),
   "verification-failed": () => t("Its verification failed: merge it anyway."),
   "verification-error": () => t("Its verification kept erroring, also when AutoCraft ran it again over a day: merge it without it."),
   "merge-refused": (f) => (f.lastMerge?.reason ? t("The merge was refused ({reason}): try it again.", { reason: f.lastMerge.reason }) : t("The merge was refused: try it again.")),
   screenshots: (f) => regression(f, t("merge it anyway.")),
 };
+
+/**
+ * A PR whose merge batch ended without it. One that failed alone on CI fails on the default branch: AutoCraft updated its branch once so its
+ * own CI and the CI fix meet the failure (src/core/decide.ts baseUpdateDue), and it is a person's when it failed alone again after that, or
+ * when its branch cannot be updated. Going ahead as it is merges it in a new batch, which the text says rather than recommends.
+ */
+function batchFailed(f: PrFacts): string {
+  const a = f.failedAlone;
+  if (!a) return t("Its merge batch was closed before it merged: merge it in a new one.");
+  const reason = asSentence(clipText(a.reason, LAST_TRY_CHARS));
+  const said = a.count >= BATCH_ALONE_FAILS
+    ? t("It failed alone in a merge batch {n} times, also after AutoCraft updated its branch from the default branch: {reason}", { n: a.count, reason })
+    : t("It failed alone in a merge batch, so it fails on the default branch as it is now, and AutoCraft cannot update its branch to run its CI and the CI fix there: {reason}", { reason });
+  return `${said} ${t("Fix it on the pull request's branch, or reply with what to fix. Going ahead without a fix merges it in a new batch.")}`;
+}
 
 const regression = (f: PrFacts, rest: string): string =>
   (f.screenshots?.summary ? t("Its screenshots show a regression ({summary}): {rest}", { summary: f.screenshots.summary, rest }) : t("Its screenshots show a regression: {rest}", { rest }));
@@ -141,6 +176,8 @@ function waitRec(code: WaitCode, f: PrFacts, wait: string | null, o: Asked): Rec
   if (skip) return skip;
   if (code === "review-failed") return reviewFailed(o);
   if (code === "conflict-person") return conflictByHand(parts, merges, f.conflict?.stop);
+  const byHand = redCiByHand(code, f, parts, merges);
+  if (byHand) return byHand;
   const why = (REVIEW_AGAIN[code] ?? (() => waitText(wait ?? "")))(f);
   // The session does not make the review's fixes: a fix-up of ours does.
   const fix = code === "revision-failed" && o.review?.verdict === "take-fix" ? planned(o.parts) : [];
@@ -222,11 +259,13 @@ export function questionFor(f: PrFacts, p: Plan, o: Asked): Question | null {
   // The implementation's own question, and a review that says hold or close: what the person has not answered comes back by itself (question.ts, blockers.ts).
   if (code === "implement-question" || code === "implement-stuck" || (p.state === "opus-hold" || p.state === "opus-close") && code === "answer") return null;
   const rec = recFor(code, f, p.wait, o);
-  // Blocking fixes of an approved PR that nobody can make: a fix that could not be made.
-  const notMade = o.approved && (code === "answer" || code === "ask-failed");
+  // Blocking fixes of an approved PR that nobody can make: a fix that could not be made. So is red CI the CI fix cannot repair, and a merge
+  // batch the PR failed alone in that its branch update did not settle: a step that failed, named with what failed.
+  const step = !o.approved ? null : code === "answer" || code === "ask-failed" ? "fix-up" : RED_CI.has(code) ? "CI fix" : code === "batch-failed" && f.failedAlone ? "merge batch" : null;
+  const named = step === "CI fix" && f.cifix?.failing.length ? { failing: f.cifix.failing.slice(0, 3) } : step === "merge batch" ? { count: f.failedAlone!.count } : {};
   return {
-    blocker: notMade ? "failed-twice" : "other",
-    params: { code, reason: (p.wait ?? code).replace(/^a person: /, ""), ...(notMade ? { step: "fix-up" } : {}) }, rec: rec.goes ? rec : onConflict(rec, o.conflict),
+    blocker: step ? "failed-twice" : "other",
+    params: { code, reason: (p.wait ?? code).replace(/^a person: /, ""), ...(step ? { step, ...named } : {}) }, rec: rec.goes ? rec : onConflict(rec, o.conflict),
   };
 }
 

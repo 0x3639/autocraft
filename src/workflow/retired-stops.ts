@@ -1,6 +1,7 @@
 // Once, for rows an earlier release wrote: an approved workflow it stopped at a stop that no longer stops a merge a maintainer approved
 // (src/data/workflow/rows.ts retiredStop: changes outside the PR's purpose, a large fix, a major finding, work beyond what was agreed, the
-// limit of our pushes, a failed verification, a screenshot regression, review fixes nobody makes) goes on running, with its merge approval as it was. Its question
+// limit of our pushes, a failed verification, a screenshot regression, review fixes nobody makes, a merge batch it failed alone in, red CI
+// the CI fix had nothing to fix) goes on running, with its merge approval as it was. Its question
 // closes without an answer, and the next advance pass starts a new merge leg for the approver (advance.ts ensureLeg): what that leg finds is
 // fixed before the merge (advance.ts fixFirst), and only a fix that cannot be made comes back. A row someone answered or otherwise changed
 // since is no longer stopped there and is left alone; one held at such a stop resumes with no question (rows.ts heldParams). Runs when the

@@ -180,6 +180,15 @@ export const BASE_NAME = /^[A-Za-z0-9._/-]+$/;
 export const CIFIX_MAX_TRIES = 2;
 export const CIFIX_MAX_PUSHES_PER_PR = 2;
 export const CIFIX_MAX_TRIES_PER_PR = 4;
+/** Reruns of the failed jobs per head where the failure is transient by its evidence: a timed-out, cancelled or lost run, a network or runner error. */
+export const CIFIX_INFRA_RERUNS = 2;
+/** The reason of the failed try of a head whose failure still looks transient after its reruns. */
+export const CIFIX_INFRA_AGAIN_REASON = "the failure still looks like an infrastructure error (a timed-out, cancelled or lost run, a network or runner error) after the reruns of the failed jobs";
+/**
+ * Integration batches a PR failed alone in during its workflow at which the failure is a person's. Below it the failure is the PR's own on the
+ * default branch as it is now: its branch is updated from the default branch, so its own CI shows the failure and the CI fix works on it.
+ */
+export const BATCH_ALONE_FAILS = 2;
 /** Merges of the base branch into one PR per UTC day (pushed ones, over all heads); a busy base branch otherwise keeps a PR in a merge, check and review loop. */
 export const CONFLICT_MAX_MERGES_PER_PR_PER_DAY = 2;
 export const CIFIX_TRY_STATES = ["formatting", "linting", "superseded", "pushing", "pushed", "failed", "refused", "rejected"];
@@ -190,6 +199,8 @@ export const CIFIX_FINAL_STATES = ["pushed", "pushing", "asked", "push-denied", 
 export const CIFIX_ASK_REASON = "the CI fix is left to the contributor";
 /** The reason of a `failed` row older code wrote when the failure log could not be read; such a row is no try (it is `unread` now). */
 export const CIFIX_NO_LOG_REASON = "no failure log";
+/** The reason of a `skipped` row older code wrote for a run that was only cancelled; such a row ends nothing (a cancelled run is rerun now). */
+export const CIFIX_CANCELLED_SKIP_REASON = "the run was cancelled";
 /**
  * A failure log that cannot be read yet (the run still goes on, GitHub has no log to download yet), or a rerun that left no check
  * result newer than itself, is recorded as `unread`, which is no try, and read again after these delays, then once per the last

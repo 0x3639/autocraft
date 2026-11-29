@@ -18,15 +18,17 @@ export type CifixCandidate = {
   mayPush: boolean;
   /** A comment on the PR may go out instead. */
   mayComment: boolean;
-  /** The one rerun of this head was done; the failure is read again as something to fix. */
+  /** The head had a rerun of its failed jobs; the failure is read again from results newer than the latest one. */
   rerun: boolean;
-  /** When the rerun was requested (ISO), else null. */
+  /** When the latest rerun was requested (ISO), else null. */
   rerunAt: string | null;
-  /** The Actions runs the rerun covered; only their checks wait for results newer than it. Null or empty: every failed check. */
+  /** Reruns of the head's failed jobs so far (absent: one if `rerun`, else none); a transient failure gets CIFIX_INFRA_RERUNS of them. */
+  reruns?: number;
+  /** The Actions runs the latest rerun covered; only their checks wait for results newer than it. Null or empty: every failed check. */
   rerunRuns?: number[] | null;
   /** When the head's failure log was first found unreadable (ISO), else null: a day of such reads ends in a failed try. */
   unreadSince?: string | null;
-  /** The one rerun of the failed jobs may be asked for: the repo approves CI reruns and a review read the head. */
+  /** A rerun of the failed jobs may be asked for: the repo approves CI reruns and a review read the head. */
   mayRerun?: boolean;
   /** The PR author's login, whom an ask about red CI addresses. */
   author?: string | null;
@@ -47,6 +49,6 @@ export type CifixSelection = {
   lint: CifixCandidate[];
   /** The rowids of every stored patch the Plan lists, also those that may not be delivered now: they are kept. */
   listed: number[];
-  /** Infra failures due their one rerun, with the run ids to rerun. */
+  /** Transient failures due a rerun (up to CIFIX_INFRA_RERUNS per head), with the run ids to rerun. */
   rerun: { c: CifixCandidate; runs: number[] }[];
 };

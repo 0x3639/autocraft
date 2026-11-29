@@ -7,7 +7,7 @@
 import { t } from "../i18n/index.ts";
 import { byHand, conflictPath, mergeOwned, settlesConflict, type ConflictPath } from "../core/decide.ts";
 import type { PrFacts } from "../core/plan.ts";
-import { PREMERGE_DEFECT_REASON, PREMERGE_FAILED_REASON, PREMERGE_UNSURE_REASON, UNSURE_REASON } from "../core/rules.ts";
+import { CIFIX_INFRA_AGAIN_REASON, PREMERGE_DEFECT_REASON, PREMERGE_FAILED_REASON, PREMERGE_UNSURE_REASON, UNSURE_REASON } from "../core/rules.ts";
 import { notBlocking, type Blocking } from "../premerge/types.ts";
 import { asSentence, clipText } from "../prose.ts";
 import type { ReviewRecommendation } from "../data/review/types.ts";
@@ -277,6 +277,10 @@ export function atBlocker(found: Found, _review: ReviewView | null, plan: readon
         const fix = planned(plan).filter((n) => !plan.find((x) => x.n === n)?.minor);
         const why = typeof p.reason === "string" && p.reason ? `${asSentence(clipText(p.reason, FINDING_CHARS))} ` : "";
         return fix.length ? { text: `${why}${t("Try the fix-up of {parts} again, then merge.", { parts: listText(fix) })}`, parts: { fix, drop }, merges: true } : go(`${why}${t("Try the fix-up again, then merge.")}`, { again: "fixup" });
+      }
+      // A failure that still looks transient after the reruns is nothing a review changes: a person fixes it, and CI passing closes the question.
+      if (p.step === "CI fix" && p.last === CIFIX_INFRA_AGAIN_REASON) {
+        return go(`${ciFixFailed({ ...p, last: null })} ${t("It still looks like an infrastructure error (a timed-out, cancelled or lost run, a network or runner error) after AutoCraft reran the failed jobs twice. Fix it on the pull request's branch or on GitHub; AutoCraft goes on once CI passes.")}`, { goes: "look", cause: { code: "red-ci" } });
       }
       const again = t("Review it again with the failing checks, then merge.");
       return go(p.step === "CI fix" ? `${ciFixFailed(p)} ${again}` : again, { again: "review" });

@@ -1,6 +1,6 @@
 // CI fix: a PR we want whose gate check failed at its reviewed head gets one of three things, by what the log says:
 //   format  the formatter runs in a build environment (never on this host) and its diff is pushed; no model;
-//   infra   the failed jobs are rerun once per head (the `cifix-rerun` step);
+//   infra   the failed jobs are rerun, up to twice per head (the `cifix-rerun` step);
 //   code    Sonnet writes a patch from the log and the PR's code, Opus checks it, then it is pushed. With fix sessions on for the
 //           step (setting fix_sessions), the PR's fix session edits the tree in its workspace instead, and its diff takes the
 //           patch's place.
@@ -54,7 +54,7 @@ import { formattingOnly, guardPatch, TEST_PATH } from "./guard.ts";
 import { ownFailure } from "../mainci/no-new.ts";
 import { ASK_TOO_LARGE_REASON, askCiText, askText, commentText, commitMessage } from "./template.ts";
 import { formatDiffPaths, matchPrFiles, triage, unrelatedTests } from "./triage.ts";
-import { CIFIX_ASK_REASON } from "../core/rules.ts";
+import { CIFIX_ASK_REASON, CIFIX_INFRA_AGAIN_REASON, CIFIX_INFRA_RERUNS } from "../core/rules.ts";
 import { CheckTool, applyCheck, refusal } from "../checktool/index.ts";
 import { foldFormat, queueLintFor, readLint } from "../prepush/index.ts";
 import { findingsWord, lintVerdict, testsNoteOf } from "../prepush/tests.ts";
@@ -842,7 +842,7 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
       if (reading.kind === "unread") { handle(); await notRead("code", reading.why, reading.permanent); return; }
       const failure = reading.failure;
       const runsOf = (): number[] => [...new Set(failure.checks.flatMap((x) => (x.runId === null ? [] : [x.runId])))];
-      // After the one rerun, only results from after it say how the code fares; older ones are what the rerun was meant to replace.
+      // After a rerun, only results from after it say how the code fares; older ones are what the rerun was meant to replace.
       // Only the checks of the runs it covered wait for such results; until they exist the head is unread, as above.
       const reran = c.rerunRuns?.length ? failure.checks.filter((x) => x.runId !== null && c.rerunRuns!.includes(x.runId)) : failure.checks;
       if (c.rerun && !reran.every((x) => !!x.completedAt && !!c.rerunAt && Date.parse(x.completedAt) > Date.parse(c.rerunAt))) {
@@ -850,16 +850,16 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
         return;
       }
       const t = triage(failure);
+      const reruns = c.reruns ?? (c.rerun ? 1 : 0);
       log(`  ${ref}: ${t.kind}: ${t.why}`);
       // A code fix in a fix session counts once it did not wait.
       if (!(sessions && t.kind === "code")) handle();
       if (t.kind === "skip") { await skip(t.why); return; }
       if (t.kind === "unreadable") { await rec.set(c, "code", "failed", t.why); summary.failed.push({ ref, reason: t.why }); return; }
       if (t.kind === "infra") {
-        if (c.rerun) {
-          const reason = "the failure looks like an infrastructure error again after the rerun";
-          await rec.set(c, "infra", "failed", reason);
-          summary.failed.push({ ref, reason });
+        if (reruns >= CIFIX_INFRA_RERUNS) {
+          await rec.set(c, "infra", "failed", CIFIX_INFRA_AGAIN_REASON);
+          summary.failed.push({ ref, reason: CIFIX_INFRA_AGAIN_REASON });
           return;
         }
         await rec.set(c, "infra", "infra", t.why, { runs: runsOf() });
@@ -1009,7 +1009,7 @@ async function runCifixWith(db: Db, params: CifixParams, log: (line: string) => 
 
 export type RerunSummary = { repo: string; reran: string[]; skipped: string[] };
 
-/** Reruns the failed jobs of every PR whose failure was triaged as infrastructure: once per head. */
+/** Reruns the failed jobs of every PR whose failure was triaged as infrastructure: once per such reading, up to CIFIX_INFRA_RERUNS per head. */
 export async function runRerun(db: Db, params: CifixParams, log: (line: string) => void = console.log, deps?: Pick<CifixDeps, "querier" | "exec" | "now">): Promise<RerunSummary> {
   const { repo } = params;
   const dryRun = params.dryRun ?? true;
@@ -1037,7 +1037,7 @@ export async function runRerun(db: Db, params: CifixParams, log: (line: string) 
       const g = await guard(db, { repo, number: c.number }, { kind: "cifix", bucket: "rerun", head: c.head }, params.by ?? CLI_BY);
       if ("refused" in g) { log(`  ${ref}: skipped: ${g.refused}`); out.skipped.push(ref); continue; }
       params.onHandled?.(++n);
-      // Recorded before the calls: one rerun per head, even if this process dies in the middle of them.
+      // Recorded before the calls: one rerun per reading, even if this process dies in the middle of them.
       const rerun = { repo, number: c.number, head: c.head, runs, at: d.now().toISOString() };
       await startInfraRerun(db, [rerun]);
       const errors: string[] = [];
@@ -1045,7 +1045,7 @@ export async function runRerun(db: Db, params: CifixParams, log: (line: string) 
         const res = await ghRerunFailed(w, d.exec, g, run, { head: c.head });
         if (res.code !== 0) errors.push(oneLine(res.stderr || res.stdout));
       }
-      // One rerun per head, whether or not GitHub took every run.
+      // One rerun per reading, whether or not GitHub took every run.
       await finishInfraRerun(db, [{ ...rerun, state: "rerun", reason: errors.length ? errors[0]!.slice(0, 200) : null }]);
       out.reran.push(ref);
       log(`  ${ref}: reran ${runs.length} runs${errors.length ? ` (${errors.length} refused)` : ""}`);
@@ -1079,7 +1079,7 @@ export const commands = {
     },
   },
   "cifix-rerun": {
-    summary: "cifix-rerun --repo R [--limit N] [--apply]: rerun the failed jobs once per head where the failure looks like an infrastructure error; dry run unless --apply",
+    summary: "cifix-rerun --repo R [--limit N] [--apply]: rerun the failed jobs where the failure looks like an infrastructure error, up to twice per head; dry run unless --apply",
     async run(args: string[]): Promise<void> {
       const f = parseArgs(args);
       await runRerun(await openDb(), { repo: f.repo, limit: f.limit, dryRun: !f.apply });
