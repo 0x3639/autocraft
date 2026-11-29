@@ -1,16 +1,18 @@
 // The item session (design 3.1): one model session per item, in a workspace pod at the item's head, resumed across its
 // pushing tasks; the read-only form for reviews and replies, in a workspace of its own that ends with its task. A try runs
 // turns until the session reports an outcome; a pushing try reads the change from the pod, passes it through the gate and
-// sends a refusal back as a follow-up turn, at most twice.
+// sends a refusal back as a follow-up turn, at most twice. A try a restart cut off goes on where it was: it takes the reply of the
+// model call it had queued, in the same session and tree (cutOff).
 import type { Db } from "../db/index.ts";
 import type { ItemKey, Part, Question } from "../item/contract.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadComments, loadItems, refKey } from "../data/mirror/index.ts";
 import {
-  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, loadTask, noteRun, updateSession,
+  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, loadTask, noteRun, sessionsOf, updateSession,
 } from "../data/task/index.ts";
+import { adoptCall, loadCalls } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
+import { awaitCall, withdrawCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall } from "../build/workspace-call.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
@@ -45,11 +47,17 @@ export const SESSION_AGE_MS = 24 * 3600_000;
 export const CI_LOG_CAP = 400_000;
 const SHA = /^[0-9a-f]{40}$/;
 
-/** One model turn asked of the runner seam. `resume`: the call whose harness session the turn continues. */
+/**
+ * One model turn asked of the runner seam. `resume`: the call whose harness session the turn continues. `adopt`: the turn is the
+ * reply of that call, which the run queued before a restart and is still open or answered: it is waited for, not asked again.
+ * `queued`: told the id of the call as soon as it is queued, so a restart finds it on the run.
+ */
 export type TurnRequest = {
   db: Db; session: ItemSession; task: Task; run: TaskRun; workspace: WorkspaceRef;
-  prompt: string; resume: string | null; readOnly: boolean;
+  prompt: string; resume: string | null; readOnly: boolean; adopt?: string; queued?: (callId: string) => Promise<void>;
 };
+/** Where a run's last call is: `open` (queued, leased, or answered and unread), `read` (its reply was read), or `ended` (failed or gone). */
+export type EarlierCall = "open" | "read" | "ended";
 /** A turn's reply: the report, or null with why the reply was not one; `model`: the model the turn ran on. */
 export type TurnReply = { callId: string; report: SessionReport | null; error?: string; cost: number; model?: string };
 
@@ -82,6 +90,8 @@ export type SessionDeps = {
   mergeGate?: (db: Db, input: GateInput) => Promise<GateResult>;
   /** Keeps a gate pass on the run; `addGateRecord` when absent. */
   recordGate?: (db: Db, runId: number, record: GateRecord) => Promise<void>;
+  /** Where a run's last call is, for a try a restart cut off; read from `remote_calls` when absent. */
+  earlierCall?: (db: Db, callId: string) => Promise<EarlierCall>;
   /** The task's current state, null when its row is gone; read from `tasks` when absent. */
   taskState?: (db: Db, taskId: number) => Promise<TaskState | null>;
   inputs?: Partial<InputDeps>;
@@ -205,6 +215,8 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
 
 /** Asked of a session whose reply was not the report. */
 export const REPORT_MESSAGE = "Your last reply was not the JSON report. Do not use tools. Reply with only the JSON report object, as the instructions describe.";
+/** Asked of a session whose reply a restart lost after it was read and before the try used it. */
+export const LOST_REPLY_MESSAGE = "AutoCraft restarted and lost your last reply before it read the report. Do not use tools. Reply with only the JSON report object again, as the instructions describe.";
 /** Asked of a session that reported `pushed` with a tree that holds no change. */
 export const NO_CHANGE_MESSAGE = "You reported `pushed`, but the tree in /work/src holds no change against the commit it was seeded at. Make the change with your tools, or reply with the report that says what you found instead.";
 
@@ -287,7 +299,7 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
  * lease or push ends the try as nothing-to-do (`superseded`). An error a layer raised (InfraError) ends the run as infra.
  * Before every turn and every push the task is read again: one no longer `running` throws TaskStoppedError. Any other error
  * throws HarnessFault. A read-only session ends with its task. A harness kind (`update`) runs no model: the seed commit is the
- * change, pushed through `mergeGate`.
+ * change, pushed through `mergeGate`. A run begun before a restart goes on from its last call (cutOff).
  */
 export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule, deps: SessionDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
@@ -309,9 +321,18 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       if ("end" in p) return p.end;
       task = p.task;
     }
+    if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed: await seedOf(db, task, kind, d), mergeOf, record, now, stopIfEnded });
+    const cut = await cutOff(db, task, run, deps, w);
+    if (cut?.go) {
+      session = cut.session;
+      ws = cut.go.ws;
+      // The tree is the one the workspace was seeded at for this try, whatever the default branch did since.
+      const seed = { at: kind.seed(task).at, ref: ws.head };
+      const quiet = task.pushes && await d.quiet(db, task.item);
+      return await turns(db, { task, run, kind, session, ws, seed, prompt: "", first: cut.go.first, quiet, deps, w, gateOf, record, now, stopIfEnded });
+    }
     const seed = await seedOf(db, task, kind, d);
-    if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed, mergeOf, record, now, stopIfEnded });
-    session = await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
+    session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
     ws = await w.workspaceFor(db, session, seed);
     await noteRun(db, run.id, { workspaceId: ws.id });
@@ -334,8 +355,41 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   }
 }
 
+/** The first turn of a try a restart cut off: the reply of its open call (`adopt`), or the report asked again of a read call (`ask`). */
+type First = { adopt: string } | { ask: string };
+
+/**
+ * A run that bound a session (one it noted its workspace in, or one started since its claim) was begun by an executor that is
+ * gone: its job resumed after a restart (owner rule: deploys restart without a drain, and jobs resume, reusing the calls already
+ * leased or submitted). The try goes on in that session, which a later try's fresh session or a read-only form would otherwise
+ * leave live. Its last call (noted on the run when queued) still open: the try takes that call's reply, in the workspace as its
+ * tree is. Read, its reply lost before the try used it: the same harness session is asked for the report again. With no call, a
+ * call that ended, or the workspace lost (an open call is then withdrawn), the try starts again in that session (`go` null).
+ * Null: a run no executor began, or its session ended.
+ */
+async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: WorkspaceDeps): Promise<{ session: ItemSession; go: { ws: WorkspaceRef; first: First } | null } | null> {
+  if (task.sessionId === null) return null;
+  const session = (await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live");
+  if (!session || (run.workspaceId === null && Date.parse(session.startedAt) < Date.parse(run.claimedAt))) return null;
+  if (run.workspaceId === null || run.callId === null) return { session, go: null };
+  const call = await (deps.earlierCall ?? earlierCallOf)(db, run.callId);
+  if (call === "ended") return { session, go: null };
+  const ws = w.workspaceAsIs ? await w.workspaceAsIs(db, session, run.workspaceId) : null;
+  if (!ws) {
+    if (call === "open") await withdrawCall(db, Number(run.callId), "its workspace was lost while the job restarted, so the try starts again");
+    return { session, go: null };
+  }
+  return { session, go: { ws, first: call === "open" ? { adopt: run.callId } : { ask: run.callId } } };
+}
+
+async function earlierCallOf(db: Db, callId: string): Promise<EarlierCall> {
+  const c = (await loadCalls(db, [Number(callId)])).get(Number(callId));
+  if (!c || c.state === "failed") return "ended";
+  return c.state === "done" && c.consumedAt !== null ? "read" : "open";
+}
+
 type TurnsCtx = {
-  task: Task; run: TaskRun; kind: KindModule; session: ItemSession; ws: WorkspaceRef; seed: Seed & { ref: string }; prompt: string; quiet: boolean;
+  task: Task; run: TaskRun; kind: KindModule; session: ItemSession; ws: WorkspaceRef; seed: Seed & { ref: string }; prompt: string; quiet: boolean; first?: First;
   deps: SessionDeps; w: WorkspaceDeps; gateOf: (db: Db, i: GateInput) => Promise<GateResult>;
   record: (db: Db, runId: number, r: GateRecord) => Promise<void>; now: () => string; stopIfEnded: () => Promise<void>;
 };
@@ -343,13 +397,18 @@ type TurnsCtx = {
 async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   const { task, run, kind, session, ws } = c;
   const readOnly = !task.pushes;
-  // A pushing session continues its harness session across tasks; a fresh or read-only one starts its own.
-  let resume = readOnly ? null : session.lastCallId;
-  let prompt = c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0;
+  // A pushing session continues its harness session across tasks; a fresh or read-only one starts its own. A try a restart cut off
+  // goes on from its last call.
+  const ask = c.first && "ask" in c.first ? c.first.ask : null;
+  let adopt = c.first && "adopt" in c.first ? c.first.adopt : undefined;
+  let resume = ask ?? (readOnly ? null : session.lastCallId);
+  let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0;
+  const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
   for (;;) {
     if (n >= TRY_TURNS_MAX) return failed(`the turn limit (${TRY_TURNS_MAX}) was reached`);
     await c.stopIfEnded();
-    const r = await c.deps.turn({ db, session, task, run, workspace: ws, prompt, resume, readOnly });
+    const r = await c.deps.turn({ db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }) });
+    adopt = undefined;
     n++;
     await updateSession(db, session.id, { lastCallId: r.callId, addTurns: 1, addCost: r.cost });
     session.lastCallId = r.callId;
@@ -476,15 +535,27 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     servers: [ITEM_SERVER], keepSession: true, forLogin: login, boundSlot: !own, maxAttempts: 2,
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
   });
+  const queued = async (parent: string | null): Promise<number> => {
+    const n = await queue(parent);
+    await o.queued?.(String(n));
+    return n;
+  };
   let id: number, out: CallOutcome;
   // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts).
   const wait = { log: () => {}, maxWaitMs: TURN_QUEUE_WAIT_MS, giveBack: giveBackCheck(db, login, o.task.item.repo, tier) };
   try {
-    id = await queue(o.resume);
-    out = await awaitCall(db, id, wait);
-    if (out.state === "unclaimed" && o.resume !== null) {
-      id = await queue(null);
+    if (o.adopt !== undefined) {
+      id = Number(o.adopt);
+      // Ended between the run's read of it and now: the try is retried after the infra backoff.
+      if (!await adoptCall(db, id)) throw new InfraError("runner", `call ${id}, which the try had queued before the restart, ended before it was taken again`);
       out = await awaitCall(db, id, wait);
+    } else {
+      id = await queued(o.resume);
+      out = await awaitCall(db, id, wait);
+      if (out.state === "unclaimed" && o.resume !== null) {
+        id = await queued(null);
+        out = await awaitCall(db, id, wait);
+      }
     }
   } catch (e) {
     if (e instanceof GivenBackError) throw new InfraError("runner", `call given back: ${e.message}`, { cause: e });

@@ -40,21 +40,7 @@ function adoptEarlier(db: Db, jobId: number, startedMs: number, c: NewCall, hash
     const earlier = await q.get(q.k.selectFrom("main.remote_calls").select("id").where("job_id", "=", jobId).where("since", "<", startedMs).where("prompt_id", "=", c.promptId)
       .where("prompt_version", "=", c.promptVersion).where("bundle_hash", "=", hash).where(parentOf(c)).where((eb) => adoptableCall(eb))
       .$if(taken.length > 0, (b) => b.where(inList(db, "id", taken, "bigint", true))).orderBy("id").limit(1));
-    if (earlier) {
-      const id = Number(earlier.id);
-      adopted.add(id);
-      adoptedEarlier.add(id);
-      // Fresh again for claims: its caller is back. A queued call's wait starts again: the time it waited before the stop counts toward its wait limits, the restart's does not.
-      await q.run(q.k.updateTable("main.remote_calls").set((eb) => {
-        const w = schemaEb(eb) as any;
-        return {
-          queued_ms: w("queued_ms", "+", w.case().when(w.and([w("state", "=", "queued"), w("queued_since", "is not", null)])).then(greatest(db, [w.lit(0), w(least(db, [w.ref("seen_at"), w.val(now)]), "-", w.ref("queued_since"))])).else(w.lit(0)).end()),
-          queued_since: w.case().when(w("state", "=", "queued")).then(now).else(w.ref("queued_since")).end(), seen_at: now,
-        } as any;
-      }).where("id", "=", id));
-      dropQueueCache(db);
-      return id;
-    }
+    if (earlier && await takeEarlier(db, Number(earlier.id), now)) return Number(earlier.id);
     const refs = c.items.map((i) => [i.repo, i.number] as const), kept = [...adoptedEarlier];
     const stale = await q.all(q.k.selectFrom("main.remote_calls").select("id").where("job_id", "=", jobId).where("since", "<", startedMs).where("prompt_id", "=", c.promptId)
       .where((eb) => {
@@ -69,6 +55,38 @@ function adoptEarlier(db: Db, jobId: number, startedMs: number, c: NewCall, hash
   });
   adopting = turn.catch(() => undefined);
   return turn;
+}
+
+/**
+ * Takes an earlier run's call for the run now: it is fresh again for claims (its caller is back), and a queued call's wait starts
+ * again (the time it waited before the stop counts toward its wait limits, the restart's does not). False when the call is no
+ * longer open or answered and unread. 1 statement.
+ */
+async function takeEarlier(db: Db, id: number, now: number): Promise<boolean> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.updateTable("main.remote_calls").set((eb) => {
+    const w = schemaEb(eb) as any;
+    return {
+      queued_ms: w("queued_ms", "+", w.case().when(w.and([w("state", "=", "queued"), w("queued_since", "is not", null)])).then(greatest(db, [w.lit(0), w(least(db, [w.ref("seen_at"), w.val(now)]), "-", w.ref("queued_since"))])).else(w.lit(0)).end()),
+      queued_since: w.case().when(w("state", "=", "queued")).then(now).else(w.ref("queued_since")).end(), seen_at: now,
+    } as any;
+  }).where("id", "=", id).where((eb) => adoptableCall(eb)).returning("id"));
+  if (!r) return false;
+  adopted.add(id);
+  adoptedEarlier.add(id);
+  dropQueueCache(db);
+  return true;
+}
+
+/**
+ * A resumed run takes call `id` that its run made before the restart, by id: a task's try knows the call it waits for even when
+ * the turn it would ask again differs (a follow-up after a gate refusal). False when the call is no longer open or answered and
+ * unread; the caller asks again.
+ */
+export async function adoptCall(db: Db, id: number, now: number = Date.now()): Promise<boolean> {
+  const turn = adopting.then(() => takeEarlier(db, id, now));
+  adopting = turn.catch(() => undefined);
+  return await turn;
 }
 
 /**
