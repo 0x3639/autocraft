@@ -87,16 +87,16 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
 }
 
 /**
- * The gate of a clean merge of the default branch that the harness made (kind `update`, design 3.3): the head lease, then the push
- * with the lease. Steps 2–5 do not run: the merge adds no change of its own, and its diff is the default branch's changes, which
- * those checks would refuse for the wrong reason. A merge a session resolved (kind `conflict`) goes through `gate` with the diff
+ * The gate of a clean merge of the default branch that the harness made (kind `update`, design 3.3): the full lease (the head and
+ * the item's I4 and I8 conditions), then the push with the lease. Steps 2–5 do not run: the merge adds no change of its own, and
+ * its diff is the default branch's changes, which those checks would refuse for the wrong reason. A merge a session resolved (kind `conflict`) goes through `gate` with the diff
  * of its resolution against the merge commit.
  */
 export async function mergeGate(db: Db, input: GateInput, deps: Pick<GateDeps, "push">): Promise<GateResult> {
   let step: GateStep = "lease";
   try {
-    const moved = await headLease(db, input);
-    if (moved.length) return { pass: false, step, problems: moved };
+    const refused = await lease(db, input);
+    if (refused.length) return { pass: false, step, problems: refused };
     step = "push";
     const pushed = await deps.push(input);
     if (!pushed.ok) return { pass: false, step, problems: [problem(step, "push-refused", pushed.detail)] };

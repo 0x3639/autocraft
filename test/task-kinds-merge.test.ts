@@ -14,6 +14,7 @@ import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { runConflict } from "../src/task/kinds/conflict.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import { runUpdate, type MergeSide } from "../src/task/kinds/update.ts";
+import type { Db } from "./helpers/raw-db.ts";
 import { testDatabase } from "./test-db.ts";
 
 const item = { repo: "demo", number: 7 };
@@ -44,6 +45,14 @@ const run: TaskRun = {
   endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null,
 };
 
+/** The rows the gate's lease reads: task 1 running at `head`, and an item a maintainer approved for merge at that head. */
+async function leased(db: Db, kind: Task["kind"], head: string): Promise<void> {
+  await db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, updated_at)
+    VALUES ('demo', 7, 'pr', 'working', 'merge', 'maintainer', ?, ?, ?)`).run(run.claimedAt, head, run.claimedAt);
+  await db.prepare("INSERT INTO tasks (id, repo, number, kind, pushes, state, head_at_start, created_at) VALUES (1, 'demo', 7, ?, 1, 'running', ?, ?)")
+    .run(kind, head, run.claimedAt);
+}
+
 function gateSeams(checked: GateInput[], pushed: GateInput[], tree: TreeReader): GateDeps {
   return {
     tree: async () => tree,
@@ -61,6 +70,7 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
   try {
     const r = await repo(root);
     await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(r.clean);
+    await leased(db, "update", r.clean);
     const checked: GateInput[] = [], pushed: GateInput[] = [];
     const deps = { gate: gateSeams(checked, pushed, r.git), recordGate: async () => {}, identity: async () => who };
 
@@ -89,6 +99,7 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
   try {
     const r = await repo(root);
     await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(r.conflicting);
+    await leased(db, "conflict", r.conflicting);
     const seeds: Seed[] = [];
     const resolutions = ["<<<<<<< ours\nuno\n=======\nONE\n>>>>>>> theirs\ntwo\nthree\n", "uno\ntwo\nthree\n"];
     const workspace: WorkspaceDeps = {
