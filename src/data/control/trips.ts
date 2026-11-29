@@ -3,7 +3,7 @@ import { breakersChanged } from "./core-events.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { parseTripKey, TRIP_STAGES, tripKey, tripOf } from "../../core/push-outcome.ts";
+import { parseTripKey, TRIP_STAGES, tripOf } from "../../core/push-outcome.ts";
 import { addAudit } from "./audit.ts";
 import type { TripRow } from "./types.ts";
 
