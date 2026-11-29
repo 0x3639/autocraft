@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { auditLog } from "../src/dash/api/admin.ts";
 import { addAudit } from "../src/data/control/index.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const T = "2026-11-01T00:00:00.000Z";
 const as = (role: string) => ({
@@ -13,7 +14,7 @@ const as = (role: string) => ({
 
 test("a maintainer's audit log leaves out rows of repos they cannot see and the abuse protections", async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values([{ name: "app", visibility: "private" }, { name: "secret", visibility: "private" }]));
+  await putRepos(db, [{ name: "app", visibility: "private" }, { name: "secret", visibility: "private" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "app", added_by: "op", added_at: T, pipeline: 1 }, { name: "secret", added_by: "op", added_at: T, pipeline: 1 }]));
   await addAudit(db, [
     { login: "m", action: "merge", target: "app#1", at: T },

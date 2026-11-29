@@ -11,6 +11,7 @@ import type { Querier } from "../src/mirror.ts";
 import { saveMainHeads } from "../src/data/mirror/mainci.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const c = (name: string, state: MainCheck["state"]): MainCheck => ({ name, state, url: null });
 
@@ -102,7 +103,7 @@ test("a merge breaker only red mains tripped resumes once main passes again; one
   const t = (min: number) => new Date(Date.now() - 60 * 60_000 + min * 60_000).toISOString();
   for (const name of ["app", "lib", "old", "svc", "two"]) {
     await db.run(db.k.insertInto("tracked_repos").values({ name, added_by: "op", added_at: t(0), pipeline: 1 }));
-    await db.run(db.k.insertInto("repos").values({ name, visibility: "public", synced_at: t(0) }));
+    await putRepos(db, { name, visibility: "public", synced_at: t(0) });
   }
   for (const repo of ["app", "svc"]) await db.run(db.k.insertInto("merges").values({ repo, number: 7, head_oid: "h7", at: t(1), run_id: "r", path: "rule", outcome: "merged" }));
   // What GitHub answers for each repo's default branch (in tracked order): its head, the PR its headline names, and its gate check.

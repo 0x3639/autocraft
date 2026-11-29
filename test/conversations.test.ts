@@ -21,6 +21,7 @@ import { setEnabled } from "../src/runner/autopilot.ts";
 import type { Req } from "../src/dash/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const quiet = () => {};
@@ -29,7 +30,7 @@ const T0 = "2026-01-01T00:00:00Z";
 async function fresh(): Promise<Db> {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "conv-test-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T0, pipeline: 1 }).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   const item = async (number: number, kind: string, title: string, head_oid: string | null) =>
     await db.run(db.k.insertInto("items").values({ repo: "app", number, kind, state: "OPEN", title, body: "Body text", author: "someone", head_oid, created_at: T0, updated_at: T0, labels: "[]" }));
   await item(1, "issue", "Issue 1", null);

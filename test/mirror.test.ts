@@ -54,7 +54,7 @@ async function scratch() {
   await db.run(db.k.deleteFrom("tracked_repos"));
   await db.run(db.k.insertInto("tracked_repos").values(["a", "b"].map((name) => ({ name, added_by: "t", added_at: "x", pipeline: 1 }))));
   const seen = "2026-11-02T09:00:00Z";
-  await db.run(db.k.insertInto("repos").values(["a", "b"].map((name) => ({ name, synced_at: seen, high_water: seen, reconciled_at: seen }))));
+  await putRepos(db, ["a", "b"].map((name) => ({ name, synced_at: seen, high_water: seen, reconciled_at: seen })));
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   return { dir, db };
 }
@@ -214,6 +214,7 @@ test("search results GitHub refuses for lack of access are dropped; other errors
 import { tmpdir } from "node:os";
 import { saveChecks, type PrChecks } from "../src/review/checks.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 test("saveChecks keeps a known mergeable at the same head and replaces it at a new head", async () => {
   const db = await connectDb(join(mkdtempSync(join(tmpdir(), "mergeable-")), "t.db"));

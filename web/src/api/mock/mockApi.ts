@@ -30,7 +30,7 @@ import { nextPageFixture } from "./nextMock";
 import { batchDetailMock } from "./batchMock";
 import { createQueueMock } from "./queueMock";
 import { mainCi } from "./mainCiMock";
-import { MOCK_USERS, MOCK_REPO_OWNERS, NOW, REPOS, SEARCH_POOL, itemFor, progress, type MockRole } from "./fixtures";
+import { MOCK_USERS, mockOwnerOf, NOW, REPOS, SEARCH_POOL, itemFor, progress, type MockRole } from "./fixtures";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const nowIso = () => new Date(NOW).toISOString();
@@ -127,7 +127,7 @@ export function createMockApi(): Api {
       settings: mcpMock.meSettings,
     }),
     repos: () => wait(REPOS, 10),
-    repoOwners: () => wait(MOCK_REPO_OWNERS, 10),
+    repoOwners: () => wait(Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), 10),
     authorStats: (login) => wait(authorStatsFor(login)),
     item: (repo, number) => {
       const it = itemFor(repo, number);

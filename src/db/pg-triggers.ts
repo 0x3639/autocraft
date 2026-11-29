@@ -280,6 +280,8 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "recheck refused CI runs", table: "ci_run_approvals", run: () => runsRecheckPg(client) });
     await m.step({ label: "review again the unsure reviews of the old rules", table: "opus_review_history", run: () => unsureRereviewPg(client) });
     await m.step({ label: "explicit repo owners", table: "repos", run: () => ownersExplicitPg(client) });
+    // A table made before owners were explicit keeps the column's old default; an insert must name the owner.
+    await m.step({ label: "repos owner: no default", table: "repos", sql: ["ALTER TABLE repos ALTER COLUMN owner DROP DEFAULT"] });
     await copyStatePg(client, m);
     await m.ddl(schema.filter(builtAfterCopy).join("\n"), "after the copy");
     await m.step({ label: "stamp", run: async () => void (await client.query(`INSERT INTO settings (key, value) VALUES ('schema_stamp', $1), ('schema_generation', $2)

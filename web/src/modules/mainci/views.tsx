@@ -16,9 +16,10 @@ import { safeHref } from "../../ui/safeHref";
 const STATES: MainCiState[] = ["red", "optional", "running", "none", "green"];
 const rank = (s: MainCiState) => STATES.indexOf(s);
 const sha7 = (s: string) => s.slice(0, 7);
-const gh = (repo: string, tail: string) => `https://github.com/${ownerOfRepo(repo)}/${encodeURIComponent(repo)}/${tail}`;
+/** A page of the repo on GitHub, or null when its owner is not known. */
+const gh = (repo: string, tail: string): string | null => { const o = ownerOfRepo(repo); return o === null ? null : `https://github.com/${o}/${encodeURIComponent(repo)}/${tail}`; };
 
-const Out = ({ url, label }: { url: string; label: string }) => (
+const Out = ({ url, label }: { url: string | null; label: string }) => url === null ? <span className="size-5 shrink-0" /> : (
   <a href={safeHref(url)} target="_blank" rel="noopener noreferrer" title={label} aria-label={label} className="relative z-10 inline-flex size-5 shrink-0 items-center justify-center text-ink/55 hover:text-accent-ink">
     <ArrowSquareOutIcon className="size-4" />
   </a>

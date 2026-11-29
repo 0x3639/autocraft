@@ -5,6 +5,7 @@ import { cancel } from "../src/dash/api/pipeline.ts";
 import { actOnFinding, continueScan, startScan } from "../src/dash/api/security.ts";
 import type { Req } from "../src/dash/types.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 // A maintainer who writes to `alpha` (and no other repo).
 const as = (login: string, role: "viewer" | "maintainer" | "operator", json: unknown = {}, params: Record<string, string> = {}): Req => ({
@@ -16,7 +17,7 @@ test("a maintainer with write runs their repo's switch, findings and jobs; other
   const db = await connectDb(":memory:");
   for (const name of ["alpha", "beta"]) {
     await db.run(db.k.insertInto("tracked_repos").values({ name }));
-    await db.run(db.k.insertInto("repos").values({ name, visibility: "public" }));
+    await putRepos(db, { name, visibility: "public" });
   }
   const at = "2026-11-05T00:00:00Z";
   await db.run(db.k.insertInto("security_findings").values({

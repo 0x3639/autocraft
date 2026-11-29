@@ -1,7 +1,9 @@
 // Once, at the release where a repo's owner is never assumed (src/owners.ts): a database that tracks or knows a repo gets the
 // setting `home_owner` (the AUTOCRAFT_HOME_OWNER environment variable when set, else LEGACY_HOME, the home org until now), and
 // every tracked repo without a `repos` row gets one under LEGACY_HOME, the owner it was read and written under until now. The
-// tracked-repo seed of a new database (src/schema.sql) counts: its repos are LEGACY_HOME's. One `owners-explicit` audit row
+// tracked-repo seed of a new database (src/schema.sql) counts: its repos are LEGACY_HOME's. A row of a table made before the owner
+// column existed gets LEGACY_HOME too. The column has no default: Postgres drops the old one (migratePg); an older SQLite
+// table keeps it, unused, since every insert names the owner. One `owners-explicit` audit row
 // lists the rows. A database that holds no repo only gets the marker: its instance sets the home owner itself
 // (`repos home-owner`, or the environment variable).
 // Runs on SQLite with backfill() (src/db.ts) and on Postgres inside migratePg's transaction (src/db/pg-triggers.ts); the
@@ -21,6 +23,8 @@ const LEGACY_HOME = "storytold";
 const IN_USE = (m: string) => `SELECT 1 FROM ${m}repos UNION ALL SELECT 1 FROM ${m}tracked_repos LIMIT 1`;
 const DONE = (m: string) => `SELECT 1 FROM ${m}settings WHERE key = '${OWNERS_EXPLICIT_DONE}'`;
 const HOME = (m: string) => `SELECT value FROM ${m}settings WHERE key = '${HOME_OWNER_KEY}'`;
+/** Rows of a table that had no owner column: until it existed every repo was LEGACY_HOME's. */
+const UNOWNED = (m: string) => `UPDATE ${m}repos SET owner = '${LEGACY_HOME}' WHERE owner IS NULL OR owner = ''`;
 const ROWLESS = (m: string) => `SELECT t.name FROM ${m}tracked_repos t WHERE NOT EXISTS (SELECT 1 FROM ${m}repos r WHERE r.name = t.name)`;
 const details = (home: string, rows: string[]): string => JSON.stringify({ home, rows, owner: LEGACY_HOME, why: "repo owners are explicit: the home owner is a setting, and every tracked repo has a repos row naming its owner" });
 
@@ -37,6 +41,7 @@ export function ownersExplicitSqlite(db: DatabaseSync): void {
     const stored = db.prepare(HOME("main.")).get() as { value: string } | undefined;
     const home = homeOf(stored?.value);
     const rows = (db.prepare(ROWLESS("main.")).all() as { name: string }[]).map((r) => r.name);
+    db.exec(UNOWNED("main."));
     db.prepare("INSERT INTO main.settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING").run(HOME_OWNER_KEY, home);
     for (const name of rows) db.prepare("INSERT INTO main.repos (name, owner) VALUES (?, ?) ON CONFLICT (name) DO NOTHING").run(name, LEGACY_HOME);
     db.prepare("INSERT INTO main.audit (at, login, action, target, details) VALUES (?, ?, 'owners-explicit', ?, ?)").run(new Date().toISOString(), MIGRATION_LOGIN, home, details(home, rows));
@@ -49,6 +54,7 @@ export async function ownersExplicitPg(client: PgClient): Promise<void> {
   if ((await client.query(IN_USE(""))).rows.length) {
     const home = homeOf((await client.query(HOME(""))).rows[0]?.value as string | undefined);
     const rows = ((await client.query(ROWLESS(""))).rows as { name: string }[]).map((r) => r.name);
+    await client.query(UNOWNED(""));
     await client.query("INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING", [HOME_OWNER_KEY, home]);
     for (const name of rows) await client.query("INSERT INTO repos (name, owner) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING", [name, LEGACY_HOME]);
     await client.query("INSERT INTO audit (at, login, action, target, details) VALUES ($1, $2, 'owners-explicit', $3, $4)", [new Date().toISOString(), MIGRATION_LOGIN, home, details(home, rows)]);

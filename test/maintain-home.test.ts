@@ -7,6 +7,7 @@ import { addEvent, insertWorkflow } from "../src/workflow/store.ts";
 import { recordMessage } from "../src/data/chat/index.ts";
 import { RULE_STARTER } from "../src/workflow/types.ts";
 import { tripStage } from "../src/data/control/index.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const T = "2026-11-01T00:00:00.000Z";
 const as = (role: string, writable: string[]) => ({
@@ -19,7 +20,7 @@ const item = (db: Awaited<ReturnType<typeof connectDb>>, repo: string, number: n
 
 test("mine holds the items the reader started, approved, answered or wrote about, not authored or rule-started ones; done items drop after 7 days", async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T, pipeline: 1 }));
   const now = new Date().toISOString();
   const old = new Date(Date.now() - 20 * 86_400_000).toISOString();
@@ -53,7 +54,7 @@ test("mine holds the items the reader started, approved, answered or wrote about
 
 test("an item stopped at a blocker shows its recommendation and needs an answer in every list and count; viewers read none of a quiet pull request", async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T, pipeline: 1 }));
   for (const number of [1, 2]) {
     await db.run(db.k.insertInto("main.items").values({ repo: "app", number, kind: "pr", state: "OPEN", title: "Fix", body: "", head_oid: "h", author: "a", created_at: T, updated_at: T }));
@@ -79,7 +80,7 @@ test("an item stopped at a blocker shows its recommendation and needs an answer 
 
 test("a close that was not made is a problem for those who act on the repo, until someone takes the item up again", async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T, pipeline: 1 }));
   for (const number of [1, 2]) await db.run(db.k.insertInto("items").values({ repo: "app", number, kind: "issue", state: "OPEN", title: `t${number}`, created_at: T }));
   const wf = { repo: "app", kind: "issue" as const, entry: "review" as const, startedBy: "m2", startedAt: T, startedVia: "github" as const };
@@ -98,7 +99,7 @@ test("a close that was not made is a problem for those who act on the repo, unti
 
 test("a breaker's Needs attention row opens the item its evidence names and offers Resume only to those who may resume it", async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values({ name: "app", visibility: "public" }));
+  await putRepos(db, { name: "app", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: T, pipeline: 1 }));
   await tripStage(db, [{ key: "merge:app", reason: "the post-merge review of app#9 found 1 defect", evidence: ["app#9"], at: T }]);
   const rowOf = async (writable: string[]) => (await home(db, as("maintainer", writable))).attention.find((p) => p.kind === "stopped")!;

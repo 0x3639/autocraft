@@ -32,6 +32,7 @@ import { pool } from "../src/classify/run.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { excluded, like } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 /** A started item: the workflow row a maintainer's start command writes. */
 const startedItem = async (db: Db, by: string, repo: string, number: number): Promise<void> => {
@@ -50,7 +51,7 @@ const dir = mkdtempSync(join(SCRATCH, "remote-picks-"));
 describe("picks and Manual only", async () => {
   const db = await connectDb(join(dir, "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values({ name: "photocraft", visibility: "public" }).onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
+  await putRepos(db, { name: "photocraft", visibility: "public" });
   const callers: Record<string, Caller> = {};
   for (const [login, role] of [["alice", "maintainer"], ["bob", "maintainer"], ["olga", "operator"], ["eve", "viewer"]] as const) {
     await db.run(db.k.insertInto("access").values({ login, role }));

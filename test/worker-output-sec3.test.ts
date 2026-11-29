@@ -62,7 +62,7 @@ test("a formatter diff folds in only when every file it writes is the patched fi
 
 test("a security fix waits, with a warning, until a confidential environment has reported; that environment takes no PR code", async () => {
   const db = await connectDb(":memory:");
-  await db.prepare("INSERT INTO repos (name, visibility) VALUES ('app', 'public')").run();
+  await db.prepare("INSERT INTO repos (name, owner, visibility) VALUES ('app', 'storytold', 'public')").run();
   await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }));
   const caps = { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["rust-stable"] };
   for (const id of ["plain", "vault"]) {

@@ -16,7 +16,7 @@ const sha = (c: string) => c.repeat(40);
 
 test("a signing worker takes no PR-code task, a PR build needs a base commit, and the fetch step ignores the PR's toolchain and cargo config", async () => {
   const db = await connectDb(":memory:");
-  await db.prepare("INSERT INTO repos (name, visibility) VALUES ('app', 'public')").run();
+  await db.prepare("INSERT INTO repos (name, owner, visibility) VALUES ('app', 'storytold', 'public')").run();
   await db.prepare("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)").run();
   await setFeature(db, "pr-builds", true, "op", "app");
   const caps = { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["rust-stable"] };

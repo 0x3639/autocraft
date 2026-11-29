@@ -14,12 +14,13 @@ import { slugOf, UnknownOwnerError } from "../src/owners.ts";
 import { trackRepo, trackedNames } from "../src/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-filing-"));
 const db = await connectDb(join(dir, "d.db"));
 after(async () => { await db.close(); rmSync(dir, { recursive: true, force: true }); });
-await db.run(db.k.insertInto("repos").values({ name: "lumen", visibility: "public" }));
+await putRepos(db, { name: "lumen", visibility: "public" });
 await db.run(db.k.insertInto("tracked_repos").values({ name: "lumen" }).onConflict((oc) => oc.doNothing()));
 await setGithubIdentity(db, "test", "app");
 

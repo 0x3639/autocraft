@@ -18,6 +18,7 @@ import { MCP_TOKENS_PER_LOGIN } from "../src/dash/mcp/tokens.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "mcp-test-"));
@@ -42,8 +43,7 @@ before(async () => {
   await ins("photocraft", 9, "pr", "OPEN", "Fix-up being pushed", "t", "tess", now, now, "h9");
   await ins("photocraft", 10, "issue", "OPEN", "Add a sepia filter", "please", "ann", now, now, null);
   await db.run(db.k.insertInto("tracked_repos").values({ name: "secretcraft", added_by: "test", added_at: "2026-01-01T00:00:00Z" }).onConflict((oc) => oc.doNothing()));
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", visibility: "public" }, { name: "filmcraft", visibility: "public" }, { name: "secretcraft", visibility: "private" }])
-    .onConflict((oc) => oc.column("name").doUpdateSet(excluded(["visibility"]))));
+  await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "filmcraft", visibility: "public" }, { name: "secretcraft", visibility: "private" }]);
   // Two take-fix PRs the planner holds for a fix-up; #9 has a push of ours under way, so it is not waiting for a person.
   const plan = (number: number, head: string, note: string | null) =>
     db.run(db.k.insertInto("item_plans").values({ repo: "photocraft", number, kind: "pr", head, state: "needs-fixup", actions: "[]", reasons: "[]", note, view: JSON.stringify({ fixup: "hold" }), planned_at: now }));

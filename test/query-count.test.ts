@@ -430,7 +430,7 @@ const seedRepos = ({ db }: World, n: number): Promise<string[]> => db.write(asyn
   const names = numbers(n).map((i) => `r${i}`);
   for (const r of names) {
     await db.prepare("INSERT INTO tracked_repos (name, pipeline) VALUES (?, 1)").run(r);
-    await db.prepare("INSERT INTO repos (name, visibility) VALUES (?, 'private')").run(r);
+    await db.prepare("INSERT INTO repos (name, owner, visibility) VALUES (?, 'storytold', 'private')").run(r);
     await db.prepare("INSERT INTO repo_step_approvals (repo, step, by, at) VALUES (?, 'mainfix', 'op', ?)").run(r, iso(1));
     await db.prepare("INSERT INTO settings (key, value) VALUES (?, 'on')").run(`build_feature:implement:${r}`);
     await db.prepare("INSERT INTO items (repo, number, kind, state, title, author, created_at, updated_at) VALUES (?, 1, 'pr', 'OPEN', 't', 'dev', ?, ?)").run(r, iso(9), iso(9));

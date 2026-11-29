@@ -2367,7 +2367,7 @@ export interface ReporterTokens {
 
 export interface Repos {
   name: string;
-  owner: Generated<string>;
+  owner: string;
   visibility: string | null;
   default_branch: string | null;
   open_prs: number | null;

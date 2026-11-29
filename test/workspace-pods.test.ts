@@ -22,7 +22,7 @@ mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "workspace-pods-"));
 process.env.AUTOCRAFT_FIXUP_DIR = join(dir, "fixups");
 const db = await connectDb(join(dir, "ws.db"));
-await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1); INSERT INTO repos (name, visibility) VALUES ('open-app', 'public')");
+await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1); INSERT INTO repos (name, owner, visibility) VALUES ('open-app', 'storytold', 'public')");
 after(async () => {
   await db.close();
   rmSync(dir, { recursive: true, force: true });

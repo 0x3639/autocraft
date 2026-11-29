@@ -14,6 +14,7 @@ import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const NOTE = "OVERRIDE-NOTE-m4x";
 mkdirSync(SCRATCH, { recursive: true });
@@ -40,7 +41,7 @@ before(async () => {
   await prs("newbie", 1, 3);
   // Each login's history is bound to the account the lookup below gives it.
   for (const l of ["veteran", "steady", "newbie"]) await db.prepare("INSERT INTO author_ids (login, id) VALUES (?, ?)").run(l, 5000 + l.length);
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", visibility: "public", open_prs: 2, open_issues: 0 }, { name: "not-yet", visibility: "public", open_prs: 5, open_issues: 7 }]));
+  await putRepos(db, [{ name: "photocraft", visibility: "public", open_prs: 2, open_issues: 0 }, { name: "not-yet", visibility: "public", open_prs: 5, open_issues: 7 }]);
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);

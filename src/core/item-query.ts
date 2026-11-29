@@ -80,13 +80,13 @@ export const QUERY_MAX = 4000;
  * The `items:` term of these items (`repo` may carry its owner, `owner/repo`): at most MAX_ITEMS of them and no longer than a
  * query can be. An owner that is the repo's own (`ownerOf`) is left out, so the term stays short.
  */
-export function itemsTerm(items: readonly { repo: string; number: number }[], ownerOf?: (repo: string) => string): string {
+export function itemsTerm(items: readonly { repo: string; number: number }[], ownerOf?: (repo: string) => string | null): string {
   const out: string[] = [];
   let length = "items:".length;
   for (const i of items.slice(0, MAX_ITEMS)) {
     const slash = i.repo.lastIndexOf("/");
     const name = i.repo.slice(slash + 1);
-    const own = slash > 0 && ownerOf && ownerOf(name).toLowerCase() === i.repo.slice(0, slash).toLowerCase();
+    const own = slash > 0 && ownerOf && ownerOf(name)?.toLowerCase() === i.repo.slice(0, slash).toLowerCase();
     const v = `${own ? name : i.repo}/${i.number}`;
     if (length + v.length + 1 > QUERY_MAX) break;
     out.push(v);

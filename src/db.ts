@@ -72,7 +72,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["user_token_revocations", "kind", "TEXT NOT NULL DEFAULT 'grant'"],
   ["user_token_revocations", "aad", "TEXT"],
   ["user_token_revocations", "attempts", "INTEGER NOT NULL DEFAULT 0"],
-  ["repos", "owner", "TEXT NOT NULL DEFAULT 'storytold'"],
+  // Nullable only where it is added to a table of before owners: the owners-explicit migration fills it (src/db/owners-explicit.ts).
+  ["repos", "owner", "TEXT"],
   ["security_calls", "agent_run_id", "INTEGER"],
   ["security_calls", "resumed", "INTEGER NOT NULL DEFAULT 0"],
   ["security_findings", "fix_patch", "TEXT"],

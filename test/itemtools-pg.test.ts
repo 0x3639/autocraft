@@ -15,7 +15,7 @@ import { needsPg, testDatabase } from "./test-db.ts";
 const vec = (...x: number[]) => new Uint8Array(new Float32Array(x).buffer);
 
 async function fill(db: Db): Promise<void> {
-  for (const [name, vis] of [["photocraft", "public"], ["secretcraft", "internal"]]) await db.prepare("INSERT INTO repos (name, visibility) VALUES (?,?)").run(name, vis);
+  for (const [name, vis] of [["photocraft", "public"], ["secretcraft", "internal"]]) await db.prepare("INSERT INTO repos (name, owner, visibility) VALUES (?, 'storytold', ?)").run(name, vis);
   const item = db.prepare("INSERT INTO items (repo, number, kind, state, title, body, author, labels, is_draft, comments_count, additions) VALUES (?,?,?,?,?,?,?,?,?,?,?)");
   await item.run("photocraft", 7, "pr", "OPEN", "Fix kerning", "Adjusts glyph spacing with ligatures", "alice", '["bugfix"]', 1, 2, 30);
   await item.run("photocraft", 8, "issue", "OPEN", "Spacing is off", "Letters touch", "bob", "[]", 0, 0, null);

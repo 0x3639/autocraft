@@ -25,7 +25,7 @@ mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "build-pods-"));
 process.env.AUTOCRAFT_ARTIFACT_DIR = join(dir, "artifacts");
 const db = await connectDb(join(dir, "pods.db"));
-await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1); INSERT INTO repos (name, visibility) VALUES ('open-app', 'public')");
+await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1); INSERT INTO repos (name, owner, visibility) VALUES ('open-app', 'storytold', 'public')");
 after(async () => {
   await db.close();
   rmSync(dir, { recursive: true, force: true });
@@ -498,7 +498,7 @@ test("a workspace is refused on a warm writer environment", async () => {
 
 test("a finished warm build blocks a new one only when it was queued under the current producer revision", async () => {
   const d = await connectDb(":memory:");
-  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1); INSERT INTO repos (name, visibility) VALUES ('app', 'public')");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1); INSERT INTO repos (name, owner, visibility) VALUES ('app', 'storytold', 'public')");
   const at = "2026-01-01T00:00:00Z";
   await d.run(d.k.insertInto("main_ci").values({
     repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at,
@@ -519,7 +519,7 @@ test("a finished warm build blocks a new one only when it was queued under the c
 
 test("a failed warm build is retried under a new AutoCraft version, once per version", async () => {
   const d = await connectDb(":memory:");
-  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1); INSERT INTO repos (name, visibility) VALUES ('app', 'public')");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1); INSERT INTO repos (name, owner, visibility) VALUES ('app', 'storytold', 'public')");
   const at = "2026-01-01T00:00:00Z";
   await d.run(d.k.insertInto("main_ci").values({
     repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at,
@@ -546,7 +546,7 @@ test("a failed warm build is retried under a new AutoCraft version, once per ver
 
 test("a warm writer takes only warm builds, at the newest default-branch head; no other environment takes them", async () => {
   const d = await connectDb(":memory:");
-  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1); INSERT INTO repos (name, visibility) VALUES ('app', 'public')");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1); INSERT INTO repos (name, owner, visibility) VALUES ('app', 'storytold', 'public')");
   const pods = parseSettings({ toolchainImages: { "rust-stable": "rust-stable:test" } });
   await createEnv(d, { id: "pods", label: "Pods", kind: "kubernetes", slots: 4, settings: pods }, "op");
   await createEnv(d, { id: "warm", label: "Warm", kind: "kubernetes", slots: 4, settings: WARM }, "op");

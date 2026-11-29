@@ -20,6 +20,7 @@ import { parse, parseComment } from "../src/workflow/parse.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 process.env.AUTOCRAFT_ARTIFACT_DIR = join(SCRATCH, "artifacts");
 
@@ -196,7 +197,7 @@ async function setup(o: { lock?: boolean; on?: boolean } = {}): Promise<Setup> {
   await w.db.run(w.db.k.updateTable("main.tracked_repos").set({ workflow: "new" }).where("name", "=", "app"));
   await w.db.run(w.db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
   await w.db.run(w.db.k.insertInto("tracked_repos").values({ name: "libs", added_by: OPERATOR, added_at: "2026-01-01T00:00:00Z" }));
-  await w.db.run(w.db.k.insertInto("repos").values({ name: "libs", visibility: "public", default_branch: "main" }));
+  await putRepos(w.db, { name: "libs", visibility: "public", default_branch: "main" });
   await w.db.run(w.db.k.insertInto("items").values({ repo: "libs", number: 12, kind: "pr", state: "OPEN", title: "lib change", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" }));
 
   const s: Setup = {

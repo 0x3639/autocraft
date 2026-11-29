@@ -5,6 +5,7 @@ import { activity } from "../src/dash/api/activity.ts";
 import type { Req } from "../src/dash/types.ts";
 import type { ActivityPage } from "../web/src/api/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const as = (role: "viewer" | "operator", query: Record<string, string> = {}): Req => ({
   method: "GET", path: "", params: {}, query: new URLSearchParams(query), form: new URLSearchParams(), csrf: "", nonce: "",
@@ -14,7 +15,7 @@ const get = async (db: Db, role: "viewer" | "operator", q: Record<string, string
 
 test("the stream merges the sources of every item newest first, pages by cursor and hides what the viewer may not see", async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values([{ name: "photocraft", visibility: "public" }, { name: "secret", visibility: "private" }]));
+  await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "secret", visibility: "private" }]);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
   for (const [repo, n] of [["photocraft", 1], ["photocraft", 2], ["secret", 3]] as const)
     await db.run(db.k.insertInto("items").values({ repo, number: n, kind: "pr", state: "OPEN", title: `Item ${n}`, author: "dev", created_at: "2026-01-01T00:00:00Z" }));

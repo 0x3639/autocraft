@@ -14,6 +14,7 @@ import { G } from "./guarded.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { saveSyncState, loadSyncState } from "../src/data/mirror/index.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 test("a tracked repo of another owner is written to under its own owner; storytold repos are unchanged", async () => {
   resetOwners();
@@ -50,7 +51,7 @@ async function syncDb() {
   await db.run(db.k.deleteFrom("tracked_repos"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "designcraft", added_by: "t", added_at: "x", pipeline: 1 }));
   const marks = { synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" };
-  await db.run(db.k.insertInto("repos").values({ name: "designcraft", owner: "storytold", ...marks }).onConflict((oc) => oc.column("name").doUpdateSet(marks)));
+  await putRepos(db, { name: "designcraft", owner: "storytold", ...marks });
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   return db;
 }

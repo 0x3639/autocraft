@@ -5,7 +5,8 @@
 // same as on the dashboard: viewers read; operators and maintainers with a command token also
 // send commands, which the act rule (write access on the repo) checks as on GitHub.
 import { COMMAND_TEXT_MAX } from "../../workflow/types.ts";
-import { githubItemUrl, itemPath } from "../../../web/src/lib/links.ts";
+import { itemPath } from "../../../web/src/lib/links.ts";
+import { knownOwner } from "../../owners.ts";
 import { frame } from "../../itemtools/server/tools.ts";
 import * as modelQueue from "../api/model-queue.ts";
 import * as userSettings from "../api/user-settings.ts";
@@ -563,7 +564,7 @@ async function listFixups(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
   const rows = held.slice(0, limit).map((h) => ({
     item: `${h.repo}#${h.number}`, title: h.title, author: h.author, head: h.head.slice(0, 12),
-    github: githubItemUrl(h.repo, h.number, "pr"), link: link(env, itemPath(h.repo, h.number)),
+    github: knownOwner(h.repo) === null ? null : `https://github.com/${knownOwner(h.repo)!}/${h.repo}/pull/${h.number}`, link: link(env, itemPath(h.repo, h.number)),
     // Job errors and the review's text are for operators and maintainers; a viewer gets the state only.
     stopped: h.latestFixup ? `${h.latestFixup.state}${internals && h.latestFixup.reason ? `: ${h.latestFixup.reason}` : ""}` : (internals ? h.note ?? "held" : "held"),
     review: internals ? h.reason : null, fixes: internals ? list(h.fixes) : [],
