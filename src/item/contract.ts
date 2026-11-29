@@ -119,8 +119,10 @@ export const refs = {
 
 type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: string; detail: D };
 export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number }>;
-export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: "offline" | "busy" | "not-opted-in" | "manual-only" }>;
-export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string }>;
+/** Why a runner wait waits: busy means every slot of a ready runner is in use. */
+export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "not-opted-in" | "manual-only";
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy }>;
+export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
@@ -322,14 +324,14 @@ export type RunnerFacts = {
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
   offlineSince?: string;
-  why?: "offline" | "busy" | "not-opted-in" | "manual-only";
+  why?: RunnerWhy;
 };
 
 /**
  * Whether a pod of each pool can start now (`podsOf`, src/item/facts.ts); a pod wait until one can. `misconfigured`: why no
  * workspace can start whatever the capacity (not exactly one session environment), an infra wait on layer workspace.
  */
-export type PodFacts = { workspace: boolean; build: boolean; misconfigured?: string };
+export type PodFacts = { workspace: boolean; build: boolean; misconfigured?: string; unhealthy?: string };
 
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
 export type Pause =

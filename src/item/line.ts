@@ -112,8 +112,12 @@ function waitText(wait: Wait): string {
       const subject = wait.ref.startsWith("queue:")
         ? t("Waiting for the merge queue to place it in a batch; ends when a batch takes it or it merges directly.")
         : d.batch !== undefined
-          ? t("Waiting for CI on batch {batch} ({running} of {total} checks running); ends when the checks settle.", { batch: d.batch, running: d.running, total: d.total })
-          : t("Waiting for CI on {head} ({running} of {total} checks running); ends when the checks settle or the head changes.", { head: short(d.head), running: d.running, total: d.total });
+          ? d.total === 0
+            ? t("Waiting for CI on batch {batch} to report; ends when the checks settle.", { batch: d.batch })
+            : t("Waiting for CI on batch {batch} ({running} of {total} checks running); ends when the checks settle.", { batch: d.batch, running: d.running, total: d.total })
+          : d.total === 0
+            ? t("Waiting for CI on {head} to report; ends when the checks settle or the head changes.", { head: short(d.head) })
+            : t("Waiting for CI on {head} ({running} of {total} checks running); ends when the checks settle or the head changes.", { head: short(d.head), running: d.running, total: d.total });
       return d.reruns ? `${subject} ${t("Rerun {n}.", { n: d.reruns })}` : subject;
     }
     case "runner": {
@@ -122,6 +126,9 @@ function waitText(wait: Wait): string {
       const ends = t("ends when a runner claims the {task} task.", { task: d.task });
       if (d.why === "offline" && login)
         return t("Waiting for {login}'s Task Runner (offline{since}); {ends}", { login, since: d.offlineSince ? t(" since {at}", { at: when(d.offlineSince) }) : "", ends });
+      if (d.why === "quota-held" && login) return t("Waiting for {login}'s Task Runner (holding back for its usage reserve); {ends}", { login, ends });
+      if (d.why === "login-refresh" && login) return t("Waiting for {login}'s Task Runner (waiting for its login to refresh); {ends}", { login, ends });
+      if (d.why === "not-ready" && login) return t("Waiting for {login}'s Task Runner (not ready to take work); {ends}", { login, ends });
       if (d.why === "busy" && login) return t("Waiting for {login}'s Task Runner (all slots busy); {ends}", { login, ends });
       if (d.why === "manual-only" && login) return t("Waiting for {login}'s Task Runner (set to manual only); it ends when they allow this task or another runner claims it.", { login });
       if (d.why === "not-opted-in" || !login) {
@@ -134,6 +141,8 @@ function waitText(wait: Wait): string {
     }
     case "pod": {
       const repo = refTail(wait.ref);
+      if (wait.detail.unhealthy)
+        return t("Waiting for the workspace environment {env}, whose health check fails; ends when it passes.", { env: wait.detail.unhealthy });
       return t("Waiting for a {pool} pod for {repo}; ends when the pod is ready.", { pool: wait.detail.pool, repo });
     }
     case "github": {
