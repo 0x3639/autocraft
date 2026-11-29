@@ -1,0 +1,191 @@
+// The fix and ci-fix kinds on the item session (design 3.3, 3.4): a pushed report that passes the gate ends pushed with the
+// kind's scope sentence and data; a nothing-to-do while the trigger still holds counts as a try in the reducer, so the second
+// asks failed-twice instead of the same task starting forever (a ci-fix "not the PR's" ends so too).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { itemId, type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
+import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
+import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
+import { ciFixKind } from "../src/task/kinds/ci-fix.ts";
+import { fixKind } from "../src/task/kinds/fix.ts";
+import { runTask, type SessionDeps } from "../src/task/session.ts";
+import { testDatabase } from "./test-db.ts";
+
+const item = { repo: "org/app", number: 7 };
+const HEAD = "1".repeat(40), PUSHED = "2".repeat(40);
+const T0 = "2026-11-29T10:00:00.000Z";
+const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
+const PARTS: Part[] = [
+  { n: 1, title: "Rename the helper", source: "review", blocking: false, state: "listed" },
+  { n: 2, title: "Bounds check on empty rows", detail: "decode_rows indexes row 0 of an empty image", source: "review", blocking: true, file: "src/png.rs", line: 3, state: "planned" },
+];
+
+/** The reducer over an in-memory item: next() starts `kind` with `trigger` at HEAD for as long as the test says the trigger holds. */
+function world(kind: Task["kind"], trigger: TaskTrigger) {
+  const row: ItemRow = {
+    item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: null, acceptedHead: HEAD, weight: 5,
+    parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null,
+    wait: null, parked: null, prNumber: null, redMain: null, version: 0, updatedAt: T0,
+  };
+  const s = { row, tasks: new Map<number, Task>(), runs: new Map<number, TaskRun>(), lines: [] as string[], asked: [] as Question[] };
+  let ids = 0;
+  const live = () => [...s.tasks.values()].filter((t) => t.state === "queued" || t.state === "running");
+  const add = (spec: TaskSpec, createdAt: string): Task => {
+    const t: Task = { ...spec, id: ++ids, state: "queued", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt, endedAt: null };
+    s.tasks.set(t.id, t);
+    return t;
+  };
+  const spec = (): TaskSpec => ({ item, kind, scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: HEAD });
+  const next = (f: Facts): Next => {
+    const q = live().find((t) => t.kind === kind);
+    if (q?.state === "running") return { type: "done", state: "working", why: "runs" };
+    return { type: "start-task", task: { ...spec(), ...(q && { taskId: q.id }) }, hold: { kind: "runner", ref: "login:mira", since: f.now, detail: { task: kind } }, why: "the trigger holds" };
+  };
+  const deps: Partial<ReduceDeps> = {
+    lockItemRow: async () => structuredClone(s.row),
+    writeItemRow: async (_db, r, version) => {
+      if (s.row.version !== version) return false;
+      s.row = structuredClone({ ...r, version: version + 1 });
+      return true;
+    },
+    eventApplied: async () => false,
+    insertEventLine: async (_db, line) => s.lines.push(line.line),
+    insertTask: async (_db, sp, createdAt) => structuredClone(add(sp, createdAt)),
+    loadTask: async (_db, id) => structuredClone(s.tasks.get(id) ?? null),
+    loadRun: async (_db, id) => structuredClone(s.runs.get(id) ?? null),
+    moveTask: async (_db, id, from, patch) => {
+      const t = s.tasks.get(id);
+      if (!t || !from.includes(t.state)) return false;
+      const { at: when, ...rest } = patch;
+      Object.assign(t, rest, patch.state === "done" ? { endedAt: when } : {});
+      return true;
+    },
+    loadFacts: async (_db, _item, now) => {
+      const counted = [...s.tasks.values()].filter((t) => t.kind === kind && t.headAtStart === HEAD && t.state === "done" && (t.outcome === "failed" || t.outcome === "nothing-to-do"));
+      const pushing = live().find((t) => t.pushes);
+      return {
+        kind: "pr", item, row: structuredClone(s.row), now, question: null,
+        live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: [] },
+        tries: { [kind]: { head: HEAD, since: null, work: counted.length, infra: 0 } }, runner: {}, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
+        github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        redMain: null,
+        merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null },
+      } as unknown as Facts;
+    },
+    next,
+    ask: async (_db, it, a, when) => {
+      const q = { id: s.asked.length + 1, item: it, kind: a.kind, text: a.text, recommendation: a.recommendation, options: [], cause: a.cause, taskId: null, askedAt: when, inbox: [], state: "open" } as Question;
+      s.asked.push(q);
+      return q;
+    },
+    withdraw: async () => {},
+    enqueue: async (_db, effects) => effects.map(() => 0),
+    followUpEffects: async () => [],
+    postMergeReviewDue: async () => false,
+    onMainCi: async () => {},
+    emit: async () => {},
+  };
+  return { s, deps, add, spec };
+}
+
+/** The session seams: each turn takes the next report; the gate passes and records what it was given. */
+function sessionDeps(replies: SessionReport[], prompts: string[], gates: GateInput[]): SessionDeps {
+  let call = 0;
+  return {
+    async turn(o) { prompts.push(o.prompt); return { callId: String(++call), report: replies.shift()!, cost: 0 }; },
+    workspace: {
+      workspaceFor: async (_db, s, seed) => ({ id: String(s.id), repo: s.item.repo, head: seed.ref! }),
+      placeInputs: async () => {},
+      readChange: async () => ({ commit: PUSHED, diff: [{ path: "src/png.rs", status: "modified", patch: "diff --git a/src/png.rs b/src/png.rs\n" }] }),
+      releaseWorkspace: async () => {},
+    },
+    gate: async (_db, input) => (gates.push(input), { pass: true, head: PUSHED, steps: [] }),
+    recordGate: async () => {},
+    inputs: {
+      item: async () => ({ title: "Decode 16-bit PNGs", body: "", comments: [] }),
+      parts: async () => structuredClone(PARTS),
+      question: async () => null,
+      prDiff: async () => "diff --git a/src/png.rs b/src/png.rs\n",
+      ciLogs: async () => [{ check: "gate / test", text: "thread 'decode_empty' panicked at src/png.rs:3" }],
+      ownerStatements: async () => [],
+    },
+  };
+}
+
+const runOf = (task: Task, id: number): TaskRun => ({
+  id, taskId: task.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(id), endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null,
+});
+
+/** Runs the task through the session, stores its end on the run and applies the run-ended event. */
+async function runAndReduce(db: Parameters<typeof runTask>[0], w: ReturnType<typeof world>, kind: KindModule, task: Task, runId: number, deps: SessionDeps): Promise<RunEnd> {
+  task.state = "running";
+  const end = await runTask(db, structuredClone(task), runOf(task, runId), kind, deps);
+  w.s.runs.set(runId, { ...runOf(task, runId), endedAt: at(runId), end });
+  const ev: ItemEvent = { item, at: at(runId), kind: "run-ended", taskId: task.id, runId };
+  await reduceItem(db, ev, w.deps);
+  return end;
+}
+
+async function nothingTwice(db: Parameters<typeof runTask>[0], kind: KindModule, trigger: TaskTrigger, report: SessionReport): Promise<{ ends: RunEnd[]; w: ReturnType<typeof world> }> {
+  const w = world(kind.kind, trigger);
+  const deps = sessionDeps([structuredClone(report), structuredClone(report)], [], []);
+  const first = w.add(w.spec(), T0);
+  const ends = [await runAndReduce(db, w, kind, first, 1, deps)];
+  const again = [...w.s.tasks.values()].find((t) => t.state === "queued");
+  assert.ok(again && again.id !== first.id, "the first nothing-to-do while the trigger holds starts the task again");
+  assert.equal(w.s.asked.length, 0);
+  ends.push(await runAndReduce(db, w, kind, again, 2, deps));
+  return { ends, w };
+}
+
+test("fix: a push marks the trigger's parts; nothing to do while the parts stay planned asks after the second try", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const prompts: string[] = [], gates: GateInput[] = [];
+    const w = world("fix", { parts: [2] });
+    const deps = sessionDeps([{ outcome: "pushed", summary: "Check for empty rows before indexing" }], prompts, gates);
+    const end = await runAndReduce(db, w, fixKind, w.add(w.spec(), T0), 1, deps);
+    assert.equal(end.end === "outcome" && end.outcome, "pushed");
+    assert.equal(end.end === "outcome" && end.outcome === "pushed" && end.pushedHead, PUSHED);
+    assert.deepEqual(end.end === "outcome" && end.result?.fixedParts, [2]);
+    assert.match(gates[0]!.scopeSentence, /\b2\b/, "the push check is held to the planned part");
+    assert.doesNotMatch(gates[0]!.scopeSentence, /\b1\b/);
+    assert.ok(prompts[0]!.includes("Bounds check on empty rows") && !prompts[0]!.includes("Rename the helper"), "the prompt gives the planned part, not the listed one");
+    assert.equal(w.s.row.parts.find((p) => p.n === 2)!.state, "fixed");
+    assert.equal(w.s.row.parts.find((p) => p.n === 1)!.state, "listed");
+
+    const { ends, w: w2 } = await nothingTwice(db, fixKind, { parts: [2] }, { outcome: "nothing-to-do", summary: "Already checked" });
+    assert.ok(ends.every((e) => e.end === "outcome" && e.outcome === "nothing-to-do"));
+    assert.equal(w2.s.asked.length, 1);
+    assert.equal(w2.s.asked[0]!.kind, "failed-twice");
+    assert.equal([...w2.s.tasks.values()].filter((x) => x.state === "queued").length, 0, "no third task starts");
+  } finally {
+    await t.close();
+  }
+});
+
+test("ci-fix: a push ends pushed; a failure that is not the PR's counts as a try while CI stays red", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const prompts: string[] = [], gates: GateInput[] = [];
+    const trigger: TaskTrigger = { failingChecks: ["gate / test"], failingTests: ["decode_empty"] };
+    const w = world("ci-fix", trigger);
+    const deps = sessionDeps([{ outcome: "pushed", summary: "Guard the empty image" }], prompts, gates);
+    const end = await runAndReduce(db, w, ciFixKind, w.add(w.spec(), T0), 1, deps);
+    assert.equal(end.end === "outcome" && end.outcome === "pushed" && end.pushedHead, PUSHED);
+    assert.equal(w.s.row.acceptedHead, PUSHED, "the push moves the accepted head");
+    assert.match(prompts[0]!, /\/work\/inputs\/ci\/1-gate/, "the prompt names the failing check's log file");
+    assert.match(prompts[0]!, /decode_empty/);
+    assert.ok(gates[0]!.scopeSentence.length > 0);
+
+    const { ends, w: w2 } = await nothingTwice(db, ciFixKind, trigger, { outcome: "nothing-to-do", summary: "The default branch fails the same test", notThePrs: true });
+    assert.ok(ends.every((e) => e.end === "outcome" && e.outcome === "nothing-to-do" && e.result.notThePrs === true));
+    assert.equal(w2.s.asked.length, 1);
+    assert.equal(w2.s.asked[0]!.kind, "failed-twice");
+    assert.ok(itemId(w2.s.asked[0]!.item) === itemId(item));
+  } finally {
+    await t.close();
+  }
+});

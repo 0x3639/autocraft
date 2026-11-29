@@ -2,8 +2,17 @@
 // or, while the run goes on, two per failed check of it (its job's log and step list). The text is the PR's own CI output,
 // so it is untrusted data wherever it goes next (a prompt frames it as such).
 import type { Gh } from "../merge/safe-merge.ts";
-import type { CiFailure, FailedCheck, FailedStep } from "./types.ts";
 import { slugOf } from "../owners.ts";
+
+/** One failed step of a failed check: the tail of its log. The log is untrusted text from the PR's CI run. */
+export type FailedStep = { job: string; step: string; tail: string };
+export type FailedCheck = {
+  name: string; conclusion: string; runId: number | null; /** When the check run started and completed (ISO), if GitHub said. */ startedAt?: string | null; completedAt?: string | null; steps: FailedStep[];
+  /** A comparison's reading only (CompareRead): the steps reached its cap, or another check run of the head has the same name. */
+  cut?: boolean; duplicate?: boolean;
+};
+/** What the failed required checks of a head said. */
+export type CiFailure = { head: string; checks: FailedCheck[] };
 
 /** Characters kept from the end of one failed step's log, per check, and in all. */
 export const STEP_TAIL = 4000;
