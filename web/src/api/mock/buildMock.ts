@@ -132,14 +132,14 @@ for (const e of envs) {
 }
 
 export function createBuildMock(me: User, changed: () => void): Pick<Api, "envs" | "tasks" | "buildFeatures"> {
-  const featureOn = new Set<string>(["implement:designcraft", "implement:photocraft", "push-tests:designcraft", "screenshots:photocraft", "screenshots:pdfcraft", "pr-builds:photocraft", "pr-builds:pdfcraft"]);
+  const featureOn = new Set<string>(["implement:designcraft", "implement:photocraft", "push-tests:designcraft", "pr-builds:photocraft", "pr-builds:pdfcraft"]);
   const scopes: Record<string, PrBuildScope> = { pdfcraft: "all" };
   let perDay = 10;
-  const SHOWN: BuildFeatureName[] = ["screenshots", "push-tests", "batch-build", "nightly", "implement"];
-  const SCOPED: Record<BuildFeatureName, boolean> = { screenshots: true, "push-tests": true, "batch-build": true, "scan-tests": false, nightly: true, "pr-builds": true, implement: true };
+  const SHOWN: BuildFeatureName[] = ["push-tests", "batch-build", "implement"];
+  const SCOPED: Partial<Record<BuildFeatureName, boolean>> = { "push-tests": true, "batch-build": true, "pr-builds": true, implement: true };
   const features = (): BuildFeatures => ({
     features: (Object.keys(SCOPED) as BuildFeatureName[]).map((feature) => ({
-      feature, on: !SCOPED[feature] && featureOn.has(feature), repoScoped: SCOPED[feature], shown: SHOWN.includes(feature),
+      feature, on: !SCOPED[feature] && featureOn.has(feature), repoScoped: !!SCOPED[feature], shown: SHOWN.includes(feature),
       repos: SCOPED[feature] ? REPOS.filter((r) => featureOn.has(`${feature}:${r}`)) : [],
     })),
     repos: [...REPOS],

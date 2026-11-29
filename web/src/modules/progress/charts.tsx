@@ -2,22 +2,24 @@
 // marks, mono labels. Colours come from the --st-c* slots (validated for
 // colour-vision separation on both theme surfaces).
 import { useLayoutEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
 import type { Done, Funnel } from "../../api/types";
 import { cn } from "../../ui/cn";
 import { clock, num, pct } from "../../lib/format";
 
+/** The labels of an open item, as the item page names them. */
 export const OUTCOMES: { key: keyof Funnel; label: string; cls: string }[] = [
-  { key: "take", label: "Taken", cls: "bg-c1" },
-  { key: "hold", label: "Not ready", cls: "bg-c2" },
-  { key: "close", label: "To close", cls: "bg-c3" },
-  { key: "batched", label: "In a batch", cls: "bg-c4" },
-  { key: "waiting", label: "Waiting for an answer", cls: "bg-c5" },
+  { key: "working", label: "Working", cls: "bg-c1" },
+  { key: "needsAnswer", label: "Needs answer", cls: "bg-c5" },
+  { key: "waiting", label: "Waiting", cls: "bg-c4" },
+  { key: "waitingForAuthor", label: "Waiting for author", cls: "bg-c3" },
+  { key: "onHold", label: "On hold", cls: "bg-c2" },
+  { key: "backlog", label: "Backlog", cls: "bg-ink/35" },
+  { key: "notStarted", label: "Not started", cls: "bg-ink/15" },
 ];
 
 export const DONE_PARTS: { key: keyof Done; label: string; cls: string }[] = [
-  { key: "mergedByPipeline", label: "Merged by pipeline", cls: "bg-c1" },
-  { key: "closedByPipeline", label: "Closed by pipeline", cls: "bg-c2" },
+  { key: "mergedByPipeline", label: "Merged by AutoCraft", cls: "bg-c1" },
+  { key: "closedByPipeline", label: "Closed by AutoCraft", cls: "bg-c2" },
   { key: "closedByOthers", label: "Closed by others", cls: "bg-ink/35" },
 ];
 
@@ -71,63 +73,15 @@ export function DoneSplit({ done }: { done: Done }) {
   );
 }
 
-/** Funnel for open items: the three filter steps as bars, then how the reviewed ones split. */
+/** Open items by label: one stacked bar and a legend with the counts. */
 export function FunnelChart({ f }: { f: Funnel }) {
-  const share = (n: number) => `${f.open ? (n / f.open) * 100 : 0}%`;
-  const steps = [
-    { label: "Open", value: f.open, note: "" },
-    { label: "Classified", value: f.classified, note: pct(f.classified, f.open) },
-    { label: "Reviewed", value: f.reviewed, note: pct(f.reviewed, f.open) },
-  ];
-  const outcome = OUTCOMES.map((o) => ({ ...o, value: f[o.key] }));
-  const routed = outcome.reduce((a, o) => a + o.value, 0);
-  const row = "grid grid-cols-[76px_1fr_64px] md:grid-cols-[96px_1fr_88px] items-center gap-3";
-  const notStarted = <span className="text-xs text-ink/45">not started yet</span>;
+  const parts = OUTCOMES.map((o) => ({ ...o, value: f[o.key] }));
   return (
     <div>
-      <div className="space-y-2">
-        {steps.map((s) => (
-          <div key={s.label} className={row}>
-            <span className="text-xs text-ink/60">{s.label}</span>
-            {s.value || s.label === "Open" ? (
-              <div className="h-5 overflow-hidden rounded-sm bg-ink/[0.05]">
-                <div className="h-full rounded-sm bg-ink/55" style={{ width: share(s.value) }} />
-              </div>
-            ) : (
-              notStarted
-            )}
-            <span className="num text-right text-sm">
-              {num(s.value)}
-              {s.note && <span className="ml-1.5 hidden text-xs text-ink/45 md:inline">{s.note}</span>}
-            </span>
-          </div>
-        ))}
-        <div className={row}>
-          <span className="text-xs text-ink/60">Routed</span>
-          {routed ? (
-            <div className="h-5" style={{ width: `${Math.max(f.open ? (f.reviewed / f.open) * 100 : 0, 45)}%` }}>
-              <StackBar parts={outcome} height={20} total={Math.max(routed, f.reviewed)} />
-            </div>
-          ) : (
-            notStarted
-          )}
-          <span className="num text-right text-sm">{num(routed)}</span>
-        </div>
+      <StackBar parts={parts} height={20} total={f.open} />
+      <div className="mt-4">
+        <Legend items={parts} />
       </div>
-      {(f.secondOpinion > 0 || f.disagreement > 0) && (
-        <p className="mt-3 text-xs text-ink/60">
-          Not yet classified: <span className="num font-medium text-ink">{num(f.secondOpinion)}</span> waiting for a second opinion,{" "}
-          <span className="num font-medium text-ink">{num(f.disagreement)}</span> where the two classifiers disagree.{" "}
-          <Link to="/items?status=unsettled" className="text-accent-ink hover:underline">
-            See them
-          </Link>
-        </p>
-      )}
-      {routed > 0 && (
-        <div className="mt-4 md:pl-[108px]">
-          <Legend items={outcome} />
-        </div>
-      )}
     </div>
   );
 }

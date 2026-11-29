@@ -367,17 +367,14 @@ export function progress(): Progress {
   const r = rng(7);
   const days = Math.ceil((NOW - Date.parse(TRACKING_SINCE)) / D);
   const repos: RepoProgress[] = REPO_OPEN.map(([repo, open]) => {
-    const cls = 0.62 + r() * 0.36;
-    const rev = 0.18 + r() * 0.3;
-    const classified = Math.round(open * cls);
-    const secondOpinion = Math.round((open - classified) * 0.7);
-    const disagreement = Math.round((open - classified) * 0.1);
-    const reviewed = Math.round(classified * rev);
-    const take = Math.round(reviewed * (0.25 + r() * 0.15));
-    const hold = Math.round(reviewed * (0.1 + r() * 0.1));
-    const close = Math.round(reviewed * (0.12 + r() * 0.12));
-    const waiting = Math.round(reviewed * (0.02 + r() * 0.05));
-    const batched = Math.round(reviewed * (0.03 + r() * 0.08));
+    const share = (x: number) => Math.round(open * x);
+    const notStarted = share(0.35 + r() * 0.2);
+    const working = share(0.03 + r() * 0.05);
+    const needsAnswer = share(0.02 + r() * 0.05);
+    const waitingForAuthor = share(0.03 + r() * 0.05);
+    const onHold = share(0.04 + r() * 0.06);
+    const backlog = share(0.05 + r() * 0.08);
+    const waiting = Math.max(0, open - notStarted - working - needsAnswer - waitingForAuthor - onHold - backlog);
     const scale = open / 25000;
     const done = {
       mergedByPipeline: Math.round(2100 * scale * (0.6 + r() * 0.8)),
@@ -387,7 +384,7 @@ export function progress(): Progress {
     const startOpen = open + Math.round((done.mergedByPipeline + done.closedByPipeline + done.closedByOthers) * 0.82);
     const openTrend = Array.from({ length: days }, (_, i) => Math.round(startOpen - ((startOpen - open) * (i + 1)) / days + (r() - 0.5) * open * 0.01));
     openTrend[days - 1] = open;
-    return { repo, funnel: { open, classified, secondOpinion, disagreement, reviewed, take, hold, close, waiting, batched }, done, openTrend };
+    return { repo, funnel: { open, notStarted, working, waitingForAuthor, waiting, needsAnswer, onHold, backlog }, done, openTrend };
   });
   const sum = <K extends string>(get: (x: RepoProgress) => Record<K, number>, keys: K[]) =>
     Object.fromEntries(keys.map((k) => [k, repos.reduce((a, x) => a + get(x)[k], 0)])) as Record<K, number>;
@@ -399,7 +396,7 @@ export function progress(): Progress {
   return {
     trackingSince: TRACKING_SINCE,
     now: new Date(NOW).toISOString(),
-    funnel: sum((x) => x.funnel, ["open", "classified", "secondOpinion", "disagreement", "reviewed", "take", "hold", "close", "waiting", "batched"]),
+    funnel: sum((x) => x.funnel, ["open", "notStarted", "working", "waitingForAuthor", "waiting", "needsAnswer", "onHold", "backlog"]),
     done: sum((x) => x.done, ["mergedByPipeline", "closedByPipeline", "closedByOthers"]),
     perHour,
     perHourPipeline: perHour.map((n) => Math.round(n * 0.55)),

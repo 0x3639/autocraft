@@ -113,8 +113,8 @@ function buildRepos(role: string): TrackedRepo[] {
     const labels = { toAdd, skipped: Math.round(prs * 0.2), conflicts: r() < 0.3 ? Math.floor(r() * 4) : 0 };
     return { name, owner: MOCK_REPO_OWNERS[name] ?? "storytold", tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
       mainFixing: name === "designcraft" ? { approved: true, approvedBy: "ochre-fox", approvedAt: iso(3 * D) } : { approved: false, approvedBy: null, approvedAt: null },
-      buildFeatures: [{ feature: "screenshots" as const, on: name === "photocraft" }, { feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
-        { feature: "nightly" as const, on: false }, { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
+      buildFeatures: [{ feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
+        { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
   });
   const rest = UNTRACKED.map((name) => ({ name, owner: "storytold", tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, canSwitch: false, canManage: false, buildFeatures: [] }));
   return [...tracked, ...rest];
@@ -323,7 +323,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         let r = repos.find((x) => x.name === bare);
         if (r?.tracked) throw new Error(`${name} is already tracked`);
         if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, canSwitch: operator, canManage: operator,
-          buildFeatures: (["screenshots", "push-tests", "batch-build", "nightly", "implement"] as const).map((feature) => ({ feature, on: false })) }));
+          buildFeatures: (["push-tests", "batch-build", "implement"] as const).map((feature) => ({ feature, on: false })) }));
         r.tracked = true;
         r.labels ??= { toAdd: 0, skipped: 0, conflicts: 0 };
         r.mainFixing ??= { approved: false, approvedBy: null, approvedAt: null };

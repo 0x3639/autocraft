@@ -7,7 +7,7 @@ import type { Param } from "../src/db/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { hiddenTestExpr, type HiddenRepos } from "../src/hidden-sql.ts";
 import { quietPrExpr } from "../src/data/security/fragments.ts";
-import { latestCteExpr, trackedExpr } from "../src/dash/api/stats.ts";
+import { trackedExpr } from "../src/dash/api/stats.ts";
 import { PRIVATE_STEPS, privateStepExpr } from "../src/build/tasks.ts";
 import { MANUAL_ONLY_KEY } from "../src/remote/manual-only.ts";
 import { manualOnlyExpr } from "../src/data/runners/fragments.ts";
@@ -119,11 +119,6 @@ function cases(db: Db): Case[] {
   for (const n of [2, 6]) {
     out.push({ name: `quietPrExpr on values (${n})`, expect: [n === 2 ? "1" : "0"],
       built: (d) => d.k.selectNoFrom((eb) => eb.case().when(quietPrExpr(eb, eb.val("app"), eb.val(n))).then(1).else(0).end().as("k")) });
-  }
-  for (const repo of [undefined, "app"]) {
-    out.push({ name: `latestCte (${repo ?? "every repo"})`,
-      expect: repo ? ["app:1"] : ["app:1", "lib:1"],
-      built: (d) => latestCteExpr(d, repo).selectFrom("latest").select(["repo", "number"]).orderBy("repo").orderBy("number") });
   }
   out.push({ name: "TRACKED", expect: ["app", "lib"],
     built: (d) => d.k.selectFrom("main.items as i").select("i.repo as k").distinct().where((eb) => trackedExpr(d, eb, "i.repo")).orderBy("i.repo") });

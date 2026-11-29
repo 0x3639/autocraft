@@ -5,7 +5,7 @@ import type { FeatureModule, PanelDef } from "../../../registry/types";
 import { lazyView } from "../../../registry/lazyView";
 import { t } from "../../../../../src/i18n/index.ts";
 
-const ItemsView = lazyView(() => import("../core/gate"), "ItemsGate");
+const ItemsView = lazyView(() => import("../core/ItemsV2"), "ItemsV2View");
 const AuthorView = lazyView(() => import("./AuthorRedirect"), "AuthorRedirect");
 
 const panels: PanelDef[] = [{ id: "main", title: t("Items"), component: ItemsView, defaultSize: 100 }];

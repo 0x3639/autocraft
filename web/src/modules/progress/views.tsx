@@ -5,7 +5,6 @@ import { ArrowDownIcon, ArrowUpIcon, CaretUpDownIcon } from "@phosphor-icons/rea
 import { useQuery } from "../../api/client";
 import { Pending } from "../../ui/atoms/Pending";
 import type { Progress, RepoProgress } from "../../api/types";
-import type { ViewProps } from "../../registry/types";
 import { cn } from "../../ui/cn";
 import { day, num, pct } from "../../lib/format";
 import { DoneSplit, FunnelChart, OUTCOMES, Sparkline, StackBar, Throughput, DONE_PARTS } from "./charts";
@@ -37,7 +36,8 @@ function Block({ title, aside, children, className, flush }: { title: string; as
 
 const NOT_STARTED = <span className="text-xs text-ink/45">not started yet</span>;
 
-export function Overview(_: ViewProps) {
+/** The item numbers of the Stats page: open items by label, what AutoCraft carried to done, closes per hour and each repo. */
+export function Overview({ children }: { children?: ReactNode }) {
   const { data: p, error } = useQuery("progress", (api) => api.progress());
   const phone = useIsPhone();
   if (!p) return <Pending error={error} />;
@@ -50,7 +50,7 @@ export function Overview(_: ViewProps) {
   return (
     <PageFrame>
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-          <PageTitle>Progress</PageTitle>
+          <PageTitle>Stats</PageTitle>
           <span className="text-sm text-ink/55">
             Tracking since {since} · {p.repos.length} repos
           </span>
@@ -59,7 +59,7 @@ export function Overview(_: ViewProps) {
         <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
           <Stat label="Open now" value={num(p.funnel.open)} sub={<>{num(startOpen)} when tracking began</>} />
           <Stat
-            label="Done by the pipeline"
+            label="Done by AutoCraft"
             value={num(ours)}
             sub={ours ? `${num(p.done.mergedByPipeline)} merged · ${num(p.done.closedByPipeline)} closed` : "not started yet"}
           />
@@ -67,7 +67,7 @@ export function Overview(_: ViewProps) {
         </div>
 
         <div className="mt-4 grid gap-4 lg:grid-cols-[1.4fr_1fr]">
-          <Block title="Open items" aside={p.funnel.reviewed ? `${pct(p.funnel.reviewed, p.funnel.open)} reviewed` : undefined}>
+          <Block title="Open items" aside={p.funnel.open ? `${pct(p.funnel.open - p.funnel.notStarted, p.funnel.open)} started` : undefined}>
             <FunnelChart f={p.funnel} />
           </Block>
           <Block title="Closed or merged since tracking began" aside={num(done)}>
@@ -90,22 +90,23 @@ export function Overview(_: ViewProps) {
           </Block>
         </div>
 
-        <Block title="Items closed or merged per hour, by anyone" aside={`Last 24 h · ${num(lastDay)} in all, ${num(lastDayOurs)} by the pipeline`} className="mt-4">
+        <Block title="Items closed or merged per hour, by anyone" aside={`Last 24 h · ${num(lastDay)} in all, ${num(lastDayOurs)} by AutoCraft`} className="mt-4">
           <Throughput perHour={p.perHour} nowIso={p.now} />
         </Block>
 
         <Block title="By repo" aside={phone ? undefined : "Click a column header to sort"} className="mt-4" flush>
           {phone ? <RepoCards p={p} /> : <RepoTable p={p} />}
         </Block>
+        {children}
     </PageFrame>
   );
 }
 
-type SortKey = "repo" | "open" | "done" | "reviewed";
+type SortKey = "repo" | "open" | "done" | "started";
 
 function RepoTable({ p }: { p: Progress }) {
   const [sort, setSort] = useState<{ k: SortKey; desc: boolean }>({ k: "open", desc: true });
-  const val = (r: RepoProgress): number | string => ({ repo: r.repo, open: r.funnel.open, done: doneTotal(r.done), reviewed: r.funnel.open ? r.funnel.reviewed / r.funnel.open : 0 })[sort.k];
+  const val = (r: RepoProgress): number | string => ({ repo: r.repo, open: r.funnel.open, done: doneTotal(r.done), started: r.funnel.open ? (r.funnel.open - r.funnel.notStarted) / r.funnel.open : 0 })[sort.k];
   const rows = [...p.repos].sort((a, b) => {
     const x = val(a);
     const y = val(b);
@@ -113,7 +114,6 @@ function RepoTable({ p }: { p: Progress }) {
     return sort.desc ? -c : c;
   });
   const maxDone = Math.max(1, ...p.repos.map((r) => doneTotal(r.done)));
-  const routedAny = OUTCOMES.some((o) => p.funnel[o.key] > 0);
   const share = (n: number, d: number) => `${d ? (n / d) * 100 : 0}%`;
   const Th = ({ k, children, className, right }: { k?: SortKey; children: ReactNode; className?: string; right?: boolean }) => (
     <th className={cn("h-8 px-3 font-medium", right ? "text-right" : "text-left", className)} aria-sort={k && sort.k === k ? (sort.desc ? "descending" : "ascending") : undefined}>
@@ -136,10 +136,10 @@ function RepoTable({ p }: { p: Progress }) {
             <Th k="open" right className="w-[90px]">
               Open
             </Th>
-            <Th k="reviewed" className="w-[200px]">
-              Classified / reviewed
+            <Th k="started" className="w-[200px]">
+              Started
             </Th>
-            <Th className="w-[200px]">Routed{routedAny ? "" : " · not started yet"}</Th>
+            <Th className="w-[200px]">Open, by label</Th>
             <Th k="done" className="w-[220px]">
               Done
             </Th>
@@ -158,18 +158,8 @@ function RepoTable({ p }: { p: Progress }) {
                   </Link>
                 </td>
                 <td className="num px-3 text-right">{num(f.open)}</td>
-                <td className="px-3">
-                  <div className="flex items-center gap-2">
-                    <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-ink/[0.07]">
-                      <div className="absolute inset-y-0 left-0 bg-ink/25" style={{ width: share(f.classified, f.open) }} />
-                      <div className="absolute inset-y-0 left-0 bg-ink/70" style={{ width: share(f.reviewed, f.open) }} />
-                    </div>
-                    <span className="num w-[72px] text-right text-xs text-ink/55">
-                      {pct(f.classified, f.open)} / {pct(f.reviewed, f.open)}
-                    </span>
-                  </div>
-                </td>
-                <td className="px-3">{routedAny ? <StackBar parts={OUTCOMES.map((o) => ({ ...o, value: f[o.key] }))} height={6} /> : <span className="text-ink/30">–</span>}</td>
+                <td className="num px-3 text-xs text-ink/55">{pct(f.open - f.notStarted, f.open)}</td>
+                <td className="px-3">{f.open ? <StackBar parts={OUTCOMES.map((o) => ({ ...o, value: f[o.key] }))} height={6} /> : <span className="text-ink/30">–</span>}</td>
                 <td className="px-3">
                   <div className="flex items-center gap-2">
                     <div className="flex-1">
@@ -202,14 +192,14 @@ function RepoCards({ p }: { p: Progress }) {
             <span className="font-medium">{r.repo}</span>
             <span className="num ml-auto">{num(r.funnel.open)} open</span>
           </div>
-          {OUTCOMES.some((o) => r.funnel[o.key] > 0) && (
+          {r.funnel.open > 0 && (
             <div className="mt-1.5">
               <StackBar parts={OUTCOMES.map((o) => ({ ...o, value: r.funnel[o.key] }))} height={5} />
             </div>
           )}
           <div className="num mt-1 flex justify-between text-xs text-ink/50">
             <span>
-              {pct(r.funnel.classified, r.funnel.open)} classified{r.funnel.reviewed ? ` · ${pct(r.funnel.reviewed, r.funnel.open)} reviewed` : ""}
+              {pct(r.funnel.open - r.funnel.notStarted, r.funnel.open)} started
             </span>
             <span>{num(doneTotal(r.done))} done</span>
           </div>
