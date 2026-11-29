@@ -272,7 +272,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.requests = [];
       break;
     case "permissions-granted":
-      // The push GitHub refused for the identity's permissions is tried again: its failed-twice question's cause is gone.
+      // The push GitHub refused for the identity's permissions is tried again: its failed-twice or cannot-push question's
+      // cause is gone (causeHolds counts tries and reads cannot-push from triesSince).
       row.triesSince = event.at;
       break;
     case "reopened":
