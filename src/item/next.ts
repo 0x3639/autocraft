@@ -26,7 +26,8 @@ function common(f: Facts): Next | null {
   }
   // Our push the mirror has not seen yet: every later check would read the head under it (a delta review of our own push
   // read backwards, a queued task or request seeded without it, green CI at the old head merging it without our fix). Only
-  // running work goes on; the sync ends the wait.
+  // running work goes on. The mirror's next read of the PR ends it: it shows our push, or a head still under it that check 8
+  // reviews as the author's move.
   const lagging = f.kind === "pr" && aheadOfMirror(f);
   const live = lagging && !runningWork(f) ? null : liveDecision(f);
   if (live) return live;
@@ -116,9 +117,11 @@ export function nextPr(f: PrFacts): Next {
   // configuration, third-party links): its intake checks the head it takes up, this every later one, before any model call.
   if (f.sensitive === "unread") return githubWait(f, { what: "mirror", reason: `The sensitive-content check could not read ${short(head)} yet` }, "The rule-approved head's sensitive-content check is not read yet");
   if (f.sensitive?.length) return { type: "ask", ask: sensitiveAsk(f, f.sensitive), why: `The automatic rule does not merge this head: ${f.sensitive.join("; ")}` };
-  // 8
+  // 8. A head the author moved back under our push removed it: the delta review judges that like any other author move.
   if (!f.review.headAccepted) {
-    return start(f, "review", "delta", { from: f.row.acceptedHead ?? undefined }, `Commits after the accepted head ${short(f.row.acceptedHead)}`);
+    const undone = f.review.ownPushUndone;
+    const why = undone ? `The author removed AutoCraft's push ${short(undone)}: the head is back at ${short(head)}` : `Commits after the accepted head ${short(f.row.acceptedHead)}`;
+    return start(f, "review", "delta", { from: f.row.acceptedHead ?? undefined }, why);
   }
   // 9. A red-main PR's only code is AutoCraft's own gated pushes: its first task is ci-fix (design 3.3), not a review.
   const fullDue = goal === "review" || (goal === "merge" && f.row.fullReview);
