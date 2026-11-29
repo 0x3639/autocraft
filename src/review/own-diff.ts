@@ -125,6 +125,30 @@ export function changedLines(before: string, after: string): number {
 }
 
 /**
+ * How many of the lines another PR's own diff (`other`) adds or removes a combination undid, where `combined` is the diff the combination
+ * makes onto a tree that holds `other`, and `own` is the combined PR's own diff: lines `other` added that `combined` removes beyond what
+ * `own` removes, and lines `other` removed that `combined` adds back beyond what `own` adds. Lines are counted as a multiset per file.
+ */
+export function otherLinesChanged(own: string, combined: string, other: string): number {
+  const mine = parse(own), all = parse(combined), theirs = parse(other);
+  const lines = (p: Parsed, path: string, sign: "+" | "-"): Map<string, number> => {
+    const m = new Map<string, number>();
+    for (const l of (p.get(path) ?? []).filter((h) => !h.startsWith("# ")).flatMap((h) => h.split("\n"))) if (l.startsWith(sign)) m.set(l.slice(1), (m.get(l.slice(1)) ?? 0) + 1);
+    return m;
+  };
+  let n = 0;
+  for (const path of theirs.keys()) {
+    if (!all.has(path)) continue;
+    for (const [sign, undo] of [["-", "+"], ["+", "-"]] as const) {
+      // Lines the combination removes (adds) beyond the combined PR's own diff, met against the lines the other PR added (removed).
+      const extra = lines(all, path, sign), ownSide = lines(mine, path, sign), theirSide = lines(theirs, path, undo);
+      for (const [l, k] of extra) n += Math.min(Math.max(0, k - (ownSide.get(l) ?? 0)), theirSide.get(l) ?? 0);
+    }
+  }
+  return n;
+}
+
+/**
  * What a review owes a head made by our merge of the base branch. The reviewer reads the PR's own diff, which the merge leaves as it was
  * unless the conflict resolution changed it: unchanged, the earlier verdict carries; changed, only those hunks are read; unknown, the whole diff.
  */

@@ -1874,6 +1874,8 @@ export interface OverlapTries {
   failures: Generated<number>;
   reason: string | null;
   changed: Generated<number>;
+  onto_tree: string | null;
+  tree: string | null;
   at: string;
 }
 
@@ -3528,7 +3530,7 @@ export const COLUMNS = {
   outside_admitted: ["repo", "number", "at"],
   outside_holds: ["repo", "number", "author", "kind", "reason"],
   outside_released: ["repo", "number", "by", "at"],
-  overlap_tries: ["repo", "number", "head", "failures", "reason", "changed", "at"],
+  overlap_tries: ["repo", "number", "head", "failures", "reason", "changed", "onto_tree", "tree", "at"],
   own_commits: ["repo", "sha", "action", "at"],
   own_pushes: ["repo", "number", "from_oid", "to_oid", "action", "at", "lines", "landed_at"],
   owner_statements: ["id", "source_kind", "source_id", "repo", "number", "item_title", "author", "text", "at", "embedding", "model", "ignored"],
