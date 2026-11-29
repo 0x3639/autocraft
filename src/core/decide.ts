@@ -461,11 +461,12 @@ const aloneWhy = (f: PrFacts): string | null =>
  * GitHub reports the PR behind a default branch that requires up-to-date branches (or the merge step was refused for it), or the merge step
  * found its CI ran on a default branch that changed since in what the PR touches (src/merge/fresh.ts), its CI is green, and the conflict
  * step merges the base into it: the branch may be pushed to (in a repo that is Off, only for work a person started), and the default branch did not outrun BASE_UPDATES_BEFORE_BATCH
- * updates of it in a row. A PR that merges only on its own has no batch to go to, so its branch is updated however often the default branch outruns it.
+ * updates of it in a row. A PR that merges only on its own and is behind has no batch to go to and GitHub refuses it until it is up to date, so its
+ * branch is updated however often the default branch outruns it; one that is only stale stops after the cap and merges on its green CI (staleAccepted).
  * Verify and the merge wait for the updated head.
  */
 export const baseUpdateDue = (f: PrFacts): boolean =>
-  (f.behind || f.staleCi) && f.mergeable === "MERGEABLE" && ciAllows(f.ci) && (f.baseUpdates < BASE_UPDATES_BEFORE_BATCH || aloneWhy(f) !== null) && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
+  (f.behind || f.staleCi) && f.mergeable === "MERGEABLE" && ciAllows(f.ci) && (f.baseUpdates < BASE_UPDATES_BEFORE_BATCH || (f.behind && aloneWhy(f) !== null)) && f.conflict?.bucket === "merge" && f.conflict.baseOk && !f.changesRequested && !f.inActiveBatch
   && !f.draft && fixAllowed(f) && conflictWanted(f) && pushAllowed(f, "conflict");
 
 /** A PR found behind (or with stale CI) that no update of ours brings up to date in time (or at all): it merges through an integration batch, built on the default branch. */
