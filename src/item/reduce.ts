@@ -9,7 +9,7 @@ import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
-import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, readPins, type FreshWant } from "./facts.ts";
+import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
@@ -64,6 +64,8 @@ export type ReduceDeps = {
   prefetchFreshness: typeof prefetchFreshness;
   /** Freshness answers the transaction missed, read after its commit; called outside it. */
   fetchFreshness: typeof fetchFreshness;
+  /** A rule-approved PR head's sensitive-content reasons from GitHub into the loader's cache, before the transaction. */
+  prefetchSensitive: typeof prefetchSensitive;
 };
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
@@ -80,7 +82,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
-  releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness,
+  releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive,
 };
 
 const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
@@ -574,6 +576,8 @@ function viaOf(event: ItemEvent | null): Via | null {
 async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
   // Freshness reads git: before the transaction here, or, inside a caller's transaction (the migration), by that caller.
   const tried = db.inTransaction() ? [] : await d.prefetchFreshness(db, item, { mayMerge: event !== null && MAY_MERGE.includes(event.kind) });
+  // So does the sensitive-content check of a rule-approved head (GitHub); a step inside a caller's transaction reads it unread.
+  if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible" });
   const missed: FreshWant[] = [];
   const factsDeps = { ...(pins?.size ? { pins } : {}), freshRead: tried, freshMissed: (w: FreshWant) => { missed.push(w); } };
   return await db.write(async () => {

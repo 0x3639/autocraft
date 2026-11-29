@@ -106,6 +106,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     onMainCi: async () => {},
     emit: async () => {},
     prefetchFreshness: async () => [],
+    prefetchSensitive: async () => {},
     fetchFreshness: async () => false,
   };
   return { s, deps };

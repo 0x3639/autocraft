@@ -193,7 +193,7 @@ export type CannotRule = "human-review" | "protected-file" | "approver-access" |
 export type Cause =
   /** `taskId` null: carried over at the cut-over, or `pr` names the closed implementation PR (2.8 check 6). */
   | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number }
-  /** `taskId` null: carried over at the cut-over. */
+  /** `taskId` null: carried over at the cut-over, or a later head of a rule-approved PR has sensitive content (2.7). */
   | { kind: "decision"; head: string | null; taskId: number | null }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
@@ -468,6 +468,13 @@ export type PrFacts = FactsBase & {
    * default-branch head it was cut from, src/item/red-main.ts) and the failures stored for that head. Null for any other PR.
    */
   redMain: FailingTest[] | null;
+  /**
+   * The sensitive-content reasons of the current head (src/core/sensitive.ts: README, brand files, CI and build configuration,
+   * third-party links), loaded only for a goal-merge PR the automatic rule alone approved: the rule's intake checks the head it
+   * takes up, and this checks every later head before the merge. Empty: none. `unread`: GitHub could not be read for this head
+   * yet (read outside the reducer's transaction, `prefetchSensitive`). Absent for any other PR.
+   */
+  sensitive?: string[] | "unread";
   ci: CiFacts;
   review: ReviewFacts;
   merge: MergeFacts;
