@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { saveMainFailures, type CheckFailures } from "../src/data/merge/index.ts";
+import { saveMainFailures, savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import { noNewFailures } from "../src/mainci/no-new.ts";
 
 const at = "2026-11-29T00:00:00.000Z";
@@ -43,6 +43,17 @@ test("a PR head whose log stays unread is unknown, then new a day after its firs
   assert.equal(await noNewFailures(db, "app", { head: "p9", base: null }, byCheck, null, t + 1000, unread), "unknown");
   assert.equal(await noNewFailures(db, "app", { head: "p9", base: null }, byCheck, null, t + 23 * 3600_000, unread), "unknown");
   assert.equal(await noNewFailures(db, "app", { head: "p9", base: null }, byCheck, null, t + 25 * 3600_000, unread), false);
+});
+
+test("a PR head read by an earlier process is judged from its stored read, without reading its logs again", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: main, branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
+  const check: CheckFailures = { steps: [{ step: "test", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: 1 };
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { "linux / test": check }, reason: null, readAt: at });
+  await savePrHeadFailures(db, { repo: "app", headSha: "p5", state: "read", keys: { "win / unit": check }, reason: null, readAt: at });
+  const noRead = async (): Promise<never> => { throw new Error("read the logs again"); };
+  assert.equal(await noNewFailures(db, "app", { head: "p5", base: main }, [{ id: "check:win / unit", check: "win / unit" }], null, Date.parse(at) + 1000, noRead), true);
 });
 
 test("a red PR whose failing check is named by the mirror passes when its log's failures are main's, whatever the check names", async () => {

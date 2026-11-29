@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { classify, derive, prNumberOf, type HeadRow, type MainCheck } from "../src/mainci/classify.ts";
 import { mainCiRepos, pollMainCi, redMainHeads } from "../src/mainci/index.ts";
-import { loadTrip, loadTrips, tripMergeBreakers, tripStage } from "../src/data/control/index.ts";
+import { loadTrip, loadTrips, tripStage } from "../src/data/control/index.ts";
 import type { Querier } from "../src/mirror.ts";
 import { saveMainHeads } from "../src/data/mirror/mainci.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -117,7 +117,7 @@ test("a red main after AutoCraft's merge trips no merge breaker, and the cut-ove
   assert.deepEqual([...(await loadTrips(db)).keys()], []);
 
   // Trips the old core left: one only red mains tripped, one with a post-merge defect beside its red main, one of a post-merge review.
-  for (const n of [1, 2]) await tripMergeBreakers(db, [{ repo: "app", number: n, mergedAt: t(1), reason: `main CI of app is red after our merge of #${n}`, evidence: [`main-ci:app#${n}@e${n}e${n}e${n}e${n}`] }]);
+  for (const n of [1, 2]) await tripStage(db, [{ key: "merge:app", reason: `main CI of app is red after our merge of #${n}`, evidence: [`main-ci:app#${n}@e${n}e${n}e${n}e${n}`], at: t(2) }], { append: true });
   await tripStage(db, [{ key: "merge:svc", reason: "the post-merge review of svc#7 found 1 defect", evidence: ["main-ci:svc#7@c1c1c1c1", "svc#7"], at: t(2) }]);
   await tripStage(db, [{ key: "merge:lib", reason: "the post-merge review of lib#3 found 1 defect", evidence: ["lib#3"], at: t(2) }]);
   const { migrate } = await import("../src/item/migrate.ts");
