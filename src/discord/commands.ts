@@ -13,6 +13,7 @@ import type { ReadDeps } from "../commands/read.ts";
 import { settle } from "./context.ts";
 import { followOf, threadTarget } from "./threads.ts";
 import { prepareDo, runDo } from "./do.ts";
+import { coreV2On, discordRequest } from "./request-v2.ts";
 import { COMMANDS, WEIGHT_HELP } from "../commands/vocab.ts";
 import { deliver, IS_COMPONENTS_V2, plain, type Rendered } from "./reply.ts";
 import type { Db } from "../db/index.ts";
@@ -212,6 +213,12 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
     if (!await mayCommand(db, keys, call.userId, login)) return void (await call.edit({ content: t("Commands need an AutoCraft login with write access. Nothing ran.") }));
     // Discord has no item the text was written on, so the items come from the list in the text; a bare number from the channel (context.ts).
     const channelId = call.interaction.channel_id;
+    if (await coreV2On(db)) {
+      // The same request() as every surface; the thread's items are what a text naming none acts on.
+      const thread = channelId ? await followOf(db, keys, threadTarget(keys, channelId)) : null;
+      const shown = await discordRequest(db, { login, text: call.option("text") ?? "", items: thread?.items ?? [], messageId: call.interaction.id, ...(deps.read ? { read: deps.read } : {}) });
+      return void (await call.edit({ content: shown.lines.join("\n").slice(0, 1990) || t("Nothing ran.") }));
+    }
     let d = prepareDo(call.option("text") ?? "");
     if (channelId) {
       const thread = await followOf(db, keys, threadTarget(keys, channelId));
