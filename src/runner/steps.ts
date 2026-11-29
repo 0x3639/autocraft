@@ -462,7 +462,7 @@ export const STEPS: StepDef[] = [
   {
     name: "task",
     title: "Run an item task",
-    description: "Runs one task of the item core: binds it to the Task Runner that may take it (the approver's or starter's first, then one whose user opted in for the repo and the task) and runs one try in the item's session, in a workspace pod, through the gate for any push. Its end goes back to the item. A try its job left unfinished ends as an infrastructure failure and is retried after a backoff.",
+    description: "Runs one task of the item core: binds it to the Task Runner that may take it (the approver's or starter's first, then one whose user opted in for the repo and the task) and runs one try in the item's session, in a workspace pod, through the gate for any push. Its end goes back to the item. A try that a runner restart cut off goes on in its session and takes the reply of the model call it had queued; a try left by a job that ended is an infrastructure failure, retried after a backoff.",
     stage: CORE_STAGE,
     requires: "operator",
     priority: 1,

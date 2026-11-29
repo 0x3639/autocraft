@@ -129,6 +129,16 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   return { id: String(id), repo, head: at, dependencies };
 }
 
+/**
+ * The session's workspace `id` as its tree is, with no reseed: a try a restart cut off goes on in the tree its model call works
+ * in. Resumed when parked. Null when it is not the session's workspace, or it is lost or will not be ready in time.
+ */
+export async function workspaceAsIs(db: Db, session: ItemSession, id: string, env?: WorkspaceEnv): Promise<WorkspaceRef | null> {
+  if (session.workspaceId !== id || !session.head || !SHA.test(session.head)) return null;
+  const ready = await readyRow(env ?? { db, api: clusterApi(db), log: () => {} }, Number(id));
+  return "lost" in ready ? null : { id, repo: session.item.repo, head: session.head };
+}
+
 /** The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. */
 async function readyRow(e: WorkspaceEnv, id: number): Promise<WorkspaceRow | { lost: string }> {
   const now = e.now ?? Date.now;
@@ -279,12 +289,15 @@ export async function releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void> 
 /** The workspace pod seam: the real pods by default; a fake in the simulator and the session test. */
 export type WorkspaceDeps = {
   workspaceFor(db: Db, session: ItemSession, seed: Seed): Promise<WorkspaceRef>;
+  /** The session's workspace as its tree is (`workspaceAsIs`); a fake without it has none to go on in. */
+  workspaceAsIs?(db: Db, session: ItemSession, id: string): Promise<WorkspaceRef | null>;
   placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[]): Promise<void>;
   readChange(db: Db, ws: WorkspaceRef, base: string, message: string): Promise<ReadChange | null>;
   releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void>;
 };
 export const workspaceDeps: WorkspaceDeps = {
   workspaceFor: (db, s, seed) => workspaceFor(db, s, seed),
+  workspaceAsIs: (db, s, id) => workspaceAsIs(db, s, id),
   placeInputs: (db, ws, input, files) => placeInputs(db, ws, input, files),
   readChange: (db, ws, base, message) => readChange(db, ws, base, message),
   releaseWorkspace,

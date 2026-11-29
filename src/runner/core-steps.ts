@@ -18,6 +18,7 @@ import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
+import { withdrawCall } from "../remote/calls.ts";
 import { HarnessFault } from "../task/session.ts";
 import { codeVersion, loadCoreHealth, recordFault, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
@@ -166,10 +167,14 @@ async function claimable(db: Db, now: string, queued: Task[]): Promise<{ task: T
 /**
  * Claims queued tasks for Task Runners and runs them, each to its end, at once beside each other. A harness task's run,
  * which the reducer claimed in its own transaction, is run here too. A claimed run this process does not execute is lost
- * (the job that ran it ended or restarted): it ends as infra on the runner layer, and the retry rule backs it off.
+ * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off.
  *
  * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
- * when a job before this one left it (a runner-claimed run, or any run when this job resumed: `o.job.resumes > 0`).
+ * when a job before this one left it (a runner-claimed run, or a harness run when this job resumed: `o.job.resumes > 0`).
+ * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a resumed job finds is the one this job
+ * began before the runner restarted: it goes on from its last model call (src/task/session.ts cutOff) instead of being lost.
+ * The job's resume limits (src/runner/resuming.ts) bound how often; past them the job fails, its calls are withdrawn with
+ * it, and the next job of the task loses the run.
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -191,9 +196,11 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     if (executing.has(run.id) || (o.taskId !== undefined && run.taskId !== o.taskId)) continue;
     const task = await loadTask(db, run.taskId);
     if (!task) continue;
+    const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
     const harness = run.runner === null && HARNESS_KINDS.includes(task.kind) && (o.job?.resumes ?? 0) === 0;
-    if (harness && task.state === "running") work.push({ task, run });
-    else if (await lose(db, task, run, clock(), "the job that ran it ended or restarted")) lost++;
+    const goesOn = resumed && run.runner !== null && !HARNESS_KINDS.includes(task.kind);
+    if ((harness || goesOn) && task.state === "running") work.push({ task, run });
+    else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
   }
 
   const queued = o.taskId !== undefined
@@ -268,8 +275,12 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
   log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.outcome}`);
 }
 
-/** A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. */
+/**
+ * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call is
+ * withdrawn when still open, so it holds no Task Runner slot and no workspace the next try needs.
+ */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
+  if (run.callId !== null) await withdrawCall(db, Number(run.callId), `its task's run ended: ${why}`).catch(() => false);
   return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
 }
 
