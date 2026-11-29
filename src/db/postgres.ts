@@ -210,14 +210,30 @@ function answerWithin(client: Pg.PoolClient, ms: number): void {
 }
 
 /**
- * Ends `client` once a round trip fails because its connection broke (isConnectionLost), so the pool drops it at its release
- * instead of handing it out again: a session the server ended (57P01) can still look usable until its socket closes.
+ * Errors of the driver that say its connection broke (isConnectionLost), marked where the driver raised them: retryLost handles
+ * only these, so a failure of other code (a fetch with the same socket code) passes through a transaction unchanged.
+ */
+const brokenConnection = new WeakSet<object>();
+const markBroken = (e: unknown): boolean => {
+  const broken = e instanceof Error && isConnectionLost(e);
+  if (broken) brokenConnection.add(e);
+  return broken;
+};
+/** Whether `e`, or an error it was caused by, is a marked driver error. */
+const fromBrokenConnection = (e: unknown): boolean => {
+  for (let x = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) if (typeof x === "object" && brokenConnection.has(x)) return true;
+  return false;
+};
+
+/**
+ * Ends `client` once a round trip fails because its connection broke, so the pool drops it at its release instead of handing
+ * it out again: a session the server ended (57P01) can still look usable until its socket closes.
  */
 function dropWhenLost(client: Pg.PoolClient): void {
   const query = client.query.bind(client) as (...a: unknown[]) => unknown;
   (client as { query: unknown }).query = (...a: unknown[]): unknown => {
     const r = query(...a);
-    if (r instanceof Promise) void r.catch((e: unknown) => { if (isConnectionLost(e)) void client.end().catch(() => undefined); });
+    if (r instanceof Promise) void r.catch((e: unknown) => { if (markBroken(e)) void client.end().catch(() => undefined); });
     return r;
   };
 }
@@ -324,7 +340,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
    */
   const retrySafe = new WeakSet<object>();
   const safeIf = (e: unknown, safe: boolean): unknown => {
-    if (safe && e instanceof Error && isConnectionLost(e) && !lostAfterWaiting(e)) retrySafe.add(e);
+    if (safe && e instanceof Error && brokenConnection.has(e) && !lostAfterWaiting(e)) retrySafe.add(e);
     return e;
   };
 
@@ -341,6 +357,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         try {
           return await run<R>(q);
         } catch (e) {
+          // Kysely refuses a discarded connection itself, before the client sees the statement.
+          markBroken(e);
           // A lone write in autocommit may have committed before the connection broke.
           throw safeIf(e, !inTx && (readsOnly(q.sql) || neverSent(e)));
         }
@@ -353,6 +371,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         await run(raw("COMMIT"));
         return r;
       } catch (e) {
+        markBroken(e);
         await run(raw("ROLLBACK")).catch(() => undefined);
         // The server rolls back the open transaction of a connection that broke; only a COMMIT that went out may have committed.
         throw safeIf(e, !committing || neverSent(e));
@@ -366,6 +385,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       try {
         return await super.acquireConnection(o);
       } catch (e) {
+        markBroken(e);
         throw safeIf(e, true);
       }
     }
@@ -486,9 +506,10 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
 
 /**
  * Every use of a pool connection outside a transaction passes the root executor's provideConnection: a lone statement (Kysely's
- * or the engine's raw ones) and a whole transaction. A failure of a broken connection is run again on a fresh one, after each
- * of LOST_RETRY_MS, when `retrySafe` has it; the pool has dropped the broken one (dropWhenLost). Any other failure of a broken
- * connection, or the last, surfaces as a ConnectionLost, which a job treats as transient. An executor Kysely derives from
+ * or the engine's raw ones) and a whole transaction. A failure of a broken connection (a driver error in `brokenConnection`, or
+ * one caused by it) is run again on a fresh one, after each of LOST_RETRY_MS, when `retrySafe` has it; the pool has dropped the
+ * broken one (dropWhenLost). Any other failure of a broken connection, or the last, surfaces as a ConnectionLost, which a job
+ * treats as transient; every other error passes unchanged. An executor Kysely derives from
  * this one (withSchema, withPlugin) would not retry; the code uses none.
  */
 function retryLost(executor: K.QueryExecutor, retrySafe: WeakSet<object>): void {
@@ -498,7 +519,7 @@ function retryLost(executor: K.QueryExecutor, retrySafe: WeakSet<object>): void 
       try {
         return await provide(consumer, o);
       } catch (e) {
-        if (e instanceof ConnectionLost || !isConnectionLost(e)) throw e;
+        if (e instanceof ConnectionLost || !fromBrokenConnection(e)) throw e;
         if (!retrySafe.has(e as object) || tries >= LOST_RETRY_MS.length) throw new ConnectionLost(e);
         await new Promise((r) => setTimeout(r, LOST_RETRY_MS[tries]));
       }

@@ -8,6 +8,7 @@ import type * as Pg from "pg";
 import { Handle } from "../src/db/handle.ts";
 import { postgresEngine } from "../src/db/postgres.ts";
 import { ConnectionLost } from "../src/db/errors.ts";
+import { DB_LOST_EXIT, exitCodeOf } from "../src/runner/lifecycle.ts";
 
 const lost = (code: string, message: string) => Object.assign(new Error(message), { code });
 
@@ -77,6 +78,20 @@ test("a broken connection is dropped; reads and work that never reached the serv
     await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("y"); });
     assert.equal(calls, 1);
     assert.equal(inserts(), 2);
+
+    // A statement that breaks mid-callback fails the transaction: the callback is not run again, and the job resumes.
+    failures.push({ match: /^INSERT/, error: lost("ECONNRESET", "read ECONNRESET") });
+    calls = 0;
+    const midway = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("z"); }).catch((e: unknown) => e);
+    assert.ok(midway instanceof ConnectionLost, String(midway));
+    assert.equal(calls, 1);
+    assert.equal(exitCodeOf(midway), DB_LOST_EXIT);
+
+    // Another network client's failure with the same socket code is the caller's own error, not a lost database connection.
+    const fetchFailed = new TypeError("fetch failed", { cause: lost("ECONNRESET", "read ECONNRESET") });
+    const other = await db.write(async () => { await db.prepare("SELECT n FROM t").all(); throw fetchFailed; }).catch((e: unknown) => e);
+    assert.equal(other, fetchFailed);
+    assert.equal(exitCodeOf(other), 1);
   } finally {
     await db.close();
   }
