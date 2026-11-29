@@ -1,7 +1,7 @@
 // Event intake (design 2.6): the one entry point emitters call (mirror, runners, pods, switches, sign-ins, due times,
 // merge events). It stores nothing itself beyond what the reducer needs and runs nothing while core_v2 is off. T1.3.
 import type { Db } from "../db/index.ts";
-import { readConfig, SETTINGS } from "../data/control/settings.ts";
+import { readConfig, SETTINGS } from "../data/control/index.ts";
 import type { Event, EventKind, ItemEvent, RecheckEvent, State, Wait } from "./contract.ts";
 import { reduce } from "./reduce.ts";
 

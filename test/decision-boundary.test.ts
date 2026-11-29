@@ -26,6 +26,12 @@ const DECIDES: Record<Kind, readonly string[]> = {
     "src/commands/resolve.ts",
     "src/workflow/retired-stops.ts",
     "src/workflow/store.ts",
+    "src/commands/apply.ts",
+    "src/item/export-intent.ts",
+    "src/item/facts.ts",
+    "src/item/migrate.ts",
+    "src/item/next.ts",
+    "src/item/reduce.ts",
   ],
 };
 /** The files that only read for showing, on a page, in a command's output, a comment or a model's context. */

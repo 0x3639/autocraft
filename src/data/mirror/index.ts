@@ -13,3 +13,4 @@ export * from "./activity.ts";
 export * from "./releases.ts";
 export * from "./images.ts";
 export type * from "./types.ts";
+export { refKey } from "./shared.ts";

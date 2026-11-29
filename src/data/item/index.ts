@@ -1,6 +1,5 @@
 // Reads and writes of the core's item tables (design 8.1): item_state, questions, item_events and effects, on SQLite and
 // Postgres. Rows come back as the contract's types; JSON columns are parsed here and nowhere else. T1.2.
-import { sql } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -107,6 +106,13 @@ export async function loadItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", item.repo).where("number", "=", item.number));
   return r ? itemRowOf(r as StateDbRow) : null;
+}
+
+/** The repo's rows in the merge queue (merge_head set), unordered: `queueOf` (src/merge/adapter.ts) ranks them. */
+export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo).where("merge_head", "is not", null));
+  return rows.map((r) => itemRowOf(r as StateDbRow));
 }
 
 /** The issue whose implementation PR is `pr` (the item_state row with that pr_number), or null. */
@@ -280,7 +286,7 @@ export async function withdrawQuestion(db: Db, id: number, why: string, at: stri
 export async function openQuestionsFor(db: Db, login: string): Promise<Question[]> {
   const q = queryDb(db);
   const needle = `%${kx.likeEscape(JSON.stringify(login))}%`;
-  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where(kx.like(db, "inbox", sql<string>`${needle}`, "\\")).orderBy("id"));
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where((eb) => kx.like(db, "inbox", eb.val(needle), "\\")).orderBy("id"));
   return rows.map((r) => questionOf(r as QuestionDbRow)).filter((x) => x.inbox.includes(login));
 }
 

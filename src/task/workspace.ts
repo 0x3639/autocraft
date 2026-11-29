@@ -8,7 +8,7 @@ import type { Db } from "../db/index.ts";
 import { assertFence } from "../db/fence.ts";
 import { addWorkspaceCalls, loadEnvs, markCalls } from "../data/build/index.ts";
 import type { WorkspaceRow } from "../data/build/index.ts";
-import { updateSession } from "../data/task/sessions.ts";
+import { updateSession } from "../data/task/index.ts";
 import { envSettings, listEnvs } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { FETCH_CALL_MS, fetchDependencies } from "../build/workspace-fetch.ts";

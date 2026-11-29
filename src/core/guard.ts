@@ -17,9 +17,9 @@ import type { Identity } from "../github/identity.ts";
 import type { RefusalCode } from "./codes.ts";
 import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
-import { queryDb } from "../db/query-db.ts";
-import { setting, SETTINGS } from "../data/control/settings.ts";
-import { AUTO_RULE } from "../item/contract.ts";
+import { setting, SETTINGS } from "../data/control/index.ts";
+import { loadItemRow } from "../data/item/index.ts";
+import { runsAs } from "../item/contract.ts";
 
 declare const guarded: unique symbol;
 
@@ -197,10 +197,10 @@ export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFilin
 
 /** The item core's merge queue row of a PR: the head next() queued it at and who approved it (src/item/contract.ts runsAs). */
 async function queuedAt(db: Db, ref: Ref): Promise<{ head: string; as: Identity } | null> {
-  const q = queryDb(db);
-  const row = await q.get(q.k.selectFrom("item_state").select(["merge_head", "approved_by"]).where("repo", "=", ref.repo).where("number", "=", ref.number));
-  if (!row?.merge_head) return null;
-  return { head: row.merge_head, as: row.approved_by && row.approved_by !== AUTO_RULE ? `user:${row.approved_by}` : "app" };
+  const row = await loadItemRow(db, ref);
+  if (!row?.mergeQueued) return null;
+  const login = runsAs(row);
+  return { head: row.mergeQueued.head, as: login ? `user:${login}` : "app" };
 }
 
 /** A live read that the PR is open at `head`, or why not. */

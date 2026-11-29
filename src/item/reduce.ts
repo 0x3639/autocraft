@@ -8,7 +8,7 @@ import type { Effect } from "../effects/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
-import { loadItems } from "../data/mirror/items.ts";
+import { loadItems } from "../data/mirror/index.ts";
 import { loadFacts } from "./facts.ts";
 import { next } from "./next.ts";
 import { applyCommands } from "../commands/apply.ts";

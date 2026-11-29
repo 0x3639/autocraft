@@ -1,8 +1,8 @@
 // The cut-over migration (design 10.4): copies only what people decided (goal, approval, parts, holds, open questions a
 // person must answer, the author ask, the implementation PR link) and lets next() derive the rest through the reducer.
 //
-// Each item with intent is one write transaction: the row's intent, its question, then one event with key MIGRATE_KEY that
-// the reducer applies, so next() sets the state. An item whose MIGRATE_KEY event is already in its history is skipped, so a
+// Each item with intent is one write transaction: the row's intent, its question, then one event with key MIGRATE_EVENT that
+// the reducer applies, so next() sets the state. An item whose MIGRATE_EVENT event is already in its history is skipped, so a
 // second run changes nothing and a run cut short is completed by the next one. A dry run does the same work and rolls each
 // transaction back after reading the item's state and line, so its report shows what a real run writes. Every other open
 // item of a tracked repo gets an idle row with no goal.
@@ -16,7 +16,7 @@ import { ask } from "./questions.ts";
 import { view } from "./view.ts";
 
 /** The event key of the migration's one event per item: its presence marks the item migrated. */
-export const MIGRATE_KEY = "core-v2-migrate";
+export const MIGRATE_EVENT = "core-v2-migrate";
 
 /**
  * The bulk CLI start of 11-25/26 (design 11, question 6): unapproved rows started from the CLI in this window that still
@@ -269,12 +269,12 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
 
   for (const i of intents) {
     const one = async (): Promise<{ state: State; line: string } | "already"> => {
-      if (await deps.eventApplied(db, i.item, MIGRATE_KEY)) return "already";
+      if (await deps.eventApplied(db, i.item, MIGRATE_EVENT)) return "already";
       const base = await deps.ensureItemRow(db, i.item, i.kind, now);
       const row: ItemRow = { ...base, ...i.row, state: interimState(i), wait: null, mergeQueued: null, updatedAt: now };
       if (!(await deps.writeItemRow(db, row, base.version))) throw new Error("the row was written meanwhile");
       if (i.ask) await deps.ask(db, i.item, i.ask, now);
-      const r = await deps.reduceItem(db, { item: i.item, at: now, key: MIGRATE_KEY, kind: i.event });
+      const r = await deps.reduceItem(db, { item: i.item, at: now, key: MIGRATE_EVENT, kind: i.event });
       const d = (await deps.describe(db, i.item)) ?? { state: r.after, line: "" };
       if (o.dryRun) throw new DryRun(d);
       return d;

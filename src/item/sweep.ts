@@ -7,8 +7,8 @@ import type { Task } from "../task/contract.ts";
 import type { Question } from "./contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
-import { loadTrackedRepos } from "../data/control/repos.ts";
-import { loadOpenNumbers } from "../data/mirror/items.ts";
+import { loadTrackedRepos } from "../data/control/index.ts";
+import { loadOpenNumbers } from "../data/mirror/index.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { recheckItem, stateOf } from "./reduce.ts";
 

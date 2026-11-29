@@ -5,13 +5,10 @@
 import type { Db } from "../db/index.ts";
 import type { ItemKey, Part, Question } from "../item/contract.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
-import { loadComments } from "../data/mirror/comments.ts";
-import { loadItems } from "../data/mirror/items.ts";
-import { refKey } from "../data/mirror/shared.ts";
-import { addGateRecord } from "../data/task/index.ts";
+import { loadComments, loadItems, refKey } from "../data/mirror/index.ts";
 import {
-  bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, noteRun, updateSession,
-} from "../data/task/sessions.ts";
+  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, noteRun, updateSession,
+} from "../data/task/index.ts";
 import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall } from "../build/workspace-call.ts";
 import { finishCallRun } from "../agents/runs.ts";

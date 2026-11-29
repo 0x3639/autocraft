@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { OldItem, OldWorkflow } from "../src/db/core-v2-cutover.ts";
 import { AUTO_RULE, type ItemKey, type ItemRow, type Reduced } from "../src/item/contract.ts";
-import { MIGRATE_KEY, intentOf, intentsOf, migrate, migrateDeps, type MigrateDeps } from "../src/item/migrate.ts";
+import { MIGRATE_EVENT, intentOf, intentsOf, migrate, migrateDeps, type MigrateDeps } from "../src/item/migrate.ts";
 import { exportIntent, foldExport } from "../src/item/export-intent.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 
@@ -147,7 +147,7 @@ test("core migrate: the dry run reports what the run writes and writes nothing; 
   const again = await migrate(db, { dryRun: false, now: T }, deps);
   assert.equal(again.rows.length, 0);
   assert.equal(again.already, real.rows.length);
-  assert.equal((await db.prepare("SELECT count(*) AS n FROM item_events WHERE event_key = ?").get(MIGRATE_KEY) as { n: number }).n, 2);
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM item_events WHERE event_key = ?").get(MIGRATE_EVENT) as { n: number }).n, 2);
 });
 
 test("core export-intent writes commands given since the switch back as old workflow rows, once", async () => {

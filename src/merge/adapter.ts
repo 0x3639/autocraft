@@ -2,17 +2,16 @@
 // each repo's queue of ready items; src/merge reports what it did as events, which the reducer applies. Nothing in
 // src/merge reads the core's state any other way.
 import type { Db } from "../db/index.ts";
-import { queryDb } from "../db/query-db.ts";
-import { setting, SETTINGS } from "../data/control/settings.ts";
-import { AUTO_RULE, type FailingTest, type ItemKey, type MergeStarted } from "../item/contract.ts";
-import { redMainHead } from "../item/red-main.ts";
+import { setting, SETTINGS } from "../data/control/index.ts";
+import { runsAs, type FailingTest, type ItemKey, type MergeStarted } from "../item/contract.ts";
 import { guardQueuedBatch, guardQueuedMerge } from "../core/guard.ts";
 import { sizeOf } from "../core/rules.ts";
 import type { Identity } from "../github/identity.ts";
-import { loadJobs } from "../data/jobs/queue.ts";
+import { loadJobs } from "../data/jobs/index.ts";
+import { mergeQueueRows } from "../data/item/index.ts";
 import { getBatch, loadBatchRun, loadBatches } from "../data/merge/index.ts";
 import { ACTIVE_BATCH, type BatchView } from "../data/merge/types.ts";
-import { loadItems, loadMainCiAt } from "../data/mirror/index.ts";
+import { loadItems } from "../data/mirror/index.ts";
 import { mergeDirect, type MergeDeps } from "./index.ts";
 import { runTrain, type BatchDeps } from "./batch.ts";
 import type { BatchCand, MemberInfo, MergeSource, MergeVerdict } from "./source.ts";
@@ -214,34 +213,14 @@ export async function mergeCallLive(db: Db, started: MergeStarted): Promise<bool
  * (higher first), then start order. A projection of next()'s results; it judges no readiness of its own (design 4.1 lives in next() only).
  */
 export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("item_state")
-    .select(["number", "merge_head", "merge_mode", "merge_queued_at", "approved_by", "weight", "started_at"])
-    .where("repo", "=", repo).where("merge_head", "is not", null));
+  const rows = await mergeQueueRows(db, repo);
   if (!rows.length) return { repo, entries: [] };
-  const items = await loadItems(db, rows.map((r) => ({ repo, number: r.number })), "pr");
-  // A red-main PR's branch names the default-branch head it was cut from; its targets are that head's failing checks.
-  const cutFrom = new Map(rows.flatMap((r) => {
-    const branch = items.get(refOf(repo, r.number))?.head_ref;
-    const head = branch ? redMainHead(branch) : null;
-    return head ? [[r.number, head] as const] : [];
+  const entries = rows.map((r): MergeQueueEntry => ({
+    item: r.item, head: r.mergeQueued!.head,
+    approver: runsAs(r),
+    rank: { redMain: r.redMain !== null, weight: r.weight, startedAt: r.started?.at ?? r.mergeQueued!.at },
+    fresh: r.mergeQueued!.mode === "direct", redMain: r.redMain,
   }));
-  const mains = await loadMainCiAt(db, [...new Set(cutFrom.values())].map((sha) => ({ repo, sha })));
-  const targets = (number: number): FailingTest[] | null => {
-    const head = cutFrom.get(number);
-    if (!head) return null;
-    const failing = JSON.parse(mains.get(`${repo}@${head}`)?.failing ?? "[]") as { name: string }[];
-    return failing.map((f) => ({ id: f.name, check: f.name }));
-  };
-  const entries = rows.map((r): MergeQueueEntry => {
-    const redMain = targets(r.number);
-    return {
-      item: { repo, number: r.number }, head: r.merge_head!,
-      approver: r.approved_by && r.approved_by !== AUTO_RULE ? r.approved_by : null,
-      rank: { redMain: redMain !== null, weight: Number(r.weight), startedAt: r.started_at ?? r.merge_queued_at ?? "" },
-      fresh: r.merge_mode === "direct", redMain,
-    };
-  });
   entries.sort((a, b) => Number(b.rank.redMain) - Number(a.rank.redMain) || b.rank.weight - a.rank.weight
     || a.rank.startedAt.localeCompare(b.rank.startedAt) || a.item.number - b.item.number);
   return { repo, entries };

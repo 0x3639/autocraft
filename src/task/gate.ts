@@ -2,8 +2,7 @@
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
 import type { Db } from "../db/index.ts";
 import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type TaskKind } from "./contract.ts";
-import { loadItems } from "../data/mirror/items.ts";
-import { refKey } from "../data/mirror/shared.ts";
+import { loadItems, refKey } from "../data/mirror/index.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { isLicenceOrOwnership, trustPath } from "./protected.ts";
