@@ -361,8 +361,12 @@ describe("next() on a pull request", () => {
     const env = { id: "k", kind: "kubernetes", enabled: true, confidential: false, health: null, settings: { workspaceSlots: 2 } } as unknown as EnvRecord;
     const full = decide(pr({ row: approved(), pods: podsOf([env], { active: 2 }) }));
     assert.ok(full.type === "start-task" && full.hold !== "harness" && full.hold.kind === "pod");
-    const holds = decide(pr({ row: approved(), pods: podsOf([env], { active: 2, holds: true }) }));
-    assert.ok(holds.type === "start-task" && holds.hold !== "harness" && holds.hold.kind === "runner", "its own ready workspace is reused");
+    const held = podsOf([env], { active: 2, holds: true });
+    const review = decide(pr({ row: approved(), pods: held }));
+    assert.ok(review.type === "start-task" && review.task.kind === "review" && review.hold !== "harness" && review.hold.kind === "pod", "a review never takes the pushing session's workspace");
+    const fix = { item: pr().item, kind: "fix" as const, scope: null, pushes: true, instruction: "tidy", trigger: {}, requestedBy: MIRA, headAtStart: "aaa1111" };
+    const holds = decide(pr({ row: approved({ requests: [fix] }), pods: held }));
+    assert.ok(holds.type === "start-task" && holds.task.pushes && holds.hold !== "harness" && holds.hold.kind === "runner", "its own ready workspace is reused");
   });
 
   test("a rule-approved PR whose later head is sensitive goes to a write-maintainer before any model call or merge", () => {
