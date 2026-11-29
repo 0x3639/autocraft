@@ -2,6 +2,7 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor } from "./topics";
 import { usePageProject, withProject } from "./scope";
+import type { AgentsResponse, HomeResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, V2Enabled } from "./v2";
 import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView } from "./types";
 import type {
   CacheReport,
@@ -214,6 +215,17 @@ export interface Api {
     send(repo: RepoName, number: number, conversation: string, text: string): Promise<{ chat: ItemChat; lines: string[] }>;
     /** Withdraws the message that waits for Opus (a said entry's canWithdraw). */
     withdraw(repo: RepoName, number: number): Promise<ItemChat>;
+  };
+  /** The new core's reads and its one request call (src/dash/api/v2). */
+  v2: {
+    enabled(): Promise<V2Enabled>;
+    items(query: ItemsQuery & { q?: string }): Promise<ItemsResponse>;
+    item(repo: RepoName, number: number): Promise<ItemResponse>;
+    home(): Promise<HomeResponse>;
+    queue(repo?: RepoName): Promise<QueueResponse>;
+    agents(): Promise<AgentsResponse>;
+    /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
+    request(body: RequestBody): Promise<RequestReply>;
   };
   /** The item in brief, for the hover card on its number. */
   itemPeek(repo: RepoName, number: number): Promise<ItemPeek>;

@@ -3,7 +3,7 @@ import type { FeatureModule } from "../../../registry/types";
 import { lazyView } from "../../../registry/lazyView";
 import { t } from "../../../../../src/i18n/index.ts";
 
-const ItemView = lazyView(() => import("./views"), "ItemView");
+const ItemView = lazyView(() => import("../core/gate"), "ItemGate");
 
 export const maintainItemModule: FeatureModule = {
   id: "maintain-item",
