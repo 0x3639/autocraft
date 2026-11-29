@@ -7,7 +7,9 @@
 // - One `unsure-rereview` audit row records the count.
 // A PR qualifies when no person has acted on it: no workflow a person started, approved, took over or stopped, and no answered
 // decision of a person; and a person's question is open on it: a live row of the automatic merge rule that nobody answered, or an
-// open decision. Runs on SQLite with backfill() (src/db.ts) and on Postgres inside migratePg's transaction (src/db/pg-triggers.ts);
+// open decision; and its repo's switch is On, since the re-review is automatic work (the switch-off migration runs first). Should a
+// runner of the release before still take a mark and store an unsure review of the old rules, that row stops sticking once a review of
+// the new rules exists at its head (src/data/review/unsure.ts). Runs on SQLite with backfill() (src/db.ts) and on Postgres inside migratePg's transaction (src/db/pg-triggers.ts);
 // the UNSURE_REREVIEW_DONE marker makes a second run change nothing. A database that never ran a job only gets the marker.
 import type { DatabaseSync } from "node:sqlite";
 import type { PgClient } from "./pg-triggers.ts";
@@ -21,7 +23,7 @@ const WHY = "reviewed again once at the release where only a named decision make
 
 /** The PRs to review again, as (repo, number). `m` is the schema prefix ("main." on SQLite). */
 const QUALIFYING = (m: string) => `SELECT i.repo, i.number FROM ${m}items i
-  JOIN ${m}tracked_repos t ON t.name = i.repo
+  JOIN ${m}tracked_repos t ON t.name = i.repo AND t.pipeline = 1
   JOIN ${m}opus_reviews o ON o.repo = i.repo AND o.number = i.number AND o.head_oid = i.head_oid
   WHERE i.kind = 'pr' AND i.state = 'OPEN' AND o.verdict IN ('take', 'take-fix') AND o.decision IS NULL
     AND (o.sure = 0 OR EXISTS (SELECT 1 FROM ${m}opus_review_history h WHERE h.repo = i.repo AND h.number = i.number AND h.head_oid = i.head_oid

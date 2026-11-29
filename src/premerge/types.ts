@@ -16,7 +16,7 @@ export function blockingOf(v: unknown): Blocking | undefined {
   return { class: b.class as BlockingClass | null, why: typeof b.why === "string" ? b.why.replace(/\s+/g, " ").trim().slice(0, BLOCKING_WHY_CHARS) : "" };
 }
 
-/** True when a classed entry does not stop an approved merge: its class is null. A missing class blocks. */
+/** True when a classed entry does not stop an approved merge: its class is null. A missing or invalid class blocks. */
 export const notBlocking = (x: { blocking?: Blocking | null }): boolean => !!x.blocking && x.blocking.class === null;
 
 export type PremergeFinding = {

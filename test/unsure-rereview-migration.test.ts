@@ -44,6 +44,9 @@ test("an old unsure take held on an unanswered rule question is reviewed again o
   // A fresh sure review at the same head lifts PR 1: its old history row does not stick.
   await again.run(again.k.updateTable("opus_reviews").set({ sure: 1, at: "2026-01-02T00:00:00Z" }).where("number", "=", 1));
   assert.deepEqual([...await loadUnsureHeads(again, [{ repo: "app", number: 1 }])], []);
+  // PR 2's old row was not lifted; a review of the new rules at its head (doubts stored) still decides, as when a runner of the old release took the mark.
+  await again.run(again.k.updateTable("opus_reviews").set({ sure: 1, doubts: "[]", at: "2026-01-02T00:00:00Z" }).where("number", "=", 2));
+  assert.deepEqual([...await loadUnsureHeads(again, [{ repo: "app", number: 2 }])], []);
   await again.run(again.k.deleteFrom("settings").where("key", "=", "schema_stamp"));
   await again.close();
   const third = await connectDb(path);

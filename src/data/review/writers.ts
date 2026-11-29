@@ -63,7 +63,8 @@ export async function saveReviews(db: Db, inputs: SaveReviewInput[]): Promise<Sa
       const r = i.review;
       const fixes = json(r.fixes), risks = JSON.stringify(r.risks), pub = r.public ? JSON.stringify(r.public) : null, claims = json(r.claims);
       const blockedBy = r.verdict === "hold" && i.blockedBy.length ? JSON.stringify(i.blockedBy) : null;
-      const decision = r.decision ? JSON.stringify(r.decision) : null, doubts = json(r.doubts ?? []);
+      // doubts is never null: a null marks a row the reviews wrote before decision and doubts, which the unsure-sticks rule reads apart (src/data/review/unsure.ts).
+      const decision = r.decision ? JSON.stringify(r.decision) : null, doubts = JSON.stringify(r.doubts ?? []);
       return {
         history: { repo: i.repo, number: i.number, head_oid: i.head, at, model: i.model, mode: i.mode, verdict: r.verdict, sure: r.sure ? 1 : 0, reason: r.reason, risks, fixes, summary: r.summary, why: r.why, public_review: pub, claims, blocked_by: blockedBy, decision, doubts, trigger, job_id: i.jobId },
         review: { repo: i.repo, number: i.number, head_oid: i.head, run_id: i.runId, at, model: i.model, mode: i.mode, base_head: i.base, verdict: r.verdict, sure: r.sure ? 1 : 0, reason: r.reason, fixes, risks, public_review: pub,

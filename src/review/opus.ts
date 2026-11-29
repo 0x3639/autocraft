@@ -443,11 +443,9 @@ export async function runOpusReview(db: Db, params: OpusParams, log: (line: stri
         const left = outcomes.filter((u) => u.outcome === "unaddressed").map((u): Doubt => ({ doubt: `an earlier fix was neither made nor explained: ${u.file}: ${u.change.length > 100 ? `${u.change.slice(0, 100)}...` : u.change}`, tried: "" }));
         if (left.length) got = { ...got, doubts: [...got.doubts ?? [], ...left], risks: [...got.risks, ...left.map(doubtRisk)] };
       }
-      // A maintainer's entry too long even for its own budget was shown by its start and end: what the middle said is a doubt.
-      if (p.maintCut && (got.verdict === "take" || got.verdict === "take-fix")) {
-        const d: Doubt = { doubt: "a maintainer's comment was too long to show whole; the review read its start and end", tried: "" };
-        got = { ...got, doubts: [...got.doubts ?? [], d], risks: [...got.risks, doubtRisk(d)] };
-      }
+      // A maintainer's entry too long even for its own budget was shown by its start and end: a risk note only, since a follow-up issue
+      // saying so would be filed on every such PR and tell nobody what to fix.
+      if (p.maintCut) got = { ...got, risks: [...got.risks, "a maintainer's comment was too long to show whole; the review read its start and end"] };
       await saveOpus(db, runId, c, { mode, base, baseRef, model: (r.ok && r.model) || deps.model, review: got, snap });
       await tally(c, got);
     } else {
