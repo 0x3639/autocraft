@@ -43,7 +43,11 @@ export type DayRunOptions = DayOptions & {
 };
 
 /** Wall-clock times of one kind of core call. */
-export type Timing = { n: number; totalMs: number; maxMs: number; p50: number; p95: number; p99: number; maxAt: string | null };
+export type Timing = {
+  n: number; totalMs: number; maxMs: number; p50: number; p95: number; p99: number; maxAt: string | null;
+  /** Postgres round trips per call, and the call's time with PS_RTT_MS added per round trip: the estimate for production. */
+  tripsP50: number; tripsMax: number; remoteP99: number; remoteMax: number;
+};
 
 export type Statement = { sql: string; n: number; totalMs: number; maxMs: number; rows: number };
 
@@ -76,6 +80,10 @@ export type DayMetrics = {
   /** First command to merge, minutes. */
   commandToMerge: { n: number; p50Min: number; p95Min: number; maxMin: number };
   /** Errors the core logged (an event not applied) and rounds that did not settle. */
+  /** Write transactions: how long each held the global writer lock (local Postgres, no network). */
+  writeLock: { n: number; p50Ms: number; p99Ms: number; maxMs: number; busiestMinute: { minute: number; n: number; heldMs: number } };
+  /** Items by state (and wait kind) at the end of each simulated hour. */
+  hourly: { hour: number; states: Record<string, number> }[];
   coreErrors: string[];
   unsettled: string[];
   turns: Record<string, number>;
@@ -84,12 +92,22 @@ export type DayMetrics = {
 
 export type DayResult = { report: SimReportFull; metrics: DayMetrics; world: Sim };
 
-const timing = (xs: { ms: number; at: string }[]): Timing => {
-  if (!xs.length) return { n: 0, totalMs: 0, maxMs: 0, p50: 0, p95: 0, p99: 0, maxAt: null };
+/** Round-trip time from a cluster pod to the PlanetScale primary, measured 11-21. */
+export const PS_RTT_MS = 20;
+
+type Sample = { ms: number; at: string; trips: number };
+
+const timing = (xs: Sample[]): Timing => {
+  if (!xs.length) return { n: 0, totalMs: 0, maxMs: 0, p50: 0, p95: 0, p99: 0, maxAt: null, tripsP50: 0, tripsMax: 0, remoteP99: 0, remoteMax: 0 };
   const sorted = [...xs].sort((a, b) => a.ms - b.ms);
   const q = (p: number) => round(sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))]!.ms);
   const max = sorted.at(-1)!;
-  return { n: xs.length, totalMs: round(xs.reduce((s, x) => s + x.ms, 0)), maxMs: round(max.ms), p50: q(0.5), p95: q(0.95), p99: q(0.99), maxAt: max.at };
+  const trips = xs.map((x) => x.trips);
+  const remote = xs.map((x) => x.ms + x.trips * PS_RTT_MS);
+  return {
+    n: xs.length, totalMs: round(xs.reduce((s, x) => s + x.ms, 0)), maxMs: round(max.ms), p50: q(0.5), p95: q(0.95), p99: q(0.99), maxAt: max.at,
+    tripsP50: pct(trips, 0.5), tripsMax: Math.max(...trips), remoteP99: pct(remote, 0.99), remoteMax: round(Math.max(...remote)),
+  };
 };
 const round = (x: number) => Math.round(x * 10) / 10;
 const pct = (xs: number[], p: number) => (xs.length ? round([...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(p * xs.length))]!) : 0);
@@ -104,9 +122,21 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
   const log = o.log ?? (() => {});
   const start = o.start ?? "2026-12-01T00:00:00.000Z";
   const t0 = Date.parse(start);
-  const emits: { ms: number; at: string }[] = [];
-  const requests: { ms: number; at: string }[] = [];
-  const steps = { item: [] as { ms: number; at: string }[], effects: [] as { ms: number; at: string }[], sweep: [] as { ms: number; at: string }[] };
+  const emits: Sample[] = [];
+  const requests: Sample[] = [];
+  const steps = { item: [] as Sample[], effects: [] as Sample[], sweep: [] as Sample[] };
+  /** Runs `fn` metered, and records its wall time and round trips. */
+  const measure = async <T>(d: Db, into: Sample[], fn: () => Promise<T>): Promise<T> => {
+    const t = performance.now();
+    let trips = 0;
+    try {
+      const { value, stats } = await d.meter(fn);
+      trips = stats.roundTrips;
+      return value;
+    } finally {
+      into.push({ ms: performance.now() - t, at: simNow(), trips });
+    }
+  };
   let world: Sim | null = null;
   const simNow = () => world?.clock.now() ?? start;
 
@@ -130,22 +160,10 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
   const timedCore: SimCore = {
     emit: async (d, ...events) => {
       for (const e of events) watch(e);
-      const t = performance.now();
-      try {
-        await emit(d, ...events);
-      } finally {
-        emits.push({ ms: performance.now() - t, at: simNow() });
-      }
+      await measure(d, emits, () => emit(d, ...events));
     },
-    request: async (d, req) => {
-      const t = performance.now();
-      try {
-        // A person's request happens at the simulated time, not the wall clock.
-        return await request(d, { ...req, at: req.at ?? simNow() });
-      } finally {
-        requests.push({ ms: performance.now() - t, at: simNow() });
-      }
-    },
+    // A person's request happens at the simulated time, not the wall clock.
+    request: async (d, req) => await measure(d, requests, () => request(d, { ...req, at: req.at ?? simNow() })),
   };
 
   // The freshness rule of src/merge/fresh.ts without git: a PR's green CI is stale once a commit the default branch gained
@@ -186,8 +204,20 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
   // ---- database load, by simulated minute and by statement
   const perMinute = new Map<number, { queries: number; ms: number }>();
   const stmts = new Map<string, Statement>();
+  const holds: number[] = [];
+  const lockByMinute = new Map<number, { n: number; heldMs: number }>();
+  let observing = true;
   const stopObserve = db.observe((e: DbEvent) => {
-    if (e.kind !== "query") return;
+    if (!observing) return;
+    if (e.kind === "write-lock") {
+      holds.push(e.holdMs);
+      const minute = Math.floor((w.clock.ms() - t0) / MIN);
+      const h = lockByMinute.get(minute) ?? { n: 0, heldMs: 0 };
+      h.n++;
+      h.heldMs += e.holdMs;
+      lockByMinute.set(minute, h);
+      return;
+    }
     const minute = Math.floor((w.clock.ms() - t0) / MIN);
     const m = perMinute.get(minute) ?? { queries: 0, ms: 0 };
     m.queries++;
@@ -217,6 +247,7 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
   const tick = o.tickMs ?? MIN;
   const maxRounds = o.maxRounds ?? 50;
   const unsettled: string[] = [];
+  const hourly: DayMetrics["hourly"] = [];
   const wall0 = performance.now();
   try {
     for (const repo of scenario.repos) if (!w.state.repos.has(repo)) await w.github.repo(repo);
@@ -225,14 +256,7 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
     // Production's daily limits (owner, 11-28); a fresh install's merge limit is 10 a day.
     for (const step of ["merge", "review-post"]) await setStageLimit(db, step, o.mergeLimit ?? 2000, "sim");
 
-    const timed = async <T>(into: { ms: number; at: string }[], fn: () => Promise<T>): Promise<T> => {
-      const t = performance.now();
-      try {
-        return await fn();
-      } finally {
-        into.push({ ms: performance.now() - t, at: clock.now() });
-      }
-    };
+    const timed = <T>(into: Sample[], fn: () => Promise<T>): Promise<T> => measure(db, into, fn);
 
     // One task job per task, as the schedule queues them.
     const flights = new Map<number, Promise<void>>();
@@ -277,6 +301,13 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
         const hour = Math.floor((clock.ms() - t0) / (60 * MIN));
         if (hour !== lastHour) {
           lastHour = hour;
+          observing = false;
+          const { q } = w.state;
+          const rows = await q.all(q.k.selectFrom("main.item_state").select(["state", "wait_kind"]));
+          observing = true;
+          const states: Record<string, number> = {};
+          for (const r of rows) { const k = r.state === "waiting" ? `waiting (${r.wait_kind})` : r.state; states[k] = (states[k] ?? 0) + 1; }
+          hourly.push({ hour, states });
           log(`sim hour ${hour}: ${w.state.writes.filter((x) => x.kind === "merge").length} merges, ${flights.size} task jobs, ${emits.length} emits, wall ${Math.round((performance.now() - wall0) / 1000)} s`);
         }
       }
@@ -344,6 +375,11 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
     directMerge: { n: mins.length, p50Min: pct(mins, 0.5), p95Min: pct(mins, 0.95), maxMin: round(Math.max(0, ...mins)), over10: directMin.filter((x) => x.min > 10).map((x) => ({ item: x.item, min: round(x.min) })) },
     batchMerges,
     commandToMerge: { n: cmd.length, p50Min: pct(cmd, 0.5), p95Min: pct(cmd, 0.95), maxMin: round(Math.max(0, ...cmd)) },
+    writeLock: {
+      n: holds.length, p50Ms: pct(holds, 0.5), p99Ms: pct(holds, 0.99), maxMs: round(Math.max(0, ...holds)),
+      busiestMinute: [...lockByMinute.entries()].reduce((a, [minute, v]) => (v.heldMs > a.heldMs ? { minute, n: v.n, heldMs: round(v.heldMs) } : a), { minute: 0, n: 0, heldMs: 0 }),
+    },
+    hourly,
     coreErrors, unsettled,
     turns: w.runners.turns() as Record<string, number>,
     podStarts: w.pods.starts(),
