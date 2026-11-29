@@ -4,6 +4,14 @@
 import { INFRA_RECHECK_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 
+/** Why a frozen feature's steps and commands refuse: the item core replaced the machinery they ran on. */
+export const OFF = {
+  security: "security scans and fixes are off until they are rebuilt on the new core",
+  nightly: "the nightly checks are off until they are rebuilt on the new core",
+  areas: "areas are off until they are rebuilt on the new core",
+  eval: "self-evaluation is off until it is rebuilt on the new core",
+} as const;
+
 export type StageId = "synced" | "classify" | "priority" | "dupes" | "labels" | "core" | "status" | "checks";
 
 export type StageDef = {
@@ -30,6 +38,8 @@ export type StageDef = {
   writes: { what: string; approval?: "label" | "comment" | "push" | "fix" | "merge" | "ci" | "main-fix" | "status" }[];
   /** What stops for a person, or null. */
   person: string | null;
+  /** Present while the stage is switched off: why. Its steps refuse, and My tasks does not offer it. */
+  off?: string;
 };
 
 export const STAGES: StageDef[] = [
@@ -137,16 +147,15 @@ export const STAGES: StageDef[] = [
     promptIds: ["eval.investigate"], promptStage: "Self-evaluation",
     writes: [{ what: "Self-evaluation issue or comment on the eval repo (setting eval_repo)" }],
     person: null,
+    off: `${OFF.nightly}; ${OFF.eval}`,
   },
 ];
 
 /**
- * Floor of the longest run of a job of a step, in minutes (StageDef.steps[].maxMin): about twice the longest realistic job, from the 30-day
- * history of finished jobs (longest done job: fixup 92 incl. one stuck check, decide 35, opus-review 33, premerge 31,
- * dupes-compare 25, cifix 17, postmerge 14, prioritize 10, labels-apply 9, classify-new 7, others under 2) and the
- * limits in the code. The runner's deadline is the larger of this and the bound the code allows (src/runner/deadlines.ts: model calls,
- * check time and lint rounds times the job's items); it stops a job past it and fails it.
- * A step with no registry entry (the security steps) gets DEFAULT_STEP_MAX_MIN.
+ * Floor of the longest run of a job of a step, in minutes (StageDef.steps[].maxMin): about twice the longest realistic job.
+ * The runner's deadline is the larger of this and the bound the code allows (src/runner/deadlines.ts: model calls and lint
+ * rounds times the job's items); it stops a job past it and fails it. A step with no registry entry (the security steps) gets
+ * DEFAULT_STEP_MAX_MIN.
  */
 export const DEFAULT_STEP_MAX_MIN = 60;
 export function stepMaxMin(step: string): number {

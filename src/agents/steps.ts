@@ -11,10 +11,6 @@ import type { ReferenceLintInput } from "../replylint.ts";
 import type { ClaudeStep, JevStep, TieredStep } from "./step.ts";
 import { parseRefereeReply, type Referee } from "../classify/parse.ts";
 import { lintEvalReply, parseEvalReply, type EvalFinding, type EvalInput } from "../eval/prompt.ts";
-import { parseCompareReply, parsePlanReply, parseScreenshotReply, type CompareParsed, type Parsed as PlanReply, type ScreenshotParsed } from "../security/plan.ts";
-import type { ScreenshotConfigBody } from "../security/screenshot-config.ts";
-import type { Crate } from "../security/types.ts";
-import type { ScreenshotCompareInput, ScreenshotPlanInput, VerifyPlanInput } from "../security/types.ts";
 import { referenceProblems, type SemanticDeps } from "../reference-lint.ts";
 import { dropTexts } from "../replylint.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
@@ -182,39 +178,6 @@ export const EVAL_INVESTIGATE: ClaudeStep<EvalInput, EvalFinding> = {
   toPrompt: (x) => [x], size: () => 1,
   lint: { fields: ["evidence"], make: () => (text) => lintEvalReply(text) },
   parse: async (text) => { const r = parseEvalReply(text); return r === null ? null : { value: r }; },
-};
-
-/** The plan reply as parsed, valid or not: an invalid plan is asked for again (the last reading stands after the last attempt). */
-export type PlanCtx = { ref: string; crates: Crate[]; label: string | null; ci: boolean };
-export const VERIFY_PLAN: ClaudeStep<VerifyPlanInput, PlanReply, PlanCtx> = {
-  provider: "claude", id: "verify.plan",
-  toPrompt: (x) => [x], size: () => 1,
-  parse: async (text, x, _ctx, c) => {
-    const value = parsePlanReply(text, c.ref, c.crates, c.label, c.ci);
-    return { value, ...(!value.ok && { rest: x }) };
-  },
-};
-
-/** The screenshot plan as parsed, valid or not: an invalid script is asked for again. `config` is the repo's screenshot config, the only source of commands. */
-export type ScreenshotCtx = { ref: string; config: Pick<ScreenshotConfigBody, "commands"> };
-export const VERIFY_SCREENSHOT: ClaudeStep<ScreenshotPlanInput, ScreenshotParsed, ScreenshotCtx> = {
-  provider: "claude", id: "verify.screenshot", attempts: 2,
-  toPrompt: (x) => [x], size: () => 1,
-  parse: async (text, x, _ctx, c) => {
-    const value = parseScreenshotReply(text, c.ref, c.config);
-    return { value, ...(!value.ok && { rest: x }) };
-  },
-};
-
-/** The before/after comparison as parsed, valid or not: an invalid reply is asked for again. The images are read from the call's checkout. */
-export type CompareCtx = { ref: string };
-export const VERIFY_COMPARE: ClaudeStep<ScreenshotCompareInput, CompareParsed, CompareCtx> = {
-  provider: "claude", id: "verify.compare", attempts: 2,
-  toPrompt: (x) => [x], size: () => 1,
-  parse: async (text, x, _ctx, c) => {
-    const value = parseCompareReply(text, c.ref);
-    return { value, ...(!value.ok && { rest: x }) };
-  },
 };
 
 /** The Sonnet referee between Jev and Haiku: a batch per call; items without a verdict are asked again. */

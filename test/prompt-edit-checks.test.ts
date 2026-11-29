@@ -59,11 +59,6 @@ test("saves are checked, rolled back and switched to the release, with their aud
     assert.equal(res.ok, false, r.why);
     assert.ok(!res.ok && res.problems.length > 0, `${r.why}: a problem is named`);
   }
-  // A sandbox path whose neighbouring editable text makes it read as another path.
-  const compare = codeBody("verify.compare");
-  const path = "⟦locked:harness⟧/repo⟦/locked⟧";
-  assert.ok(compare.includes(path));
-  assert.equal((await saveEdit(db, { id: "verify.compare", scope: "base", body: compare.replace(path, `${path}s`), note: "x", by, baseRev: null })).ok, false, "a harness path cannot grow");
   assert.equal((await saveEdit(db, { id: "classify.jev", scope: "base", body: "{}", note: "x", by, baseRev: null })).ok, false, "a Jev body without its questions is refused");
   assert.deepEqual(await rows(), [], "a refused save stores nothing");
   assert.equal(await audits(), 0);

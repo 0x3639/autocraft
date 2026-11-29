@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { connectDb } from "./helpers/raw-db.ts";
-import { actionsOf, batchAgain } from "../src/operator-actions.ts";
+import { batchAgain } from "../src/operator-actions.ts";
+import { loadFailedBatches } from "../src/data/merge/index.ts";
 import { optionalChecks, optionalChecksOf, seenChecks, setOptionalCheck } from "../src/optional-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
 
@@ -17,13 +18,6 @@ async function world() {
   ]));
   return db;
 }
-
-test("a failed verification shows as a release for the item's current head only", async () => {
-  const db = await world();
-  await db.run(db.k.insertInto("verifications").values({ repo: "app", number: 1, head_sha: "h1", kind: "k", reason: "r", state: "failed", summary: "red", created_at: t }));
-  assert.deepEqual(await actionsOf(db, "app", 1), { verifyAgain: true, batchAgain: false });
-  assert.deepEqual(await actionsOf(db, "app", 2), { verifyAgain: false, batchAgain: false });
-});
 
 test("optional checks are kept per repo, only for tracked repos, and listed from recent check results", async () => {
   const db = await world();
@@ -46,8 +40,9 @@ test("a PR held by a failed single-PR batch at its current head is released by s
     .values({ repo: "app", branch: "b", state, base_sha: "m", commit_sha: "c", summary, created_at: t, updated_at: t }).returning("id"));
   const failed = (await batch("failed", "conflict"))!.id;
   await db.run(db.k.insertInto("main.merge_batch_prs").values({ batch_id: failed, number: 1, head_oid: "h1", position: 0 }));
-  assert.equal((await actionsOf(db, "app", 1)).batchAgain, true);
+  const held = async () => (await loadFailedBatches(db, [{ repo: "app", number: 1 }])).has("app#1@h1");
+  assert.equal(await held(), true);
   await batchAgain(db, "op", "app", 1);
   assert.equal((await db.get(db.k.selectFrom("main.merge_batches").select("state").where("id", "=", failed)))!.state, "superseded");
-  assert.equal((await actionsOf(db, "app", 1)).batchAgain, false);
+  assert.equal(await held(), false);
 });

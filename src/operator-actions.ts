@@ -1,8 +1,7 @@
-// Operator releases for items that stop waiting for a person: plan Verify again after it failed or errored, try a skipped or failed issue fix again, try the integration batch
-// again after a single-PR batch failed. Each changes
-// only local tables (the pipeline then picks the item up as usual) and is audited; none writes to GitHub.
+// The operator release of a PR held by a failed single-PR integration batch: the batch is set aside so the merge queue
+// considers the PR again. It changes only local tables, is audited and writes nothing to GitHub.
 import { loadPrMirror } from "./data/mirror/index.ts";
-import { loadFailedBatches, loadVerifications, supersedeFailedBatch } from "./data/merge/index.ts";
+import { supersedeFailedBatch } from "./data/merge/index.ts";
 import { headOf } from "./core/rules.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
@@ -15,8 +14,6 @@ export class ActionError extends Error {
     this.status = status;
   }
 }
-
-export type ItemActions = { verifyAgain: boolean; batchAgain: boolean };
 
 type Item = { kind: string; state: string; head: string | null };
 
@@ -33,20 +30,6 @@ async function openItem(db: Db, repo: string, n: number): Promise<Item> {
   if (!r) throw new ActionError(404, `no item ${repo}#${n} in the mirror`);
   if (r.state !== "OPEN") throw new ActionError(409, `${repo}#${n} is not open`);
   return r;
-}
-
-const isFailedVerify = (v: { state: string } | undefined): boolean => v?.state === "failed" || v?.state === "error";
-/** The legacy fix step's stopped attempt; the fix step is retired, so there is none. */
-export const stoppedFix = async (_db: Db, _repo: string, _n: number): Promise<{ state: string; round: number; retries: number; push_tries: number; reason: string | null; summary: string | null } | null> => null;
-
-/** Which releases apply to the item now; the Item page shows only these. */
-export async function actionsOf(db: Db, repo: string, n: number): Promise<ItemActions> {
-  const refs = [{ repo, number: n }];
-  // The current head is known only with the item, so each source is read for every head of the PR: one wave.
-  const [r, verifications, batches] = await db.together(() => Promise.all([itemOf(db, repo, n), loadVerifications(db, refs, { tasks: false }), loadFailedBatches(db, refs)]));
-  if (!r || r.state !== "OPEN" || r.kind !== "pr" || !r.head) return { verifyAgain: false, batchAgain: false };
-  const at = `${repo}#${n}@${r.head}`;
-  return { verifyAgain: isFailedVerify(verifications.get(at)), batchAgain: batches.has(at) };
 }
 
 /** Marks the failed batch that holds the PR's current head superseded, keeping its summary, so the merge queue considers the PR again. */

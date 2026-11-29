@@ -29,7 +29,7 @@ export function satisfies(caps: Capabilities, req: Requires): boolean {
   return true;
 }
 
-const SWITCHED = [["pr-build", "pr-builds"], ["nightly", "nightly"], ["screenshot", "screenshots"]] as const;
+const SWITCHED = [["pr-build", "pr-builds"], ["nightly", "nightly"]] as const;
 
 /** The settings a choice over `inputs` reads: the build switches of the candidates' repos. */
 export const claimConfigKeys = (inputs: Pick<ClaimInputs, "candidates">): string[] =>

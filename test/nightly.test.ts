@@ -52,7 +52,7 @@ async function finishTasks(db: Db, f: Fake, fail: string[] = []): Promise<void> 
 }
 const resultState = async (db: Db, check: string, run?: number): Promise<string | undefined> =>
   (await db.get(db.k.selectFrom("nightly_results").select("state").where("check_id", "=", check).$if(!!run, (q) => q.where("run_id", "=", run!)).orderBy("run_id", "desc").limit(1)))?.state;
-const count = async (db: Db, table: "nightly_runs" | "nightly_results" | "build_tasks" | "nightly_bench" | "decisions"): Promise<number> =>
+const count = async (db: Db, table: "nightly_runs" | "nightly_results" | "build_tasks" | "nightly_bench"): Promise<number> =>
   (await db.get(db.k.selectFrom(table).select((eb) => eb.fn.countAll<number>().as("n"))))!.n;
 
 test("off by default: no repo due, no rows, no tasks; on for repo a only: a's selected checks queue at priority -20, once a day", async () => {
@@ -171,7 +171,6 @@ test("an audit failure lists advisory ids only; experimental checks ask nothing"
   await runNightly(db, { repo: "a" }, quiet, f.deps);
   await finishTasks(db, f, ["asan test"]);
   await runNightly(db, { repo: "a" }, quiet, f.deps);
-  assert.equal(await count(db, "decisions"), 0);
   await assert.rejects(openNightlyIssue(db, { repo: "a", checkId: "asan", by: "op" }, f.deps), /experimental/);
 });
 

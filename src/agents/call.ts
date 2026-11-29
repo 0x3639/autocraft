@@ -7,6 +7,7 @@ import { loadRunningCounts } from "../data/inference/index.ts";
 import { cachedSnapshot, dropSnapshotCache } from "../data/runners/index.ts";
 import type { Db } from "../db/index.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { TASK_PROMPT_IDS } from "../prompts/tasks.ts";
 
 /** Set by the job process: which job and step the calls belong to, and whether a cancel was asked. */
 export type CallContext = { jobId: number; step: string; stage: number; /** Queue class of the step (StepDef.priority). */ class?: 0 | 1 | 2; /** The job's repo param. */ repo?: string; cancelled(): Promise<boolean>; /** True once the job is cancelled or the pipeline is switched off: no new model call starts. */ stopping?(): Promise<boolean> };
@@ -31,27 +32,24 @@ export const unitCalled = (): void => { const u = units.getStore(); if (u) u.cal
 /** Queue fields of a call made now: the job's repo and the queue class of the call's prompt. */
 export const callQueue = (promptId: string): { repo: string | null; cls: 0 | 1 | 2; jobId: number | null } => ({ repo: context?.repo ?? null, cls: currentClass(promptId), jobId: context?.jobId ?? null });
 
-/** Step names for calls made outside a job (the classify and decide commands). */
+/** The item core's task step, which every item.session and task.* call belongs to. */
+const TASK_STEP = { step: "task", stage: 6 };
+
+/** Step names for calls made outside a job (the classify command, the Discord bot, the answer reader). */
 const PROMPT_STEP: Record<string, { step: string; stage: number }> = {
   "classify.haiku": { step: "classify-new", stage: 2 }, "classify.jev": { step: "classify-new", stage: 2 }, "referee.sonnet": { step: "referee", stage: 2 },
-  "fixup.patch": { step: "fixup", stage: 6 }, "verify.plan": { step: "verify", stage: 6 }, "verify.screenshot": { step: "verify", stage: 6 }, "verify.compare": { step: "verify-collect", stage: 6 },
-  "verify.summary": { step: "verify-collect", stage: 6 }, "priority.jev": { step: "prioritize", stage: 2 }, "priority.haiku": { step: "prioritize", stage: 2 },
+  "priority.jev": { step: "prioritize", stage: 2 }, "priority.haiku": { step: "prioritize", stage: 2 },
   "dupes.jev": { step: "dupes", stage: 3 }, "dupes.haiku": { step: "dupes", stage: 3 },
-  "review.opus": { step: "opus-review", stage: 5 }, "postmerge.opus": { step: "postmerge", stage: 8 }, "premerge.opus": { step: "premerge", stage: 6 },
   "dupes.compare-prs.opus": { step: "dupes-compare", stage: 3 }, "dupes.compare-issues.sonnet": { step: "dupes-compare", stage: 3 },
-  "fixup.check": { step: "fixup", stage: 6 },
-  "conversation.turn": { step: "conversation", stage: 3 }, "interactive.conversation-turn": { step: "conversation", stage: 3 },
   "areas.jev": { step: "classify-new", stage: 2 }, "areas.haiku": { step: "classify-new", stage: 2 },
   "areas.propose": { step: "areas-propose", stage: 2 }, "areas.suggest": { step: "areas-suggest", stage: 2 },
-  "fixup.conflict": { step: "fixup", stage: 6 }, "discord.signal.jev": { step: "discord-signal", stage: 3 }, "discord.signal.haiku": { step: "discord-signal", stage: 3 },
-  "discord.issue-questions": { step: "discord-issue", stage: 3 }, "discord.issue-draft": { step: "discord-issue", stage: 3 }, "discord.junk.jev": { step: "discord-issue", stage: 3 }, "discord.junk.haiku": { step: "discord-issue", stage: 3 }, "postmerge.blocking.jev": { step: "postmerge", stage: 8 }, "postmerge.blocking.haiku": { step: "postmerge", stage: 8 },
+  "discord.signal.jev": { step: "discord-signal", stage: 3 }, "discord.signal.haiku": { step: "discord-signal", stage: 3 },
+  "discord.issue-questions": { step: "discord-issue", stage: 3 }, "discord.issue-draft": { step: "discord-issue", stage: 3 }, "discord.junk.jev": { step: "discord-issue", stage: 3 }, "discord.junk.haiku": { step: "discord-issue", stage: 3 },
   "discord.result.haiku": { step: "discord-result", stage: 3 },
   "command.read": { step: "command-read", stage: 3 }, "interactive.command-read": { step: "command-read", stage: 3 }, "command.read.jev": { step: "command-read", stage: 3 },
-  "fix.session": { step: "fixup", stage: 6 }, "cifix.patch": { step: "cifix", stage: 6 }, "mainfix.classify": { step: "main-fix", stage: 6 },
-  "lint.reference.jev": { step: "opus-review", stage: 5 }, "lint.reference.haiku": { step: "opus-review", stage: 5 },
-  "security.model": { step: "security-scan", stage: 9 }, "security.area": { step: "security-scan", stage: 9 }, "security.verify": { step: "security-scan", stage: 9 },
-  "security.scantest": { step: "security-scan", stage: 9 }, "security.fix": { step: "security-fix", stage: 9 }, "security.fixcheck": { step: "security-fix", stage: 9 }, "security.session": { step: "security-fix", stage: 9 },
-  "implement.session": { step: "implement", stage: 7 }, "review.issue": { step: "issue-review", stage: 5 },
+  "lint.reference.jev": TASK_STEP, "lint.reference.haiku": TASK_STEP,
+  "item.session": TASK_STEP, "task.push-check": TASK_STEP,
+  ...Object.fromEntries(TASK_PROMPT_IDS.map((id) => [id, TASK_STEP])),
 };
 
 /** The step a call of `promptId` made now is stored under (stepOf), for room and taker questions; undefined when neither is known. */
@@ -82,9 +80,7 @@ export class ItemWithdrawnError extends NoTakerError {}
 export const isHalt = (e: unknown): boolean => e instanceof CancelledError || e instanceof StoppedError || e instanceof NoTakerError;
 
 /** Queue class of a call outside a job, from the step its prompt belongs to (inside a job the step's priority is used). */
-const classOfStep = (step: string): 0 | 1 | 2 =>
-  step.startsWith("security-") ? 2
-    : ["fixup", "cifix", "main-fix", "verify", "verify-collect", "premerge", "opus-review", "decide", "conversation"].includes(step) ? 1 : 0;
+const classOfStep = (step: string): 0 | 1 | 2 => (step.startsWith("security-") ? 2 : step === "task" || step === "effects" ? 1 : 0);
 
 /** The queue class of the call being made: the job step's priority, or for calls outside a job the class of the prompt's step. */
 export const currentClass = (promptId?: string): 0 | 1 | 2 =>

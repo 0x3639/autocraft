@@ -7,7 +7,6 @@ import { describe, test } from "node:test";
 import { askClaude, type SessionAsk } from "../src/classify/run.ts";
 import { claudeArgs, claudeParts } from "../src/prompts/index.ts";
 import { SAMPLE_COMPARE_PRS } from "../src/prompts/samples.ts";
-import { SAMPLE_VERIFY_PLAN } from "../src/security/types.ts";
 import { BatchReader, buildCheckout, holdCheckouts, pruneCheckouts, safePath } from "../src/sandbox/checkout.ts";
 import { REPO_PATH, sandboxCommand } from "../src/sandbox/command.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";
@@ -61,7 +60,7 @@ describe("sandbox command", () => {
 
 describe("sandbox adoption", () => {
   const cases = [
-    ["dupes.compare-prs.opus", SAMPLE_COMPARE_PRS, 20], ["verify.plan", SAMPLE_VERIFY_PLAN, 20],
+    ["dupes.compare-prs.opus", SAMPLE_COMPARE_PRS, 20],
   ] as const;
   for (const [id, sample, turns] of cases) {
   }

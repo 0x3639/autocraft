@@ -25,13 +25,9 @@ async function queueCall(w: World, id: number, queuedSince: number): Promise<voi
   }));
 }
 
-test("a stalled approved item and a call queued past an idle Task Runner make one group each, and a later run adds only new evidence", async () => {
+test("a call queued past an idle Task Runner makes one group, and a later run adds only new evidence", async () => {
   const w = current = await (await world()).repo();
   await setEvalRepo(w.db, "app", OPERATOR);
-  await w.db.run(w.db.k.insertInto("item_workflows").values({
-    repo: "app", number: 3, kind: "pr", entry: "review", state: "waiting", started_by: "maintainer", started_at: iso(NOW - 5 * H), started_via: "github",
-    approved_by: "maintainer", approved_at: iso(NOW - 5 * H), step: "premerge", updated_at: iso(NOW - 3 * H),
-  }));
   await w.db.run(w.db.k.insertInto("remote_helpers").values({ token_id: 1, login: "maintainer", readiness: "ready", harness: "claude", models: "{}", reserve: "{}", reported_at: NOW, slots: 2, busy: 0 }));
   await queueCall(w, 41, NOW - 45 * 60_000);
 
@@ -43,13 +39,13 @@ test("a stalled approved item and a call queued past an idle Task Runner make on
   const seen = async () => [...(await loadEvalCauses(w.db)).values()].map((c) => [c.key, c.seen, c.verdict]).sort();
 
   await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps(NOW));
-  assert.deepEqual(await seen(), [["queued-call:fixup", 1, "not-defect"], ["stalled-item:waiting:premerge", 1, "not-defect"]]);
+  assert.deepEqual(await seen(), [["queued-call:fixup", 1, "not-defect"]]);
 
   await queueCall(w, 42, NOW - 10 * 60_000);
   await w.db.run(w.db.k.updateTable("remote_helpers").set({ reported_at: NOW + H }));
   await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps(NOW + H));
-  assert.deepEqual(await seen(), [["queued-call:fixup", 2, "not-defect"], ["stalled-item:waiting:premerge", 1, "not-defect"]]);
-  assert.deepEqual(asked.sort(), ["queued-call:fixup", "stalled-item:waiting:premerge"], "a group that grew within a day is not investigated again");
+  assert.deepEqual(await seen(), [["queued-call:fixup", 2, "not-defect"]]);
+  assert.deepEqual(asked, ["queued-call:fixup"], "a group that grew within a day is not investigated again");
 });
 
 test("a real defect is filed once; new evidence becomes one comment a day on that issue, and private repos stay out of the text", async () => {
@@ -103,8 +99,8 @@ test("posted text carries no known login (bare, mentioned, in code or a path), h
     fix: "Queue the answer. Seen as `@dana-k` in /home/dana-k/x, /Users/jdoe/y and C:\\Users\\jdoe\\z, users/bob-dev, dana-k/pub, github.com/dana-k/x, k8s.example-host.dev, autocraft-db.craft.svc.cluster.local:5432 and `secretrepo.git`.",
   };
   await saveEvalCauses(w.db, [{
-    key: "answer-ran-nothing", detector: "answer-ran-nothing", summary: "s", state: "investigated", firstSeen: iso(NOW - H), lastSeen: iso(NOW), seen: 1,
-    evidence: [{ id: "answer:3", at: iso(NOW), note: "answered by dana-k", ref: { repo: "app", number: 3 } }],
+    key: "queued-call:fixup", detector: "queued-call-idle-runner", summary: "s", state: "investigated", firstSeen: iso(NOW - H), lastSeen: iso(NOW), seen: 1,
+    evidence: [{ id: "call:3", at: iso(NOW), note: "answered by dana-k", ref: { repo: "app", number: 3 } }],
     investigatedAt: iso(NOW), investigatedSeen: 1, verdict: "defect", failures: 0, finding, model: "claude-opus-5-5", runId: "r", issueNumber: null, filedAt: null, reportedSeen: 0, commentedAt: null, attempts: 0, note: null,
   }]);
   const posted: string[] = [];

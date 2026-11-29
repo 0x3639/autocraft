@@ -8,7 +8,7 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { envVar } from "../env.ts";
-import { stageOfStep } from "../stages/registry.ts";
+import { OFF, stageOfStep } from "../stages/registry.ts";
 import { byOfJob } from "../github/guard.ts";
 import { stepDeadlineMin } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
@@ -123,13 +123,6 @@ export function modelsOf(step: StepDef | undefined, params: Params): string[] {
 
 /** Models that run on a Task Runner (everything but Jev). */
 export const usesClaude = (models: string[]): boolean => models.some((m) => m !== "jev");
-
-/** Why a frozen feature's steps refuse: the item core replaced the machinery they ran on. */
-const OFF = {
-  security: "security scans and fixes are off until they are rebuilt on the new core",
-  nightly: "the nightly checks are off until they are rebuilt on the new core",
-  areas: "areas are off until they are rebuilt on the new core",
-};
 
 const SECURITY_FINDING_PARAMS: ParamDef[] = [
   { name: "repo", label: "Repo", kind: "repo", required: true },
@@ -317,7 +310,7 @@ export const STEPS: StepDef[] = [
     name: "security-fix",
     priority: 2,
     title: "Security fix",
-    description: "Writes the private fix of one finding on the scan's pinned commit: Opus writes the patch and a regression test, the worker container builds and tests it, and Opus reviews the diff. A failed round is repeated in the same model session while the prompt cache is warm. With fix sessions on for security fixes (setting fix_sessions), each round is a turn of the finding's fix session instead: Opus edits the tree of a workspace in a confidential kubernetes environment seeded at the pinned commit and runs the crate's tests there, and a failed round goes back to the same session. The commit stays in the local cache and is never pushed. Starts on its own when verify confirms the finding, once per finding; after a failed fix an operator starts it again from the finding page. Nothing goes to GitHub.",
+    description: "Writes the private fix of one finding on the scan's pinned commit: Opus writes the patch and a regression test, the worker container builds and tests it, and Opus reviews the diff. A failed round is repeated in the same model session while the prompt cache is warm. The commit stays in the local cache and is never pushed. Starts on its own when the scan confirms the finding, once per finding; after a failed fix an operator starts it again from the finding page. Nothing goes to GitHub.",
     stage: 9,
     requires: "operator",
     models: ["opus"],
@@ -329,7 +322,7 @@ export const STEPS: StepDef[] = [
     name: "security-land",
     priority: 2,
     title: "Land a security fix",
-    description: "Opens the finding's fix as a plain pull request from the pipeline's fork, with a neutral branch, title and description. The normal Verify and merge path takes it from there. Started only by an operator.",
+    description: "Opens the finding's fix as a plain pull request from the pipeline's fork, with a neutral branch, title and description. From there it is an ordinary pull request of the repo. Started only by an operator.",
     stage: 9,
     requires: "operator",
     exclusive: "security-write",
@@ -364,7 +357,7 @@ export const STEPS: StepDef[] = [
   {
     name: "rank",
     title: "Rank open items",
-    description: "Computes the work rank of every open item: priority level (raised by one for the security flag), type label, size (changed lines of a PR, the Fix triage's estimate for an issue), then reach. Review, Fix (which skips P4), Verify, Fix-up, Decide and the merge queue take their items in this order. Calls no model and writes nothing to GitHub.",
+    description: "Computes the work rank of every open item: priority level (raised by one for the security flag), type label, size (changed lines of a PR; an issue has none), then reach. Task Runners take the calls of items nobody started in this order, after started work. Calls no model and writes nothing to GitHub.",
     stage: runStage("rank"),
     requires: "operator",
     exclusive: "rank",
@@ -447,11 +440,8 @@ export const STEPS: StepDef[] = [
     requires: "operator",
     models: ["opus"],
     params: [{ name: "repo", label: "Repo", kind: "repo", required: true, help: "the eval repo (setting eval_repo)" }],
-    // It reads the old core's frozen tables, so it is off until it is rebuilt on the item core.
-    check: async () => "self-evaluation is off until it is rebuilt on the new core",
-    run: async () => {
-      throw new Error("self-evaluation is off until it is rebuilt on the new core");
-    },
+    check: async () => OFF.eval,
+    run: async () => { throw new Error(OFF.eval); },
   },
   // The item core (core v2). Each step does nothing while the core_v2 setting is off; src/runner/core-schedule.ts queues them.
   {
