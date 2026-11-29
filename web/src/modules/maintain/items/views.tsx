@@ -4,7 +4,7 @@
 // row click opens the item beside the list (`open=<repo>/<n>`). People who may send commands tick items, which brings up the
 // command bar at the bottom; the ticks are the command's items, kept across pages and searches, and the bar takes only the
 // command's words. The command runs for each item on its own.
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref, type RefObject } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref, type RefObject } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import {
   CaretDownIcon, ChatCircleIcon, CheckCircleIcon, CircleDashedIcon, DiscordLogoIcon, FunnelIcon, GitPullRequestIcon, HourglassMediumIcon, PaperPlaneRightIcon, PlayIcon, QuestionIcon, RadioButtonIcon,
@@ -12,7 +12,7 @@ import {
 } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import {
-  AUTOCRAFT_STATES, DEFAULT_QUERY, itemOfValue, itemsTerm, KINDS, MAX_ITEMS, PRESETS, PRIORITIES, parseItemQuery, presetOf, splitWords, STEPS, termValues, tokens, withTerm,
+  AUTOCRAFT_STATES, COMMON_SEARCHES, DEFAULT_QUERY, itemOfValue, itemsTerm, KINDS, MAX_ITEMS, QUICK_VIEWS, VIEWER_QUERY, PRIORITIES, parseItemQuery, presetOf, type Preset, splitWords, STEPS, termValues, tokens, withTerm,
   type QueryKey, type QueryTerm, type StepValue,
 } from "../../../../../src/core/item-query.ts";
 import { itemsIn, listForm, parse } from "../../../../../src/workflow/parse.ts";
@@ -45,7 +45,6 @@ import { Panel, PanelGroup } from "react-resizable-panels";
 import { useShortcutHelp } from "../../../shell/keyboard";
 import { layoutStorage } from "../../../shell/layoutStorage";
 import { ResizeHandle } from "../../../ui/atoms/ResizeHandle";
-import { OverflowMenu } from "../../../ui/molecules/OverflowMenu";
 import { OPEN_PARAM, openItemAttrs, parseOpenItem, readableSearch, useOpenItem } from "./openItem";
 import { ItemPanel } from "./ItemPanel";
 
@@ -77,7 +76,8 @@ function useBrowseUrl() {
   const loc = useLocation();
   const navigate = useNavigate();
   const params = useMemo(() => new URLSearchParams(loc.search), [loc.search]);
-  const q = params.get("q") ?? legacyQuery(params) ?? DEFAULT_QUERY;
+  const home = useUser().role === "viewer" ? VIEWER_QUERY : DEFAULT_QUERY;
+  const q = params.get("q") ?? legacyQuery(params) ?? home;
   const offset = Math.max(0, Number(params.get("offset")) || 0);
   const meaning = params.get("by") === "meaning";
   const write = (next: URLSearchParams) => {
@@ -90,12 +90,12 @@ function useBrowseUrl() {
     const no = (next.q !== undefined && nq !== q) || nm !== meaning ? 0 : next.offset ?? offset;
     const p = new URLSearchParams(loc.search);
     for (const k of ["q", "by", "offset", ...LEGACY]) p.delete(k);
-    if (nq !== DEFAULT_QUERY) p.set("q", nq);
+    if (nq !== home) p.set("q", nq);
     if (nm) p.set("by", "meaning");
     if (no) p.set("offset", String(no));
     write(p);
   };
-  return { q, offset, meaning, opened: parseOpenItem(params.get(OPEN_PARAM)), go };
+  return { q, home, offset, meaning, opened: parseOpenItem(params.get(OPEN_PARAM)), go };
 }
 
 const AUTOCRAFT_WORD: Record<BrowseAutocraft, { label: string; tone: Tone } | null> = {
@@ -477,8 +477,18 @@ function FilterControls({ q, set, facets, repos, meaning }: { q: string; set: (q
   const any: [string, string] = ["", t("Any")];
   const states = termValues(q, "state");
   const area = one("area");
+  const common = presetOf(q);
   return (
     <>
+      <FilterField
+        label={t("Common searches")}
+        value={COMMON_SEARCHES.find((c) => c === common)?.id ?? ""}
+        onChange={(id) => {
+          const c = COMMON_SEARCHES.find((x) => x.id === id);
+          if (c) set(c.query);
+        }}
+        options={[["", t("Choose")], ...COMMON_SEARCHES.map((c): [string, string] => [c.id, t(c.label)])]}
+      />
       {repos && <FilterField label={t("Repository")} value={one("repo")} onChange={setOne("repo")} options={[any, ...pairs(withCurrent(repos, one("repo")))]} />}
       <FilterField label={t("Type")} value={one("type")} onChange={setOne("type")} options={[any, ["issue", t("Issues")], ["pr", t("Pull requests")]]} />
       <FilterField label={t("State")} value={states.length === 1 ? states[0]! : ""} onChange={setOne("state")} options={[any, ["open", t("Open")], ["closed", t("Closed")], ["merged", t("Merged")]]} />
@@ -534,11 +544,12 @@ function termLabel(term: QueryTerm): string {
 type ActiveFilter = { key: string; label: string; without: string };
 
 /** The qualifiers of `q` as removable filters, sort aside; an `items:` term is one filter per item. */
-function activeFilters(q: string): { chips: ActiveFilter[]; count: number } {
+function activeFilters(q: string, skip: readonly string[] = []): { chips: ActiveFilter[]; count: number } {
   const toks = tokens(q);
   const chips: ActiveFilter[] = [];
   let count = 0;
   toks.forEach((tok, i) => {
+    if (skip.includes(tok)) return;
     const p = parseItemQuery(tok);
     const term = p.terms.length === 1 ? p.terms[0]! : null;
     if (!term) return;
@@ -725,71 +736,27 @@ function MatchToggle({ meaning, onChange, className }: { meaning: boolean; onCha
   );
 }
 
-/**
- * The views as chips that wrap to at most two lines; those that do not fit go into a More menu, and the picked one always shows.
- * The chips are measured in a hidden copy of the row.
- */
-function ViewChips({ picked, counts, onPick }: { picked: string | null; counts: Record<string, number> | null; onPick: (query: string) => void }) {
-  const box = useRef<HTMLDivElement>(null);
-  const ruler = useRef<HTMLDivElement>(null);
-  const [fit, setFit] = useState(PRESETS.length);
-  const count = (id: string) => (counts ? num(counts[id] ?? 0) : undefined);
-  useLayoutEffect(() => {
-    const el = box.current, m = ruler.current;
-    if (!el || !m) return;
-    const GAP = 8;
-    const calc = () => {
-      const widths = [...m.children].map((c) => (c as HTMLElement).offsetWidth);
-      const more = widths.pop()!;
-      const lines = (ws: number[]) => {
-        let n = 1, x = 0;
-        for (const w of ws) x = x && x + GAP + w > el.clientWidth ? (n++, w) : x ? x + GAP + w : w;
-        return n;
-      };
-      let n = PRESETS.length;
-      if (lines(widths) > 2) while (n > 1 && lines([...widths.slice(0, n), more]) > 2) n--;
-      setFit(n);
-    };
-    calc();
-    const ro = new ResizeObserver(calc);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [counts]);
-  const at = PRESETS.findIndex((p) => p.id === picked);
-  const shown = fit >= PRESETS.length ? [...PRESETS] : at >= fit ? [...PRESETS.slice(0, fit - 1), PRESETS[at]!] : PRESETS.slice(0, fit);
-  const rest = PRESETS.filter((p) => !shown.includes(p));
-  const chipCls = "shrink-0 max-md:h-11";
+/** The quick view `q` is: the one with the most of its terms in `q`; null when none is. */
+function quickOf(q: string): Preset | null {
+  const have = new Set(tokens(q));
+  let best: Preset | null = null;
+  for (const v of QUICK_VIEWS) {
+    const need = tokens(v.query);
+    if (need.every((x) => have.has(x)) && (!best || need.length > tokens(best.query).length)) best = v;
+  }
+  return best;
+}
+
+/** The staff's quick views, one row under the search box. */
+function QuickViews({ picked, counts, onPick }: { picked: string | null; counts: Record<string, number> | null; onPick: (query: string) => void }) {
   return (
-    <div className="relative -m-1 overflow-hidden p-1">
-      <div ref={box} className="flex flex-wrap gap-2" role="group" aria-label={t("Views")}>
-        {shown.map((p) => (
-          <Chip key={p.id} active={picked === p.id} className={chipCls} count={count(p.id)} onClick={() => onPick(p.query)}>
-            {t(p.label)}
-          </Chip>
-        ))}
-        <OverflowMenu
-          label={t("More views")}
-          actions={rest.map((p) => ({ key: p.id, label: counts ? `${t(p.label)} (${count(p.id)})` : t(p.label), onSelect: () => onPick(p.query) }))}
-          trigger={
-            <Chip caret className={chipCls}>
-              {t("More")}
-            </Chip>
-          }
-        />
-      </div>
-      <div ref={ruler} aria-hidden className="pointer-events-none invisible absolute left-0 top-0 flex gap-2 whitespace-nowrap">
-        {PRESETS.map((p) => (
-          <span key={p.id} className={cn("chip", chipCls)}>
-            {t(p.label)}
-            {counts && <span className="num opacity-60">{count(p.id)}</span>}
-          </span>
-        ))}
-        <span className={cn("chip", chipCls)}>
-          {t("More")}
-          <CaretDownIcon className="text-[10px] opacity-60" />
-        </span>
-      </div>
-    </div>
+    <Segmented
+      label={t("Views")}
+      value={picked ?? ""}
+      onChange={(id) => onPick(QUICK_VIEWS.find((v) => v.id === id)!.query)}
+      options={QUICK_VIEWS.map((v) => ({ value: v.id, label: t(v.label), ...(counts && { count: counts[v.id] ?? 0 }) }))}
+      className="flex-nowrap"
+    />
   );
 }
 
@@ -877,10 +844,11 @@ export function ItemsView(props: ViewProps) {
   const { data: counts } = useQuery("maintain-browse:presets", (a) => a.maintain.browse({ q: "", limit: 1, presets: true }));
   const { data: repoList } = useQuery("maintain-browse:repos", (a) => a.repos(), { enabled: !project });
   const preset = presetOf(url.q);
+  const quick = user.role === "viewer" ? null : quickOf(url.q);
   // Sorted by when they were opened, rows show that time instead of the last update.
   const byCreated = parseItemQuery(url.q).sort.by === "created";
   const set = (q: string) => url.go({ q });
-  const active = activeFilters(url.q);
+  const active = activeFilters(url.q, quick ? tokens(quick.query) : []);
 
   // `open=<repo>/<n>`: the item shown beside the list on desktop.
   const openItem = useOpenItem();
@@ -973,6 +941,8 @@ export function ItemsView(props: ViewProps) {
             </span>
           </div>
 
+          {user.role !== "viewer" && <QuickViews picked={quick?.id ?? null} counts={counts?.presets ?? null} onPick={set} />}
+
           {active.chips.length > 0 && (
             <ul className="flex flex-wrap gap-1.5" aria-label={t("Active filters")}>
               {active.chips.map((c) => (
@@ -995,15 +965,13 @@ export function ItemsView(props: ViewProps) {
             </div>
           )}
 
-          <ViewChips picked={preset?.id ?? null} counts={counts?.presets ?? null} onPick={set} />
-
-          {data && data.unknown.length > 0 && <p className="text-sm text-warn">{t("Not applied: {terms}", { terms: data.unknown.join(" ") })}</p>}
+                    {data && data.unknown.length > 0 && <p className="text-sm text-warn">{t("Not applied: {terms}", { terms: data.unknown.join(" ") })}</p>}
           <div className="flex min-h-8 items-center justify-between gap-2 text-sm text-ink/70">
             <span aria-live="polite" className="num">
               {data ? (data.total === 1 ? t("1 item") : t("{n} items", { n: num(data.total) })) : ""}
             </span>
             {!preset && (
-              <Button variant="ghost" onClick={() => set(DEFAULT_QUERY)} className="max-md:h-11">
+              <Button variant="ghost" onClick={() => set(url.home)} className="max-md:h-11">
                 {t("Clear search")}
               </Button>
             )}

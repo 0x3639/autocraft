@@ -272,22 +272,30 @@ export function withFlag(q: string, flag: string, on: boolean): string {
 
 export type Preset = { id: string; label: string; query: string };
 
-/** The page's views: each sets the whole query. The first is the page's default. Labels are English keys for t(). */
-export const PRESETS: readonly Preset[] = [
-  { id: "open", label: "Open", query: "is:open" },
-  { id: "new", label: "New, no labels", query: "is:open no:label sort:created" },
-  { id: "hot", label: "Most discussed", query: "is:open sort:comments" },
-  { id: "discord", label: "On Discord", query: "is:open discord:mentioned sort:discord" },
-  { id: "bugs", label: "Bugs to fix", query: "is:issue is:open kind:bug priority:P0,P1 no:pr sort:priority" },
-  { id: "ready", label: "Ready to merge", query: "is:pr is:open ci:green review:clean is:approved" },
-  { id: "running", label: "AutoCraft working", query: "is:open autocraft:running" },
-  { id: "waiting", label: "Waiting on a person", query: "is:open autocraft:waiting" },
-  { id: "author", label: "Waiting for the author", query: "is:open autocraft:author" },
-  { id: "outside", label: "Outside contributors waiting", query: "is:open is:outside no:response sort:created-asc" },
-  { id: "duplicates", label: "Duplicates", query: "is:open is:duplicate" },
+/** The Items page's quick views: staff pick between them, viewers see none. Labels are English keys for t(). */
+export const QUICK_VIEWS: readonly Preset[] = [
+  { id: "needs", label: "Needs you", query: "is:open is:asked" },
   { id: "mine", label: "Mine", query: "is:open is:mine" },
+  { id: "all", label: "All", query: "is:open" },
 ];
-export const DEFAULT_QUERY = PRESETS[0]!.query;
+
+/** Common searches in the Filters panel: each sets the whole query. */
+export const COMMON_SEARCHES: readonly Preset[] = [
+  { id: "new", label: "New", query: "is:open no:label sort:created" },
+  { id: "hot", label: "Hot", query: "is:open sort:comments" },
+  { id: "discord", label: "Discord", query: "is:open discord:mentioned sort:discord" },
+  { id: "bugs", label: "Bugs", query: "is:issue is:open kind:bug priority:P0,P1 no:pr sort:priority" },
+  { id: "ready", label: "Ready", query: "is:pr is:open ci:green review:clean is:approved" },
+  { id: "running", label: "Working", query: "is:open autocraft:running" },
+  { id: "waiting", label: "Waiting", query: "is:open autocraft:waiting" },
+  { id: "duplicates", label: "Duplicates", query: "is:open is:duplicate" },
+];
+
+/** Every named query, with the counts the browse API reports by id. */
+export const PRESETS: readonly Preset[] = [...QUICK_VIEWS, ...COMMON_SEARCHES];
+/** The page's query for staff; viewers start at `VIEWER_QUERY`. */
+export const DEFAULT_QUERY = QUICK_VIEWS[0]!.query;
+export const VIEWER_QUERY = "is:open";
 
 /** The preset whose query is `q`, word for word apart from spacing. */
 export function presetOf(q: string): Preset | null {
