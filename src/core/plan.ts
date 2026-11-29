@@ -286,8 +286,8 @@ export type PrFacts = {
   /** Our merges of the base branch in a row that made the reviewed head (src/data/changes baseMergesTo). */
   baseUpdates: number;
   /**
-   * Our base merge made the head, and no CI has reported at it for longer than the repo's bound (src/core/rules.ts ciReportBound): the
-   * repo's update line moves past the PR (decide.ts lineHolds), which waits for CI on its own. `since` is the push's time.
+   * Our base merge made the head, and CI at it has not reported, or still runs, past the repo's bound (src/core/rules.ts ciReportBound):
+   * the repo's update line moves past the PR (decide.ts lineHolds), which waits for CI on its own. `since` is the push's time.
    */
   ciUnreported?: { head: string; since: string };
   /** The merge was approved after the failed or errored verification of the head: that approval stands over it. */

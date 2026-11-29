@@ -559,7 +559,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   base.behind = (ch?.head_oid === qh && ch.merge_state === "BEHIND") || (base.lastMerge?.outcome === "refused" && !!base.lastMerge.reason?.startsWith(BEHIND_REFUSAL));
   base.staleCi = base.lastMerge?.outcome === "refused" && !!base.lastMerge.reason?.startsWith(STALE_CI_REFUSAL);
   base.baseUpdates = baseMergesTo(patch.pushes, qh);
-  if (base.baseUpdates > 0 && base.ci === "unknown" && state === "OPEN") {
+  if (base.baseUpdates > 0 && (base.ci === "unknown" || base.ci === "pending") && state === "OPEN") {
     // Pushes are newest first: the base merge that made the head.
     const update = patch.pushes.find((e) => e.kind === "conflict" && e.state === "merged" && e.to === qh);
     const until = update ? Date.parse(update.at) + (d.ciReportMs.get(repo) ?? CI_REPORT_DEFAULT_MS) : NaN;
