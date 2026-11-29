@@ -1,5 +1,6 @@
 // Mock of the new core's dashboard API: a few items in different states, and a request call that answers with a confirmation line.
 import type { Api } from "../client";
+import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
 import type { HomeResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
@@ -31,7 +32,13 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
   return {
     v2: {
       enabled: () => wait({ on: true }, 10),
-      items: (q) => wait<ItemsResponse>({ rows: rows.filter((r) => (!q.label || r.label === q.label) && (!q.q || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(q.q.toLowerCase()))), counts, next: null }),
+      items: (q) => {
+        // The mock applies the label and the search's words; qualifiers are the server's (src/data/views/core-query.ts).
+        const words = q.q ? parseItemQuery(q.q).text.toLowerCase() : "";
+        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)));
+        const presets = Object.fromEntries(PRESETS.map((p) => [p.id, p.id === "needs" ? rows.filter((r) => r.question).length : rows.length]));
+        return wait<ItemsResponse>({ rows: shown, counts, presets, unknown: [], repos: [...new Set(rows.map((r) => r.item.repo))], next: null });
+      },
       item: (repo, number) => {
         const r = rows.find((x) => x.item.repo === repo && x.item.number === number);
         return r ? wait(detail(r)) : Promise.reject(new Error(`no item ${repo}#${number}`));

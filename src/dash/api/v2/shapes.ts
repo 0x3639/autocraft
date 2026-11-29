@@ -19,7 +19,10 @@ export type ItemFacts = { title: string; author: string | null; url: string | nu
 /** `GET /api/v2/items?label=&repo=&kind=&mine=1&q=&cursor=&limit=` */
 export type ItemsQuery = {
   label?: ViewLabel; repo?: string; kind?: ItemKind; /** Items where the caller started, approved or has an open question. */ mine?: boolean;
-  /** Search text. With item references in it (repo#n, owner/repo#n, GitHub links) the list is those items; otherwise items whose title contains it. */
+  /**
+   * The search (src/core/item-query.ts): qualifiers such as `is:pr label:bug sort:created` filter and sort, the other words match
+   * titles. With item references in it (repo#n, owner/repo#n, GitHub links) the list is those items, its qualifiers still applied.
+   */
   q?: string;
   cursor?: string; limit?: number;
 };
@@ -27,8 +30,14 @@ export type ItemsQuery = {
 export type ItemsRow = ItemFacts & StateFields & { item: ItemKey; kind: ItemKind; question: QuestionShape | null; /** The mirror head of a pull request, to send back as `head` of a request; null for an issue. */ head: string | null };
 export type ItemsResponse = {
   rows: ItemsRow[];
-  /** The count of tracked items per label, for the quick views. */
+  /** The count of tracked items per label. */
   counts: Record<ViewLabel, number>;
+  /** The count of items per quick view and common search, by preset id (QUICK_VIEWS, COMMON_SEARCHES). */
+  presets: Record<string, number>;
+  /** The terms of `q` that were not applied: unknown qualifiers, and the ones the reader may not use. */
+  unknown: string[];
+  /** The repos the reader sees, for the Repository filter. */
+  repos: string[];
   /** Pass as `cursor` for the next page; null on the last. */
   next: string | null;
 };
