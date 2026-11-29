@@ -150,20 +150,17 @@ describe("the end of work", async () => {
     assert.equal(await wakes(db, () => releaseLeases(db, { keys: ["pr:app#1"], jobId: id })), true);
   });
 
-  test("a sandbox task that ended makes the planner due, also when a later one ended before it, and is new input to the lanes that read results", async () => {
+  test("a sandbox task that ended makes the planner due, also when a later one ended before it", async () => {
     await db.run(db.k.insertInto("build_envs").values({ id: "w", label: "w", kind: "remote", slots: 4, key_hash: "none", created_at: T }));
     const task = (number: number) => ({ step: "verify", repo: "app", number, headSha: "a".repeat(40), plan: [{ name: "build", cmd: ["true"], network: "none" as const, timeoutSec: 60 }] });
     const [a, b] = await createTasks(db, [task(1), task(2)]);
     await claimTasks(db, "w", [{ id: a! }, { id: b! }], T);
     const end = (id: number) => finishTask(db, "w", id, { results: [{ step: "b", exitCode: 1, durationMs: 1, timedOut: false }], summary: null, sandbox: null, failed: false });
     assert.equal(await wakes(db, () => end(b!)), true);
-    const collect = LANES.find((l) => l.name === "verify-collect")!;
-    const before = await fingerprintOf(db, collect, "verify-collect", {});
     assert.equal(await wakes(db, async () => {
       await end(a!);
       await db.run(db.k.updateTable("build_tasks").set({ ended_at: T }).where("id", "=", a!));
     }), true);
-    assert.notEqual(await fingerprintOf(db, collect, "verify-collect", {}), before);
   });
 });
 

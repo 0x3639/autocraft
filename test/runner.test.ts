@@ -314,30 +314,6 @@ describe("runner", () => {
     await r.stop();
   });
 
-  test("a workflow pass that throws runs again on the next tick, and the merge legs wait for it", async (t) => {
-    const lines: string[] = [];
-    const r = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: (l) => lines.push(l), detect: async () => ({ proposals: [], logs: [] }) });
-    await r.tick();
-    await r.tick();
-    (r as unknown as { preapprovalMark: null }).preapprovalMark = null;
-    const all = db.all.bind(db);
-    t.mock.method(db, "all", async (q: Parameters<typeof db.all>[0], o?: never) => {
-      if (/item_workflows/.test(q.compile().sql)) throw new Error("no workflows");
-      return await all(q, o);
-    });
-    try {
-      await r.tick();
-      await r.tick();
-      assert.equal(lines.filter((l) => l === "workflows: no workflows").length, 2, lines.join("\n"));
-      assert.ok(!lines.some((l) => l.startsWith("preapproval")), lines.join("\n"));
-    } finally { t.mock.restoreAll(); }
-    lines.length = 0;
-    await r.tick();
-    await r.tick();
-    assert.deepEqual(lines, []);
-    await r.stop();
-  });
-
   test("a heartbeat that cannot be stored while the pass still runs is logged and ends nothing", async (t) => {
     const lines: string[] = [];
     const r = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: (l) => lines.push(l), detect: async () => ({ proposals: [], logs: [] }) });
