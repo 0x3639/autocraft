@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId } from "../src/item/contract.ts";
 import type { Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Wait } from "../src/item/contract.ts";
-import type { Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
+import type { RunEnd, Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
@@ -289,6 +289,16 @@ test("a run's end and a review move only what they prove", () => {
   assert.equal(applyIntent(base, ended, { facts: null, task: task("do", {}), end: pushed, startAccepted: true }).row.acceptedHead, head);
   // A fix's push fixes its parts even when its report lists none.
   assert.equal(applyIntent(base, ended, { facts: null, task: task("fix", { parts: [1] }), end: pushed, startAccepted: true }).row.parts[0]?.state, "fixed");
+
+  // Every end with words for the maintainer posts them, named with the model; a do that changed nothing posts its summary.
+  const posted = (t: Task, end: RunEnd) => applyIntent(base, ended, { facts: null, task: t, end, startAccepted: true }).effects.filter((e) => e.kind === "comment");
+  const replied = (outcome: "pushed" | "needs-decision" | "nothing-to-do", reply?: string): RunEnd =>
+    ({ end: "outcome", outcome, result: { summary: "the summary", model: "m1", ...(reply && { reply }) }, ...(outcome === "pushed" && { pushedHead: head }) });
+  const [push] = posted(task("do", {}), replied("pushed", "renamed, and a note"));
+  assert.deepEqual(push && push.kind === "comment" && [push.body, push.note?.model], ["renamed, and a note", "m1"]);
+  assert.equal(posted({ ...task("review", {}), scope: "full", pushes: false }, replied("needs-decision", "the review")).length, 1);
+  assert.equal(posted(task("do", {}), replied("nothing-to-do"))[0]?.body, "the summary");
+  assert.equal(posted(task("fix", { parts: [1] }), replied("nothing-to-do")).length, 0);
 
   // A refusal only a person can clear goes with their approval, not with a comment review.
   const refused = rowOf(1, { state: "asking", goal: "merge", mergeRefused: { head: "h1", at: T0, reason: "review required", canClear: false, missingToken: false } });
