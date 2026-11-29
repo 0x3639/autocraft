@@ -185,6 +185,20 @@ export async function freshnessAt(git: Git, head: string, mainTip: string): Prom
 }
 
 /**
+ * Whether the CI of the commit `car` would still hold once PR head `head` merged into the default branch at `mainTip`: the rule on the
+ * car's changes since its merge base with `mainTip`, against the PR's changes since its own (what the merge would bring), all in the cache.
+ */
+export async function freshAfterMerge(git: Git, car: string, head: string, mainTip: string): Promise<Freshness> {
+  const [carBase, prBase] = (await Promise.all([git.must(["merge-base", car, mainTip]), git.must(["merge-base", head, mainTip])])).map((x) => x.trim()) as [string, string];
+  if (prBase === head) return { fresh: true };
+  const [pr, main] = await Promise.all([pathsBetween(git, carBase, car), pathsBetween(git, prBase, head)]);
+  const [atCar, atHead] = await Promise.all([workspaceAt(git, car), workspaceAt(git, head)]);
+  const ws = atCar || atHead ? { dirs: [...new Set([...(atCar?.dirs ?? []), ...(atHead?.dirs ?? [])])], deps: new Map([...(atCar?.deps ?? []), ...(atHead?.deps ?? [])]) } : null;
+  const depsOnly = main.includes("Cargo.toml") && await rootVersionsOnly(git, prBase, head);
+  return freshness(pr, main, ws, depsOnly);
+}
+
+/**
  * The rule's answer for a PR at `head`, or why it could not be read. `merged`: the merges the run made so far, so the default branch is
  * fetched again after each.
  */

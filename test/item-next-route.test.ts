@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { redMainPrs } from "../src/item/facts.ts";
 import { failedTwiceAsk, next } from "../src/item/next.ts";
-import type { CiFacts, ItemRow, PrFacts } from "../src/item/contract.ts";
+import { waitLine } from "../src/item/line.ts";
+import type { CiFacts, ItemRow, MergeFacts, PrFacts } from "../src/item/contract.ts";
 
 const T = "2026-11-29T18:00:00Z";
 const by = (via: "github" | "red-main") => ({ login: "mira", at: T, via });
@@ -15,17 +16,17 @@ const red: Omit<CiFacts, "noNewFailures"> = {
   head: "h", state: "red", total: 1, running: 0, failing: [{ id: "check:test", check: "test" }], failingChecks: ["test"], failingRunIds: ["7"], transient: false,
   rerunsAtHead: 0, fresh: "unknown", forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false,
 };
-const facts = (o: { row?: ItemRow; ci: CiFacts; redMain?: PrFacts["redMain"]; tries?: PrFacts["tries"]; finalCovered?: boolean }): PrFacts => {
+const facts = (o: { row?: ItemRow; ci: CiFacts; redMain?: PrFacts["redMain"]; tries?: PrFacts["tries"]; finalCovered?: boolean; batch?: MergeFacts["batch"]; pods?: PrFacts["pods"] }): PrFacts => {
   const ready = { first: "mira", ready: true };
   const r = o.row ?? row();
   return {
     kind: "pr", item: r.item, row: r, now: T, question: null, live: { pushing: null, readOnly: [] }, tries: o.tries ?? {},
-    runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
+    runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {}, pods: o.pods ?? { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: "h", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     redMain: o.redMain ?? null, ci: o.ci,
     // By default the first step of a PR approved for merge without a full review: no final check covers the head yet.
     review: { headAccepted: true, fullCovered: false, finalCovered: o.finalCovered ?? false, reviewDone: false, lastReviewTaskId: null, recommendation: null },
-    merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+    merge: { batch: o.batch ?? null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
   };
 };
 const started = (f: PrFacts) => {
@@ -61,4 +62,21 @@ test("red CI the default branch brought in and has since fixed gets update, not 
   assert.match(failedTwiceAsk(t, 41).text, /default branch's/);
   // Failures of the PR's own change go to ci-fix at once.
   assert.equal(started(facts({ ci: { ...red, noNewFailures: false }, finalCovered })).kind, "ci-fix");
+});
+
+test("a batch wait names its running checks and, once its one rerun was made, the rerun; a first try on a failing environment names it", () => {
+  const green: CiFacts = { ...red, state: "green", failing: [], failingChecks: [], failingRunIds: [], noNewFailures: true, fresh: true };
+  const hold = (batch: MergeFacts["batch"]) => {
+    const n = next(facts({ ci: green, finalCovered: true, batch }));
+    assert.equal(n.type, "merge", n.why);
+    return n.type === "merge" ? waitLine(n.hold) : "";
+  };
+  const running = hold({ id: 3, ref: "autocraft/batch-3", ci: { running: 2, total: 5 } });
+  assert.match(running, /batch 3/);
+  assert.doesNotMatch(running, /to report/);
+  assert.match(hold({ id: 3, ref: "autocraft/batch-3", rerun: true, ci: { running: 0, total: 5 } }), /Rerunning batch 3/);
+  // No pod for the ci-fix: the wait names the environment whose health check fails, not a pod that is not ready.
+  const n = next(facts({ ci: { ...red, noNewFailures: false }, finalCovered: true, pods: { workspace: false, build: true, unhealthy: "staging-pods" } }));
+  assert.equal(n.type === "start-task" && n.hold !== "harness" && n.hold.kind, "pod", n.why);
+  assert.match(n.type === "start-task" && n.hold !== "harness" ? waitLine(n.hold) : "", /staging-pods/);
 });

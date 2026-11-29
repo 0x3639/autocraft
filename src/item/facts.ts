@@ -23,6 +23,9 @@ import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
+import { exec, fixupDir, Git } from "../github/git.ts";
+import { SHARED_NAME } from "../sandbox/command.ts";
+import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
@@ -34,7 +37,7 @@ import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-m
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { ownRunner, runnerRoute } from "../runner/core-route.ts";
-import { knownOwner } from "../owners.ts";
+import { knownOwner, ownerOf } from "../owners.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
 // ---- seams ------------------------------------------------------------------------------------------------------------------
@@ -51,6 +54,8 @@ export type FactsDeps = {
   ownDiffs: OwnDiffReader;
   /** Reads a PR head's failed check logs (the no-new-failures rule turns failing checks into tests with it). */
   readHead: HeadRead;
+  /** Which default-branch commits the tree CI tested at a PR head holds (git and GitHub; `fromDefault`). */
+  tested: TestedHolds;
   /**
    * Readings of autorepin pins GitHub gave outside the reducer's transaction (`readPins`), by instruction: why it still waits,
    * or null once it can run. An autorepin with none keeps the reading its wait holds.
@@ -84,9 +89,10 @@ export type FreshWant = { item: ItemKey; head: string; branch: string; mainHead:
 
 let realFreshness: FreshnessRead | null = null;
 let realSensitive: SensitiveRead | null = null;
+let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), ...installed });
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -173,9 +179,10 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
 
 /**
  * The GitHub and git reads the loader makes for an open PR, before the reducer's transaction, so none runs under its locks:
- * the failed logs of a red head (the no-new-failures reading) and, while fork runs wait for approval at an accepted head,
- * whether commits a person has not seen change workflow files. Failures read and diffs land in the loader's caches; every
- * head reading is returned, by `headReadKey`, for the step's loader (`FactsDeps.headRead`).
+ * the failed logs of a red head (the no-new-failures reading); while fork runs wait for approval at an accepted head,
+ * whether commits a person has not seen change workflow files; and for a merge's red head whose failures an earlier
+ * default-branch head holds, whether CI tested that head (`fromDefault`). Failures, diffs and containment land in the
+ * loader's caches; every head reading is returned, by `headReadKey`, for the step's loader (`FactsDeps.headRead`).
  */
 export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<FactsDeps> } = {}): Promise<Map<string, Reading>> {
   const out = new Map<string, Reading>();
@@ -192,7 +199,12 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
     out.set(headReadKey(repo, h), r);
     return r;
   };
-  await ciFacts(db, item, head, null, { readHead });
+  const ci = await ciFacts(db, item, head, null, { readHead });
+  // What the tree CI tested holds (git, GitHub), for the update of a red head whose failures the default branch brought in.
+  if (row.goal === "merge" && !row.redMain && ci.state === "red" && ci.noNewFailures === false) {
+    const current = (await loadLatestMainHeads(db, [item.repo])).get(item.repo)?.head_sha ?? null;
+    await fromDefault(db, new Map(), item, head, ci.failing, current, Date.now(), { readHead, tested: deps.tested });
+  }
   if (forkRuns(approvals.get(headOf(item.repo, item.number, head)), head).awaiting) {
     const [made, tasks, reads] = await db.together(() => Promise.all([loadMadePushes(db, [item]), tasksOf(db, item, { limit: 500 }), loadItemReads(db, [item])]));
     const edges = ownEdges(made.get(key) ?? [], tasks);
@@ -483,6 +495,13 @@ function closeRefused(effects: readonly EffectRow[], item: ItemKey, pr: number |
 }
 
 /** The fork-run facts at a head from ci_run_approvals: runs waiting, and the identity's approval refused (RUNS_DENIED). */
+/** The batch PR's running and total checks at the batch commit (MergeFacts.batch.ci); none while no checks are stored there. */
+function batchCi(stored: { head_oid: string; overall: string; checks: string | StoredCheck[] | null } | undefined, commit: string | undefined, optional: readonly string[]): { ci?: { running: number; total: number } } {
+  if (!stored || !commit) return {};
+  const sum = ciSummary({ head: commit, optional, noCi: false, approvedRunsPending: false, stored: { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } });
+  return sum.total > 0 ? { ci: { running: sum.running, total: sum.total } } : {};
+}
+
 function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean; denied: { at: string; reason: string } | null } {
   if (!a || a.head !== head) return { awaiting: false, denied: null };
   return { awaiting: a.runs.length > 0, denied: RUNS_DENIED in a.failed ? { at: a.checkedAt, reason: "GitHub refused the approval of the workflow runs" } : null };
@@ -494,18 +513,78 @@ const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "opti
 
 /**
  * The earlier red default-branch head whose stored failures hold every failure of the PR's red head, while the current
- * default head (`current`) is green: the failures came in with the default branch and left it since. Null otherwise, or when
- * a log is unread. `heads` caches the repo's stored default-branch heads for one load.
+ * default head (`current`) is green, and that the tree CI tested at the PR head holds (`tested`): the failures came in with
+ * the default branch and left it since. Null otherwise, or when a log is unread. `heads` caches the repo's stored
+ * default-branch heads for one load. A containment that cannot be read, or that `later` defers past the transaction,
+ * counts as held: a needless update costs one CI run, while a ci-fix cannot fix the default branch's failure.
  */
-async function fromDefault(db: Db, heads: Map<string, Promise<MainHeadSummary[]>>, repo: string, head: string, failing: FailingTest[], current: string | null, nowMs: number, read: HeadRead): Promise<string | null> {
+async function fromDefault(db: Db, heads: Map<string, Promise<MainHeadSummary[]>>, item: ItemKey, head: string, failing: FailingTest[], current: string | null, nowMs: number, deps: Pick<FactsDeps, "readHead" | "tested">, later?: (read: () => Promise<unknown>) => void): Promise<string | null> {
+  const repo = item.repo;
   if (!current || !failing.length) return null;
   const rows = await (heads.get(repo) ?? heads.set(repo, loadMainCi(db, { repos: [repo] }).then((m) => m.get(repo) ?? [])).get(repo)!);
   const now = rows.find((h) => h.head_sha === current);
   if (!now || !["green", "optional"].includes(settledOf(now) ?? "")) return null;
   const red = rows.filter((h) => h.head_sha !== current && settledOf(h) === "red")
     .sort((a, b) => (b.committed_at ?? b.first_seen_at).localeCompare(a.committed_at ?? a.first_seen_at)).slice(0, FROM_DEFAULT_HEADS);
-  for (const r of red) if ((await noNewFailures(db, repo, { head, base: r.head_sha }, failing, null, nowMs, read)) === true) return r.head_sha;
-  return null;
+  const matched: string[] = [];
+  for (const r of red) if ((await noNewFailures(db, repo, { head, base: r.head_sha }, failing, null, nowMs, deps.readHead)) === true) matched.push(r.head_sha);
+  if (!matched.length) return null;
+  const held = await testedHolds(deps.tested, item, head, matched, later);
+  return matched.find((sha) => held === null || held.has(sha)) ?? null;
+}
+
+/**
+ * Which of `shas` (default-branch commits) the tree CI tested at a PR head holds: ancestors of the head (the branch took
+ * them in), or of the base commit a failing pull_request run at the head names (CI merged the head with it). Null when it
+ * cannot be read.
+ */
+export type TestedHolds = (repo: string, number: number, head: string, shas: readonly string[]) => Promise<Set<string> | null>;
+
+/** Containment answers by `<repo>#<n>@<head>@<sha>`: git ancestry holds for good, and a rerun of a failing run keeps its base. */
+const testedCache = new Map<string, boolean>();
+const testedKey = (item: ItemKey, head: string, sha: string): string => `${keyOf(item)}@${head}@${sha}`;
+
+/** `TestedHolds` through the cache; `later` (inside a transaction) defers an uncached read and answers null. */
+async function testedHolds(read: TestedHolds, item: ItemKey, head: string, shas: readonly string[], later?: (read: () => Promise<unknown>) => void): Promise<Set<string> | null> {
+  const known = shas.map((sha) => testedCache.get(testedKey(item, head, sha)));
+  if (known.every((x) => x !== undefined)) return new Set(shas.filter((_, i) => known[i]));
+  if (later) {
+    later(() => testedHolds(read, item, head, shas));
+    return null;
+  }
+  const r = await read(item.repo, item.number, head, shas).catch(() => null);
+  if (!r) return null;
+  for (const sha of shas) {
+    if (testedCache.size >= FRESH_CACHE_MAX) { const oldest = testedCache.keys().next().value; if (oldest !== undefined) testedCache.delete(oldest); }
+    testedCache.set(testedKey(item, head, sha), r.has(sha));
+  }
+  return r;
+}
+
+const SHA40 = /^[0-9a-f]{40}$/;
+
+/** The real `TestedHolds`: AutoCraft's clone for ancestry, GitHub for the failing pull_request run's base (`readTested`). */
+function gitTested(root = fixupDir(), tested: TestedRead = readTested): TestedHolds {
+  return async (repo, number, head, shas) => {
+    if (!SHARED_NAME.test(repo) || !SHA40.test(head) || !shas.every((s) => SHA40.test(s))) return null;
+    const git = new Git(exec, root, repo), org = ownerOf(repo);
+    try {
+      if (!await git.fetchCommit(org, repo, head)) {
+        await git.fetchPr(org, repo, number).catch(() => null);
+        if (!await git.fetchCommit(org, repo, head)) return null;
+      }
+      const base = (await tested(repo, number, head)).base;
+      const tips = [head, ...(base && await git.fetchCommit(org, repo, base) ? [base] : [])];
+      const out = new Set<string>();
+      for (const sha of shas) {
+        if (!await git.fetchCommit(org, repo, sha)) continue;
+        for (const tip of tips) if ((await git.git(["merge-base", "--is-ancestor", sha, tip])).code === 0) { out.add(sha); break; }
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  };
 }
 
 /** The no-new-failures reading of a red head (design 4.3). A red-main PR's targets count as red: a failing target check, or targets not yet read, is no pass. */
@@ -824,7 +903,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     return [key, { batch, commit: b?.commit_sha ?? null, summary: b?.summary ?? null, failing: failingAlone(await eventLines(db, k, { limit: ALONE_LINES }), batch) }] as const;
   }))));
   const belowIds = [...new Set([...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])))];
-  const below = belowIds.length ? await loadBatches(db, belowIds) : new Map<number, never>();
+  const batchPrs = [...batchRows.values()].flatMap((b) => (b.pr_number == null ? [] : [{ repo: b.repo, number: b.pr_number }]));
+  const [below, batchChecks] = await db.together(() => Promise.all([
+    belowIds.length ? loadBatches(db, belowIds) : Promise.resolve(new Map<number, never>()),
+    batchPrs.length ? loadChecks(db, batchPrs) : Promise.resolve(new Map<string, never>()),
+  ]));
 
   const mainHeads = new Map<string, Promise<MainHeadSummary[]>>();
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
@@ -911,7 +994,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     };
     // A red head with new failures may have taken them in with the default branch: only where the merge rule can use it.
     if (row.goal === "merge" && !redMain && ci.state === "red" && ci.noNewFailures === false) {
-      const from = await fromDefault(db, mainHeads, k.repo, head, sum.failing, latestMain.get(k.repo)?.head_sha ?? null, nowMs, deps.readHead);
+      const from = await fromDefault(db, mainHeads, k, head, sum.failing, latestMain.get(k.repo)?.head_sha ?? null, nowMs, deps,
+        deferred ? (read) => deps.readLater!(`tested:${keyOf(k)}@${head}`, read) : undefined);
       if (from) ci.fromDefault = from;
     }
     // Freshness reads git: only where the merge rule can use it.
@@ -927,8 +1011,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // A missing-token refusal stops counting once the approver has a token again (they signed in since).
     const r = row.mergeRefused && row.mergeRefused.head === head && !(row.mergeRefused.missingToken && tokenOk) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
+    const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
-      batch: membership ? { id: membership.batchId, ref: membership.branch, ...(Number(batchRows.get(membership.batchId)?.ci_reruns ?? 0) > 0 ? { rerun: true } : {}) } : null,
+      batch: membership ? {
+        id: membership.batchId, ref: membership.branch, ...(Number(batchRow?.ci_reruns ?? 0) > 0 ? { rerun: true } : {}),
+        ...batchCi(batchRow?.pr_number != null ? batchChecks.get(keyOf({ repo: batchRow.repo, number: batchRow.pr_number })) : undefined, batchRow?.commit_sha, optionalOf(k.repo)),
+      } : null,
       behind: car?.pr_number != null ? { repo: k.repo, number: car.pr_number } : null,
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,

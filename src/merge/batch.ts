@@ -35,7 +35,7 @@ import type { Identity } from "../github/identity.ts";
 import { branchOf, forkOf, mainHeadOf } from "../github/fork.ts";
 import type { Querier } from "../mirror.ts";
 import { refreshChecks } from "../github/pr-checks.ts";
-import { freshnessAt } from "./fresh.ts";
+import { freshAfterMerge, freshnessAt } from "./fresh.ts";
 import { BatchGit } from "./batch-git.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
@@ -60,10 +60,11 @@ import { loadRepoScopes } from "../data/control/index.ts";
 import { afterBatch } from "./controls.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { BATCH_RERUN_WAIT_MS } from "../stages/registry.ts";
 
 const ACTOR = "batch";
-/** How long the one rerun of a red batch PR gets to report new results before the batch is split anyway. */
-export const RERUN_WAIT_MS = 45 * 60_000;
+/** How long a red batch waits for its CI runs before its one rerun, and how long that rerun gets to report new results (registered as the Batch rerun wait). */
+export const RERUN_WAIT_MS = BATCH_RERUN_WAIT_MS;
 /** How long after its PR opened a batch is still rebuilt once to take PRs that became eligible since: its CI has not got far. */
 export const TOPUP_WINDOW_MS = 15 * 60_000;
 /** How far back the merge run looks for ended batches whose PR stayed open (a close that failed) to close it again. */
@@ -80,6 +81,15 @@ export const BEHIND_NOTE = "a car's PR was behind the default branch once the ca
 export { BEHIND_REBUILDS, BEHIND_REBUILT };
 /** Registered in the waits (Batch behind the default branch). */
 export const BEHIND_REBUILD_WAIT_MS = 30 * 60_000;
+/** The summary of a car closed because the default branch moved under its CI so that the CI no longer holds (movedAway). */
+export const MOVED_REBUILT = "the default branch moved since the batch's CI base";
+/**
+ * Such rebuilds in a row of a car's lineage, after which the repo's fresh PRs whose direct merge would make its CI stale again go into the
+ * next car instead, until it lands or ends (directHold): AutoCraft's own merges cannot keep a car from landing.
+ */
+export const MOVED_REBUILDS = 3;
+/** The summary of a car that direct merges wait for (directHold). */
+export const MOVED_HOLD_NOTE = `${MOVED_REBUILT} ${MOVED_REBUILDS} times in a row; until it lands, PRs whose direct merge would make its CI stale go into the next car`;
 
 export type BatchDeps = {
   /** Every git and gh command. */
@@ -157,6 +167,28 @@ const isSide = (b: BatchRow): boolean => Number(b.side ?? 0) === 1;
 /** The default branch head under the train the car belongs to: what its CI is compared with. */
 const rootOf = (b: BatchRow): string => b.root_sha ?? b.base_sha;
 
+/** The batches before `b` in its lineage, in a row, closed with a summary that starts with `prefix`. */
+async function rebuildsInRow(db: Db, b: BatchRow, prefix: string): Promise<number> {
+  let n = 0;
+  for (let id = b.parent_id; id !== null && n < 64; n++) {
+    const x = await getBatch(db, id);
+    if (!x || x.state !== "superseded" || !x.summary?.startsWith(prefix)) break;
+    id = x.parent_id;
+  }
+  return n;
+}
+
+/**
+ * A car of PRs from a batch that failed: a split half, a traced PR's test, the rest without it, or a rebuild of one (all built beside
+ * the train, and rebuilt there). The failed batch proved some combination of its PRs red, so CI that ran on an older default branch
+ * says nothing about the car once that branch moved, whatever units the changes touch.
+ */
+async function fromFailed(db: Db, b: BatchRow): Promise<boolean> {
+  if (isSide(b)) return true;
+  if (b.parent_id === null) return false;
+  return (await getBatch(db, b.parent_id))?.state === "split";
+}
+
 /**
  * The top of the repo's merge train, the car the next one is built on: the highest car not beside the train (levels count from 1, a car
  * built on the default branch or on a car that landed; the newest of a level), or null; and the cars something is built on. Each active
@@ -212,6 +244,60 @@ export async function defaultBatchDeps(): Promise<BatchDeps> {
   return {
     exec, querier: new Client(1000), run: mergeRun, mergeCommand: envVar("MERGE_CMD") || DEFAULT_MERGE_COMMAND,
     mainHead: mainHeadOf, now: () => new Date(), root: fixupDir(),
+  };
+}
+
+/** Why a fresh PR does not merge directly now but goes into the next car, or null when it merges directly. */
+export type DirectHold = (pick: { number: number; head: string }) => Promise<string | null>;
+
+/**
+ * The repo's hold on its direct merges, or null when there is none: a car that lands next (no car below it in flight) whose lineage was
+ * rebuilt MOVED_REBUILDS times in a row because the default branch moved under its CI. A fresh PR whose direct merge would make that car's
+ * CI stale again (src/merge/fresh.ts; any merge, for a car of a failed batch's PRs) is batched instead: it lands in a car after it, or
+ * merges directly once the car has landed or ended, so the repo's own direct merges never keep a car from landing. A comparison that
+ * cannot be made holds too: the hold ends with the car either way.
+ */
+export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (line: string) => void = console.log): Promise<DirectHold | null> {
+  const active = (await loadBatchRun(db, repo)).active;
+  const ids = new Set(active.map((b) => b.id));
+  const cars: { car: BatchView; strict: boolean }[] = [];
+  for (const b of active) {
+    if (b.below_id !== null && b.below_id !== undefined && ids.has(b.below_id)) continue;
+    if (await rebuildsInRow(db, b, MOVED_REBUILT) >= MOVED_REBUILDS) cars.push({ car: b, strict: await fromFailed(db, b) });
+  }
+  if (!cars.length) return null;
+  const d = deps ?? await defaultBatchDeps();
+  mkdirSync(d.root, { recursive: true });
+  const git = new BatchGit(d.exec, d.root, repo);
+  const branch = await branchOf(db, repo);
+  const org = ownerOf(repo);
+  let mainTip: Promise<string> | null = null;
+  const hold = async (pick: { number: number; head: string }): Promise<string | null> => {
+    for (const { car, strict } of cars) {
+      const held = (why: string) => `not merged directly while batch ${car.branch} lands: ${branch} moved under its CI ${MOVED_REBUILDS} times in a row, and ${why}; it goes into the next car`;
+      if (strict) return held("its PRs come from a failed batch, so any merge makes its CI stale");
+      try {
+        mainTip ??= git.fetchMain(org, repo, branch);
+        const now = await mainTip;
+        if (!await git.haveCar(car)) return held(`its tip ${car.commit_sha.slice(0, 7)} could not be fetched to compare this merge with it`);
+        if (!await git.fetchCommit(org, repo, pick.head)) {
+          await git.fetchPr(org, repo, pick.number).catch(() => null);
+          if (!await git.fetchCommit(org, repo, pick.head)) return held(`${pick.head.slice(0, 7)} could not be fetched to compare it with the batch`);
+        }
+        const f = await freshAfterMerge(git, car.commit_sha, pick.head, now);
+        if (!f.fresh) return held(`this merge would make its CI stale (${f.why})`);
+      } catch (e) {
+        mainTip = null;
+        log(`  ${repo}#${pick.number}: could not be compared with batch ${car.branch}: ${oneLine(String((e as Error).message ?? e), 120)}`);
+        return held("this merge could not be compared with it");
+      }
+    }
+    return null;
+  };
+  return async (pick) => {
+    const why = await hold(pick);
+    if (why) log(`  ${repo}#${pick.number}: ${why}`);
+    return why;
   };
 }
 
@@ -514,17 +600,6 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     return null;
   }
 
-  /** The batches before `b` in its lineage, in a row, closed because their PR was behind the default branch. */
-  async function behindRebuilds(b: BatchRow): Promise<number> {
-    let n = 0;
-    for (let id = b.parent_id; id !== null && n < 64; n++) {
-      const x = await getBatch(db, id);
-      if (!x || x.state !== "superseded" || !x.summary?.startsWith(BEHIND_REBUILT)) break;
-      id = x.parent_id;
-    }
-    return n;
-  }
-
   /**
    * A batch on the default branch that the branch moved past (a merge made outside AutoCraft): GitHub refuses its merge, so it is rebuilt
    * on the branch's head. After BEHIND_REBUILDS such rebuilds in a row the branch outruns its CI: the batch waits BEHIND_REBUILD_WAIT_MS
@@ -532,7 +607,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
    * and branch updates go on beside it meanwhile.
    */
   async function behindBatch(b: BatchView, members: BatchMember[]): Promise<void> {
-    const n = await behindRebuilds(b);
+    const n = await rebuildsInRow(db, b, BEHIND_REBUILT);
     const after = Date.parse(b.created_at) + BEHIND_REBUILD_WAIT_MS;
     if (n >= BEHIND_REBUILDS && d.now().getTime() < after) {
       const note = `${BEHIND_REBUILT} ${branch}, rebuilt ${n} times in a row as ${branch} moved before its CI ended; rebuilt again after ${new Date(after).toISOString().slice(11, 16)} UTC`;
@@ -561,7 +636,8 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
    * Main at the train's root or at the merge of the car below that landed is no move. A car with a car below in flight is rebuilt only on a
    * conflict: it lands after that car, and is looked at again then. A car with none lands next, so its CI must hold on the default branch
    * as it is now (design 4.2: fresh CI merges, stale CI rebuilds), by the rule of src/merge/fresh.ts and whatever GitHub's up-to-date
-   * rule says: a split half whose other half landed first is rebuilt on the new head and its CI runs again.
+   * rule says. A car of a failed batch's PRs (fromFailed) is rebuilt on any move: a split half whose other half landed first is rebuilt
+   * on the new head and its CI runs again, whatever units the halves touch.
    */
   async function movedAway(b: BatchView): Promise<string | null | "wait"> {
     const head = await d.mainHead(repo, branch);
@@ -571,8 +647,9 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       const now = await git.fetchMain(ownerOf(repo), repo, branch);
       if (!await git.mergeTree(now, b.commit_sha)) return `${branch} moved to ${short(now)} and conflicts with the batch`;
       if (await belowOf(b)) return null;
+      if (await fromFailed(db, b)) return `${MOVED_REBUILT} (${branch} is at ${short(now)}), and its PRs come from a failed batch, so only CI on the new head counts; rebuilt on it`;
       const f = await freshnessAt(git, b.commit_sha, now);
-      return f.fresh ? null : `${branch} moved to ${short(now)} since the batch's CI base, and ${f.why}; rebuilt on it`;
+      return f.fresh ? null : `${MOVED_REBUILT} (${branch} is at ${short(now)}), and ${f.why}; rebuilt on it`;
     } catch (e) {
       log(`  ${b.branch}: could not compare it with ${branch} at ${short(head)}: ${oneLine(String((e as Error).message ?? e), 120)}; waits`);
       return "wait";
@@ -707,21 +784,33 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       const g = runs.length ? await grant(members) : null;
       if (g) {
         // GitHub's rollup is red as soon as one job fails, while the run's other jobs go on, and it refuses to rerun the
-        // failed jobs of a run in progress: the one rerun waits until every run of the batch tip is completed.
-        if ((tip && !tip.settled) || await anyRunInProgress(tip ? tip.all : runs)) {
+        // failed jobs of a run in progress: the one rerun waits until every run of the batch tip is completed, so it covers every
+        // failure. That wait ends RERUN_WAIT_MS after the first red reading (ci_rerun_at, kept while ci_reruns is 0): a check that
+        // never completes holds no batch. The failed runs that completed are rerun then, and runs still going are left out.
+        const since = b.ci_rerun_at ? Date.parse(b.ci_rerun_at) : d.now().getTime();
+        const within = d.now().getTime() < since + RERUN_WAIT_MS;
+        // Past the wait only the failed runs are read: those still going cannot be rerun.
+        const going = within && tip && !tip.settled ? null : await runsInProgress(within && tip ? tip.all : runs);
+        if (within && (!going || going.size)) {
           if (!await active()) return;
-          const note = `${why}; waiting for the failed CI runs to finish before the one rerun`;
-          if (b.summary !== note) { await updateBatch(db, b.id, at(), { summary: oneLine(note, 400) }); log(`  ${b.branch}: ${note}`); }
+          const note = `${why}; waiting for the CI runs to finish before the one rerun, until ${new Date(since + RERUN_WAIT_MS).toISOString().slice(11, 16)} UTC at most`;
+          if (b.summary !== note || !b.ci_rerun_at) {
+            await updateBatch(db, b.id, at(), { summary: oneLine(note, 400), ...(b.ci_rerun_at ? {} : { ci_rerun_at: new Date(since).toISOString() }) });
+            if (b.summary !== note) log(`  ${b.branch}: ${note}`);
+          }
           s.waiting.push(b.branch);
           return;
         }
+        const done = runs.filter((id) => !going!.has(id));
         if (!await active()) return;
+        // Every failed run is still going past the wait: nothing can be rerun, so the batch cannot turn green by a rerun.
+        if (!done.length) return fail(b, `${why}; its failed CI runs were still going after ${RERUN_WAIT_MS / 60_000} minutes`, tests);
         // Recorded before the calls: one rerun per batch, also when this process dies in the middle of them.
         await updateBatch(db, b.id, at(), { ci_reruns: 1, ci_rerun_at: at(), summary: oneLine(`${why}; no PR traced, rerunning the failed runs once`, 400) });
         let refused = 0;
-        for (const id of runs) if ((await ghRerunMainFailed(w, g, d.exec, { repo, head: b.commit_sha, runId: id }, { batch: b.branch })).code !== 0) refused++;
-        await audit("batch-rerun", `${repo}:${b.branch}`, { run: runId, runs, refused });
-        log(`  ${b.branch}: ${why}; no PR traced, reran ${runs.length} failed run${runs.length === 1 ? "" : "s"} once${refused ? ` (${refused} refused)` : ""}`);
+        for (const id of done) if ((await ghRerunMainFailed(w, g, d.exec, { repo, head: b.commit_sha, runId: id }, { batch: b.branch })).code !== 0) refused++;
+        await audit("batch-rerun", `${repo}:${b.branch}`, { run: runId, runs: done, refused, ...(done.length < runs.length ? { going: runs.filter((id) => going!.has(id)) } : {}) });
+        log(`  ${b.branch}: ${why}; no PR traced, reran ${done.length} failed run${done.length === 1 ? "" : "s"} once${refused ? ` (${refused} refused)` : ""}${done.length < runs.length ? `; ${runs.length - done.length} still going after ${RERUN_WAIT_MS / 60_000} minutes left out` : ""}`);
         // A refused call leaves its run's failure in place, so the batch cannot turn green by the rerun: nothing to wait for.
         if (refused) return await active() ? fail(b, why, tests) : undefined;
         s.waiting.push(b.branch);
@@ -752,17 +841,18 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     }
   }
 
-  /** Whether any of the Actions runs is known to be not completed. A run that cannot be read counts as completed: the rerun is refused if it is not. */
-  async function anyRunInProgress(runs: number[]): Promise<boolean> {
+  /** The Actions runs known to be not completed. A run that cannot be read counts as completed: the rerun is refused if it is not. */
+  async function runsInProgress(runs: number[]): Promise<Set<number>> {
+    const out = new Set<number>();
     for (const id of runs) {
       try {
         const r = await d.exec("gh", ["api", `repos/${slugOf(repo)}/actions/runs/${id}`]);
         if (r.code !== 0) continue;
         const st = (JSON.parse(r.stdout) as { status?: string }).status;
-        if (st && st !== "completed") return true;
+        if (st && st !== "completed") out.add(id);
       } catch { /* unreadable: treated as completed */ }
     }
-    return false;
+    return out;
   }
 
   /** A push or PR creation failed: the error is kept on the batch, the next try waits longer, and the fifth failure ends the batch so its PRs go back to the queue; the repo's next batch waits (publishBackoffMs). */
@@ -904,7 +994,9 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     if (ci !== "success" || ch.mergeable !== "MERGEABLE") {
       // A fork's runs wait for a maintainer's approval; the ci-approve step does it where the repo allows, and the note says so until the runs started.
       const waiting = (await loadRunApprovals(db, [{ repo, number: b.pr_number! }])).get(`${repo}#${b.pr_number}@${b.commit_sha}`);
-      const note = waiting && (waiting.runs.length || waiting.reread) ? RUNS_WAIT_NOTE : null;
+      // A car the default branch outran MOVED_REBUILDS times in a row says that the repo's direct merges wait for it (directHold).
+      const outrun = !await belowOf(b) && await rebuildsInRow(db, b, MOVED_REBUILT) >= MOVED_REBUILDS;
+      const note = waiting && (waiting.runs.length || waiting.reread) ? RUNS_WAIT_NOTE : outrun ? MOVED_HOLD_NOTE : null;
       if ((b.summary ?? null) !== note) await updateBatch(db, b.id, at(), { summary: note });
       s.waiting.push(b.branch);
       return;

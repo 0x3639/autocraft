@@ -115,10 +115,11 @@ test("a batch whose PR a person closed holds its members instead of rebuilding t
 });
 
 /**
- * Batch deps whose default branch moves to MOVED when a batch PR merges. Main's change since MAIN and every car's change touch the repo's
- * root files, so a car built on MAIN is stale on MOVED by the freshness rule (src/merge/fresh.ts).
+ * Batch deps whose default branch moves to MOVED when a batch PR merges. Main's change since MAIN touches `paths.main` and every car's
+ * change `paths.car`: both the repo's root files by default, so a car built on MAIN is stale on MOVED by the freshness rule
+ * (src/merge/fresh.ts); in different top-level directories the rule alone finds it fresh.
  */
-function movingMain(w: World) {
+function movingMain(w: World, paths = { main: "README.md", car: "README.md" }) {
   const MAIN = "a".repeat(40), MOVED = "c".repeat(40);
   const base = w.gh.batchDeps({ cars: { ci: "pending" } });
   let main = MAIN;
@@ -135,7 +136,7 @@ function movingMain(w: World) {
       while (cmd === "git" && a[0] === "-c") a.splice(0, 2);
       if (cmd === "git" && a[0] === "rev-parse" && a[1] === "refs/batch/main") return { code: 0, stdout: `${main}\n`, stderr: "" };
       if (cmd === "git" && a[0] === "merge-base") return { code: 0, stdout: `${MAIN}\n`, stderr: "" };
-      if (cmd === "git" && a[0] === "diff-tree") return { code: 0, stdout: ":100644 100644 1111111 2222222 M\0README.md\0", stderr: "" };
+      if (cmd === "git" && a[0] === "diff-tree") return { code: 0, stdout: `:100644 100644 1111111 2222222 M\0${a.includes(MOVED) ? paths.main : paths.car}\0`, stderr: "" };
       if (cmd === "git" && a[0] === "ls-tree") return { code: 0, stdout: "", stderr: "" };
       return base.exec(cmd, args, opts);
     },
@@ -155,9 +156,10 @@ async function redCar(w: World, car: { pr_number: number; commit_sha: string; ba
 const batchRows = async (w: World) => (await w.rows("SELECT b.id, b.state, b.pr_number, b.base_sha, b.side, GROUP_CONCAT(bp.number) AS members FROM merge_batches b JOIN merge_batch_prs bp ON bp.batch_id = b.id GROUP BY b.id ORDER BY b.id")) as
   { id: number; state: string; pr_number: number | null; base_sha: string; side: number; members: string }[];
 
-test("split halves never land a combination CI did not run: the half the other half's landing made stale is rebuilt on the new head first", async () => {
+for (const [name, paths] of [["the same root files", undefined], ["different top-level directories", { main: "docs/README.md", car: "scripts/check.sh" }]] as const)
+test(`split halves never land a combination CI did not run: the half the other half's landing moved main under is rebuilt on the new head first (${name})`, async () => {
   const w = await setup([2, 3]);
-  const m = movingMain(w);
+  const m = movingMain(w, paths);
   const deps = { merge: w.gh.mergeDeps(), batch: m.deps, log: () => {} };
   await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
   await redCar(w, await openCar(w));

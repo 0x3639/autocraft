@@ -90,8 +90,12 @@ export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead } =
     now: () => clock.now(),
     kinds: standIns(opened),
   };
-  // The simulated commits touch no workflow file: the own-diff reader the fork-run check uses needs no git.
-  installFactsDeps({ freshness: o.freshness ?? (async () => ({ fresh: true })), readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }), sensitive: async () => [] });
+  // The simulated commits touch no workflow file: the own-diff reader the fork-run check uses needs no git. Nor does the
+  // tested-tree containment: CI at a simulated head tested every default-branch head it is compared with.
+  installFactsDeps({
+    freshness: o.freshness ?? (async () => ({ fresh: true })), readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
+    tested: async (_repo, _n, _head, shas) => new Set(shas), sensitive: async () => [],
+  });
   await saveSettings(world.db, [{ key: "github_identity", value: "app" }], "test");
   await q.run(q.k.insertInto("main.build_envs").values({ id: "sim", label: "sim", kind: "kubernetes", enabled: 1, slots: 8, key_hash: "sim", created_at: clock.now() }));
   // A connected Task Runner reports its status every few minutes; the fake writes it only on connect and disconnect.
