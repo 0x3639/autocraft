@@ -1,24 +1,35 @@
 // The merge adapter over the item core's queue (src/merge/adapter.ts): a PR with fresh CI merges at once and joins no batch, and the
-// stale ones share one batch, whose CI runs once for all of them. GitHub and git are faked (test/world-db.ts).
+// stale ones share one batch, whose CI runs once for all of them. GitHub and git are faked (test/world-db.ts), and so is the freshness
+// rule the reducer reads when a pass's own checks reading is emitted to it.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { runQueue } from "../src/merge/adapter.ts";
 import type { MergeEvent, MergeQueue } from "../src/merge/adapter.ts";
 import { AUTO_RULE, type FailingTest } from "../src/item/contract.ts";
+import { installFactsDeps } from "../src/item/facts.ts";
 import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
-afterEach(() => current?.close());
+afterEach(() => { current?.close(); installFactsDeps({}); });
 
-/** Tracked repo "app" with open green PRs, each queued by next() at its head; the item core switched on unless `on` is false. */
-async function setup(numbers: number[], on = true) {
+/**
+ * Tracked repo "app" with open green PRs, each queued by next() at its head and holding the facts that keep it there: it targets
+ * the default branch, its head is accepted and a final review read it. A pass's own checks reading reaches the reducer, which runs
+ * next() again. `fresh`: the PRs whose CI the freshness rule finds fresh, the others stale. The item core is on unless `on` is false.
+ */
+async function setup(numbers: number[], o: { on?: boolean; fresh?: number[] } = {}) {
   const w = (current = await (await world()).repo());
+  const fresh = new Set(o.fresh ?? []);
+  installFactsDeps({ freshness: async (_repo, n) => (fresh.has(n) ? { fresh: true } : { fresh: false, why: "main moved" }) });
   for (const n of numbers) {
     await w.pr(n);
-    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
-      VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, 'ci', 'queue:app', ?, ?, 'batch', ?, ?)`).run(n, AUTO_RULE, T0, T0, `sha${n}`, T0, T0);
+    await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
+      VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, ?, 'ci', 'queue:app', ?, ?, ?, ?, ?)`).run(n, AUTO_RULE, T0, `sha${n}`, T0, `sha${n}`, fresh.has(n) ? "direct" : "batch", T0, T0);
+    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+      VALUES ('app', ?, 'review', 'final', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, `sha${n}`, T0, T0);
   }
-  if (on) await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  if (o.on ?? true) await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   return w;
 }
 
@@ -33,7 +44,7 @@ const JOB = { id: 1, resumes: 0 };
 const of = <K extends MergeEvent["kind"]>(events: MergeEvent[], kind: K) => events.filter((e): e is Extract<MergeEvent, { kind: K }> => e.kind === kind);
 
 test("fresh merges directly, two stale PRs share one batch", async () => {
-  const w = await setup([1, 2, 3]);
+  const w = await setup([1, 2, 3], { fresh: [1] });
   // Each event as it is applied, with the merge writes made by then.
   const applied: { e: MergeEvent; merges: number }[] = [];
   const apply = async (e: MergeEvent) => { applied.push({ e, merges: w.gh.writesOf("merge").length }); };
@@ -53,7 +64,7 @@ test("fresh merges directly, two stale PRs share one batch", async () => {
 });
 
 test("with the item core off nothing merges", async () => {
-  const w = await setup([1, 2], false);
+  const w = await setup([1, 2], { on: false, fresh: [1] });
   const pass = await runQueue(w.db, queueOf([1], [2]), JOB, { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {} });
   assert.deepEqual(w.gh.writes, [], "nothing reaches GitHub");
   assert.deepEqual(pass, { events: [], batches: [] });
