@@ -7,6 +7,7 @@ import { TEST_PG_URL, testDatabase } from "../test-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { computeHolds, countHolds, holdAuthors, holdWait, isOutsideAuthor, loadHoldStatus, loadHolds, parseOutsideLimits, OutsideError } from "../../src/data/intake/index.ts";
 import { loadCandidates } from "../../src/data/intake/candidates.ts";
+import { ensureItemRow, writeItemRow } from "../../src/data/item/index.ts";
 import type { Candidate, HoldInput, OutsideLimits } from "../../src/data/intake/types.ts";
 
 const NOW = Date.parse("2026-03-10T12:00:00.000Z");
@@ -100,7 +101,8 @@ both("candidates are in-scope items of outside authors with their admission and 
     { number: 9, author: "eve", at: iso(28.5) }, { number: 13, author: "eve", at: iso(30) }, { number: 10, author: "eve", repo: "off" }, { number: 11, author: "busy" }, { number: 12, author: "eve", kind: "issue" },
   ]);
   await q.run(q.k.insertInto("main.access").values({ login: "maint", role: "maintainer" }));
-  await q.run(q.k.insertInto("main.item_workflows").values({ repo: "app", number: 11, kind: "pr", entry: "review", state: "running", started_by: "x", started_at: iso(2), started_via: "github", updated_at: iso(2) }));
+  const row = await ensureItemRow(db, { repo: "app", number: 11 }, "pr", iso(2));
+  assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "review", started: { login: "x", at: iso(2), via: "github" } }, row.version));
   await q.run(q.k.insertInto("main.outside_released").values({ repo: "app", number: 1, by: "op", at: iso(1) }));
   await q.run(q.k.insertInto("main.outside_admitted").values({ repo: "app", number: 12, at: iso(1) }));
   const rows = await loadCandidates(db, { dayAgo: iso(24), surge: false, own: ["ours"], bots: ["dependabot"] });

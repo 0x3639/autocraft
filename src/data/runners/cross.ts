@@ -5,8 +5,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { ciEq, indexedBy, jsonEach, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
-import { MAINFIX_APPROVAL_STEP } from "../control/index.ts";
-import { TERMINAL_STATES } from "../../item/contract.ts";
+import { MAINFIX_APPROVAL_STEP, NOT_STARTED_STATES } from "../control/index.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, IDLE_FRESH_MS, INTERACTIVE_PROMPTS, TAKEABLE_BOUND_PROMPTS, LIVE_LEASE_MS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
 import type { LiveLease, Tier } from "./types.ts";
@@ -53,7 +52,7 @@ export function readyWithRoomExpr(db: Db, eb: Eb, alias: string, cols: readonly 
 
 /**
  * The started-work condition inside the lease update: the call names at least one item (`remote_call_items`) and every one holds
- * started work (an item core row with a goal, not merged or closed) started or approved by `login`, or is the implementation PR of an
+ * started work (an item core row with a goal, not parked, merged or closed) started or approved by `login`, or is the implementation PR of an
  * issue that does. With `stepRef` and `repoRef` (the call's `step` and `repo` columns), a call of the main-fix step (MAINFIX_STEP) that
  * names no item may instead be on a repo whose Fix red main approval `login` gave (StartedCalls.owners in src/remote/started.ts), or one
  * `login` opted in to fix (fixRedMainAllows).
@@ -63,7 +62,7 @@ export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: stri
   const one = w.lit(1).as("one");
   const now = o.now ?? Date.now();
   const owns = (e: any, item: string) => e.exists(schemaEb(e).selectFrom("main.item_state as os").select(one)
-    .where("os.repo", "=", ref<string>(`${item}.repo`)).where("os.goal", "is not", null).where("os.state", "not in", [...TERMINAL_STATES])
+    .where("os.repo", "=", ref<string>(`${item}.repo`)).where("os.goal", "is not", null).where("os.state", "not in", [...NOT_STARTED_STATES])
     .where((x: any) => x.or([ciEq(db, "os.started_by", x.val(login)), ciEq(db, "os.approved_by", x.val(login))]))
     .where((x: any) => x.or([x("os.number", "=", ref<number>(`${item}.number`)), x.and([x("os.kind", "=", "issue"), x("os.pr_number", "=", ref<number>(`${item}.number`))])])));
   const items = () => schemaEb(w).selectFrom("main.remote_call_items as ci").select(one).where("ci.call_id", "=", ref<number>(callIdRef));

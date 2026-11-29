@@ -83,7 +83,8 @@ test("saves are checked, rolled back and switched to the release, with their aud
   assert.deepEqual((await releaseFlag(db, id)).newerDefault, false);
 
   // An edit made against an older default (a release has changed the code since): the flag is raised and shows the change.
-  const older = codeDefault(id).body.replace("A wrong take costs more than a wrong hold.", "A wrong take is costly.");
+  const older = codeDefault(id).body.replace("Make exactly those changes and nothing else.", "Make those changes.");
+  assert.notEqual(older, codeDefault(id).body, "the older default differs from the code's");
   const old = { prompt_id: id, scope: "base", at: "2026-11-28T00:00:00Z", from_rev: null, author: "release", note: "older release" };
   await db.run(db.k.updateTable("prompt_revisions").set({ active: 0 }).where("prompt_id", "=", id));
   await db.run(db.k.insertInto("prompt_revisions").values([
@@ -93,7 +94,7 @@ test("saves are checked, rolled back and switched to the release, with their aud
   const flag = await releaseFlag(db, id);
   assert.equal(flag.newerDefault, true);
   assert.equal(flag.structureChanged, false);
-  assert.ok(flag.diff?.some((l) => l.kind === "add" && "text" in l && l.text.includes("A wrong take costs more")), "the diff shows what the release changed");
+  assert.ok(flag.diff?.some((l) => l.kind === "add" && "text" in l && l.text.includes("Make exactly those changes")), "the diff shows what the release changed");
   assert.ok((await useRelease(db, { id, by, note: "take the new wording" })).ok);
   assert.equal((await releaseFlag(db, id)).newerDefault, false, "switching to the release clears the flag");
   await ensurePrompts(db);
