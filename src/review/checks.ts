@@ -16,9 +16,16 @@ export const CHECKS_PER_QUERY = 40;
 export type CheckState = "success" | "failure" | "pending" | "skipped";
 export type Overall = "success" | "failure" | "pending" | "none";
 
+/**
+ * One stored check. A failed check run also keeps GitHub's conclusion (lowercase: failure, timed_out, cancelled,
+ * startup_failure, stale, action_required) and its workflow run's id, so a reader can tell a time-out or cancel from a
+ * failure and rerun that run.
+ */
+export type StoredCheck = { name: string; state: CheckState; conclusion?: string; run?: number };
+
 export type PrChecks = {
   repo: string; number: number; head_oid: string; state: string; is_draft: boolean;
-  overall: Overall; checks: { name: string; state: CheckState }[];
+  overall: Overall; checks: StoredCheck[];
   mergeable: string | null; maintainer_can_modify: boolean;
   /** GitHub's merge state status (CLEAN, BEHIND, BLOCKED, ...), null when not reported. */
   merge_state?: string | null;
@@ -34,7 +41,7 @@ export function checksQuery(numbers: number[]): string {
         checkSuites(last: 20, filterBy: { appId: 15368 }) { nodes { status conclusion workflowRun { databaseId event workflow { name } } } }
         statusCheckRollup { contexts(first: 100) { nodes {
         __typename
-        ... on CheckRun { name status conclusion }
+        ... on CheckRun { name status conclusion checkSuite { workflowRun { databaseId } } }
         ... on StatusContext { context state }
       } } } } } }
     }`).join("");
@@ -45,7 +52,18 @@ export function checksQuery(numbers: number[]): string {
 }`;
 }
 
-type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string };
+type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
+
+/** A context as stored: a failed check run keeps its conclusion and workflow run id. */
+export function storedCheck(c: Ctx): StoredCheck {
+  const state = contextState(c);
+  const out: StoredCheck = { name: c.name ?? c.context ?? "?", state };
+  if (state !== "failure" || c.__typename === "StatusContext") return out;
+  if (c.conclusion) out.conclusion = c.conclusion.toLowerCase();
+  const run = c.checkSuite?.workflowRun?.databaseId;
+  if (typeof run === "number") out.run = run;
+  return out;
+}
 
 export function contextState(c: Ctx): CheckState {
   if (c.__typename === "StatusContext") {
@@ -94,7 +112,7 @@ export function parseChecks(repo: string, repository: Record<string, PrNode | nu
     if (!node || typeof node.number !== "number") continue;
     const head = headCommit(node);
     const ctx = head?.statusCheckRollup?.contexts?.nodes ?? [];
-    const checks = ctx.filter(Boolean).map((c) => ({ name: c.name ?? c.context ?? "?", state: contextState(c) }));
+    const checks = ctx.filter(Boolean).map(storedCheck);
     const suites = suitesOf(node);
     // Checks read for another commit, or workflow runs not yet finished at the head, are not "no CI": wait for them.
     const unsettled = !head || suites.some((x) => x.status !== "" && x.status !== "COMPLETED");

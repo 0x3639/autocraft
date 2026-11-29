@@ -1,25 +1,492 @@
 // Facts (design 2.1, 2.7): everything next() reads, loaded from the mirror, checks, merges, own_pushes, tasks and
-// questions. Reads only kept tables and the core's own. T1.4.
+// questions. Reads only kept tables and the core's own, through the data modules: one wave of reads per kind of fact for
+// many items. The pure parts (accepted heads, the CI summary, review cover, runner routes, pauses) are exported. T1.4.
 import type { Db } from "../db/index.ts";
-import type { CiFacts, Facts, FailingTest, ItemKey, ItemRow } from "./contract.ts";
-import { notBuilt } from "./not-built.ts";
+import {
+  AUTO_RULE, itemId, refs, runsAs, type CiFacts, type CiState, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type ReviewFacts, type RunnerFacts,
+} from "./contract.ts";
+import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind } from "../task/contract.ts";
+import type { EffectRow } from "../effects/contract.ts";
+import { effectsOf, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { liveTasksMany, tasksOf, triesAt } from "../data/task/index.ts";
+import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItems, loadLatestMainHeads, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
+import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
+import { countMerges, loadBatches, loadBatchMembership, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
+import { loadPermissionDenials, loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
+import { loadRunnerSnapshot, STATUS_FRESH_MS, type RunnerSnapshot } from "../data/runners/index.ts";
+import { loadEnvs } from "../data/build/index.ts";
+import { optionalChecksOf } from "../optional-checks.ts";
+import { reposWithNoCi } from "../merge/no-ci.ts";
+import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
+import { mergeCallLive } from "../merge/adapter.ts";
+import { noNewFailures } from "../mainci/no-new.ts";
+import { redMainHead } from "./red-main.ts";
+import { layerHealthy } from "../effects/infra.ts";
+import { canWriteOf, freshReady, settingsOf } from "../remote/view.ts";
+import { fixRedMainCovers } from "../remote/fix-red-main.ts";
+import { knownOwner } from "../owners.ts";
+import type { StoredCheck } from "../review/checks.ts";
 
-/** The facts of one item; null when the item is not in the mirror or its repo is not tracked. */
-export async function loadFacts(db: Db, item: ItemKey, now: string): Promise<Facts | null> {
-  return notBuilt("loadFacts");
+// ---- seams ------------------------------------------------------------------------------------------------------------------
+
+/**
+ * What the loader reads outside the database: the freshness rule (git) and the layers' health checks. Absent ones are the
+ * real ones; the simulator and tests pass fakes.
+ */
+export type FactsDeps = {
+  freshness: FreshnessRead;
+  layerHealthy: (layer: InfraLayer) => Promise<boolean>;
+};
+
+let realFreshness: FreshnessRead | null = null;
+const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy });
+
+/** Freshness answers by `<repo>#<n>@<head>@<default head>`: the rule reads git, and its answer holds while both heads stay. */
+const freshCache = new Map<string, boolean>();
+const FRESH_CACHE_MAX = 5_000;
+
+// ---- pure: accepted heads ---------------------------------------------------------------------------------------------------
+
+/** A push AutoCraft made: the head it was made on and its commit. */
+export type OwnEdge = { from: string; to: string };
+
+/**
+ * Whether `head` is `base` or is reached from it through AutoCraft's own pushes alone (I8). A head whose chain passes a
+ * commit nobody recorded as ours has someone else's commits under it. No accepted head: nothing is accepted.
+ */
+export function reachedByOwn(edges: readonly OwnEdge[], base: string | null, head: string): boolean {
+  if (base === null) return false;
+  const reached = new Set([head]);
+  for (const h of reached) {
+    if (h === base) return true;
+    for (const e of edges) if (e.to === h && e.from !== h) reached.add(e.from);
+  }
+  return false;
 }
 
-/** The facts of many items in one wave of reads (re-checks, the sweep). */
-export async function loadFactsMany(db: Db, items: ItemKey[], now: string): Promise<Map<string, Facts>> {
-  return notBuilt("loadFactsMany");
+/** Own pushes from both records: own_pushes rows (any source; written before every push, kept for rollback) and v2 tasks that pushed. */
+export function ownEdges(made: readonly { from: string; to: string }[], tasks: readonly Task[]): OwnEdge[] {
+  const out = new Map<string, OwnEdge>();
+  for (const m of made) out.set(`${m.from} ${m.to}`, { from: m.from, to: m.to });
+  for (const t of tasks) if (t.outcome === "pushed" && t.headAtStart && t.pushedHead) out.set(`${t.headAtStart} ${t.pushedHead}`, { from: t.headAtStart, to: t.pushedHead });
+  return [...out.values()];
+}
+
+// ---- pure: review cover -----------------------------------------------------------------------------------------------------
+
+/** A review task that ended with a reading of the code (not failed, not cancelled). */
+const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done" && (t.outcome === "replied" || t.outcome === "needs-decision" || t.outcome === "nothing-to-do");
+
+/**
+ * Checks 8–11 from the item's tasks. `fullCovered`: a full review done since the goal started; every later head is either
+ * our own pushes or author commits a delta review accepted (else check 8 comes first). `finalCovered`: a final, full or
+ * accepted delta review at a head the current head is reached from by our own pushes alone: our fix-up after it owes no
+ * new review (owner, 11-26). `reviewDone`: goal review, a full review done since the goal started gave its recommendation.
+ */
+export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts {
+  const since = row.started?.at ?? null;
+  const reviews = tasks.filter((t) => readCode(t) && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
+  const full = reviews.filter((t) => t.scope === "full");
+  const covers = (t: Task) => t.headAtStart !== null && reachedByOwn(edges, t.headAtStart, head);
+  const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
+  return {
+    headAccepted: reachedByOwn(edges, row.acceptedHead, head),
+    fullCovered: full.length > 0,
+    finalCovered: final.length > 0,
+    reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
+    lastReviewTaskId: reviews[0]?.id ?? null,
+  };
+}
+
+/** Issue path check 3: the issue review since the goal started gave its recommendation. */
+export function issueReviewDone(row: ItemRow, tasks: readonly Task[]): boolean {
+  const since = row.started?.at ?? null;
+  return row.goal === "review" && tasks.some((t) => readCode(t) && t.scope === "issue" && t.outcome === "replied" && (since === null || t.createdAt >= since));
+}
+
+// ---- pure: CI -----------------------------------------------------------------------------------------------------------------
+
+/** Conclusions GitHub gives a run that ended without a verdict on the code: a time-out, a cancel, a runner that never started or was lost. */
+export const TRANSIENT_CONCLUSIONS: ReadonlySet<string> = new Set(["timed_out", "cancelled", "startup_failure", "stale"]);
+
+/** The stored checks of a PR, as one reading. */
+export type StoredChecksRow = { head: string; overall: string; checks: StoredCheck[] };
+
+/**
+ * The CI summary at `head` (design 2.7 checks 15–18) from the stored checks, with the repo's optional checks read as if
+ * they had not run. `unreported`: no reading at this head, or nothing ran on a repo that has CI. `pending`: a check still
+ * runs, or runs we approved there have not reported. `transient`: every failing check ended with a transient conclusion.
+ * The comparison with the default branch, freshness and the fork-run facts are the caller's.
+ */
+export function ciSummary(o: { head: string; stored: StoredChecksRow | null; optional: readonly string[]; noCi: boolean; approvedRunsPending: boolean }): Pick<CiFacts, "head" | "state" | "total" | "running" | "failing" | "failingChecks" | "failingRunIds" | "transient"> {
+  if (!o.stored || o.stored.head !== o.head) return { head: o.head, state: "unreported", total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false };
+  const checks = o.stored.checks.filter((c) => !o.optional.includes(c.name));
+  const failed = checks.filter((c) => c.state === "failure");
+  const running = checks.filter((c) => c.state === "pending").length;
+  // Without check names (an older reading) the stored overall decides.
+  const overall = o.stored.checks.length ? null : o.stored.overall;
+  let state: CiState;
+  if (failed.length || overall === "failure") state = "red";
+  else if (running || o.approvedRunsPending || overall === "pending") state = "pending";
+  else if (checks.some((c) => c.state === "success") || overall === "success") state = "green";
+  else state = o.noCi ? "green" : "unreported";
+  return {
+    head: o.head, state, total: checks.length, running, failingChecks: failed.map((c) => c.name),
+    // The mirror names the failing checks; test ids and locations come from the logs (src/mainci/no-new.ts).
+    failing: failed.map((c) => ({ id: `check:${c.name}`, check: c.name })),
+    failingRunIds: [...new Set(failed.flatMap((c) => (c.run === undefined ? [] : [String(c.run)])))],
+    transient: failed.length > 0 && failed.every((c) => c.conclusion !== undefined && TRANSIENT_CONCLUSIONS.has(c.conclusion)),
+  };
+}
+
+/** The stored check list (JSON text or parsed); none when unreadable. */
+export function parseStoredChecks(checks: string | StoredCheck[] | null | undefined): StoredCheck[] {
+  if (Array.isArray(checks)) return checks;
+  try { const v = JSON.parse(checks ?? "[]") as unknown; return Array.isArray(v) ? (v as StoredCheck[]) : []; } catch { return []; }
+}
+
+/** The default branch's failures at a red head as test ids and locations (main_ci_failures), never check names. */
+export function failuresOf(keys: Record<string, CheckFailures>): FailingTest[] {
+  const out: FailingTest[] = [];
+  for (const [check, f] of Object.entries(keys)) {
+    for (const t of f.tests) out.push({ id: `test ${t}`, check });
+    for (const s of f.steps) for (const k of s.keys) if (!k.startsWith("test ")) out.push({ id: k, location: k, check });
+  }
+  return out;
+}
+
+/** Reruns asked at a head, and a fork-run approval GitHub refused there for good, from the outbox. */
+function ciEffects(effects: readonly EffectRow[], head: string): { reruns: number; refused: { at: string; reason: string } | null } {
+  let reruns = 0, refused: { at: string; reason: string } | null = null;
+  for (const e of effects) {
+    const x = e.effect;
+    if (x.kind === "rerun-failed" && x.head === head && e.state !== "failed") reruns++;
+    if (x.kind === "approve-runs" && x.head === head && e.state === "failed") refused = { at: e.doneAt ?? e.createdAt, reason: e.error ?? "GitHub refused the approval" };
+  }
+  return { reruns, refused };
+}
+
+/** The fork-run facts at a head from ci_run_approvals: runs waiting, and the identity's approval refused (RUNS_DENIED). */
+function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean; denied: { at: string; reason: string } | null } {
+  if (!a || a.head !== head) return { awaiting: false, denied: null };
+  return { awaiting: a.runs.length > 0, denied: RUNS_DENIED in a.failed ? { at: a.checkedAt, reason: "GitHub refused the approval of the workflow runs" } : null };
+}
+
+/** The no-new-failures reading of a red head (design 4.3). A red-main PR's targets count as red: a failing target check, or targets not yet read, is no pass. */
+async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null): Promise<boolean | "unknown"> {
+  if (redMain) {
+    if (!redMain.length) return false;
+    const targetChecks = new Set(redMain.flatMap((t) => (t.check ? [t.check] : [])));
+    if (failingChecks.some((c) => targetChecks.has(c))) return false;
+  }
+  return await noNewFailures(db, repo, { head, base: null }, failing);
+}
+
+// ---- pure: live tasks ---------------------------------------------------------------------------------------------------------
+
+export function liveOf(tasks: readonly Task[]): LiveTasks {
+  const live = tasks.filter((t) => t.state === "queued" || t.state === "running").sort((a, b) => a.id - b.id);
+  const pushing = live.find((t) => t.pushes);
+  return {
+    pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null,
+    readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })),
+  };
+}
+
+// ---- resources: runners, pauses ---------------------------------------------------------------------------------------------
+
+/** The Task Runner task choice (src/remote/my-tasks.ts) each model kind falls under, for a runner's unticked tasks. */
+const TASK_CHOICE: Partial<Record<TaskKind, string>> = { review: "review", fix: "fixup", "ci-fix": "fixup", conflict: "fixup", implement: "fix" };
+/** The circuit breaker stage (stage_trips) that covers each pushing kind and the merge. */
+const BREAKER: Partial<Record<TaskKind | "merge", string>> = { fix: "fixup", "ci-fix": "cifix", conflict: "fixup", update: "fixup", implement: "fixissue", merge: "merge" };
+const MODEL_KINDS = TASK_KINDS.filter((k) => !HARNESS_KINDS.includes(k));
+const WRITE = new Set(["write", "maintain", "admin"]);
+
+/** The person whose runner an item's model tasks go to first: the approver, else the starter; never the automatic rule. */
+const firstLogin = (row: ItemRow): string | null => [row.approved?.login, row.started?.login].find((l): l is string => !!l && l !== AUTO_RULE) ?? null;
+/** Work the automatic rule took up: the only work a switch or the surge breaker pauses (owner, 11-28). */
+const automatic = (row: ItemRow): boolean => row.approved?.login === AUTO_RULE || (row.approved === null && row.started?.login === AUTO_RULE);
+
+/** Whether one person's own runner can take a task of the repo now, and why not. */
+export function ownRunner(s: RunnerSnapshot, login: string, repo: string, now: number): RunnerFacts {
+  const mine = s.runners.filter((r) => r.login.toLowerCase() === login.toLowerCase());
+  if (mine.some((r) => freshReady(s, r, now)) && canWriteOf(s)(login, repo)) return { first: login, ready: true };
+  if (mine.some((r) => r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS)) return { first: login, ready: false, why: "busy" };
+  const seen = mine.flatMap((r) => (r.reportedAt ? [r.reportedAt] : []));
+  return { first: login, ready: false, why: "offline", ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) };
+}
+
+/**
+ * The route of one model kind: the approver's or starter's runner first, then the runners whose users opted in for the repo
+ * and that task; a red-main PR's ci-fix also takes runners opted in for Fix red main, Manual only or not (owner, 11-28).
+ */
+export function runnerRoute(s: RunnerSnapshot, o: { row: ItemRow; repo: string; kind: TaskKind; redMain: boolean; now: number }): RunnerFacts {
+  const first = firstLogin(o.row);
+  const own = first ? ownRunner(s, first, o.repo, o.now) : null;
+  if (own?.ready) return own;
+  const canWrite = canWriteOf(s), choice = TASK_CHOICE[o.kind];
+  const ready = s.runners.filter((r) => freshReady(s, r, o.now) && canWrite(r.login, o.repo));
+  const takes = ready.some((r) => {
+    const st = settingsOf(s, r.login);
+    if (o.redMain && o.kind === "ci-fix" && st.fixRedMain && fixRedMainCovers(st, [o.repo])) return true;
+    return !st.manualOnly && (st.repos.length === 0 || st.repos.includes(o.repo)) && !(choice && st.skipTasks.includes(choice));
+  });
+  if (takes) return { first, ready: true };
+  if (own) return own;
+  return { first: null, ready: false, why: ready.some((r) => settingsOf(s, r.login).manualOnly) ? "manual-only" : "not-opted-in" };
+}
+
+/**
+ * The pause covering each step (design 5.1 paused). The global pipeline switch, the repo's switch and the outside-surge
+ * breaker pause only automatic work; a step's breaker (per repo or for every repo) and the merge's daily limit pause any.
+ * The global switch's ref is `switch:*`.
+ */
+export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
+  const out: Partial<Record<TaskKind | "merge", Pause>> = {};
+  const auto = automatic(o.row);
+  for (const step of [...TASK_KINDS, "merge"] as const) {
+    const stage = BREAKER[step];
+    if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
+    else if (auto && !o.repoOn) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
+    else if (auto && o.trips.has(OUTSIDE_SURGE_KEY)) out[step] = { ref: "surge", by: "surge", step };
+    else if (stage && o.trips.has(`${stage}:${o.repo}`)) out[step] = { ref: refs.breaker(stage, o.repo), by: "breaker", step };
+    else if (stage && o.trips.has(stage)) out[step] = { ref: refs.breaker(stage), by: "breaker", step };
+    else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
+  }
+  return out;
+}
+
+// ---- loading ------------------------------------------------------------------------------------------------------------------
+
+const keyOf = (k: ItemKey): string => itemId(k);
+/** The key of ci_run_approvals readings (src/data/merge/read.ts headOf). */
+const headOf = (repo: string, number: number, head: string): string => `${repo}#${number}@${head}`;
+const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduce<string | null>((a, x) => (x && (a === null || x > a) ? x : a), null);
+const dayStartOf = (now: string): string => `${now.slice(0, 10)}T00:00:00.000Z`;
+const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) + 86_400_000).toISOString();
+const prState = (s: string | null | undefined): "open" | "merged" | "closed" => (s === "OPEN" ? "open" : s === "MERGED" ? "merged" : "closed");
+/** A head from another repository; an unknown owner counts as a fork, the stricter reading for fork runs. */
+const isFork = (repo: string, headRepo: string | null): boolean => {
+  if (!headRepo) return false;
+  const owner = knownOwner(repo);
+  return owner === null || headRepo.toLowerCase() !== `${owner}/${repo}`.toLowerCase();
+};
+
+/** The facts of one item; null when the item is not in the mirror, its repo is not tracked, or it has no item_state row. */
+export async function loadFacts(db: Db, item: ItemKey, now: string, deps?: Partial<FactsDeps>): Promise<Facts | null> {
+  return (await loadFactsMany(db, [item], now, deps)).get(keyOf(item)) ?? null;
+}
+
+/** The facts of many items in one wave of reads (re-checks, the sweep), by `<repo>#<n>`. Items loadFacts gives null for are left out. */
+export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsIn?: Partial<FactsDeps>): Promise<Map<string, Facts>> {
+  const out = new Map<string, Facts>();
+  if (!items.length) return out;
+  const deps: FactsDeps = { ...realDeps(), ...depsIn };
+  const nowMs = Date.parse(now);
+  const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
+  const repoNames = [...new Set(uniq.map((k) => k.repo))];
+
+  // Wave 1: the rows and what every item reads.
+  const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg] = await db.together(() => Promise.all([
+    loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db), loadTrips(db, { active: true }), loadStageLimits(db), readConfig(db, ["pipeline_enabled"]),
+  ]));
+  const present = uniq.filter((k) => rows.has(keyOf(k)) && tracked.has(k.repo));
+  if (!present.length) return out;
+  const rowOf = (k: ItemKey): ItemRow => rows.get(keyOf(k))!;
+  const prKeys = present.filter((k) => rowOf(k).kind === "pr");
+  const issueKeys = present.filter((k) => rowOf(k).kind === "issue");
+  const implKeys = issueKeys.flatMap((k) => { const n = rowOf(k).prNumber; return n === null ? [] : [{ repo: k.repo, number: n }]; });
+  const permPairs = present.flatMap((k) => { const as = runsAs(rowOf(k)); return as ? [{ login: as, repo: k.repo }] : []; });
+  const mergeLimit = limits.get("merge")?.perDay ?? null;
+  const limitSince = maxIso(dayStartOf(now), limits.get("merge")?.resetAt) ?? dayStartOf(now);
+
+  // Wave 2: the mirror, the item's own records, merge state and resources. The runner snapshot reads no started work:
+  // v2 routes by the row's approver and starter.
+  const [prs, issues, impls, checks, commits, files, made, approvals, batches, perms, tokens, snapshot, envs, merged, own] = await db.together(() => Promise.all([
+    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
+    loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
+    loadPermissions(db, permPairs), loadUserTokenStatus(db, [...new Set(permPairs.map((p) => p.login))]),
+    loadRunnerSnapshot(db, nowMs, { started: async () => ({ live: [], prs: [] }), denials: loadPermissionDenials }),
+    loadEnvs(db, { enabled: true, nowMs }),
+    mergeLimit === null ? Promise.resolve(null) : countMerges(db, { since: limitSince }),
+    Promise.all(present.map(async (k) => {
+      const [question, tasks, effects] = await Promise.all([openQuestion(db, k), tasksOf(db, k, { limit: 500 }), effectsOf(db, k)]);
+      return { k, question, tasks, effects };
+    })),
+  ]));
+
+  // Wave 3: comments by each item's author (one read per author), the batches and the car below, a red-main PR's targets, tries.
+  const authorOf = new Map<string, string>();
+  for (const k of prKeys) { const a = prs.get(keyOf(k))?.item.author; if (a) authorOf.set(keyOf(k), a); }
+  for (const k of issueKeys) { const a = issues.get(keyOf(k))?.author; if (a) authorOf.set(keyOf(k), a); }
+  const byAuthor = new Map<string, ItemKey[]>();
+  for (const k of present) { const a = authorOf.get(keyOf(k)); if (a) (byAuthor.get(a) ?? byAuthor.set(a, []).get(a)!).push(k); }
+  const redHeads = new Map<string, string>();
+  for (const k of prKeys) { const ref = prs.get(keyOf(k))?.item.head_ref; const h = ref ? redMainHead(ref) : null; if (h) redHeads.set(keyOf(k), h); }
+  const headOfItem = (k: ItemKey): string | null => (rowOf(k).kind === "pr" ? prs.get(keyOf(k))?.item.head_oid ?? null : null);
+  const [commentStats, batchRows, mainFails, tries] = await db.together(() => Promise.all([
+    Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
+    loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
+    Promise.all([...redHeads].map(async ([key, sha]) => [key, await loadMainFailures(db, key.slice(0, key.lastIndexOf("#")), sha)] as const)).then((xs) => new Map(xs)),
+    Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince)] as const)).then((xs) => new Map(xs)),
+  ]));
+  const belowIds = [...new Set([...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])))];
+  const below = belowIds.length ? await loadBatches(db, belowIds) : new Map<number, never>();
+
+  // Whether a pod can start: an enabled environment whose health check does not fail. Environments are not per repo.
+  const usable = envs.some((e) => e.health?.state !== "fail");
+  const pods: PodFacts = { workspace: usable, build: usable };
+  const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
+  const tripSet = new Set(trips.keys());
+  const health = new Map<InfraLayer, Promise<boolean>>();
+  const healthy = (l: InfraLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l)).get(l)!;
+
+  for (const { k, question, tasks, effects } of own) {
+    const key = keyOf(k), row = rowOf(k);
+    const t = tries.get(key) ?? {};
+    // The layers this item's tries last failed on, while their health check still fails.
+    const infra: Partial<Record<InfraLayer, string>> = {};
+    for (const x of Object.values(t)) {
+      const l = x?.lastLayer;
+      if (!l || !INFRA_LAYERS.includes(l) || infra[l] !== undefined) continue;
+      if (!(await healthy(l))) infra[l] = x.lastEndedAt ?? now;
+    }
+    const liveTasks = liveOf(live.get(key) ?? []);
+    const ownRunners: Record<string, RunnerFacts> = {};
+    for (const s of [liveTasks.pushing?.task, ...liveTasks.readOnly.map((x) => x.task), ...row.requests])
+      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, nowMs);
+    const isRedMain = redHeads.has(key);
+    const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
+    for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, now: nowMs });
+    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit });
+    const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
+    const commented = commentStats.get(key)?.newest ?? null;
+    const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra };
+
+    if (row.kind === "issue") {
+      const it = issues.get(key);
+      if (!it) continue;
+      const impl = row.prNumber === null ? undefined : impls.get(keyOf({ repo: k.repo, number: row.prNumber }));
+      const facts: IssueFacts = {
+        ...base, kind: "issue",
+        github: { state: it.state === "OPEN" ? "open" : "closed", author: it.author ?? "", authorActiveAt: commented, defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null },
+        reviewDone: issueReviewDone(row, tasks),
+        implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
+      };
+      out.set(key, facts);
+      continue;
+    }
+
+    const pr = prs.get(key);
+    if (!pr?.item.head_oid) continue;
+    const it = pr.item, head = pr.item.head_oid, author = it.author ?? "";
+    const edges = ownEdges(made.get(key) ?? [], tasks);
+    const stored = checks.get(key);
+    const atHead = stored?.head_oid === head ? stored : undefined;
+    const approval = approvals.get(headOf(k.repo, k.number, head));
+    const sum = ciSummary({
+      head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending: !!approval?.approved.length,
+      stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
+    });
+    const fails = mainFails.get(key);
+    const redMain = isRedMain ? (fails?.state === "read" ? failuresOf(fails.keys) : []) : null;
+    const { reruns, refused: refusedRun } = ciEffects(effects, head);
+    const fork = forkRuns(approval, head);
+    const accepted = reachedByOwn(edges, row.acceptedHead, head);
+    const ci: CiFacts = {
+      ...sum,
+      rerunsAtHead: reruns,
+      noNewFailures: sum.state !== "red" ? true : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain),
+      fresh: "unknown",
+      forkRunsAwaiting: fork.awaiting,
+      forkApprovalRefused: refusedRun ?? fork.denied,
+      // pr_files holds the PR's whole diff at its head, not each commit's: past the accepted head, a workflow file anywhere counts.
+      touchesWorkflows: !accepted && (files.get(key) ?? []).some((f) => f.path.startsWith(".github/")),
+    };
+    // Freshness reads git: only where the merge rule can use it.
+    if (row.goal === "merge" && defaultBranch && (ci.state === "green" || (ci.state === "red" && ci.noNewFailures === true)))
+      ci.fresh = await freshAt(deps.freshness, k, head, defaultBranch, latestMain.get(k.repo)?.head_sha ?? null);
+
+    const membership = batches.get(key);
+    const car = membership ? below.get(batchRows.get(membership.batchId)?.below_id ?? -1) : undefined;
+    const as = runsAs(row);
+    const tokenOk = as === null || tokens.get(as) === "ok";
+    const perm = as === null ? undefined : perms.get(permKey(as, k.repo));
+    const inFlight = row.mergeStarted && row.mergeStarted.head === head && (await mergeCallLive(db, row.mergeStarted)) ? { head, since: row.mergeStarted.at } : null;
+    // A missing-token refusal stops counting once the approver has a token again (they signed in since).
+    const r = row.mergeRefused && row.mergeRefused.head === head && !(row.mergeRefused.missingToken && tokenOk) ? row.mergeRefused : null;
+    const mergeable = atHead?.mergeable ?? it.mergeable;
+    const merge: MergeFacts = {
+      batch: membership ? { id: membership.batchId, ref: membership.branch } : null,
+      behind: car?.pr_number != null ? { repo: k.repo, number: car.pr_number } : null,
+      mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
+      inFlight,
+      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken } : null,
+      // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
+      approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
+      approverToken: tokenOk,
+      humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear && !r.missingToken ? "human-review" : null,
+    };
+    const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
+    const facts: PrFacts = {
+      ...base, kind: "pr",
+      github: {
+        state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, author,
+        authorActiveAt: maxIso(pushedAt, commented), fork: isFork(k.repo, it.head_repo),
+        maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
+      },
+      redMain,
+      ci,
+      review: reviewFacts(row, head, tasks, edges),
+      merge,
+    };
+    out.set(key, facts);
+  }
+  return out;
+}
+
+async function freshAt(read: FreshnessRead, k: ItemKey, head: string, branch: string, mainHead: string | null): Promise<boolean | "unknown"> {
+  const key = `${keyOf(k)}@${head}@${mainHead ?? ""}`;
+  const known = mainHead ? freshCache.get(key) : undefined;
+  if (known !== undefined) return known;
+  const r = await read(k.repo, k.number, head, branch, 0);
+  if ("unknown" in r) return "unknown";
+  if (mainHead) {
+    if (freshCache.size >= FRESH_CACHE_MAX) { const oldest = freshCache.keys().next().value; if (oldest !== undefined) freshCache.delete(oldest); }
+    freshCache.set(key, r.fresh);
+  }
+  return r.fresh;
 }
 
 /** Whether `head` is the accepted head or reached from it by AutoCraft's own pushes (I8). */
 export async function headAccepted(db: Db, row: ItemRow, head: string): Promise<boolean> {
-  return notBuilt("headAccepted");
+  if (row.acceptedHead === null) return false;
+  if (row.acceptedHead === head) return true;
+  const [made, tasks] = await db.together(() => Promise.all([loadMadePushes(db, [row.item]), tasksOf(db, row.item, { limit: 500 })]));
+  return reachedByOwn(ownEdges(made.get(keyOf(row.item)) ?? [], tasks), row.acceptedHead, head);
 }
 
-/** The CI summary at a head, with transient signatures and the no-new-failures reading. */
+/**
+ * The CI summary at a head, with transient signatures and the no-new-failures reading. Freshness and `touchesWorkflows`
+ * need the item's row and git, so loadFacts fills them; here they read `unknown` and false.
+ */
 export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: FailingTest[] | null): Promise<CiFacts> {
-  return notBuilt("ciFacts");
+  const [checks, approvals, optionalOf, noCi, effects] = await db.together(() => Promise.all([
+    loadChecks(db, [item]), loadRunApprovals(db, [item]), optionalChecksOf(db), reposWithNoCi(db), effectsOf(db, item),
+  ]));
+  const stored = checks.get(keyOf(item));
+  const approval = approvals.get(headOf(item.repo, item.number, head));
+  const sum = ciSummary({
+    head, optional: optionalOf(item.repo), noCi: noCi.has(item.repo), approvedRunsPending: !!approval?.approved.length,
+    stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
+  });
+  const { reruns, refused } = ciEffects(effects, head);
+  const fork = forkRuns(approval, head);
+  return {
+    ...sum, rerunsAtHead: reruns,
+    noNewFailures: sum.state !== "red" ? true : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain),
+    fresh: "unknown", forkRunsAwaiting: fork.awaiting, forkApprovalRefused: refused ?? fork.denied, touchesWorkflows: false,
+  };
 }
