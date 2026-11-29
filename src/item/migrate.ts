@@ -6,11 +6,12 @@
 // so next() sets the state. The migration writes the MIGRATE_EVENT line itself when the reducer wrote none (nothing moved), so
 // every migrated item carries the mark. An item with the mark is skipped, so a second run changes nothing and a run cut short is
 // completed by the next one. A dry run does the same work and rolls each transaction back after reading the item's state and
-// line, so its report shows what a real run writes. Every other open item of a tracked repo gets an idle row with no goal.
+// line, so its report shows what a real run writes. Every other open item of a tracked repo gets an idle row with no goal. A real
+// run stops at the first item with intent that fails to migrate, naming it; a dry run lists every such item.
 //
 // A real run refuses while the item core is on, and while old work is still in flight (a running job of an old work step, an
 // open merge batch, a fix-session turn): the drain (10.3 step 2) ends those. It ends the old core's live fix sessions and
-// releases their workspaces.
+// releases their workspaces, and resumes the merge breakers the old core tripped only because a default branch was red.
 import type { Db } from "../db/index.ts";
 import {
   cutoverBlockers, endFixSessionRows, liveFixSessions, loadOldItems, oldReviews, openItemsPage,
@@ -18,7 +19,8 @@ import {
 } from "../db/core-v2-cutover.ts";
 import { endWorkspace } from "../build/workspaces.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
-import { loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
+import { loadTrackedRepos, loadTrips, readConfig, resumeTripsIf, SETTINGS } from "../data/control/index.ts";
+import type { TripRow } from "../data/control/types.ts";
 import { ensureItemRow, eventApplied, insertEventLine, loadItemRows, writeItemRow } from "../data/item/index.ts";
 import { loadRunnerSnapshot } from "../data/runners/index.ts";
 import { insertTask, moveTask } from "../data/task/index.ts";
@@ -89,6 +91,9 @@ export type MigrationReport = {
   fixSessions: OldFixSession[];
   /** Why a real run refused to run (old work in flight, the core on); a dry run lists what a real run would refuse on. */
   refused: string[];
+  /** Merge breakers only a red main tripped: resumed by a real run (design 4.3), listed by a dry run. */
+  breakers: string[];
+  /** Items whose migration failed, in a dry run; a real run stops at the first one instead. */
   failed: { item: ItemKey; error: string }[];
   dryRun: boolean;
 };
@@ -297,6 +302,17 @@ function interimState(i: Intent): State {
   return i.row.goal === null ? "idle" : "working";
 }
 
+/**
+ * Whether every cause on a trip is a red main after one of AutoCraft's merges (`main-ci:<repo>#<n>@<sha>`, the old core's marker).
+ * The new core never trips a breaker on red main (design 4.3), so the cut-over resumes these; a trip with any other cause stays.
+ */
+export function redMainTrip(t: Pick<TripRow, "stage" | "evidence">): boolean {
+  const repo = /^merge:(.+)$/.exec(t.stage)?.[1];
+  if (!repo) return false;
+  const mark = `main-ci:${repo}#`;
+  return t.evidence.length > 0 && t.evidence.every((e) => e.startsWith(mark) && /^\d+@[0-9a-f]+$/.test(e.slice(mark.length)));
+}
+
 // ---- the run ------------------------------------------------------------------------------------------------------------------
 
 /** The parts of the core and of the old tables the migration goes through; the real ones by default. */
@@ -342,7 +358,7 @@ const reviewStarted = (r: Reduced): boolean => r.next.type === "start-task" && r
 
 export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps: MigrateDeps = migrateDeps): Promise<MigrationReport> {
   const now = o.now;
-  const report: MigrationReport = { items: 0, byState: {}, rows: [], already: 0, existing: 0, noLine: [], notEligible: [], acceptedFromBase: [], fixSessions: [], refused: [], failed: [], dryRun: o.dryRun };
+  const report: MigrationReport = { items: 0, byState: {}, rows: [], already: 0, existing: 0, noLine: [], notEligible: [], acceptedFromBase: [], fixSessions: [], refused: [], breakers: [], failed: [], dryRun: o.dryRun };
   const count = (s: State, n = 1) => { report.byState[s] = (report.byState[s] ?? 0) + n; };
 
   // 1. Nothing of the old core may still be in flight, and the new core must not be running yet.
@@ -356,6 +372,10 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
     const ended = new Set(await endFixSessionRows(db, report.fixSessions.map((x) => x.id), now));
     for (const x of report.fixSessions) if (ended.has(x.id) && x.workspaceId !== null) await deps.endWorkspace(db, x.workspaceId);
   }
+
+  // 2b. Red main pauses no merge in the new core: the merge breakers the old core tripped only for a red main are resumed.
+  const redMain = [...(await loadTrips(db)).values()].filter(redMainTrip);
+  report.breakers = o.dryRun ? redMain.map((t) => t.stage) : (await resumeTripsIf(db, redMain.map((t) => t.stage), "migration", redMainTrip)).map((t) => t.key);
 
   // 3. Every item with intent.
   const old = await loadOldItems(db, RULE_STATUSES);
@@ -405,7 +425,11 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
       if (i.acceptedFromBase) report.acceptedFromBase.push(i.item);
       if (!got.line.trim()) report.noLine.push(i.item);
     } catch (e) {
-      report.failed.push({ item: i.item, error: e instanceof Error ? e.message : String(e) });
+      const error = e instanceof Error ? e.message : String(e);
+      // A real run stops here: an item with intent and no row would lose that intent once the reducer is on. Its transaction
+      // rolled back, the old tables still hold the intent, and a run after the fix skips the items migrated before it.
+      if (!o.dryRun) throw new Error(`core migrate stopped at ${itemId(i.item)} (${i.from}): ${error}; ${report.rows.length} items this run migrated before it keep their rows; run it again after the fix`);
+      report.failed.push({ item: i.item, error });
     }
   }
 
