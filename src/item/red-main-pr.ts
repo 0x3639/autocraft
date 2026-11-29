@@ -15,8 +15,7 @@ import type { By } from "../github/guard.ts";
 import { ghClosePr, ghDeleteOwnBranch, ghOpenPr, httpStatus, pushOwnBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
 import { ownPrSelect } from "../github/adopt.ts";
-import { commitIdentity } from "../github/identity.ts";
-import { pipelineAccount } from "../github/pipeline-account.ts";
+import { pipelineActor } from "../github/pipeline-account.ts";
 import { exec as realExec, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../mirror.ts";
 import { ownerOf, slugOf } from "../owners.ts";
@@ -114,7 +113,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
     async open(db, e, head, at) {
       const repo = e.item.repo;
       const g = await grantOf(db, repo);
-      const who = await pipelineAccount(run);
+      const who = await pipelineActor(db, repo, run);
       const fork = await forkOf(w(db), g, run, who.login, repo);
       const owner = fork.split("/")[0]!;
       const sel = await ownPrSelect(db, repo, [owner], e.base);
@@ -130,9 +129,8 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const git = new Git(run, root, repo);
       if (!(await git.fetchCommit(ownerOf(repo), repo, head))) throw new InfraError("github", `${repo}: the default-branch head ${head.slice(0, 12)} could not be fetched`);
       const tree = (await git.must(["rev-parse", `${head}^{tree}`])).trim();
-      const ident = await commitIdentity(db, repo, async () => who);
       const date = new Date(Date.parse(at) || Date.now()).toISOString();
-      const env = { GIT_AUTHOR_NAME: ident.name, GIT_AUTHOR_EMAIL: ident.email, GIT_COMMITTER_NAME: ident.name, GIT_COMMITTER_EMAIL: ident.email, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date };
+      const env = { GIT_AUTHOR_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date };
       const commit = (await git.must(["commit-tree", tree, "-p", head, "-F", "-"], { input: `${e.title}\n`, env })).trim();
       const push = await pushOwnBranch(w(db), g, git, "red-main-push", { repo, remote: fork, branch: e.branch, sha: commit }, { head, fork });
       if (push.code !== 0) throw failed(`${repo}: the red-main branch was not pushed`, push);
@@ -166,7 +164,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
         const state = await run("gh", ["pr", "view", String(e.item.number), "--repo", slugOf(repo), "--json", "state", "--jq", ".state"]);
         if (state.code !== 0 || state.stdout.trim() === "OPEN") throw failed(`${itemId(e.item)}: the red-main pull request was not closed`, closed);
       }
-      const remote = headRepo && headRepo.includes("/") ? headRepo : await forkOf(w(db), g, run, (await pipelineAccount(run)).login, repo);
+      const remote = headRepo && headRepo.includes("/") ? headRepo : await forkOf(w(db), g, run, (await pipelineActor(db, repo, run)).login, repo);
       const del = await ghDeleteOwnBranch(w(db), g, run, { repo, remote, branch: e.branch }, { pr: e.item.number });
       if (del.code !== 0) throw failed(`${itemId(e.item)}: the red-main branch was not deleted`, del);
       return closed.code === 0 ? "closed" : "not-open";

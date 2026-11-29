@@ -5,21 +5,22 @@
 import type { Db } from "../../db/index.ts";
 import { AUTO_RULE, itemId, WEIGHT_DEFAULT, type By, type ItemKey, type ItemRow } from "../../item/contract.ts";
 import type { Command } from "../../commands/contract.ts";
-import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult } from "../contract.ts";
+import { SCOPE_SENTENCES, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult } from "../contract.ts";
 import { loadItemRow } from "../../data/item/index.ts";
+import { runsOf } from "../../data/task/index.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { guardImplementTask } from "../../github/guard.ts";
 import { ownPrSelect } from "../../github/adopt.ts";
-import { branchOf, forkOf } from "../../github/fork.ts";
-import { githubIdentity } from "../../github/identity.ts";
-import { pipelineAccount, setPipelineLogin } from "../../github/pipeline-account.ts";
+import { branchOf, forkOf, mainHeadOf } from "../../github/fork.ts";
+import { pipelineActor, setPipelineLogin, type Actor, type BotDeps } from "../../github/pipeline-account.ts";
 import { ghOpenPr, pushOwnBranch, type Writer } from "../../github/write.ts";
 import { exec as realExec, fixupDir, Git, type Exec } from "../../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../../mirror.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { reduceItem, type ReduceDeps } from "../../item/reduce.ts";
 import { turnText } from "./prompt-text.ts";
+import { lease } from "../gate.ts";
 
 // ---- the kind --------------------------------------------------------------------------------------------------------------
 
@@ -73,7 +74,59 @@ export const implementKind: KindModule = {
   prompt: implementPrompt,
   scopeSentence: () => SCOPE_SENTENCES.implement ?? null,
   end: implementEnd,
+  beforeRun: (db, task) => prepareImplement(db, task),
 };
+
+// ---- a retry after the push ------------------------------------------------------------------------------------------------
+
+/** A gate record as the session writes it: with the commit the pass judged (contract-requests.md, E: `GateRecord.commit`). */
+type JudgedRecord = GateRecord & { commit?: string };
+
+/**
+ * The commit of this task's last gate pass when it got through steps 1–5 (passed, or failed in the github layer at the push) and
+ * no later pass refused it: the change a later try can push without a model call.
+ */
+export async function pushableCommit(db: Db, taskId: number): Promise<string | null> {
+  const last = (await runsOf(db, taskId)).flatMap((r) => r.gate as JudgedRecord[]).at(-1);
+  if (!last?.commit) return null;
+  const r = last.result;
+  return r.pass || (r.step === "push" && r.infra) ? last.commit : null;
+}
+
+export type PrepareDeps = PrDeps & { defaultHead(db: Db, repo: string): Promise<string | null>; open(db: Db, input: GateInput): Promise<Awaited<ReturnType<typeof openImplementationPr>>> };
+const realPrepare = (): PrepareDeps => {
+  const d = realDeps();
+  return { ...d, defaultHead: async (db, repo) => await mainHeadOf(repo, await branchOf(db, repo)), open: (db, input) => openImplementationPr(db, input, d) };
+};
+
+/**
+ * Before an implement try: a change an earlier try of this task made and the gate passed, whose push or PR failed in the github
+ * layer, is pushed again with no model call, while AutoCraft's clone still holds its commit and the commit sits on the head the
+ * session would be seeded at now. The item lease is read again first. Anything else runs the session as usual. A GitHub failure
+ * throws its InfraError, so the run ends as infra and the next try finds the same commit.
+ */
+export async function prepareImplement(db: Db, task: Task, d: PrepareDeps = realPrepare()): Promise<{ task: Task } | { end: RunEnd }> {
+  if (task.kind !== "implement") return { task };
+  const commit = await pushableCommit(db, task.id);
+  if (!commit) return { task };
+  const { repo } = task.item;
+  const git = new Git(d.exec, d.root, repo);
+  await git.init();
+  if ((await git.git(["cat-file", "-e", `${commit}^{commit}`])).code !== 0) return { task };
+  const parent = await git.git(["rev-parse", `${commit}^`]);
+  const seed = await d.defaultHead(db, repo);
+  if (!seed) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
+  if (parent.code !== 0 || parent.stdout.trim() !== seed) return { task };
+  const input: GateInput = { task, repo, base: task.headAtStart ?? seed, commit, diff: [], scopeSentence: "" };
+  const nothing = (step: string, why: string): { end: RunEnd } => ({ end: { end: "outcome", outcome: "nothing-to-do", result: { summary: `Nothing was pushed: the gate refused the push at ${step}: ${why}.` } } });
+  const late = await lease(db, input);
+  if (late.length) return nothing("lease", late.map((p) => p.detail).join("; "));
+  const opened = await d.open(db, input);
+  if (!opened.ok) return nothing("push", opened.detail);
+  const message = await git.git(["show", "-s", "--format=%s", commit]);
+  const summary = (message.code === 0 && message.stdout.trim()) || `Opened the pull request of the change an earlier try made`;
+  return { end: { end: "outcome", outcome: "pushed", pushedHead: opened.head, result: { summary, openedPr: opened.pr } } };
+}
 
 // ---- the pull request ------------------------------------------------------------------------------------------------------
 
@@ -106,7 +159,8 @@ export function prText(issue: { number: number; title: string }, message: string
   return { title, body: `${body}\n` };
 }
 
-export type PrDeps = { exec: Exec; root: string; querier: Querier; now: () => string; reduce?: Partial<ReduceDeps> };
+/** `bot` and `writer` replace how the app's bot is read and the app lane's token (tests). */
+export type PrDeps = { exec: Exec; root: string; querier: Querier; now: () => string; reduce?: Partial<ReduceDeps>; bot?: BotDeps; writer?: Pick<Writer, "mint" | "appClient"> };
 const realDeps = (): PrDeps => ({ exec: realExec, root: fixupDir(), querier: new Client(100), now: () => new Date().toISOString() });
 
 const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().slice(0, max);
@@ -141,17 +195,17 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
   const row = (await loadItems(db, [issue], "card")).get(refKey(repo, number));
   if (!row || row.kind !== "issue") return { ok: false, detail: `${itemId(issue)} is not an issue AutoCraft knows` };
   if (row.state !== "OPEN") return { ok: false, detail: `${itemId(issue)} is ${row.state.toLowerCase()}` };
-  const w: Writer = { db, login: "implement" };
+  const w: Writer = { db, login: "implement", ...d.writer };
   const details = { task: input.task.id, base: input.base };
-  let who: Awaited<ReturnType<typeof pipelineAccount>>;
+  let who: Actor;
   let fork: string;
   try {
-    who = await pipelineAccount(d.exec);
+    who = await pipelineActor(db, repo, d.exec, d.bot);
     fork = await forkOf(w, g.repo, d.exec, who.login, repo, details);
   } catch (e) {
     throw new InfraError("github", oneLine((e as Error).message), { cause: e });
   }
-  await setPipelineLogin(db, who.login);
+  if (!who.bot) await setPipelineLogin(db, who.login);
   const base = await branchOf(db, repo);
   const branch = implementBranch(number, row.title ?? "", who.login);
   const git = new Git(d.exec, d.root, repo);
@@ -159,8 +213,8 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
   const pushed = await pushOwnBranch(w, g.item, git, "implement-push", { repo, number, remote: fork, branch, sha: input.commit }, details);
   if (pushed.code !== 0) throw github(`the push of ${branch} failed`, pushed);
 
-  const headOwners = [who.login, ...(await githubIdentity(db) === "app" ? [ownerOf(repo)] : [])];
-  const sel = await ownPrSelect(db, repo, headOwners, base);
+  const owner = fork.split("/")[0]!;
+  const sel = await ownPrSelect(db, repo, [owner], base);
   const found = await d.exec("gh", ["pr", "list", "--repo", slugOf(repo), "--state", "open", "--head", branch, "--json", sel.json, "--jq", sel.jq]);
   if (found.code !== 0) throw github("the open pull requests could not be listed", found);
   const urlOk = (u: string) => new RegExp(`^https://github\\.com/${slugOf(repo)}/pull/\\d+$`).test(u);
@@ -168,7 +222,7 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
   if (!urlOk(url)) {
     const message = await git.git(["show", "-s", "--format=%B", input.commit]);
     const text = prText({ number, title: row.title ?? "" }, message.code === 0 ? message.stdout : "");
-    const opened = await ghOpenPr(w, g.item, d.exec, "implement-pr", { repo, target: itemId(issue), base, head: `${fork.split("/")[0]}:${branch}`, title: text.title, body: text.body },
+    const opened = await ghOpenPr(w, g.item, d.exec, "implement-pr", { repo, target: itemId(issue), base, head: `${owner}:${branch}`, title: text.title, body: text.body },
       { by: "model", kind: "pull request", model: null }, { ...details, branch });
     url = opened.stdout.trim().split("\n").pop() ?? "";
     if (opened.code !== 0 || !urlOk(url)) throw github("gh pr create", opened);

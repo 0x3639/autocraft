@@ -1,6 +1,6 @@
 // Integration batches: lands together the PRs a merge source (src/merge/source.ts) offers to batches. A batch is built from the
 // default branch by merging each PR head with a merge commit (so GitHub marks every contributor PR merged when
-// the batch lands), pushed to the pipeline account's fork, opened as a PR at once and merged through the merge
+// the batch lands), pushed to the pipeline account's fork (the repo itself under the app identity), opened as a PR at once and merged through the merge
 // command once upstream CI on the batch PR is green. Upstream CI is the only check of the combined tree.
 //
 // One run advances every batch of the repo in flight, bottom car first, then extends the repo's merge train: up to its depth (1 to 4,
@@ -30,9 +30,8 @@ import { readFailure, type CiFailure } from "../task/ci-logs.ts";
 import { MAX_LOCATIONS, MAX_SUSPECTS, suspects } from "./batch-blame.ts";
 import { failureLocations } from "../core/failure-locations.ts";
 import { type Exec, exec, fixupDir } from "../github/git.ts";
-import { pipelineAccount as whoAmI } from "../github/pipeline-account.ts";
-import { setPipelineLogin } from "../github/pipeline-account.ts";
-import { commitIdentity, type Identity } from "../github/identity.ts";
+import { pipelineActor, setPipelineLogin, type BotDeps } from "../github/pipeline-account.ts";
+import type { Identity } from "../github/identity.ts";
 import { branchOf, forkOf, mainHeadOf } from "../github/fork.ts";
 import type { Querier } from "../mirror.ts";
 import { refreshChecks } from "../github/pr-checks.ts";
@@ -95,6 +94,9 @@ export type BatchDeps = {
   root: string;
   /** Reads a maintainer's write permission through the GitHub App (default `appPermission`). */
   permission?: RefreshDeps["permission"];
+  /** Replace how the app's bot is read and the app lane's token (tests). */
+  bot?: BotDeps;
+  writer?: Pick<Writer, "mint" | "appClient">;
 };
 
 export type BatchParams = {
@@ -244,8 +246,10 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
   /** Batches this run opened: one superseded again in the same run is not rebuilt, so a rebuild can never loop through its own publish. */
   const openedNow = new Set<number>();
 
-  const w: Writer = { db, login: ACTOR };
+  const w: Writer = { db, login: ACTOR, ...d.writer };
   const by = params.by ?? CLI_BY;
+  /** Who the batch's merge commits, branch and PR are made as: the app's bot under the app identity. */
+  const actor = () => pipelineActor(db, repo, d.exec, d.bot);
   /** The red-main targets of a car's members (a red-main PR rides alone), or null when none of them is a red-main PR. */
   const targetsOf = (members: readonly { number: number }[]): FailingTest[] | null => {
     const ts = members.map((m) => source.redMain?.(m.number) ?? null).filter((t): t is readonly FailingTest[] => t !== null);
@@ -327,9 +331,8 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       const head = await d.mainHead(repo, branch);
       if (head && head !== rootOf(place.below) && head !== await landedBelow(place.below)) mainNow = await git.fetchMain(ownerOf(repo), repo, branch);
     }
-    const who = await whoAmI(d.exec);
-    const author = await commitIdentity(db, repo, async () => who);
-    await setPipelineLogin(db, who.login);
+    const author = await actor();
+    if (!author.bot) await setPipelineLogin(db, author.login);
     const chain: Chain["chain"] = [];
     let cur = base;
     const takes = [...cands.map((c) => ({ c, max })), ...(opts.extra?.cands ?? []).map((c) => ({ c, max: opts.extra!.max }))];
@@ -374,7 +377,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
    * opening, and its place in the train), its build task or its PR at once.
    */
   async function openChain({ base, place, chain }: Chain, parentId: number | null, opts: { toppedUp?: boolean } = {}): Promise<number> {
-    const who = await whoAmI(d.exec);
+    const who = await actor();
     const parent = parentId === null ? null : await getBatch(db, parentId);
     const toppedUp = !!opts.toppedUp || Number(parent?.topped_up ?? 0) === 1;
     const tip = chain[chain.length - 1]!.commit;
@@ -406,7 +409,8 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     if (taskId === null && skipped) await skipBuild(await getBatch(db, id), skipped, false);
     s.started.push(name);
     const ag = await grant(members);
-    if (ag) for (const m of members) await claimForWork(w, ag, d.querier, repo, m.number, "pr", { id: who.nodeId, login: who.login }, { run: runId, batch: name }, log);
+    // The app's bot has no user to assign.
+    if (ag && !who.bot) for (const m of members) await claimForWork(w, ag, d.querier, repo, m.number, "pr", { id: who.nodeId, login: who.login }, { run: runId, batch: name }, log);
     const joined = chain.filter((x) => x.extra).length;
     log(`  ${name}: ${members.length} PR${members.length === 1 ? "" : "s"} (${members.map((m) => `#${m.number}`).join(", ")}) on ${place.below ? `${place.below.branch} at ` : ""}${short(base)}${place.side ? " beside the train" : ""}${joined ? `, ${joined} of them newly eligible` : ""}; ${taskId === null ? "opening the batch PR" : `building and testing it in task #${taskId} first`}`);
     if (taskId === null) await publish(await getBatch(db, id), members);
@@ -773,7 +777,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     // An operator may have stopped the batch while the checks were read.
     if ((await getBatch(db, b.id)).state !== "checking") return;
     if (!await mayLand(b, members)) return;
-    const who = await whoAmI(d.exec);
+    const who = await actor();
     const g = await grant(members);
     if (!g) return publishFailed(b, "not approved or the pipeline is off");
     const fork = await forkOf(w, g, d.exec, who.login, repo, { run: runId });

@@ -383,7 +383,9 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     };
     await c.stopIfEnded();
     const g = await c.gateOf(db, input);
-    await c.record(db, run.id, { at: c.now(), turn: n, result: g });
+    // The record names the commit it judged: a later try pushes it again when the push failed in the github layer (implement's beforeRun).
+    const judged = { at: c.now(), turn: n, commit: input.commit, result: g };
+    await c.record(db, run.id, judged);
     // A push that opened a PR (an implementation's own branch) names it on the result, so the issue moves to it.
     if (g.pass) return { ...end, pushedHead: g.head, ...(g.pr !== undefined && end.end === "outcome" && { result: { ...end.result, openedPr: g.pr } }) };
     if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
