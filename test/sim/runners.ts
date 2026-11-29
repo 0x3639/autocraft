@@ -8,9 +8,14 @@ import type { SessionDeps } from "../../src/task/session.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { FakeRunners } from "./contract.ts";
 import type { SimPods } from "./pods.ts";
+import { TURN_CALL } from "../../src/task/session.ts";
+import { claudeLoginRoom, claudeLoginToken } from "../../worker/autocraft.mjs";
 import { send, type SimState } from "./world.ts";
 
-export type RunnerSim = { login: string; tokenId: number; slots: number; online: boolean; optIn: { repos: string[] | "all"; kinds?: TaskKind[] } | null };
+/** A Claude login that expires (`lifetimeMs` after each refresh), as the Task Runner's harness login. */
+export type LoginSim = { expiresAt: number; lifetimeMs: number };
+
+export type RunnerSim = { login: string; tokenId: number; slots: number; online: boolean; optIn: { repos: string[] | "all"; kinds?: TaskKind[] } | null; claude: LoginSim | null; busy: number };
 
 export type SimRunners = FakeRunners & {
   turn: SessionDeps["turn"];
@@ -19,6 +24,12 @@ export type SimRunners = FakeRunners & {
   turns(): Partial<Record<TaskKind, number>>;
   /** Replaces what the next turns of `kind` on `item` return. */
   rescript(item: ItemKey, kind: TaskKind, ends: (SessionReport | InfraLayer)[]): void;
+  /**
+   * The runner's Claude login ends in `inMs` and lasts `lifetimeMs` after each refresh (G10). The runner then decides as the
+   * worker does (worker/autocraft.mjs): it takes no call whose timeout would outlive the login's refresh point, and has the
+   * login refreshed only at that point.
+   */
+  claudeLogin(login: string, inMs: number, lifetimeMs: number): void;
 };
 
 /** What a turn returns when the scenario scripted nothing for the kind: the work succeeds. */
@@ -47,13 +58,30 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     await q.run(q.k.insertInto("main.remote_helpers").values(row).onConflict((oc) => oc.column("token_id").doUpdateSet(set)));
   };
 
+  /**
+   * The worker's rule for an expiring login: a call whose timeout would outlive the login's refresh point is not taken, and the
+   * login is refreshed at that point. A call that waits for it is recorded with the runner's free slots meanwhile.
+   */
+  const loginWait = async (r: RunnerSim, item: ItemKey): Promise<void> => {
+    const c = r.claude!;
+    const creds = () => ({ claudeAiOauth: { accessToken: "sim", expiresAt: c.expiresAt } });
+    const from = clock.ms();
+    for (let n = 0; n < 4 && "problem" in claudeLoginToken(creds(), TURN_CALL.timeoutSeconds, clock.ms()); n++) {
+      const room = claudeLoginRoom(creds(), clock.ms());
+      if (room && room.refreshAt > clock.ms()) await clock.sleep(room.refreshAt - clock.ms());
+      c.expiresAt = clock.ms() + c.lifetimeMs;
+    }
+    const ms = clock.ms() - from;
+    if (ms > 0) state.classEvents.push({ kind: "idle", at: new Date(from).toISOString(), item, login: r.login, ms, why: `the call waited for the Claude login's refresh with ${r.slots - r.busy} of ${r.slots} slots free` });
+  };
+
   const sim: SimRunners = {
     async connect(login, o = {}) {
       let r = runners.get(login);
       if (!r) {
         const expires = new Date(clock.ms() + 365 * 24 * 3_600_000).toISOString();
         const tok = await q.get(q.k.insertInto("main.mcp_tokens").values({ login, token_hash: `sim-runner-${login}-${state.seq++}`, label: "sim", created_at: clock.now(), expires_at: expires, kind: "runner", can_run: 1, can_agent: 1 }).returning("id"));
-        r = { login, tokenId: Number(tok!.id), slots: o.slots ?? 4, online: true, optIn: o.optIn ?? null };
+        r = { login, tokenId: Number(tok!.id), slots: o.slots ?? 4, online: true, optIn: o.optIn ?? null, claude: null, busy: 0 };
         runners.set(login, r);
       }
       r.online = true;
@@ -81,6 +109,10 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     latency(ms) {
       latencyMs = ms;
     },
+    claudeLogin(login, inMs, lifetimeMs) {
+      const r = runners.get(login);
+      if (r) r.claude = { expiresAt: clock.ms() + inMs, lifetimeMs };
+    },
     runner: (login) => runners.get(login),
     turns: () => ({ ...taken }),
 
@@ -91,13 +123,33 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
       const kind = task.kind as TaskKind;
       const run = await q.get(q.k.selectFrom("main.task_runs").select("runner_login").where("task_id", "=", task.id).where("ended_at", "is", null).orderBy("id", "desc"));
       const login = run?.runner_login ?? null;
-      await clock.sleep(latencyMs);
+      const r = login ? runners.get(login) : undefined;
+      if (r?.claude) await loginWait(r, k);
+      if (r) r.busy++;
+      try {
+        await clock.sleep(latencyMs);
+      } finally {
+        if (r) r.busy--;
+      }
       if (login && !runners.get(login)?.online) throw new InfraError("runner", `${login}'s Task Runner went offline`);
       taken[kind] = (taken[kind] ?? 0) + 1;
       const end = scripts.get(scriptKey(k, kind))?.shift();
       if (typeof end === "string") throw new InfraError(end, `simulated ${end} failure`);
-      const report = end ?? defaultReport(kind, readOnly);
-      if (report.outcome === "pushed") pods.change(k);
+      const it = state.items.get(itemId(k));
+      // A failure that shows only merged with the default branch (G12) reproduces only in a workspace seeded at that merge.
+      let fixes = false;
+      if (kind === "ci-fix" && it?.mergeOnly) {
+        const seed = pods.seedOf(k);
+        fixes = seed?.at === "merge-commit";
+        state.classEvents.push({ kind: "seed", at: clock.now(), item: k, seed: seed?.at ?? "none", reproduces: fixes });
+      }
+      const report = end ?? (kind === "ci-fix" && it?.mergeOnly && !fixes
+        ? { outcome: "nothing-to-do", summary: "At this head the check passes; the tree has no cause for the failure.", notThePrs: true }
+        : defaultReport(kind, readOnly));
+      if (report.outcome === "pushed") {
+        if (fixes && it) it.mergeOnly = null;
+        pods.change(k);
+      }
       return { callId: `sim-call-${state.seq++}`, report, cost: 0.01 };
     },
   };

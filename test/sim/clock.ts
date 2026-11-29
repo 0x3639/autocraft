@@ -54,3 +54,32 @@ export function simClock(start: string): Clock {
   };
   return clock;
 }
+
+let simTimeDepth = 0;
+let savedDate: DateConstructor = globalThis.Date;
+
+/**
+ * Runs `fn` with `new Date()` and `Date.now()` reading the simulated clock. Code below the core steps that stamps the wall
+ * clock (the checks store's events, the merge mechanics' runs) then stamps simulated time, as production stamps its own. Nested
+ * and concurrent calls share one replacement, removed when the last one ends.
+ */
+export async function atSimTime<T>(clock: Pick<Clock, "ms">, fn: () => Promise<T>): Promise<T> {
+  if (simTimeDepth++ === 0) {
+    savedDate = globalThis.Date;
+    class SimDate extends savedDate {
+      constructor(...a: ConstructorParameters<DateConstructor>) {
+        if (a.length) super(...a);
+        else super(clock.ms());
+      }
+      static override now(): number {
+        return clock.ms();
+      }
+    }
+    globalThis.Date = SimDate as DateConstructor;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (--simTimeDepth === 0) globalThis.Date = savedDate;
+  }
+}

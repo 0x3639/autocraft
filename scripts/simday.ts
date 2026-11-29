@@ -31,7 +31,7 @@ try {
   const t = await testDatabase("", "postgres");
   try {
     const db = await t.open({ app: true });
-    const { report: r, metrics: m, world } = await runDay(db, {
+    const { report: r, metrics: m, world, classes, unknownCalls } = await runDay(db, {
       items: Number(a.items), seed: Number(a.seed), repos: Number(a.repos), maintainers: Number(a.maintainers),
       log: (l) => console.log(l),
     });
@@ -51,6 +51,12 @@ try {
     const busiest = m.hourly.reduce((a, h) => ((h.states.working ?? 0) + Object.entries(h.states).filter(([k]) => k.startsWith("waiting")).reduce((s, [, v]) => s + v, 0) > (a.states.working ?? 0) + Object.entries(a.states).filter(([k]) => k.startsWith("waiting")).reduce((s, [, v]) => s + v, 0) ? h : a), m.hourly[0] ?? { hour: 0, states: {} });
     console.log(`most open items at the end of hour ${busiest.hour}: ${JSON.stringify(busiest.states)}`);
     console.log(`${pass(r.sweepCorrections === 0)} sweep corrections: ${r.sweepCorrections}`);
+    // The failure classes staging found (test/sim/check.ts classFindings): each is a criterion of its own.
+    for (const c of ["G1", "G4", "G9", "G10", "G11", "G12"] as const) {
+      const fs = classes.filter((f) => f.check === c);
+      console.log(`${pass(fs.length === 0)} ${c}: ${fs.length} findings${fs.length ? ` on ${new Set(fs.map((f) => itemId(f.item))).size} items; first: ${itemId(fs[0]!.item)} at ${fs[0]!.at.slice(11, 16)}: ${fs[0]!.detail}` : ""}`);
+    }
+    if (unknownCalls.size) console.log(`merge mechanics calls the simulator does not answer: ${[...unknownCalls].map(([k, n]) => `${k} (${n})`).join("; ")}`);
     console.log(`command to merge: p50 ${m.commandToMerge.p50Min} min, p95 ${m.commandToMerge.p95Min} min, max ${m.commandToMerge.maxMin} min`);
     console.log(`core errors ${m.coreErrors.length}, unsettled rounds ${m.unsettled.length}; turns ${JSON.stringify(m.turns)}; pod starts ${JSON.stringify(m.podStarts)}`);
     console.log("slowest statements:");
@@ -65,7 +71,7 @@ try {
     }
     for (const e of m.coreErrors.slice(0, 10)) console.log(`core error: ${e}`);
     for (const e of m.unsettled.slice(0, 10)) console.log(`unsettled: ${e}`);
-    if (a.json) writeFileSync(a.json, JSON.stringify({ counts: Object.fromEntries(counts), report: { ...r, writes: undefined, items: r.items.filter((i) => i.state !== "merged") }, metrics: m, lastEvents: lasts }, null, 1));
+    if (a.json) writeFileSync(a.json, JSON.stringify({ counts: Object.fromEntries(counts), report: { ...r, writes: undefined, items: r.items.filter((i) => i.state !== "merged") }, metrics: m, lastEvents: lasts, classes }, null, 1));
   } finally {
     // The world's fake timers can leave a pool query waiting; the database is dropped either way.
     await Promise.race([t.close(), new Promise((r) => setTimeout(r, 15_000))]);

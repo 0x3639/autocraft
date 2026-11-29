@@ -52,6 +52,14 @@ export type Move =
   | { kind: "breaker"; stage: "fixup" | "merge"; on: boolean }
   | { kind: "close"; item: number }
   | { kind: "merge-by-hand"; item: number }
+  /** A commit lands on the default branch on lines the PR touches: only the CI read sees the PR turn conflicting (G1). */
+  | { kind: "land-over"; item: number }
+  /** The default branch moves in what the PR touches: the PR now fails merged with it, its head alone passes (G11, G12). */
+  | { kind: "fails-with-main"; item: number }
+  /** The maintainer's Task Runner's Claude login ends in `inMin` minutes and lasts 8 hours after a refresh (G10). */
+  | { kind: "login"; login: string; inMin: number }
+  /** A maintainer approves Fix red main for the repo: a red default branch gets a red-main PR (G4). */
+  | { kind: "fix-red-main"; by: string }
   | { kind: "wait"; ms: number };
 export type MoveKind = Move["kind"];
 
@@ -73,7 +81,7 @@ export const ENDS: Record<WaitKind, readonly MoveKind[]> = {
 };
 
 /** The move kinds `randomHistory` can produce. */
-export const MOVE_KINDS: readonly MoveKind[] = ["push", "ci", "mergeable", "command", "author-comment", "draft", "outcome", "runner", "pod", "pod-fail", "main-ci", "switch", "sign-in", "sign-out", "breaker", "close", "merge-by-hand", "wait"];
+export const MOVE_KINDS: readonly MoveKind[] = ["push", "ci", "mergeable", "command", "author-comment", "draft", "outcome", "runner", "pod", "pod-fail", "main-ci", "switch", "sign-in", "sign-out", "breaker", "close", "merge-by-hand", "land-over", "fails-with-main", "login", "fix-red-main", "wait"];
 
 export const HISTORY_REPO = "app";
 export const HISTORY_MAINTAINERS = ["mira", "tomas"] as const;
@@ -129,6 +137,10 @@ function randomMove(r: Rng, items: number): Move {
     case "breaker": return r.chance(0.5) ? { kind: "breaker", stage: r.chance(0.5) ? "fixup" : "merge", on: r.chance(0.5) } : { kind: "wait", ms: 5 * MIN };
     case "close": return r.chance(0.2) ? { kind: "close", item } : { kind: "wait", ms: 5 * MIN };
     case "merge-by-hand": return r.chance(0.1) ? { kind: "merge-by-hand", item: 0 } : { kind: "wait", ms: 5 * MIN };
+    case "land-over": return { kind: "land-over", item: 0 };
+    case "fails-with-main": return { kind: "fails-with-main", item: 0 };
+    case "login": return { kind: "login", login: r.pick(HISTORY_MAINTAINERS), inMin: r.int(10, 90) };
+    case "fix-red-main": return { kind: "fix-red-main", by: r.pick(HISTORY_MAINTAINERS) };
     case "wait": return { kind: "wait", ms: r.pick([MIN, 5 * MIN, 20 * MIN, HOUR, 3 * HOUR]) };
   }
 }
@@ -155,6 +167,14 @@ export async function applyMove(w: SimWorld, items: ItemKey[], m: Move): Promise
     case "breaker": await s.github.breaker(`${m.stage}:${HISTORY_REPO}`, m.on); return;
     case "close": if (open(m.item)) await s.github.close(items[m.item]!, HISTORY_MAINTAINERS[1]); return;
     case "merge-by-hand": if (open(m.item)) await s.github.mergeByHand(items[m.item]!, HISTORY_MAINTAINERS[1]); return;
+    case "land-over": if (open(m.item)) await s.github.landOver(items[m.item]!); return;
+    case "fails-with-main":
+      if (!open(m.item)) return;
+      s.github.failsWithMain(items[m.item]!, [{ id: "test app::with_main", check: SIM_CHECK }]);
+      await s.github.mainMoves(HISTORY_REPO);
+      return;
+    case "login": s.runners.claudeLogin(m.login, m.inMin * MIN, 8 * HOUR); return;
+    case "fix-red-main": await s.github.approveMainFix(HISTORY_REPO, m.by); return;
     case "wait": return;
   }
 }
@@ -203,6 +223,16 @@ export type DayOptions = {
   outages?: number;
   /** How long a Task Runner turn takes. */
   turnMs?: number;
+  /**
+   * Shares of PRs opened with a partner PR whose combination with them fails CI though each passes alone (G9), or that touches
+   * the same lines (G1), and of PRs whose default branch moves in what they touch after their CI started, so they fail only merged
+   * with it (G11, G12).
+   */
+  semantic?: number;
+  textual?: number;
+  withMain?: number;
+  /** How long each Task Runner's Claude login lasts between refreshes (G10); 0: logins that never expire. */
+  loginMs?: number;
 };
 
 /**
@@ -215,12 +245,16 @@ export function dayScenario(o: DayOptions = {}): Scenario {
   const nItems = o.items ?? 1000, nRepos = o.repos ?? 20, nPeople = o.maintainers ?? 20;
   const repos = Array.from({ length: nRepos }, (_, i) => `repo-${String(i + 1).padStart(2, "0")}`);
   const people = Array.from({ length: nPeople }, (_, i) => `maintainer-${String(i + 1).padStart(2, "0")}`);
+  const loginMs = o.loginMs ?? 8 * HOUR;
   const steps: Scenario["steps"] = [{ atMs: 0, act: async (w) => {
     const s = sim(w);
     s.state.repos.get(repos[0]!)!.ciMs = o.slowCiMs ?? 45 * MIN;
     for (const repo of repos.slice(1)) s.state.repos.get(repo)!.ciMs = o.ciMs ?? 10 * MIN;
     w.runners.latency(o.turnMs ?? 4 * MIN);
     for (const p of people) await w.runners.connect(p, { slots: 4, optIn: { repos: "all" } });
+    // Each runner's Claude login started at another time of its lifetime.
+    for (const [i, p] of people.entries()) if (loginMs) s.runners.claudeLogin(p, Math.round(((i + 1) / people.length) * loginMs), loginMs);
+    for (const repo of repos) await s.github.approveMainFix(repo, people[0]!);
   } }];
   for (let i = 0; i < nItems; i++) {
     const at = Math.floor(r.float() * 24 * HOUR);
@@ -228,13 +262,31 @@ export function dayScenario(o: DayOptions = {}): Scenario {
     const red = r.chance(o.red ?? 0.1), conflict = r.chance(o.conflict ?? 0.05), infra = r.chance(o.infra ?? 0.02);
     const text = r.chance(0.3) ? "review and merge" : "merge";
     const delay = r.int(1, 20) * MIN;
+    // A partner PR opens beside this one in the same repo: their combination fails CI though each passes alone (G9), or they
+    // touch the same lines (G1). The default branch then moves in what both touch, so their CI is stale and they share a batch.
+    const pairing: "semantic" | "textual" | null = !red && r.chance(o.semantic ?? 0.06) ? "semantic" : !red && r.chance(o.textual ?? 0.04) ? "textual" : null;
+    const withMain = !red && !pairing && r.chance(o.withMain ?? 0.03);
     let key: ItemKey | null = null;
+    let partner: ItemKey | null = null;
     steps.push({ atMs: at, act: async (w) => {
       key = await w.github.openPr({ repo, author: `author-${i % 97}` });
       if (red) await w.github.checks(key, { state: "red", failing: [{ id: `test ${repo}::case_${i}`, check: SIM_CHECK }], durationMs: sim(w).state.repos.get(repo)!.ciMs });
       if (conflict) await w.github.mergeable(key, "conflicting");
       if (infra) w.pods.fail("workspace", "workspace", 1);
+      if (pairing) {
+        partner = await w.github.openPr({ repo, author: `author-${(i + 50) % 97}` });
+        sim(w).github.pair(key, partner, pairing);
+      }
     } });
+    // Once their CI started: the default branch moves in what they touch (stale CI), or so that this PR now fails merged with it (G11, G12).
+    if (pairing || withMain) steps.push({ atMs: at + 1, act: async (w) => {
+      const s = sim(w);
+      if (!key || s.github.item(key).state !== "open") return;
+      if (withMain) s.github.failsWithMain(key, [{ id: `test ${repo}::with_main_${i}`, check: SIM_CHECK }]);
+      else for (const k of [key, partner]) if (k) s.github.touch(k);
+      await s.github.mainMoves(repo);
+    } });
+    if (pairing) steps.push({ atMs: at + delay, act: async (w) => { if (partner) await w.github.comment(partner, by, `${SIM_MENTION} merge`); } });
     steps.push({ atMs: at + delay, act: async (w) => { if (key) await w.github.comment(key, by, `${SIM_MENTION} ${text}`); } });
   }
   for (let i = 0; i < (o.outages ?? 10); i++) {

@@ -7,9 +7,11 @@ import { itemId, type ItemId } from "../src/item/contract.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { TASK_KINDS, type KindModule, type RunEnd, type TaskKind } from "../src/task/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
+import { KINDS } from "../src/task/kinds/index.ts";
 import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
-import { SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
+import { pairKey, SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
+import { realMerge, type RealMerge } from "./sim/merge-real.ts";
 import type { HeadRead } from "../src/mainci/no-new.ts";
 import type { FreshnessRead } from "../src/merge/fresh.ts";
 
@@ -23,7 +25,8 @@ import type { FreshnessRead } from "../src/merge/fresh.ts";
 function standIns(opened: ReadonlyMap<ItemId, number>): Record<TaskKind, KindModule> {
   return Object.fromEntries(TASK_KINDS.map((kind): [TaskKind, KindModule] => [kind, {
     kind,
-    seed: (task) => ({ at: task.headAtStart ? "head" : "default-head", ref: null }),
+    // A CI fix is seeded where the kind seeds it: the simulated world reproduces a failure only there (G12).
+    seed: kind === "ci-fix" ? KINDS["ci-fix"].seed : (task) => ({ at: task.headAtStart ? "head" : "default-head", ref: null }),
     prompt: () => kind,
     scopeSentence: () => null,
     end: (task, r): RunEnd => {
@@ -58,8 +61,29 @@ function simHeadRead(world: Sim): HeadRead {
   };
 }
 
-/** `freshness` replaces the rule that counts every head's CI as fresh (the simulated day's stale CI). */
-export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead } = {}): Promise<void> {
+/**
+ * The simulated world's own reason a head's green CI is stale: the default branch moved in what the PR touches (so it may now
+ * fail merged with it) after the head's CI started, or a PR whose combination with it fails landed after that.
+ */
+export function worldFreshness(world: Sim): FreshnessRead {
+  return async (repo, number, head) => {
+    const it = world.state.items.get(itemId({ repo, number }));
+    if (!it) return { fresh: true };
+    if (it.mergeOnly && it.ci.get(head)?.state === "green") return { fresh: false, why: "the default branch moved in what it touches" };
+    const since = Date.parse(it.heads.find((h) => h.sha === head)?.at ?? "");
+    if (it.touchedAt !== null && since < it.touchedAt) return { fresh: false, why: "the default branch moved in what it touches" };
+    for (const [id, at] of world.state.repos.get(repo)?.landed ?? []) {
+      if (at > since && world.state.semantic.has(pairKey(id, itemId(it.key)))) return { fresh: false, why: `${id} landed on the default branch after its CI started` };
+    }
+    return { fresh: true };
+  };
+}
+
+/**
+ * `freshness` adds a rule to the world's own (the simulated day's stale CI); without both every head's CI is fresh. `realMerge`
+ * runs the real merge mechanics (src/merge) over the simulated GitHub instead of the simulator's stand-in merge queue.
+ */
+export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; realMerge?: boolean } = {}): Promise<RealMerge | null> {
   const { q, clock } = world.state;
   const opened = new Map<ItemId, number>();
   const push = world.deps.gate.push;
@@ -92,8 +116,15 @@ export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead } =
   };
   // The simulated commits touch no workflow file: the own-diff reader the fork-run check uses needs no git. Nor does the
   // tested-tree containment: CI at a simulated head tested every default-branch head it is compared with.
-  installFactsDeps({
-    freshness: o.freshness ?? (async () => ({ fresh: true })), readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
+  const own = worldFreshness(world);
+  const extra = o.freshness;
+  const freshness: FreshnessRead = async (...a) => {
+    const w = await own(...a);
+    return "fresh" in w && !w.fresh ? w : extra ? await extra(...a) : w;
+  };
+  const real = o.realMerge ? realMerge(world.state, world.github, freshness) : null;
+  if (real) world.deps = { ...world.deps, merge: real.adapter };
+  installFactsDeps({ freshness, readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
     tested: async (_repo, _n, _head, shas) => new Set(shas), sensitive: async () => [],
   });
   await saveSettings(world.db, [{ key: "github_identity", value: "app" }], "test");
@@ -106,4 +137,5 @@ export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead } =
     });
   };
   beat();
+  return real;
 }

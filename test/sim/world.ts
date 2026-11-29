@@ -8,6 +8,7 @@ import type { Event, FailingTest, ItemId, ItemKey } from "../../src/item/contrac
 import type { Request, RequestResult } from "../../src/commands/contract.ts";
 import { emit } from "../../src/item/events.ts";
 import { request } from "../../src/commands/request.ts";
+import { emitChecks } from "../../src/mirror-events.ts";
 import { simClock, type Clock } from "./clock.ts";
 import type { SimWorld } from "./contract.ts";
 import { fakeGithub, type SimGithub } from "./github.ts";
@@ -23,14 +24,21 @@ export const SIM_CHECK = "ci / test";
 export const simRunId = (head: string): number => Number.parseInt(head.slice(0, 8), 16);
 export const DEFAULT_CI_MS = 10 * 60_000;
 
-/** The core's two entry points the fakes call: events (the mirror's, the runners', the pods') and a person's request. */
+/** A CI reading as the checks store hands it to the core (src/mirror-events.ts `emitChecks`). */
+export type ChecksRow = { repo: string; number: number; head_oid: string; overall: string; checks: string };
+
+/**
+ * The core's entry points the fakes call: events (the mirror's, the runners', the pods'), a person's request, and the CI
+ * readings of the checks store, which the store keys itself.
+ */
 export type SimCore = {
   emit(db: Db, ...events: Event[]): Promise<void>;
   request(db: Db, req: Request): Promise<RequestResult>;
+  checks(db: Db, rows: ChecksRow[]): Promise<void>;
 };
 
 /** The real entry points. */
-export const realCore: SimCore = { emit, request };
+export const realCore: SimCore = { emit, request, checks: emitChecks };
 
 /** Entry points that only record what reached them, for running a scenario before the core is built. */
 export function recordingCore(): SimCore & { events: Event[]; requests: Request[] } {
@@ -44,6 +52,7 @@ export function recordingCore(): SimCore & { events: Event[]; requests: Request[
       requests.push(req);
       return { kind: "refused", code: "core-off", line: "The core is not running." };
     },
+    checks: async (_db, rows) => { events.push(...rows.map((r): Event => ({ item: { repo: r.repo, number: r.number }, at: "", key: `checks:${r.head_oid}:${r.overall}`, kind: "checks-changed", head: r.head_oid }))); },
   };
 }
 
@@ -58,6 +67,8 @@ export type RepoSim = {
   mainHead: string;
   mainRed: boolean;
   next: number;
+  /** The PRs merged into the default branch, with when: what its CI runs on. */
+  landed: Map<ItemId, number>;
 };
 
 export type ItemSim = {
@@ -80,7 +91,31 @@ export type ItemSim = {
   awaitingApproval: Set<string>;
   /** The last CI result at the head, for a rerun: transient failures pass on the rerun. */
   ci: Map<string, { state: "green" | "red" | "pending"; failing: FailingTest[]; transient: boolean }>;
+  /** A red-main PR AutoCraft opened (open-red-main-pr). */
+  redMain: boolean;
+  /**
+   * The PR fails only merged with the current default branch (G12): its pull_request runs test the merge commit and are red,
+   * its head alone passes. A push that fixes it (a session seeded where the failure reproduces) clears it.
+   */
+  mergeOnly: FailingTest[] | null;
+  /** The batch this PR is the batch PR of, when the merge mechanics opened it. */
+  batchOf: number | null;
+  /** When the default branch last moved in what the PR touches: CI started before it is stale. */
+  touchedAt: number | null;
 };
+
+/**
+ * What the simulator saw happen that a failure class (staging run 2, G1-G12) is about; check.ts `classFindings` reads it.
+ * `mergeable`: a CI read that changed only the PR's mergeable state, with the item's last history line id then.
+ * `seed`: a ci-fix try's workspace seed on a PR whose failure shows only merged with the default branch.
+ * `idle`: a Task Runner that took no call while one waited for it, with its free slots.
+ * `landing`: a merge AutoCraft made that left the default branch red.
+ */
+export type ClassEvent =
+  | { kind: "mergeable"; at: string; item: ItemKey; lastLine: number }
+  | { kind: "seed"; at: string; item: ItemKey; seed: string; reproduces: boolean }
+  | { kind: "idle"; at: string; item: ItemKey; login: string; ms: number; why: string }
+  | { kind: "landing"; at: string; item: ItemKey; why: string };
 
 export type SimState = {
   db: Db;
@@ -96,7 +131,15 @@ export type SimState = {
   commanded: Map<ItemId, number>;
   seq: number;
   emitted: number;
+  /** Pairs of PRs (`a|b`, item ids in order) whose combination fails CI though each passes alone (G9). */
+  semantic: Set<string>;
+  /** Pairs of PRs that touch the same lines: once one lands the other turns conflicting (G1). */
+  textual: Set<string>;
+  classEvents: ClassEvent[];
 };
+
+/** The key of an unordered pair of items. */
+export const pairKey = (a: ItemId, b: ItemId): string => (a < b ? `${a}|${b}` : `${b}|${a}`);
 
 /** The world with the simulator's own controls beside the contract's fakes. */
 export type Sim = SimWorld & { github: SimGithub; runners: SimRunners; pods: SimPods; clock: Clock; state: SimState };
@@ -134,6 +177,7 @@ export function simWorld(db: Db, start: string, o: SimOptions = {}): Sim {
   const state: SimState = {
     db, q: queryDb(db), clock: simClock(start), core: o.core ?? realCore,
     repos: new Map(), items: new Map(), writes: [], outsideI8: [], commanded: new Map(), seq: 0, emitted: 0,
+    semantic: new Set(), textual: new Set(), classEvents: [],
   };
   const pods = fakePods(state);
   const runners = fakeRunners(state, pods);

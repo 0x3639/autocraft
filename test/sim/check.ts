@@ -66,6 +66,8 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
   const stuck: ItemKey[] = [];
   const unapplied: ItemKey[] = [];
   for (const it of state.items.values()) {
+    // A batch PR is the merge mechanics' own, not an item anyone started.
+    if (it.batchOf !== null) continue;
     const id = itemId(it.key);
     const r = byId.get(id);
     const v = (invariant: Violation["invariant"], detail: string) => violations.push({ item: it.key, invariant, detail });
@@ -107,4 +109,68 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
     items, merged: writes.filter((w) => w.kind === "merge").length, stuck, violations, sweepCorrections, maxStepMs: o.maxStepMs,
     outsideI8: state.outsideI8.map((w) => ({ ...w })), writes, events: state.emitted, unapplied, mergeMs,
   };
+}
+
+/** A failure class staging found (run 2, G1-G12), seen in a simulated run. */
+export type ClassFinding = { check: "G1" | "G4" | "G9" | "G10" | "G11" | "G12"; item: ItemKey; at: string; detail: string };
+
+/** Longest a Task Runner may take no call while one waits for it and it has free slots (G10). A refresh takes under a minute. */
+export const RUNNER_IDLE_BOUND_MS = 10 * 60_000;
+
+/**
+ * The checks of the failure classes staging found, over what the simulator recorded (`classEvents`) and the core's tables:
+ * - G1: a CI read that changed only `mergeable` re-plans the item by its own event; a sweep line first means it did not.
+ * - G4: a red-main PR's first task is its CI fix, not a review.
+ * - G9: no merge AutoCraft made turns the default branch red.
+ * - G10: a Task Runner with free slots takes a waiting call within RUNNER_IDLE_BOUND_MS.
+ * - G11: a PR that failed alone in a batch joins no batch again before a new head or a CI fix.
+ * - G12: a CI fix for a failure that shows only merged with the default branch is seeded where that failure reproduces.
+ */
+export async function classFindings(state: SimState): Promise<ClassFinding[]> {
+  const { q } = state;
+  const out: ClassFinding[] = [];
+  const repos = [...new Set([...state.items.values()].map((it) => it.key.repo))];
+  if (!repos.length) return out;
+  const lines = await q.all(q.k.selectFrom("main.item_events").select(["id", "repo", "number", "at", "kind", "data", "line"]).where("repo", "in", repos).orderBy("id"));
+  const tasks = await q.all(q.k.selectFrom("main.tasks").select(["id", "repo", "number", "kind", "scope", "created_at"]).where("repo", "in", repos).orderBy("id"));
+  const byItem = <T extends { repo: string; number: number }>(xs: T[]): Map<ItemId, T[]> => {
+    const m = new Map<ItemId, T[]>();
+    for (const x of xs) { const id = itemId(x); m.set(id, [...(m.get(id) ?? []), x]); }
+    return m;
+  };
+  const linesOf = byItem(lines), tasksOf = byItem(tasks);
+
+  for (const e of state.classEvents) {
+    if (e.kind === "mergeable") {
+      const next = (linesOf.get(itemId(e.item)) ?? []).find((l) => Number(l.id) > e.lastLine);
+      if (next?.kind === "sweep") out.push({ check: "G1", item: e.item, at: e.at, detail: `GitHub's CI read turned it conflicting at ${e.at.slice(11, 16)} with no other change; only the sweep re-planned it at ${next.at.slice(11, 16)} (${next.line})` });
+    } else if (e.kind === "landing") {
+      out.push({ check: "G9", item: e.item, at: e.at, detail: `AutoCraft's merge turned the default branch red: ${e.why}` });
+    } else if (e.kind === "idle") {
+      if (e.ms > RUNNER_IDLE_BOUND_MS) out.push({ check: "G10", item: e.item, at: e.at, detail: `${e.login}'s Task Runner took no call for ${Math.round(e.ms / 60_000)} min while the item's task was running on it: ${e.why}` });
+    } else if (e.kind === "seed") {
+      if (!e.reproduces) out.push({ check: "G12", item: e.item, at: e.at, detail: `a ci-fix try was seeded at ${e.seed}, where its failure (only merged with the default branch) does not reproduce` });
+    }
+  }
+  for (const it of state.items.values()) {
+    if (!it.redMain) continue;
+    const first = tasksOf.get(itemId(it.key))?.[0];
+    if (first && first.kind !== "ci-fix") out.push({ check: "G4", item: it.key, at: first.created_at, detail: `the red-main PR's first task is ${first.kind}${first.scope ? ` ${first.scope}` : ""}, not ci-fix` });
+  }
+  // G11: after a failed-alone line, a joined-batch line with no new head and no ci-fix task created in between.
+  for (const [id, ls] of linesOf) {
+    let failedAt: string | null = null;
+    for (const l of ls) {
+      const ev = l.kind === "merge-event" && l.data ? (JSON.parse(l.data) as { event?: { kind?: string; batch?: number } }).event : undefined;
+      if (ev?.kind === "failed-alone") failedAt = l.at;
+      else if (l.kind === "head-moved") failedAt = null;
+      else if (ev?.kind === "joined-batch" && failedAt !== null) {
+        const since = failedAt;
+        const fixed = (tasksOf.get(id) ?? []).some((t) => t.kind === "ci-fix" && t.created_at >= since && t.created_at <= l.at);
+        if (!fixed) out.push({ check: "G11", item: state.items.get(id)!.key, at: l.at, detail: `failed alone in a batch at ${since.slice(11, 19)}, then joined batch ${ev.batch} at ${l.at.slice(11, 19)} with no new head and no ci-fix` });
+        failedAt = null;
+      }
+    }
+  }
+  return out;
 }
