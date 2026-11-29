@@ -15,7 +15,8 @@ import {
 } from "../../build/workspaces.ts";
 import { countFixStartFailures, loadFixWorkspaceWaits } from "../../data/fixsession/index.ts";
 import { endIdle, ensureSession, updateSession, type EndedFixSession, type FixSession, type FixSessionKind } from "./store.ts";
-import { fetchIfNeeded, type DependencyFetch } from "../../task/workspace.ts";
+import { fetchIfNeeded, sessionEnv, type DependencyFetch } from "../../task/workspace.ts";
+import { InfraError } from "../../effects/infra.ts";
 
 export { fetchIfNeeded, type DependencyFetch };
 
@@ -26,13 +27,6 @@ export class WorkspaceUnavailable extends Error {
     super(message);
     this.startFailure = startFailure;
   }
-}
-
-/** The one enabled Kubernetes environment that is neither a warm producer nor confidential (contributor code never runs where private security fixes do). */
-export async function implementEnv(db: Db): Promise<string> {
-  const k = (await listEnvs(db)).filter((e) => e.kind === "kubernetes" && e.enabled && !e.confidential && !e.settings?.warmWriter);
-  if (k.length !== 1) throw new WorkspaceUnavailable(k.length ? `${k.length} kubernetes environments are enabled; implementations need exactly one` : "no kubernetes environment is enabled");
-  return k[0]!.id;
 }
 
 /** The registry wait (GLOBAL_WAITS) a step is in while its session's workspace is not ready. */
@@ -134,7 +128,13 @@ async function startFailures(db: Db, session: Pick<FixSession, "id" | "kind">, a
  * (none: a wait).
  */
 export async function fixSessionEnv(db: Db, kind: FixSessionKind): Promise<string | WorkspaceWait> {
-  if (kind !== "security") return await implementEnv(db);
+  if (kind !== "security") {
+    try {
+      return await sessionEnv(db);
+    } catch (e) {
+      throw e instanceof InfraError ? new WorkspaceUnavailable(e.message) : e;
+    }
+  }
   const k = (await listEnvs(db)).filter((e) => e.kind === "kubernetes" && e.enabled && e.confidential && !e.settings?.warmWriter).sort((a, b) => a.id.localeCompare(b.id));
   return k[0]?.id ?? { kind: "wait", wait: FIX_WORKSPACE_WAIT, reason: "no confidential kubernetes environment is enabled" };
 }

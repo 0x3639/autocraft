@@ -149,8 +149,8 @@ async function securityFindingCheck(db: Db, p: Params, states: string[]): Promis
 
 async function securityLandDeps(ctx: StepContext): Promise<import("../security/land.ts").LandDeps> {
   const { exec, fixupDir } = await import("../github/git.ts");
-  const { whoAmI } = await import("../fixup/index.ts");
-  return { exec, root: fixupDir(), who: () => whoAmI(exec), log: ctx.log };
+  const { pipelineAccount } = await import("../github/pipeline-account.ts");
+  return { exec, root: fixupDir(), who: () => pipelineAccount(exec), log: ctx.log };
 }
 
 /** The run number a step records in agent_runs.stage: its stage's, from the registry. */

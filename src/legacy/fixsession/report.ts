@@ -5,6 +5,8 @@ import { FIX_SUMMARY_MAX, FIX_TITLE_MAX } from "../../security/rules.ts";
 
 /** The MCP server of the workspace tools (WORKSPACE_SERVER in src/build/workspace-tools.ts). */
 export const SESSION_SERVER = "work";
+
+/** Characters of one text field of a report, and entries of one list of it. */
 export const REPORT_TEXT_MAX = 4000;
 export const REPORT_LIST_MAX = 100;
 
