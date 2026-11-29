@@ -2,8 +2,7 @@ import type { PremergeFollowupRow } from "./premerge-followups.ts";
 import type { Selectable } from "kysely";
 import type { DB } from "../../db/types.ts";
 import type { RefKey } from "../mirror/types.ts";
-import type { Blocking } from "../../premerge/types.ts";
-import type { Doubt, ReviewDecision } from "../../review/opus-parse.ts";
+import type { Blocking, Doubt, ReviewDecision } from "./stored.ts";
 
 export type { RefKey };
 

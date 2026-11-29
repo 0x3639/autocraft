@@ -50,3 +50,8 @@ export async function setPipelineLogin(db: Db, login: string, overwrite = true):
 
 /** Test hook: forgets the cached account. */
 export function resetPipelineAccount(): void { cached = undefined; }
+
+/** The recorded pipeline login, or "" when none is stored. */
+export async function pipelineLogin(db: Db): Promise<string> {
+  return await control.setting(db, "pipeline_login") ?? "";
+}

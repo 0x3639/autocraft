@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseCheck } from "../src/legacy/patchcheck/index.ts";
-import { parsePlanReply } from "../src/verify/plan.ts";
+import { parsePlanReply } from "../src/security/plan.ts";
 import { wholeReplyJson } from "../src/core/reply-json.ts";
 import { checkFormat } from "../src/task/lint/index.ts";
 

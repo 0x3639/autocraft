@@ -1,6 +1,6 @@
 // The pipeline account's fork of a repo, a repo's default branch and its head commit.
 import { githubIdentity, identityFor } from "./identity.ts";
-import { ghApi } from "../verify/crates.ts";
+import { ghApi } from "./crates.ts";
 import { ghFork, type Writer } from "./write.ts";
 import type { Exec } from "./git.ts";
 import type { GuardedRepo } from "./guard.ts";

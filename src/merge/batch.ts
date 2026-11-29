@@ -20,7 +20,7 @@ import { mkdirSync } from "node:fs";
 import { cloneTask, createTask, getTask, MAX_PATCH_BYTES, TERMINAL, warmKeyOf } from "../build/tasks.ts";
 import { featureOn } from "../build/features.ts";
 import { failureTail } from "../build/rounds.ts";
-import { outcomeOf } from "../verify/results.ts";
+import { outcomeOf } from "../build/outcome.ts";
 import { scrub } from "../runner/scrub.ts";
 import { rustPlan } from "../worker/rust.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
@@ -36,13 +36,13 @@ import { setPipelineLogin } from "../github/pipeline-account.ts";
 import { commitIdentity, type Identity } from "../github/identity.ts";
 import { branchOf, forkOf, mainHeadOf } from "../github/fork.ts";
 import type { Querier } from "../mirror.ts";
-import { refreshChecks, type PrChecks } from "../review/checks.ts";
+import { refreshChecks, type PrChecks } from "../github/pr-checks.ts";
 import { BatchGit } from "./batch-git.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
 import { baseRefusal, recordLiveBase } from "./base.ts";
 import { allowFailedArgs, ciNow, commandNote, excusable, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
-import { liveGateChecked } from "../review/discussion.ts";
+import { liveGateChecked } from "./changes-requested.ts";
 import { baseRed, headFailures, judgeHead, vsMainStatus } from "../mainci/no-new.ts";
 import type { FailingTest } from "../item/contract.ts";
 import { optionalChecks } from "../optional-checks.ts";
@@ -969,7 +969,6 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       const gate = await liveGateChecked(db, d.querier, repo, m.number, m.head_oid, log);
       if (gate === null) { s.waiting.push(b.branch); return; }
       if (gate.blocked) return supersede(b, members.filter((x) => x !== m), `a PR in the batch has a review: ${gate.blocked}`);
-      if (gate.moved) return supersede(b, members.filter((x) => x !== m), "a PR in the batch has new comments or reviews to be reviewed first");
     }
     const mays = await mayLand(b, members);
     if (!mays) return;

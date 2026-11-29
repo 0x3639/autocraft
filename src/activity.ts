@@ -5,7 +5,7 @@ import type { Querier } from "./mirror.ts";
 import { ownerOf } from "./owners.ts";
 import type { Db } from "./db/index.ts";
 import { listActivityDue, saveActivity, type ActivityAttempt, type ActivityRead } from "./data/mirror/index.ts";
-// Local, as in mirror.ts: importing it from review/checks.ts closes an import cycle through mirror.ts.
+// Local, as in mirror.ts: importing it from github/pr-checks.ts closes an import cycle through mirror.ts.
 
 /** Items read per sync pass; a backlog drains over several passes. */
 export const ACTIVITY_PER_PASS = 20;

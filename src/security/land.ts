@@ -13,7 +13,7 @@ import {
   type Writer,
 } from "../github/write.ts";
 import { crateOf } from "./fix.ts";
-import { cachedCratesOf } from "../verify/crates.ts";
+import { cachedCratesOf } from "../github/crates.ts";
 import { scanRow } from "./store.ts";
 import { findingKey, advance, rawFinding, type FindingRow } from "./store.ts";
 import { giveaway, landBody, nameGiveaway } from "./rules.ts";

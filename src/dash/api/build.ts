@@ -13,7 +13,7 @@ import { callRunner, runnerClient, RunnerError } from "../../remote/runner-clien
 import { BuildError, createEnv, listEnvs, rotateKey, updateEnv } from "../../build/envs.ts";
 import { PRIVATE_STEPS, cancelTask, getTaskDetail, listTasks, summary } from "../../build/tasks.ts";
 import { BUILD_FEATURES, REPO_SCOPED, featureStates, shownFeatures, isFeature, setFeature, type BuildFeature } from "../../build/features.ts";
-import { ScreenshotConfigError, deleteConfig, listConfigs, putConfig } from "../../verify/screenshot-config.ts";
+import { ScreenshotConfigError, deleteConfig, listConfigs, putConfig } from "../../security/screenshot-config.ts";
 import { audit } from "../audit.ts";
 import { scopeOf, perDayOf, setScope, setPerDay } from "../../prbuild/select.ts";
 import type { CacheReport, PrBuildScope } from "../../../web/src/api/types.ts";

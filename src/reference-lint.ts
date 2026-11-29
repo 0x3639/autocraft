@@ -13,8 +13,10 @@ import { scaled } from "./remote/time-scale.ts";
 import { CLAUDE_PROMPTS } from "./prompts/index.ts";
 import { REFERENCE_HAIKU, REFERENCE_JEV } from "./agents/steps.ts";
 import { QUOTE_WORDS, REFERENCE_JEV_ACCEPT, REFERENCE_JEV_REJECT, type LintProblem } from "./replylint.ts";
-import { REFERENCE_LEAK } from "./review/opus-parse.ts";
 import type { Db } from "./db/index.ts";
+
+/** Text that names the reference folder or one of its pages. */
+export const REFERENCE_LEAK = /\/reference\b|\/repo-docs\b|\bAGENTS\.txt\b|\bp\d{4}\.txt\b/i;
 
 /** Letters of other scripts that read as Latin ones; a quote written with them compares as the Latin text. */
 const LOOKALIKE: Record<string, string> = {

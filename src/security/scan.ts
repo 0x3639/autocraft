@@ -7,7 +7,7 @@ import type { FindingVerification } from "../../web/src/api/types.ts";
 import { addAudit } from "../data/control/index.ts";
 import * as sec from "../data/security/index.ts";
 import { featureOn } from "../build/features.ts";
-import type { CratesResult } from "../verify/crates.ts";
+import type { CratesResult } from "../github/crates.ts";
 import { holdCheckouts } from "../sandbox/checkout.ts";
 import { writeAndQueue } from "./scantest.ts";
 import { finishScan } from "./store.ts";

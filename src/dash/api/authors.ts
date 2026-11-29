@@ -4,7 +4,7 @@
 import type { AuthorStats } from "../../../web/src/api/types.ts";
 import { loadAuthorCounts } from "../../data/views/author-counts.ts";
 import { loadInsiders } from "../../data/intake/index.ts";
-import { isBotLogin } from "../../review/bots.ts";
+import { isBotLogin } from "../../github/bots.ts";
 import type { Db } from "../../db/index.ts";
 import type { Req } from "../types.ts";
 import { HttpError } from "../server/util.ts";

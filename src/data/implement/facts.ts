@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { openItem } from "../mirror/fragments.ts";
-import { ownRetryOf, startRetryOf } from "../../implement/start-retry.ts";
+import { ownRetryOf, startRetryOf } from "./start-retry.ts";
 import { ENDED, IMPL_COLS, num, ofRow, parse, roundOf, type ImplRow, type RoundRow } from "./rows.ts";
 import {
   LIVE_STATES,

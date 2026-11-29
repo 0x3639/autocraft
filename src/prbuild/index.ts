@@ -13,9 +13,9 @@ import { loadChecks } from "../data/mirror/index.ts";
 import { loadInScope } from "../data/workflow/index.ts";
 import { leaseItem } from "../runner/leases.ts";
 import { jobItem } from "../runner/job-items.ts";
-import { outcomeOf } from "../verify/results.ts";
-import { defaultDeps } from "../verify/index.ts";
-import { cachedCrates, ghCrates, type CratesFetcher } from "../verify/crates.ts";
+import { outcomeOf } from "../build/outcome.ts";
+import { slugOf } from "../owners.ts";
+import { cachedCrates, ghApi, ghCrates, type CratesFetcher } from "../github/crates.ts";
 import { planFor } from "./plans.ts";
 import { buildScope, scopeOf, selectPrBuilds, selectPrBuildsIn } from "./select.ts";
 import type { Db } from "../db/index.ts";
@@ -160,7 +160,7 @@ export async function runPrBuilds(db: Db, repo: string, log: (line: string) => v
         if (!r.rust) continue;
       }
       // The worker takes its CI gate from the base commit, so a build is never queued without one.
-      const base = await (deps.baseOf ?? defaultDeps().baseOf)(repo, c.number);
+      const base = await (deps.baseOf ?? baseSha)(repo, c.number);
       if (!base) { log(`  ${repo}#${c.number}: no base commit; not queued`); continue; }
       const plan = planFor("rust", repo, c.head);
       if (!plan) continue;
@@ -185,4 +185,12 @@ export async function runPrBuilds(db: Db, repo: string, log: (line: string) => v
     }
   } finally { for (const release of releases) await release(); }
   return out;
+}
+
+/** The base commit of a PR as GitHub reports it, or null when it cannot be read. */
+async function baseSha(repo: string, number: number): Promise<string | null> {
+  try {
+    const s = (await ghApi(`repos/${slugOf(repo)}/pulls/${number}`, ".base.sha")).trim();
+    return /^[0-9a-f]{40}$/.test(s) ? s : null;
+  } catch { return null; }
 }

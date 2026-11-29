@@ -7,6 +7,7 @@
 // `authorAssociation` is relative to the viewer: a private org member can show as CONTRIBUTOR or NONE.
 // The mirror stores only the association, so there a reviewer blocks unless the association says a stranger.
 import type { Querier } from "../mirror.ts";
+import { ownerOf } from "../owners.ts";
 import { loadGates, markGateFailures, openItemKeys, saveGates } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 
@@ -106,3 +107,9 @@ export async function readGate(db: Db, q: Querier, owner: string, repo: string, 
 
 /** The note the queue shows when live reads keep failing. */
 export const failureNote = (n: number): string => `reviews could not be read from GitHub ${n} times in a row`;
+
+/** Just before a merge: a live read of the PR's formal reviews. `blocked`: a maintainer's changes-requested review stands, and the caller must not merge. Null when the read fails, so the caller skips the PR this run instead of merging blind. */
+export async function liveGateChecked(db: Db, q: Querier, repo: string, number: number, _head: string, log: (line: string) => void): Promise<{ blocked: string | null } | null> {
+  const blocked = await readGate(db, q, ownerOf(repo), repo, number, log);
+  return blocked === undefined ? null : { blocked };
+}

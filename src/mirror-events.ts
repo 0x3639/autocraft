@@ -79,7 +79,7 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
 const mergeableOf = (m: string | null): "mergeable" | "conflicting" | "unknown" => (m === "MERGEABLE" ? "mergeable" : m === "CONFLICTING" ? "conflicting" : "unknown");
 
 /**
- * The CI of pull requests as the checks reader stored it (src/review/checks.ts): one `checks-changed` per reading, keyed by
+ * The CI of pull requests as the checks reader stored it (src/github/pr-checks.ts): one `checks-changed` per reading, keyed by
  * the head and the checks, so an unchanged reading applies nothing.
  */
 export async function emitChecks(db: Db, rows: { repo: string; number: number; head_oid: string; overall: string; checks: string }[]): Promise<void> {

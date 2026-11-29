@@ -4,10 +4,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { diffCacheDir } from "../task/review/diff.ts";
-import type { Crate } from "./types.ts";
+import type { Crate } from "../security/types.ts";
 import { slugOf } from "../owners.ts";
 import { readEnvFor } from "../github/read.ts";
-import { logReviewedAt } from "../core/plan-changes.ts";
 import type { Db } from "../db/index.ts";
 
 const REPO_DIR = fileURLToPath(new URL("../..", import.meta.url));
@@ -96,7 +95,6 @@ export async function cachedCrates(repo: string, sha: string, fetch: CratesFetch
     mkdirSync(join(diffCacheDir(), repo), { recursive: true });
     writeFileSync(`${f}.tmp`, JSON.stringify({ rust: r.rust, crates: r.crates }));
     renameSync(`${f}.tmp`, f);
-    if (db) await logReviewedAt(db, repo, sha);
   }
   return r;
 }

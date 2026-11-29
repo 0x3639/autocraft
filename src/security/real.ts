@@ -4,7 +4,7 @@ import { askClaude, saveUsage, type Usage } from "../classify/run.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { checkoutForCommit } from "../sandbox/index.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
-import { cachedCrates, ghCrates } from "../verify/crates.ts";
+import { cachedCrates, ghCrates } from "../github/crates.ts";
 import type { ScanDeps } from "./scan.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import { loadRunsAfter, runWatermark } from "../data/inference/index.ts";

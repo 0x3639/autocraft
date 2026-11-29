@@ -17,7 +17,7 @@ import { ghExec } from "../merge/safe-merge.ts";
 import { exec } from "../github/git.ts";
 import { cleanLine } from "../task/review/post-format.ts";
 import { scrub } from "../runner/scrub.ts";
-import { outcomeOf } from "../verify/results.ts";
+import { outcomeOf } from "../build/outcome.ts";
 import { checkOf, NIGHTLY_CHECKS, type CheckOpts, type NightlyCheck } from "./checks.ts";
 import { filterSeq } from "../async-seq.ts";
 import { loadArtifactFiles, loadTaskStates } from "../data/build/index.ts";

@@ -5,8 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exec, Git } from "../src/github/git.ts";
-import { parsePlanReply, patchFor } from "../src/verify/plan.ts";
-import { tasksFor } from "../src/verify/tasks.ts";
+import { parsePlanReply, patchFor } from "../src/security/plan.ts";
 
 test("a regression test is named after its item, in the patch and in the cargo target", () => {
   const crates = [{ name: "x", dir: "crates/x" }];
@@ -16,8 +15,6 @@ test("a regression test is named after its item, in the patch and in the cargo t
   if (!p.ok || p.plan.kind !== "regression") return;
   assert.equal(p.plan.patch, patchFor("crates/x", "autocraft_regression_14", "#[test]\nfn t() {}\n"));
   assert.match(p.plan.patch, /^diff --git a\/crates\/x\/tests\/autocraft_regression_14\.rs /);
-  const steps = tasksFor(p.plan, { repo: "app", number: 14, head: "h", base: "b" })[0]!.plan;
-  assert.deepEqual(steps.find((s) => s.name === "test")!.cmd.slice(-2), ["--test", "autocraft_regression_14"]);
 });
 
 test("a refused patch reports the error lines of git apply, not its progress line", async () => {

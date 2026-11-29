@@ -2,7 +2,7 @@
 // investigation (cleaned like other public text) and the records, named only by their ids, times and public item refs.
 // No logins, host names or private repository names reach the text.
 import { cleanLine } from "../task/review/post-format.ts";
-import { issueText, issueTitle } from "../postmerge/template.ts";
+import { issueText, issueTitle } from "../effects/followup-template.ts";
 import type { EvalCause, EvalEvidence } from "../data/eval/index.ts";
 import type { EvalFinding } from "./prompt.ts";
 import { DETECTOR_RULES, type Detector } from "./detect.ts";

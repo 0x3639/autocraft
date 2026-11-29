@@ -214,7 +214,7 @@ test("search results GitHub refuses for lack of access are dropped; other errors
 
 // ---- mergeable keeps its known value at one head ----
 import { tmpdir } from "node:os";
-import { saveChecks, type PrChecks } from "../src/review/checks.ts";
+import { saveChecks, type PrChecks } from "../src/github/pr-checks.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 
@@ -265,7 +265,7 @@ test("saveChecks of many PRs records waiting runs, settles pushes and follows un
   await saveChecks(db, [{ ...row(3), mergeable: "MERGEABLE" }]);
   assert.equal(await unknownOf(db, "app", 3, "h3"), null);
   // A failing query still stores the rows the earlier queries read.
-  const { refreshChecks, CHECKS_PER_QUERY } = await import("../src/review/checks.ts");
+  const { refreshChecks, CHECKS_PER_QUERY } = await import("../src/github/pr-checks.ts");
   let queries = 0;
   const failing = { query: async (q: string) => {
     if (queries++) throw new Error("GitHub is down");

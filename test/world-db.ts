@@ -11,14 +11,11 @@ import { acting } from "./acting.ts";
 import { fakeTaskRunner } from "./fake-runner.ts";
 import { PREMERGE_FIX_ROUNDS } from "../src/core/rules.ts";
 import { diffCacheDir, recordDiffFacts } from "../src/task/review/diff.ts";
-import { savePermissions } from "../src/data/access/index.ts";
-import type { ActDeps } from "../src/act/index.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import type { BatchDeps } from "../src/merge/batch.ts";
 import type { CommandResult, MergeDeps } from "../src/merge/index.ts";
 import type { Querier } from "../src/mirror.ts";
-import { savePremerge } from "../src/premerge/store.ts";
-import type { PremergeFinding } from "../src/premerge/types.ts";
+type PremergeFinding = { severity: string; file: string; line: number; title: string; scenario: string; fix?: { file: string; change: string }; blocking?: { class: string | null; why: string } };
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
@@ -129,11 +126,6 @@ export async function world() {
       /** GitHub's own state of a PR (its head, mergeable state, CI), which the database learns only from a fetch. */
       live: (n: number, patch: Partial<Live> = {}) => { Object.assign(live.get(n)!, patch); return w; },
       mergeDeps: (): MergeDeps => ({ querier, run: runMergeCommand, now: () => new Date(T1), mergeCommand: "safe-merge" }),
-      /** Everyone has write access, as far as this GitHub is asked. */
-      actDeps: (): ActDeps => ({ querier, now: () => new Date(T1), permission: async (d, login, repo) => {
-        await savePermissions(d, [{ login, repo, permission: "write", checkedAt: new Date().toISOString() }]);
-        return { kind: "ok", permission: "write" };
-      } }),
       /**
        * Deps of the batch stage over a fake git: a batch branch is "pushed", its PR is #900 and merges with the merge command. `cars`:
        * each batch PR gets a number of its own from #900 up, at the tip it was opened with and CI `cars.ci`.
@@ -266,7 +258,7 @@ export async function world() {
     /** The pre-merge review at the head: clean, or with one defect (a fix when `fixable`; without `blocking` it is unclassed, as rows stored before the class). */
     async premerge(n: number, kind: "clean" | "defect", fixable = true, title = "off by one", blocking?: PremergeFinding["blocking"]) {
       const findings: PremergeFinding[] = kind === "clean" ? [] : [{ severity: "defect", file: "src/lib.rs", line: 3, title, scenario: "an empty list panics", ...(fixable ? { fix: { file: "src/lib.rs", change: "check the bound" } } : {}), ...(blocking ? { blocking } : {}) }];
-      await savePremerge(db, { repo: "app", number: n, head: await headOf(n), at: T0, runId: "pm", model: "test", findings, searched: "" });
+      await db.prepare("INSERT INTO premerge_reviews (repo, number, head_oid, at, run_id, model, findings, searched) VALUES ('app', ?, ?, ?, 'pm', 'test', ?, '')").run(n, await headOf(n), T0, JSON.stringify(findings));
       // The real pre-merge review caches the diff it read; the merge rule reads it from there.
       mkdirSync(join(diffCacheDir(), "app"), { recursive: true });
       writeFileSync(join(diffCacheDir(), "app", `${n}-${await headOf(n)}.diff`), "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-x\n+y\n");

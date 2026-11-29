@@ -1,5 +1,5 @@
 // What Verify needs to know about a PR it plans (the PRs themselves come from their Plans, verify/select.ts), and why it cannot build a repo.
-import { cachedCratesOf } from "./crates.ts";
+import { cachedCratesOf } from "../github/crates.ts";
 
 export type ReviewInfo = { verdict: string; reason: string; risks: string[]; fixes: { file: string; change: string }[] };
 export type VerifyCandidate = {

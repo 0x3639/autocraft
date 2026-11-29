@@ -73,7 +73,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       name: SIM_CHECK,
       state: overall,
       ...(ci.awaiting ? { conclusion: "action_required" } : ci.state === "red" && ci.transient ? { conclusion: "timed_out" } : {}),
-      // GitHub names a failed check's workflow run (src/review/checks.ts); a rerun keeps it.
+      // GitHub names a failed check's workflow run (src/github/pr-checks.ts); a rerun keeps it.
       ...(ci.state === "red" ? { run: simRunId(head) } : {}),
       ...(ci.failing.length ? { tests: ci.failing } : {}),
     };

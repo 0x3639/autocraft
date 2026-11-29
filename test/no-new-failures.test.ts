@@ -34,7 +34,7 @@ test("an unread main log is unknown, then new after the bound", async () => {
 
 test("a red PR whose failing check is named by the mirror passes when its log's failures are main's, whatever the check names", async () => {
   const { ciFacts } = await import("../src/item/facts.ts");
-  const { saveChecks } = await import("../src/review/checks.ts");
+  const { saveChecks } = await import("../src/github/pr-checks.ts");
   const db = await connectDb(":memory:");
   await putRepos(db, { name: "app" });
   await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: main, branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
