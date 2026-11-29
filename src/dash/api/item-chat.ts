@@ -58,18 +58,30 @@ const QUIET_WRITES = new Set([
 ]);
 /** Triage steps rate many items in one pass; their model calls are not work on this item. */
 const TRIAGE_STEPS = new Set(["classify-new", "prioritize", "dupes", "discord-signal"]);
-/** Model calls a fix step makes; each shows inside the step's entry it ends in. */
-const FIX_PROMPTS = new Set(["fixup.patch", "fixup.conflict", "fixup.check", "fix.session", "cifix.patch"]);
-/** Trace events a fix step's model calls end in: its patch check, or the fix-up, CI fix or conflict merge it recorded. */
-const FIX_ENDS = ["patchcheck:", "fixup:", "cifix:", "conflict:"];
+/** The step rows each fix prompt's call can end in (by trace event id prefix); a fix session's, by the step that ran it. */
+const FIX_ENDS: Record<string, string[]> = { "fixup.conflict": ["conflict:"], "cifix.patch": ["cifix:"], "fixup.patch": ["fixup:"], "fixup.check": ["patchcheck:"] };
+const SESSION_ENDS: Record<string, string[]> = { fixup: ["fixup:", "conflict:"], cifix: ["cifix:"] };
 /** A fix step records its outcome this soon after its last model call ends. */
 const FIX_END_SLACK_MS = 2 * 60_000;
+/** Item actions a person takes from the dashboard; each is a chat entry unless the person's own message already carries it. */
+const PERSON_ACTIONS = new Set([
+  "job-cancel", "task-cancel", "batch-remove", "batch-stop", "merge-hold", "merge-release", "outside-release", "outside-release-author",
+  "review-again", "fix-again", "verify-again", "compare-again", "batch-again", "reopen", "withdraw", "operator-fixup", "act-skip",
+]);
+/** A command's own write follows the person's message within this long. */
+const SAID_WRITE_MS = 60_000;
 
 /**
- * Whether one of the item's writes is a chat entry: a GitHub write that is not bookkeeping and that no other entry tells. A dashboard
- * action is not: a person's command is their message, and the rest is state AutoCraft keeps. Events lists every write.
+ * Whether one of the item's writes is a chat entry: a GitHub write that is not bookkeeping and that no other entry tells, a write
+ * that failed, and an item action a person took (PERSON_ACTIONS) that no message of theirs just before it carries. The rest is state
+ * AutoCraft keeps. Events lists every write. `said`: when each person wrote in the chat (lowercase login, ms).
  */
-function chatWrite(a: Pick<AuditRow, "action" | "details">): boolean {
+function chatWrite(a: Pick<AuditRow, "action" | "details" | "login" | "at">, said: readonly { login: string; at: number }[]): boolean {
+  if (typeof a.details?.error === "string") return true;
+  if (PERSON_ACTIONS.has(a.action)) {
+    const at = Date.parse(a.at), login = a.login.toLowerCase();
+    return !said.some((m) => m.login === login && m.at <= at && at - m.at <= SAID_WRITE_MS);
+  }
   if (!(a.action in GITHUB_ACTIONS) || QUIET_WRITES.has(a.action)) return false;
   // A conflict merge's comment that reports its push says what the conflict merge's entry says.
   return !(a.action === "conflict-comment" && typeof a.details?.to === "string");
@@ -142,7 +154,8 @@ async function chatFrom(db: Db, b: Base): Promise<ItemChat> {
   ]);
   // The chat veils by entry (who and when stay), so it reads the unveiled events and strips what a viewer may not read itself. It tells
   // the writes and model calls that are work on the item; Events lists them all.
-  const told = { ...rows, writes: rows.writes.filter(chatWrite), runs: rows.runs.filter((x) => !TRIAGE_STEPS.has(x.step)) };
+  const said = [...b.messages.values()].flat().filter((m) => m.kind === "said" && m.via !== "autocraft").map((m) => ({ login: m.author.toLowerCase(), at: Date.parse(m.at) }));
+  const told = { ...rows, writes: rows.writes.filter((a) => chatWrite(a, said)), runs: rows.runs.filter((x) => !TRIAGE_STEPS.has(x.step)) };
   const events = shape({ ...c, veiled: false }, eventsFrom({ ...c, veiled: false }, told), null);
   const thread = threads.get(c.ref);
   const header = headerOf(c, rows);
@@ -158,7 +171,7 @@ async function chatFrom(db: Db, b: Base): Promise<ItemChat> {
       workflowEvents: rows.workflowEvents, workflows: b.history,
       turns: (thread?.turns ?? []).filter((x) => turnConversation(x) === (row?.id ?? null) || (main && turnConversation(x) === null)),
       cards: thread?.cards ?? [],
-      events: main ? events : [], mentions: main ? rows.discord : [], shots, reader: b.reader,
+      events: main ? events : [], mentions: main ? rows.discord : [], shots, reader: b.reader, fix: fixFacts(rows),
     });
     const running = main ? [...entries].reverse().find((e) => e.t === "work" && e.state === "running") : undefined;
     return {
@@ -217,6 +230,8 @@ type Sources = {
   events: Ev[]; mentions: ItemMention[]; shots: Map<string, ChatShot[]>;
   /** The reader's login: a maintainer's message waiting for Opus may be withdrawn by its writer (or an operator). */
   reader?: string;
+  /** What places a fix step's model calls (fixCalls): the step that made each call, and step rows no call ends in. */
+  fix?: FixFacts;
 };
 /** One element of the timeline before folding: a chat entry, or an event that folds into a GitHub or Discord line. */
 type Part = { at: string; rank: number; key: string } & ({ entry: ChatEntry } | { gh: Ev } | { dc: ItemMention });
@@ -268,7 +283,7 @@ export function entriesOf(c: Ctx, s: Sources): ChatEntry[] {
     parts.push({ at: x.at, rank: 1, key: `turn:${x.id}`, entry: { t: "reply", id: `turn:${x.id}`, at: x.at, body: c.veiled ? "" : body, findings: [], ask: null } });
   }
 
-  const inFix = fixCalls(s.events);
+  const inFix = fixCalls(s.events, s.fix);
   for (const e of s.events) {
     if (inFix.taken.has(e.id)) continue;
     if (e.kind === "github") {
@@ -327,21 +342,36 @@ function githubLine(e: Ev): string {
   return body ? `${e.actor.name}: “${clip(body, 140)}”` : `${e.actor.name}: ${lowerFirst(e.summary)}`;
 }
 
+type FixFacts = { stepOf: Map<string, string>; never: Set<string> };
+
+/** The step of each model call (by event id), and the CI fix rows of infrastructure reruns, which no model call makes. */
+function fixFacts(rows: ItemTraceRows): FixFacts {
+  return {
+    stepOf: new Map(rows.runs.map((x) => [`run:${x.id}`, x.step])),
+    never: new Set(rows.patches.filter((f) => f.kind === "cifix" && f.ciKind === "infra").map((f) => `cifix:${f.id}`)),
+  };
+}
+
 /**
- * The model calls of fix steps, each given to the first step entry it ends in (FIX_ENDS) from its start to shortly after its end:
- * `calls` by that entry's event id, and `taken`, the calls' event ids, which get no entry of their own. A running call, or one no
- * entry follows (the runner stopped during it), keeps its own entry.
+ * The model calls of fix steps, each given to the step row of its own kind (FIX_ENDS; a fix session's by the step that ran it)
+ * recorded from its start to shortly after its end, the one nearest its end: `calls` by that row's event id, and `taken`, the calls'
+ * event ids, which get no entry of their own. A running call, or one no row of its kind follows (the runner stopped during it),
+ * keeps its own entry.
  */
-function fixCalls(events: Ev[]): { calls: Map<string, Ev[]>; taken: Set<string> } {
-  const ends = events.filter((e) => FIX_ENDS.some((p) => e.id.startsWith(p))).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+function fixCalls(events: Ev[], facts: FixFacts | undefined): { calls: Map<string, Ev[]>; taken: Set<string> } {
   const calls = new Map<string, Ev[]>();
   const taken = new Set<string>();
   for (const e of events) {
-    if (e.kind !== "model-call" || !FIX_PROMPTS.has(e.call?.promptId ?? "") || !e.call?.endedAt) continue;
-    const until = Date.parse(e.call.endedAt) + FIX_END_SLACK_MS;
-    // A patch check is the fix-up check's own entry; the step's calls end in the fix-up, CI fix or conflict merge.
-    const end = ends.find((x) => x.at >= e.at && Date.parse(x.at) <= until && (e.call!.promptId === "fixup.check") === x.id.startsWith("patchcheck:"))
-      ?? ends.find((x) => x.at >= e.at && Date.parse(x.at) <= until && !x.id.startsWith("patchcheck:"));
+    const prompt = e.call?.promptId ?? "";
+    const kinds = prompt === "fix.session" ? SESSION_ENDS[facts?.stepOf.get(e.id) ?? ""] : FIX_ENDS[prompt];
+    if (e.kind !== "model-call" || !kinds || !e.call?.endedAt) continue;
+    const ended = Date.parse(e.call.endedAt);
+    const near = (x: Ev): number => Math.abs(Date.parse(x.at) - ended);
+    let end: Ev | undefined;
+    for (const x of events) {
+      if (!kinds.some((p) => x.id.startsWith(p)) || facts?.never.has(x.id) || x.at < e.at || Date.parse(x.at) > ended + FIX_END_SLACK_MS) continue;
+      if (!end || near(x) < near(end)) end = x;
+    }
     if (!end) continue;
     (calls.get(end.id) ?? calls.set(end.id, []).get(end.id)!).push(e);
     taken.add(e.id);
@@ -356,7 +386,8 @@ function fixCalls(events: Ev[]): { calls: Map<string, Ev[]>; taken: Set<string> 
 function workOf(c: Ctx, e: Ev, shots: ChatShot[] | undefined, calls: Ev[] = []): ChatEntry {
   const colon = e.summary.indexOf(": ");
   const title = colon >= 0 ? e.summary.slice(0, colon) : e.summary;
-  const outcome = colon >= 0 ? e.summary.slice(colon + 2) : null;
+  // A person's own action says whose it was (writeEvent names the person only to operators and maintainers).
+  const outcome = colon >= 0 ? e.summary.slice(colon + 2) : e.kind === "write" && e.actor.type === "person" ? t("by {login}", { login: e.actor.name }) : null;
   const callState = e.call?.state;
   const state = callState === "running" || /^(running|queued|claimed)\b/.test(outcome ?? "") || /^Build task (queued|claimed|running)/.test(e.summary) ? "running"
     : callState === "failed" || /\bfailed\b|^exit \d/.test(outcome ?? "") ? "failed" : "done";

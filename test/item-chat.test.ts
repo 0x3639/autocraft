@@ -67,6 +67,18 @@ async function seed(): Promise<Db> {
   await finishRun(db, resolve, { state: "done", output: "o", costUsd: 0.1 });
   await db.run(db.k.updateTable("agent_runs").set({ ended_at: at(2, 15) }).where("id", "=", resolve));
   await db.run((db.k as any).insertInto("conflict_merges").values({ repo: "photocraft", number: 7, from_head: "a".repeat(40), to_head: "b".repeat(40), state: "merged", files: "[]", attempt: 1, created_at: at(2, 16) }));
+  // A CI fix session whose only row near its end is an infrastructure rerun, which no model call makes: the call keeps its own entry.
+  const session = await insertRun(db, { jobId: null, step: "cifix", stage: 6, promptId: "fix.session", promptVersion: "1", provider: "claude", model: "sonnet", items: [{ repo: "photocraft", number: 7 }], prompt: "p" });
+  await db.run(db.k.updateTable("agent_runs").set({ started_at: at(2, 14, 30) }).where("id", "=", session));
+  await finishRun(db, session, { state: "failed", output: "" });
+  await db.run(db.k.updateTable("agent_runs").set({ ended_at: at(2, 15) }).where("id", "=", session));
+  await db.run((db.k as any).insertInto("ci_fixes").values({ repo: "photocraft", number: 7, head: "b".repeat(40), kind: "infra", state: "rerunning", files: "[]", attempt: 0, runs: "[]", created_at: at(2, 15, 30) }));
+  // A person's actions: one their command message carries, one taken from the dashboard; and a write that failed.
+  await db.run(db.k.insertInto("audit").values([
+    { at: at(1, 0, 20), login: "maint", action: "review-again", target: "photocraft#7", details: JSON.stringify({ stale: true }) },
+    { at: at(2, 17), login: "op", action: "job-cancel", target: "photocraft#7", details: JSON.stringify({ id: 9 }) },
+    { at: at(2, 18), login: "bot", action: "review-post", target: "photocraft#7", details: JSON.stringify({ head: "b".repeat(40), error: "HTTP 502" }) },
+  ]));
 
   await db.run(k.insertInto("chat_conversations").values({ repo: "photocraft", number: 7, is_main: 1, title: "Review", created_at: at(1), created_by: "maint" }));
   await db.run(k.insertInto("chat_messages").values([
@@ -94,7 +106,7 @@ test("the chat tells an item as bubbles, replies, work and folded GitHub and Dis
   const [conv] = chat.conversations;
   assert.equal(chat.conversations.length, 1);
   const es = conv!.entries;
-  assert.deepEqual(kinds(es), ["github", "said", "reply", "work", "work", "reply", "github", "discord", "said", "reply"]);
+  assert.deepEqual(kinds(es), ["github", "said", "reply", "work", "work", "work", "work", "work", "work", "reply", "github", "discord", "said", "reply"]);
 
   const said = es.filter((e) => e.t === "said");
   assert.deepEqual(said.map((e) => [e.login, e.via, e.body]), [["maint", "github", "@autocraft review"], ["op", "dashboard", "weight high"]]);
@@ -108,8 +120,12 @@ test("the chat tells an item as bubbles, replies, work and folded GitHub and Dis
 
   const work = es.filter((e) => e.t === "work");
   assert.equal(work.filter((e) => e.eventId?.startsWith("review:")).length, 1, "the review is shown once");
-  assert.ok(!work.some((e) => e.eventId?.startsWith("run:")), "its model call is inside the review, not a row of its own");
-  assert.ok(!work.some((e) => e.eventId?.startsWith("audit:")), "the review's post, the status comment's edit and state rows stay in Events");
+  assert.equal(work.filter((e) => e.eventId?.startsWith("run:")).length, 1, "the review's and the conflict merge's model calls are inside their entries; only the CI fix session's has a row");
+  const writes = work.filter((e) => e.eventId?.startsWith("audit:"));
+  assert.equal(writes.length, 2, "the review's post, the status comment's edit, state rows and the action the command message carries stay in Events");
+  assert.ok(writes.some((e) => e.title === "Job cancel" && e.outcome === "by op"), "a person's own action shows, with whose it was");
+  assert.ok(writes.some((e) => e.title === "Posted review" && e.state === "failed"), "a write that failed shows, as failed");
+  assert.ok(work.some((e) => e.eventId?.startsWith("run:") && e.model === "sonnet"), "a fix session call no row of its step follows keeps its own entry");
   const conflict = work.find((e) => e.eventId?.startsWith("conflict:"));
   assert.ok(conflict && conflict.model === "sonnet" && conflict.costUsd !== null, "the conflict merge's model call is inside its entry, with its model and cost");
 
