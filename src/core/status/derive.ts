@@ -156,6 +156,8 @@ const WAIT: Record<WaitCode, WaitClass | null> = {
   "sign-in": ask, "hand-over": q("none", "merge"), followups: q("timer", "followups"), leg: { to: "running", executor: "leg", step: "merge" }, "base-off-default": ask,
   "no-ci": ask, "review-hold": q("timer", "review"), "review-failed": q("timer", "review"), "review-cap": q("timer", "review"), "fix-contributor": author,
   "fix-running": q("none", "review"), "fix-failed": ask, "conflict-contributor": author, "conflict-person": author, "update-contributor": author, "conflict-cap": q("timer", "fix"), "conflict-retry": q("timer", "fix"), "fix-retry": q("timer", "fix"),
+  // GitHub refused our push for a permission the GitHub App lacks: held until the grant, whose installation webhook lets the step run again.
+  "push-permission": held("instance"),
   "ci-contributor": author, "ci-running": ext("ci"), "ci-fix-failed": ask, "ci-own-breakage": ask, "ci-nothing-to-fix": ask, "ask-unsent": q("timer", "fix"),
   "ask-failed": ask, lint: q("capacity", "fix"), screenshots: ask, revision: q("capacity", "implement"), "revision-failed": ask, "implement-question": ask,
   "implement-stuck": ask, "implement-off": held("step"), "implement-ended": ask, "implement-room": q("capacity", "implement"),
@@ -186,7 +188,8 @@ const ASKING: ReadonlySet<string> = new Set(["recommending", "blocked"]);
 const GATE_ON: Record<Exclude<GateKind, "switch" | "ci">, On> = { capacity: "capacity", timer: "timer", breaker: "breaker", none: "none" };
 
 /** The jobs of the pass, indexed once. */
-export type ExecIndex = Executors & { byRef: Map<string, JobRef[]>; byRepo: Map<string, JobRef[]>; global: JobRef[]; byId: Map<number, JobRef> };
+/** `unstarted`: the items of the pass that derive to Not started, by `repo#number` (deriveAll sets it for the items that wait for another). */
+export type ExecIndex = Executors & { byRef: Map<string, JobRef[]>; byRepo: Map<string, JobRef[]>; global: JobRef[]; byId: Map<number, JobRef>; unstarted?: ReadonlySet<string> };
 export function indexExecutors(ex: Executors): ExecIndex {
   const byRef = new Map<string, JobRef[]>(), byRepo = new Map<string, JobRef[]>(), global: JobRef[] = [], byId = new Map<number, JobRef>();
   const push = (m: Map<string, JobRef[]>, k: string, j: JobRef) => { const l = m.get(k); if (l) l.push(j); else m.set(k, [j]); };
@@ -348,7 +351,12 @@ function fromClass(i: StateInput, ex: ExecIndex, c: WaitClass | null, base: Base
     }
     case "car": return core("running", { ...o, step: "merge", executor: "car" });
     case "running": return core("running", { ...o, step: c.step, executor: c.executor });
-    case "external": return core("external", { ...o, step, external: c.kind, externalRef: c.kind === "item" && i.openPr !== null ? `${i.repo}#${i.openPr}` : null });
+    case "external": {
+      const other = c.kind === "item" && i.openPr !== null ? `${i.repo}#${i.openPr}` : null;
+      // An item nobody started that waits for one nobody started is not started either: it moves once a person starts that one.
+      if (other !== null && !base.live && ex.unstarted?.has(other)) return core("unpicked", { ...o, step, detail: `waits for ${other}, which nobody has started` });
+      return core("external", { ...o, step, external: c.kind, externalRef: other });
+    }
     case "queued": {
       const s = c.step ?? step;
       // Work of ours the wait says is going on: a job that names the item carries it when one runs.
@@ -397,8 +405,12 @@ const addFlag = (r: StatusRow, invariant: Invariant, detail: string): void => {
   r.flagDetail = r.flagDetail ? `${r.flagDetail}; ${detail}` : detail;
 };
 
-/** A queued per-item job of the pass that no item has due work for, also an item that is not in the pass any more (by job, invariant I6). */
-export type StaleJob = { id: number; step: string; ref: string; requestedAt: string };
+/**
+ * A queued per-item job of the pass, queued longer than STALE_JOB_MS, for work its item does not have due (by job, invariant I6), and
+ * why: `gone`, its item is merged or closed; `parked`, a person held it or put it in the
+ * backlog; `not-due`, its item is open and has no work of the job's step due. `reason` says it in words.
+ */
+export type StaleJob = { id: number; step: string; ref: string; requestedAt: string; why: "gone" | "parked" | "not-due"; reason: string };
 
 /** Every item's row, and the queued jobs for work no item has due; `prev` holds the stored rows by `repo#number`. */
 export function deriveAll(inputs: readonly StateInput[], ex: Executors, prev: ReadonlyMap<string, PrevRow>, nowMs: number): { rows: StatusRow[]; staleJobs: StaleJob[] } {
@@ -406,6 +418,17 @@ export function deriveAll(inputs: readonly StateInput[], ex: Executors, prev: Re
   const rows = inputs.map((i) => deriveStatus(i, idx, prev.get(`${i.repo}#${i.number}`), nowMs));
   const byRef = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r]));
   const inputOf = new Map(inputs.map((i) => [`${i.repo}#${i.number}`, i]));
+  // An item that waits for another reads that one's row: one waiting for an item nobody started is derived again, as not started.
+  const unstarted = new Set(rows.filter((r) => r.state === "unpicked").map((r) => `${r.repo}#${r.number}`));
+  const waiting = rows.flatMap((r, k) => (r.state === "external" && r.external === "item" && r.externalRef && unstarted.has(r.externalRef) ? [k] : []));
+  if (waiting.length) {
+    const again = { ...idx, unstarted };
+    for (const k of waiting) {
+      const i = inputs[k]!, r = deriveStatus(i, again, prev.get(`${i.repo}#${i.number}`), nowMs);
+      rows[k] = r;
+      byRef.set(`${r.repo}#${r.number}`, r);
+    }
+  }
   for (const r of rows) {
     if (r.state !== "external" || r.external !== "item") continue;
     const other = r.externalRef ? byRef.get(r.externalRef) : undefined;
@@ -422,9 +445,14 @@ export function deriveAll(inputs: readonly StateInput[], ex: Executors, prev: Re
       if (j.state !== "queued" || j.requestedAt === null || nowMs - Date.parse(j.requestedAt) <= STALE_JOB_MS) continue;
       const kinds = idx.kindsOfStep(j.step);
       if (!kinds.length || (i && kinds.some((k) => due.has(k)))) continue;
-      if (i?.gh !== undefined && i.gh !== "OPEN") continue;
-      staleJobs.push({ id: j.id, step: j.step, ref, requestedAt: j.requestedAt });
       const r = byRef.get(ref);
+      const stale = { id: j.id, step: j.step, ref, requestedAt: j.requestedAt };
+      if (i && i.gh !== "OPEN") {
+        staleJobs.push({ ...stale, why: "gone", reason: `${ref} is ${i.gh === "MERGED" ? "merged" : "closed"}` });
+        continue;
+      }
+      if ((r?.state === "held" && r.scope === "item") || r?.state === "backlog") staleJobs.push({ ...stale, why: "parked", reason: `${ref} is ${r.state === "held" ? "on hold" : "in the backlog"}` });
+      else staleJobs.push({ ...stale, why: "not-due", reason: `no longer due: ${i ? i.wait ?? `${ref} has no ${j.step} work due` : `${ref} is not planned any more`}` });
       if (r) addFlag(r, "I6", `job ${j.id} (${j.step}) queued since ${j.requestedAt} for work the item does not have due`);
     }
   }

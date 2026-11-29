@@ -1,5 +1,5 @@
 // Pure functions over loaded patch facts; no handle. Rows arrive ordered by id; each helper applies the order its caller had before.
-import { PATCH_RETRY_DELAYS_MS, PATCH_RETRY_MAX, PATCH_RETRY_SPAN_MS, RETRY_STATE, PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, repeatAfter, unsentAsk } from "../../core/rules.ts";
+import { PATCH_RETRY_DELAYS_MS, PATCH_RETRY_MAX, PATCH_RETRY_SPAN_MS, RETRY_STATE, PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, grantFixes, repeatAfter, unsentAsk } from "../../core/rules.ts";
 import type {
   CifixFacts, CifixRow, ConflictBucket, PatchRetry, ConflictRow, FixupAtHead, FixupRow, LintFactOf, MadeBy, OutcomeRow, PatchFacts, PatchKind, PushEdge, TaskStates, UnsentAsk,
 } from "./types.ts";
@@ -84,6 +84,9 @@ export function conflictBucketOf(rows: readonly ConflictRow[], p: { head: string
     if (here.has("comment-failed") || unsent === "final" || !approvals.comment) return "held";
     return unsent ? "ask-retry" : "ask";
   };
+  // A push refusal that a permission grant ends holds the head until the grant (the installation webhook supersedes the row), asking nobody.
+  const hold = byCreated(rows.filter((r) => r.fromHead === p.head && (r.state === "skipped" || r.state === "push-denied" || r.state === "cannot-push"))).at(-1);
+  if (hold?.state === "push-denied" && grantFixes(hold.reason)) return "permission";
   if (here.has("skipped") || here.has("push-denied")) return stuck();
   // A stored resolution whose push or check is tried again waits out the backoff first.
   if (here.has("linting")) return retryOf(rows, p.head, now) ? "retry" : "linting";

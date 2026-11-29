@@ -252,3 +252,14 @@ test("a refused merge and a question that closed by itself are re-checked once t
   assert.equal(pingDue({ ...wf, ...back("2026-11-28T11:05:00.000Z") } as unknown as ItemWorkflow, []), null, "no ping for the question that came back");
   assert.notEqual(pingDue({ ...wf, ...first } as unknown as ItemWorkflow, []), null, "the first question is pinged");
 });
+
+test("an issue nobody started that waits for its open PR is Not started while nobody started the PR, and waits for the PR once someone did", () => {
+  const issue: StateInput = { ...base, number: 41, kind: "issue", hasPr: false, head: null, planState: "classified", itemState: "classified", wait: "open PR #92", waitKind: "system", waitCode: "open-pr", openPr: 92 };
+  const pr: StateInput = { ...base, number: 92, planState: "not-started", wait: "a maintainer to start it", waitKind: "person", waitCode: "not-started" };
+  const [i, p] = deriveAll([issue, pr], ex(), new Map(), NOW).rows;
+  assert.deepEqual([p!.label, i!.label, i!.flags], ["Not started", "Not started", null]);
+  assert.match(i!.detail ?? "", /r#92/, "it names the PR it waits for");
+  const started = { ...pr, planState: "not-reviewed", actions: [{ kind: "review" as const }], workflow: wf(), wait: null, waitKind: null, waitCode: null };
+  const [w] = deriveAll([issue, started], ex(), new Map(), NOW).rows;
+  assert.deepEqual([w!.label, w!.externalRef, w!.flags], ["Working", "r#92", null]);
+});

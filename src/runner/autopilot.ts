@@ -69,7 +69,7 @@ import { refreshOutsideHolds } from "../outside.ts";
 import { ackDeadlines, addAudit, freshConfig, loadAuditMax, loadLiveConfig, loadStageLimits, loadTrips, readSettingsSnapshot, rereadSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { prLease } from "../prepush/settle.ts";
-import { enqueueJobs, itemFpStep, loadLastJobPerStep, loadDeadlineStops, loadHeldLeaseKeys, loadLaneInputs, loadLaneState, markCancelQueued, pruneItemFps, removeLaneState, saveLaneState, saveLanes, loadLanes, markEndedUnstarted, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut, type StreakRow } from "../data/jobs/index.ts";
+import { enqueueJobs, itemFpStep, loadLastJobPerStep, loadDeadlineStops, loadHeldLeaseKeys, loadLaneInputs, loadLaneState, markCancelQueued, pruneItemFps, removeLaneState, saveLaneState, saveLanes, loadLanes, markEndedQueued, markEndedUnstarted, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut, type StreakRow } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadDueOwnRetries } from "../data/implement/index.ts";
@@ -520,8 +520,11 @@ export function laneCandidates(step: string, repos: string[], due: readonly Lane
   return [...approved.map((d) => job(d, APPROVED_LANE)), ...turns.map((d) => job(d, ITEM_LANE))];
 }
 
-/** A queued planner job that has no work left, and why: the planner ends it before it starts (applyProposals). */
-export type ObsoleteJob = { id: number; step: string; reason: string };
+/**
+ * A queued job that has no work left, and why: the planner ends it before it starts (applyProposals). `resumed`: it ran before and
+ * waits to resume, so the remote calls its earlier run left end with it.
+ */
+export type ObsoleteJob = { id: number; step: string; reason: string; resumed?: true };
 
 /**
  * The planner's queued per-item jobs of the `lanes` that name every due PR (Lane.everyDue) and no longer name the job's: its PR merged or
@@ -587,7 +590,10 @@ async function endObsolete(db: Db, jobs: readonly ObsoleteJob[], log: (line: str
   if (!jobs.length) return [];
   const why = new Map(jobs.map((j) => [j.id, j.reason]));
   const ended = await db.write(async () => {
-    const rows = await markEndedUnstarted(db, jobs.map((j) => ({ id: j.id, reason: `Ended before it started: ${j.reason}` })), AUTOPILOT_USER);
+    const fresh = await markEndedUnstarted(db, jobs.filter((j) => !j.resumed).map((j) => ({ id: j.id, reason: `Ended before it started: ${j.reason}` })), AUTOPILOT_USER);
+    const resumed = await markEndedQueued(db, jobs.filter((j) => j.resumed).map((j) => ({ id: j.id, reason: `Ended before it resumed: ${j.reason}` })), AUTOPILOT_USER);
+    if (resumed.length) await dropJobCalls(db, "The job ended before it resumed: it has no work left.", resumed.map((r) => r.id));
+    const rows = [...fresh, ...resumed];
     await addAudit(db, rows.map((r) => ({ login: AUTOPILOT_USER, action: "job-cancel", target: `job:${r.id}`, details: { step: r.step, state: "queued", reason: why.get(r.id) ?? "" } })));
     return rows;
   });
@@ -1783,7 +1789,16 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         ...inline.flatMap((r) => inlineRefs(r).map((ref) => ({ id: 0, step: r.step, state: "proposed" as const, repo: ref.slice(0, ref.lastIndexOf("#")), number: Number(ref.slice(ref.lastIndexOf("#") + 1)), refs: [], startedAt: null, requestedAt: null })))];
       const derived = await statusDiffOf(db, { inputs: diff.status, jobs, ...STEP_KINDS, lanes: marks, gates: { ...holds, ...ctx.holds }, ...(storedStatus ? { stored: storedStatus } : {}), nowMs: ms });
       states = derived.diff;
+      // A queued job for work its item no longer has due ends with the reason, a person's only once its item is gone or parked.
+      const ending = new Set(obsolete.map((j) => j.id)), byId = new Map(live.map((j) => [j.id, j]));
       for (const j of derived.staleJobs) {
+        const job = byId.get(j.id);
+        if (!job || ending.has(j.id)) continue;
+        if (job.requested_by === AUTOPILOT_USER || j.why !== "not-due") {
+          obsolete.push({ id: j.id, step: j.step, reason: j.reason, ...(Number(job.resumes) > 0 ? { resumed: true } : {}) });
+          ending.add(j.id);
+          continue;
+        }
         const key = `stale-job:${j.id}`;
         if (!warned.has(key)) { warned.add(key); log(`autopilot: item status: job ${j.id} (${j.step}) for ${j.ref} queued since ${j.requestedAt} for work no item has due`); }
       }
@@ -2069,21 +2084,30 @@ export const LANE_KINDS: Record<string, ActionKind[]> = {
   "ci-approve": ["approve-ci"], cifix: ["cifix", "lint"], unassign: ["unassign"], premerge: ["premerge"], "premerge-followups": ["followups"],
 };
 
-/** Per step, the plan actions its lane's jobs work on (LANE_KINDS by the lane's steps): what a repo job that names no item works. */
+/**
+ * Plan actions a lane's jobs also work although another lane lists them: the fix-up step collects the stored patches whose lint
+ * task ended (the lint actions of buckets fixup and conflict, src/fixup/select.ts), which the cifix lane lists.
+ */
+const LANE_ALSO: Record<string, ActionKind[]> = { fixup: ["lint"] };
+
+/** Per step, the plan actions its lane's jobs work on (LANE_KINDS and LANE_ALSO by the lane's steps): what a repo job that names no item works. */
 const KINDS_BY_STEP: ReadonlyMap<string, ReadonlySet<string>> = (() => {
   const m = new Map<string, Set<string>>();
-  for (const lane of LANES) for (const step of lane.steps ?? []) for (const k of LANE_KINDS[lane.name] ?? []) (m.get(step) ?? m.set(step, new Set()).get(step)!).add(k);
+  for (const lane of LANES) for (const step of lane.steps ?? []) for (const k of [...LANE_KINDS[lane.name] ?? [], ...LANE_ALSO[lane.name] ?? []]) (m.get(step) ?? m.set(step, new Set()).get(step)!).add(k);
   return m;
 })();
 
 /** The action kinds of each step's jobs and the steps of each action kind, from the lanes (the item state machine's executors). */
 export const STEP_KINDS = (() => {
   const byStep = new Map<string, string[]>(), byKind = new Map<string, string[]>();
-  for (const lane of LANES) {
-    for (const step of lane.steps ?? []) {
-      for (const k of LANE_KINDS[lane.name] ?? []) {
-        if (!(byStep.get(step) ?? byStep.set(step, []).get(step)!).includes(k)) byStep.get(step)!.push(k);
-        if (!(byKind.get(k) ?? byKind.set(k, []).get(k)!).includes(step)) byKind.get(k)!.push(step);
+  // The listing lane's steps come first for each kind: they name what holds its items (derive.ts dueState).
+  for (const kinds of [LANE_KINDS, LANE_ALSO]) {
+    for (const lane of LANES) {
+      for (const step of lane.steps ?? []) {
+        for (const k of kinds[lane.name] ?? []) {
+          if (!(byStep.get(step) ?? byStep.set(step, []).get(step)!).includes(k)) byStep.get(step)!.push(k);
+          if (!(byKind.get(k) ?? byKind.set(k, []).get(k)!).includes(step)) byKind.get(k)!.push(step);
+        }
       }
     }
   }
