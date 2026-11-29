@@ -34,7 +34,7 @@ export const diffPaths = (db: Db): PathSource => {
     const key = `${repo}#${number}@${head}`;
     if (failedHeads.has(key)) return null;
     const low = await (rate ??= loadSyncState(db).then((s) => (s.rate_remaining ?? Infinity) < RATE_FLOOR));
-    const r = await cachedDiff(db, repo, number, head, low ? async () => ({ ok: false, tooLarge: false, error: "rate low" }) : ghDiff);
+    const r = await cachedDiff(repo, number, head, low ? async () => ({ ok: false, tooLarge: false, error: "rate low" }) : ghDiff);
     if (!r.ok) {
       if (!low) failedHeads.add(key);
       return null;

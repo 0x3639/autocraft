@@ -20,7 +20,7 @@ import { editable, validateFixPatch } from "./patch.ts";
 import { buildScriptsAt } from "../task/protected.ts";
 import { parseCheck } from "../legacy/patchcheck/index.ts";
 import { CHECK_PATCH_CAP } from "../legacy/patchcheck/types.ts";
-import { foldFormat } from "../task/lint/index.ts";
+import { foldFormat } from "./format-fold.ts";
 import { RESUME_WINDOW_MS, SessionLedger, parseSessions, storeSessions, touchStore, type Kept, type KeptSession, type SessionAsk } from "../task/lint/resume.ts";
 import { ownerOf } from "../owners.ts";
 import { REPO_PATH } from "../sandbox/command.ts";

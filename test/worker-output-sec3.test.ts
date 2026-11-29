@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exec, Git } from "../src/github/git.ts";
-import { checkFormat, foldFormat } from "../src/task/lint/index.ts";
+import { checkFormat, foldFormat } from "../src/security/format-fold.ts";
 import { claim, createTask, getTask, privateClockStart } from "../src/build/tasks.ts";
 import { createEnv, hello, touch, updateEnv } from "../src/build/envs.ts";
 import { computeChecks } from "../src/health-checks.ts";

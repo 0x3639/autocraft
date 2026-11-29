@@ -58,6 +58,8 @@ export type InputDeps = {
   item(db: Db, item: ItemKey): Promise<SessionInput["item"]>;
   parts(db: Db, item: ItemKey): Promise<Part[]>;
   question(db: Db, item: ItemKey): Promise<Question | null>;
+  /** Whether the item is a pull request, as the mirror has it: only a PR has a diff to place. */
+  isPr(db: Db, item: ItemKey): Promise<boolean>;
   prDiff(db: Db, task: Task): Promise<string | null>;
   /** The failing checks' logs at the task's head, one text per check. */
   ciLogs(db: Db, task: Task): Promise<{ check: string; text: string }[]>;
@@ -130,9 +132,10 @@ export const inputDeps: InputDeps = {
   },
   parts: async (db, item) => (await loadItemRow(db, item))?.parts ?? [],
   question: (db, item) => openQuestion(db, item),
+  isPr: async (db, item) => (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number))?.kind === "pr",
   async prDiff(db, task) {
     if (!task.headAtStart) return null;
-    const r = await cachedDiff(db, task.item.repo, task.item.number, task.headAtStart, ghDiff);
+    const r = await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff);
     if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
     return r.text;
   },
@@ -174,10 +177,11 @@ async function earlierNote(db: Db, task: Task, session: ItemSession, run: TaskRu
 /** The inputs the harness places for a task (design 3.1), with the files written into the pod: CI logs and the PR diff. */
 export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule }): Promise<{ input: SessionInput; files: InputFile[] }> {
   const d: InputDeps = { ...inputDeps, ...o.inputs };
-  const isPr = task.headAtStart !== null && task.kind !== "implement";
-  // The kind's own diff (a delta's, what a merge landed) takes the place of the PR's diff when it gives one.
+  // The kind's own diff (a delta's, what a merge landed) takes the place of the PR's diff when it gives one. An issue's task
+  // starts at the default branch head, so a head alone does not make the item a PR.
   const context = o.kind?.context ? await o.kind.context(db, task) : null;
   const ownDiff = context !== null && context.diff !== undefined;
+  const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && task.scope !== "issue" && await d.isPr(db, task.item);
   const [item, parts, question, diff, logs, ownerStatements, earlier] = await Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? d.prDiff(db, task) : Promise.resolve(null),

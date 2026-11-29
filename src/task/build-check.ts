@@ -8,7 +8,9 @@ import { BuildError } from "../build/envs.ts";
 import { createTask, warmKeyOf } from "../build/tasks.ts";
 import { loadTasks, TERMINAL } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
+import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
+import { slugOf } from "../owners.ts";
 import { artifactText, changedRsFiles, lintPlan, readLint } from "./lint/index.ts";
 
 /** The build step names of the gate's tasks. */
@@ -50,11 +52,16 @@ async function patchOf(tree: TreeReader, input: GateInput): Promise<string> {
   return r.stdout;
 }
 
-/** Queues a gate build task; a full build queue is the lint layer's failure, which passes. */
-async function queue(db: Db, input: GateInput, step: string, plan: NonNullable<ReturnType<typeof lintPlan>>, patch: string): Promise<number> {
+/**
+ * Queues a gate build task on the change's tree, in the repo's CI environment as the default branch's latest head defines it
+ * (the pod reads the CI gate at `baseSha`, never at the PR's own commits). A full build queue is the lint layer's failure, which passes.
+ */
+async function queue(db: Db, input: GateInput, step: string, plan: NonNullable<ReturnType<typeof lintPlan>>, tree: TreeReader): Promise<number> {
+  const main = (await loadLatestMainHeads(db, [input.repo])).get(input.repo)?.head_sha ?? await remoteHead(tree, input.repo);
+  const patch = await patchOf(tree, input);
   try {
     return await createTask(db, {
-      step, repo: input.repo, number: input.task.item.number, headSha: input.base, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] },
+      step, repo: input.repo, number: input.task.item.number, headSha: input.base, baseSha: main, requires: { os: "linux", toolchains: ["rust-stable"] },
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
     });
   } catch (e) {
@@ -63,19 +70,28 @@ async function queue(db: Db, input: GateInput, step: string, plan: NonNullable<R
   }
 }
 
+/** The default branch head on GitHub, for a repo whose main CI the mirror has not polled yet. */
+async function remoteHead(tree: TreeReader, repo: string): Promise<string> {
+  const r = await tree.git(["ls-remote", `https://github.com/${slugOf(repo)}.git`, "HEAD"]);
+  const sha = r.stdout.split(/\s/)[0] ?? "";
+  if (r.code !== 0 || !/^[0-9a-f]{40}$/.test(sha)) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
+  return sha;
+}
+
 /** The paths a formatter diff (git format) changes. */
 const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^\+\+\+ b\/(\S+)/gm)].map((m) => m[1]!))];
 
 /**
  * Step 4: rustfmt on the changed `.rs` files and clippy on the patched tree, on a fresh build pod. A file rustfmt would change is
- * a `fmt` problem; a clippy diagnostic on a line the session changed (or a build the change broke) is a `clippy` problem. A change
- * with no `.rs` file passes. A task that could not run the checks is the lint layer's failure.
+ * a `fmt` problem; a clippy diagnostic on a line the session changed, a build the change broke or a step it made fail is a
+ * `clippy` problem; each goes back to the session. A change with no `.rs` file passes. Only a task that could not run its steps
+ * is the lint layer's failure.
  */
 export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
   const own = input.diff.map((f) => f.patch).join("");
   const plan = lintPlan(changedRsFiles(own));
   if (!plan) return [];
-  const id = await queue(db, input, LINT_STEP, plan, await patchOf(tree, input));
+  const id = await queue(db, input, LINT_STEP, plan, tree);
   await awaitBuildTask(db, id);
   // Findings count on the session's own lines: for a conflict those of its resolution, not the merge's.
   const r = await readLint(db, id, { against: own });
@@ -98,7 +114,7 @@ type Package = { name?: unknown; license?: unknown };
  */
 export async function licencesOnPod(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
   const plan = [{ name: "metadata", cmd: ["sh", "-c", METADATA_SCRIPT], network: "fetch" as const, timeoutSec: 900, artifacts: [METADATA_ARTIFACT, METADATA_ERR_ARTIFACT] }];
-  const id = await queue(db, input, LICENCES_STEP, plan, await patchOf(tree, input));
+  const id = await queue(db, input, LICENCES_STEP, plan, tree);
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
   if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw new InfraError("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`);

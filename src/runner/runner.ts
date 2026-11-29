@@ -26,7 +26,6 @@ import { now, pruneJobs, scrub } from "./jobs.ts";
 import { endJob, recoverJobs } from "./lifecycle.ts";
 import { advanceScanTests, loadScanTestWork } from "../security/scantest.ts";
 import { OffThread } from "./offthread.ts";
-import { buildDiffFacts } from "../task/review/diff.ts";
 import { laneOf, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
 import { jobBlock, STEP_PARALLEL_KEY, wantOf } from "./concurrency.ts";
 import { queueRoomPass } from "../agents/call.ts";
@@ -759,12 +758,6 @@ export class Runner {
   /** Polls until `signal` aborts, then stops running jobs. */
   async serve(signal: AbortSignal, pollMs = 2000): Promise<void> {
     await this.recover();
-    try {
-      const read = await buildDiffFacts(this.db);
-      if (read) this.o.log(`diff facts: computed again for new rules: ${read.computed} heads from the diff cache, ${read.pending} wait for a re-read`);
-    } catch (e) {
-      this.o.log(`diff facts: ${(e as Error).message}`);
-    }
     while (!signal.aborted) {
       try {
         await this.tick();

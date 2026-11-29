@@ -10,7 +10,7 @@ import { t } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
 import { reviewPrompt } from "../review/prompts.ts";
-import { reviewContext } from "../review/context.ts";
+import { reviewBeforeRun, reviewContext } from "../review/context.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
@@ -165,5 +165,6 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   prompt: (input) => reviewPrompt(scopeOf(input.task), input, input.context?.text ?? null),
   scopeSentence: () => null,
   end: reviewEnd,
+  beforeRun: reviewBeforeRun,
   context: reviewContext,
 };

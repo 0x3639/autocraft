@@ -1,21 +1,13 @@
-// PR diffs: fetched with `gh pr diff`, cached by head commit, and cut down to
+// PR diffs: GitHub's compare at a head, cached by head commit, and cut down to
 // the code a reviewer reads (tests and lockfiles are listed, not shown).
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { envVar } from "../../env.ts";
-import { ownerOf, slugOf } from "../../owners.ts";
+import { slugOf } from "../../owners.ts";
 import { readEnv, readEnvFor } from "../../github/read.ts";
-import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "../../core/workflow-runs.ts";
-import { lockfileNeedsWhole } from "../../core/lockfiles.ts";
-import { sensitiveReasons } from "../../core/sensitive.ts";
-import type { Db } from "../../db/index.ts";
-import { setting, writeSetting } from "../../data/control/index.ts";
-import { loadAllDiffFacts, loadDiffFacts, markDiffRead, removeDiffFacts, saveDiffFacts, setDiffFactsIf, type DiffFactsRow } from "../../data/mirror/index.ts";
-import { loadLatestReviews } from "../../data/review/index.ts";
 
 // gh picks its account from the working directory, so it runs in this repo.
 const REPO_DIR = fileURLToPath(new URL("../../..", import.meta.url));
@@ -24,26 +16,16 @@ export function diffCacheDir(): string {
   return envVar("DIFF_CACHE") ?? join(homedir(), ".cache/autocraft/diffs");
 }
 
-/**
- * `base`: the base branch the diff was computed against (the PR's base at the time of the read). `extras`: what the merge
- * rule reads beside the diff (see `DiffExtras`); absent from a fetcher that does not read it.
- */
-export type DiffResult = { ok: true; text: string; base?: string; extras?: DiffExtras } | { ok: false; tooLarge: boolean; error: string };
-/**
- * `files`: the head commit's text of each changed file the merge rule reads whole (see `wholeFilesOf`). `runs`: the run
- * steps and local actions of the workflows on the default branch's current head; empty when no changed path could be
- * run by name, null when unread. `complete`: every read succeeded.
- */
-export type DiffExtras = { files: Record<string, string>; runs: WorkflowSteps | null; complete: boolean };
+export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string };
 /** `head`: the commit the diff must be of; the fetch fails when the PR is no longer at it. */
 export type DiffFetcher = (repo: string, number: number, head?: string) => Promise<DiffResult>;
 
 /** The diff of a PR at one commit: GitHub's comparison of the PR's base commit with that commit, so a push after the read cannot change it. */
 export const ghDiff: DiffFetcher = async (repo, number, head) => {
   const slug = slugOf(repo);
-  const view = await gh(["api", `repos/${slug}/pulls/${number}`, "--jq", '[.head.sha, .base.sha, .base.ref, .changed_files, .additions, .deletions, .base.repo.default_branch] | join(" ")']);
+  const view = await gh(["api", `repos/${slug}/pulls/${number}`, "--jq", '[.head.sha, .base.sha, .base.ref, .changed_files, .additions, .deletions] | join(" ")']);
   if (view.code !== 0) return { ok: false, tooLarge: false, error: view.err.trim().slice(0, 300) };
-  const [liveHead, baseSha, baseRef, changedFiles, additions, deletions, defaultBranch] = view.out.trim().split(" ");
+  const [liveHead, baseSha, baseRef, changedFiles, additions, deletions] = view.out.trim().split(" ");
   if (!liveHead || !baseSha || !baseRef) return { ok: false, tooLarge: false, error: "the pull request could not be read" };
   if (head && liveHead !== head) return { ok: false, tooLarge: false, error: `head moved to ${liveHead.slice(0, 7)} since ${head.slice(0, 7)}` };
   // `gh pr diff` failed over 300 files or 20,000 lines; the compare endpoint may cut the diff short instead, so the size is judged from the pull request.
@@ -53,78 +35,11 @@ export const ghDiff: DiffFetcher = async (repo, number, head) => {
   // GitHub refuses diffs over 20,000 lines or 300 files with HTTP 406.
   if (r.code !== 0) return { ok: false, tooLarge: /too_large|too large|406|maximum number of (lines|files)/i.test(r.err), error: r.err.trim().slice(0, 300) };
   if (Number.isFinite(files) && (r.out.match(/^diff --git /gm) ?? []).length < files) return { ok: false, tooLarge: true, error: `the compared diff has ${(r.out.match(/^diff --git /gm) ?? []).length} files, the pull request ${files}` };
-  const extras: DiffExtras = { files: {}, runs: { runs: [], actions: [] }, complete: true };
-  const wanted = wholeFilesOf(r.out);
-  if (wanted.length > MAX_WHOLE_FILES) extras.complete = false;
-  for (const path of wanted.slice(0, MAX_WHOLE_FILES)) {
-    const c = await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${slug}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${liveHead}`]);
-    if (c.code === 0) extras.files[path] = c.out;
-    else extras.complete = false;
-  }
-  if (splitDiff(r.out).some((f) => mayBeRun(f.path) || mayBeRun(f.oldPath))) {
-    extras.runs = await workflowStepsAt(repo, slug, defaultBranch || baseRef);
-    if (!extras.runs) extras.complete = false;
-  }
-  return { ok: true, text: r.out, base: baseRef, extras };
+  return { ok: true, text: r.out };
 };
 
-const MAX_WORKFLOWS = 50;
-/** How long a workflows listing serves the reads of other PRs of the repo: about one pass of a step over the repo's PRs. */
-const LISTING_TTL_MS = 10 * 60_000;
-const listings = new Map<string, { at: number; entries: [string, string][] }>();
-
-/** The workflow files (blob sha, path) at the head of `ref`, one listing call per repo and branch within `LISTING_TTL_MS`; null when unread. */
-async function workflowListing(slug: string, ref: string): Promise<[string, string][] | null> {
-  const key = `${slug}@${ref}`, hit = listings.get(key);
-  if (hit && Date.now() - hit.at < LISTING_TTL_MS) return hit.entries;
-  const ls = await gh(["api", `repos/${slug}/contents/.github/workflows?ref=${encodeURIComponent(ref)}`, "--jq", '.[] | select(.type == "file") | "\\(.sha) \\(.path)"']);
-  let entries: [string, string][];
-  if (ls.code === 0) entries = ls.out.split("\n").map((l) => l.split(" ") as [string, string]).filter(([sha, p]) => /^[0-9a-f]{40}$/.test(sha) && /\.ya?ml$/i.test(p ?? ""));
-  else if (/\b404\b|Not Found/i.test(ls.err)) entries = [];
-  else return null;
-  listings.set(key, { at: Date.now(), entries });
-  return entries;
-}
-/** The run steps of the workflows at the head of `ref` (what runs after a merge): one listing, each file's steps cached by blob. Null when unread. */
-async function workflowStepsAt(repo: string, slug: string, ref: string): Promise<WorkflowSteps | null> {
-  const entries = await workflowListing(slug, ref);
-  if (!entries) return null;
-  if (entries.length > MAX_WORKFLOWS) return null;
-  const dir = join(diffCacheDir(), repo);
-  const all: WorkflowSteps[] = [];
-  for (const [sha] of entries) {
-    const f = join(dir, `workflow-${sha}.json`);
-    try { if (existsSync(f)) { all.push(JSON.parse(readFileSync(f, "utf8")) as WorkflowSteps); continue; } } catch { /* read again */ }
-    const c = await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${slug}/git/blobs/${sha}`]);
-    if (c.code !== 0) return null;
-    const steps = workflowSteps(c.out);
-    mkdirSync(dir, { recursive: true });
-    const tmp = `${f}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(steps));
-    renameSync(tmp, f);
-    all.push(steps);
-  }
-  return mergeSteps(all);
-}
-
-const MANIFEST = /(^|\/)Cargo\.toml$/;
-const PACKAGE_JSON = /(^|\/)package\.json$/;
-const MAX_WHOLE_FILES = 100;
 export const isNewFile = (f: FileDiff): boolean => f.head.some((l) => l.startsWith("new file mode ")) || f.head.includes("--- /dev/null");
 export const isDeletedFile = (f: FileDiff): boolean => f.head.some((l) => l.startsWith("deleted file mode ")) || f.head.includes("+++ /dev/null");
-
-/**
- * The changed files the merge rule reads whole at the head: edited Cargo and npm manifests (an added or deleted one is
- * whole in the diff), and lockfiles whose hunks change a checksum of a package they do not name.
- */
-export function wholeFilesOf(text: string): string[] {
-  return splitDiff(text).filter((f) => f.body.length > 0 && !isNewFile(f) && !isDeletedFile(f) && (MANIFEST.test(f.path) || PACKAGE_JSON.test(f.path) || lockfileNeedsWhole(f))).map((f) => f.path);
-}
-
-/** Whether the merge rule reads more than the diff for it: a file it reads whole, or a path a workflow step could run. */
-export function needsExtras(text: string): boolean {
-  return wholeFilesOf(text).length > 0 || splitDiff(text).some((f) => mayBeRun(f.path) || mayBeRun(f.oldPath));
-}
 
 /**
  * A file's text before the diff: `after` (its text at the head) with the section's hunks applied in reverse. null when the
@@ -161,280 +76,39 @@ export function wholeInDiff(f: FileDiff, side: "before" | "after"): string | nul
   return f.body.filter((l) => l.startsWith(mark)).map((l) => l.slice(1)).join("\n");
 }
 
-/**
- * The diff of `repo#number` at `head`, from the cache when present. The fetch is of that commit, and a diff is stored only under
- * the commit it was read at. A stored entry records the base branch it was computed against; with `base` given, an entry for
- * another base is read again.
- */
-export async function cachedDiff(db: Db, repo: string, number: number, head: string, fetch: DiffFetcher, base?: string | null, opts: { reread?: boolean } = {}): Promise<DiffResult> {
+/** The diff of `repo#number` at `head`, from the cache when present. The fetch is of that commit, and a diff is stored only under it. */
+export async function cachedDiff(repo: string, number: number, head: string, fetch: DiffFetcher): Promise<DiffResult> {
   const dir = join(diffCacheDir(), repo);
   const file = join(dir, `${number}-${head}.diff`);
-  const put = (path: string, text: string) => {
+  if (existsSync(file)) return { ok: true, text: readFileSync(file, "utf8") };
+  const r = await fetch(repo, number, head);
+  if (r.ok) {
     mkdirSync(dir, { recursive: true });
-    const tmp = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-    writeFileSync(tmp, text);
-    renameSync(tmp, path);
-  };
-  const fetchAndStore = async (): Promise<DiffResult> => {
-    const r = await fetch(repo, number, head);
-    if (r.ok) {
-      if (r.base) put(`${file}.base`, r.base);
-      // The extras are written before the diff, so a reader that finds the diff finds them too.
-      if (r.extras) put(`${file}.files.json`, JSON.stringify(r.extras));
-      put(file, r.text);
-      await recordDiffFacts(db, repo, number, head);
-    }
-    return r;
-  };
-  if (existsSync(file)) {
-    const stored = existsSync(`${file}.base`) ? readFileSync(`${file}.base`, "utf8") : undefined;
-    // An entry stored before bases were recorded does not say which base it read: with a base given it is read again.
-    if (!base || stored === base) {
-      const text = readFileSync(file, "utf8");
-      const extras = cachedDiffExtras(repo, number, head);
-      // A diff cached before its facts were stored gets them on its next read.
-      if (!(await loadDiffFacts(db, [{ ref: `${repo}#${number}`, head }])).size) await recordDiffFacts(db, repo, number, head);
-      // An entry whose extras the rule still waits for is read again only by the re-read (see `rereadDiff`).
-      if (!opts.reread) return { ok: true, text, ...(stored !== undefined ? { base: stored } : {}), ...(extras ? { extras } : {}) };
-    }
+    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    writeFileSync(tmp, r.text);
+    renameSync(tmp, file);
   }
-  return fetchAndStore();
-}
-
-/**
- * Reads a cached diff again for the extras the merge rule waits for, counted as one re-read; on a failed read the cached
- * entry stands.
- */
-export async function rereadDiff(db: Db, repo: string, number: number, head: string, fetch: DiffFetcher, base: string | null | undefined, at: number): Promise<DiffResult> {
-  const r = await cachedDiff(db, repo, number, head, fetch, base, { reread: true });
-  await noteReread(db, repo, number, head, at);
   return r;
 }
 
-/** Re-reads across the instance in a rolling hour: they share the account's GitHub rate with every other step. */
-export const REREADS_PER_HOUR = 800;
-const HOUR_MS = 3600_000;
-const paceFile = () => join(diffCacheDir(), "reread-pace.json");
-type Pace = { at: number[]; pauseUntil: number | null };
-function readPace(now: number): Pace {
-  try {
-    const v = JSON.parse(readFileSync(paceFile(), "utf8")) as Partial<Pace>;
-    return { at: (Array.isArray(v.at) ? v.at.filter((t): t is number => typeof t === "number") : []).filter((t) => now - t < HOUR_MS).sort((a, b) => a - b), pauseUntil: typeof v.pauseUntil === "number" ? v.pauseUntil : null };
-  } catch { return { at: [], pauseUntil: null }; }
-}
-function writePace(p: Pace): void {
-  mkdirSync(diffCacheDir(), { recursive: true });
-  const tmp = `${paceFile()}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(p));
-  renameSync(tmp, paceFile());
+/** Forgets the cached diff of a head, so the next read fetches it against the PR's current base. */
+export function dropCachedDiff(repo: string, number: number, head: string): void {
+  rmSync(join(diffCacheDir(), repo, `${number}-${head}.diff`), { force: true });
 }
 
-/** The earliest time a re-read may run: now, or when the hour's oldest re-read ages out, or when a pause for the rate limit ends. */
-export function rereadPaceAt(now: number): number {
-  const p = readPace(now);
-  const full = p.at.length >= REREADS_PER_HOUR ? p.at[p.at.length - REREADS_PER_HOUR]! + HOUR_MS : now;
-  return Math.max(now, full, p.pauseUntil ?? 0);
-}
-
-/** Takes one re-read slot of the hour, synchronously so parallel re-reads cannot pass the limit together; false when none is free. */
-export function takeRereadSlot(now: number): boolean {
-  if (rereadPaceAt(now) > now) return false;
-  const p = readPace(now);
-  writePace({ at: [...p.at, now], pauseUntil: p.pauseUntil });
-  return true;
-}
-
-/** Pauses the re-reads until `until` (ms), when the core rate limit resets. */
-export function pauseRereads(until: number): void {
-  const now = Date.now();
-  writePace({ ...readPace(now), pauseUntil: until });
-}
-
-/** The core REST rate left for the read identity of `owner`, and when it resets (ms); null when it cannot be read. The rate_limit call itself is free. */
-export async function coreRate(owner: string): Promise<{ remaining: number; resetAt: number } | null> {
-  const r = await gh(["api", "rate_limit", "--jq", '"\\(.resources.core.remaining) \\(.resources.core.reset)"'], owner);
-  const [left, reset] = r.code === 0 ? r.out.trim().split(" ").map(Number) : [];
-  return Number.isFinite(left) && Number.isFinite(reset) ? { remaining: left!, resetAt: reset! * 1000 } : null;
-}
-
-/** Re-reads of a diff's extras (see `noteReread`) before the rule judges the diff with what it has. */
-export const EXTRAS_TRIES = 3;
-
-/**
- * Records one re-read of a diff for its extras: a GitHub read made because the rule waits for them. Only these count
- * towards `EXTRAS_TRIES`, so reads other steps make, or skip, never use them up.
- */
-export async function noteReread(db: Db, repo: string, number: number, head: string, at: number): Promise<void> {
-  const f = join(diffCacheDir(), repo, `${number}-${head}.diff.reread`);
-  mkdirSync(join(diffCacheDir(), repo), { recursive: true });
-  writeFileSync(f, JSON.stringify({ count: diffRereads(repo, number, head).count + 1, at }));
-  // A failed read with no diff cached here (a new runner pod) keeps the stored facts; the time still spaces the next try.
-  if (diffFactsOfCache(repo, number, head)) await recordDiffFacts(db, repo, number, head);
-  else await markDiffRead(db, [{ ref: `${repo}#${number}`, head }], at);
-}
-
-/** The re-reads recorded for a diff and the time of the last one. */
-export function diffRereads(repo: string, number: number, head: string): { count: number; at: number | null } {
-  const f = join(diffCacheDir(), repo, `${number}-${head}.diff.reread`);
-  try {
-    if (!existsSync(f)) return { count: 0, at: null };
-    const v = JSON.parse(readFileSync(f, "utf8")) as { count?: unknown; at?: unknown };
-    return { count: typeof v.count === "number" ? v.count : EXTRAS_TRIES, at: typeof v.at === "number" ? v.at : null };
-  } catch { return { count: EXTRAS_TRIES, at: null }; }
-}
-
-/** What is stored beside a cached diff (see `DiffExtras`); null when nothing is stored. */
-export function cachedDiffExtras(repo: string, number: number, head: string): DiffExtras | null {
-  const f = join(diffCacheDir(), repo, `${number}-${head}.diff.files.json`);
-  try {
-    if (!existsSync(f)) return null;
-    const v = JSON.parse(readFileSync(f, "utf8")) as Partial<DiffExtras>;
-    const runs = v.runs && Array.isArray(v.runs.runs) && Array.isArray(v.runs.actions) ? v.runs : null;
-    return { files: v.files && typeof v.files === "object" ? v.files : {}, runs, complete: v.complete === true };
-  } catch { return null; }
-}
-
-/** Whether a cached diff still waits for its extras: it needs them, has no complete read of them, and has re-reads left. */
-export function extrasPending(text: string, extras: DiffExtras | null, rereads: number): boolean {
-  if (extras?.complete || rereads >= EXTRAS_TRIES) return false;
-  return needsExtras(text);
-}
-
-/** Forgets the cached diff of a head and its stored facts, so the next read fetches it (and the PR's current base) again. */
-export async function dropCachedDiff(db: Db, repo: string, number: number, head: string): Promise<void> {
-  const file = join(diffCacheDir(), repo, `${number}-${head}.diff`);
-  rmSync(file, { force: true });
-  rmSync(`${file}.base`, { force: true });
-  rmSync(`${file}.files.json`, { force: true });
-  rmSync(`${file}.reread`, { force: true });
-  await removeDiffFacts(db, [{ ref: `${repo}#${number}`, head }]);
-}
-
-/**
- * What the merge rule reads from the diff cached for a head (the `diff_facts` row). `reasons`: its sensitive-content reasons;
- * `lines`: its changed lines, the rule's size fact for this head. `pending`: the diff waits for what the rule reads beside it
- * (whole files, workflow steps); its reasons are then the conservative ones, holding the PR for whatever could not be read,
- * until a re-read settles them. `lastRead`: the time of the last re-read.
- */
-export type DiffFacts = { reasons: string[]; lines: number; pending: boolean; lastRead: number | null };
-
-/** The facts of the diff cached for this head, read from the cache files; null when no diff is cached. */
-export function diffFactsOfCache(repo: string, number: number, head: string): DiffFacts | null {
-  const file = join(diffCacheDir(), repo, `${number}-${head}.diff`);
-  let text: string;
-  try { text = readFileSync(file, "utf8"); } catch { return null; }
-  const extras = cachedDiffExtras(repo, number, head), rereads = diffRereads(repo, number, head);
-  return {
-    reasons: sensitiveReasons(text, ownerOf(repo), extras ?? {}), lines: splitDiff(text).reduce((n, f) => n + f.lines, 0),
-    pending: extrasPending(text, extras, rereads.count), lastRead: rereads.at,
-  };
-}
-
-const rowOf = (repo: string, number: number, head: string, f: DiffFacts): DiffFactsRow =>
-  ({ repo, number, head_oid: head, reasons: JSON.stringify(f.reasons), lines: f.lines, pending: f.pending ? 1 : 0, last_read: f.lastRead });
-
-async function writeFacts(db: Db, repo: string, number: number, head: string, f: DiffFacts): Promise<void> {
-  await saveDiffFacts(db, [rowOf(repo, number, head, f)], "upsert-if-changed");
-}
-
-/**
- * Stores the facts of the diff cached for this head. Every writer of the cache files calls it after writing, so the planner
- * reads the facts from the database. Unchanged facts write nothing. With no diff cached here the stored row stands: the
- * stored facts are of the head's diff, and a new or cleared cache directory (a new runner pod) knows nothing to the contrary.
- */
-export async function recordDiffFacts(db: Db, repo: string, number: number, head: string): Promise<void> {
-  const f = diffFactsOfCache(repo, number, head);
-  if (f) await writeFacts(db, repo, number, head, f);
-}
-
-/**
- * The modules the stored facts are computed by (`sensitiveReasons`, `splitDiff`, `extrasPending` and what they import). A
- * change to any of them computes the stored facts again at the next runner start, as the in-process memo did before the
- * facts were stored. A module these come to import belongs on this list.
- */
-const FACT_SOURCES = ["./diff.ts", "../../core/sensitive.ts", "../../core/trust-paths.ts", "../../core/cargo-manifest.ts", "../../core/toml.ts", "../../core/lockfiles.ts",
-  "../../core/workflow-runs.ts", "../../sandbox/instruction-paths.ts"];
-export const DIFF_FACTS_KEY = "diff_facts_built";
-
-export function diffFactsRules(): string {
-  const h = createHash("sha256");
-  for (const p of FACT_SOURCES) h.update(readFileSync(new URL(p, import.meta.url)));
-  return h.digest("hex").slice(0, 16);
-}
-
-/** Rows per write transaction of `buildDiffFacts`: the writer lock is held for one batch, never for the whole rebuild. */
-export const DIFF_FACTS_BATCH = 100;
-
-type StoredFacts = DiffFactsRow;
-
-/**
- * Computes the stored facts again when they were computed by other rules than this code's (or never): the facts of every
- * stored row's head and of the head of every PR's latest review (the head the planner reads). A head whose diff is cached
- * here gets the facts of its cache files. A stored row whose diff is not cached here is marked pending: its reasons stand
- * and the wait for a re-read keeps the PR off the merge rule until the pre-merge step reads the diff again and stores facts
- * by these rules (a removed row would instead read as an unchecked diff and ask a person). The cache files are read
- * outside any transaction; each batch of rows is written in a transaction of its own, and a row is written only while it
- * still holds what was listed, so a review or re-read stored meanwhile is not overwritten. The rules fingerprint is stored
- * last. Returns the heads computed from the cache and the rows marked pending, or null when the facts were current.
- */
-export async function buildDiffFacts(db: Db, opts: { batch?: number } = {}): Promise<{ computed: number; pending: number } | null> {
-  const rules = diffFactsRules();
-  if (await setting(db, DIFF_FACTS_KEY) === rules) return null;
-  const stored = new Map<string, { repo: string; number: number; head: string; row: StoredFacts | null }>();
-  for (const r of (await loadAllDiffFacts(db)).values()) {
-    stored.set(`${r.repo}#${r.number}@${r.head_oid}`, { repo: r.repo, number: r.number, head: r.head_oid, row: r });
-  }
-  const reviewed = [...(await loadLatestReviews(db, { mode: "full" })).values()].map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head }));
-  for (const r of reviewed) {
-    const key = `${r.repo}#${r.number}@${r.head_oid}`;
-    if (!stored.has(key)) stored.set(key, { repo: r.repo, number: r.number, head: r.head_oid, row: null });
-  }
-  type Change = { repo: string; number: number; head: string; was: StoredFacts | null; to: DiffFacts };
-  const changes: Change[] = [];
-  let computed = 0, pending = 0;
-  for (const h of stored.values()) {
-    const f = diffFactsOfCache(h.repo, h.number, h.head);
-    if (f) { computed++; changes.push({ ...h, was: h.row, to: f }); continue; }
-    if (!h.row || h.row.pending === 1 || h.row.lines === null) continue;
-    pending++;
-    changes.push({ ...h, was: h.row, to: { reasons: parseReasons(h.row.reasons), lines: h.row.lines, pending: true, lastRead: h.row.last_read } });
-  }
-  const size = Math.max(1, opts.batch ?? DIFF_FACTS_BATCH);
-  for (let i = 0; i < changes.length; i += size) {
-    await setDiffFactsIf(db, changes.slice(i, i + size).map((c) => ({ key: { ref: `${c.repo}#${c.number}`, head: c.head }, was: c.was, to: rowOf(c.repo, c.number, c.head, c.to) })));
-  }
-  await writeSetting(db, DIFF_FACTS_KEY, rules);
-  return { computed, pending };
-}
-
-const parseReasons = (s: string | null): string[] => {
-  try { const v = JSON.parse(s ?? "[]") as unknown; return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []; } catch { return []; }
-};
-
-/** The base branch a cached diff was computed against; null when unknown. */
-/** The diff cached for this head, or null when none is; never fetched. */
-export function cachedDiffText(repo: string, number: number, head: string): string | null {
-  try { return readFileSync(join(diffCacheDir(), repo, `${number}-${head}.diff`), "utf8"); } catch { return null; }
-}
-
-export function cachedDiffBase(repo: string, number: number, head: string): string | null {
-  const f = join(diffCacheDir(), repo, `${number}-${head}.diff.base`);
-  try { return existsSync(f) ? readFileSync(f, "utf8") : null; } catch { return null; }
-}
+/** Diff characters above which a PR is held as too large to review. */
+export const MAX_DIFF_CHARS = 120_000;
 
 /**
  * One file's section of a unified diff. `path` is the new name and `oldPath` the old one (equal unless renamed or copied);
  * "?" when the header cannot be read. `head`: the header lines before the first hunk; `body`: the hunk lines.
  */
-/** Diff characters above which a PR is held as too large to review. */
-export const MAX_DIFF_CHARS = 120_000;
-
 export type FileDiff = { path: string; oldPath: string; text: string; lines: number; head: string[]; body: string[] };
 
 const C_ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
 
 /** A name as git writes it: plain, or C-quoted ("...") with octal bytes of UTF-8. null when the quoting is malformed. */
-export function gitName(s: string): string | null {
+function gitName(s: string): string | null {
   if (!s.startsWith('"')) return s;
   if (s.length < 2 || !s.endsWith('"')) return null;
   const bytes: number[] = [];
@@ -507,10 +181,10 @@ const TEST_PATH = [
 ];
 const LOCKFILE = /(^|\/)(Cargo\.lock|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|uv\.lock|poetry\.lock|go\.sum)$/;
 
-export const isTestPath = (p: string): boolean => TEST_PATH.some((r) => r.test(p));
+const isTestPath = (p: string): boolean => TEST_PATH.some((r) => r.test(p));
 export const isLockfile = (p: string): boolean => LOCKFILE.test(p);
 
-export type CodeDiff = {
+type CodeDiff = {
   /** Code files only, in diff order. */
   files: string[];
   /** The code part of the diff. */
@@ -549,9 +223,6 @@ export function codeDiff(text: string, keepTests: boolean | number = false): Cod
   return out;
 }
 
-/** The diff between two heads of one PR, or a failure. Not cached: it is read once per new head. */
-export type DeltaFetcher = (repo: string, base: string, head: string) => Promise<DiffResult>;
-
 /** Runs gh with the read identity of the owner the arguments name, or of `owner` when given. */
 export async function gh(args: string[], owner?: string): Promise<{ code: number | null; out: string; err: string }> {
   let env: Awaited<ReturnType<typeof readEnvFor>>;
@@ -566,17 +237,6 @@ export async function gh(args: string[], owner?: string): Promise<{ code: number
     p.on("close", (code) => resolve({ code, out: Buffer.concat(out).toString("utf8"), err }));
   });
 }
-
-/** GitHub's compare of base...head; fails unless head is ahead of base (so base is an ancestor). */
-export const ghDelta: DeltaFetcher = async (repo, base, head) => {
-  const path = `repos/${slugOf(repo)}/compare/${base}...${head}`;
-  const status = await gh(["api", path, "--jq", ".status"]);
-  if (status.code !== 0) return { ok: false, tooLarge: false, error: status.err.trim().slice(0, 300) };
-  if (status.out.trim() !== "ahead") return { ok: false, tooLarge: false, error: `compare status ${status.out.trim()}` };
-  const diff = await gh(["api", "-H", "Accept: application/vnd.github.diff", path]);
-  if (diff.code !== 0) return { ok: false, tooLarge: /too_large|too large|406/i.test(diff.err), error: diff.err.trim().slice(0, 300) };
-  return { ok: true, text: diff.out };
-};
 
 /** What a merged PR landed: the commit read (null when the diff is the PR's own) and its diff restricted to the files of the PR's own diff. */
 export type MergedDiff = { ok: true; sha: string | null; text: string } | { ok: false; tooLarge: boolean; error: string };
@@ -601,13 +261,4 @@ export const ghMerged: MergedFetcher = async (repo, number, opts = {}) => {
   const keep = new Set(splitDiff(own.text).map((f) => f.path));
   const text = splitDiff(c.out).filter((f) => keep.has(f.path)).map((f) => f.text).join("");
   return text ? { ok: true, sha, text } : fallback;
-};
-
-/** Whether `path` exists on `ref` of the repo; null when GitHub could not say (anything but a plain not-found). */
-export type FileChecker = (repo: string, ref: string, path: string) => Promise<boolean | null>;
-
-export const ghFileExists: FileChecker = async (repo, ref, path) => {
-  const r = await gh(["api", `repos/${slugOf(repo)}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`, "--jq", ".type"]);
-  if (r.code === 0) return r.out.trim().length > 0;
-  return /\b404\b|Not Found/i.test(r.err) ? false : null;
 };

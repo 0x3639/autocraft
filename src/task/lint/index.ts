@@ -1,17 +1,12 @@
-// Lint before push: one build task runs rustfmt on the files a model-written Rust patch changes and clippy on the patched
-// tree. The formatter's changes are folded into the patch; clippy diagnostics on lines the patch added or changed go back to the model.
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+// The lint task (design 3.2 step 4): one build task runs rustfmt on the `.rs` files a change touches and clippy on the
+// changed tree. A formatter diff, a clippy diagnostic on a line the change added, and a step the change made fail are
+// findings that go back to the model; only a task that could not run its steps is the lint layer's failure.
+import { readFileSync } from "node:fs";
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { absolute } from "../../build/artifacts.ts";
-import { createTask, warmKeyOf, type Warm } from "../../build/tasks.ts";
-import { loadArtifactFiles, loadTasks } from "../../data/build/index.ts";
+import { loadArtifactFiles, loadLogTails, loadTasks } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
-import { formattingOnly } from "../test-guard.ts";
-import type { Git } from "../../github/git.ts";
 import { rustPlan } from "../../worker/rust.ts";
-import { ghCrates, type CratesFetcher } from "../../github/crates.ts";
-import { classifyTests, testFindings, testsFeatureCrates, testsStep, TESTS_ARTIFACT, TESTS_EXIT_ARTIFACT, TESTS_RERUN_ARTIFACT, TESTS_RERUN_EXIT_ARTIFACT, TESTS_STEP } from "./tests.ts";
 import type { Db } from "../../db/index.ts";
 
 export const CLIPPY_ARTIFACT = "clippy.txt";
@@ -29,12 +24,12 @@ export function changedRsFiles(patch: string): string[] {
   return [...new Set(patchLines(patch).keys())].filter((p) => p.endsWith(".rs"));
 }
 
-/** Fetch, rustfmt on the named files (diff artifact), clippy (JSON artifact), and the tests of `crates` when given. null when the patch changes no `.rs` file. */
-export function lintPlan(changedRs: string[], crates?: string[]): TaskStep[] | null {
+/** Fetch, rustfmt on the named files (diff artifact) and clippy (JSON artifact). null when the change touches no `.rs` file. */
+export function lintPlan(changedRs: string[]): TaskStep[] | null {
   const files = [...new Set(changedRs.filter((f) => f.endsWith(".rs")))];
   if (!files.length) return null;
   const [fetch] = rustPlan({ test: false });
-  return [fetch!, ...lintSteps(files), ...(crates?.length ? [testsStep(crates)] : [])];
+  return [fetch!, ...lintSteps(files)];
 }
 
 /** The formatter and clippy steps alone, for a task that fetched and built already (fix issue's round task). */
@@ -46,39 +41,12 @@ export function lintSteps(files: string[]): TaskStep[] {
   ];
 }
 
-export type LintJob = {
-  /** The pipeline step that queues it (fixup, cifix, implement). */
-  step: string; repo: string; number: number | null; head: string;
-  /** The default-branch commit the task takes its CI gate from; null runs it in the stock image. */
-  base: string | null;
-  /** The model's patch, applied to the checkout before the plan runs. Without one the head is linted as it is, and `files` names what to format. */
-  patch?: string;
-  files?: string[];
-  /** Default: the repo's key, role `use`, as the fix-issue rounds do. */
-  warm?: Warm;
-  /** Crates whose tests run after clippy (Tests before push); queueLintFor fills it. */
-  crates?: string[];
-};
-
-/** Queues the lint task for the patch; null when it changes no `.rs` file. */
-export async function queueLint(db: Db, j: LintJob): Promise<number | null> {
-  const plan = lintPlan(j.files ?? changedRsFiles(j.patch ?? ""), j.crates);
-  if (!plan) return null;
-  return await createTask(db, {
-    step: j.step, repo: j.repo, number: j.number, headSha: j.head, baseSha: j.base, requires: { os: "linux", toolchains: ["rust-stable"] },
-    warm: j.warm ?? { key: warmKeyOf(j.repo), role: "use" }, plan, ...(j.patch ? { patch: j.patch } : {}),
-  });
-}
-
-/** queueLint, with the affected crates' tests added when Tests before push is on for the repo. Off: no crate lookup, today's plan. */
-export async function queueLintFor(db: Db, j: LintJob, fetch: CratesFetcher = ghCrates): Promise<number | null> {
-  const crates = await testsFeatureCrates(db, j, fetch);
-  return await queueLint(db, crates ? { ...j, crates } : j);
-}
-
 export type Finding = { level: "warning" | "error"; code: string | null; message: string; file: string; line: number; rendered: string };
-/** `infra-failed` with `infra`: the task ended before any of its steps ran (its pod was lost or never ran), the cluster's failure. */
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" } | { kind: "result"; formatDiff: string | null; findings: Finding[]; /** Why the tests gave no verdict (timeout, flake, environment); never blocks the push. */ testsNote?: string };
+/**
+ * `infra-failed`: the task could not run its steps (gone, cancelled, lost, stopped outside a step, a step killed for time or
+ * memory, no clippy output); `infra` "workspace" when no step ran at all (its pod was lost or never ran).
+ */
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
 
 /** Lines each file's patch adds or changes, by new-side line number. */
 export function patchLines(patch: string): Map<string, Set<number>> {
@@ -159,109 +127,32 @@ export const artifactText = async (db: Db, taskId: number, name: string): Promis
   return path ? readFileSync(path, "utf8") : null;
 };
 
-/** The lint task's state, and once it is done the formatter diff (git format) and the findings on the patch's own lines. */
+/** Characters of a failed step's log kept for the model. */
+const STEP_TAIL_BYTES = 4000;
+
+/**
+ * The lint task's state, and once it ended the formatter diff (git format) and the findings on the change's own lines. A step
+ * that exited non-zero (a lockfile the change left stale, a file it broke) is the change's failure: one finding with the step's
+ * log tail, which goes back to the model.
+ */
 export async function readLint(db: Db, taskId: number, o: { /** A diff whose added lines count; default: the task's own patch. */ against?: string } = {}): Promise<LintRead> {
   const t = (await loadTasks(db, [taskId])).get(taskId);
   if (!t) return { kind: "infra-failed", reason: "the lint task is gone" };
   if (t.state === "queued" || t.state === "claimed" || t.state === "running") return { kind: "pending" };
-  // A tests step that timed out fails the task, but everything before it finished: its output is read as an inconclusive test run.
-  const testsTimedOut = t.state === "failed" && t.plan.some((p) => p.name === TESTS_STEP) && t.results.some((r) => r.step === TESTS_STEP && r.timedOut) && t.results.filter((r) => r.step !== TESTS_STEP).every((r) => r.exitCode === 0 && !r.timedOut);
-  if (t.state !== "done" && !testsTimedOut) return { kind: "infra-failed", reason: `the lint task ${t.state}${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, ...(t.results.length === 0 && { infra: "workspace" as const }) };
+  if (t.results.length === 0) return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, infra: "workspace" };
+  const killed = t.results.find((r) => r.timedOut || r.oomKilled);
+  if (killed) return { kind: "infra-failed", reason: `the lint task's ${killed.step} step ${killed.timedOut ? "timed out" : "ran out of memory"}` };
+  const failedStep = t.results.find((r) => r.exitCode !== 0);
+  if (failedStep) {
+    const tail = ((await loadLogTails(db, [{ id: taskId, step: failedStep.step }], { maxBytes: STEP_TAIL_BYTES })).get(taskId)?.text ?? "").slice(-STEP_TAIL_BYTES).trim();
+    const message = `the ${failedStep.step} step failed (exit ${failedStep.exitCode ?? "unknown"})`;
+    return { kind: "result", formatDiff: null, findings: [{ level: "error", code: null, message, file: "", line: 0, rendered: trimRendered(`${message} on the changed tree:\n${tail || "(no output)"}`) }] };
+  }
+  if (t.state !== "done") return { kind: "infra-failed", reason: `the lint task ${t.state} outside its steps${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}` };
   const patch = (await loadTasks(db, [taskId], { patch: true })).get(taskId)?.patch ?? "";
   const fmt = await artifactText(db, taskId, FORMAT_ARTIFACT);
   const clippy = await artifactText(db, taskId, CLIPPY_ARTIFACT);
   if (clippy === null) return { kind: "infra-failed", reason: "the lint task returned no clippy output" };
   const findings = [...formatErrorFindings(await artifactText(db, taskId, FORMAT_ERR_ARTIFACT) ?? ""), ...findingsOf(clippy, await artifactText(db, taskId, CLIPPY_ERR_ARTIFACT) ?? "", o.against ?? patch)];
-  let testsNote: string | undefined;
-  if (t.plan.some((p) => p.name === TESTS_STEP)) {
-    const num = async (name: string): Promise<number | null> => { const v = await artifactText(db, taskId, name); const n = v === null ? NaN : Number(v.trim()); return Number.isInteger(n) ? n : null; };
-    const c = classifyTests({ text: await artifactText(db, taskId, TESTS_ARTIFACT), exit: await num(TESTS_EXIT_ARTIFACT), rerunText: await artifactText(db, taskId, TESTS_RERUN_ARTIFACT), rerunExit: await num(TESTS_RERUN_EXIT_ARTIFACT), timedOut: testsTimedOut });
-    if (c.kind === "failed") findings.push(...testFindings(c));
-    else if (c.kind === "inconclusive") testsNote = c.note;
-  }
-  return { kind: "result", formatDiff: fmt && fmt.trim() ? gitFormatDiff(fmt) : null, findings, ...(testsNote ? { testsNote } : {}) };
-}
-
-export type Fold = { ok: true; patch: string } | { ok: false; reason: string };
-
-/**
- * The two sides of a file's diff, hunk bodies only, joined. Every line git could act on outside a hunk is refused: text
- * before the first file header, a header that is not one file, and any section line other than its `---`/`+++` pair
- * (index, mode, rename and binary lines).
- */
-function sides(diff: string): Map<string, { before: string[]; after: string[] }> | string {
-  const out = new Map<string, { before: string[]; after: string[] }>();
-  let cur: { before: string[]; after: string[] } | null = null, path = "", inHunk = false;
-  for (const l of diff.replace(/\n+$/, "").split("\n")) {
-    if (l.startsWith("diff ")) {
-      const f = /^diff --git a\/(\S+) b\/\1$/.exec(l);
-      if (!f) return `the formatter diff has a section header that is not one file: ${l.slice(0, 80)}`;
-      // Every section is checked: a second section for a file would be applied unseen.
-      if (out.has(f[1]!)) return `the formatter diff has two sections for ${f[1]}`;
-      path = f[1]!; cur = { before: [], after: [] }; out.set(path, cur); inHunk = false; continue;
-    }
-    if (!cur) {
-      if (l.trim()) return "the formatter diff has text before its first file header";
-      continue;
-    }
-    if (l.startsWith("@@ ")) { inHunk = true; cur.before.push(""); cur.after.push(""); continue; }
-    if (!inHunk) {
-      if (l !== `--- a/${path}` && l !== `+++ b/${path}`) return `the formatter diff has a line outside a hunk in ${path}: ${l.slice(0, 80)}`;
-      continue;
-    }
-    if (l === "" || l.startsWith("\\")) continue;
-    if (l.startsWith("-")) cur.before.push(l.slice(1));
-    else if (l.startsWith("+")) cur.after.push(l.slice(1));
-    else if (l.startsWith(" ")) { cur.before.push(l.slice(1)); cur.after.push(l.slice(1)); }
-    else return `the formatter diff has a line in a hunk of ${path} that is not a diff line: ${l.slice(0, 80)}`;
-  }
-  return out;
-}
-
-/**
- * The patch followed by the formatter's diff, which `git apply` applies in order to the same files. A first check on
- * the diff text alone: each file's formatter changes must be whitespace-only (by tokens) in its hunks. foldFormat
- * proves it on the files git actually writes.
- */
-export function checkFormat(patch: string, formatDiff: string): Fold {
-  if (!formatDiff.trim()) return { ok: true, patch };
-  const allowed = new Set(changedRsFiles(patch));
-  const secs = sides(formatDiff);
-  if (typeof secs === "string") return { ok: false, reason: secs };
-  for (const [path, s] of secs) {
-    if (!allowed.has(path)) return { ok: false, reason: `the formatter changed ${path}, which the patch does not change` };
-    const why = formattingOnly(path, s.before.join("\n"), s.after.join("\n"));
-    if (why) return { ok: false, reason: why };
-  }
-  return { ok: true, patch: `${patch.replace(/\n*$/, "\n")}${formatDiff.replace(/\n*$/, "\n")}` };
-}
-
-/**
- * The patch with the formatter's changes folded in as ONE diff against `head`. The formatter diff comes from a build
- * worker and is not trusted to say what it does: the tree of the patch alone and the tree of the patch plus the
- * formatter diff are compared, and every file that differs must be one the patch changes, keep its mode, and have the
- * same Rust tokens in both.
- */
-export async function foldFormat(git: Pick<Git, "applyToTree" | "diffText" | "rawChanges" | "file">, head: string, patch: string, formatDiff: string, scratchRoot: string): Promise<Fold> {
-  const both = checkFormat(patch, formatDiff);
-  if (!both.ok || !formatDiff.trim()) return both;
-  mkdirSync(scratchRoot, { recursive: true });
-  const scratch = mkdtempSync(join(scratchRoot, ".fold-"));
-  try {
-    const alone = await git.applyToTree(head, patch, join(scratch, "patch"));
-    if (!alone.ok) return { ok: false, reason: alone.reason };
-    const applied = await git.applyToTree(head, both.patch, join(scratch, "index"));
-    if (!applied.ok) return { ok: false, reason: applied.reason };
-    const allowed = new Set(changedRsFiles(patch));
-    for (const [from, to, status, path] of await git.rawChanges(alone.tree, applied.tree)) {
-      if (!allowed.has(path!)) return { ok: false, reason: `the formatter changed ${path}, which the patch does not change` };
-      if (status !== "M" || from !== to) return { ok: false, reason: `the formatter diff changes more than the content of ${path}` };
-      const before = await git.file(alone.tree, path!), after = await git.file(applied.tree, path!);
-      const why = !before.ok ? before.reason : !after.ok ? after.reason : formattingOnly(path!, before.content, after.content);
-      if (why) return { ok: false, reason: why };
-    }
-    return { ok: true, patch: await git.diffText(head, applied.tree) };
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  return { kind: "result", formatDiff: fmt && fmt.trim() ? gitFormatDiff(fmt) : null, findings };
 }

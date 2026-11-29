@@ -44,6 +44,6 @@ export async function mergeInAllowed(db: Db, repo: string, number: number, head:
  * against the live base (a review's own read), so it stays.
  */
 export async function recordLiveBase(db: Db, repo: string, number: number, head: string, liveBase: string, o: { by?: string; keepDiff?: boolean } = {}): Promise<void> {
-  if (!o.keepDiff) await dropCachedDiff(db, repo, number, head);
+  if (!o.keepDiff) dropCachedDiff(repo, number, head);
   await applyLocal(db, [{ kind: "base", repo, number, baseRef: liveBase, head, keepDiff: o.keepDiff, ...(o.by ? { by: o.by } : {}) }]);
 }
