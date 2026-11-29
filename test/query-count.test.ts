@@ -24,7 +24,7 @@ import { embedDue } from "../src/embed/store.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { queueSlots } from "../src/rank/position.ts";
 import { itemPage } from "../src/dash/api/item-page.ts";
-import { setMainFixApproval } from "../src/mainfix/approval.ts";
+import { setMainFixApproval } from "../src/data/control/index.ts";
 import { live } from "../src/dash/api/live.ts";
 import { home, items } from "../src/dash/api/maintain.ts";
 import { item } from "../src/dash/api/maintain-item.ts";
