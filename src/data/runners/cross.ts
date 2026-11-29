@@ -1,4 +1,4 @@
-// reads: workflow.item_workflows, workflow.item_runners (and through workflow.worksOnPr implement.implementations), mirror.items, access.mcp_tokens, access.access, control.tracked_repos, control.repo_step_approvals
+// reads: item.item_state, mirror.items, access.mcp_tokens, access.access, control.tracked_repos, control.repo_step_approvals
 // The conditions that must hold at the instant of the lease, under the login's lock, so they cannot be loaded beforehand.
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
@@ -6,21 +6,21 @@ import { queryDb } from "../../db/query-db.ts";
 import { ciEq, indexedBy, jsonEach, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
 import { MAINFIX_APPROVAL_STEP } from "../control/index.ts";
-import { endedByMerge, LIVE_STATES, MERGE_WAYS, MERGED_WORK_MS, worksOnPr } from "../workflow/fragments.ts";
+import { TERMINAL_STATES } from "../../item/contract.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, IDLE_FRESH_MS, INTERACTIVE_PROMPTS, TAKEABLE_BOUND_PROMPTS, LIVE_LEASE_MS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
 import type { LiveLease, Tier } from "./types.ts";
 import { expireLeases } from "./calls-expiry.ts";
 import { unlease } from "./calls-unlease.ts";
 
-/** The step of the post-merge review: its calls (the review and the calls it makes, a reference check say) are work of the workflow that merged their PR (endedByMerge), also once it ended. */
+/** The step of the post-merge review: its calls run on merged PRs, so their items never count as gone (itemsGoneExpr). */
 export const POSTMERGE_STEP = "postmerge";
 
 /** The step of Fix red main: its calls name no item and are the work of who approved Fix red main on the call's repo (repo_step_approvals, step `mainfix`), whether or not the repo's automatic work is on. */
 export const MAINFIX_STEP = "main-fix";
 
 /**
- * Some Task Runner of a login the workflow `alias` (an `item_workflows` row) names in `cols` could run the call now: a live runner
+ * Some Task Runner of a login the row `alias` names in `cols` could run the call now: a live runner
  * credential of a maintainer or operator, one of `tierTokens` (the credentials whose reported model serves the call's tier, read by the
  * caller: src/remote/started.ts tierTokens), whose helper reported `ready` within STATUS_FRESH_MS, is active (a lease heartbeat within
  * LIVE_LEASE_MS, or an empty claim within IDLE_FRESH_MS) and has a free slot (its slots, less the fast lane when it has two or more,
@@ -52,13 +52,9 @@ export function readyWithRoomExpr(db: Db, eb: Eb, alias: string, cols: readonly 
 }
 
 /**
- * The started-work condition inside the lease update: the call names at least one item (`remote_call_items`) and every one has a live
- * workflow started or approved by `login`, or is the PR that one works on. A live workflow whose work `login` took onto their Task Runner (`item_runners`,
- * not released) counts too while no Task Runner of its starter or approver could run the call now (readyWithRoomExpr, over `tierTokens`:
- * the credentials that serve the call's tier; none given, none does). With `stepRef` (the
- * call's `step` column), a call of the post-merge review's item may instead be a merged PR whose workflow, started or approved by
- * `login`, ended done through that merge since `now` less MERGED_WORK_MS (src/data/workflow/fragments.ts endedByMerge, which the Task
- * Runner snapshot reads too). With `stepRef` and `repoRef` (the call's `repo` column), a call of the main-fix step (MAINFIX_STEP) that
+ * The started-work condition inside the lease update: the call names at least one item (`remote_call_items`) and every one holds
+ * started work (an item core row with a goal, not merged or closed) started or approved by `login`, or is the implementation PR of an
+ * issue that does. With `stepRef` and `repoRef` (the call's `step` and `repo` columns), a call of the main-fix step (MAINFIX_STEP) that
  * names no item may instead be on a repo whose Fix red main approval `login` gave (StartedCalls.owners in src/remote/started.ts), or one
  * `login` opted in to fix (fixRedMainAllows).
  */
@@ -66,21 +62,10 @@ export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: stri
   const w = schemaEb(eb) as any;
   const one = w.lit(1).as("one");
   const now = o.now ?? Date.now();
-  const by = (x: any, alias: string) => x.or([ciEq(db, `${alias}.started_by`, x.val(login)), ciEq(db, `${alias}.approved_by`, x.val(login))]);
-  const took = (x: any, alias: string) => x.and([
-    x.exists(schemaEb(x).selectFrom("main.item_runners as tr").select(one).where("tr.workflow_id", "=", ref<number>(`${alias}.id`)).where("tr.login", "=", login.toLowerCase()).where("tr.released_at", "is", null)),
-    x.not(readyWithRoomExpr(db, x, alias, ["started_by", "approved_by"], now, o.tierTokens ?? [])),
-  ]);
-  const since = new Date(now - MERGED_WORK_MS).toISOString();
-  const owns = (e: any, item: string) => {
-    const live = e.exists(schemaEb(e).selectFrom("main.item_workflows as ow").select(one)
-      .where("ow.state", "in", LIVE_STATES).where("ow.repo", "=", ref<string>(`${item}.repo`)).where((x: any) => x.or([by(x, "ow"), took(x, "ow")]))
-      .where((x: any) => x.or([x("ow.number", "=", ref<number>(`${item}.number`)), worksOnPr(x, "ow", `${item}.number`)])));
-    if (o.stepRef === undefined) return live;
-    const merged = MERGE_WAYS.map((via) => e.exists(schemaEb(e).selectFrom("main.item_workflows as mw").select(one)
-      .where((x: any) => by(x, "mw")).where((x: any) => endedByMerge(x, "mw", `${item}.repo`, `${item}.number`, since, via))));
-    return e.or([live, e.and([e(o.stepRef, "=", POSTMERGE_STEP), e.or(merged)])]);
-  };
+  const owns = (e: any, item: string) => e.exists(schemaEb(e).selectFrom("main.item_state as os").select(one)
+    .where("os.repo", "=", ref<string>(`${item}.repo`)).where("os.goal", "is not", null).where("os.state", "not in", [...TERMINAL_STATES])
+    .where((x: any) => x.or([ciEq(db, "os.started_by", x.val(login)), ciEq(db, "os.approved_by", x.val(login))]))
+    .where((x: any) => x.or([x("os.number", "=", ref<number>(`${item}.number`)), x.and([x("os.kind", "=", "issue"), x("os.pr_number", "=", ref<number>(`${item}.number`))])])));
   const items = () => schemaEb(w).selectFrom("main.remote_call_items as ci").select(one).where("ci.call_id", "=", ref<number>(callIdRef));
   const itemsOwned = w.and([w.exists(items()), w.not(w.exists(items().where((e: any) => e.not(owns(e, "ci")))))]);
   if (o.stepRef === undefined || o.repoRef === undefined) return itemsOwned;
@@ -113,32 +98,17 @@ export function fixRedMainAllows(db: Db, eb: Eb, login: string, o: { stepRef: st
 }
 
 /**
- * A call bound to another person (`for_login`) for an item workflow's work (TAKEABLE_BOUND_PROMPTS) that `login` may lease: a follow-up
- * on the session `login`'s Task Runner holds (`sticky_login`), or a first call (no parent) whose items (at least one) each have a live workflow, or are the
- * PR one works on, whose work `login` took onto their Task Runner (`item_runners`, not released), while no Task Runner of `for_login`
- * could run the call now (readyWithRoomExpr, over `tierTokens`, leaving out the credential whose model declined the call). The Task Runner snapshot's side is StartedCalls.boundTakers in
- * src/remote/started.ts.
+ * A call bound to another person (`for_login`) for an item's work (TAKEABLE_BOUND_PROMPTS) that `login` may lease: a follow-up on the
+ * session `login`'s Task Runner holds (`sticky_login`). A first call goes to a person who took the work onto their Task Runner, which
+ * the item core does not record, so none does. The Task Runner snapshot's side is StartedCalls.boundTakers in src/remote/started.ts.
  */
-export function boundTakeAllows(db: Db, eb: Eb, login: string, o: { now: number; tierTokens: readonly number[] }): Expression<SqlBool> {
+export function boundTakeAllows(db: Db, eb: Eb, login: string): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
-  const one = w.lit(1).as("one");
-  const took = (e: any, item: string) => e.exists(schemaEb(e).selectFrom("main.item_workflows as tw").select(one)
-    .where("tw.state", "in", LIVE_STATES).where("tw.repo", "=", ref<string>(`${item}.repo`))
-    .where((x: any) => x.or([x("tw.number", "=", ref<number>(`${item}.number`)), worksOnPr(x, "tw", `${item}.number`)]))
-    .where((x: any) => x.exists(schemaEb(x).selectFrom("main.item_runners as tr").select(one).where("tr.workflow_id", "=", ref<number>("tw.id")).where("tr.login", "=", login.toLowerCase()).where("tr.released_at", "is", null))));
-  const items = () => schemaEb(w).selectFrom("main.remote_call_items as bi").where("bi.call_id", "=", ref<number>("remote_calls.id"));
   return w.and([
     w("remote_calls.for_login", "is not", null),
     w.or(TAKEABLE_BOUND_PROMPTS.map((p) => w("remote_calls.prompt_id", "like", `${p}%`))),
-    w.or([
-      w.and([w("remote_calls.parent_id", "is not", null), ciEq(db, "remote_calls.sticky_login", w.val(login))]),
-      w.and([
-        w("remote_calls.parent_id", "is", null),
-        w.exists(items().select(one)),
-        w.not(w.exists(items().select(one).where((x: any) => x.not(took(x, "bi"))))),
-        w.not(readyWithRoomExpr(db, w, "remote_calls", ["for_login"], o.now, o.tierTokens, "remote_calls.refused_token")),
-      ]),
-    ]),
+    w("remote_calls.parent_id", "is not", null),
+    ciEq(db, "remote_calls.sticky_login", w.val(login)),
   ]);
 }
 

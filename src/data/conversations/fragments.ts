@@ -7,6 +7,3 @@ export const queuedRepos = (db: Db) => queryDb(db).k.selectFrom("main.conversati
 
 /** Ids of running cards, for `control.countCardWrites`. */
 export const runningCardIds = (db: Db) => queryDb(db).k.selectFrom("main.conversation_cards as rc").select("rc.id").where("rc.state", "=", "running");
-
-/** Ids of held follow-ups still to settle (`held` or `filing`), to key the `loadDueHeld` wave. */
-export const openHeld = (db: Db) => queryDb(db).k.selectFrom("main.held_followups as hf").select("hf.id").where("hf.state", "in", ["held", "filing"]);

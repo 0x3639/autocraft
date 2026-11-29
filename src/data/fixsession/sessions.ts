@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemNotMirrored, openItem } from "../mirror/fragments.ts";
-import { endedByPerson } from "../workflow/fragments.ts";
+import { parkedExpr } from "../control/started.ts";
 import type {
   EndedFixSession, FixSession, FixSessionEnd, FixSessionKind, FixSessionPatch, FixTurn, FixTurnStep, FixTurnOutcome, FixTurnPurpose, FixTurnSettle, NewFixSession, NewFixTurn,
 } from "./types.ts";
@@ -95,13 +95,13 @@ const queuedTurn = (eb: kx.AnyEb, id: string, since: string) =>
 
 /**
  * What a step reads before it continues or starts an item's session: the live session, whether it has a turn queued after
- * `queuedSince`, and whether a person ended the item's workflow (stopped, closed or backlog; security sessions never are). 2 statements.
+ * `queuedSince`, and whether a person ended the item (held or in the backlog, src/data/control/started.ts parkedExpr; security sessions never are). 2 statements.
  */
 export async function loadFixSessionGate(db: Db, kind: FixSessionKind, repo: string, number: number, queuedSince: string): Promise<{ live: FixSession | null; queuedTurn: boolean; stopped: boolean }> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.fix_sessions as fs").selectAll("fs").select((eb) => queuedTurn(eb, "fs.id", queuedSince).as("queued_turn"))
     .where("fs.kind", "=", kind).where("fs.repo", "=", repo).where("fs.number", "=", number).where("fs.state", "=", "live"));
-  const stopped = kind === "pr" && Number((await q.get(q.k.selectNoFrom((eb) => eb.case().when(endedByPerson(eb, eb.val(repo), eb.val(number))).then(1).else(0).end().as("stopped"))))?.stopped) === 1;
+  const stopped = kind === "pr" && Number((await q.get(q.k.selectNoFrom((eb) => eb.case().when(parkedExpr(eb, eb.val(repo), eb.val(number))).then(1).else(0).end().as("stopped"))))?.stopped) === 1;
   return { live: r ? sessionOf(r) : null, queuedTurn: !!r && Number((r as Raw).queued_turn) === 1, stopped };
 }
 
@@ -158,14 +158,14 @@ export async function endFixSessions(db: Db, ids: readonly number[], reason: Fix
 
 /**
  * Live sessions with what the sweep reads of each: `closed` when the PR is in the mirror and not open, `stopped` when a person ended
- * its workflow (stopped, closed or backlog; for an implementation PR also its issue's), `queuedTurn` when a turn queued after
+ * the item (held or in the backlog: parkedExpr), `queuedTurn` when a turn queued after
  * `queuedSince` may still run. Security sessions read neither closed nor stopped. 1 statement.
  */
 export async function loadLiveFixSessions(db: Db, queuedSince: string): Promise<{ session: FixSession; closed: boolean; stopped: boolean; queuedTurn: boolean }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.fix_sessions as fs").selectAll("fs").select((eb) => [
     eb.case().when("fs.kind", "<>", "pr").then(0).when(itemNotMirrored(eb, "fs.repo", "fs.number")).then(0).when(openItem(eb, "fs.repo", "fs.number")).then(0).else(1).end().as("pr_closed"),
-    eb.case().when("fs.kind", "<>", "pr").then(0).when(endedByPerson(eb, "fs.repo", "fs.number")).then(1).else(0).end().as("wf_stopped"),
+    eb.case().when("fs.kind", "<>", "pr").then(0).when(parkedExpr(eb, "fs.repo", "fs.number")).then(1).else(0).end().as("wf_stopped"),
     eb.case().when(queuedTurn(eb, "fs.id", queuedSince)).then(1).else(0).end().as("queued_turn"),
   ]).where("fs.state", "=", "live").orderBy("fs.id"));
   return rows.map((r: Raw) => ({ session: sessionOf(r), closed: Number(r.pr_closed) === 1, stopped: Number(r.wf_stopped) === 1, queuedTurn: Number(r.queued_turn) === 1 }));

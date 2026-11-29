@@ -1,10 +1,9 @@
 // Hashes of an item's text, stored on the item row when sync writes it so the
-// planner compares columns instead of reading and hashing every body each minute.
+// triage selection (src/triage/select.ts) compares columns instead of reading and hashing every body each minute.
 //   embed_hash: hash of the embedded text (src/embed/text.ts); decides re-embedding.
 //   class_hash: the classifier's input hash (scheme, title, body, size); decides re-classifying.
 //     class_scheme names the scheme it was computed under, so a changed scheme rehashes lazily.
 import { createHash } from "node:crypto";
-import { BULK_ROWS, bulkWrites } from "./core/plan-changes.ts";
 import { itemInput, type Item } from "./classify/parse.ts";
 import { LABELS, RULES } from "./classify/rules.ts";
 import { itemText, textHash } from "./embed/text.ts";
@@ -41,17 +40,12 @@ export function hashColumns(r: Fields): { embed_hash: string; class_hash: string
 export const FIELD_COLUMNS = ["repo", "number", "kind", "title", "body", "additions", "deletions", "changed_files", "author_association"] as const;
 export const BATCH = 2000;
 
-// A batch of a backfill takes one full-pass mark instead of a log row per item (src/core/plan-changes.ts).
-const marked = (db: Db) => async (source: "embed-hashes" | "class-hashes", rows: number, write: () => Promise<void>): Promise<void> => {
-  if (rows >= BULK_ROWS) await bulkWrites(db, source, write); else await write();
-};
-
 /** Fills embed_hash where it is missing. Returns the number of rows written. */
 export async function fillEmbedHashes(db: Db): Promise<number> {
-  return await fillItemHashes(db, (r) => ({ embed_hash: embedHash(r.title, r.body), class_hash: null, class_scheme: null }), { scheme: SCHEME_ID, batch: BATCH, around: marked(db) });
+  return await fillItemHashes(db, (r) => ({ embed_hash: embedHash(r.title, r.body), class_hash: null, class_scheme: null }), { scheme: SCHEME_ID, batch: BATCH });
 }
 
 /** Fills class_hash where it is missing or was computed under another scheme. Only open items: the classifier reads no others. */
 export async function fillClassHashes(db: Db): Promise<number> {
-  return await fillItemHashes(db, (r) => ({ embed_hash: null, class_hash: classifyHash(r), class_scheme: SCHEME_ID }), { scheme: SCHEME_ID, batch: BATCH, around: marked(db) });
+  return await fillItemHashes(db, (r) => ({ embed_hash: null, class_hash: classifyHash(r), class_scheme: SCHEME_ID }), { scheme: SCHEME_ID, batch: BATCH });
 }

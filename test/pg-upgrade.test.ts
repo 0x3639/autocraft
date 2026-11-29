@@ -1,5 +1,5 @@
 // A Postgres database an earlier release made and wrote, upgraded as the runner does at its start: the schema migration with the
-// state copy, then the switch to the maintainer workflow. The earlier schema is test/fixtures/pg-upgrade.sql.gz
+// state copy. The earlier schema is test/fixtures/pg-upgrade.sql.gz
 // (scripts/gen-pg-upgrade-fixture.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -9,8 +9,6 @@ import type { Db } from "./helpers/raw-db.ts";
 import { loadPg } from "../src/db/open.ts";
 import { PG_SCHEMA_GENERATION } from "../src/db/pg-generation.ts";
 import { STATE_COPY_DONE } from "../src/db/state-copy.ts";
-import { switchOver } from "../src/db/switch-over.ts";
-import { DEFAULT_PER_DAY } from "../src/runner/autopilot.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
 
 const AT = "2026-11-20T00:00:00.000Z", LATER = "2026-11-20T01:00:00.000Z";
@@ -69,7 +67,7 @@ const snapshot = async (db: Db): Promise<Record<string, string[]>> => {
   return out;
 };
 
-test("a database of an earlier release comes to the current schema and switches once", { skip: needsPg }, async () => {
+test("a database of an earlier release comes to the current schema once", { skip: needsPg }, async () => {
   const t = await testDatabase("", "postgres", { empty: true });
   const fresh = await testDatabase("", "postgres", { empty: true });
   try {
@@ -95,7 +93,6 @@ test("a database of an earlier release comes to the current schema and switches 
     const want = new Set(await catalog(await fresh.open({ app: true })));
     assert.deepEqual([...want].filter((o) => !have.has(o)), [], "everything a new database has");
     assert.deepEqual([...have].filter((o) => o.startsWith("trigger ") && !want.has(o)), [], "no trigger of the earlier release");
-    const r = (await switchOver(db, { perDay: DEFAULT_PER_DAY }))!;
 
     const rows = async (text: string): Promise<Record<string, unknown>[]> => (await db.prepare(text).all()).map((x) => ({ ...x }));
     const one = async (text: string): Promise<unknown> => Object.values((await rows(text))[0] ?? {})[0];
@@ -115,22 +112,9 @@ test("a database of an earlier release comes to the current schema and switches 
     assert.equal(await one("SELECT repo FROM main.merge_batch_prs"), "demo");
     assert.equal(await one("SELECT machine FROM main.remote_helpers"), "box");
     assert.equal(await one("SELECT number FROM main.remote_call_items"), 4);
-    // The switch.
-    assert.deepEqual(r.archived, { answered: 2, withdrawn: 1, actions: 1, withoutItem: 0 });
-    assert.deepEqual(await rows("SELECT DISTINCT workflow FROM main.tracked_repos"), [{ workflow: "new" }]);
-    assert.deepEqual(await rows("SELECT number, kind, entry, weight, state, started_by, approved_by FROM main.item_workflows ORDER BY number"), [
-      { number: 1, kind: "issue", entry: "implement", weight: 8, state: "running", started_by: "dave", approved_by: null },
-      { number: 2, kind: "pr", entry: "merge", weight: 5, state: "running", started_by: "erin", approved_by: "erin" },
-      { number: 4, kind: "pr", entry: "review", weight: 5, state: "running", started_by: "dave", approved_by: null },
-      { number: 5, kind: "issue", entry: "implement", weight: 5, state: "backlog", started_by: "carol", approved_by: null },
-      { number: 6, kind: "pr", entry: "review", weight: 5, state: "running", started_by: "erin", approved_by: "erin" },
-    ]);
-    assert.deepEqual(await rows("SELECT id, state FROM main.preapprovals ORDER BY id"), [{ id: 1, state: "cancelled" }, { id: 2, state: "queued" }, { id: 3, state: "cancelled" }], "the newest active leg goes on");
-
-    // A second start: nothing to migrate, nothing to switch.
+    // A second start: nothing to migrate.
     const after = await snapshot(db);
     const again = await t.open({ app: true });
-    assert.equal(await switchOver(again, { perDay: DEFAULT_PER_DAY }), null);
     assert.deepEqual(await snapshot(again), after);
     assert.deepEqual(new Set(await catalog(again)), have);
   } finally {
