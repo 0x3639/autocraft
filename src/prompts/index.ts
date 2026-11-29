@@ -686,7 +686,7 @@ Reply with ONLY a JSON array with one object: {"ref": "<ref as given>", "refers"
 
 const blockingCriteria = Object.fromEntries(BLOCKING_LABELS.map((l) => [l, BLOCKING_MEANINGS[l as keyof typeof BLOCKING_MEANINGS]]));
 const BLOCKING_EFFECT = "A security or data-loss finding pauses the repository's merges until its follow-up issue is fixed, the pull request is reverted, or a maintainer resumes the merges; a regression or an off-purpose change gets its follow-up issue implemented by AutoCraft and merges go on; a finding of no class is filed as a follow-up issue only.";
-const BLOCKING_UNREAD = "A finding neither reading classes keeps no class: it pauses the repository's merges like a security finding, until its follow-up issue is fixed, the pull request is reverted, or a maintainer who has read it resumes the merges.";
+const BLOCKING_UNREAD = "A finding both readings read and could not class keeps no class: it pauses the repository's merges like a security finding, until its follow-up issue is fixed, the pull request is reverted, or a maintainer who has read it resumes the merges. A finding either reading could not read (Jev unavailable, no Task Runner took the call, a failed call) is filed as a plain follow-up issue and pauses nothing.";
 
 const POSTMERGE_BLOCKING_JEV: JevPrompt = {
   id: "postmerge.blocking.jev",
@@ -730,7 +730,7 @@ Reply with ONLY one JSON object:
 {{ask}}
 </defect>`,
   output: `One JSON object: {"class", "why"}.`,
-  validation: `${CLAUDE_RESULT} The reply must be exactly one JSON object; it is kept only when class is one of ${FINDING_CLASSES.map((c) => `"${c}"`).join(", ")} or null. ${BLOCKING_EFFECT} ${BLOCKING_UNREAD}`,
+  validation: `${CLAUDE_RESULT} The reply must be exactly one JSON object; it is kept only when class is one of ${FINDING_CLASSES.map((c) => `"${c}"`).join(", ")} or null (case, spaces and underscores aside, and the posted words "data loss" and "not what the PR says"). ${BLOCKING_EFFECT} ${BLOCKING_UNREAD}`,
   limits: { perCall: 1, attempts: 1, timeoutSeconds: 120 },
   extra: [{ label: "Run", value: "At the end of a post-merge review's run, for a blocking finding with no class when Jev is unsure or unavailable, on the Task Runner of the person who approved the merge, else any; no tools" }],
 };

@@ -3,6 +3,19 @@
 import { wholeReplyJson } from "../../core/reply-json.ts";
 import { FINDING_CLASSES, type FindingClass } from "../contract.ts";
 
+/** Words a reader may give for a class, after lower-casing and hyphens for spaces and underscores: the post format's words among them. */
+const CLASS_WORDS: Readonly<Record<string, FindingClass | null>> = {
+  ...Object.fromEntries(FINDING_CLASSES.map((c) => [c, c])),
+  "dataloss": "data-loss", "offpurpose": "off-purpose", "not-what-the-pr-says": "off-purpose", "not-what-it-says": "off-purpose",
+  "none": null, "null": null, "non-blocking": null, "not-blocking": null,
+};
+
+/** A class word as a class (null: does not block); undefined for a word that names none. */
+export function findingClassOf(word: string): FindingClass | null | undefined {
+  const w = word.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  return Object.hasOwn(CLASS_WORDS, w) ? CLASS_WORDS[w] : undefined;
+}
+
 /** One finding to class: the merged PR it was found in and the finding as the review wrote it. */
 export type BlockingAsk = { repo: string; number: number; pr_title: string; title: string; body: string; file: string | null };
 /** A class read by Haiku: one of the four or null (does not block), with one sentence why. */
@@ -52,6 +65,7 @@ export function jevBlocking(answers: unknown): FindingClass | null | undefined {
 export function parseBlockingReply(text: string): BlockingRead | undefined {
   const v = wholeReplyJson(text) as { class?: unknown; why?: unknown } | null | undefined;
   if (!v || typeof v !== "object") return undefined;
-  if (v.class !== null && (typeof v.class !== "string" || !(FINDING_CLASSES as readonly string[]).includes(v.class))) return undefined;
-  return { class: v.class as FindingClass | null, why: typeof v.why === "string" ? v.why.replace(/\s+/g, " ").trim().slice(0, WHY_CHARS) : "" };
+  const c = v.class === null ? null : typeof v.class === "string" ? findingClassOf(v.class) : undefined;
+  if (c === undefined) return undefined;
+  return { class: c, why: typeof v.why === "string" ? v.why.replace(/\s+/g, " ").trim().slice(0, WHY_CHARS) : "" };
 }

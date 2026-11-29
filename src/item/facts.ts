@@ -18,7 +18,7 @@ import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } fro
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
-import { mergeBreakerKey } from "./merge-breaker.ts";
+import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
 import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
@@ -755,18 +755,18 @@ const automatic = (row: ItemRow): boolean => {
 /**
  * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switch pause only automatic
  * work, and the outside-surge breaker only automatic work on an outside author's item; the repo's merge breaker and the
- * merge's daily limit pause any merge.
+ * merge's daily limit pause any merge, the breaker not a merge that ends it (`endsBreaker`).
  * A task a person asked for passes the switch and surge pauses of its kind (queuedHold). The global switch's ref is `switch:*`.
  */
-export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; outside: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
+export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipelineOn: boolean; outside: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null; endsBreaker?: boolean }): Partial<Record<TaskKind | "merge", Pause>> {
   const out: Partial<Record<TaskKind | "merge", Pause>> = {};
   const auto = automatic(o.row);
   for (const step of [...TASK_KINDS, "merge"] as const) {
     if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.repoOn) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
     else if (auto && o.outside && o.trips.has(OUTSIDE_SURGE_KEY)) out[step] = { ref: "surge", by: "surge", step };
-    // A post-merge review's security, data-loss or unclassed finding pauses every merge of the repo (src/item/merge-breaker.ts).
-    else if (step === "merge" && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
+    // A post-merge review's security, data-loss or unclassed finding pauses every merge of the repo but those that end the pause (src/item/merge-breaker.ts).
+    else if (step === "merge" && !o.endsBreaker && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
   }
   return out;
@@ -915,6 +915,15 @@ async function outsideItems(db: Db, keys: ItemKey[]): Promise<Set<string>> {
 // ---- loading ------------------------------------------------------------------------------------------------------------------
 
 const keyOf = (k: ItemKey): string => itemId(k);
+/** The issue numbers a PR's mirrored `closing_issues` (a JSON array of numbers in its repo) names. */
+const closingOf = (json: string | null | undefined): number[] => {
+  try {
+    const v: unknown = JSON.parse(json ?? "[]");
+    return Array.isArray(v) ? v.filter((n): n is number => typeof n === "number") : [];
+  } catch {
+    return [];
+  }
+};
 /** The key of ci_run_approvals readings (src/data/merge/read.ts headOf). */
 const headOf = (repo: string, number: number, head: string): string => `${repo}#${number}@${head}`;
 const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduce<string | null>((a, x) => (x && (a === null || x > a) ? x : a), null);
@@ -1077,6 +1086,17 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const mainHeads = new Map<string, Promise<MainHeadSummary[]>>();
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
+  // While a repo's merges are paused, the merges that end the pause (endsMergeBreaker) read their texts and the pause's causes.
+  const pausedRepos = repoNames.filter((r) => trips.has(mergeBreakerKey(r)));
+  const breakerEnds: Map<string, BreakerEnds> = pausedRepos.length ? await mergeBreakerEnds(db, trips.values(), pausedRepos) : new Map();
+  const pausedPrs = prKeys.filter((k) => breakerEnds.has(k.repo));
+  const prTexts = pausedPrs.length ? await loadItems(db, pausedPrs, "text") : new Map<string, never>();
+  const endsBreaker = (k: ItemKey, redMain: boolean): boolean => {
+    const ends = breakerEnds.get(k.repo);
+    if (!ends) return false;
+    const kind = rowOf(k).kind, text = prTexts.get(keyOf(k));
+    return endsMergeBreaker(ends, { number: k.number, kind, closing: closingOf(text?.closing_issues), title: text?.title ?? "", body: text?.body ?? "", redMain });
+  };
   const health = new Map<InfraLayer, Promise<boolean>>();
   const healthy = (l: InfraLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l, db)).get(l)!;
   const deferred = deps.readLater !== undefined && db.inTransaction();
@@ -1104,7 +1124,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const isRedMain = redHeads.has(key);
     const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
     for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain });
-    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit });
+    const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: endsBreaker(k, isRedMain) });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};

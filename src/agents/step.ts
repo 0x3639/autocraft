@@ -103,6 +103,9 @@ export type StepOpts<I, C = void> = Omit<AskOptions, "lint"> & {
   onJevProc?: (p: { code: number | null; stderr: string }) => void;
 };
 
+/** The error of a step whose every reply came back but none parsed: the model read the input and gave no usable answer. */
+export const NO_VALID_ANSWER = "no valid answer";
+
 export type StepResult<I, V> =
   | { ok: true; value: V; values: V[]; rest?: I; usage: Usage; runId: string | undefined; /** The model id that gave the last answer, when the harness reported one (user-local calls); otherwise absent. */ model?: string }
   | { ok: false; error: string; usage: Usage; runId: string | undefined; /** The last attempt's call ended without a reply because it was lost (lostCallError), not for the model's work. */ lost?: true };
@@ -156,7 +159,7 @@ export async function runModelStep<I, V, C = void>(db: Db, step: ClaudeStep<I, V
     let parsed = await (step as { parse: (a: never, i: I, c: ParseCtx, x: C) => Parsed<I, V> | null | Promise<Parsed<I, V> | null> }).parse(reply, todo, ctx, opts.ctx as C);
     if (parsed && "text" in r && r.problems?.length && (step as ClaudeStep<I, V>).lint?.onFail === "retry") parsed = null;
     if (!parsed) {
-      error = "no valid answer";
+      error = NO_VALID_ANSWER;
       fallback ??= (step as { fallback?: (a: never, i: I, c: ParseCtx, x: C) => V | null }).fallback?.(reply, todo, ctx, opts.ctx as C) ?? null;
       continue;
     }
