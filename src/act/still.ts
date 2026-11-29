@@ -1,7 +1,7 @@
 // Whether a person still counts when their earlier press or command is carried out now: their role and write access.
 import { loadActFacts, permKey, standing, type Standing } from "../data/access/index.ts";
 import type { Db } from "../db/index.ts";
-import { settlesLive, type RefreshDeps } from "../preapproval/permissions.ts";
+import { settlesLive, type RefreshDeps } from "../remote/standing.ts";
 
 /**
  * Whether the person may act on every one of `repos` by the act rule: "no" names the first they may not act on, "unknown" the first GitHub

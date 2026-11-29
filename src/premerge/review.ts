@@ -1,14 +1,14 @@
 // Pre-merge review: Opus reads, independently of the first review, the head commit of each PR the merge rule would merge
 // without a person, and lists defects and minor findings. One call per PR head; on a PR a person approved for merge, only at a head
 // some review since the full one read new code at (src/review/carry.ts carriedPremerges stores the others' rows with no call).
-// Reads GitHub (the diff); writes only to the local database. What the findings do to the PR is the merge queue (src/merge/queue.ts)
+// Reads GitHub (the diff); writes only to the local database. What the findings do to the PR is the merge queue (src/core/merge-queue.ts)
 // and the fix-up route.
 import { poolRoom, takersCut } from "../agents/call.ts";
 import { pool } from "../classify/run.ts";
 import { runModelStep } from "../agents/step.ts";
 import { REFUSED_PREFIX } from "../remote/calls.ts";
 import { PREMERGE_OPUS } from "../agents/steps.ts";
-import { buildQueue } from "../merge/queue.ts";
+import { buildQueue } from "../core/merge-queue.ts";
 import { workflowOf } from "../core/decide.ts";
 import { mergePermission } from "../core/authority.ts";
 import { CLI_BY, type By } from "../core/gates.ts";

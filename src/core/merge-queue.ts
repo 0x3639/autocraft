@@ -1,9 +1,9 @@
 // The merge queue as a view of Plans: every PR with a take or take-fix review at its current head commit, with the fields the
 // dashboard and the merge executors show. Nothing here decides: state, path, reasons and notes come from
 // decidePr (src/core/decide.ts); the rest is read from the facts. Reads only local tables; no GitHub calls.
-import { decidePr, mergeEntry, queueEntry } from "../core/decide.ts";
-import { loadPass, loadPrFacts } from "../core/facts.ts";
-import { isQueueState, QUEUE_STATES, type MergePath, type PrFacts, type QueueState } from "../core/plan.ts";
+import { decidePr, mergeEntry, queueEntry } from "./decide.ts";
+import { loadPass, loadPrFacts } from "./facts.ts";
+import { isQueueState, QUEUE_STATES, type MergePath, type PrFacts, type QueueState } from "./plan.ts";
 import { claimsOf, findingsOf, type PremergeFinding } from "../premerge/store.ts";
 import { followUpDefects, stoppingDefects } from "../premerge/types.ts";
 import { loadItems } from "../data/mirror/index.ts";
@@ -17,10 +17,10 @@ export { QUEUE_STATES, type QueueState };
 export {
   RULE_LABELS, RULE_SIZES, RULE_TIERS, UNSURE_REASON, PREMERGE_DEFECT_REASON, PREMERGE_UNSURE_REASON, PREMERGE_FAILED_REASON, VERIFY_OK, verifyOk, VERIFY_UNAVAILABLE, verifyAllows, ciAllows,
   PIPELINE_LOGIN_KEY,
-} from "../core/rules.ts";
-export { NO_CI_SAMPLE, repoHasNoCi } from "./no-ci.ts";
-export { headWasUnsure, ownFixPrs } from "../core/facts.ts";
-export { countStates } from "../core/plan-read.ts";
+} from "./rules.ts";
+export { NO_CI_SAMPLE, repoHasNoCi } from "../merge/no-ci.ts";
+export { headWasUnsure, ownFixPrs } from "./facts.ts";
+export { countStates } from "./plan-read.ts";
 
 export type QueueEntry = {
   repo: string; number: number; title: string; author: string | null; tier: Tier;

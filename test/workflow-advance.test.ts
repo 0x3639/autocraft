@@ -20,7 +20,7 @@ import { createToken } from "../src/dash/mcp/tokens.ts";
 import { SNAPSHOT_CACHE_MS } from "../src/data/runners/snapshot-cache.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import type { Blocker } from "../src/workflow/types.ts";
-import { mergeVerdicts } from "../src/merge/approval.ts";
+import { mergeVerdicts } from "../src/core/merge-approval.ts";
 import { T0, T1, untilQuiet, world, type World } from "./world-db.ts";
 import { currentAttempt, writeStep } from "../src/implement/attempt.ts";
 import { openQuestion } from "../src/implement/questions.ts";

@@ -6,7 +6,8 @@ import { afterEach, describe, test } from "node:test";
 import { setFeature } from "../src/build/features.ts";
 import { failureLocations, repoPath } from "../src/core/failure-locations.ts";
 import { batchSizeOf } from "../src/merge/batch-store.ts";
-import { runBatches, type BatchDeps } from "../src/merge/batch.ts";
+import { type BatchDeps } from "../src/merge/batch.ts";
+import { runBatches } from "../src/core/merge-legacy.ts";
 import { world, type World } from "./world-db.ts";
 import { mapSeq } from "../src/async-seq.ts";
 

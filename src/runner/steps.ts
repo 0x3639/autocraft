@@ -324,8 +324,7 @@ export const STEPS: StepDef[] = [
     ],
     // No repo check: whether a PR may merge is its own (src/core/may.ts), applied by the step to each PR.
     run: async (ctx) => {
-      const { runBatches } = await import("../merge/batch.ts");
-      const { runSingles } = await import("../merge/single.ts");
+      const { runBatches, runSingles } = await import("../core/merge-legacy.ts");
       const repo = String(ctx.params.repo), limit = Number(ctx.params.limit);
       const singly = await runSingles(ctx.db, { repo, limit, onMerged: ctx.handled, by: byOfJob(ctx.job.requestedBy) }, ctx.log);
       const direct = singly?.merged.length ?? 0;

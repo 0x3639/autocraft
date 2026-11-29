@@ -36,7 +36,7 @@ import { rowRetryAt } from "../core/backoff.ts";
 import { CLOSE_KINDS } from "./gone.ts";
 import { readLive, type Live } from "./live.ts";
 import { stillActs } from "./still.ts";
-import type { RefreshDeps } from "../preapproval/permissions.ts";
+import type { RefreshDeps } from "../remote/standing.ts";
 import { closeComment, duplicateComment } from "./templates.ts";
 
 const ACTOR = "act";

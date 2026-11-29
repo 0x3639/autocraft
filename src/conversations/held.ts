@@ -13,7 +13,7 @@ import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { stillActs } from "../act/still.ts";
 import { rowRetryAt } from "../core/backoff.ts";
-import type { RefreshDeps } from "../preapproval/permissions.ts";
+import type { RefreshDeps } from "../remote/standing.ts";
 import { roomFor } from "./queue.ts";
 import { systemBlock } from "./store.ts";
 import type { Db } from "../db/index.ts";

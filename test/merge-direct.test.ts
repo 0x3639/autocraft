@@ -10,7 +10,7 @@ import { BASE_UPDATES_BEFORE_BATCH, BEHIND_REBUILDS, BEHIND_REBUILT, BEHIND_REFU
 import { openBatch, updateBatches } from "../src/data/merge/index.ts";
 import { runFixup } from "../src/fixup/index.ts";
 import { runCarry } from "../src/review/carry-step.ts";
-import { runSingles } from "../src/merge/single.ts";
+import { runSingles } from "../src/core/merge-legacy.ts";
 import type { MergeDeps } from "../src/merge/index.ts";
 import type { LaneDeps } from "../src/github/user-lane.ts";
 import type { Querier } from "../src/mirror.ts";

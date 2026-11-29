@@ -15,7 +15,7 @@ import { runCifix } from "../src/cifix/index.ts";
 import { runFixup, type FixupDeps } from "../src/fixup/index.ts";
 import { selectFixups } from "../src/fixup/select.ts";
 import { setFeature } from "../src/build/features.ts";
-import { runSingles } from "../src/merge/single.ts";
+import { runSingles } from "../src/core/merge-legacy.ts";
 import { premergeCandidates } from "../src/premerge/review.ts";
 import { savePremerge } from "../src/premerge/store.ts";
 import type { LaneDeps } from "../src/github/user-lane.ts";
