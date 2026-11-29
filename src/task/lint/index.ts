@@ -130,10 +130,10 @@ export const artifactText = async (db: Db, taskId: number, name: string): Promis
 };
 
 /** Characters of a failed step's log kept for the model. */
-const STEP_TAIL_BYTES = 4000;
-const FETCH_STEP = rustPlan({ test: false })[0]!.name;
+export const STEP_TAIL_BYTES = 4000;
+export const FETCH_STEP = rustPlan({ test: false })[0]!.name;
 /** Cargo's refusal under `--locked` to rewrite a lock file that no longer matches the manifests. */
-const LOCKED_REFUSAL = /--locked was passed|needs to be updated but --locked|cannot update the lock file/i;
+export const LOCKED_REFUSAL = /--locked was passed|needs to be updated but --locked|cannot update the lock file/i;
 
 /** Whether the patch adds, changes or deletes a `Cargo.toml` or `Cargo.lock`. */
 export function touchesCargoFiles(patch: string): boolean {

@@ -14,7 +14,8 @@ import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/ru
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { rustAttrChange, TEST_PATH } from "./test-guard.ts";
-import { licencesOnPod, lintOnPod } from "./build-check.ts";
+import { buildTestOnPod, licencesOnPod, lintOnPod } from "./build-check.ts";
+import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
 import { guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
@@ -26,7 +27,10 @@ import { openImplementationPr } from "./kinds/implement.ts";
 export type GateDeps = {
   /** AutoCraft's clone of the repository, which holds the base and the session's commit (src/task/workspace.ts commitOf). */
   tree(input: GateInput): Promise<TreeReader>;
-  /** rustfmt and clippy on the change, on a fresh build pod; the gate waits for the build task's end event. */
+  /**
+   * rustfmt and clippy on the change, on a fresh build pod, and in a repo with no CI also the build and test of the changed tree
+   * (design Q5); the gate waits for the build tasks' end events.
+   */
   lint(input: GateInput, db: Db): Promise<GateProblem[]>;
   /** One read-only model call judging the diff against the scope sentence. */
   pushCheck(input: GateInput, db: Db): Promise<GateProblem[]>;
@@ -50,13 +54,17 @@ const cloneOf = async (input: GateInput): Promise<Git> => {
 };
 
 /**
- * The real seam. Lint and the licence lookup are build tasks on a fresh build pod (src/task/build-check.ts), the push check a
+ * The real seam. Lint, the build and test of a repo with no CI, and the licence lookup are build tasks on a fresh build pod (src/task/build-check.ts), the push check a
  * call on the task's Task Runner (src/task/push-check.ts). An implement task's push opens its own PR (`openImplementationPr`);
  * every other push goes to the PR's branch (`pushPrHead`).
  */
 export const gateDeps: GateDeps = {
   tree: cloneOf,
-  lint: async (input, db) => await lintOnPod(db, input, await cloneOf(input)),
+  lint: async (input, db) => {
+    const tree = await cloneOf(input);
+    const [lint, built] = await Promise.all([lintOnPod(db, input, tree), (await repoHasNoCi(db, input.repo)) ? buildTestOnPod(db, input, tree) : []]);
+    return [...lint, ...built];
+  },
   pushCheck: async (input, db) => await pushCheck(input, db),
   push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
   licences: async (input, crates, db) => await licencesOnPod(db, input, crates, await cloneOf(input), licenceAllowed),

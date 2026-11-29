@@ -6,7 +6,7 @@ import type { ItemKey } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
-  "comment", "comment-edit", "status-comment", "reply", "approve-runs", "rerun-failed", "close", "delete-branch",
+  "comment", "comment-edit", "status-comment", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
   "open-issue", "open-red-main-pr", "close-red-main-pr", "ask-author", "notify", "request-merge",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
@@ -26,6 +26,16 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   | { kind: "reply"; via: "github" | "discord" | "agent" | "dashboard"; ref: string | null; body: string }
   | { kind: "approve-runs"; head: string }
   | { kind: "rerun-failed"; head: string; runIds: string[] }
+  /**
+   * CI at the head never reported a check within its bound (design 5.1): cancels the head's workflow runs still queued or in
+   * progress and reruns each once. Its result (`RestartResult`) tells next() whether the head had any run at all.
+   */
+  | { kind: "restart-ci"; head: string }
+  /**
+   * The repo has no CI (design Q5): queues AutoCraft's build and test of the head on a build pod (src/task/build-check.ts
+   * `queueBuildCheck`), whose result the facts read in place of GitHub's checks. Not a GitHub write.
+   */
+  | { kind: "build-check"; head: string }
   | { kind: "close"; reason: "completed" | "not-planned" | "duplicate"; duplicateOf?: ItemKey; comment?: string }
   | { kind: "delete-branch"; branch: string }
   /** A follow-up issue for a non-blocking finding, or a regression found after the merge. */
@@ -43,6 +53,9 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
 );
 
 export type EffectState = "pending" | "done" | "failed";
+
+/** What a `restart-ci` send did: the workflow runs it found at the head, those it cancelled and those it reran. */
+export type RestartResult = { runs: number; cancelled: number[]; rerun: number[] };
 
 /** One outbox row. */
 export type EffectRow = {

@@ -118,7 +118,12 @@ export const refs = {
 };
 
 type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: string; detail: D };
-export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number }>;
+/**
+ * `reportBy`: while no check has reported at the head, when its report bound ends (`ciReportBoundMs`); the CI report timer
+ * (waitsDue) re-plans the item then. `restart`: the head's workflow runs were cancelled and rerun once because none reported.
+ * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5).
+ */
+export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number; reportBy?: string; restart?: true; build?: true }>;
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "not-opted-in" | "manual-only";
 export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy }>;
@@ -128,7 +133,11 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
  * and `reason` the last reading; the registered poll re-reads it.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string }>;
+/**
+ * `what: "ci-silent"`: no check reported at `head` within its bound, after the one restart of its workflow runs or with no run
+ * to restart; health lists it, and a check that reports or a new head ends it.
+ */
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "ci-silent"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line" }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
@@ -173,6 +182,20 @@ export function delayedAfter(wait: Wait): WaitBound {
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
+
+/** The least time CI at a head may take to report a first check before AutoCraft restarts its runs (design 5.1). */
+export const CI_REPORT_MIN_MS = 30 * 60_000;
+
+/** The report bound of CI at a head: twice the repo's median CI time (src/data/item/ci-duration.ts), at least CI_REPORT_MIN_MS. */
+export function ciReportBoundMs(medianMs: number | null | undefined): number {
+  return Math.max(CI_REPORT_MIN_MS, 2 * (medianMs ?? 0));
+}
+
+/** Losses of AutoCraft's build and test at one head before the item waits `infra` on the pod layer, re-tried hourly. */
+export const BUILD_CHECK_LOSSES = 3;
+
+/** The check name AutoCraft's build and test reads as in a repo with no CI. */
+export const BUILD_CHECK_NAME = "AutoCraft build and test";
 
 /** The one recheck interval of an infra wait (design 3.5). */
 export const INFRA_RECHECK_MS = 60 * 60_000;
@@ -381,6 +404,38 @@ export type CiFacts = {
   forkApprovalRefused: { at: string; reason: string } | null;
   /** Commits after the head a person saw touch `.github/` (fork runs are then never approved). */
   touchesWorkflows: boolean;
+  /** When the head was first seen; the report bound of a head with no check counts from it. Absent: no bound applies. */
+  seenAt?: string;
+  /** The repo's median CI time (src/data/item/ci-duration.ts); null without history. */
+  medianMs?: number | null;
+  /**
+   * The `restart-ci` effects sent at this head (design 5.1): how many (the next one's key), and the newest one the outbox did
+   * not skip (an item asking or parked skips it): pending, done with the runs it found and those it reran, or failed for good.
+   * `at`: when it settled, or was added while pending. Null for none.
+   */
+  restart?: { sent: number; last: { state: "pending" | "done" | "failed"; at: string; runs: number | null; rerun: number | null; error: string | null } | null } | null;
+  /**
+   * A repo with no CI, an item with goal merge, and no GitHub check at the head (design Q5): AutoCraft's build and test of the
+   * head, which `state` and the failing check read in place of GitHub's checks. Absent otherwise.
+   */
+  build?: BuildCheck;
+};
+
+/**
+ * AutoCraft's build and test of a head. `none`: nothing runs or ran at the head (next() requests one). `running`: requested,
+ * queued or running. `passed`/`failed`: the build task's end (`taskId`), or the gate's build and test of the push that made the
+ * head. `tries`: the requests at the head (the next request's key); `lost`: those whose task ended without running its steps,
+ * the last at `lostAt` with `error`.
+ */
+export type BuildCheck = {
+  state: "none" | "running" | "passed" | "failed";
+  taskId: number | null;
+  tries: number;
+  lost: number;
+  lostAt: string | null;
+  error: string | null;
+  /** The plan step that failed (`failed`). */
+  step?: string;
 };
 
 /** The reviews that cover the item's code (checks 8–11). */

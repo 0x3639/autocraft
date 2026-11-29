@@ -293,6 +293,13 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       }
       case "request-merge":
         return { ok: true, result: null };
+      // The simulated CI always reports, and no simulated repo lacks CI.
+      case "restart-ci":
+        record({ item: e.item, kind: e.kind, as, head: e.head });
+        return { ok: true, result: { runs: 0, cancelled: [], rerun: [] } };
+      case "build-check":
+        record({ item: e.item, kind: e.kind, as, head: e.head });
+        return { ok: true, result: { task: null } };
     }
   };
 

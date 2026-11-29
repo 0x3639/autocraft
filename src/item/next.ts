@@ -1,8 +1,8 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
-  type Ask, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
+  AUTO_RULE, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
+  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type Question, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
@@ -155,8 +155,12 @@ export function nextPr(f: PrFacts): Next {
     const approve: Effect = { item: f.item, as: runsAs(f.row), key: `approve-runs:${itemId(f.item)}:${head}`, kind: "approve-runs", head };
     return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
   }
-  // 15
-  if (ci.state === "pending" || ci.state === "unreported") return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} is ${ci.state}`);
+  // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5).
+  if (ci.build?.state === "none") return requestBuild(f, ci.build);
+  if (ci.state === "pending" || ci.state === "unreported") {
+    if (ci.total === 0 && !ci.build) return unreported(f);
+    return wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`);
+  }
   // GitHub marks CI red when one job fails, while others still run: it serves no log of a run in progress and refuses to rerun it,
   // so the comparison, a rerun and a CI fix wait until every check at the head ended (the checks' results end the wait).
   if (ci.state === "red" && ci.running > 0) return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} failed in ${ci.failingChecks.join(", ") || "a check"}; ${ci.running} of ${ci.total} checks still run`);
@@ -188,6 +192,7 @@ export function nextPr(f: PrFacts): Next {
       return start(f, "ci-fix", null, {
         failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id),
         ...(ci.fromDefault ? { fromDefault: ci.fromDefault } : {}), ...(f.redMain ? { redMain: true as const } : {}),
+        ...(ci.build?.state === "failed" && ci.build.taskId !== null ? { buildTask: ci.build.taskId } : {}),
       }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
     }
   }
@@ -571,10 +576,58 @@ function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
   return wait(githubHold(f, detail), [], why);
 }
 
-function ciWait(f: PrFacts, reruns?: number): Wait {
+function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "reportBy" | "restart" | "build"> = {}): Wait {
   const ref = refs.head(f.github.head);
-  return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns } };
+  return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns, ...(f.ci.build ? { build: true as const } : {}), ...extra } };
 }
+
+/**
+ * Check 15 while no check reported at the head (design 5.1). The item waits `ci` until the report bound (twice the repo's median
+ * CI time, at least 30 minutes) counted from when the head was seen; at the bound AutoCraft cancels and reruns the head's
+ * workflow runs once (`restart-ci`). With no run to restart, a restart that failed, or still no check by the next bound after
+ * it, the item waits `github` "ci-silent", which health lists. A check that reports, or a new head, ends each of these.
+ */
+function unreported(f: PrFacts): Next {
+  const ci = f.ci, head = f.github.head;
+  const bound = ciReportBoundMs(ci.medianMs);
+  const minutes = Math.round(bound / 60_000);
+  const sent = ci.restart?.last ?? null;
+  // Sent and not settled: the next bound counts from when it settles, so the timer comes back once more after that.
+  if (sent?.state === "pending") return wait(ciWait(f, undefined, { restart: true, reportBy: iso(Date.parse(sent.at) + bound) }), [], `Restarting the workflow runs at ${short(head)}, where no check reported`);
+  if (sent?.state === "failed") return silent(f, `the restart of its workflow runs failed: ${sent.error ?? "no reason given"}`);
+  if (sent?.state === "done" && sent.runs === 0) return silent(f, "the head has no workflow run");
+  if (sent?.state === "done" && sent.rerun === 0) return silent(f, "its workflow runs ended without reporting a check");
+  const from = sent ? sent.at : ci.seenAt;
+  if (!from) return wait(ciWait(f), [], `No check reported at ${short(head)} yet`);
+  const due = Date.parse(from) + bound;
+  if (Date.parse(f.now) < due) {
+    return wait(ciWait(f, undefined, { reportBy: iso(due), ...(sent ? { restart: true as const } : {}) }), [], `No check reported at ${short(head)} yet; the ${minutes}-minute bound ends at ${iso(due).slice(11, 16)}`);
+  }
+  if (sent) return silent(f, `no check reported within ${minutes} minutes after its workflow runs were restarted`);
+  const restart: Effect = { item: f.item, as: null, key: `restart-ci:${itemId(f.item)}:${head}:${(ci.restart?.sent ?? 0) + 1}`, kind: "restart-ci", head };
+  return wait(ciWait(f, undefined, { restart: true, reportBy: iso(Date.parse(f.now) + bound) }), [restart], `No check reported at ${short(head)} within ${minutes} minutes: cancel and rerun its workflow runs once`);
+}
+
+function silent(f: PrFacts, reason: string): Next {
+  const head = f.github.head;
+  return githubWait(f, { what: "ci-silent", head, reason }, `CI never started at ${short(head)}: ${reason}`);
+}
+
+/**
+ * Check 15 in a repo with no CI when nothing builds the head: a request for AutoCraft's build and test of it (design Q5). Past
+ * BUILD_CHECK_LOSSES tasks that could not run, the item waits `infra` on the pod layer, and asks again an hour after the last loss.
+ */
+function requestBuild(f: PrFacts, b: BuildCheck): Next {
+  const head = f.github.head;
+  if (b.lost >= BUILD_CHECK_LOSSES && b.lostAt !== null && Date.parse(f.now) - Date.parse(b.lostAt) < INFRA_RECHECK_MS) {
+    const error = `AutoCraft's build and test of ${short(head)} could not run ${b.lost} times${b.error ? `: ${b.error}` : ""}`;
+    return wait(infraWait(f, "pod", undefined, error), [], error);
+  }
+  const request: Effect = { item: f.item, as: null, key: `build-check:${itemId(f.item)}:${head}:${b.tries + 1}`, kind: "build-check", head };
+  return wait(ciWait(f, undefined, { build: true }), [request], `The repo has no CI: AutoCraft builds and tests ${short(head)}`);
+}
+
+const iso = (ms: number): string => new Date(ms).toISOString();
 
 function infraWait(f: Facts, layer: InfraLayer, taskId: number | undefined, error: string): Wait {
   return { kind: "infra", ref: layer, since: f.infra[layer] ?? since(f, "infra", layer), detail: { layer, taskId, error } };

@@ -3,7 +3,7 @@
 // turns until the session reports an outcome; a pushing try reads the change from the pod, passes it through the gate and
 // sends a refusal back as a follow-up turn, at most twice.
 import type { Db } from "../db/index.ts";
-import type { ItemKey, Part, Question } from "../item/contract.ts";
+import { BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadComments, loadItems, refKey } from "../data/mirror/index.ts";
 import {
@@ -15,6 +15,7 @@ import { queueWorkspaceCall } from "../build/workspace-call.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { readFailure } from "./ci-logs.ts";
+import { buildTestLog } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
@@ -138,7 +139,12 @@ export const inputDeps: InputDeps = {
     if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
     return r.text;
   },
-  async ciLogs(_db, task) {
+  async ciLogs(db, task) {
+    // A repo with no CI: the failure is AutoCraft's build and test, whose log the build task holds.
+    if (task.trigger.buildTask !== undefined) {
+      const log = await buildTestLog(db, task.trigger.buildTask, CI_LOG_CAP);
+      return log ? [{ check: BUILD_CHECK_NAME, text: `==> ${log.step}\n${log.text || "(no output)"}\n` }] : [];
+    }
     const want = task.trigger.failingChecks ?? [];
     const at = task.trigger.ciAt ?? task.headAtStart;
     // A batch commit's failure with no check named (the history no longer holds its tests, or the log named none): every
