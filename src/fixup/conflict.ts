@@ -25,7 +25,7 @@ import { CLAUDE_PROMPTS, untrustedJson } from "../prompts/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { BASE_NAME, type ConflictCandidate } from "./conflict-state.ts";
-import { pushFailure } from "./push-error.ts";
+import { pushFailure, transientError } from "./push-error.ts";
 import { RETRY_STATE } from "../core/rules.ts";
 import type { Git } from "./git.ts";
 import { dropSessions, sessionAsk, storeSessions, type Kept, type SessionLedger } from "../prepush/resume.ts";
@@ -40,7 +40,7 @@ import { longLivedOf, pushable } from "./pushable.ts";
 import { conflictAskText, conflictCommentCount, conflictCommentText, mergeMessage } from "./template.ts";
 import { ownerOf } from "../owners.ts";
 import * as changes from "../data/changes/index.ts";
-import { finishPatch, setOwnDiff, storePatch } from "../data/changes/index.ts";
+import { finishPatch, loadPatchFacts, retriesSpent, retryPatch, setOwnDiff, storePatch } from "../data/changes/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 
@@ -268,10 +268,19 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
   };
   /** A skip that holds at every run for this head: recorded once so the PR is not selected again. */
   const skip = async (why: string) => { x.log(`  ${ref}: skipped: ${why}`); await record(db, x.at(), c, "skipped", why, [], baseSha); };
-  /** A failure of AutoCraft's own or GitHub's: no try; the merge runs again after its backoff, from a fresh read of the PR (retryOf). */
-  const retry = async (raw: string) => {
+  /**
+   * A failure of AutoCraft's own or GitHub's: no try; the merge runs again after its backoff, from a fresh read of the PR (retryOf),
+   * with the stored resolution unless `keep` is false (it no longer fits the merge). Once the retries at the head are spent
+   * (retriesSpent) the failure is a failed try.
+   */
+  const retry = async (raw: string, keep = true) => {
+    const rows = (await loadPatchFacts(db, [{ repo: x.repo, number: c.number }])).get(ref)?.conflicts ?? [];
+    const spent = retriesSpent(rows, c.head, Date.parse(x.at()));
+    if (spent) { await fail("failed", `${raw} (${spent})`); return; }
     const reason = x.scrub(raw);
-    await record(db, x.at(), c, RETRY_STATE, reason, files, baseSha);
+    const at = x.at();
+    await retryPatch(db, { kind: "conflict", repo: c.repo, number: c.number, head: c.head, reason, files, storedId: c.lint?.rowid, keep, attempt: c.attempt, baseSha, at,
+      note: { repo: c.repo, number: c.number, stage: "take", at, actor: "fixup", note: `conflict merge ${RETRY_STATE} at ${short(c.head)}: ${reason}` } });
     x.summary.held.push({ ref, reason: `tried again later: ${reason}` });
     x.log(`  ${ref}: conflict merge tried again later: ${reason}`);
   };
@@ -300,7 +309,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
     const head = await git.fetchPr(ownerOf(x.repo), x.repo, c.number);
     if (head !== c.head) { x.log(`  ${ref}: skipped: fetched head ${short(head)} is not the reviewed ${short(c.head)}`); return; }
     baseSha = c.lint ? c.lint.baseSha : await git.fetchBase(ownerOf(x.repo), x.repo, c.base);
-    if (c.lint && (await git.git(["cat-file", "-e", `${baseSha}^{commit}`])).code !== 0) { await retry("the base commit of the stored resolution is no longer in the cache"); return; }
+    if (c.lint && (await git.git(["cat-file", "-e", `${baseSha}^{commit}`])).code !== 0) { await retry("the base commit of the stored resolution is no longer in the cache", false); return; }
     if ((await git.git(["merge-base", "--is-ancestor", baseSha, head])).code === 0) { await skip(`${c.base} is already in the branch`); return; }
     const who = await x.who();
     const merge = await git.mergeTreeOf(head, baseSha);
@@ -323,7 +332,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       onSession = c.lint.sessionTurn !== null;
       // The stored resolution is rebuilt on the same two parents, then gated on its lint task.
       files = c.lint.files;
-      if (merge.clean || [...merge.conflicted].sort().join("\n") !== [...files].sort().join("\n")) { await retry("the merge no longer conflicts in the files that were resolved"); return; }
+      if (merge.clean || [...merge.conflicted].sort().join("\n") !== [...files].sort().join("\n")) { await retry("the merge no longer conflicts in the files that were resolved", false); return; }
       const scratch = mkdtempSync(join(x.d.root, ".index-"));
       try {
         const stored = JSON.parse(c.lint.resolved) as { path: string; mode: string; content: string }[];
@@ -337,7 +346,8 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       const resolutionDiff = await git.diffText(merge.tree, tree);
       const res = await readLint(db, c.lint.task ?? -1, { against: resolutionDiff });
       if (res.kind === "pending") { x.log(`  ${ref}: the lint task is still running`); return; }
-      if (res.kind === "infra-failed") { await retry(`lint: ${res.reason}`); return; }
+      // The resolution is made again: its lint task cannot be queued again from the stored files alone.
+      if (res.kind === "infra-failed") { await retry(`lint: ${res.reason}`, false); return; }
       const verdict = lintVerdict(res.findings, c.lint.round);
       if (verdict.action === "fail") { await fail("rejected", `${findingsWord(res.findings)} remain after ${c.lint.round} rounds: ${oneLine(verdict.first.message)}`); return; }
       if (verdict.action === "ask") again = { diff: resolutionDiff.slice(0, PREVIOUS_CAP), full: resolutionDiff, findings: verdict.texts };
@@ -507,6 +517,7 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
       const p = pushFailure(x.scrub(push.stderr), "the branch cannot be pushed to");
       if (p.kind === "superseded") await fail("superseded", p.reason);
       else if (p.kind === "retry") await retry(p.reason);
+      else if (p.kind === "failed") await fail("failed", p.reason);
       else await held("push-denied", p.reason);
       return;
     }
@@ -526,7 +537,9 @@ export async function mergeConflict(db: Db, x: ConflictRun, c: ConflictCandidate
   } catch (e) {
     if (isHalt(e)) { halted = true; throw e; }
     if (merged) { x.log(`  ${ref}: after the push: ${x.scrub(oneLine(String((e as Error).message ?? e)))}`); return; }
-    await retry(oneLine(String((e as Error).message ?? e)));
+    const msg = oneLine(String((e as Error).message ?? e));
+    if (transientError(e)) await retry(msg);
+    else await fail("failed", msg);
   } finally {
     try {
       if (onSession && !waited && !halted) {

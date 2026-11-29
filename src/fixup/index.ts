@@ -25,7 +25,7 @@ import { CLI_BY, type By, type Want } from "../core/gates.ts";
 import { guard, guardClaim, guardRepo, liveOf } from "../core/guard.ts";
 import { ghAskComment, ghComment, ghEditComment, pushBranch, type Note, type Writer } from "../github/write.ts";
 import { loadAuditActions } from "../data/control/index.ts";
-import { finishPatch, loadPatchFacts, recordPushing, storePatch } from "../data/changes/index.ts";
+import { finishPatch, loadPatchFacts, recordPushing, retriesSpent, retryPatch, storePatch } from "../data/changes/index.ts";
 import { applyLocal, loadItems, loadPrMirror } from "../data/mirror/index.ts";
 import { loadReviewsAt } from "../data/review/index.ts";
 import { dropUnlistedPatches } from "../prepush/drop.ts";
@@ -66,7 +66,7 @@ import { diffFiles, type DiffFile } from "../fixsession/gates.ts";
 import { fixSessionsOn } from "../fixsession/switch.ts";
 import { inCheckWorkspace, workspacePatch } from "../fixsession/check.ts";
 import { endStepPod } from "../fixsession/park.ts";
-import { pushFailure } from "./push-error.ts";
+import { pushFailure, transientError } from "./push-error.ts";
 import { RETRY_STATE } from "../core/rules.ts";
 import { defaultSessionDeps, sessionFixup, sessionPatch, storedSessionPatch, type FixSessionDeps } from "./session.ts";
 
@@ -213,8 +213,17 @@ class Recorder {
     return await dropUnlistedPatches(this.db, "conflict", repo, new Set(listed));
   }
 
+  /** A failure tried again later (retryPatch): a stored patch stays stored unless `keep` is false. */
+  async retry(c: FixCandidate, reason: string, files: string[], keep: boolean, relint: boolean): Promise<void> {
+    const at = this.at();
+    await retryPatch(this.db, {
+      kind: "fixup", repo: c.repo, number: c.number, head: c.head, reason, files, storedId: c.lint?.rowid, keep, relint, attempt: c.attempt, source: c.source, operatorFix: c.operator?.id ?? null, at,
+      note: { repo: c.repo, number: c.number, stage: "take", at, actor: ACTOR, note: `fix-up ${RETRY_STATE} at ${short(c.head)}: ${reason}` },
+    });
+  }
+
   /** A fixups row and a stages row: `hold` for the two states that need a person, else the PR's `take` stage with a note. */
-  async fixup(c: FixCandidate, state: "pushed" | "failed" | "refused" | "rejected" | "superseded" | typeof RETRY_STATE | "cannot-push" | "too-large" | "asked" | "comment-failed" | "comment-unsent" | "push-denied", reason: string | null, files: string[], toHead: string | null = null): Promise<void> {
+  async fixup(c: FixCandidate, state: "pushed" | "failed" | "refused" | "rejected" | "superseded" | "cannot-push" | "too-large" | "asked" | "comment-failed" | "comment-unsent" | "push-denied", reason: string | null, files: string[], toHead: string | null = null): Promise<void> {
     const at = this.at();
     const hold = state === "cannot-push" || state === "too-large" || state === "push-denied";
     const note = state === "pushed" ? `fix-up pushed at ${short(c.head)}: ${files.join(", ")}${reason ? `; ${reason}` : ""}`
@@ -406,12 +415,17 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
     };
     /**
      * A failure of AutoCraft's own or GitHub's: the review's fix-up records no try and runs again after its backoff, from a fresh read of
-     * the PR (fixup.retry). A person's or the pre-merge review's fix-up, which has no such backoff, counts it as a failed try.
+     * the PR (fixup.retry), its stored patch kept (`relint`: its lint task is queued again first). Once the retries at the head are
+     * spent (retriesSpent) the failure is a failed try. A person's or the pre-merge review's fix-up, which has no such backoff, counts
+     * it as a failed try at once.
      */
-    const retry = async (raw: string) => {
+    const retry = async (raw: string, relint = false) => {
       if (c.source !== undefined) { await fail("failed", raw); return; }
+      const rows = (await loadPatchFacts(db, [{ repo, number: c.number }])).get(`${repo}#${c.number}`)?.fixups.filter((r) => r.source === null) ?? [];
+      const spent = retriesSpent(rows, c.head, Date.parse(at()));
+      if (spent) { await fail("failed", `${raw} (${spent})`); return; }
       const reason = scrubReason(raw, d.root);
-      await rec.fixup(c, RETRY_STATE, reason, files);
+      await rec.retry(c, reason, files, true, relint);
       summary.held.push({ ref, reason: `tried again later: ${reason}` });
       await jobItem(db, repo, c.number, `tried again later: ${reason}`, log);
     };
@@ -492,7 +506,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
         if (res.kind === "pending") { log(`  ${ref}: the lint task is still running`); return; }
         onSession = c.lint.sessionTurn !== null;
         if (res.kind === "infra-failed") {
-          if (c.lint.state === "requeued") { await retry(`lint: ${res.reason}`); return; }
+          if (c.lint.state === "requeued") { await retry(`lint: ${res.reason}`, true); return; }
           const again = await queueLintFor(db, { step: "fixup", repo, number: c.number, head, base: pr.baseRefOid ?? null, patch: c.lint.patch });
           if (again === null) { await retry(`lint: ${res.reason}`); return; }
           await rec.linting(c, c.lint.patch, files, again, "requeued", c.lint.round, c.lint.session, c.lint.changes, c.lint.sessionTurn);
@@ -639,6 +653,7 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
         const p = pushFailure(scrubReason(push.stderr, d.root), HOLD_CANNOT_PUSH);
         if (p.kind === "superseded") await fail("superseded", p.reason);
         else if (p.kind === "retry") await retry(p.reason);
+        else if (p.kind === "failed") await fail("failed", p.reason);
         else await hold("push-denied", p.reason);
         return;
       }
@@ -661,7 +676,9 @@ async function runFixupWith(db: Db, params: FixupParams, log: (line: string) => 
     } catch (e) {
       if (isHalt(e)) { halted = true; throw e; }
       if (pushed) { log(`  ${ref}: after the push: ${scrubReason(oneLine(String((e as Error).message ?? e)), d.root)}`); return; }
-      await retry(oneLine(String((e as Error).message ?? e)));
+      const msg = oneLine(String((e as Error).message ?? e));
+      if (transientError(e)) await retry(msg);
+      else await fail("failed", msg);
     } finally {
       try {
         if (onSession && !waited && !halted) await endStep(c.number);

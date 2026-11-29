@@ -199,10 +199,14 @@ export const CIFIX_UNREAD_DELAYS_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000];
 
 /**
  * A fix-up or conflict merge that failed for a reason of AutoCraft's own or GitHub's (a push GitHub rejected because the branch moved, a
- * transient GitHub error, no model answer, a lost workspace) is recorded as `retry`, which is no try, and runs again after a fresh read
- * of the PR after these delays, then once per the last delay for as long as the head stays the same.
+ * transient GitHub or network error, no model answer, a lost workspace) is recorded as `retry`, which is no try, and runs again after a
+ * fresh read of the PR after these delays. A stored patch stays stored across it, so the next run pushes it without a model call.
  */
-export const PATCH_RETRY_DELAYS_MS = [2 * 60_000, 10 * 60_000, 30 * 60_000, 60 * 60_000];
+export const PATCH_RETRY_DELAYS_MS = [2 * 60_000, 10 * 60_000, 30 * 60_000];
+/** Retries at one head before the next failure there counts as a failed try (with its own message), so the tries reach a person. */
+export const PATCH_RETRY_MAX = PATCH_RETRY_DELAYS_MS.length;
+/** How long after the first retry of a series at one head the next failure counts as a failed try, however few retries it had. */
+export const PATCH_RETRY_SPAN_MS = 2 * 60 * 60_000;
 /** The row state of such a failure. */
 export const RETRY_STATE = "retry";
 

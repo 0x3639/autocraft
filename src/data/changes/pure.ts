@@ -1,5 +1,5 @@
 // Pure functions over loaded patch facts; no handle. Rows arrive ordered by id; each helper applies the order its caller had before.
-import { PATCH_RETRY_DELAYS_MS, RETRY_STATE, PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, repeatAfter, unsentAsk } from "../../core/rules.ts";
+import { PATCH_RETRY_DELAYS_MS, PATCH_RETRY_MAX, PATCH_RETRY_SPAN_MS, RETRY_STATE, PREMERGE_FIX_ROUNDS, CIFIX_ASK_REASON, CIFIX_NO_LOG_REASON, CIFIX_PUSH_STATES, CIFIX_TRY_STATES, CIFIX_UNREAD_DELAYS_MS, CONFLICT_MAX_MERGES_PER_PR_PER_DAY, repeatAfter, unsentAsk } from "../../core/rules.ts";
 import type {
   CifixFacts, CifixRow, ConflictBucket, PatchRetry, ConflictRow, FixupAtHead, FixupRow, LintFactOf, MadeBy, OutcomeRow, PatchFacts, PatchKind, PushEdge, TaskStates, UnsentAsk,
 } from "./types.ts";
@@ -85,7 +85,8 @@ export function conflictBucketOf(rows: readonly ConflictRow[], p: { head: string
     return unsent ? "ask-retry" : "ask";
   };
   if (here.has("skipped") || here.has("push-denied")) return stuck();
-  if (here.has("linting")) return "linting";
+  // A stored resolution whose push or check is tried again waits out the backoff first.
+  if (here.has("linting")) return retryOf(rows, p.head, now) ? "retry" : "linting";
   if (!p.pushable || here.has("cannot-push")) return stuck();
   if (retryOf(rows, p.head, now)) return "retry";
   if (triesIn(rows, p.head) >= MAX_CONFLICT_TRIES) return stuck();
@@ -131,18 +132,37 @@ export function cifixAt(rows: readonly CifixRow[], head: string, now: number, ta
   };
 }
 
-/**
- * The backoff of the `retry` rows at `head` since the head's last row of another state, while it runs: the next run is due after the
- * PATCH_RETRY_DELAYS_MS delay of their number from the newest. Undefined once due, or without such rows.
- */
-export function retryOf(rows: readonly { fromHead: string; state: string; reason: string | null; createdAt: string; id: number }[], head: string, now: number): PatchRetry | undefined {
+type RetryRow = { fromHead: string; state: string; reason: string | null; createdAt: string; id: number };
+/** States a retry series runs through: a stored patch waits in `linting` (or is being pushed) between its retries. */
+const SERIES_STATES = [RETRY_STATE, "linting", "pushing"];
+/** The `retry` rows at `head` since the head's last outcome (a row of another state than SERIES_STATES), oldest first. */
+function retrySeries(rows: readonly RetryRow[], head: string): RetryRow[] {
   const at = byCreated(rows.filter((r) => r.fromHead === head && r.state !== "superseded"));
-  const since = at.findLastIndex((r) => r.state !== RETRY_STATE);
-  const series = at.slice(since + 1);
+  return at.slice(at.findLastIndex((r) => !SERIES_STATES.includes(r.state)) + 1).filter((r) => r.state === RETRY_STATE);
+}
+
+/**
+ * The backoff of the retry series at `head`, while it runs: the next run is due after the PATCH_RETRY_DELAYS_MS delay of its number
+ * from its newest row. Undefined once due, or without such rows.
+ */
+export function retryOf(rows: readonly RetryRow[], head: string, now: number): PatchRetry | undefined {
+  const series = retrySeries(rows, head);
   const last = series.at(-1);
   if (!last) return undefined;
   const due = repeatAfter(Date.parse(last.createdAt), series.length, PATCH_RETRY_DELAYS_MS);
   return due > now ? { at: due, why: last.reason ?? "" } : undefined;
+}
+
+/**
+ * Why the next failure at `head` is a failed try rather than a retry: the series there has PATCH_RETRY_MAX retries, or began
+ * PATCH_RETRY_SPAN_MS ago. Null while a retry is still due.
+ */
+export function retriesSpent(rows: readonly RetryRow[], head: string, now: number): string | null {
+  const series = retrySeries(rows, head);
+  if (!series.length) return null;
+  const since = Date.parse(series[0]!.createdAt);
+  if (series.length < PATCH_RETRY_MAX && now - since < PATCH_RETRY_SPAN_MS) return null;
+  return `tried again ${series.length} time${series.length === 1 ? "" : "s"} at this head since ${new Date(since).toISOString().slice(11, 16)} UTC`;
 }
 
 /** The recorded final states of the review's fix-ups at a head, the unsent-comment backoff and the retry backoff. */
