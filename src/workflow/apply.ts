@@ -26,7 +26,7 @@ import { connectUrl, loadRunnerRoom } from "../core/runner-room.ts";
 import type { Tier } from "../remote/protocol.ts";
 import type { Db } from "../db/index.ts";
 import type { Exec } from "../fixup/git.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ownedBy, slugOf } from "../owners.ts";
 import { claimLevels } from "../remote/level.ts";
 import { actRefusal } from "../github/identity.ts";
 import { dropFixParts, mirrorBehind } from "../preapproval/index.ts";
@@ -99,7 +99,7 @@ function refusalLine(r: access.ActRefusal, login: string | null, repo: string): 
 function trackedRepo(tracked: ReadonlySet<string>, written: string): string | null {
   const [owner, name] = written.includes("/") ? written.split("/", 2) as [string, string] : [null, written];
   if (!tracked.has(name)) return null;
-  return owner === null || owner.toLowerCase() === ownerOf(name).toLowerCase() ? name : null;
+  return owner === null || ownedBy(name, owner) ? name : null;
 }
 
 type ItemNow = { kind: ItemKind; state: string; head: string | null };

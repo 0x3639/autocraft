@@ -18,7 +18,7 @@ import { type Note, withNote } from "./note.ts";
 import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from "./unsent.ts";
 import { advisoryMade, byUs, commentMade, issueMade, nodeCommentMade, reviewMade, reviewReads, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
-import { ownerOf, slugOf, splitSlug } from "../owners.ts";
+import { knownOwner, ownerOf, slugOf, splitSlug } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
@@ -161,10 +161,10 @@ export class WritePacedError extends Error {
  * The key's owner: the owner of the repo the audit target names (`repo#number`, `repo:branch`, or an org name). The
  * box account (`legacy`) has one key for all owners, since GitHub limits a user token per account.
  */
-function paceOwner(identity: string, target: string, owner?: string): string {
+function paceOwner(identity: string, target: string, owner?: string | null): string {
   if (identity === "legacy") return "";
   const name = target.split(/[#:]/)[0]!;
-  return owner ?? (ownerOf(name) || name);
+  return owner ?? knownOwner(name) ?? name;
 }
 
 /**
@@ -203,7 +203,7 @@ export const pacedAt = (e: WritePacedError, now: number = Date.now()): number =>
 export const pacedLine = (e: WritePacedError, now: number = Date.now()): string => budgetLine(pacedAt(e, now));
 
 /** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the writer lock); else how long to wait before the window frees. */
-async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
+async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
   const identity = String(details.identity ?? "");
   const pace = identity.startsWith("user:") ? null : { identity, owner: paceOwner(identity, target, ownerArg), bulk: BULK_ACTIONS.has(action) };
   return await beginWrite(w.db, { at: new Date(now).toISOString(), login: w.login, action, target, details, pace });
@@ -278,7 +278,7 @@ function untrack(id: number): void {
  * throws WritePacedError when the wait would pass the bound. After stopWrites it parks instead, once `beforePark` has undone
  * what the caller began (the rows of a batch it added before this one).
  */
-async function begin(w: Writer, action: string, target: string, details: Details, owner?: string, beforePark?: () => Promise<void>): Promise<number> {
+async function begin(w: Writer, action: string, target: string, details: Details, owner?: string | null, beforePark?: () => Promise<void>): Promise<number> {
   // The caller is past the bookkeeping of its earlier write.
   owed = Math.max(0, owed - 1);
   wake?.();
@@ -873,7 +873,7 @@ export async function createBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o:
       (x) => { const m = x.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/); return m ? { url: m[0], number: Number(m[1]) } : {}; },
       (x) => (x.code === 0 && /https:\/\/github\.com\/\S+\/issues\/\d+/.test(x.stdout) ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
       { key: onceKey(o.repo, title, body), replay: ghReplay, find: async (since, taken) => {
-        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: o.repo, title, body, since, mine: await byUs(w.db), taken });
+        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: o.repo, owner: g.owner, title, body, since, mine: await byUs(w.db), taken });
         if (made) found = since;
         return made;
       } }, g.owner);

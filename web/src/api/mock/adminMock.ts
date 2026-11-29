@@ -197,7 +197,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
   /** The app's owner and owners of tracked repos, which stay allowed. */
   const keptWhy = (login: string): string | null => {
     if (login.toLowerCase() === "glasswing") return "glasswing owns the GitHub App";
-    const r = repos.find((x) => x.tracked && x.owner.toLowerCase() === login.toLowerCase());
+    const r = repos.find((x) => x.tracked && x.owner?.toLowerCase() === login.toLowerCase());
     return r ? `${r.owner} owns the tracked repo ${r.name}` : null;
   };
   const isAllowed = (login: string) => appOwners.some((o) => o.login.toLowerCase() === login.toLowerCase());

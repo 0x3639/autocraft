@@ -141,13 +141,14 @@ See [Agent runs](docs/pipeline.md#agent-runs).
 ### Track repos and sync
 
 ```sh
-autocraft-server repos track <name>        # a new bare name defaults to storytold
+autocraft-server repos home-owner <owner>  # the instance's own organization, for bare names
+autocraft-server repos track <name>        # a known repo, or one of the home owner's
 autocraft-server repos track <owner/name>  # a repository owned by another organization or user
 autocraft-server repos list
 autocraft-server sync                   # first sync of the tracked repos
 ```
 
-Repo names are unique across owners and case-sensitive. With the GitHub App identity, the app must also be installed on `storytold`. See [Tracked repos](docs/operations.md#tracked-repos).
+Repo names are unique across owners and case-sensitive. With the GitHub App identity, the app must also be installed on the home owner. See [Tracked repos](docs/operations.md#tracked-repos).
 
 Newly tracked repositories start with automatic work off. Sync, Embed, and Rank run, and what maintainers start or command runs in full. For recurring sync, install and enable the supplied systemd timer (`deploy/systemd/autocraft-sync.timer`) or use the periodic service in the Docker Compose deployment. Running the initial sync does not schedule future runs. `autocraft-server embed` populates vectors. With the default model and an empty cache, the first embedding operation downloads the approximately 34 MB model plus supporting files.
 

@@ -8,7 +8,7 @@ import { createHmac } from "node:crypto";
 import { installationEvent } from "./allowed-owners.ts";
 import { queueCommand } from "./commands.ts";
 import { ONE_QUERY, Transient, writeItemNode, type Querier } from "../mirror.ts";
-import { ownerOf } from "../owners.ts";
+import { ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
@@ -38,7 +38,7 @@ async function trackedName(db: Db, payload: Obj): Promise<string | null> {
   const owner = full.slice(0, i);
   const name = full.slice(i + 1);
   if (!(await loadTrackedRepos(db, [name])).has(name)) return null;
-  return ownerOf(name).toLowerCase() === owner.toLowerCase() ? name : null;
+  return ownedBy(name, owner) ? name : null;
 }
 
 /**
@@ -164,7 +164,7 @@ export async function permissionsChanged(db: Db, event: string, payload: unknown
   const acts = event === "installation" ? ["created", "new_permissions_accepted", "unsuspend"] : event === "installation_repositories" ? ["added"] : [];
   const owner = p.installation?.account?.login;
   if (!acts.includes(String(p.action)) || typeof owner !== "string" || !owner) return 0;
-  const mine = (repo: string) => ownerOf(repo).toLowerCase() === owner.toLowerCase();
+  const mine = (repo: string) => ownedBy(repo, owner);
   // Pushes refused for changing workflow files are tried again too (src/fixup/push-error.ts).
   await clearHolds(db, "push-denied", WORKFLOWS_REASON, mine);
   return await clearRunDenials(db, mine);

@@ -16,7 +16,7 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadLastEventId, loadNewestEventBy } from "../data/workflow/index.ts";
 import type { Db } from "../db/index.ts";
-import { ownerOf } from "../owners.ts";
+import { ownedBy } from "../owners.ts";
 import type { CommandResult } from "./apply.ts";
 import { listForm, parse } from "./parse.ts";
 import type { ItemRef } from "./types.ts";
@@ -37,7 +37,7 @@ export type SaidInput = { login: string; via: ChatVia; text: string; items: read
 const trackedName = (tracked: ReadonlyMap<string, unknown>, written: string): string | null => {
   const [owner, name] = written.includes("/") ? written.split("/", 2) as [string, string] : [null, written];
   if (!tracked.has(name)) return null;
-  return owner === null || owner.toLowerCase() === ownerOf(name).toLowerCase() ? name : null;
+  return owner === null || ownedBy(name, owner) ? name : null;
 };
 
 /** The items the message may be stored on, each once, by tracked repo name. */

@@ -122,6 +122,8 @@ export async function connectDb(target: string = dbTarget(), opts: ConnectOption
     await db.close();
     throw e;
   }
+  // The owner of each repo and the home owner (src/owners.ts) come from this database, as a SQLite handle's do (connect()).
+  await (await import("../repos.ts")).watchRepoOwners(db).catch((e: Error) => console.error(`repo owners not read: ${e.message}`));
   return db;
 }
 
@@ -145,8 +147,6 @@ export async function openDb(): Promise<Db> {
       const stored = await q.get(q.k.selectFrom("github_app").select("id").where("id", "=", 1).where("keys_enc", "is not", null)).catch(() => undefined);
       if (stored) console.error(`GitHub App keys not read: ${e.message}`);
     });
-    // The owner of each repo another owner than the default one has (src/owners.ts) comes from the repos table.
-    await (await import("../repos.ts")).watchRepoOwners(db).catch((e: Error) => console.error(`repo owners not read: ${e.message}`));
     return { db, close };
   });
   return (await proc).db;

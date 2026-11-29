@@ -26,7 +26,7 @@ import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "../fixup/git.ts";
 import type { Querier } from "../mirror.ts";
 import { LOGIN } from "../access.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ownedBy, ownerOf, slugOf } from "../owners.ts";
 import { appPermission, type AppPermission } from "../remote/permission.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { actRefusal, appSlug, isOwnLogin, ownLogins } from "./identity.ts";
@@ -266,7 +266,7 @@ const isOwnItem = (i: ItemRef, repo: string, number: number): boolean => {
   if (i.number !== number) return false;
   if (i.repo === repo) return true;
   const [owner, name] = i.repo.includes("/") ? i.repo.split("/", 2) as [string, string] : [null, i.repo];
-  return name === repo && (owner === null || owner.toLowerCase() === ownerOf(repo).toLowerCase());
+  return name === repo && (owner === null || ownedBy(repo, owner));
 };
 
 /**

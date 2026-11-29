@@ -1,5 +1,5 @@
 import { isBotCommand, isBotLogin } from "./review/bots.ts";
-import { loadOwners, type OwnerRow } from "./owners.ts";
+import { HOME_OWNER_KEY, loadOwners, type OwnerRow, type OwnerTable } from "./owners.ts";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -29,6 +29,7 @@ import { postmergeHeldSqlite } from "./db/postmerge-held.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { unsureRereviewSqlite } from "./db/unsure-rereview.ts";
+import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { holdsToItemsSqlite } from "./db/holds-to-items.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
@@ -581,7 +582,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 29;
+const MIGRATION_VERSION = 30;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -636,6 +637,7 @@ function backfill(db: DatabaseSync): void {
   switchOffUnapprovedSqlite(db);
   runsRecheckSqlite(db);
   unsureRereviewSqlite(db);
+  ownersExplicitSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);
@@ -985,7 +987,10 @@ function stampOf(db: DatabaseSync): string | null {
   }
 }
 
-const ownerRows = (db: DatabaseSync): OwnerRow[] => db.prepare("SELECT name, owner FROM main.repos").all() as OwnerRow[];
+const ownerRows = (db: DatabaseSync): OwnerTable => ({
+  rows: db.prepare("SELECT name, owner FROM main.repos").all() as OwnerRow[],
+  home: (db.prepare("SELECT value FROM main.settings WHERE key = ?").get(HOME_OWNER_KEY) as { value: string } | undefined)?.value ?? null,
+});
 
 /**
  * Opens the database and brings its schema up to date. `busyTimeoutMs` replaces the 30-second busy timeout once the

@@ -9,7 +9,7 @@ import * as kx from "../../db/kx.ts";
 import { parseSearch } from "../../db/search.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemOfValue, KINDS, STEPS, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
-import { ownerOf } from "../../owners.ts";
+import { ownedBy } from "../../owners.ts";
 import { reviewBots } from "../../review/bots.ts";
 import { hiddenRepos } from "../control/fragments.ts";
 import { heldExpr } from "../intake/fragments.ts";
@@ -214,7 +214,7 @@ function termExpr(db: Db, eb: kx.AnyEb, scope: BrowseScope, t: QueryTerm): Expre
       // A written owner must be the tracked repo's owner; an item of another owner's repo of the same name matches nothing.
       const refs = vs.flatMap((v) => {
         const i = itemOfValue(v);
-        return i && (!i.owner || i.owner.toLowerCase() === ownerOf(i.repo).toLowerCase()) ? [[i.repo, i.number] as const] : [];
+        return i && (!i.owner || ownedBy(i.repo, i.owner)) ? [[i.repo, i.number] as const] : [];
       });
       return kx.refIn(db, "x", refs);
     }

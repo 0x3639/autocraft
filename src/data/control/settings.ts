@@ -61,6 +61,8 @@ export const SETTINGS = {
   pipelineLogin: reg<string | null>("pipeline_login", "text", null, { owner: "github" }, (r) => r ?? null),
   githubIdentity: reg<"app" | "box">("github_identity", "text", "box", { owner: "github" }, (r) => (r === "app" ? "app" : "box")),
   /** The name people type to address the app (no `@`); null when unset or not a valid login. */
+  /** The instance's own org (src/owners.ts homeOwner): set with `repos home-owner`. */
+  homeOwner: reg<string | null>("home_owner", "text", null, { owner: "github", shown: false }, (r) => r ?? null),
   githubMentionName: reg<string | null>("github_mention_name", "text", null, { owner: "github" }, (r) => { const v = r?.trim(); return v && v.length <= 39 && MENTION.test(v) ? v : null; }),
   appSlugs: reg<string[]>("app_slugs", "json", [], { owner: "github" }, (r) => strings(jsonOf(r))),
 

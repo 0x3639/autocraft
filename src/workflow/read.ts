@@ -24,7 +24,7 @@ import { listWorkflows, loadLinks, loadWorkflowHistory, recordEvents } from "../
 import type { Db } from "../db/index.ts";
 import { actRefusal } from "../github/identity.ts";
 import { t } from "../i18n/index.ts";
-import { ownerOf } from "../owners.ts";
+import { homeOwner, knownOwner, ownedBy } from "../owners.ts";
 import { jevRequestOf } from "../prompts/index.ts";
 import { runCommand, type Actor, type CommandInput, type CommandResult } from "./apply.ts";
 import { askedQuestion, CONDITION, GUARD, parse, type ParseOptions } from "./parse.ts";
@@ -111,7 +111,7 @@ const sameRef = (a: ItemRef, b: ItemRef): boolean => a.number === b.number && na
  */
 export function refsIn(text: string, repo?: string): ItemRef[] {
   const out: ItemRef[] = [];
-  const full = (r: ItemRef): string => (r.repo.includes("/") ? lower(r.repo) : `${lower(ownerOf(r.repo))}/${lower(r.repo)}`);
+  const full = (r: ItemRef): string => (r.repo.includes("/") ? lower(r.repo) : `${lower(knownOwner(r.repo) ?? homeOwner() ?? "")}/${lower(r.repo)}`);
   const add = (r: ItemRef): void => { if (!out.some((o) => o.number === r.number && full(o) === full(r))) out.push(r); };
   for (const m of text.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)/gi)) add({ repo: `${m[1]!}/${m[2]!}`, number: Number(m[3]) });
   for (const m of text.matchAll(/(?<![\w./#-])((?:[\w.-]+\/)?[\w.-]+)#(\d+)(?!\d)/g)) add({ repo: m[1]!, number: Number(m[2]) });
@@ -144,7 +144,7 @@ async function mayRead(db: Db, actor: Actor, own: readonly ItemRef[]): Promise<b
   const tracked = await loadTrackedRepos(db);
   for (const i of own) {
     const [owner, name] = i.repo.includes("/") ? i.repo.split("/", 2) as [string, string] : [null, i.repo];
-    if (!tracked.has(name) || (owner !== null && lower(owner) !== lower(ownerOf(name)))) return false;
+    if (!tracked.has(name) || (owner !== null && !ownedBy(name, owner))) return false;
     if (await actRefusal(db, actor, name)) return false;
   }
   return true;

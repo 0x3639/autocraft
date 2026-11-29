@@ -17,7 +17,6 @@ import { envVar } from "../env.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import type { Head } from "../mainci/index.ts";
 import { Transient, type Querier } from "../mirror.ts";
-import { DEFAULT_OWNER } from "../owners.ts";
 import { MIRROR_ALLOWLIST_CONFIGMAP, MIRROR_ALLOWLIST_DATA_KEY, MIRROR_DERIVED_CONFIGMAP, parseAllowlist } from "./caches.ts";
 import type { ConfigMapApi } from "./kube-api.ts";
 
@@ -123,7 +122,7 @@ async function publicRepos(db: Db, client: Querier, repos: string[]): Promise<Se
   const out = new Set<string>();
   if (!repos.length) return out;
   const known = new Map<string, string | null>();
-  for (const r of (await loadRepos(db, { all: true })).values()) known.set(`${r.owner ?? DEFAULT_OWNER}/${r.name}`.toLowerCase(), r.visibility?.toLowerCase() ?? null);
+  for (const r of (await loadRepos(db, { all: true })).values()) known.set(`${r.owner}/${r.name}`.toLowerCase(), r.visibility?.toLowerCase() ?? null);
   const ask: string[] = [];
   for (const r of repos) {
     const v = known.get(r);
@@ -145,10 +144,11 @@ async function publicRepos(db: Db, client: Querier, repos: string[]): Promise<Se
 export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[], log: (line: string) => void = () => {}): Promise<number> {
   if (!heads.length) return 0;
   const [stored, rows] = await db.together(() => Promise.all([loadMirrorSources(db, heads.map((h) => h.repo)), loadRepos(db, { names: heads.map((h) => h.repo), all: true })]));
-  const due = heads.filter((h) => stored.get(h.repo)?.sha !== h.sha);
+  // A repo without a `repos` row has no owner to read its lockfile from.
+  const due = heads.filter((h) => stored.get(h.repo)?.sha !== h.sha && rows.has(h.repo));
   for (let i = 0; i < due.length; i += LOCKS_PER_QUERY) {
     const chunk = due.slice(i, i + LOCKS_PER_QUERY);
-    const answers = await perAlias(client, chunk.map((h) => lockField(rows.get(h.repo)?.owner ?? DEFAULT_OWNER, h.repo, h.sha)));
+    const answers = await perAlias(client, chunk.map((h) => lockField(rows.get(h.repo)!.owner, h.repo, h.sha)));
     const read = chunk.map((h, j) => ({ h, was: stored.get(h.repo), got: lockSources(answers[j]!) }));
     // A source already stored was public when it was first named; only new ones are checked.
     const fresh = [...new Set(read.flatMap(({ was, got }) => ("repos" in got ? got.repos.filter((r) => !was?.repos.includes(r)) : [])))];
@@ -179,9 +179,10 @@ export async function derivedAllowlist(db: Db, listed: Iterable<string>): Promis
   const privateRepos = new Set<string>();
   for (const name of tracked) {
     const row = rows.get(name);
-    const full = `${row?.owner ?? DEFAULT_OWNER}/${name}`.toLowerCase();
+    if (!row) continue;
+    const full = `${row.owner}/${name}`.toLowerCase();
     owners.add(full.split("/")[0]!);
-    if (row?.visibility && row.visibility.toLowerCase() !== "public") privateRepos.add(full);
+    if (row.visibility && row.visibility.toLowerCase() !== "public") privateRepos.add(full);
   }
   for (const r of listed) owners.add(r.split("/")[0]!.toLowerCase());
   const out = new Set<string>();

@@ -24,11 +24,13 @@ Each run stores `sync_points_last_run` (a full run: `sync_full_points_last_run`)
 
 #### Tracked repos
 
-`autocraft-server repos track <name>` tracks a storytold repo; `autocraft-server repos track <owner/name>` tracks one of another owner. The name keeps the casing given, and sync compares names case-sensitively, so use the casing GitHub shows.
+`autocraft-server repos track <owner/name>` tracks a repo; `autocraft-server repos track <name>` tracks a known repo, or else one of the home owner's. The name keeps the casing given, and sync compares names case-sensitively, so use the casing GitHub shows.
 
-- Repo names are unique across owners. Tracking `owner/name` is refused when the name is known under another owner, or when it is new and storytold has a repo of that name. A known bare name means its recorded owner.
+- The home owner is the instance's own organization: sync lists its repos, and a bare repo name or item ref (`craft-libs#12`) names one of its repos. `autocraft-server repos home-owner [<owner>|none]` shows or sets it (audited as `home-owner`); without the setting the `AUTOCRAFT_HOME_OWNER` environment variable is used. A database that already tracked repos keeps storytold, its home owner until then.
+- Every repo has an explicit owner in its `repos` row. A tracked repo without one is never read or written under a guessed owner: sync records it as failing ("owner unknown"), and GitHub writes to it are refused.
+- Repo names are unique across owners. Tracking `owner/name` is refused when the name is known under another owner, or when it is new and the home owner has a repo of that name. A known bare name means its recorded owner.
 - The repo must exist and be readable. With the GitHub App identity, the app's installation must cover it.
-- Sync refreshes the repo list from storytold first, so the GitHub App must be installed on storytold too. An app installed only on the other owner lets tracking succeed and sync fail.
+- Sync refreshes the repo list from the home owner first, so the GitHub App must be installed on the home owner too. An app installed only on the other owner lets tracking succeed and sync fail.
 
 #### Filing-only repos
 

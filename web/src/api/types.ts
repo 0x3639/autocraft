@@ -589,8 +589,8 @@ export interface RepoSwitch {
 
 export interface TrackedRepo {
   name: RepoName;
-  /** GitHub org or user that owns the repo */
-  owner: string;
+  /** GitHub org or user that owns the repo; null for a tracked repo without a repos row, which is not synced until it has one */
+  owner: string | null;
   tracked: boolean;
   openPrs: number | null;
   openIssues: number | null;
