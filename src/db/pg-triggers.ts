@@ -1,19 +1,14 @@
-// The live topics (src/db/live.ts) and the planner's change log (src/db/plan-triggers.ts) on Postgres: one plpgsql function per
-// table and operation (AFTER ROW) evaluates every topic and change-log trigger SQLite has for that table and operation.
+// The live topics (src/db/live.ts) on Postgres: one plpgsql function per table and operation (AFTER ROW) evaluates every
+// topic trigger SQLite has for that table and operation.
 //
-// Counter rows move once per transaction, at commit. A row trigger only records what it touched in transaction-local settings
-// (topics in `ac.topics`, full-pass causes in `ac.causes`) and, on the first touch, inserts one row into `live_flush`. That
-// insert queues a deferred constraint trigger, which runs at commit: it locks the touched change_seq rows in sorted order, then
-// plan_full, then the plan_full_causes rows in sorted order, and bumps each once. Every transaction locks counters in that one
-// order, so two cannot deadlock on them, and the bump commits with the data (a sequence would show before the commit).
-// A topic in NOTIFY_TOPICS also sends a notification on its channel at that flush, for `Db.listen`.
+// Counter rows move once per transaction, at commit. A row trigger only records the topics it touched in the transaction-local
+// setting `ac.topics` and, on the first touch, inserts one row into `live_flush`. That insert queues a deferred constraint
+// trigger, which runs at commit: it locks the touched change_seq rows in sorted order and bumps each once. Every transaction
+// locks counters in that one order, so two cannot deadlock on them, and the bump commits with the data (a sequence would show
+// before the commit). A topic in NOTIFY_TOPICS also sends a notification on its channel at that flush, for `Db.listen`.
 // A rolled-back savepoint undoes its settings, its live_flush row and the queued trigger together.
-//
-// item_changes rows are inserted by the row triggers themselves; the planner consumes them by key (src/data/planner/changes.ts).
-// The bulk marker is the transaction-local setting `ac.bulk` (PG_BULK).
 import { createHash } from "node:crypto";
 import { BOOKKEEPING_COLUMNS, CHANGE_SEQ_TABLE, liveTriggers, NOTIFY_TOPICS, TOPICS } from "./live.ts";
-import { blockerFill, blockerSync, PG_BULK, PLAN_TABLES, planTriggers } from "./plan-triggers.ts";
 import { pgExpr } from "../core/pg-expr.ts";
 import { PIN_SEARCH_PATH, pgSchemaSql, pgSchemaStamp, withMigrationLock, type MigrationOpts, type PgClient } from "./pg-migrate.ts";
 import { translateSqlite } from "./pg-schema.ts";
@@ -37,12 +32,10 @@ import { holdsToItemsPg, HOLDS_TO_ITEMS_VERSION } from "./holds-to-items.ts";
 import { chatBackfillPg, CHAT_BACKFILL_VERSION } from "./chat-backfill.ts";
 import { PG_SCHEMA_GENERATION } from "./pg-generation.ts";
 import { builtAfterCopy, copyStatePg, oneActiveLegPg } from "./state-copy.ts";
+import { PLAN_CHANGE_TABLES } from "./sqlite-backfill.ts";
 
 const OPS = ["INSERT", "UPDATE", "DELETE"] as const;
 type Op = (typeof OPS)[number];
-
-/** Separator of the causes list: source names are code strings, never multi-line. */
-const NL = "E'\\n'";
 
 const PROLOGUE = `-- SQLite's CAST(text AS INTEGER): the leading integer, else 0.
 CREATE OR REPLACE FUNCTION ac_int(t text) RETURNS bigint LANGUAGE sql IMMUTABLE PARALLEL SAFE
@@ -64,40 +57,24 @@ BEGIN
     PERFORM ac_schedule();
   END IF;
 END $$;
-CREATE OR REPLACE FUNCTION ac_mark_full(source text) RETURNS void LANGUAGE plpgsql AS $$
-DECLARE cur text := COALESCE(current_setting('ac.causes', true), '');
-BEGIN
-  IF strpos(cur, ${NL} || source || ${NL}) = 0 THEN
-    PERFORM set_config('ac.causes', CASE WHEN cur = '' THEN ${NL} ELSE cur END || source || ${NL}, true);
-    PERFORM ac_schedule();
-  END IF;
-END $$;
 CREATE OR REPLACE FUNCTION ac_flush() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   topics text[] := ARRAY(SELECT DISTINCT t FROM unnest(string_to_array(COALESCE(current_setting('ac.topics', true), ''), ',')) t WHERE t <> '' ORDER BY t);
-  causes text[] := ARRAY(SELECT DISTINCT c FROM unnest(string_to_array(COALESCE(current_setting('ac.causes', true), ''), ${NL})) c WHERE c <> '' ORDER BY c);
-  gen bigint;
 BEGIN
   IF cardinality(topics) > 0 THEN
     PERFORM 1 FROM change_seq WHERE topic = ANY (topics) ORDER BY topic FOR UPDATE;
     UPDATE change_seq SET seq = seq + 1 WHERE topic = ANY (topics);
 ${NOTIFY_TOPICS.map((t) => `    IF '${t}' = ANY (topics) THEN PERFORM pg_notify('${t}', ''); END IF;`).join("\n")}
   END IF;
-  IF cardinality(causes) > 0 THEN
-    INSERT INTO plan_full (id, seq) VALUES (1, 0) ON CONFLICT (id) DO NOTHING;
-    UPDATE plan_full SET seq = seq + 1 WHERE id = 1 RETURNING seq INTO gen;
-    INSERT INTO plan_full_causes (source, n, last_seq) SELECT c, 1, gen FROM unnest(causes) c ORDER BY c
-      ON CONFLICT (source) DO UPDATE SET n = plan_full_causes.n + 1, last_seq = excluded.last_seq;
-  END IF;
   DELETE FROM live_flush WHERE xid = NEW.xid;
-  PERFORM set_config('ac.topics', '', true), set_config('ac.causes', '', true), set_config('ac.flush', '', true);
+  PERFORM set_config('ac.topics', '', true), set_config('ac.flush', '', true);
   RETURN NULL;
 END $$;`;
 
 const ifThen = (cond: string, body: string, indent: string): string =>
   cond ? `${indent}IF ${cond} THEN\n${indent}  ${body}\n${indent}END IF;` : `${indent}${body}`;
 
-/** The parts of the live topics and the change log, in the order a migration applies them. */
+/** The parts of the live topics, in the order a migration applies them. */
 export interface PgTriggerParts {
   /** Helper functions, the tables the triggers write to and their seed rows: idempotent DDL for Migration.ddl. */
   ddl: string;
@@ -107,45 +84,31 @@ export interface PgTriggerParts {
   triggers: Map<string, { name: string; sql: string }[]>;
   /** Creates the commit-time flush trigger when it is missing (a constraint trigger cannot be replaced). */
   flush: string;
-  /** Rebuilds review_blockers from opus_reviews. */
-  blockers: string[];
 }
 
 /**
- * The tables, functions, triggers and rows of the live topics and the change log, for a database that has the schema of
- * src/schema.pg.sql. Idempotent. With `columns` (pgColumns), an UPDATE counts only when a watched column changed.
+ * The tables, functions, triggers and rows of the live topics, for a database that has the schema of src/schema.pg.sql.
+ * Idempotent. With `columns` (pgColumns), an UPDATE counts only when a watched column changed.
  */
 export function pgTriggerParts(columns?: Map<string, string[]>): PgTriggerParts {
-  // Indexes on schema tables are plain SQL both dialects take; the translator only knows the tables it is given.
-  const ddl = [CHANGE_SEQ_TABLE, ...PLAN_TABLES].map((s) => s.replaceAll("main.", ""));
-  const own = (s: string) => !/^CREATE INDEX/.test(s) || /\bON review_blockers\(/.test(s);
-  const tables = [translateSqlite(ddl.filter(own).join("\n")), ...ddl.filter((s) => !own(s))].join("\n");
-  const groups = new Map<string, { table: string; op: Op; topics: Map<string, string[]>; plan: string[] }>();
+  const tables = translateSqlite(CHANGE_SEQ_TABLE.replaceAll("main.", ""));
+  const groups = new Map<string, { table: string; op: Op; topics: Map<string, string[]> }>();
   const group = (table: string, op: Op) => {
     const key = `${table}|${op}`;
     let g = groups.get(key);
-    if (!g) groups.set(key, (g = { table, op, topics: new Map(), plan: [] }));
+    if (!g) groups.set(key, (g = { table, op, topics: new Map() }));
     return g;
   };
   for (const t of liveTriggers(columns)) {
     const g = group(t.table, t.op);
     g.topics.set(t.topic, [...(g.topics.get(t.topic) ?? []), t.pg ?? (t.cond ? pgExpr(t.cond) : "")]);
   }
-  for (const t of planTriggers("postgres", columns)) {
-    const body = "full" in t ? `PERFORM ac_mark_full('${t.full}');`
-      : `INSERT INTO item_changes (repo, number) SELECT s.repo, s.number FROM (${t.refs}) AS s WHERE s.repo IS NOT NULL AND s.number IS NOT NULL;`;
-    group(t.table, t.op).plan.push(ifThen(t.cond, body, "    "));
-  }
-  const sync = blockerSync("postgres");
-  for (const op of OPS) group("opus_reviews", op);
   const functions: string[] = [];
   const triggers = new Map<string, { name: string; sql: string }[]>();
-  for (const { table, op, topics, plan } of [...groups.values()].sort((a, b) => (`${a.table}|${a.op}` < `${b.table}|${b.op}` ? -1 : 1))) {
+  for (const { table, op, topics } of [...groups.values()].sort((a, b) => (`${a.table}|${a.op}` < `${b.table}|${b.op}` ? -1 : 1))) {
     const o = op[0]!.toLowerCase();
     const lines: string[] = [];
-    if (table === "opus_reviews") lines.push(ifThen(sync[op].cond, sync[op].body, "  "));
     for (const [topic, conds] of topics) lines.push(ifThen(conds.includes("") ? "" : conds.map((c) => `(${c})`).join(" OR "), `PERFORM ac_touch('${topic}');`, "  "));
-    if (plan.length) lines.push(`  IF current_setting('${PG_BULK}', true) IS DISTINCT FROM '1' THEN\n${plan.join("\n")}\n  END IF;`);
     functions.push(`CREATE OR REPLACE FUNCTION ac_trg_${table}_${o}() RETURNS trigger LANGUAGE plpgsql AS $f$
 BEGIN
 ${lines.join("\n")}
@@ -154,10 +117,7 @@ END $f$;`);
     const name = `ac_${table}_${o}`;
     triggers.set(table, [...(triggers.get(table) ?? []), { name, sql: `CREATE OR REPLACE TRIGGER ${name} AFTER ${op} ON ${table} FOR EACH ROW EXECUTE FUNCTION ac_trg_${table}_${o}();` }]);
   }
-  const seeds = [
-    `INSERT INTO change_seq (topic, seq, at) VALUES ${TOPICS.map((t) => `('${t}', 0, NULL)`).join(", ")} ON CONFLICT (topic) DO NOTHING;`,
-    "INSERT INTO plan_full (id, seq) VALUES (1, 0) ON CONFLICT (id) DO NOTHING;",
-  ];
+  const seeds = [`INSERT INTO change_seq (topic, seq, at) VALUES ${TOPICS.map((t) => `('${t}', 0, NULL)`).join(", ")} ON CONFLICT (topic) DO NOTHING;`];
   return {
     ddl: [PROLOGUE, tables, ...seeds].join("\n"),
     functions,
@@ -168,15 +128,13 @@ BEGIN
     CREATE CONSTRAINT TRIGGER ac_flush AFTER INSERT ON live_flush DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ac_flush();
   END IF;
 END $$;`,
-    // SHARE keeps opus_reviews writes (whose triggers maintain review_blockers) out until the rebuild commits.
-    blockers: ["LOCK TABLE opus_reviews IN SHARE MODE;", "DELETE FROM review_blockers;", blockerFill("postgres")],
   };
 }
 
 /** The whole of pgTriggerParts as one text, for the stamp. */
 export function pgTriggerSql(columns?: Map<string, string[]>): string {
   const p = pgTriggerParts(columns);
-  return [p.ddl, ...p.functions, ...[...p.triggers.values()].flat().map((t) => t.sql), p.flush, ...p.blockers].join("\n");
+  return [p.ddl, ...p.functions, ...[...p.triggers.values()].flat().map((t) => t.sql), p.flush].join("\n");
 }
 
 /** Column names of every table, as the SQLite schema has them: no generated search columns, no added rowid. */
@@ -258,7 +216,13 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
       await m.step({ label: `triggers: ${table}`, table, sql: [...(parts.triggers.get(table) ?? []).map((t) => t.sql), ...(old.get(table) ?? [])] });
     }
     await m.step({ label: "flush trigger", table: "live_flush", sql: [parts.flush] });
-    await m.step({ label: "review blockers", table: "opus_reviews", sql: parts.blockers });
+    // The planner's change log that older releases made: the trigger functions nothing calls once their triggers are gone,
+    // the full-pass mark they called, and the log's tables.
+    const made = new Set(parts.functions.map((f) => /FUNCTION (\w+)\(/.exec(f)![1]));
+    const unused = (await rows(`SELECT proname::text AS name FROM pg_proc WHERE pronamespace = current_schema()::regnamespace AND proname LIKE 'ac\\_trg\\_%'`) as { name: string }[])
+      .filter((r) => !made.has(r.name));
+    await m.step({ label: "planner change log: functions", sql: [...unused.map((r) => `DROP FUNCTION IF EXISTS ${r.name}()`), "DROP FUNCTION IF EXISTS ac_mark_full(text)"] });
+    for (const t of PLAN_CHANGE_TABLES) await m.step({ label: `planner change log: ${t}`, table: t, sql: [`DROP TABLE IF EXISTS ${t}`] });
     await m.step({ label: "scoped schema", sql: [`CREATE SCHEMA IF NOT EXISTS ${SCOPED_SCHEMA}`] });
     const views = pgScopeViews((await rows("SELECT current_schema() AS s"))[0]!.s as string);
     for (const v of views) await m.step({ label: `view ${v.view}`, table: v.view, sql: [v.sql], fallback: [`DROP VIEW IF EXISTS ${v.view}`, v.sql.replace("CREATE OR REPLACE VIEW", "CREATE VIEW")] });

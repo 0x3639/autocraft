@@ -15,11 +15,9 @@ import { bindAuthorIds, finishSyncRun, markGateFailures, saveAuthorPermissions, 
 import { markHelperIdle } from "../src/data/runners/index.ts";
 import { addFindings, moveFindings } from "../src/data/security/index.ts";
 import { saveEmbeddings, markJevFailed } from "../src/data/triage/index.ts";
-import { liveTriggers } from "../src/db/live.ts";
 import { runSync } from "../src/mirror.ts";
-import { applyProposals, detectAutopilot, DUE_TOPICS, fingerprintOf, INPUT_TOPICS, LANES, pauseOf, planDue, setEnabled, setLimit } from "../src/runner/autopilot.ts";
+import { applyProposals, detectAutopilot, fingerprintOf, INPUT_TOPICS, LANES, pauseOf, planDue, setEnabled, setLimit } from "../src/runner/autopilot.ts";
 import { Runner } from "../src/runner/runner.ts";
-import { PLAN_INPUTS } from "../src/trigger-sources.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
 import { OPERATOR, world } from "./world-db.ts";
@@ -55,12 +53,6 @@ const wakes = async (db: Db, write: () => Promise<unknown>): Promise<boolean> =>
   await write();
   return await planDue(db);
 };
-
-test("every planner input table feeds a topic that makes the planner due, or says why it needs none", () => {
-  const fed = new Set(liveTriggers().filter((t) => DUE_TOPICS.includes(t.topic)).map((t) => t.table));
-  const unplanned = [...new Set(PLAN_INPUTS.filter((i) => i.class !== "none" && !i.noTopic && !fed.has(i.table)).map((i) => i.table))];
-  assert.deepEqual(unplanned, [], "register a source of the plan-inputs topic, or give the input a noTopic reason");
-});
 
 describe("a write to one planner input alone", async () => {
   const db = await scratch();

@@ -1,10 +1,9 @@
-// Conversations module: the card queue and its writers, held follow-ups, and owner statements.
+// Conversations module: the card queue and owner statements.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { queryDb } from "../../src/db/query-db.ts";
 import {
-  addHeld, addTurns, collectStatements, failCards, loadCards, loadHeld, loadQueue, loadStatementPools, loadStatements, loadStatementViews, loadStatementWork, markCard, markHeld, saveConversations, setStatementVectors,
-  sweepRunningCards,
+  addTurns, collectStatements, loadCards, loadQueue, loadStatementPools, loadStatements, loadStatementViews, loadStatementWork, saveConversations, setStatementVectors,
 } from "../../src/data/conversations/index.ts";
 import { statementSources } from "../../src/data/conversations/statements.ts";
 import { statementsDue } from "../../src/memory/statements.ts";
@@ -25,19 +24,6 @@ both("the queue runs higher rank level first, then the earlier press (none first
   assert.equal(queue.blocked.size, 0);
 });
 
-both("markCard moves a card only from the states given; failCards and the sweep end the rest", async ({ db }) => {
-  await seedCards(db, [card(1, { state: "proposed" }), card(2), card(3, { state: "running", acted_at: "2026-01-01T00:00:00.000Z" }), card(4, { state: "running", acted_at: "2026-03-01T00:00:00.000Z" })]);
-  const ids = [...(await loadCards(db, [1, 2, 3, 4])).keys()];
-  assert.equal(await markCard(db, ids[0]!, ["proposed"], { state: "queued", acted_by: "op", queued_at: AT }), true);
-  assert.equal(await markCard(db, ids[0]!, ["proposed"], { state: "dismissed" }), false);
-  assert.equal(await markCard(db, ids[1]!, ["queued", "proposed"], { text: "edited", edited_by: "op", error: null }), true);
-  assert.equal(await failCards(db, [ids[0]!, ids[1]!, ids[2]!], "no room", AT, "queued"), 2);
-  assert.equal(await sweepRunningCards(db, "2026-02-01T00:00:00.000Z"), 1);
-  const now = await loadCards(db, ids);
-  assert.deepEqual(ids.map((i) => now.get(i)!.state), ["failed", "failed", "failed", "running"]);
-  assert.equal(now.get(ids[1]!)!.text, "edited");
-});
-
 for (const dialect of dialects()) {
   test(`the queue and card loads keep their statement count as cards grow (${dialect})`, async () => {
     await expectFlat(flat(dialect, async (db, n) => {
@@ -45,30 +31,7 @@ for (const dialect of dialects()) {
       return async () => { await loadQueue(db, { all: true }); await loadCards(db, Array.from({ length: n }, (_, i) => i + 1)); };
     }), 2, 40);
   });
-  test(`held follow-up writes keep their statement count as rows grow (${dialect})`, async () => {
-    await expectFlat(flat(dialect, async (db, n) => {
-      const rows = Array.from({ length: n }, (_, i) => ({ card_id: 1, workflow_id: 7, approved_at: AT, repo: `o/r${i % 3}`, number: i + 1, issue_repo: "o/x", title: `t${i}`, body: "b", by: "op", at: AT }));
-      return async () => {
-        const ids = await addHeld(db, rows);
-        await markHeld(db, ids.map((id) => ({ id, from: "held" as const, set: { state: "dropped" as const, reason: "closed", updated_at: AT } })));
-      };
-    }), 2, 40);
-  });
 }
-
-both("markHeld moves only rows still in the state it expects, with a different patch per row", async ({ db }) => {
-  const mk = (n: number) => ({ card_id: 1, workflow_id: 7, approved_at: AT, repo: "o/a", number: 1, issue_repo: "o/x", title: `t${n}`, body: "b", by: "op", at: AT });
-  const [a, b, c] = await addHeld(db, [mk(1), mk(2), mk(3)]);
-  assert.deepEqual(await markHeld(db, [{ id: b!, from: "held", set: { state: "filing", attempts: 1, updated_at: AT } }]), new Set([b]));
-  const moved = await markHeld(db, [
-    { id: a!, from: "held", set: { state: "dropped", reason: "closed", updated_at: AT } },
-    { id: b!, from: "filing", set: { state: "filed", issue_number: 9, url: "https://x/9", reason: null, updated_at: AT } },
-    { id: c!, from: "filing", set: { state: "filed", updated_at: AT } },
-  ]);
-  assert.deepEqual(moved, new Set([a, b]));
-  const rows = (await loadHeld(db, ["o/a#1"])).get("o/a#1")!;
-  assert.deepEqual(rows.map((r) => [r.state, r.issue_number, r.workflow_id]), [["dropped", null, 7], ["filed", 9, 7], ["held", null, 7]]);
-});
 
 both("collectStatements keeps operators' conversation messages once and answers 'due' and embedding work", async ({ db }) => {
   const q = queryDb(db);

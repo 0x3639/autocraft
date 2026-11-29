@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { connectDb } from "./helpers/raw-db.ts";
-import { ActionError, actionsOf, batchAgain, reviewAgain, verifyAgain } from "../src/operator-actions.ts";
+import { actionsOf, batchAgain, verifyAgain } from "../src/operator-actions.ts";
 import { optionalChecks, optionalChecksOf, seenChecks, setOptionalCheck } from "../src/optional-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
 
@@ -18,23 +18,15 @@ async function world() {
   return db;
 }
 
-test("a held review, a failed verification and a stopped fix are released once, for the item's current head", async () => {
+test("a failed verification is released once, for the item's current head", async () => {
   const db = await world();
-  await db.run(db.k.insertInto("opus_reviews").values([
-    { repo: "app", number: 1, head_oid: "h1", at: t, mode: "full", verdict: "hold", reason: "needs work" },
-    { repo: "app", number: 1, head_oid: "old", at: t, mode: "full", verdict: "hold", reason: "older head" },
-  ]));
   await db.run(db.k.insertInto("verifications").values({ repo: "app", number: 1, head_sha: "h1", kind: "k", reason: "r", state: "failed", summary: "red", created_at: t }));
-  assert.deepEqual(await actionsOf(db, "app", 1), { reviewAgain: true, verifyAgain: true, batchAgain: false });
-  assert.deepEqual(await actionsOf(db, "app", 2), { reviewAgain: false, verifyAgain: false, batchAgain: false });
+  assert.deepEqual(await actionsOf(db, "app", 1), { verifyAgain: true, batchAgain: false });
+  assert.deepEqual(await actionsOf(db, "app", 2), { verifyAgain: false, batchAgain: false });
 
-  await reviewAgain(db, "op", "app", 1);
   await verifyAgain(db, "op", "app", 1);
-  const reviews = await db.all(db.k.selectFrom("opus_reviews").select("head_oid"));
-  assert.deepEqual(reviews.map((r) => r.head_oid), ["old"]);
   assert.equal((await db.get(db.k.selectFrom("verifications").select("state").where("repo", "=", "app")))!.state, "stale");
-  assert.deepEqual(await actionsOf(db, "app", 1), { reviewAgain: false, verifyAgain: false, batchAgain: false });
-  await assert.rejects(() => reviewAgain(db, "op", "app", 1), (e) => e instanceof ActionError && e.status === 409);
+  assert.deepEqual(await actionsOf(db, "app", 1), { verifyAgain: false, batchAgain: false });
 });
 
 test("optional checks are kept per repo, only for tracked repos, and listed from recent check results", async () => {

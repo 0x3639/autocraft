@@ -1,9 +1,7 @@
-// Operator releases for items that stop waiting for a person: clear a review hold at the current head,
-// plan Verify again after it failed or errored, try a skipped or failed issue fix again, try the integration batch
+// Operator releases for items that stop waiting for a person: plan Verify again after it failed or errored, try a skipped or failed issue fix again, try the integration batch
 // again after a single-PR batch failed. Each changes
 // only local tables (the pipeline then picks the item up as usual) and is audited; none writes to GitHub.
 import { loadPrMirror } from "./data/mirror/index.ts";
-import { loadReviewVerdicts, dropHoldReviews } from "./data/review/index.ts";
 import { loadFailedBatches, loadVerifications, markVerificationsStale, supersedeFailedBatch, verificationOf } from "./data/merge/index.ts";
 import { addAudit } from "./data/control/index.ts";
 import { headOf } from "./core/rules.ts";
@@ -18,7 +16,7 @@ export class ActionError extends Error {
   }
 }
 
-export type ItemActions = { reviewAgain: boolean; verifyAgain: boolean; batchAgain: boolean };
+export type ItemActions = { verifyAgain: boolean; batchAgain: boolean };
 
 type Item = { kind: string; state: string; head: string | null };
 
@@ -49,18 +47,10 @@ export const stoppedFix = async (_db: Db, _repo: string, _n: number): Promise<{ 
 export async function actionsOf(db: Db, repo: string, n: number): Promise<ItemActions> {
   const refs = [{ repo, number: n }];
   // The current head is known only with the item, so each source is read for every head of the PR: one wave.
-  const [r, reviews, verifications, batches] = await db.together(() => Promise.all([itemOf(db, repo, n), loadReviewVerdicts(db, refs), loadVerifications(db, refs, { tasks: false }), loadFailedBatches(db, refs)]));
-  if (!r || r.state !== "OPEN" || r.kind !== "pr" || !r.head) return { reviewAgain: false, verifyAgain: false, batchAgain: false };
+  const [r, verifications, batches] = await db.together(() => Promise.all([itemOf(db, repo, n), loadVerifications(db, refs, { tasks: false }), loadFailedBatches(db, refs)]));
+  if (!r || r.state !== "OPEN" || r.kind !== "pr" || !r.head) return { verifyAgain: false, batchAgain: false };
   const at = `${repo}#${n}@${r.head}`;
-  return { reviewAgain: reviews.get(at) === "hold", verifyAgain: isFailedVerify(verifications.get(at)), batchAgain: batches.has(at) };
-}
-
-/** Removes the hold review at the PR's current head so the Review stage reviews that head again. */
-export async function reviewAgain(db: Db, by: string, repo: string, n: number): Promise<void> {
-  const it = await openItem(db, repo, n);
-  if (it.kind !== "pr") throw new ActionError(409, `${repo}#${n} is not a pull request`);
-  const gone = it.head ? await dropHoldReviews(db, [{ repo, number: n, head: it.head }], by) : [];
-  if (!gone.length) throw new ActionError(409, `${repo}#${n} has no review hold at its current head`);
+  return { verifyAgain: isFailedVerify(verifications.get(at)), batchAgain: batches.has(at) };
 }
 
 /** Marks the failed or errored verification of the current head stale so Verify plans it again. */
