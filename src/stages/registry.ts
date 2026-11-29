@@ -208,6 +208,7 @@ export function zeroOnlySteps(): string[] {
 export type CoreTimer = { name: string; why: string; everyMs: number | readonly number[]; showsAs: string };
 export const CORE_TIMERS: CoreTimer[] = [
   { name: "Merge queue poll", why: "A merge queue or batch waits on CI or mergeable state, which move outside AutoCraft; the effects job polls them", everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
+  { name: "CI read", why: "The checks of a PR with a goal change on GitHub; the effects job reads them when none are stored at its head, and at most once a period while the mirror's CI state differs from the stored one, the item waits `ci` on its head, or GitHub has not computed its mergeable state", everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
   { name: "Sweep", why: "The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices", everyMs: 10 * 60_000, showsAs: "Health check `core`" },
   { name: "Infra re-check", why: "A task waiting on an unhealthy layer is checked again after each period at the layer's health check", everyMs: INFRA_RECHECK_MS, showsAs: "The item's `infra` wait" },
   { name: "Upstream poll", why: "An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period", everyMs: UPSTREAM_POLL_MS, showsAs: "The item's `github` wait (upstream)" },
