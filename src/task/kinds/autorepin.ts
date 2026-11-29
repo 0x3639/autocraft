@@ -10,27 +10,16 @@ import { loadTrackedRepos } from "../../data/control/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
 import { t } from "../../i18n/index.ts";
-import { ownedBy, ownerOf, slugOf } from "../../owners.ts";
+import { ownerOf, slugOf } from "../../owners.ts";
 import { gh } from "../review/diff.ts";
-import { parseBranch, parsePrRef, type PrRef } from "./repin-manifest.ts";
+import { trackedDep, type PrRef, type RepinTarget } from "./repin-manifest.ts";
+
+export { repinTarget, type RepinTarget } from "./repin-manifest.ts";
 
 /** The preset's fixed instruction (design 7.1); the harness adds the commit it found. */
 export const AUTOREPIN_INSTRUCTION = "Update the pins and rebuild the lockfile in the pod.";
 /** How long a merge may take to reach the `via` branch before the autorepin ends. */
 export const VIA_MAX_MS = 7 * 86_400_000;
-
-/** The pull request an autorepin follows, and the branch it pins through. */
-export type RepinTarget = { ref: PrRef; via: string | null };
-
-/** The command's argument as written (`<pull request> [via <branch>]`, or `off`); null when it is neither. */
-export function repinTarget(text: string | null): RepinTarget | "off" | null {
-  const m = /^\s*(\S+)(?:\s+via\s+(\S+))?\s*$/i.exec(text ?? "");
-  if (!m) return null;
-  if (m[1]!.toLowerCase() === "off") return m[2] === undefined ? "off" : null;
-  const ref = parsePrRef(m[1]!);
-  const via = m[2] === undefined ? null : parseBranch(m[2]);
-  return ref && (m[2] === undefined || via) ? { ref, via } : null;
-}
 
 /** The pin: the commit to set, a wait on the upstream pull request, or why nothing is repinned. */
 export type RepinPin =
@@ -112,11 +101,9 @@ export const repinDeps: RepinDeps = {
   now: () => Date.now(),
 };
 
-/** The tracked repository a command's pull request names (case-insensitive name; the owner, when written, must match). */
+/** The tracked repository a command's pull request names. */
 async function depOf(db: Db, ref: PrRef, deps: RepinDeps): Promise<ItemKey | null> {
-  const name = (await deps.tracked(db)).find((n) => n.toLowerCase() === ref.name.toLowerCase());
-  if (!name || (ref.owner !== null && !ownedBy(name, ref.owner))) return null;
-  return { repo: name, number: ref.number };
+  return trackedDep(await deps.tracked(db), ref);
 }
 
 /**

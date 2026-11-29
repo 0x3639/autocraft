@@ -1,10 +1,14 @@
 // Task kind `do` on the item session with a stubbed runner: an `ask` (read-only form) cannot push, even when its session
 // claims a change; a `do` push goes through the gate, is sent back on a refusal and pushed on the next pass, checked against the
-// maintainer's instructions. The autorepin preset waits for its upstream pull request to reach the `via` branch, then pins to
-// the first branch commit that holds the merge.
+// maintainer's instructions. The autorepin preset waits on its upstream pull request while the mirror has it open and runs once
+// it merges; a merge not yet on the `via` branch gets a reply, and on that branch it pins to the first commit that holds it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadOwners } from "../src/owners.ts";
+import { ensureItemRow } from "../src/data/item/index.ts";
+import { insertTask } from "../src/data/task/index.ts";
+import { loadFacts, type FactsDeps } from "../src/item/facts.ts";
+import { next } from "../src/item/next.ts";
 import type { GateInput, GateResult, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
 import { doKind, prepareDo } from "../src/task/kinds/do.ts";
 import type { RepinDeps } from "../src/task/kinds/autorepin.ts";
@@ -90,6 +94,34 @@ test("an ask cannot push; a do push goes through the gate against the instructio
   await t.close();
 });
 
+test("an autorepin waits on its open upstream pull request and runs once it merges", async () => {
+  loadOwners(() => ({ rows: [{ name: "craft-libs", owner: "acme" }, { name: "demo", owner: "acme" }], home: "acme" }));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const NOW = "2026-01-02T00:00:00.000Z";
+  // The app's schema tracks craft-libs already.
+  await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('demo', 'op', ?, 1)").run(NOW);
+  await db.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('demo', 'acme', 'main')").run();
+  await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Use the new API'), ('craft-libs', 12, 'pr', 'OPEN', ?, 'ann', 'New API')").run(HEAD, "c".repeat(40));
+  await ensureItemRow(db, item, "pr", NOW);
+  await insertTask(db, { item, kind: "do", scope: "push", pushes: true, instruction: "craft-libs#12", trigger: { preset: "autorepin", replyTo: { via: "github" } }, requestedBy: by, headAtStart: HEAD }, NOW);
+  const deps: Partial<FactsDeps> = {
+    freshness: async () => ({ unknown: "no git in this test" }), layerHealthy: async () => true,
+    ownDiffs: async () => ({ ok: false, error: "no git in this test" }), readHead: async () => { throw new Error("no CI logs in this test"); },
+  };
+  const waitOf = async () => {
+    const n = next((await loadFacts(db, item, NOW, deps))!);
+    return n.type === "wait" ? n.wait : null;
+  };
+
+  const open = await waitOf();
+  assert.deepEqual([open?.kind, open?.ref], ["item", "craft-libs#12"], "the item waits on the upstream pull request, which re-checks it when it moves");
+  await db.prepare("UPDATE items SET state = 'MERGED' WHERE repo = 'craft-libs' AND number = 12").run();
+  const merged = await waitOf();
+  assert.ok(merged && merged.kind !== "item", "once it merged nothing holds the task for the upstream: it goes on to a workspace and the runner");
+  await t.close();
+});
+
 test("autorepin waits for the merge to reach its via branch, then pins to the first branch commit that holds it", async () => {
   loadOwners(() => ({ rows: [{ name: "craft-libs", owner: "acme" }, { name: "demo", owner: "acme" }], home: "acme" }));
   const MERGE = "a".repeat(40), ON_NEXT = "b".repeat(40);
@@ -102,7 +134,7 @@ test("autorepin waits for the merge to reach its via branch, then pins to the fi
   };
   const repin = task(4, { instruction: "craft-libs#12 via next", trigger: { preset: "autorepin", replyTo: { via: "github" } } });
   const waiting = await prepareDo(null as never, repin, deps);
-  assert.ok("end" in waiting && waiting.end.end === "outcome" && waiting.end.outcome === "nothing-to-do");
+  assert.ok("end" in waiting && waiting.end.end === "outcome" && waiting.end.outcome === "replied" && /not on next yet/.test(waiting.end.result.reply ?? ""), "the maintainer is told why nothing was repinned");
 
   onNext = true;
   const ready = await prepareDo(null as never, repin, deps);
