@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { editAreas, saveItemAreas } from "../src/data/triage/index.ts";
-import { runBatches, type BatchDeps } from "../src/merge/batch.ts";
+import { type BatchDeps } from "../src/merge/batch.ts";
+import { runBatches } from "../src/core/merge-legacy.ts";
 import { world, type World } from "./world-db.ts";
 
 let current: World | null = null;

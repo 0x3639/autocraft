@@ -17,6 +17,9 @@ import type { Identity } from "../github/identity.ts";
 import type { RefusalCode } from "./codes.ts";
 import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
+import { queryDb } from "../db/query-db.ts";
+import { setting, SETTINGS } from "../data/control/settings.ts";
+import { AUTO_RULE } from "../item/contract.ts";
 
 declare const guarded: unique symbol;
 
@@ -162,7 +165,7 @@ export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
 
 /**
  * Lets a repo-level write through (no item behind it): for automatic work (a `need` of a kind) the repo's switch and, for the pipeline's
- * own writes, the global switch. `members`: the verdicts of the items the write serves: the merge's (src/merge/approval.ts) of the PRs a
+ * own writes, the global switch. `members`: the verdicts of the items the write serves: the merge's (src/core/merge-approval.ts) of the PRs a
  * batch carries, or the implementation's, or whether a person started or approved each item whose status comment it writes, or whose
  * merge a person approved for the follow-up issues of its post-merge review, or the items whose labels need the definitions created. A
  * "merge", "fix-issue", "status", "comment" or "labels" write passes without the repo's switch when every one of them passes, so a batch
@@ -190,4 +193,49 @@ export async function guardClaim(db: Db, ref: Ref, action: Want, by: By): Promis
 export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFiling | Refused> {
   const r = await botRepo(db, repo);
   return r ? ({ scope: "filing", owner: r.owner, repo: r.name, as: "app" } as unknown as GuardedFiling) : { refused: `${repo}: not open for filing from Discord` };
+}
+
+/** The item core's merge queue row of a PR: the head next() queued it at and who approved it (src/item/contract.ts runsAs). */
+async function queuedAt(db: Db, ref: Ref): Promise<{ head: string; as: Identity } | null> {
+  const q = queryDb(db);
+  const row = await q.get(q.k.selectFrom("item_state").select(["merge_head", "approved_by"]).where("repo", "=", ref.repo).where("number", "=", ref.number));
+  if (!row?.merge_head) return null;
+  return { head: row.merge_head, as: row.approved_by && row.approved_by !== AUTO_RULE ? `user:${row.approved_by}` : "app" };
+}
+
+/** A live read that the PR is open at `head`, or why not. */
+async function liveAt(ref: Ref, head: string, live: Live, what = "head"): Promise<Refused | null> {
+  const name = `${ref.repo}#${ref.number}`;
+  let read: LiveRead | null;
+  try {
+    read = await live(ref.repo, ref.number);
+  } catch (e) {
+    return { refused: `${name}: live read failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)}` };
+  }
+  if (!read) return { refused: `${name}: GitHub returned no such PR` };
+  if (read.state !== "OPEN") return { refused: `${name}: no longer open on GitHub (${read.state.toLowerCase()})` };
+  return read.head === head ? null : { refused: `${name}: ${what} moved from ${short(head)} to ${short(read.head)}` };
+}
+
+/**
+ * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the PR is
+ * queued at `head` (item_state.merge_head, which next() sets only while every merge rule holds) and still open there on GitHub. It is
+ * made as the approver, or as the app for the automatic merge rule.
+ */
+export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Live): Promise<Guarded<"merge"> | Refused> {
+  const name = `${ref.repo}#${ref.number}`;
+  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
+  const queued = await queuedAt(db, ref);
+  if (!queued || queued.head !== head) return { refused: `${name}: not in the merge queue at ${short(head)}` };
+  const moved = await liveAt(ref, head, live);
+  return moved ?? make(ref, { kind: "merge" }, head, queued.as);
+}
+
+/** The item core's grant for the merge of a batch PR at its tip: every member passes guardQueuedMerge at its batched head. Made as the app. */
+export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, members: { number: number; head: string }[], live: Live): Promise<Guarded<"merge"> | Refused> {
+  for (const m of members) {
+    const r = await guardQueuedMerge(db, { repo: batch.repo, number: m.number }, m.head, live);
+    if ("refused" in r) return r;
+  }
+  return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "merge" }, batch.head);
 }

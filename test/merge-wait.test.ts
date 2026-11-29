@@ -7,7 +7,7 @@ import { recordSteps, startAttempt } from "../src/data/implement/index.ts";
 import { loadActions } from "../src/data/workflow/index.ts";
 import { planned } from "../src/core/select.ts";
 import { retryWaiting, type LaneDeps } from "../src/github/user-lane.ts";
-import { runMerge } from "../src/merge/index.ts";
+import { runMerge } from "../src/core/merge-legacy.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";

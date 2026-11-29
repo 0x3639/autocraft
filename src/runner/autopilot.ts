@@ -29,7 +29,7 @@ import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteRooms, pipelineWriteWaits } 
 import { embedDue } from "../embed/store.ts";
 import { selectFixups } from "../fixup/select.ts";
 import { onRepos } from "../data/control/index.ts";
-import { ciApproveDue } from "../merge/ci-approval.ts";
+import { ciApproveDue } from "../core/merge-legacy.ts";
 import { batchesDue, mergeJobLimits, publishBackoffs } from "../merge/batch-store.ts";
 import { trackedNames } from "../repos.ts";
 import { inFlightNow, ownLane, planned, type Planned } from "../core/select.ts";

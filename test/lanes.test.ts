@@ -9,7 +9,7 @@ import { plannedItems } from "../src/core/select-items.ts";
 import { selectCifix } from "../src/cifix/select.ts";
 import { runFixup, type FixupDeps } from "../src/fixup/index.ts";
 import { selectFixups } from "../src/fixup/select.ts";
-import { runBatches } from "../src/merge/batch.ts";
+import { runBatches } from "../src/core/merge-legacy.ts";
 import { runUnassign } from "../src/unassign/index.ts";
 import { resumeTrips } from "../src/data/control/index.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";

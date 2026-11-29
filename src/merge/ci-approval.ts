@@ -8,8 +8,7 @@ import { leaseItem, pacedKey, skipItem } from "../runner/leases.ts";
 import { MAX_FAILURES, RUNS_PERMISSION } from "../core/rules.ts";
 import { ciAt } from "../core/evidence.ts";
 import { optionalChecks } from "../optional-checks.ts";
-import { planned, runnable, type Planned } from "../core/select.ts";
-import type { PlanSet } from "../core/plan-set.ts";
+import { planned, runnable } from "../core/select.ts";
 import type { Exec } from "../fixup/git.ts";
 import { guard } from "../core/guard.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
@@ -94,13 +93,6 @@ export async function needsWork(db: Db, repo: string, by: By = CLI_BY, log: (lin
     out.push({ number: facts.number, head: action.head!, runs: a.runs, reread: a.reread, failed: a.failed, crossRepo: a.crossRepo });
   }
   return out.sort((a, b) => a.number - b.number);
-}
-
-/** The PRs the step has work on, from a pass's Plans. */
-export async function ciApproveDue(db: Db, plans: PlanSet, run: string | null): Promise<Planned[]> {
-  const due = await planned(db, "approve-ci", { run, plans });
-  const rows = await loadRunApprovals(db, due.map((p) => ({ repo: p.facts.repo, number: p.facts.number })));
-  return due.filter((p) => rows.has(headOf(p.facts.repo, p.facts.number, p.action.head!)));
 }
 
 /** Runs of a candidate the step may still try: pull_request runs with fewer than MAX_FAILURES failed attempts. */

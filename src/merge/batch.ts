@@ -1,9 +1,7 @@
-// Stage 6, Integrate (batches): lands the merge-eligible PRs of a repo together. A batch is built from the
+// Integration batches: lands together the PRs a merge source (src/merge/source.ts) offers to batches. A batch is built from the
 // default branch by merging each PR head with a merge commit (so GitHub marks every contributor PR merged when
 // the batch lands), pushed to the pipeline account's fork, opened as a PR at once and merged through the merge
 // command once upstream CI on the batch PR is green. Upstream CI is the only check of the combined tree.
-//
-//   autocraft-server merge-batches --repo R [--limit N]    (the runner's merge step calls runBatches)
 //
 // One run advances every batch of the repo in flight, bottom car first, then extends the repo's merge train: up to its depth (1 to 4,
 // default 1: one batch at a time) cars are in flight, the first built on the default branch and each next one on the tip of the car
@@ -17,7 +15,7 @@
 // started less than TOPUP_WINDOW_MS ago is rebuilt once to take those that became eligible since. Every GitHub write
 // goes through `exec` / `run`.
 import { ownPrSelect } from "../github/adopt.ts";
-import { standsLive, type RefreshDeps } from "../preapproval/permissions.ts";
+import { standsLive, type RefreshDeps } from "../remote/standing.ts";
 import { mkdirSync } from "node:fs";
 import { cloneTask, createTask, getTask, MAX_PATCH_BYTES, TERMINAL, warmKeyOf } from "../build/tasks.ts";
 import { featureOn } from "../build/features.ts";
@@ -25,12 +23,8 @@ import { failureTail } from "../build/rounds.ts";
 import { outcomeOf } from "../verify/results.ts";
 import { scrub } from "../runner/scrub.ts";
 import { rustPlan } from "../worker/rust.ts";
-import type { RefusalCode } from "../core/codes.ts";
 import { CLI_BY, type By } from "../core/gates.ts";
-import { guard, guardBatchMerge, guardRepo, liveOf, type GuardedRepo } from "../core/guard.ts";
-import { repoInScope } from "../core/scope.ts";
-import { fixAllowed } from "../core/decide.ts";
-import { loadPrFact } from "../core/facts.ts";
+import { guardRepo, liveOf, type GuardedRepo } from "../core/guard.ts";
 import { otherLinesChanged } from "../review/own-diff.ts";
 import { claimForWork } from "../github/claim.ts";
 import { ghClosePr, ghOpenPr, ghRerunMainFailed, mergeViaCommand, pushOwnBranch, type Writer } from "../github/write.ts";
@@ -49,15 +43,12 @@ import { BatchGit } from "./batch-git.ts";
 import { combineOverlap, type CombineDeps } from "./overlap.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
-import { firstRefusal, mergeVerdicts } from "./approval.ts";
 import { baseRefusal, recordLiveBase } from "./base.ts";
-import { allowFailedArgs, ciNow, commandNote, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, type CommandResult } from "./index.ts";
+import { allowFailedArgs, ciNow, commandNote, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
 import { liveGateChecked } from "../review/discussion.ts";
 import { baseRed, judgeHead, vsMainStatus } from "../mainci/no-new.ts";
 import { optionalChecks } from "../optional-checks.ts";
-import { buildQueue, type QueueEntry } from "./queue.ts";
-import { planned } from "../core/select.ts";
-import { NO_WORKFLOW_SCORE } from "../core/work-score.ts";
+import type { BatchCand, MemberInfo, MergeSource } from "./source.ts";
 import { envVar } from "../env.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { leaseItem } from "../runner/leases.ts";
@@ -70,7 +61,7 @@ import { loadChecks, loadItems, loadMainCiAt } from "../data/mirror/index.ts";
 import { BEHIND_REBUILDS, BEHIND_REBUILT, sizeOf } from "../core/rules.ts";
 import { addStageEvents } from "../data/planner/index.ts";
 import { loadItemAreas } from "../data/triage/index.ts";
-import { loadPrWorkflows, loadRepoScopes, loadWorkScores } from "../data/workflow/index.ts";
+import { loadRepoScopes } from "../data/workflow/index.ts";
 import { afterBatch } from "./controls.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
@@ -80,8 +71,6 @@ const ACTOR = "batch";
 export const RERUN_WAIT_MS = 45 * 60_000;
 /** How long after its PR opened a batch is still rebuilt once to take PRs that became eligible since: its CI has not got far. */
 export const TOPUP_WINDOW_MS = 15 * 60_000;
-/** Refusals of a member's merge that say nothing about the PR: the batch waits for them, as a single merge does. Any other leaves the member out. */
-const WAITED_FOR: ReadonlySet<RefusalCode> = new Set(["breaker", "actor-unknown"]);
 /** How far back the merge run looks for ended batches whose PR stayed open (a close that failed) to close it again. */
 const SWEEP_MS = 24 * 3600_000;
 /** Batches in flight per repo at most; a split or a trace starts no more. */
@@ -125,11 +114,15 @@ export type BatchParams = {
   dayLeft?: (landed: number) => Promise<number>;
   /** Who asked; default: an operator at the command line. */
   by?: By;
-  /** Start batches only of the PRs the plan sends to the batches; the others are merged directly. Without it every PR that may merge is batched. */
-  fallbackOnly?: boolean;
 };
 
-export type BatchSummary = { runId: string; repo: string; started: string[]; published: string[]; merged: number[]; failed: number[]; split: string[]; superseded: string[]; waiting: string[] };
+/**
+ * `alone`: members that failed alone in a red batch, with the failing checks; `landing`: batches whose merge call this run made.
+ */
+export type BatchSummary = {
+  runId: string; repo: string; started: string[]; published: string[]; merged: number[]; failed: number[]; split: string[]; superseded: string[]; waiting: string[];
+  alone: { number: number; batch: number; failing: string[] }[]; landing: number[];
+};
 
 const short = (sha: string) => sha.slice(0, 7);
 const oneLine = (s: string, n = 200) => s.replace(/\s+/g, " ").trim().slice(0, n);
@@ -138,8 +131,7 @@ const oneLine = (s: string, n = 200) => s.replace(/\s+/g, " ").trim().slice(0, n
 const diffProblem = (patch: string): string =>
   Buffer.byteLength(patch) > MAX_PATCH_BYTES ? "larger than the task limit" : /^Binary files |^GIT binary patch/m.test(patch) ? "binary" : "";
 
-/** `overlap`: the PRs it lands together with, as the plan groups them (src/core/decide.ts overlapHolds). */
-type Cand = { number: number; head: string; size: string; lines: number; overlap?: string };
+type Cand = BatchCand;
 /** PRs a batch takes after its own members, and the batch size they fill up to. */
 type Extra = { cands: Cand[]; max: number };
 /** Where a car is built: on the tip of the active car `below`, or on the default branch (null); `side`: beside the train (a split half, a traced PR's test). */
@@ -211,24 +203,25 @@ export async function defaultBatchDeps(): Promise<BatchDeps> {
   };
 }
 
-export async function runBatches(db: Db, params: BatchParams, log: (line: string) => void = console.log, deps?: BatchDeps): Promise<BatchSummary> {
+/** An empty summary of a run that did nothing. */
+export const noBatchRun = (repo: string, runId: string): BatchSummary =>
+  ({ runId, repo, started: [], published: [], merged: [], failed: [], split: [], superseded: [], waiting: [], alone: [], landing: [] });
+
+/**
+ * One pass of the repo's merge train: advances every active car (publish, CI, land, split, trace, rebuild) and starts new cars of the PRs
+ * the source offers to batches, on the top car up to the train's depth. What may merge, and in what order, is the source's.
+ */
+export async function runTrain(db: Db, source: MergeSource, params: BatchParams, log: (line: string) => void = console.log, deps?: BatchDeps): Promise<BatchSummary> {
   const d = deps ?? await defaultBatchDeps();
   const { repo } = params;
   const at = () => d.now().toISOString();
   const runId = `batch-${repo}-${at().replace(/[-:]/g, "").slice(0, 15)}`;
-  const s: BatchSummary = { runId, repo, started: [], published: [], merged: [], failed: [], split: [], superseded: [], waiting: [] };
-  const scope = (await loadRepoScopes(db, [repo])).get(repo);
-  if (!repoInScope(scope, "cleanup")) { log(`batch ${repo}: not tracked; nothing done`); return s; }
-  // With the repo's pipeline off only batches made of PRs with a live workflow are worked; the others are closed.
-  const fullScope = repoInScope(scope, "builds");
-  /** The repo's active batches, split into those this run works and those whose PRs left the scope. */
+  const s: BatchSummary = noBatchRun(repo, runId);
+  /** The repo's active batches, split into those this run works and those whose PRs left what the source drives. */
   const batchesNow = async (): Promise<{ mine: BatchView[]; outside: BatchView[] }> => {
     const active = (await loadBatchRun(db, repo)).active;
-    if (fullScope) return { mine: active, outside: [] };
-    const refs = active.flatMap((b) => b.members.map((m) => ({ repo, number: m.number })));
-    const live = await loadPrWorkflows(db, refs);
-    const isMine = (b: BatchView) => b.members.every((m) => live.has(`${repo}#${m.number}`));
-    return { mine: active.filter(isMine), outside: active.filter((b) => !isMine(b)) };
+    const outside = new Set((await source.outside(active)).map((b) => b.id));
+    return { mine: active.filter((b) => !outside.has(b.id)), outside: active.filter((b) => outside.has(b.id)) };
   };
   const activeCount = async (): Promise<number> => (await loadBatchRun(db, repo)).active.length;
   mkdirSync(d.root, { recursive: true });
@@ -249,14 +242,14 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
   const refOf = (n: number) => `${repo}#${n}`;
   const branch = await branchOf(db, repo);
   /**
-   * The batch's repo-level writes (its branch, its PR, the reruns) need every member's merge to be permitted (mergeVerdicts):
+   * The batch's repo-level writes (its branch, its PR, the reruns) need every member's merge to be permitted (the source's verdicts):
    * with no repo approval a batch holds only PRs people approved one by one. `members` null: a write
    * that only ends the batch (closing its PR), which needs the pipeline alone.
    */
   const grant = async (members: { number: number; head_oid: string }[] | null): Promise<GuardedRepo | null> => {
-    const verdicts = members ? await mergeVerdicts(db, repo, members.map((m) => ({ number: m.number, head: m.head_oid }))) : null;
-    const why = verdicts && firstRefusal(verdicts, repo);
-    if (why) { log(`  ${why}`); return null; }
+    const verdicts = members ? await source.verdicts(members.map((m) => ({ number: m.number, head: m.head_oid }))) : null;
+    const refused = verdicts && [...verdicts].find(([, v]) => !v.ok);
+    if (refused && !refused[1].ok) { log(`  ${refOf(refused[0])}: ${refused[1].why}`); return null; }
     const g = await guardRepo(db, repo, members ? "merge" : null, by, undefined, { members: verdicts ? [...verdicts.values()] : [] });
     if ("refused" in g) { log(`  ${g.refused}`); return null; }
     return g;
@@ -328,6 +321,7 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     const title = (await loadItems(db, [{ repo, number: c.number }], "card")).get(ref)?.title ?? "";
     const r = await combineOverlap(db, git, {
       repo, number: c.number, title, head: sha, onto, base: `${branch} with ${named} merged`, author, by, root: d.root, log, scrub,
+      notFixable: await source.notFixable(c.number, sha),
     }, d.combine ?? { check: async () => null });
     if (r.kind === "skip" || r.kind === "wait") { log(`  ${ref}: conflicts with the batch so far and is not combined now (${oneLine(r.reason)}); waits for the next one`); return null; }
     if (r.kind === "failed") {
@@ -345,10 +339,9 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     return r.commit;
   }
 
-  /** A stored resolution is spliced in again only while fixes of the PR are still approved and it is not a quiet fix (as combineOverlap). */
+  /** A stored resolution is spliced in again only while the PR's own lines may still be changed (as combineOverlap). */
   async function mayReuse(number: number, head: string): Promise<boolean> {
-    const f = await loadPrFact(db, repo, number);
-    return !!f && f.head === head && fixAllowed(f) && !f.quiet;
+    return await source.notFixable(number, head) === null;
   }
 
   /**
@@ -392,6 +385,8 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     const takes = [...cands.map((c) => ({ c, max })), ...(opts.extra?.cands ?? []).map((c) => ({ c, max: opts.extra!.max }))];
     for (const { c, max } of takes) {
       if (chain.length && !admits(chain.map((x) => x.cand), c, max)) continue;
+      // A PR that goes in a car of its own neither joins nor takes others.
+      if (chain.length && (c.alone || chain.some((x) => x.cand.alone))) continue;
       const sha = await git.fetchPr(ownerOf(repo), repo, c.number);
       if (sha !== c.head) { log(`  ${refOf(c.number)}: head moved to ${short(sha)}; left out`); continue; }
       // A batch is built on the default branch: a PR aimed at another base would bring that base's commits along.
@@ -404,7 +399,7 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
       // The review must have read the diff against the default branch too, or the batch would bring in commits no review read.
       const baseWhy = await baseRefusal(db, repo, c.head, c.number, info.baseRef);
       if (baseWhy) { log(`  ${refOf(c.number)}: left out: ${baseWhy}`); continue; }
-      const g = await guard(db, { repo, number: c.number }, { kind: "merge", head: c.head, batch: true }, by, liveRead);
+      const g = await source.grant({ number: c.number, head: c.head }, liveRead, { batch: true });
       if ("refused" in g) { log(`  ${refOf(c.number)}: left out: ${g.refused}`); continue; }
       const approvers = await approversGone([{ number: c.number, as: g.as }]);
       if (approvers.gone.length) { log(`  ${refOf(c.number)}: left out: ${approvers.gone[0]!.why}`); continue; }
@@ -439,7 +434,7 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     // opens the PR as usual: upstream CI stays the authority.
     let taskId: number | null = null;
     let skipped = "";
-    if (fullScope && await featureOn(db, "batch-build", repo)) {
+    if (source.batchBuilds && await featureOn(db, "batch-build", repo)) {
       try {
         const patch = await git.diffText(base, tip);
         skipped = diffProblem(patch) && `the combined diff is ${diffProblem(patch)}`;
@@ -497,19 +492,16 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
   async function eligibleNow(taken: ReadonlySet<number>, reserved = 0): Promise<{ cands: Cand[]; max: number; due: number; backoff: number | null }> {
     const none = { cands: [], max: 0, due: 0, backoff: null };
     const room = left() - reserved;
-    if (!repoInScope(scope, "work") || room <= 0) return none;
-    // In the merge step a batch takes only the PRs whose plan sends them to the batches (the default branch outran the updates of their
-    // branches, src/core/decide.ts); it merges the others directly (src/merge/single.ts).
-    const due = (await planned(db, "merge", { repo, by })).filter((p) => p.action.params?.batchable && (!params.fallbackOnly || p.action.params?.path === "batch") && !taken.has(p.facts.number));
-    if (!due.length) return none;
+    if (room <= 0) return none;
+    const ranked = await source.batchable(taken);
+    if (!ranked.length) return none;
     const backoff = (await publishBackoffs(db, d.now(), [repo])).get(repo);
-    if (backoff !== undefined && backoff > d.now().getTime()) return { ...none, due: due.length, backoff };
-    const keys = due.map((p) => ({ repo, number: p.facts.number }));
-    const [scores, sizes, areas] = await db.together(() => Promise.all([loadWorkScores(db, keys), loadBatchSizes(db, [repo]), loadItemAreas(db, keys)]));
-    const score = (n: number) => scores.get(refOf(n)) ?? NO_WORKFLOW_SCORE;
-    const ranked = due.sort((a, b) => score(b.facts.number) - score(a.facts.number) || a.facts.number - b.facts.number)
-      .map((p): Cand => ({ number: p.facts.number, head: p.action.head!, size: p.facts.size, lines: p.facts.lines, ...(typeof p.action.params?.overlap === "string" ? { overlap: p.action.params.overlap } : {}) }));
-    return { cands: groupsTogether(areaFirst(ranked, (n) => areas.get(refOf(n))?.area ?? null)), max: Math.min(sizes.get(repo)!, room), due: due.length, backoff: null };
+    if (backoff !== undefined && backoff > d.now().getTime()) return { ...none, due: ranked.length, backoff };
+    const keys = ranked.map((c) => ({ repo, number: c.number }));
+    const [sizes, areas] = await db.together(() => Promise.all([loadBatchSizes(db, [repo]), loadItemAreas(db, keys)]));
+    // A PR in a car of its own (a red-main PR) leads, so it is not left waiting behind the others.
+    const alone = ranked.filter((c) => c.alone), rest = ranked.filter((c) => !c.alone);
+    return { cands: [...alone, ...groupsTogether(areaFirst(rest, (n) => areas.get(refOf(n))?.area ?? null))], max: Math.min(sizes.get(repo)!, room), due: ranked.length, backoff: null };
   }
 
   /** The PRs to leave out of a fill: `also` and every PR in an active batch of the repo; `reserved`: how many of those are in active batches other than `except`. */
@@ -629,7 +621,7 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
   }
 
   /** A failed batch: several PRs split in half and each half retried; one PR goes on hold. */
-  async function fail(b: BatchView, why: string): Promise<void> {
+  async function fail(b: BatchView, why: string, failing: string[] = []): Promise<void> {
     const members = b.members;
     await closePr(b, "Closing: the batch failed. Its PRs are retried in smaller batches or held.");
     if (members.length === 1) {
@@ -642,6 +634,7 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
         await audit("batch-hold", refOf(m.number), { run: runId, batch: b.branch, summary: oneLine(summary, 200) });
       });
       s.failed.push(m.number);
+      s.alone.push({ number: m.number, batch: b.id, failing });
       log(`  ${b.branch}: ${refOf(m.number)} failed alone; on hold: ${oneLine(summary, 120)}`);
       return;
     }
@@ -790,13 +783,13 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
         await audit("batch-rerun", `${repo}:${b.branch}`, { run: runId, runs, refused });
         log(`  ${b.branch}: ${why}; no PR traced, reran ${runs.length} failed run${runs.length === 1 ? "" : "s"} once${refused ? ` (${refused} refused)` : ""}`);
         // Every call refused: no rerun is under way, so there is nothing to wait for.
-        if (runs.length && refused === runs.length) return await active() ? fail(b, why) : undefined;
+        if (runs.length && refused === runs.length) return await active() ? fail(b, why, failing) : undefined;
         s.waiting.push(b.branch);
         return;
       }
     }
     if (!await active()) return;
-    return fail(b, why);
+    return fail(b, why, failing);
   }
 
   /** Whether any of the Actions runs is known to be not completed. A run that cannot be read counts as completed: the rerun is refused if it is not. */
@@ -830,14 +823,14 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
    * that may not, or it waits.
    */
   async function mayLand(b: BatchView, members: BatchMember[]): Promise<{ number: number; as: Identity }[] | null> {
-    const verdicts = await mergeVerdicts(db, repo, members.map((m) => ({ number: m.number, head: m.head_oid })), { batch: true });
+    const verdicts = await source.verdicts(members.map((m) => ({ number: m.number, head: m.head_oid })), { batch: true });
     const ok: { number: number; as: Identity }[] = [], out: string[] = [];
     let why = "", waits = "";
     for (const m of members) {
-      const v = verdicts.get(m.number)!;
+      const v = verdicts.get(m.number) ?? { ok: false, why: "no longer in the queue" };
       if (v.ok) ok.push({ number: m.number, as: v.as });
-      else if (WAITED_FOR.has(v.why.code)) waits ||= `${refOf(m.number)}: ${v.why.text}`;
-      else { out.push(refOf(m.number)); why ||= v.why.text; }
+      else if (v.waits) waits ||= `${refOf(m.number)}: ${v.why}`;
+      else { out.push(refOf(m.number)); why ||= v.why; }
     }
     if (out.length) { await supersede(b, members.filter((m) => !out.includes(refOf(m.number))), `${out.join(", ")} left the batch: ${why}`); return null; }
     if (waits) { log(`  ${b.branch}: waits: ${waits}`); s.waiting.push(b.branch); return null; }
@@ -894,13 +887,13 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
   }
 
   /** Bookkeeping once the batch PR is merged, whoever merged it: one write records the batch, its members' attempts, the mirror, stage and audit rows. */
-  async function bookLanded(b: BatchView, members: BatchMember[], q: QueueEntry[], mergeSha: string | null = null): Promise<void> {
+  async function bookLanded(b: BatchView, members: BatchMember[], q: Map<number, MemberInfo>, mergeSha: string | null = null): Promise<void> {
     // A control may have ended the batch while the merge ran: the merge still happened, so the row says so and the audit shows the order of events.
     await saveLanded(db, {
       batchId: b.id, runId, at: at(), mergeSha: mergeSha ?? "", by: ACTOR,
       members: members.map((m) => {
-        const e = q.find((x) => x.number === m.number);
-        return { number: m.number, head: m.head_oid, path: e?.path === "rule" || !e ? "rule" : "maintainer", ci: e?.ci ?? null, mergeable: e?.mergeable ?? null };
+        const e = q.get(m.number);
+        return { number: m.number, head: m.head_oid, path: e?.path ?? "rule", ci: e?.ci ?? null, mergeable: e?.mergeable ?? null };
       }),
     });
     for (const m of members) {
@@ -928,7 +921,7 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     return !row || row.state === "unread" ? "wait" : row;
   }
 
-  async function land(b: BatchView, members: BatchMember[], q: QueueEntry[]): Promise<void> {
+  async function land(b: BatchView, members: BatchMember[], q: Map<number, MemberInfo>): Promise<void> {
     // One query for the batch PR and its members: the members must still be open at the head that was batched.
     const checks = await refreshChecks(db, d.querier, repo, [b.pr_number!, ...members.map((m) => m.number)]);
     const ch = checks.find((c) => c.number === b.pr_number);
@@ -1052,8 +1045,9 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
       if (members.length > await dayLeft()) { log(`  ${b.branch}: the daily merge limit has no room left for its ${members.length} PRs; waits`); s.waiting.push(b.branch); return; }
       let after: Awaited<ReturnType<typeof refreshChecks>>[number] | undefined;
       // Every member must still hold at its batched head, and the batch PR at the batch tip.
-      const g = await guardBatchMerge(db, { repo, number: b.pr_number!, head: b.commit_sha }, members.map((m) => ({ number: m.number, head: m.head_oid })), by, liveRead);
+      const g = await source.batchGrant({ number: b.pr_number!, head: b.commit_sha }, members.map((m) => ({ number: m.number, head: m.head_oid })), liveRead);
       if ("refused" in g) { log(`  ${b.branch}: not merged: ${g.refused}`); s.waiting.push(b.branch); return; }
+      s.landing.push(b.id);
       const r = await mergeViaCommand(w, d.run, d.mergeCommand, g, { method: "merge", extra: await allowFailedArgs(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b) }) }, { run: runId, head: b.commit_sha, batch: b.branch }, async () => {
         after = (await refreshChecks(db, d.querier, repo, [b.pr_number!]))[0];
         return after?.state === "MERGED";
@@ -1068,7 +1062,7 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
         return;
       }
       // The merge command prints `<repo>#<pr> MERGED <merge commit>`.
-      await bookLanded(b, members, q, /\bMERGED ([0-9a-f]{7,40})\b/.exec(r.stdout)?.[1] ?? null);
+      await bookLanded(b, members, q, MERGED_SHA.exec(r.stdout)?.[1] ?? null);
 
     } finally {
       for (const f of leases) await f();
@@ -1163,13 +1157,14 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
     return true;
   }
 
-  async function advance(id: number, q: QueueEntry[]): Promise<void> {
+  async function advance(id: number): Promise<void> {
     const b = await getBatch(db, id);
     if (!ACTIVE_BATCH.includes(b.state)) return;
     const members = b.members;
     if (await evict(b)) return;
-    // The batch state overrides a PR's own only while it would still be mergeable (see BATCHABLE), and its merge path must still exist.
-    const keep = members.filter((m) => q.some((e) => e.number === m.number && e.head === m.head_oid && e.path !== null && (e.state === "batch-checking" || e.state === "in-batch")));
+    // A member stays while the source still holds it in the queue at its batched head.
+    const q = await source.keep(members);
+    const keep = members.filter((m) => q.has(m.number));
     if (keep.length < members.length) return supersede(b, keep, "a PR in the batch changed or is no longer ready");
     if (b.state === "open") return land(b, members, q);
     if (b.state === "checking" && b.build_state === "pending") {
@@ -1259,13 +1254,10 @@ export async function runBatches(db: Db, params: BatchParams, log: (line: string
 
   await sweepEnded();
   const first = await batchesNow();
-  // One queue read for the run: each batch's effects re-read its own row before they write. Bottom car first (ids ascend up the
-  // train), so a car whose car below lands in this run is read again after it and may land too.
-  if (first.mine.length) {
-    const q = await buildQueue(db, { repo, merged: "exclude" });
-    for (const b of first.mine) await advance(b.id, q);
-  }
-  // A batch in a repo whose pipeline is off loses its place when a PR in it has no live workflow any more: it is only closed, never advanced, also in a repo with no work left.
+  // Each batch's effects re-read its own row before they write. Bottom car first (ids ascend up the train), so a car whose car below
+  // lands in this run is read again after it and may land too.
+  for (const b of first.mine) await advance(b.id);
+  // A batch whose PRs left what the source drives loses its place: it is only closed, never advanced, also in a repo with no work left.
   for (const b of first.outside) await supersede(b, [], "a PR in the batch has no live workflow and the repo's pipeline is off", b.members);
 
   await extend();
@@ -1293,14 +1285,6 @@ export const commands = {
         await saveTrainNote(db, repo!, null, "cli");
       }
       for (const t of await loadTrains(db, repo ? [repo] : undefined)) console.log(`${t.repo}: depth ${t.depth}${t.note ? `, one car at a time: ${t.note}` : ""}`);
-    },
-  },
-  "merge-batches": {
-    summary: "merge-batches --repo R [--limit N]: advance the repo's integration batches and start the next one (each PR needs merge approval)",
-    async run(args: string[]): Promise<void> {
-      const i = args.indexOf("--repo"), l = args.indexOf("--limit");
-      if (i < 0 || !args[i + 1]) throw new Error("missing --repo");
-      await runBatches(await openDb(), { repo: args[i + 1]!, ...(l >= 0 ? { limit: Number(args[l + 1]) } : {}) });
     },
   },
 };

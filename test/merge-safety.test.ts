@@ -6,7 +6,7 @@ import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { guard } from "../src/core/guard.ts";
 import { loadPrFact } from "../src/core/facts.ts";
 import { mergeMay } from "../src/core/gates.ts";
-import { mergeVerdicts } from "../src/merge/approval.ts";
+import { mergeVerdicts } from "../src/core/merge-approval.ts";
 import { implementStep } from "../src/core/decide-item.ts";
 import { loadItemFact } from "../src/core/issue-facts.ts";
 import { scopeSettled } from "../src/review/opus.ts";

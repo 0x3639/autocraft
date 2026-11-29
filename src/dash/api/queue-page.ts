@@ -50,7 +50,7 @@ const WAITS: Record<string, [MergeWait, string, number]> = {
   "waiting-premerge": ["premerge", "Waiting for the pre-merge review", 2],
 };
 
-/** What merges next and what each PR waits for, from the queue states (src/merge/queue.ts). By weight, then by what it waits for. */
+/** What merges next and what each PR waits for, from the queue states (src/core/merge-queue.ts). By weight, then by what it waits for. */
 export function nextMerges(entries: CachedEntry[], places: Map<string, WeightPlace>, batchOf: Map<string, { id: number; branch: string }>, scores: Map<string, number>): NextMerge[] {
   const items = entries.flatMap((e) => {
     const w = e.state === "ci-approval" && e.runsBlocked ? WAITS[e.state]!.map((x, k) => (k === 1 ? "CI runs need a person to approve" : x)) as [MergeWait, string, number] : WAITS[e.state];

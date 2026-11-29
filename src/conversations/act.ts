@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { guardRepo } from "../core/guard.ts";
 import { readLive } from "../act/live.ts";
 import { stillActs } from "../act/still.ts";
-import type { RefreshDeps } from "../preapproval/permissions.ts";
+import type { RefreshDeps } from "../remote/standing.ts";
 import { loadAccess } from "../data/access/index.ts";
 import { actBlocked } from "../data/control/index.ts";
 import { addAudit } from "../data/control/index.ts";

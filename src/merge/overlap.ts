@@ -9,8 +9,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { isHalt } from "../agents/call.ts";
 import type { By } from "../core/gates.ts";
-import { fixAllowed } from "../core/decide.ts";
-import { loadPrFact } from "../core/facts.ts";
 import { conflictShown, checkSections, generatedCheckFile } from "../fixup/conflict.ts";
 import { conflictSeed, sessionResolution, splicedShown } from "../fixup/conflict-session.ts";
 import type { FixupDeps } from "../fixup/index.ts";
@@ -41,6 +39,8 @@ export type CombineTask = {
   base: string;
   author: { name: string; email: string };
   by: By; root: string; log: (line: string) => void; scrub: (raw: string) => string;
+  /** Why the PR's own lines may not be changed at `head` (the merge source's answer), or null when they may. */
+  notFixable: string | null;
 };
 
 export type Combined =
@@ -58,10 +58,7 @@ const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 200);
 /** Combines PR `t.number` at `t.head` with the batch so far at `t.onto`, which it conflicts with. */
 export async function combineOverlap(db: Db, git: BatchGit, t: CombineTask, deps: CombineDeps): Promise<Combined> {
   const ref = `${t.repo}#${t.number}`;
-  const f = await loadPrFact(db, t.repo, t.number);
-  if (!f || f.head !== t.head) return { kind: "skip", reason: "its head moved" };
-  if (!fixAllowed(f)) return { kind: "skip", reason: "nobody approved fixes of it" };
-  if (f.quiet) return { kind: "skip", reason: "it is a quiet fix" };
+  if (t.notFixable) return { kind: "skip", reason: t.notFixable };
   if (!await fixSessionsOn(db, "conflict", t.repo)) return { kind: "skip", reason: "fix sessions are off for conflicts in this repo" };
   const sessionDeps = (deps.fixSession ?? defaultSessionDeps)(db);
   if (!sessionDeps) return { kind: "wait", reason: "this runner is not in the cluster, so it cannot reach the fix session's workspace" };

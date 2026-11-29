@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { batchSizeOf, mergeJobLimits } from "../src/merge/batch-store.ts";
-import { BEHIND_REBUILDS, runBatches, type BatchDeps } from "../src/merge/batch.ts";
+import { BEHIND_REBUILDS, type BatchDeps } from "../src/merge/batch.ts";
+import { runBatches } from "../src/core/merge-legacy.ts";
 import { batchHoldsLine } from "../src/core/decide.ts";
 import { loadPrFacts } from "../src/core/facts.ts";
 import { loadTrains, saveTrainDepth } from "../src/data/merge/index.ts";

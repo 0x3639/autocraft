@@ -9,7 +9,7 @@ import { loadPrFact } from "../src/core/facts.ts";
 import { doCard } from "../src/conversations/act.ts";
 import { parseReply } from "../src/conversations/cards.ts";
 import { ensureConversation, insertTurn } from "../src/conversations/store.ts";
-import { mergeVerdicts } from "../src/merge/approval.ts";
+import { mergeVerdicts } from "../src/core/merge-approval.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";

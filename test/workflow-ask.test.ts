@@ -9,7 +9,7 @@ import { implementStep } from "../src/core/decide-item.ts";
 import { loadItemFact } from "../src/core/issue-facts.ts";
 import { textHash } from "../src/core/open-prs.ts";
 import type { PrChecks } from "../src/review/checks.ts";
-import { mergeVerdicts } from "../src/merge/approval.ts";
+import { mergeVerdicts } from "../src/core/merge-approval.ts";
 import { noteMergeable, unknownOf } from "../src/merge/mergeable.ts";
 import { advancePreapprovals } from "../src/preapproval/index.ts";
 import { advanceWorkflows } from "../src/workflow/advance.ts";

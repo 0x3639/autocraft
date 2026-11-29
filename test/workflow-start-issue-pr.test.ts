@@ -7,7 +7,7 @@ import { recordSteps, startAttempt } from "../src/data/implement/index.ts";
 import { loadPrFact } from "../src/core/facts.ts";
 import { implementStep } from "../src/core/decide-item.ts";
 import { loadItemFact } from "../src/core/issue-facts.ts";
-import { mergeVerdicts } from "../src/merge/approval.ts";
+import { mergeVerdicts } from "../src/core/merge-approval.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import { statusDue } from "../src/prstatus/index.ts";
 import { runCommand, type Actor } from "../src/workflow/apply.ts";

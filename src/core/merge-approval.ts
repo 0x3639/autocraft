@@ -2,10 +2,10 @@
 // or a maintainer of the repo, switches it on (src/data/control/repos.ts setRepoSwitches). A live workflow carries the
 // approval of its own PR, or of the PR that implements its issue. `mergeVerdicts` asks the merge's permission (src/core/authority.ts) on the
 // facts the planner decides on, read now.
-import { permit } from "../core/authority.ts";
-import { loadPrFacts } from "../core/facts.ts";
-import { memberRefusal } from "../core/guard.ts";
-import type { Permission, PrFacts } from "../core/plan.ts";
+import { permit } from "./authority.ts";
+import { loadPrFacts } from "./facts.ts";
+import { memberRefusal } from "./guard.ts";
+import type { Permission, PrFacts } from "./plan.ts";
 import type { Db } from "../db/index.ts";
 
 

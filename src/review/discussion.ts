@@ -19,7 +19,7 @@ import { setting } from "../data/control/index.ts";
 import { loadItems, loadRepos, openItemKeys } from "../data/mirror/index.ts";
 import { loadDiscussionEntries, loadPosts, loadReviewFacts, loadReviewsAt, markStale, type ReviewFacts } from "../data/review/index.ts";
 
-/** Setting that holds the pipeline account's login (also read by src/merge/queue.ts). */
+/** Setting that holds the pipeline account's login (also read by src/core/merge-queue.ts). */
 const LOGIN_KEY = "pipeline_login";
 /** Discussion-triggered re-reviews of one PR per UTC day; a head change or an operator request is not counted. */
 export const MAX_RERUNS_PER_DAY = 3;
