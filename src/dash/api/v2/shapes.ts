@@ -59,6 +59,8 @@ export type ItemTaskShape = {
   summary: string | null;
   /** Staff only: a person's words for a do task. */
   instruction: string | null;
+  /** Staff only: the owner statements a review says the change goes against, each with its reason. */
+  conflicts: { statement: string; reason: string }[];
   runs: ItemRunShape[];
 };
 export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "withdrawn"; askedAt: string; answeredBy: string | null; answerText: string | null; withdrawnWhy: string | null };

@@ -3,7 +3,10 @@
 // workspace at the new head; a read-only review runs in a session and workspace of its own that end with it, and one that reports a
 // push never reaches the change or the gate; a task cancelled between turns stops before its next turn. An issue's task gets no
 // PR diff; a delta review of commits that leave the PR's own diff as it was ends accepted before any model turn; a lint step the
-// change made fail goes back to the model as a finding, and only a lint task that ran no step is infra.
+// change made fail goes back to the model as a finding, and only a lint task that ran no step is infra. A review's discussion
+// leaves out ours, bots' and resolved threads and keeps maintainers' words first; its prompt says who approved and settled the
+// item, it gets the default branch's rules (placed again before each turn) and the reference tools, and a report that would post
+// a leak gets one fix turn, after which what is left is removed; a conflict names a listed owner statement.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createEnv, hello } from "../src/build/envs.ts";
@@ -12,6 +15,8 @@ import { sessionsOf } from "../src/data/task/sessions.ts";
 import type { GateInput, GateResult, KindModule, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
 import { lintPlan, readLint } from "../src/task/lint/index.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
+import { fitDiscussion, liveEntries, type LivePr, type Writers } from "../src/task/review/discussion.ts";
+import { reviewKind } from "../src/task/kinds/review.ts";
 import { runTask, sessionInput, sessionFor, TaskStoppedError, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import type { InputFile, Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -214,5 +219,83 @@ test("a lint step the change made fail is a finding for the model; a fetch the c
   const lost = await lintTask();
   await finishTask(db, env, lost, { results: [], summary: "the pod was evicted", failed: true });
   assert.equal((await readLint(db, lost)).kind, "infra-failed");
+  await t.close();
+});
+
+test("a review reads the discussion maintainers first, gets the default branch's rules and what a person settled, and its posted text is linted with one fix turn", async () => {
+  // The discussion: our own post, bots and resolved threads are left out; a maintainer's reply ranks a thread; a flood of long
+  // comments does not push out a maintainer's earlier word.
+  const at = (h: number) => new Date(Date.UTC(2026, 0, 1, h)).toISOString();
+  const w: Writers = { own: (l) => l === "autocraft-bot", itemAuthor: "alice", staff: new Set(["dana"]) };
+  const pr: LivePr = {
+    comments: { nodes: [
+      { author: { login: "autocraft-bot" }, createdAt: at(0), body: "our own review" },
+      { author: { login: "coderabbitai", __typename: "Bot" }, createdAt: at(0), body: "walkthrough" },
+      { author: { login: "renovate[bot]" }, createdAt: at(0), body: "update" },
+      { author: { login: "bob" }, authorAssociation: "NONE", createdAt: at(1), body: "@coderabbitai resume" },
+      { author: { login: "mira" }, authorAssociation: "MEMBER", createdAt: at(1), body: "Please keep the old flag working." },
+      ...Array.from({ length: 40 }, (_, i) => ({ author: { login: `u${i}` }, authorAssociation: "NONE", createdAt: at(2 + i), body: "y".repeat(1900) })),
+    ] },
+    reviews: { nodes: [{ author: { login: "dana" }, authorAssociation: "NONE", createdAt: at(1), body: "The parser change needs a test.", state: "CHANGES_REQUESTED" }] },
+    reviewThreads: { nodes: [
+      { isResolved: true, path: "src/a.rs", line: 1, head: { nodes: [{ id: "t1", author: { login: "bob" }, createdAt: at(1), body: "resolved one" }] } },
+      { isResolved: false, isOutdated: true, path: "src/lib.rs", line: null, originalLine: 12, head: { nodes: [{ id: "t2", author: { login: "bob" }, authorAssociation: "CONTRIBUTOR", createdAt: at(1), body: "off by one here" }] },
+        tail: { nodes: [{ id: "t2", author: { login: "bob" }, body: "off by one here" }, { id: "t3", author: { login: "mira" }, authorAssociation: "MEMBER", body: "agreed" }] } },
+    ] },
+  };
+  const entries = liveEntries(pr, w);
+  assert.ok(!entries.some((e) => ["autocraft-bot", "coderabbitai", "renovate[bot]"].includes(e.author) || /resume|resolved one/.test(e.body)), "ours, bots, bot commands and resolved threads are left out");
+  const thread = entries.find((e) => e.kind === "thread")!;
+  assert.ok(thread.path === "src/lib.rs" && thread.line === 12 && thread.outdated && thread.maintainer && thread.replies?.length === 1, "a thread keeps its place, outdatedness and replies, and a maintainer's reply ranks it");
+  assert.ok(entries.find((e) => e.author === "dana")?.maintainer, "a dashboard maintainer counts as one");
+  const fitted = fitDiscussion(entries);
+  assert.ok(fitted.length < entries.length && fitted.at(-1)!.kind === "note", "what does not fit is named");
+  assert.ok(fitted.some((e) => e.author === "mira" && e.kind === undefined) && fitted.some((e) => e.author === "dana"), "maintainers' words are kept first");
+
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const placed: InputFile[][] = [];
+  const turns: TurnRequest[] = [];
+  const replies: SessionReport[] = [
+    { outcome: "replied", summary: "Per /work/inputs/repo-docs/AGENTS.txt tabs are required.", findings: [{ title: "Tabs", detail: "use tabs", blocking: false, file: "src/lib.rs", line: 3 }], recommendation: { text: "Merge it.", commands: "merge" }, conflicts: [{ statement: 1, reason: "adds a second config format" }, { statement: 9, reason: "names no listed statement" }] } as unknown as SessionReport,
+    { outcome: "replied", summary: "Tabs are what the project's rules ask for.", findings: [{ title: "Tabs", detail: "as AGENTS.txt says", blocking: false, file: "src/lib.rs", line: 3 }], recommendation: { text: "Merge it.", commands: "merge" }, conflicts: [{ statement: 1, reason: "adds a second config format" }] } as unknown as SessionReport,
+  ];
+  let call = 0;
+  const deps: SessionDeps = {
+    async turn(o) { turns.push(o); return { callId: String(++call), report: replies.shift()!, cost: 0 }; },
+    workspace: {
+      workspaceFor: async (_db, s, seed) => ({ id: `ws${s.id}`, repo: s.item.repo, head: seed.ref! }),
+      async placeInputs(_db, _ws, _input, files) { placed.push(files); },
+      readChange: async () => null,
+      releaseWorkspace: async () => {},
+    },
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Add YAML config", body: "", comments: fitted }), parts: async () => [], question: async () => null,
+      isPr: async () => true, prDiff: async () => "diff --git a/src/lib.rs b/src/lib.rs\n", ciLogs: async () => [], quiet: async () => false,
+      ownerStatements: async () => ["demo#3 (2026-01-01): We will not add a second config format."],
+      standing: async () => ({ goal: "merge", started: null, approved: { login: "mira", at: at(1), via: "github" } }),
+      repoDocs: async () => [{ name: "AGENTS.txt", text: "Use tabs." }],
+      reference: () => true,
+    },
+  };
+  const end = await runTask(db, task(20, { kind: "review", scope: "full", pushes: false, headAtStart: HEAD1, trigger: {} }), run(20, 20), reviewKind, deps);
+  const first = turns[0]!;
+  assert.match(first.prompt, /mira approved this item for merge/);
+  assert.match(first.prompt, /settled that this change belongs in the project/);
+  assert.match(first.prompt, /reference_search/);
+  assert.match(first.prompt, /comment by mira \(maintainer\)/);
+  assert.match(first.prompt, /1\. demo#3/);
+  assert.equal(first.reference, true, "the review's calls get the reference tools");
+  const docs = placed.map((files) => files.filter((f) => f.path === "/work/inputs/repo-docs/AGENTS.txt").length);
+  assert.ok(docs[0] === 1 && docs.length === 2 && docs[1] === 1, "the default branch's rules are placed, and written again before the next turn");
+  assert.equal(turns.length, 2);
+  assert.match(turns[1]!.prompt, /cannot be posted[\s\S]*summary/, "the leak goes back to the session as one fix turn");
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const result = end.end === "outcome" ? end.result! : null;
+  assert.equal(result?.summary, "Tabs are what the project's rules ask for.");
+  assert.equal(result?.findings?.[0]?.detail, "", "what the fix turn left is not posted");
+  assert.doesNotMatch(result?.reply ?? "", /AGENTS\.txt|repo-docs/);
+  assert.deepEqual(result?.conflicts?.map((c) => c.statement), ["demo#3 (2026-01-01): We will not add a second config format."], "a conflict names a listed statement");
   await t.close();
 });

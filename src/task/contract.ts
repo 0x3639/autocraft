@@ -1,6 +1,6 @@
 // Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; seven kinds; five
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
-import type { By, CannotRule, ItemKey, Part, Question } from "../item/contract.ts";
+import type { By, CannotRule, ItemKey, ItemRow, Part, Question } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
@@ -121,6 +121,8 @@ export type TaskResult = {
   model?: string;
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
+  /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
+  conflicts?: StatementConflict[];
   /** Outcome `failed` on a decision that could not be read: the question as the model reported it, so the history shows what it asked. */
   unreadQuestion?: unknown;
   /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
@@ -271,10 +273,34 @@ export type ItemSession = {
 };
 
 /** What the harness places in the session for one task (design 3.1 inputs). */
+/** An owner statement a review says the change goes against: the statement as the prompt showed it, and the review's reason. */
+export type StatementConflict = { statement: string; reason: string };
+
+/**
+ * One entry of an item's discussion as a session sees it: a comment (no `kind`), a formal review with its state, a review thread
+ * with where it sits and its latest replies, or a note of what was left out. `maintainer`: written by a maintainer of the repo
+ * other than the item's author.
+ */
+export type DiscussionEntry = {
+  author: string; at: string; body: string;
+  kind?: "comment" | "review" | "thread" | "note";
+  state?: string;
+  path?: string;
+  line?: number | null;
+  outdated?: boolean;
+  replies?: { author: string; body: string }[];
+  maintainer?: boolean;
+};
+
+/** Who started the item and who approved its merge, as a task's prompt states them. */
+export type ItemStanding = Pick<ItemRow, "goal" | "started" | "approved">;
+
 export type SessionInput = {
   task: Task;
-  /** Title, body, comments and reviews of the item. */
-  item: { title: string; body: string; comments: { author: string; at: string; body: string }[] };
+  /** Title, body and the discussion of the item. */
+  item: { title: string; body: string; comments: DiscussionEntry[] };
+  /** The item's start and merge approval; absent when the item has no row. */
+  standing?: ItemStanding | null;
   diff: string | null;
   /** The failing jobs' logs, as file paths inside the pod. */
   ciLogs: { check: string; path: string }[];
@@ -287,7 +313,12 @@ export type SessionInput = {
   question?: Question | null;
   /** The kind's own context (`KindModule.context`); null when the kind has none. */
   context: KindContext | null;
+  /** Whether the session's calls get the repo's reference documentation tools. */
+  reference?: boolean;
 };
+
+/** A public text of a report that the posted-text lint refused: where it is in the report, the text, and why. */
+export type TextProblem = { field: string; message: string; text: string };
 
 /**
  * What a kind reads for its prompt beyond the item: text for the prompt, files placed under `/work/inputs`, and a diff that
@@ -303,12 +334,19 @@ export type KindModule = {
   /** The instruction the session gets. */
   prompt(input: SessionInput): string;
   scopeSentence(task: Task): string | null;
-  /** The run's end from the session's report and the harness's own reading of the pod. */
-  end(task: Task, report: SessionReport): RunEnd;
+  /** The run's end from the session's report and the harness's own reading of the pod; `input`: the try's inputs, when a session ran. */
+  end(task: Task, report: SessionReport, input?: SessionInput): RunEnd;
   /** Reads what the prompt needs before the seed (runTask calls it first): a `task` replaces the one run, an `end` is the run's end. */
   beforeRun?(db: Db, task: Task): Promise<{ task: Task } | { end: RunEnd }>;
   /** The kind's context for its prompt (sessionInput calls it). */
   context?(db: Db, task: Task): Promise<KindContext>;
+  /**
+   * The lint of the texts a report would post: problems go back to the session as one fix turn (`stage` first), and what the fix
+   * turn left (`stage` fix) is removed with `strip`.
+   */
+  lint?(db: Db, task: Task, report: SessionReport, o: { stage: "first" | "fix"; statements: string[]; login: string | null }): Promise<TextProblem[]>;
+  /** The report without the texts of `problems`. */
+  strip?(report: SessionReport, problems: TextProblem[]): SessionReport;
   /** The kind's own run when it is more than a seed and a prompt (`update`, `conflict`); the task step dispatches `run ?? runTask`. */
   run?(db: Db, task: Task, run: TaskRun, deps: { session: SessionDeps; gate: GateDeps }): Promise<RunEnd>;
 };

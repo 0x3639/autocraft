@@ -169,6 +169,9 @@ export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: stri
 /** The pod path of the n-th CI log of a task: one file per failing check, so the session reads the whole log with its tools. */
 export const ciLogPath = (n: number, check: string): string => `${INPUT_DIR}/ci/${n}-${check.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80)}.log`;
 export const PR_DIFF_PATH = `${INPUT_DIR}/pr.diff`;
+/** Where the default branch's maintainer documents are placed: the rules (AGENTS.md, stored as AGENTS.txt so no CLI loads it as memory) and the roadmap. */
+export const REPO_DOCS_DIR = `${INPUT_DIR}/repo-docs`;
+export const REPO_DOC_NAMES = ["AGENTS.txt", "ROADMAP.md"] as const;
 
 /**
  * Writes the inputs into the pod: the files `files` names (CI logs, the PR diff), below INPUT_DIR. A transport failure is infra
