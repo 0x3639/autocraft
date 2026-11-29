@@ -17,6 +17,7 @@ import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
+import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { liftMergeBreakers, tripForPostMerge } from "./merge-breaker.ts";
@@ -282,8 +283,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       // The automatic rule takes up only a PR some runner opted in for the repo can review now; otherwise it stays idle
       // (design 2.4, 10.4). Its head is the one the rule judged, so check 11's final review covers it, not a delta review.
       const head = headOf(f);
-      const optedIn = f?.runner.review?.ready === true || (f?.runner.review?.first === null && f.runner.review.why === "busy");
-      if (row.kind === "pr" && head !== null && optedIn && row.state === "idle" && row.goal === null && row.parked === null) {
+      if (row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null) {
         const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
         Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: head });
       }

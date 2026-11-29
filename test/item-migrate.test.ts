@@ -24,12 +24,17 @@ async function seed(db: Db): Promise<void> {
   const run = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).run(...args);
   await run("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)", APP, T);
   await run("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)", LIB, T);
-  // One Task Runner of a maintainer, opted in for acme/app only.
-  await run("INSERT INTO access (login, role) VALUES ('rob', 'maintainer')");
-  await run("INSERT INTO mcp_tokens (login, token_hash, created_at, expires_at, kind, can_run) VALUES ('rob', 'hash-rob', ?, '2027-11-29T00:00:00.000Z', 'runner', 1)", DAY_AGO);
-  await run("INSERT INTO user_settings (login, key, value, updated_at) VALUES ('rob', 'repos', ?, ?)", JSON.stringify([APP]), DAY_AGO);
-  const token = (await db.prepare("SELECT id FROM mcp_tokens WHERE login = 'rob'").get()) as { id: number };
-  await run("INSERT INTO remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at) VALUES (?, 'rob', 'ready', 'claude', '{}', '{}', ?)", token.id, Date.parse(T));
+  // A maintainer's Task Runner that can review now, opted in for acme/app only; another opted in for acme/lib reports no model.
+  const runner = async (login: string, repo: string, models: Record<string, string>) => {
+    await run("INSERT INTO access (login, role) VALUES (?, 'maintainer')", login);
+    await run("INSERT INTO mcp_tokens (login, token_hash, created_at, expires_at, kind, can_run) VALUES (?, ?, ?, '2027-11-29T00:00:00.000Z', 'runner', 1)", login, `hash-${login}`, DAY_AGO);
+    await run("INSERT INTO user_settings (login, key, value, updated_at) VALUES (?, 'repos', ?, ?)", login, JSON.stringify([repo]), DAY_AGO);
+    const token = (await db.prepare("SELECT id FROM mcp_tokens WHERE login = ?").get(login)) as { id: number };
+    await run("INSERT INTO remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at, slots, busy, idle_claim_at) VALUES (?, ?, 'ready', 'claude', ?, '{}', ?, 4, 0, ?)",
+      token.id, login, JSON.stringify(models), Date.parse(T), Date.parse(T));
+  };
+  await runner("rob", APP, { top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" });
+  await runner("sam", LIB, {});
 
   const item = (repo: string, n: number, kind: "pr" | "issue", state = "OPEN") =>
     run("INSERT INTO items (repo, number, kind, state, head_oid, author, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'ann', 'Change', ?, ?)", repo, n, kind, state, kind === "pr" ? `h${n}` : null, DAY_AGO, DAY_AGO);
@@ -53,7 +58,8 @@ async function seed(db: Db): Promise<void> {
   await item(LIB, 3, "pr");
   await run("INSERT INTO items (repo, number, kind, state) VALUES ('other/untracked', 1, 'pr', 'OPEN')");
 
-  // 1: no workflow. 2: the automatic rule's work with a runner opted in; 3: the same with none; 4: an automatic review.
+  // 1: no workflow. 2: the automatic rule's work with an opted-in runner that can review; 3: the same with one that cannot;
+  // 4: an automatic review.
   await status(APP, 2, "running", true);
   await status(LIB, 3, "running", true);
   await status(APP, 4, "queued", false);

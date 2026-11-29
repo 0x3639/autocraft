@@ -19,14 +19,12 @@ import {
   type OldFixSession, type OldItem, type OldPart, type OldRec, type OldReview, type OldWorkflow,
 } from "../db/core-v2-cutover.ts";
 import { endWorkspace } from "../build/workspaces.ts";
-import { loadPermissionDenials } from "../data/access/index.ts";
 import { loadTrackedRepos, loadTrips, readConfig, resumeTrips, SETTINGS } from "../data/control/index.ts";
 import { ensureItemRow, ensureItemRows, eventApplied, insertEventLine, loadItemRows, writeItemRow } from "../data/item/index.ts";
-import { loadRunnerSnapshot } from "../data/runners/index.ts";
 import { insertTask, moveTask } from "../data/task/index.ts";
 import type { Command } from "../commands/contract.ts";
-import { AUTO_RULE, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, itemId, type Ask, type AuthorAsk, type By, type Goal, type ItemKey, type ItemKind, type ItemRow, type Parked, type Part, type Reduced, type State, type Surface, type Via } from "./contract.ts";
-import { optedInFor } from "../runner/core-route.ts";
+import { AUTO_RULE, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, itemId, type Ask, type AuthorAsk, type By, type Goal, type ItemKey, type ItemKind, type ItemRow, type Parked, type Part, type Reduced, type RunnerFacts, type State, type Surface, type Via } from "./contract.ts";
+import { loadRouteView, ruleTakesUp, runnerRoute } from "../runner/core-route.ts";
 import { reduceItem } from "./reduce.ts";
 import { prefetchFreshness } from "./facts.ts";
 import { ask } from "./questions.ts";
@@ -275,13 +273,16 @@ export function intentsOf(items: readonly OldItem[], openPr: (k: ItemKey) => Old
 
 /**
  * The automatic rule's conditions (design 2.4, 10.4): the old planner put the PR on the rule's path (classification, author
- * whitelist, no duplicate), the repo's switch is on, and a Task Runner has opted in for the repo. Null when they hold.
+ * whitelist, no duplicate), the repo's switch is on, and a Task Runner that opted in for the repo takes up its review as the
+ * reducer's `auto-eligible` does (ruleTakesUp). `review` is the repo's review route for work nobody started. Null when they hold.
  */
-export function ruleWhyOf(o: OldItem, repoOn: (repo: string) => boolean, optedIn: (repo: string) => boolean): string | null {
+export function ruleWhyOf(o: OldItem, repoOn: (repo: string) => boolean, review: (repo: string) => RunnerFacts): string | null {
   if (!o.auto) return "not on the automatic merge rule's path (an automatic review or other automatic work)";
   if (!repoOn(o.item.repo)) return "the repo's switch is off";
-  if (!optedIn(o.item.repo)) return "no Task Runner has opted in for the repo";
-  return null;
+  const r = review(o.item.repo);
+  if (ruleTakesUp(r)) return null;
+  if (r.why === "manual-only") return "the repo's ready Task Runners take only work a person asks for (Manual only)";
+  return "no Task Runner that opted in for the repo can review now (none opted in, or each is offline, not ready or without the model)";
 }
 
 /**
@@ -335,12 +336,8 @@ export const migrateDeps: MigrateDeps = {
     return v ? { state: v.state, line: v.line } : null;
   },
   ruleCheck: async (db, now) => {
-    const nowMs = Date.parse(now);
-    const [tracked, snap] = await db.together(() => Promise.all([
-      loadTrackedRepos(db),
-      loadRunnerSnapshot(db, nowMs, { started: async () => ({ live: [], prs: [] }), denials: loadPermissionDenials }),
-    ]));
-    return (o) => ruleWhyOf(o, (repo) => tracked.get(repo)?.on ?? false, (repo) => optedInFor(snap, repo, "review"));
+    const [tracked, route] = await db.together(() => Promise.all([loadTrackedRepos(db), loadRouteView(db, Date.parse(now))]));
+    return (o) => ruleWhyOf(o, (repo) => tracked.get(repo)?.on ?? false, (repo) => runnerRoute(route, { row: null, repo, kind: "review" }));
   },
   endWorkspace: (db, id) => endWorkspace(db, id),
   prefetchFreshness: (db, item, o) => prefetchFreshness(db, item, o),
@@ -387,7 +384,15 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
   const old = await loadOldItems(db, RULE_STATUSES);
   const byKey = new Map(old.map((x) => [itemId(x.item), x]));
   const { intents, notEligible } = intentsOf(old, (k) => byKey.get(itemId(k)) ?? null, await deps.ruleCheck(db, now));
-  report.notEligible = notEligible;
+  // The rule's conditions change with the runners (one goes offline), so an item a run took up under the rule is migrated
+  // whatever the check says later.
+  const migrated = new Set<string>();
+  for (const x of notEligible) {
+    if (!(await eventApplied(db, x.item, MIGRATE_EVENT))) { report.notEligible.push(x); continue; }
+    migrated.add(itemId(x.item));
+    report.items += 1;
+    report.already += 1;
+  }
   const reviews = await oldReviews(db, intents.filter((i) => i.kind === "pr").map((i) => i.item));
 
   for (const i of intents) {
@@ -442,7 +447,7 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
   }
 
   // 4. Every other open item: an idle row with no goal; an existing row is left as it is and counted apart.
-  const intentKeys = new Set(intents.map((i) => itemId(i.item)));
+  const intentKeys = new Set([...intents.map((i) => itemId(i.item)), ...migrated]);
   let after: ItemKey | null = null;
   for (;;) {
     const page = await openItemsPage(db, after, PAGE);
