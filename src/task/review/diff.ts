@@ -239,6 +239,13 @@ export async function gh(args: string[], owner?: string): Promise<{ code: number
 }
 
 /** What a merged PR landed: the commit read (null when the diff is the PR's own) and its diff restricted to the files of the PR's own diff. */
+/** The core REST rate left for the read identity of `owner`, and when it resets (ms); null when it cannot be read. The rate_limit call itself is free. */
+export async function coreRate(owner: string): Promise<{ remaining: number; resetAt: number } | null> {
+  const r = await gh(["api", "rate_limit", "--jq", '"\\(.resources.core.remaining) \\(.resources.core.reset)"'], owner);
+  const [left, reset] = r.code === 0 ? r.out.trim().split(" ").map(Number) : [];
+  return Number.isFinite(left) && Number.isFinite(reset) ? { remaining: left!, resetAt: reset! * 1000 } : null;
+}
+
 export type MergedDiff = { ok: true; sha: string | null; text: string } | { ok: false; tooLarge: boolean; error: string };
 /** `batch`: the PR landed through an integration batch, whose merge commit carries every member. */
 export type MergedFetcher = (repo: string, number: number, opts?: { batch?: boolean }) => Promise<MergedDiff>;

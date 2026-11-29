@@ -132,7 +132,7 @@ export const inputDeps: InputDeps = {
   parts: async (db, item) => (await loadItemRow(db, item))?.parts ?? [],
   question: (db, item) => openQuestion(db, item),
   isPr: async (db, item) => (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number))?.kind === "pr",
-  async prDiff(db, task) {
+  async prDiff(_db, task) {
     if (!task.headAtStart) return null;
     const r = await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff);
     if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
@@ -140,12 +140,13 @@ export const inputDeps: InputDeps = {
   },
   async ciLogs(_db, task) {
     const want = task.trigger.failingChecks;
-    if (!want?.length || !task.headAtStart) return [];
+    const at = task.trigger.ciAt ?? task.headAtStart;
+    if (!want?.length || !at) return [];
     let r: Awaited<ReturnType<typeof readFailure>>;
     try {
-      r = await readFailure(ghText, task.item.repo, task.headAtStart, [], { cap: CI_LOG_CAP });
+      r = await readFailure(ghText, task.item.repo, at, [], { cap: CI_LOG_CAP });
     } catch (e) {
-      throw new InfraError("github", `the CI logs of ${task.item.repo}@${task.headAtStart.slice(0, 8)} could not be read: ${(e as Error).message}`);
+      throw new InfraError("github", `the CI logs of ${task.item.repo}@${at.slice(0, 8)} could not be read: ${(e as Error).message}`);
     }
     if (r.kind === "skip") return [];
     return r.failure.checks.filter((c) => want.includes(c.name))

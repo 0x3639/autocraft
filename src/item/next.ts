@@ -149,7 +149,7 @@ export function nextPr(f: PrFacts): Next {
   const alone = f.merge.failedAlone;
   if (alone && !f.merge.batch) {
     const checks = [...new Set(alone.failing.flatMap((t) => (t.check ? [t.check] : [])))];
-    return start(f, "ci-fix", null, { failingChecks: checks, failingTests: alone.failing.map((t) => t.id), ...(f.redMain ? { redMain: true as const } : {}) }, `Failed alone in merge batch ${alone.batch}`);
+    return start(f, "ci-fix", null, { failingChecks: checks, failingTests: alone.failing.map((t) => t.id), ...(alone.commit ? { ciAt: alone.commit } : {}), ...(f.redMain ? { redMain: true as const } : {}) }, `Failed alone in merge batch ${alone.batch}`);
   }
   // CI is green, or red with no new failures. A rule only a person can satisfy refuses a batched merge as well as a direct
   // one, so check 22 and the approver's access come before the queue.
