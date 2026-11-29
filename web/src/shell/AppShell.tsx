@@ -37,9 +37,9 @@ interface Page {
 const MAIN: Page[] = [
   { to: "/", label: tk("Home"), icon: HouseIcon },
   { to: "/items", label: tk("Items"), icon: ListBulletsIcon },
-  { to: "/queue", label: tk("Work queue"), icon: QueueIcon, also: ["/next", "/batches"] },
+  { to: "/queue", label: tk("Work queue"), icon: QueueIcon },
   { to: "/agents", label: tk("Agents"), icon: RobotIcon },
-  { to: "/stats", label: tk("Stats"), icon: ChartLineUpIcon, also: ["/activity", "/main-ci"] },
+  { to: "/stats", label: tk("Stats"), icon: ChartLineUpIcon, also: ["/main-ci"] },
 ];
 const RUNNER: Page = { to: "/runner", label: tk("Runner"), icon: CpuIcon, also: ["/connect"] };
 const REFERENCE: Page[] = [

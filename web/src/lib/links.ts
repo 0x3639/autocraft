@@ -36,9 +36,6 @@ export const authorPath = (login: string): string => `/authors/${encodeURICompon
 export const itemsListPath = (items: readonly { repo: string; number: number }[]): string =>
   itemsPath(`items:${items.map((i) => `${shortRepo(i.repo)}/${i.number}`).join(",")}`, items.length === 1 ? items[0] : undefined);
 
-/** `/batches/<id>`: the detail page of an integration batch. */
-export const batchPath = (id: number): string => `/batches/${id}`;
-
 /**
  * `photocraft#15343` for a GitHub issue or PR link such as `https://github.com/storytold/photocraft/pull/15343/files#r1`,
  * so a pasted link searches like a typed ref. Anything else comes back unchanged.

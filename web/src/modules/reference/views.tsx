@@ -12,7 +12,7 @@ import { Caches } from "../envs/Caches";
 import { WorkspacesList } from "../workspaces/views";
 import { Fold, LinkRow, List, Loading, RefPage } from "./parts";
 
-const STAGE_ORDER = ["classify", "priority", "duplicates", "decide", "review", "fix", "integrate", "verify"];
+const STAGE_ORDER = ["classify", "priority", "duplicates", "item"];
 const stageRank = (s: string) => {
   const i = STAGE_ORDER.findIndex((x) => s.toLowerCase().includes(x));
   return i < 0 ? STAGE_ORDER.length : i;

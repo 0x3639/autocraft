@@ -95,7 +95,6 @@ export function createHttpApi(): Api {
     }),
     repos: () => get("/api/repos"),
     repoOwners: () => get("/api/repos/owners"),
-    live: () => get("/api/live-board"),
     health: () => get("/api/health"),
     search: (q) => (q.trim() ? get(`/api/search?${new URLSearchParams({ q })}`) : Promise.resolve([])),
     progress: () => get("/api/progress"),
@@ -114,8 +113,6 @@ export function createHttpApi(): Api {
       stats: () => get("/api/v2/stats"),
       request: (body) => post("/api/v2/request", body),
     },
-    itemPeek: (repo, number) => get(`/api/items/${encodeURIComponent(repo)}/${encodeURIComponent(String(number))}/peek`),
-    authorStats: (login) => get(`/api/authors/${encodeURIComponent(login)}`),
     mainCi: () => get("/api/main-ci"),
     contributors: {
       list: (filter) => get(`/api/contributors${qs(filter)}`),
@@ -158,11 +155,6 @@ export function createHttpApi(): Api {
       setScopes: (id, scopes) => post("/api/runners/scopes", { id, ...scopes }),
       rename: (id, label) => post("/api/runners/rename", { id, label }),
     },
-    modelQueue: {
-      get: (f) => get(`/api/model-queue${qs(f ?? {})}`),
-      pick: (id) => post(`/api/model-queue/${encodeURIComponent(String(id))}/pick`, {}),
-      unpick: (id) => post(`/api/model-queue/${encodeURIComponent(String(id))}/unpick`, {}),
-    },
     access: {
       overview: () => get("/api/access"),
       add: (input) => post("/api/access/add", input),
@@ -198,17 +190,10 @@ export function createHttpApi(): Api {
       unlinkOwn: () => post("/api/account/discord/unlink", {}),
       linkCode: () => post("/api/account/discord/code", {}),
     },
-    classifiers: {
-      report: (sel) => get(`/api/classifiers${qs(sel)}`),
-      disagreements: (f) => get(`/api/classifiers/disagreements${qs(f)}`),
-    },
-    cost: (run) => get(`/api/cost${qs({ run })}`),
-    downloads: (range, app) => get(`/api/downloads${qs({ range, app })}`),
     pipeline: {
       overview: () => get("/api/pipeline"),
       jobs: (f) => get(`/api/pipeline/jobs${qs(f)}`),
       job: (id) => get(`/api/pipeline/jobs/${id}`),
-      run: (step, params) => post("/api/pipeline/jobs", { step, params }),
       cancel: (id) => post(`/api/pipeline/jobs/${id}/cancel`),
       state: () => get("/api/pipeline/state"),
       setEnabled: (enabled) => put("/api/pipeline/state", { enabled }),
@@ -244,9 +229,6 @@ export function createHttpApi(): Api {
       cancel: (id) => post(`/api/tasks/${id}/cancel`),
     },
     agents: {
-      list: (f) => get(`/api/agents${qs(f)}`),
-      get: (id) => get(`/api/agents/${id}`),
-      refusals: (window) => get(`/api/agents/refusals${qs({ window })}`),
       transcript: (runId, id) => get(`/api/agents/${runId}/transcripts/${id}`),
     },
     transcriptStore: {
@@ -255,7 +237,6 @@ export function createHttpApi(): Api {
       clear: () => del("/api/admin/transcript-store"),
       test: (input) => post("/api/admin/transcript-store/test", input ?? {}),
     },
-    rates: (window) => get(`/api/rates${qs({ window })}`),
     prompts: () => get("/api/prompts"),
     prompt: {
       get: (id) => get(`/api/prompts/${encodeURIComponent(id)}`),

@@ -137,7 +137,7 @@ function RepoPage({ name }: { name: string }) {
       ) : (
         <>
           <p className="text-sm text-ink/80">
-            {counts(r)} · <Link to={`/items?repo=${name}&show=all`} className="rounded text-accent-ink underline underline-offset-2">{t("Items")}</Link>
+            {counts(r)} · <Link to={`/items?repo=${encodeURIComponent(name)}`} className="rounded text-accent-ink underline underline-offset-2">{t("Items")}</Link>
           </p>
           <div className="flex min-h-11 items-center justify-between gap-3 text-md">
             <span className="flex flex-col">

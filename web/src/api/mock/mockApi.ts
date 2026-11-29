@@ -8,15 +8,11 @@ import { createV2Mock } from "./v2Mock";
 import { createHealthMock } from "./healthMock";
 import { createMaintainMock } from "./maintainMock";
 import { createRepoSwitchMock } from "./repoSwitchMock";
-import { createItemPagesMock, type ItemPagesApi } from "./itemPagesMock";
-import { authorStatsFor } from "./browseMock";
 import { createBuildMock } from "./buildMock";
 import { createWorkspacesMock } from "./workspacesMock";
 import { createPipelineMock } from "./pipelineMock";
 import { createPromptsMock } from "./promptsMock";
 import { semanticHits } from "./similarFixtures";
-import { downloadsReport } from "./downloadsMock";
-import { classifierReport, costReport, disagreementList } from "./insightFixtures";
 import type { DiscordFilingAdded, DiscordSetup } from "../types";
 import { mainCi } from "./mainCiMock";
 import { MOCK_USERS, mockOwnerOf, NOW, REPOS, SEARCH_POOL, progress, type MockRole } from "./fixtures";
@@ -111,13 +107,12 @@ export function createMockApi(): Api {
       : { channelId: "900000000000102", roleId: "9000000000000777", guildId: "9000000000000001", posted: { messageId: "9000000000005555", error: null, at: new Date(Date.now() - 2 * 3_600_000).toISOString() } },
   };
   const mcpMock = createMcpMock(me, changed);
-  const api: Omit<Api, keyof ItemPagesApi> = {
+  const api: Api = {
     me: Object.assign(() => wait(me, 10), {
       settings: mcpMock.meSettings,
     }),
     repos: () => wait(REPOS, 10),
     repoOwners: () => wait(Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), 10),
-    authorStats: (login) => wait(authorStatsFor(login)),
     discord: {
       setup: () => wait(structuredClone(discord)),
       setChannel(channelId, watched) {
@@ -213,16 +208,9 @@ export function createMockApi(): Api {
     mcp: mcpMock.mcp,
     inference: mcpMock.inference,
     runners: mcpMock.runners,
-    modelQueue: mcpMock.modelQueue,
-    classifiers: {
-      report: (sel) => wait(classifierReport(sel), 80),
-      disagreements: (f) => wait(disagreementList(f), 60),
-    },
-    cost: (run) => wait(costReport(run), 80),
-    downloads: (range, app) => wait(downloadsReport(range, app), 80),
     ...createPipelineMock(me, changed),
     ...createAgentsMock(),
-    ...createHealthMock(() => MOCK_USERS[mockRole()].role),
+    ...createHealthMock(),
     ...createBuildMock(me, changed),
     ...createWorkspacesMock(me),
     ...createMaintainMock(me),
@@ -237,5 +225,5 @@ export function createMockApi(): Api {
     },
     semanticSearch: (q) => wait(semanticHits(q), 90),
   };
-  return { ...api, ...createItemPagesMock() };
+  return api;
 }
