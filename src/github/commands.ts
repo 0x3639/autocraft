@@ -18,6 +18,8 @@
 import { actorOf, type AccessRow } from "../data/access/index.ts";
 import { requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
+import { setting, SETTINGS } from "../data/control/index.ts";
+import { sendRequest } from "./commands-request.ts";
 import {
   loadCommandWork, loadNudges, markQuestionShown, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState,
 } from "../data/workflow/index.ts";
@@ -81,7 +83,8 @@ export async function queueCommand(db: Db, repo: string, event: string, payload:
   const parsed = parseComment(comment.body, await commentNames(db, slug), { repo });
   if (!parsed) return false;
   const url = typeof comment.html_url === "string" && comment.html_url.startsWith("https://") ? comment.html_url : undefined;
-  await recordSaid(db, { login, via: "github", text: typeof comment.body === "string" ? comment.body.slice(0, 65_536) : "", items: [{ repo, number }], by: null, githubCommentId: commentId, ...(url ? { payload: { url } } : {}) });
+  // Under the new core request() records what was said, as an event of the item.
+  if (!await coreV2(db)) await recordSaid(db, { login, via: "github", text: typeof comment.body === "string" ? comment.body.slice(0, 65_536) : "", items: [{ repo, number }], by: null, githubCommentId: commentId, ...(url ? { payload: { url } } : {}) });
   return await queueCommands(db, [{
     comment_id: commentId, repo, number, pr: issue.pull_request ? 1 : 0, login, github_id: githubId,
     created_at: new Date(created).toISOString(), requested_at: now.toISOString(), parsed: JSON.stringify(parsed),
@@ -89,6 +92,9 @@ export async function queueCommand(db: Db, repo: string, event: string, payload:
 }
 
 type Row = CommandRow;
+
+/** Whether comments are carried out by request() (the core_v2 setting) rather than the old command core. */
+const coreV2 = async (db: Db): Promise<boolean> => SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name));
 
 /** The comment as GitHub has it now: `gone` when it was deleted. */
 export type CommentNow = { kind: "ok"; authorId: number | null; body: string } | { kind: "gone" };
@@ -123,7 +129,7 @@ const refOf = (r: { repo: string; number: number }): string => `${r.repo}#${r.nu
 
 type OpenPrsClosing = (db: Db, repo: string, issue: number) => Promise<number[]>;
 /** One drain: where each settled row went (its state, result and whether an answer is to post), and the closing-PR reader. */
-type Drain = { settled: Map<number, Row>; closing: OpenPrsClosing };
+type Drain = { settled: Map<number, Row>; closing: OpenPrsClosing; v2: boolean };
 
 /** Write access from the app's answer; "transient" when GitHub could not answer or the app cannot ask (the command is tried again until it expires). */
 async function liveWrite(db: Db, r: Row, deps: CommandDeps): Promise<"ok" | "no" | "transient"> {
@@ -336,6 +342,24 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   const allowed = !await actRefusal(db, actor, r.repo);
   const reply = !await quietFor(db, d, r);
   const ref = refOf(r);
+  if (d.v2) {
+    // request() reads the text itself: a question is an `ask`, free-form work a `do`. A comment acts on its own item only, and an
+    // answer that may run work on a PR is pinned to the head it was written at.
+    const listed = again.kind !== "ambiguous" ? again.items ?? [] : [];
+    const text = c.kind === "ok" ? addressedText(c.body, names) : "";
+    const line = listed.some((i) => !isOwnItem(i, r.repo, r.number))
+      ? t("On GitHub a command acts on the item it is written on. Send it there, or from the dashboard, Discord or your agent.")
+      : head === null ? t("{ref} changed after the command was written. Send it again.", { ref: `${slugOf(r.repo)}#${r.number}` }) : null;
+    if (line !== null) { await settle(db, d, r, "refused", line, now, { reply, allowed }); return "settled"; }
+    try {
+      const out = await sendRequest(db, { repo: r.repo, number: r.number, login: r.login, githubId: Number(r.github_id), commentId: Number(r.comment_id), text, names, canWrite: perm === "ok", now: () => clock().toISOString() });
+      await settle(db, d, r, out.ok ? "done" : "refused", out.line, now, { reply, allowed });
+    } catch (e) {
+      deps.log?.(`github command ${ref}: ${oneLine(String((e as Error)?.message ?? e))}`);
+      await settle(db, d, r, "refused", NOT_RUN, now, { reply, allowed });
+    }
+    return "settled";
+  }
   const question = c.kind === "ok" ? commentQuestion(c.body, names) : null;
   if (question !== null) {
     // A question on a quiet pull request is not answered there (only an operator gets this far).
@@ -499,7 +523,7 @@ async function answer(db: Db, d: Drain, r: Row, deps: CommandDeps): Promise<"pos
     reply = "failed";
   } else {
     try {
-      const out = await ghComment({ db, login: stranger ? AUDIT_LOGIN : r.login, mint: deps.mint }, g, deps.exec ?? defaultExec, "github-command-reply", { repo: r.repo, number: r.number, pr: r.pr === 1 }, r.model ? { by: "model", kind: "answer", model: r.model } : { by: "fixed-operator" }, answerText(r), { comment: Number(r.comment_id), command: r.command });
+      const out = await ghComment({ db, login: stranger ? AUDIT_LOGIN : r.login, mint: deps.mint }, g, deps.exec ?? defaultExec, "github-command-reply", { repo: r.repo, number: r.number, pr: r.pr === 1 }, r.model ? { by: "model", kind: "answer", model: r.model } : { by: "fixed-operator" }, answerText(d.v2 ? { ...r, command: "answer" } : r), { comment: Number(r.comment_id), command: r.command });
       reply = out.code === 0 ? "posted" : "failed";
       if (out.code !== 0) deps.log?.(`github command ${refOf(r)}: the answer failed: ${oneLine(out.stderr || out.stdout)}`);
     } catch (e) {
@@ -524,7 +548,7 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
   // retries cannot fill the limit drain after drain either.
   const rows = await loadCommandWork(db, { limit: DRAIN_ROWS, retryBefore: new Date(t0.getTime() - RETRY_MS).toISOString() });
   const { openPrsClosing } = await import("../dash/api/queue-page.ts");
-  const d: Drain = { settled: new Map(), closing: openPrsClosing };
+  const d: Drain = { settled: new Map(), closing: openPrsClosing, v2: await coreV2(db) };
   let settled = 0, calls = 0;
   for (const r0 of rows) {
     if (calls >= (deps.limit ?? 10)) break;
