@@ -1,0 +1,85 @@
+// Fake workspace and build pods (design 10.2): the workspace seam of the item session and the gate's lint. A pool that is
+// not ready, or a scripted failure, throws that layer's InfraError; a pool coming back sends `pod-ready`.
+import { itemId, refs, type ItemKey, type RecheckKey } from "../../src/item/contract.ts";
+import { InfraError } from "../../src/effects/infra.ts";
+import type { GateDeps } from "../../src/task/gate.ts";
+import type { WorkspaceDeps } from "../../src/task/workspace.ts";
+import type { InfraLayer } from "../../src/task/contract.ts";
+import type { FakePods } from "./contract.ts";
+import { send, sha, type SimState } from "./world.ts";
+
+type Pool = "workspace" | "build";
+
+export type SimPods = FakePods & {
+  workspace: WorkspaceDeps;
+  gate: Omit<GateDeps, "push">;
+  /** The session made a change in the item's workspace: the next readChange returns a commit. */
+  change(item: ItemKey): void;
+  /** Pod starts, by pool. */
+  starts(): Record<Pool, number>;
+};
+
+export function fakePods(state: SimState): SimPods {
+  const down = new Set<string>();
+  const failures: Record<Pool, InfraLayer[]> = { workspace: [], build: [] };
+  const changes = new Set<string>();
+  const owners = new Map<string, ItemKey>();
+  const started: Record<Pool, number> = { workspace: 0, build: 0 };
+  const poolKey = (pool: Pool, repo: string) => `${pool}:${repo}`;
+
+  const start = (pool: Pool, repo: string): void => {
+    const layer = failures[pool].shift();
+    if (layer) throw new InfraError(layer, `simulated ${layer} failure starting a ${pool} pod`);
+    if (down.has(poolKey(pool, repo))) throw new InfraError("pod", `no ${pool} pod for ${repo} can start`);
+    started[pool]++;
+  };
+
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(_db, session, seed) {
+      start("workspace", session.item.repo);
+      const head = state.items.get(itemId(session.item))?.head ?? seed.ref ?? "";
+      const id = `sim-ws-${state.seq++}`;
+      owners.set(id, session.item);
+      return { id, repo: session.item.repo, head };
+    },
+    async placeInputs() {},
+    async readChange(_db, ws) {
+      const item = owners.get(ws.id);
+      if (!item || !changes.delete(itemId(item))) return null;
+      return { commit: sha(state, `${itemId(item)}:change`), diff: [{ path: "src/lib.rs", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new\n" }] };
+    },
+    async releaseWorkspace(_db, ws) {
+      owners.delete(ws.id);
+    },
+  };
+
+  return {
+    async ready(pool, repo, ready) {
+      const k = poolKey(pool, repo);
+      if (ready === !down.has(k)) return;
+      if (ready) down.delete(k);
+      else down.add(k);
+      if (!ready) return;
+      const keys: RecheckKey[] = [{ kind: "pod", ref: refs.pool(pool, repo) }];
+      if (pool === "workspace") keys.push({ kind: "infra", ref: "workspace" });
+      await send(state, { kind: "pod-ready", at: state.clock.now(), repo, pool, keys });
+    },
+    fail(pool, layer, n) {
+      for (let i = 0; i < n; i++) failures[pool].push(layer);
+    },
+    workspace,
+    gate: {
+      async lint(input) {
+        start("build", input.repo);
+        return [];
+      },
+      async pushCheck() {
+        return [];
+      },
+    },
+    change(item) {
+      changes.add(itemId(item));
+    },
+    starts: () => ({ ...started }),
+  };
+}

@@ -1,0 +1,145 @@
+// One simulated world (design 10.2): a fake GitHub over the mirror tables, fake Task Runners and pods, and the clock, over
+// one database. The fakes are the seams of CoreDeps plus the outside world the core reads. Every write the core makes
+// reaches GitHub only through them, so `writes()` is the complete record of what AutoCraft did.
+import { createHash } from "node:crypto";
+import type { Db } from "../../src/db/index.ts";
+import { queryDb, type QueryDb } from "../../src/db/query-db.ts";
+import type { Event, FailingTest, ItemId, ItemKey } from "../../src/item/contract.ts";
+import type { Request, RequestResult } from "../../src/commands/contract.ts";
+import { emit } from "../../src/item/events.ts";
+import { request } from "../../src/commands/request.ts";
+import { simClock, type Clock } from "./clock.ts";
+import type { SimWorld } from "./contract.ts";
+import { fakeGithub, type SimGithub } from "./github.ts";
+import { fakeRunners, type SimRunners } from "./runners.ts";
+import { fakePods, type SimPods } from "./pods.ts";
+
+/** The app's GitHub login, the author of its comments and the mention that addresses it. */
+export const SIM_APP = "autocraft-sim[bot]";
+export const SIM_MENTION = "@autocraft-sim";
+/** The one required check of every simulated repo. */
+export const SIM_CHECK = "ci / test";
+export const DEFAULT_CI_MS = 10 * 60_000;
+
+/** The core's two entry points the fakes call: events (the mirror's, the runners', the pods') and a person's request. */
+export type SimCore = {
+  emit(db: Db, ...events: Event[]): Promise<void>;
+  request(db: Db, req: Request): Promise<RequestResult>;
+};
+
+/** The real entry points. */
+export const realCore: SimCore = { emit, request };
+
+/** Entry points that only record what reached them, for running a scenario before the core is built. */
+export function recordingCore(): SimCore & { events: Event[]; requests: Request[] } {
+  const events: Event[] = [];
+  const requests: Request[] = [];
+  return {
+    events,
+    requests,
+    emit: async (_db, ...e) => { events.push(...e); },
+    request: async (_db, req) => {
+      requests.push(req);
+      return { kind: "refused", code: "core-off", line: "The core is not running." };
+    },
+  };
+}
+
+/** One write that reached GitHub, or a notice to a person. `head` is the head it was made at, where it names one. */
+export type Write = { at: string; item: ItemKey | null; kind: string; as: string | null; head?: string; detail?: string };
+
+export type RepoSim = {
+  name: string;
+  defaultBranch: string;
+  /** How long CI takes at a head when the scenario does not say. */
+  ciMs: number;
+  mainHead: string;
+  mainRed: boolean;
+  next: number;
+};
+
+export type ItemSim = {
+  key: ItemKey;
+  kind: "pr" | "issue";
+  author: string;
+  state: "open" | "merged" | "closed";
+  head: string | null;
+  /** Every head in order, with who made it (null: AutoCraft). */
+  heads: { sha: string; by: string | null; at: string }[];
+  branch: string | null;
+  fork: boolean;
+  draft: boolean;
+  mergeable: "mergeable" | "conflicting" | "unknown";
+  /** The issue its merge closes (an implementation PR). */
+  closes: ItemKey | null;
+  /** Heads whose CI result the scenario gave, so no default result is written for them. */
+  scripted: Set<string>;
+  /** Heads whose fork runs wait for approval. */
+  awaitingApproval: Set<string>;
+  /** The last CI result at the head, for a rerun: transient failures pass on the rerun. */
+  ci: Map<string, { state: "green" | "red" | "pending"; failing: FailingTest[]; transient: boolean }>;
+};
+
+export type SimState = {
+  db: Db;
+  q: QueryDb;
+  clock: Clock;
+  core: SimCore;
+  repos: Map<string, RepoSim>;
+  items: Map<ItemId, ItemSim>;
+  writes: Write[];
+  /** Pushes and merges outside invariant I8 (design 2.5), found when they were made. */
+  outsideI8: (Write & { why: string })[];
+  /** Comments that carried a command: their items are expected to have a row. */
+  commanded: Set<ItemId>;
+  seq: number;
+  emitted: number;
+};
+
+/** The world with the simulator's own controls beside the contract's fakes. */
+export type Sim = SimWorld & { github: SimGithub; runners: SimRunners; pods: SimPods; clock: Clock; state: SimState };
+
+const sims = new WeakMap<SimWorld, Sim>();
+
+/** The full simulator of a world simWorld built. */
+export function sim(world: SimWorld): Sim {
+  const s = sims.get(world);
+  if (!s) throw new Error("sim: this world was not built by simWorld");
+  return s;
+}
+
+/** A fresh 40-hex commit id. */
+export function sha(state: SimState, label: string): string {
+  return createHash("sha1").update(`${label}:${state.seq++}`).digest("hex");
+}
+
+/** Hands events to the core and counts them. */
+export async function send(state: SimState, ...events: Event[]): Promise<void> {
+  if (!events.length) return;
+  state.emitted += events.length;
+  await state.core.emit(state.db, ...events);
+}
+
+export type SimOptions = {
+  /** The core's entry points; the real ones by default. */
+  core?: SimCore;
+  /** Default CI time of every repo. */
+  ciMs?: number;
+};
+
+/** Builds the fakes over `db`, starting the clock at `start`. */
+export function simWorld(db: Db, start: string, o: SimOptions = {}): Sim {
+  const state: SimState = {
+    db, q: queryDb(db), clock: simClock(start), core: o.core ?? realCore,
+    repos: new Map(), items: new Map(), writes: [], outsideI8: [], commanded: new Set(), seq: 0, emitted: 0,
+  };
+  const pods = fakePods(state);
+  const runners = fakeRunners(state, pods);
+  const github = fakeGithub(state, o.ciMs ?? DEFAULT_CI_MS);
+  const world: Sim = {
+    db, clock: state.clock, github, runners, pods, state,
+    deps: { session: { turn: runners.turn, workspace: pods.workspace }, gate: { ...pods.gate, push: github.gatePush }, send: github.sendEffect, merge: github.mergeAdapter },
+  };
+  sims.set(world, world);
+  return world;
+}
