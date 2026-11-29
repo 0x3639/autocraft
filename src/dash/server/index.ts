@@ -35,7 +35,6 @@ import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
 import { saveUserTokens } from "./user-tokens.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
-import { retryWaiting } from "../../github/user-lane.ts";
 import { appPermission } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
@@ -555,7 +554,6 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
           return { r: errorPage(nonce, 403, "Not authorised", "Sign in to the dashboard as the GitHub account you authorize, then try again."), cookies: clear };
         }
         await saveUserTokens(db, box, s.login, who.id, tokens);
-        await retryWaiting(db, s.login);
         await audit(db, s.login, "github-app-authorize", s.login, { ip });
         return { r: { redirect: safeReturnTo(row.return_to.slice(AUTHORIZE_PREFIX.length)) }, cookies: clear };
       }
@@ -571,7 +569,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       }
       if (await changed()) return { r: errorPage(nonce, 400, "Sign-in failed", "The GitHub identity changed during sign-in. Start again."), cookies: clear };
       const id = await createSession(db, box, access.login, tokens, req.headers["user-agent"]);
-      if (startedAs === "app") { await saveUserTokens(db, box, access.login, who.id, tokens); await retryWaiting(db, access.login); }
+      if (startedAs === "app") { await saveUserTokens(db, box, access.login, who.id, tokens); }
       await audit(db, access.login, "sign-in", access.login, { ip });
       return {
         r: { redirect: safeReturnTo(row.return_to) },

@@ -59,9 +59,9 @@ import { loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTr
 import type { BatchRow, StageRow } from "../data/merge/types.ts";
 import { loadChecks, loadItems, loadMainCiAt } from "../data/mirror/index.ts";
 import { BEHIND_REBUILDS, BEHIND_REBUILT, sizeOf } from "../core/rules.ts";
-import { addStageEvents } from "../data/planner/index.ts";
+import { addStageEvents } from "../data/stages/index.ts";
 import { loadItemAreas } from "../data/triage/index.ts";
-import { loadRepoScopes } from "../data/workflow/index.ts";
+import { loadRepoScopes } from "../data/control/index.ts";
 import { afterBatch } from "./controls.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";

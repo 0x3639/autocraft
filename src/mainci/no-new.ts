@@ -8,7 +8,7 @@ import type { Gh } from "../merge/safe-merge.ts";
 import { gh as ghRead } from "../task/review/diff.ts";
 import { readFailure, type CiFailure, type FailedCheck, type Reading } from "../task/ci-logs.ts";
 import { crashed, failedTargets, summaryTests, testLocations } from "../core/failure-locations.ts";
-import type { CiState } from "../core/evidence.ts";
+import type { CiState } from "../merge/ci-state.ts";
 import { CIFIX_UNREAD_DELAYS_MS, passesNote, repeatAfter } from "../core/rules.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { failureIds, failureKey, loadMainFailures, loadOwnIntegration, loadVsMain, loadVsMainAt, saveMainFailures, saveVsMain, type CheckFailures, type VsMainRow } from "../data/merge/index.ts";
@@ -18,7 +18,7 @@ import type { PrChecks } from "../review/checks.ts";
 import type { KeySource } from "../data/keys.ts";
 import type { Db } from "../db/index.ts";
 import { slugOf } from "../owners.ts";
-import { loadStartedRefs } from "../data/workflow/index.ts";
+import { loadStartedRefs } from "../data/control/started.ts";
 import type { FailingTest } from "../item/contract.ts";
 
 /**

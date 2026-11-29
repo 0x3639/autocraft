@@ -6,7 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { parseSearch } from "../../db/search.ts";
 import { hiddenRepos } from "../control/fragments.ts";
-import { inScopeExpr } from "../workflow/fragments.ts";
+import { inScopeExpr } from "../control/started.ts";
 import type { KeySource } from "../keys.ts";
 import { joinKeys, keyChunks, presetColumns, qualified, refKey, splitKey, type AnyQ } from "./shared.ts";
 import type { HiddenRepos, ItemFilter, ItemHashes, ItemHit, ItemKind, ItemOf, ItemPreset, ItemRef, ItemShown, OpenPrRow, PrMirror, RefKey, SnippetMarks } from "./types.ts";

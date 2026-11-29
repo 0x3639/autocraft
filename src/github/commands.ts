@@ -328,7 +328,7 @@ async function carryOutAnswer(db: Db, d: Drain, r: Row, deps: CommandDeps, now: 
   return "settled";
 }
 
-, without quoted, fenced or hidden lines: what the model reads. */
+/** The comment from its first line addressed to the app on, without quoted, fenced or hidden lines: what request() reads. */
 function addressedText(body: string, names: readonly string[]): string {
   const lines = commentLines(body.slice(0, 65_536));
   const at = lines.findIndex((l) => names.some((n) => l.toLowerCase().startsWith(`@${n.toLowerCase()}`)));

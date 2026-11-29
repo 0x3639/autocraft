@@ -9,7 +9,7 @@ import { BEHIND_REFUSAL, ciAllows, STALE_CI_REFUSAL, UP_TO_DATE_REFUSAL } from "
 import { DRAFT_REFUSAL } from "./safe-merge.ts";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ciAt, type CiState } from "../core/evidence.ts";
+import { ciAt, type CiState } from "./ci-state.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
 import { guardRepo, liveOf } from "../github/guard.ts";
 import { claimForWork } from "../github/claim.ts";

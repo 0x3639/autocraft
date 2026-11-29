@@ -5,7 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
 import { hiddenRepos } from "../control/fragments.ts";
 import { applyLocal } from "../mirror/index.ts";
-import { addStageEvents } from "../planner/index.ts";
+import { addStageEvents } from "../stages/index.ts";
 import { loadItemAreas } from "../triage/index.ts";
 import { batchViews, headOf, holdsMembers, publishDelayMs, refOf, short, toBatchView } from "./read.ts";
 import { ACTIVE_BATCH, MAX_BATCH, PUBLISH_FAILED, START_BATCH } from "./types.ts";

@@ -1,7 +1,13 @@
 import type { Selectable } from "kysely";
 import type { DB } from "../../db/types.ts";
-import type { OutcomePush } from "../../core/evidence.ts";
 import type { InstanceConfig } from "./settings.ts";
+
+/** A push of ours that moved a PR's head: the head it was made on and its commit. */
+export type OwnPush = { from: string; to: string };
+/** A row of `push_outcomes` that names the head it was made on. */
+export type OutcomePush = OwnPush & { action: string; at: string };
+/** A row of `own_pushes`: a push recorded right before it was made. */
+export type MadePush = OwnPush & { action: string; at: string; lines: number | null; landed: boolean };
 
 /** The repos a viewer may not see; a list from the dashboard carries the visible repos in `visible`. */
 export type HiddenRepos = string[] & { visible?: string[] };

@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { finalTakeAtLatestHead, premergeClean } from "../review/fragments.ts";
-import { handedOverAt } from "../workflow/fragments.ts";
+import { queuedAtExpr } from "../control/started.ts";
 import { batchViews, headOf, holdsMembers, mergedInfoOf, refOf, toBatchView } from "./read.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON } from "./types.ts";
 import { batchOutrun } from "../../core/rules.ts";
@@ -129,7 +129,7 @@ function membersReviewed(db: Db, eb: any) {
   return eb.case().when(eb.not(eb.exists(eb.selectFrom("merge_batch_prs as mr").select(eb.lit(1).as("one")).whereRef("mr.batch_id", "=", "b.id")
     .where((w: any) => w.not(w.or([
       finalTakeAtLatestHead(w, "b.repo", "mr.number", "mr.head_oid"),
-      w.and([handedOverAt(w, "b.repo", "mr.number", "mr.head_oid"), premergeClean(db, w, "b.repo", "mr.number", "mr.head_oid")]),
+      w.and([queuedAtExpr(w, "b.repo", "mr.number", "mr.head_oid"), premergeClean(db, w, "b.repo", "mr.number", "mr.head_oid")]),
     ])))))).then(1).else(0).end().as("members_reviewed");
 }
 

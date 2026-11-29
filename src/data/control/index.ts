@@ -4,6 +4,7 @@ export * from "./hidden.ts";
 export * from "./ping.ts";
 export { hiddenTestExpr } from "./fragments.ts";
 export * from "./switch.ts";
+export * from "./scope.ts";
 export * from "./mainfix-approval.ts";
 export * from "./limits.ts";
 export * from "./trips.ts";

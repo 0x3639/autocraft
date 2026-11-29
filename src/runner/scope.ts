@@ -1,7 +1,7 @@
 // The repos the pipeline works, one rule per kind of work (src/core/scope.ts).
 import { repoInScope, type ScopeFor } from "../core/scope.ts";
 import type { Db } from "../db/index.ts";
-import { loadRepoScopes } from "../data/workflow/index.ts";
+import { loadRepoScopes } from "../data/control/index.ts";
 
 /** The repos in scope for `o.for` (`work` when omitted). */
 export async function scopeRepos(db: Db, o: { for?: ScopeFor } = {}): Promise<Set<string>> {

@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { loadTrackedRepos } from "../control/index.ts";
 import { loadBatchesByTask } from "../merge/index.ts";
-import { loadStartedRefs } from "../workflow/index.ts";
+import { loadStartedRefs } from "../control/started.ts";
 import { ENV_COLUMNS, hasPatchExpr, TASK_COLUMNS, toEnv, toEnvTask, toTask, type EnvDbRow, type RunningRow, type TaskDbRow } from "./rows.ts";
 import { loadSizings, loadWarmFacts } from "./sizes.ts";
 import { loadWorkerUpdate } from "./build-state.ts";
@@ -37,7 +37,7 @@ export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm
   const [sizings, warmFacts, started, batches] = await db.together(async () => await Promise.all([
     repos.length ? loadSizings(db, repos) : Promise.resolve(new Map()),
     warm?.image && warmRepos.length ? loadWarmFacts(db, warmRepos, { version: warm.version, rev: warm.rev, image: warm.image }) : Promise.resolve(new Map()),
-    repos.length ? loadStartedRefs(db, { repos, openOnly: true }) : Promise.resolve(new Set<string>()),
+    repos.length ? loadStartedRefs(db, { repos }) : Promise.resolve(new Set<string>()),
     candidates.length ? loadBatchesByTask(db, candidates.map((t) => t.id)) : Promise.resolve(new Map()),
   ]));
   return {

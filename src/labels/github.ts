@@ -11,7 +11,7 @@ import { ALL_LABELS, type LabelDef } from "./set.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { ownerOf } from "../owners.ts";
 import { applyLocal } from "../data/mirror/index.ts";
-import { addStageEvents } from "../data/planner/index.ts";
+import { addStageEvents } from "../data/stages/index.ts";
 import type { Db } from "../db/index.ts";
 
 export const BATCH = 10;          // mutations per request
