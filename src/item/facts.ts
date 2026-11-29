@@ -14,7 +14,7 @@ import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItems, loadLa
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
 import { countMerges, loadBatches, loadBatchMembership, loadMainFailures, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissionDenials, loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
-import { loadRunnerSnapshot, STATUS_FRESH_MS, type RunnerSnapshot } from "../data/runners/index.ts";
+import { loadRunnerSnapshot, STATUS_FRESH_MS, type RunnerSnapshot, type UserSettings } from "../data/runners/index.ts";
 import { loadEnvs } from "../data/build/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { reposWithNoCi } from "../merge/no-ci.ts";
@@ -224,6 +224,21 @@ export function ownRunner(s: RunnerSnapshot, login: string, repo: string, now: n
   return { first: login, ready: false, why: "offline", ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) };
 }
 
+/** A user's Task Runner settings let their runners take `kind` tasks of the repo that nobody asked them for. */
+function optsIn(st: UserSettings, repo: string, kind: TaskKind): boolean {
+  const choice = TASK_CHOICE[kind];
+  return !st.manualOnly && (st.repos.length === 0 || st.repos.includes(repo)) && !(choice && st.skipTasks.includes(choice));
+}
+
+/**
+ * Whether some Task Runner, online or not, has opted in for the repo's `kind` tasks: the condition of the automatic merge
+ * rule (design 2.4), whose work goes only to opted-in runners.
+ */
+export function optedInFor(s: RunnerSnapshot, repo: string, kind: TaskKind): boolean {
+  const canWrite = canWriteOf(s);
+  return s.runners.some((r) => canWrite(r.login, repo) && optsIn(settingsOf(s, r.login), repo, kind));
+}
+
 /**
  * The route of one model kind: the approver's or starter's runner first, then the runners whose users opted in for the repo
  * and that task; a red-main PR's ci-fix also takes runners opted in for Fix red main, Manual only or not (owner, 11-28).
@@ -232,12 +247,12 @@ export function runnerRoute(s: RunnerSnapshot, o: { row: ItemRow; repo: string; 
   const first = firstLogin(o.row);
   const own = first ? ownRunner(s, first, o.repo, o.now) : null;
   if (own?.ready) return own;
-  const canWrite = canWriteOf(s), choice = TASK_CHOICE[o.kind];
+  const canWrite = canWriteOf(s);
   const ready = s.runners.filter((r) => freshReady(s, r, o.now) && canWrite(r.login, o.repo));
   const takes = ready.some((r) => {
     const st = settingsOf(s, r.login);
     if (o.redMain && o.kind === "ci-fix" && st.fixRedMain && fixRedMainCovers(st, [o.repo])) return true;
-    return !st.manualOnly && (st.repos.length === 0 || st.repos.includes(o.repo)) && !(choice && st.skipTasks.includes(choice));
+    return optsIn(st, o.repo, o.kind);
   });
   if (takes) return { first, ready: true };
   if (own) return own;

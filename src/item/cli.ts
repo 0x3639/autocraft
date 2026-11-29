@@ -14,13 +14,15 @@ export const commands = {
       if (what === "migrate") {
         const report = await migrate(await openDb(), { dryRun, now: new Date().toISOString() });
         console.log(JSON.stringify(report, null, 2));
+        if (!dryRun && report.refused.length) process.exit(1);
         return;
       }
       if (what === "export-intent") {
         const i = rest.indexOf("--since");
         const since = i >= 0 ? rest[i + 1] : undefined;
         if (!since || Number.isNaN(Date.parse(since))) { console.error(USAGE); process.exit(2); }
-        const report = await exportIntent(await openDb(), { since, dryRun });
+        // Stored times are ISO strings compared as text: the bound is written the same way.
+        const report = await exportIntent(await openDb(), { since: new Date(since).toISOString(), dryRun });
         console.log(JSON.stringify(report, null, 2));
         return;
       }
