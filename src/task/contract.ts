@@ -66,6 +66,12 @@ export type TaskTrigger = {
   /** A preset of `do` (autorepin). */
   preset?: "autorepin";
   /**
+   * An autorepin's upstream pull request in a tracked repo and the branch its merge must reach (`via`), set where the task is
+   * made: from the command's target, or by next() for a found link. Absent: the target names no tracked repo, or is `off`.
+   */
+  upstream?: ItemKey;
+  via?: string;
+  /**
    * `conflict` of a PR whose branch cannot take the default branch from AutoCraft (a fork the merge would give CI workflow
    * changes): the resolved merge stays on AutoCraft's side, and a merge batch merges the PR's head with the resolved tree.
    * Nothing is pushed to the PR's branch. Its failed-twice end asks the author instead of the maintainers (next() 13).

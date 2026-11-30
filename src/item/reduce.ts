@@ -10,6 +10,7 @@ import { FORK_WORKFLOWS_REASON } from "../core/rules.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
+import { loadTrackedRepos } from "../data/control/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
 import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
@@ -87,10 +88,8 @@ export type ReduceDeps = {
   prefetchSensitive: typeof prefetchSensitive;
   /** An open PR's failed head logs and unseen workflow diffs from GitHub and git into the loader's caches, before the transaction. */
   prefetchReads: typeof prefetchReads;
-  /** An open PR's found links (its head's dependency manifests, its text), before the transaction (src/deps/links.ts). */
-  prefetchLinks: (db: Db, item: ItemKey) => Promise<ItemKey[]>;
-  /** A person's `ignore`: the item drops its text link to the PR `target` names (src/deps/links.ts). */
-  ignoreLink: (db: Db, item: ItemKey, target: string, at: string) => Promise<void>;
+  /** The tracked repos' names, which a command's autorepin target is read against. */
+  trackedRepos: (db: Db) => Promise<string[]>;
 };
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
@@ -101,13 +100,7 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 export const REDUCE_DEPS: ReduceDeps = {
   lockItemRow: itemData.lockItemRow, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
   itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
-  insertEventLine: itemData.insertEventLine,
-  // A person's autorepin also records the relation it holds (src/deps/links.ts).
-  insertTask: async (db, spec, at) => {
-    const task = await taskData.insertTask(db, spec, at);
-    if (task.kind === "do" && task.trigger.preset === "autorepin" && task.requestedBy) await (await import("../deps/links.ts")).linkAutorepin(db, task, at);
-    return task;
-  },
+  insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
   loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
@@ -115,9 +108,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive, prefetchReads,
-  // Through a dynamic import: the links module reaches the GitHub reader, which this module's importers sit beside.
-  prefetchLinks: async (db, item) => await (await import("../deps/links.ts")).refreshItemLinks(db, item),
-  ignoreLink: async (db, item, target, at) => await (await import("../deps/links.ts")).ignoreTextLink(db, item, target, at),
+  trackedRepos: async (db) => [...(await loadTrackedRepos(db)).keys()],
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
   stopTasks: (db, ids, at) => stopTasks(db, ids, at),
   endItemSessions: (db, item, at, why) => endItemSessions(db, item, at, why),
@@ -184,7 +175,7 @@ const MAY_MERGE: readonly EventKind[] = ["command", "answer", "auto-eligible"];
  * Item events that most often change nothing (a reading of what next() read already, a comment from someone the item does
  * not wait on): like a re-check, their step runs first on a read snapshot and takes the write lock only when it writes.
  */
-const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "review-submitted", "draft-changed", "base-changed"];
+const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "review-submitted", "draft-changed", "base-changed", "links-changed"];
 
 type TaskMove = { id: number; from: TaskState[]; patch: Parameters<typeof taskData.moveTask>[3] };
 
@@ -210,8 +201,6 @@ export type Intent = {
    * again: its ci-fix found the failure is not the PR's, or a person answered yes on that ci-fix's failed-twice question.
    */
   release: { batch: number; head: string; by: string; why: string } | null;
-  /** A person's `ignore`: the PRs (as written) whose text links the item drops. */
-  ignores?: string[];
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -228,6 +217,8 @@ export type ApplyCtx = {
    * branch went back under the accepted head (a force-push of a stale branch); null or absent otherwise.
    */
   dropped?: readonly string[] | null;
+  /** For a command or an answer: the tracked repos, which an autorepin's target is read against (TaskTrigger.upstream). */
+  tracked?: readonly string[];
   fns?: PureFns;
 };
 
@@ -334,7 +325,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       break;
     }
     case "command": {
-      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null });
+      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked });
       const answered = !!f?.question && answersQuestion(event.commands);
       return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered);
     }
@@ -342,7 +333,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)` };
-      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null });
+      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked });
       const out = commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
       // same ci-fix at the same head would find the same nothing.
@@ -417,11 +408,11 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
  * failed tries of the work already running still reach failed-twice and the failed-twice question stays open.
  */
 function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at: string, line: string, answered: boolean): Intent {
-  const changesWork = answered || applied.tasks.some((s) => s.pushes) || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0 || !!applied.ignores?.length
+  const changesWork = answered || applied.tasks.some((s) => s.pushes) || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0
     || intentOf(applied.row) !== intentOf(it.row);
   const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
-  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, ...(applied.ignores ? { ignores: applied.ignores } : {}) };
+  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line };
 }
 
 /** The row's intent a command can change, without the weight and the head the person saw. */
@@ -432,10 +423,13 @@ const intentOf = ({ weight: _w, seenHead: _s, ...rest }: ItemRow): string => JSO
  * is the accepted head, not the mirror's head under it: a task they queue is seeded with our push, and a goal they start keeps
  * the accepted head rather than moving it back under our push to the head the mirror shows.
  */
-function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof applyCommands>[1], by: Parameters<typeof applyCommands>[2], f: Facts | null, o: { question: Question | null; seenHead: string | null }): ReturnType<typeof applyCommands> {
+function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof applyCommands>[1], by: Parameters<typeof applyCommands>[2], f: Facts | null, o: { question: Question | null; seenHead: string | null; tracked?: readonly string[] }): ReturnType<typeof applyCommands> {
   const under = f?.kind === "pr" && f.review.aheadOfMirror === true && row.acceptedHead !== null ? f.github.head : null;
   const head = under !== null ? row.acceptedHead : headOf(f);
-  const applied = fns.applyCommands(row, commands, by, { question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null });
+  const applied = fns.applyCommands(row, commands, by, {
+    question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
+    linked: f?.links?.waitsOn.map((l) => l.item) ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
+  });
   if (under === null || applied.row.acceptedHead !== under) return applied;
   return { ...applied, row: { ...applied.row, acceptedHead: row.acceptedHead } };
 }
@@ -717,7 +711,7 @@ const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
 const WRITES = ["ensureItemRow", "writeItemRow", "insertEventLine", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
-  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseFailedBatch", "stopTasks", "endItemSessions", "ignoreLink"] as const satisfies readonly (keyof ReduceDeps)[];
+  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseFailedBatch", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
   const refuse = () => Promise.reject(WOULD_WRITE);
@@ -750,11 +744,6 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
   if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible" });
   // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
   const headRead = await d.prefetchReads(db, item);
-  if (!db.inTransaction()) {
-    // The items it started or stopped linking to hear it: a needed-by question may be due or gone on each.
-    const others = await d.prefetchLinks(db, item).catch(() => [] as ItemKey[]);
-    if (others.length) await db.write(() => d.emit(db, ...others.map((on): ItemEvent => ({ item: on, at, key: `dependents:${itemId(item)}:${at}`, kind: "dependents-changed", from: item }))));
-  }
   const missed: FreshWant[] = [];
   const later = new Map<string, () => Promise<unknown>>();
   const factsDeps = {
@@ -800,7 +789,8 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const q0 = facts0.question;
     const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId) : null;
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, causeTask, dropped, fns: d }) : blank(original);
+    const tracked = event?.kind === "command" || event?.kind === "answer" ? await d.trackedRepos(db) : undefined;
+    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, causeTask, dropped, fns: d, ...(tracked ? { tracked } : {}) }) : blank(original);
     let wrote = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
@@ -822,7 +812,6 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
     for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); }
     for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
-    for (const target of it.ignores ?? []) { await d.ignoreLink(db, item, target, at); wrote = true; }
     if (it.release && (await d.releaseFailedBatch(db, it.release.by, { ...item, head: it.release.head }, it.release.batch, it.release.why))) {
       wrote = true;
       notes.push(`merge batch ${it.release.batch} set aside (${it.release.why}); back in the merge queue`);
@@ -980,13 +969,17 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       if (id === null && key !== null && !refused) throw new Error(`core: event ${key} on ${itemId(item)} was applied by another step`);
     }
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
-    // An item that starts or stops waiting on another one tells it: a question for its dependants may be due or gone.
-    // Every open item it has a link to hears it, not only the one its wait names: each may be asked who starts it (needed-by).
-    if (!sameWait(original.wait, wait)) {
-      const named = [original.wait, wait].flatMap((w) => (w?.kind === "item" && w.detail.why === "upstream-pr" && w.detail.item ? [w.detail.item] : []));
-      const linked = named.length ? (facts.links?.waitsOn ?? []).filter((l) => l.state === "open").map((l) => l.item) : [];
-      const ons = new Map([...named, ...linked].map((k) => [itemId(k), k] as const));
-      if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `dependents:${itemId(item)}:${at}`, kind: "dependents-changed", from: item })));
+    // What waits on the items it links to, and a cycle through it, follow its goal, its parking and its ignores: when one of
+    // them changes, the items it links to (before and after) and the PRs of a cycle through it hear it.
+    const ended = (x: State): boolean => x === "merged" || x === "closed";
+    if (final.goal !== original.goal || !!final.parked !== !!original.parked || JSON.stringify(final.ignored) !== JSON.stringify(original.ignored) || (ended(state) && !ended(original.state))) {
+      const ons = new Map<string, ItemKey>();
+      for (const f of [facts0, facts]) {
+        for (const l of f.links?.waitsOn ?? []) ons.set(itemId(l.item), l.item);
+        for (const k of f.links?.cycle?.chain ?? []) if (itemId(k) !== itemId(item)) ons.set(itemId(k), k);
+      }
+      for (const x of final.ignored) ons.set(itemId(x.item), x.item);
+      if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `links:${itemId(item)}:${at}`, kind: "links-changed", from: item })));
     }
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
   };
