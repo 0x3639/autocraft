@@ -569,7 +569,7 @@ export function pageMark(nodes: readonly { updatedAt: string }[], o: { to: strin
   const settled = settledTimes(nodes, o.settledBefore);
   // Search orders on the index time, which trails updatedAt by up to the overlap, so neighbours may be out of order by that much.
   const slack = (t: string) => iso(new Date(new Date(t).getTime() - SEARCH_OVERLAP_MS));
-  if (!settled.length) return null;
+  if (!settled.length || settled[0] > settled[settled.length - 1]) return null;
   let top = o.prev;
   for (const t of settled) {
     if (top !== null && t < slack(top)) return null;

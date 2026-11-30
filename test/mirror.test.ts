@@ -289,3 +289,8 @@ test("a search page moves the mark although index lag puts neighbours slightly o
   assert.ok(lagged && lagged <= "2026-06-01T10:05:00Z" && lagged > "2026-06-01T09:00:00Z");
   assert.equal(pageMark(page("2026-06-01T10:50:00Z", "2026-06-01T08:00:00Z"), o), null);
 });
+
+test("a search page that descends overall moves no mark even within the index lag", () => {
+  const o = { to: "2026-06-01T12:00:00Z", done: false, sliceNewest: null, settledBefore: "2026-06-01T11:00:00Z", prev: null };
+  assert.equal(pageMark(page("2026-06-01T10:08:00Z", "2026-06-01T10:04:00Z", "2026-06-01T10:00:00Z"), o), null);
+});
