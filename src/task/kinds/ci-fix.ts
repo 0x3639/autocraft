@@ -101,7 +101,7 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps
   const m = merged;
   const kind: KindModule = {
     ...ciFixKind,
-    seed: () => ({ at: "merge-commit", ref: m.commit }),
+    seed: () => ({ at: "merge-commit", ref: m.commit, parents: [m.sha] }),
     prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) } }),
   };
   return await runTask(db, task, run, kind, deps.session);

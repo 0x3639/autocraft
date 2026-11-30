@@ -101,7 +101,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   }
   const s = side;
   const context: ConflictContext = { number: task.item.number, defaultBranch: s.defaultBranch, head: s.head, defaultHead: s.defaultHead, files };
-  const kind: KindModule = { ...conflictKind, seed: () => ({ at: "merge-commit", ref: seed }), prompt: (input) => conflictPrompt(input, context) };
+  const kind: KindModule = { ...conflictKind, seed: () => ({ at: "merge-commit", ref: seed, parents: [s.defaultHead] }), prompt: (input) => conflictPrompt(input, context) };
   const identity = deps.identity ?? defaultIdentity;
   const w: WorkspaceDeps = deps.session.workspace ?? workspaceDeps;
   const workspace: WorkspaceDeps = {
@@ -116,8 +116,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     },
   };
   const gd = deps.gate ?? gateDeps;
-  const gateOf = async (d: Db, session: GateInput): Promise<GateResult> => {
-    const input: GateInput = { ...session, parents: [s.defaultHead] };
+  const gateOf = async (d: Db, input: GateInput): Promise<GateResult> => {
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
       const held = await lease(d, input);

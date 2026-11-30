@@ -94,6 +94,8 @@ export type InputDeps = {
   ownerStatements(db: Db, item: ItemKey): Promise<string[]>;
   /** The default branch head, for a seed at `default-head` that names no commit. */
   defaultHead(db: Db, repo: string): Promise<string>;
+  /** The parents of commit `sha` in AutoCraft's clone; none when the clone cannot give them. */
+  parentsOf(db: Db, repo: string, sha: string): Promise<string[]>;
   /** Whether the item is a quiet security PR, whose pushes the gate checks for giveaway wording. */
   quiet(db: Db, item: ItemKey): Promise<boolean>;
 };
@@ -265,6 +267,17 @@ export const inputDeps: InputDeps = {
     if (r.code !== 0 || !SHA.test(sha)) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
     return sha;
   },
+  async parentsOf(_db, repo, sha) {
+    if (!SHA.test(sha)) return [];
+    const g = new Git(exec, fixupDir(), repo);
+    try {
+      await g.init();
+      const r = await g.git(["rev-list", "--parents", "-n", "1", sha]);
+      return r.code === 0 ? r.stdout.trim().split(/\s+/).slice(1).filter((p) => SHA.test(p)) : [];
+    } catch {
+      return [];
+    }
+  },
   quiet: async (db, item) => (await loadQuiet(db, [refKey(item.repo, item.number)])).size > 0,
 };
 
@@ -409,7 +422,20 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
   const s = kind.seed(task);
   const ref = s.ref ?? (s.at === "default-head" ? await d.defaultHead(db, task.item.repo) : task.headAtStart);
   if (!ref) throw new Error(`task ${task.id} (${task.kind}): the seed ${s.at} names no commit`);
-  return { at: s.at, ref };
+  return { at: s.at, ref, ...(s.parents?.length ? { parents: s.parents } : {}) };
+}
+
+/**
+ * The seed of a try a restart cut off: the tree its workspace holds. A merge seed the kind makes again at every try (ci-fix)
+ * is a newer commit than that tree, so the tree's own parents besides the task's head are read from AutoCraft's clone; when the
+ * clone cannot give them the seed has none, and the gate judges the change against the head alone.
+ */
+async function resumedSeed(db: Db, task: Task, kind: KindModule, d: InputDeps, head: string): Promise<Seed & { ref: string }> {
+  const s = kind.seed(task);
+  if (s.at !== "merge-commit") return { at: s.at, ref: head };
+  if (s.ref === head) return { at: s.at, ref: head, ...(s.parents?.length ? { parents: s.parents } : {}) };
+  const parents = (await d.parentsOf(db, task.item.repo, head)).filter((p) => p !== task.headAtStart);
+  return { at: s.at, ref: head, ...(parents.length ? { parents } : {}) };
 }
 
 /**
@@ -448,7 +474,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       session = cut.session;
       ws = cut.go.ws;
       // The tree is the one the workspace was seeded at for this try, whatever the default branch did since.
-      const seed = { at: kind.seed(task).at, ref: ws.head };
+      const seed = await resumedSeed(db, task, kind, d, ws.head);
       const quiet = task.pushes && await d.quiet(db, task.item);
       const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
       return await turns(db, { task, run, kind, session, ws, seed, prompt: "", first: cut.go.first, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
@@ -585,7 +611,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       continue;
     }
     const input: GateInput = {
-      task, repo: task.item.repo, base: task.headAtStart ?? c.seed.ref, commit: change.commit, diff: change.diff,
+      task, repo: task.item.repo, base: task.headAtStart ?? c.seed.ref, ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
       scopeSentence: kind.scopeSentence(task) ?? task.instruction ?? "", ...(c.quiet && { quiet: true }),
     };
     await c.stopIfEnded();

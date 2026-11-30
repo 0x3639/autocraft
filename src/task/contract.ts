@@ -258,7 +258,8 @@ export type GateInput = {
   base: string;
   commit: string;
   /**
-   * A merge commit's parents besides `base` (the default branch head of an update or conflict merge). The gate's comparisons
+   * A merge's parents besides `base`: the default-branch commit of an update or conflict merge, or of the merge a ci-fix
+   * session is seeded at (KindModule.seed). The gate's comparisons
    * of the base with the commit flag only what differs from every parent, so what a parent already has passes.
    */
   parents?: string[];
@@ -348,8 +349,11 @@ export type KindContext = { text: string | null; files: { path: string; text: st
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */
 export type KindModule = {
   kind: TaskKind;
-  /** The tree the workspace starts from. */
-  seed(task: Task): { at: "head" | "merge-commit" | "default-head"; ref: string | null };
+  /**
+   * The tree the workspace starts from. `parents`: a merge commit seed's parents besides the task's head, which the gate's
+   * input carries (GateInput.parents).
+   */
+  seed(task: Task): { at: "head" | "merge-commit" | "default-head"; ref: string | null; parents?: string[] };
   /** The instruction the session gets. */
   prompt(input: SessionInput): string;
   scopeSentence(task: Task): string | null;

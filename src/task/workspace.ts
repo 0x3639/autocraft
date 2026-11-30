@@ -24,9 +24,9 @@ import { commitIdentity } from "../github/identity.ts";
 import { pipelineAccount } from "../github/pipeline-account.ts";
 import { workspaceDiff } from "./diff.ts";
 import { ownerOf } from "../owners.ts";
-import type { GateInput, ItemSession, SessionInput } from "./contract.ts";
+import type { GateInput, ItemSession, KindModule, SessionInput } from "./contract.ts";
 
-export type Seed = { at: "head" | "merge-commit" | "default-head"; ref: string | null };
+export type Seed = ReturnType<KindModule["seed"]>;
 /**
  * A ready workspace: its id (workspaces.id as text), its repo, the commit its tree was seeded at, and the dependency fetch at
  * that seed (absent when the workspace was not seeded in this call).
