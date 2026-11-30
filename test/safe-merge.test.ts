@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { safeMerge, parseSafeMergeArgs, refuseAuthors, refuseView, type Check, type PrView } from "../src/merge/safe-merge.ts";
+import { safeMerge, parseSafeMergeArgs, refuseAuthors, refuseView, requiredAccepted, type Check, type PrView } from "../src/merge/safe-merge.ts";
 
 const ok: Check = { name: "build", status: "COMPLETED", conclusion: "SUCCESS" };
 const view = (o: Partial<PrView> = {}): PrView => ({ state: "OPEN", isDraft: false, mergeable: "MERGEABLE", headRefOid: "abc", statusCheckRollup: [ok], ...o });
@@ -40,7 +40,7 @@ test("--allow-failed accepts a listed failed check only while the merge state is
   const failed: Check = { name: sonar, status: "COMPLETED", conclusion: "FAILURE" };
   const v = (o: Partial<PrView>) => view({ statusCheckRollup: [ok, failed], ...o });
   assert.equal(refuseView(v({ mergeStateStatus: "UNSTABLE" }), [], [sonar]), null);
-  assert.equal(refuseView(v({ mergeStateStatus: "BLOCKED" }), [], [sonar]), `checks not green:\n${sonar}: FAILURE (accepted here, but GitHub's branch protection requires it)`);
+  assert.deepEqual(requiredAccepted(refuseView(v({ mergeStateStatus: "BLOCKED" }), [], [sonar])!), [sonar], "names the accepted check GitHub requires");
   assert.equal(refuseView(v({}), [], [sonar]), `checks not green:\n${sonar}: FAILURE`);
   assert.equal(refuseView(v({ mergeStateStatus: "UNSTABLE" }), [], []), `checks not green:\n${sonar}: FAILURE`);
   const other: Check = { name: "lint", status: "COMPLETED", conclusion: "FAILURE" };

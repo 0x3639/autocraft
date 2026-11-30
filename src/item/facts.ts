@@ -1239,7 +1239,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       behind: car?.pr_number != null ? { repo: k.repo, number: car.pr_number } : null,
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
-      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}), ...(r.main !== undefined ? { main: r.main } : {}) } : null,
+      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.required?.length ? { required: r.required } : {}) } : null,
       mergeableStuck: stuck.has(key),
       // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),

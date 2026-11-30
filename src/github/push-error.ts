@@ -1,7 +1,7 @@
 // What a refused push of a fix-up or conflict merge says, from git's stderr, and which exceptions of the two steps pass. Shared by both
 // steps so they record the same cause.
 import { GithubError, Transient } from "../mirror.ts";
-import { KubeError } from "../build/kube-api.ts";
+import { KubeError, passingStatus } from "../build/kube-api.ts";
 import { WorkspaceInfraError } from "../build/workspaces.ts";
 import { WORKFLOWS_REASON, WORKFLOWS_REFUSAL, type InfraKind } from "../core/rules.ts";
 
@@ -54,7 +54,7 @@ export class CallNotTaken extends Error {}
  */
 export function infraOf(e: unknown): InfraKind | null {
   if (e instanceof WorkspaceInfraError) return "workspace";
-  if (e instanceof KubeError) return e.status === 0 || e.status === 408 || e.status === 409 || e.status === 429 || e.status >= 500 ? "workspace" : null;
+  if (e instanceof KubeError) return passingStatus(e.status) ? "workspace" : null;
   if (e instanceof Transient || e instanceof CallNotTaken) return "service";
   if (e instanceof GithubError) return e.status === 429 || e.status >= 500 ? "service" : null;
   if ((e as { code?: unknown })?.code === "ECONNRESET") return "service";

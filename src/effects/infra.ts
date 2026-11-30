@@ -17,6 +17,8 @@ export class InfraError extends Error {
 /** The layer of a failure, or null for a work failure. */
 export function infraLayerOf(error: unknown): InfraLayer | null {
   if (error instanceof InfraError) return error.layer;
+  // The workspace's pod or the exec connection to it failed (src/build/workspaces.ts WorkspaceInfraError, named so this module loads no layer).
+  if (error instanceof Error && error.name === "WorkspaceInfraError") return "workspace";
   // A write GitHub's write budget held back (src/github/write.ts WritePacedError, named so this module loads no writer): the
   // github layer's, never a failed try of the work.
   return error instanceof Error && error.name === "WritePacedError" ? "github" : null;

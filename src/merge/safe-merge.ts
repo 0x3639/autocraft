@@ -50,6 +50,22 @@ export function acceptedFailures(v: PrView, allowFailed: string[]): string[] {
 
 export const DRAFT_REFUSAL = "PR is a draft";
 
+/**
+ * The refusal when every check that stops the merge failed and is accepted here, but GitHub's merge state is BLOCKED: branch protection
+ * requires them. The names follow as a JSON array, so the caller can tell which (requiredAccepted).
+ */
+const REQUIRED_ACCEPTED = "checks not green: only accepted failures that GitHub's branch protection requires: ";
+
+/** The checks a REQUIRED_ACCEPTED refusal names, or null for any other text. */
+export function requiredAccepted(text: string): string[] | null {
+  const i = text.indexOf(REQUIRED_ACCEPTED);
+  if (i === -1) return null;
+  try {
+    const v = JSON.parse(text.slice(i + REQUIRED_ACCEPTED.length).trim()) as unknown;
+    return Array.isArray(v) && v.length > 0 && v.every((n) => typeof n === "string") ? (v as string[]) : null;
+  } catch { return null; }
+}
+
 /** The reason the PR may not merge on its own state and checks, or null. */
 export function refuseView(v: PrView, allow: string[] = [], allowFailed: string[] = []): string | null {
   if (v.state !== "OPEN") return `state is ${v.state}`;
@@ -59,14 +75,19 @@ export function refuseView(v: PrView, allow: string[] = [], allowFailed: string[
   const failOk = failureAllowance(v, allowFailed);
   const rollup = v.statusCheckRollup ?? [];
   const bad: string[] = [];
+  const held: string[] = [];
   for (const c of rollup) {
     const name = c.name ?? c.context ?? "?";
     const done = (c.status ?? "COMPLETED") === "COMPLETED" && (c.state ?? "SUCCESS") !== "PENDING";
     const result = c.conclusion ?? c.state ?? "";
-    // A failure the caller accepts (optional, or failing only where the red default branch fails) that GitHub's merge state still blocks says why.
-    const held = done && v.mergeStateStatus === "BLOCKED" && allowFailed.includes(name) ? " (accepted here, but GitHub's branch protection requires it)" : "";
-    if (done ? !GREEN.includes(result) && !failOk.includes(name) : !allowed.includes(name)) bad.push(`${name}: ${done ? result : "not finished"}${held}`);
+    if (done ? !GREEN.includes(result) && !failOk.includes(name) : !allowed.includes(name)) {
+      // A failure the caller accepts (optional, or failing only where the red default branch fails) that GitHub's merge state still blocks says why.
+      const blocked = done && v.mergeStateStatus === "BLOCKED" && allowFailed.includes(name);
+      if (blocked) held.push(name);
+      bad.push(`${name}: ${done ? result : "not finished"}${blocked ? " (accepted here, but GitHub's branch protection requires it)" : ""}`);
+    }
   }
+  if (bad.length && held.length === bad.length) return `${REQUIRED_ACCEPTED}${JSON.stringify([...new Set(held)])}`;
   if (bad.length) return `checks not green:\n${bad.join("\n")}`;
   if (!rollup.length) return "no checks have run";
   if (!rollup.some((c) => (c.conclusion ?? c.state) === "SUCCESS")) return "no check succeeded (only skipped or neutral)";

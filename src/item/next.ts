@@ -255,7 +255,8 @@ export function nextPr(f: PrFacts): Next {
   if (refused && !refused.missingToken) {
     if (refused.main !== undefined && refused.retryAt === undefined) {
       const ref = refs.main(f.item.repo);
-      return wait({ kind: "ci", ref, since: since(f, "ci", ref), detail: { head, running: ci.running, total: ci.total, refused: refused.reason } }, [], `The merge found CI not ready: ${refused.reason}`);
+      return wait({ kind: "ci", ref, since: since(f, "ci", ref), detail: { head, running: ci.running, total: ci.total, refused: refused.reason, ...(refused.required?.length ? { required: refused.required } : {}) } }, [],
+        refused.required?.length ? `GitHub requires ${refused.required.join(", ")}, red on the default branch` : `The merge found CI not ready: ${refused.reason}`);
     }
     if (refused.retryAt === undefined) return githubWait(f, { what: "refused", subject: "merge", reason: refused.reason }, `GitHub refused the merge: ${refused.reason}`);
     if (f.now < refused.retryAt) {

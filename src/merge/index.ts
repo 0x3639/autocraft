@@ -6,7 +6,7 @@ import { gitFreshness, type FreshnessRead } from "./fresh.ts";
 import type { MergeCall, MergeEvent } from "./adapter.ts";
 import type { MergePick, MergeSource } from "./source.ts";
 import { BEHIND_REFUSAL, ciAllows, STALE_CI_REFUSAL, UP_TO_DATE_REFUSAL } from "../core/rules.ts";
-import { DRAFT_REFUSAL } from "./safe-merge.ts";
+import { DRAFT_REFUSAL, requiredAccepted } from "./safe-merge.ts";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { ciAt, mainMark, type CiState } from "./ci-state.ts";
@@ -253,12 +253,13 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
    * it. `retryMin`: no event on the item would clear it, so the merge is tried again after that many minutes. `stale`: the PR's CI does
    * not hold on the default branch as it is, so it goes to the next batch at once. `main`: a CI refusal, judged against the default
    * branch as mainMark() reads it; it holds while that reads the same (src/item/facts.ts) and the item waits for the branch's CI event.
+   * `required`: with `main`, the checks GitHub's branch protection requires that fail only where the default branch fails.
    */
-  type Ends = { canClear?: boolean; missingToken?: boolean; retryMin?: number; stale?: boolean; main?: string };
+  type Ends = { canClear?: boolean; missingToken?: boolean; retryMin?: number; stale?: boolean; main?: string; required?: string[] };
   const eventOf = (e: MergePick, reason: string, o: Ends): MergeEvent => ({
     kind: "refused", item: key(e), head: e.head, reason, canClear: o.canClear ?? true, ...(o.missingToken ? { missingToken: true } : {}),
     ...(o.retryMin !== undefined ? { retryAt: new Date(d.now().getTime() + o.retryMin * 60_000).toISOString() } : {}), ...(o.stale ? { stale: true as const } : {}),
-    ...(o.main !== undefined ? { main: o.main } : {}),
+    ...(o.main !== undefined ? { main: o.main } : {}), ...(o.required?.length ? { required: o.required } : {}),
   });
   const refuse = async (e: MergePick, method: string | null, reason: string, o: Ends = {}) => {
     // A refusal for `action_required` also marks the head for a read of its workflow runs.
@@ -280,10 +281,17 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
    * can satisfy: a person. The PR's own state: its next change. From GitHub or the network: tried again after a backoff that grows with
    * each such refusal in a row at the head. A reason that says nothing yet is not proven to be a person's rule: tried again on its own
    * series while it repeats with CI and mergeability as they were, then a `github` wait on the refusal that any change to the PR ends.
+   * Checks GitHub requires that fail only where the default branch fails (excused) block the merge until they pass there: the refusal
+   * is judged against the default branch, as a CI refusal, and ends on its CI event.
    */
-  const commandEnds = async (e: MergePick, why: string, reason: string): Promise<Ends> => {
+  const commandEnds = async (e: MergePick, why: string, reason: string, targets: readonly FailingTest[] | null): Promise<Ends> => {
     if (PERSON_REFUSAL.test(why)) return { canClear: false };
-    if (STATE_REFUSAL.test(why)) return {};
+    if (STATE_REFUSAL.test(why)) {
+      const required = requiredAccepted(why);
+      if (!required) return {};
+      const { excused } = await allowedFailures(db, repo, { number: e.number, head: e.head, targets });
+      return required.every((n) => excused.includes(n)) ? { main: mainMark((await loadLatestMainHeads(db, [repo])).get(repo)), required } : {};
+    }
     const before = (await listMerges(db, { refs: [{ repo, number: e.number }], limit: Math.max(TRANSIENT_BACKOFF_MIN.length, UNCLEAR_BACKOFF_MIN.length) })).filter((m) => m.head === e.head);
     const inRow = (same: (m: (typeof before)[number]) => boolean): number => {
       const i = before.findIndex((m) => !same(m));
@@ -412,7 +420,7 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
           if ((upToDate ?? await (d.upToDate ?? requiresUpToDate)(repo, info.baseRef)) !== false) { await refuse(e, method, BEHIND_REFUSAL, { stale: true }); continue; }
         }
         const reason = `${d.mergeCommand}: ${why}${await commandNote(db, repo, d.mergeCommand, { number: e.number, head: e.head, targets })}`;
-        await refuse(e, method, reason, await commandEnds(e, why, reason));
+        await refuse(e, method, reason, await commandEnds(e, why, reason, targets));
         continue;
       }
       // The attempt row, the mirror's merged state and the `merged` stage row are written together. The merge already happened on

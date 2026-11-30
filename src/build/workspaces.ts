@@ -10,7 +10,7 @@ import {
 import type { WorkspaceRow, WorkspaceStateName } from "../data/build/index.ts";
 import { workspaceFreed } from "./core-events.ts";
 import { BuildError, envSettings } from "./envs.ts";
-import { KubeError, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
+import { KubeError, passingStatus, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
 import { ciCheckout } from "./pods.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
@@ -183,7 +183,13 @@ export function capJson(v: unknown, depth = 0): unknown {
  * its own workload, such as out of memory), or the exec connection to the pod failed before the command's exit status
  * (ExecResult.transport). Steps read it as no try of their own work (src/github/push-error.ts infraOf).
  */
-export class WorkspaceInfraError extends BuildError {}
+export class WorkspaceInfraError extends BuildError {
+  constructor(status: number, message: string) {
+    super(status, message);
+    // src/effects/infra.ts infraLayerOf reads the workspace layer by this name, without loading this module.
+    this.name = "WorkspaceInfraError";
+  }
+}
 
 /** The namespace and pod of a workspace whose pod is up, after checking that the pod labelled with its id is the one the row names. */
 export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ ns: string; pod: string; row: WorkspaceRow }> {
@@ -205,10 +211,23 @@ export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ 
   return { ns, pod: row.pod, row };
 }
 
+/**
+ * Runs argv in the workspace container of a pod. An exec whose connection failed in a way that passes (it did not connect or answer in
+ * time, a 5xx from the API server or its dial to the node) never ran the command: the workspace layer's failure. A refusal (403, 404)
+ * stays the cluster API's error.
+ */
+async function podExec(api: KubeApi, ns: string, pod: string, argv: string[], opts: ExecOptions): Promise<ExecResult> {
+  try {
+    return await api.exec(ns, pod, WS_CONTAINER, argv, opts);
+  } catch (e) {
+    throw e instanceof KubeError && passingStatus(e.status) ? new WorkspaceInfraError(e.status, e.message) : e;
+  }
+}
+
 /** Runs fixed argv in a workspace's pod, after the pod check. For AutoCraft's own commands; session input goes through execWs. */
 export async function execInWorkspace(db: Db, api: KubeApi, id: number, argv: string[], opts: ExecOptions): Promise<ExecResult> {
   const { ns, pod } = await workspacePod(db, api, id);
-  return await api.exec(ns, pod, WS_CONTAINER, argv, opts);
+  return await podExec(api, ns, pod, argv, opts);
 }
 
 /** One helper call's raw outcome: the parsed first line and the bytes after it, uncleaned (file content, images). */
@@ -227,7 +246,7 @@ export function splitHeader(stdout: Buffer): { header: WsHeader | null; body: Bu
  */
 export async function execHelper(db: Db, api: KubeApi, id: number, argv: string[], opts: ExecOptions, at?: { ns: string; pod: string }): Promise<WsRaw> {
   const { ns, pod } = at ?? await workspacePod(db, api, id);
-  const r = await api.exec(ns, pod, WS_CONTAINER, [WS_POD_PATH, ...argv], opts);
+  const r = await podExec(api, ns, pod, [WS_POD_PATH, ...argv], opts);
   return { ...splitHeader(r.stdout), stderr: cleanOutput(r.stderr).slice(0, 8192), truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.transport ? { transport: r.transport } : {}) };
 }
 

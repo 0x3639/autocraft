@@ -128,9 +128,10 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5). `main` (ref `main:<repo>`): the
  * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` event re-checks it. `redMainPr`:
  * the repo's red-main PR is open or opening. `refused` (ref `main:<repo>`): the merge step's own CI read refused the merge at the
- * head (MergeRefused `main`); the PR's next checks or the default branch's `main-ci` event re-checks it.
+ * head (MergeRefused `main`); the PR's next checks or the default branch's `main-ci` event re-checks it. `required`: with `refused`,
+ * the checks GitHub's branch protection requires that fail only where the default branch fails.
  */
-export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[]; redMainPr?: true }; refused?: string }>;
+export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[]; redMainPr?: true }; refused?: string; required?: string[] }>;
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
@@ -290,8 +291,11 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
  * again then, whatever else happens (a refusal from GitHub or the network, or one that says nothing yet); `stale`: the PR is behind
  * a default branch that requires up-to-date branches, or its CI ran on an older default branch, so it goes to the next batch.
  */
-/** `main`: a refusal for the PR's CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. */
-export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string };
+/**
+ * `main`: a refusal for the PR's CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `required`: the
+ * checks GitHub requires that failed only where the default branch fails, so GitHub blocked the merge.
+ */
+export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[] };
 
 export type ItemRow = {
   item: ItemKey;
@@ -517,7 +521,7 @@ export type MergeFacts = {
    * A CI refusal (`main`) counts only while the default branch reads as it did then: the PR's checks changing clears it (reduce.ts),
    * and so does the branch's next head or state, which its `main-ci` event re-checks.
    */
-  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string } | null;
+  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[] } | null;
   /**
    * GitHub kept reporting the mergeable state as unknown at this head, and the REST read that asks it to compute the state
    * answered nothing either (src/item/ci-poll.ts): the branch is updated once, then the PR waits `github` for the state. Absent: false.

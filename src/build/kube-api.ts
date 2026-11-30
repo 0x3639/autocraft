@@ -145,6 +145,9 @@ export class KubeError extends Error {
   }
 }
 
+/** A KubeError status of a failure that passes: no connection or answer (0), a timeout, a conflict, a rate limit, a 5xx. */
+export const passingStatus = (status: number): boolean => status === 0 || status === 408 || status === 409 || status === 429 || status >= 500;
+
 const enc = encodeURIComponent;
 
 /** The client for the cluster the runner runs in, or null outside a cluster (no KUBERNETES_SERVICE_HOST). */

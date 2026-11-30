@@ -56,9 +56,10 @@ export type MergeEvent =
    * `canClear`: the reason can clear by itself (wait github); otherwise only a person can satisfy it (ask cannot). `retryAt`: the
    * merge is tried again then (wait backoff), for a refusal no event on the item would clear; `stale`: the PR's CI does not hold on
    * the default branch as it is (behind a branch that must be up to date, or CI ran on an older one), so it goes to the next batch.
-   * `main`: the PR's CI did not let it merge, judged against the default branch as src/merge/ci-state.ts mainMark read it.
+   * `main`: the PR's CI did not let it merge, judged against the default branch as src/merge/ci-state.ts mainMark read it. `required`:
+   * with `main`, the checks GitHub's branch protection requires that fail only where the default branch fails.
    */
-  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string }
+  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[] }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-batch"; item: ItemKey; batch: number; ref: string }
   /** Waiting behind the car ahead in the train. */
