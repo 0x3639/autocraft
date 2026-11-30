@@ -58,8 +58,8 @@ export type ItemsResponse = {
 
 export type ItemRunShape = {
   id: number; try: number; runner: string | null; claimedAt: string; endedAt: string | null;
-  /** "outcome", "infra" or "stopped" (the session was stopped at its progress limits) once ended. */
-  end: "outcome" | "infra" | "stopped" | null; outcome: Outcome | null; layer: InfraLayer | null;
+  /** "outcome", "infra", "stopped" (the session was stopped at its progress limits) or "fault" (AutoCraft's own fault) once ended. */
+  end: "outcome" | "infra" | "stopped" | "fault" | null; outcome: Outcome | null; layer: InfraLayer | null;
   turns: number; cost: number;
   /** Staff only: the failure reason or infra error text. */
   error: string | null;

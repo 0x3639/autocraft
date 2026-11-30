@@ -25,10 +25,16 @@ export const KEEP_MS = 24 * 3600_000;
 export const LEASE_PREFIX = "aclease_";
 /** How long claims reuse the queued calls before reading them again. */
 export const QUEUE_CACHE_MS = 2_000;
-/** Prompts whose calls run on the interactive lane. */
+/** Prompt id prefixes of calls a person waits for, which run on the interactive lane; each is withdrawn after a few seconds without a taker. */
 export const INTERACTIVE_PROMPTS: readonly string[] = ["discord.", "interactive."];
-/** The interactive call of another person's question (a read-only `do` task turn) on a user's Interactive slots. */
-export const ASK_PROMPT = "interactive.ask";
+/**
+ * The lane a call runs on (remote_calls.lane): `interactive` on its user's Interactive slots, null in the ordinary slots. Calls of
+ * the interactive prompts run there, and so does another person's question to an item's session (a read-only `do` task turn).
+ */
+export type CallLane = "interactive";
+export const laneOfPrompt = (promptId: string): CallLane | null => (INTERACTIVE_PROMPTS.some((p) => promptId.startsWith(p)) ? "interactive" : null);
+/** Prompt ids of the item core's task turns, which run on the interactive lane only as another person's question. */
+export const TASK_PROMPT_LIKE = "task.%";
 /**
  * Prompts of an item workflow's work that is bound to a person (NewCall.forLogin, the implement step's calls on its starter's Task Runner):
  * a person who took the workflow's work onto their Task Runner may run such a call while no runner of that person could (cross.ts

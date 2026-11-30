@@ -955,6 +955,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   for_login TEXT COLLATE NOCASE,      -- the call runs on this user's own Task Runners only (a maintainer's conversation turn); follow-ups keep it
   own_lane INTEGER NOT NULL DEFAULT 0, -- 1 while leased on the Task Runner's own lane (Claim.ownLane): counts toward no slot or Max calls at once
   bound_slot INTEGER NOT NULL DEFAULT 0, -- 1: a call bound to for_login that runs in one of that user's Task Runner slots (counts toward Max calls at once), never in the own lane
+  lane TEXT,                          -- 'interactive': the call runs on its user's Interactive slots (CallLane); NULL: the ordinary slots
   released_by TEXT COLLATE NOCASE, released_at INTEGER, -- the last helper that gave the lease back: not offered that login again for a while
   release_wait_ms INTEGER,            -- how long that give-back keeps the call from released_by's runners; NULL: RELEASE_SKIP_MS (src/remote/calls.ts)
   setup_retries INTEGER NOT NULL DEFAULT 0, -- give-backs after a local setup failure that got the short wait (SETUP_RETRY_MS): at most max_attempts
@@ -3544,8 +3545,9 @@ CREATE TABLE IF NOT EXISTS task_runs (
   ended_at TEXT,
   end_kind TEXT CHECK (end_kind IN ('outcome', 'infra')),
   outcome TEXT CHECK (outcome IN ('pushed', 'replied', 'nothing-to-do', 'needs-decision', 'failed')),
-  layer TEXT,                         -- end_kind infra: the InfraLayer that raised it; a failed outcome: 'harness' when AutoCraft's own step failed (FailedEnd.own)
+  layer TEXT,                         -- end_kind infra: the InfraLayer that raised it; null for AutoCraft's own fault (fault 'own')
   error TEXT,                         -- end_kind infra: the error text; a failed outcome: FailedEnd.why
+  fault TEXT,                         -- 'own' when the run failed for AutoCraft's own fault (FaultEnd, FailedEnd.own); null otherwise
   end_data TEXT,                      -- end_kind outcome: JSON {why, result, cannot, pushedHead} of the RunEnd
   gate TEXT,                          -- JSON GateRecord[]: each gate pass, each step's result
   turns INTEGER NOT NULL DEFAULT 0,

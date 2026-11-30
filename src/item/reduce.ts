@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
-import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
+import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
@@ -57,6 +57,8 @@ export type ReduceDeps = {
   headAccepted: typeof headAccepted;
   /** For someone else's push: the heads of our own pushes it dropped, when the branch went back under the accepted head. */
   droppedPushes: typeof droppedPushes;
+  /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
+  resolutionBranches: typeof resolutionBranches;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -103,7 +105,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, headAccepted, droppedPushes, resolutionBranches, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
@@ -138,7 +140,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   // layer, so every infra wait is re-checked (queuedHold tries again at once), and a failed-twice question whose tries were
   // own faults loses its cause, so the step is tried again under the new code.
   if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) {
-    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.filter((l) => l !== "harness").map((ref) => ({ kind: "infra" as const, ref })))));
+    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })))));
     items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
   }
   const seen = new Set<string>();
@@ -460,14 +462,11 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
-  if (end.end === "infra" || end.end === "stopped" || end.outcome === "failed") {
+  if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
-      // Recommended parts alone ask nothing. Beside other parts, a fix with a try left goes on with those only, so a blocker
-      // that needs the file asks about it then; the file may have been needed only for a part now listed.
-      const left = listRecommended(row, task);
-      if (left.listed && (!left.others || tries.work + 1 < WORK_TRIES_MAX)) return;
+      if (!fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX })) return;
       it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
       return;
     }
@@ -531,9 +530,8 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       break;
     }
   }
-  // A fix that made no progress while its parts stay planned counts as a failed try, and step() asks at the second; the parts
-  // planned only on the review's recommendation are listed again first.
-  if (task.kind === "fix" && taskData.endsWithoutProgress(task, end.outcome, result) && fns.retryRule(tries, { end: "trigger-holds" }, at).type === "failed-twice") listRecommended(row, task);
+  // A fix that made no progress while its parts stay planned counts as a failed try, and step() asks at the second.
+  if (task.kind === "fix" && taskData.endsWithoutProgress(task, end.outcome, result) && fns.retryRule(tries, { end: "trigger-holds" }, at).type === "failed-twice") fixStops(row, task, { kind: "stalled" });
 }
 
 /**
@@ -560,7 +558,7 @@ function postReply(it: Intent, task: Task, result: TaskResult, body: string): vo
 }
 
 /** The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. */
-function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd, tries: Tries, at: string, fns: PureFns): void {
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd, tries: Tries, at: string, fns: PureFns): void {
   const d: RetryDecision = fns.retryRule(tries, end, at);
   // A progress stop that does not go on counts as a failed work try (the retry rule's `why` names it).
   const work = end.end === "outcome" || end.end === "stopped";
@@ -584,20 +582,18 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd, t
       requeue({ infraFailures: d.infraFailures, notBefore: d.until });
       break;
     case "infra":
+      requeue({ infraFailures: d.infraFailures, notBefore: null });
+      break;
+    case "fault":
       // AutoCraft's own fault counts as no layer's failure: the task's count stays.
-      requeue({ ...(d.layer !== "harness" && { infraFailures: d.infraFailures }), notBefore: null });
+      requeue({ notBefore: null });
       break;
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
       {
         const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
-        // AutoCraft's own fault is tried again under new code (Tries.own), so its recommended parts stay planned; a failure of
-        // the work lists them, and asks only about the other parts.
-        if (!own) {
-          const left = listRecommended(it.row, task);
-          if (left.listed && !left.others) break;
-        }
+        if (!fixStops(it.row, task, { kind: "failed-twice", own })) break;
         it.failedTwice = { ask: failedTwiceAsk(task, task.id, d.why, own), own };
       }
       break;
@@ -652,10 +648,23 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
 }
 
 /**
- * A fix that is not tried again at this head (it failed twice, or only a person can clear what stops it) lists again the parts
- * of its scope that are planned only because the full review recommended them: they become follow-ups, and the merge goes on.
- * `listed`: it listed some; `others`: other parts of its scope are still planned.
+ * A task that stops at this head, and what its fix's recommended parts become: the parts of a fix's scope planned only because the
+ * full review recommended them are listed again (follow-ups; the merge goes on), and the return says whether the stop still asks.
+ * - `cannot` (only a person can clear what stops it): recommended parts alone ask nothing; beside other parts, a fix with a try
+ *   left (`triesLeft`) goes on with those only, so a blocker that needs the file asks then (the file may have been needed only
+ *   for a part now listed).
+ * - `failed-twice`: asks about the other parts only. AutoCraft's own fault (`own`) is tried again under new code (Tries.own), so
+ *   its recommended parts stay planned and it asks.
+ * - `stalled` (no progress a second time while the parts stay planned): lists them; step() asks.
  */
+function fixStops(row: ItemRow, task: Task, stop: { kind: "cannot"; triesLeft: boolean } | { kind: "failed-twice"; own: boolean } | { kind: "stalled" }): boolean {
+  if (stop.kind === "failed-twice" && stop.own) return true;
+  const { listed, others } = listRecommended(row, task);
+  if (stop.kind === "cannot") return !(listed && (!others || stop.triesLeft));
+  return !(listed && !others);
+}
+
+/** Lists again the planned recommended parts of a fix's scope. `listed`: it listed some; `others`: other parts of its scope stay planned. */
 function listRecommended(row: ItemRow, task: Task): { listed: boolean; others: boolean } {
   if (task.kind !== "fix") return { listed: false, others: false };
   const scope = new Set(task.trigger.parts ?? []);
@@ -933,7 +942,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     // The branches that held the PR's conflict resolutions for a batch are AutoCraft's own: they go once the PR ended.
     if ((entering("merged") || entering("closed")) && facts.kind === "pr") {
-      for (const b of await resolutionBranches(db, item)) {
+      for (const b of await d.resolutionBranches(db, item)) {
         effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
       }
     }

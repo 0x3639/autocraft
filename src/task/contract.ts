@@ -72,6 +72,11 @@ export type TaskTrigger = {
   upstream?: ItemKey;
   via?: string;
   /**
+   * A task next() started that runs on the runners opted in to this kind's tasks (My tasks), as if it were one: the automatic
+   * autorepin, a `do`, runs as a fix-up (src/runner/core-route.ts). Without it a `do` runs only on its requester's runner.
+   */
+  routeAs?: Exclude<TaskKind, "do">;
+  /**
    * `conflict` of a PR whose landing is on AutoCraft's side (PrFacts.landing): its push target is AutoCraft's own branch
    * (`pushTarget`), and a merge batch merges the PR's head with the resolved tree. Nothing is pushed to the PR's branch.
    */
@@ -201,17 +206,22 @@ export type Task = {
 
 // ---- runs and their end (3.4, 3.5) ----------------------------------------------------------------------------------------
 
-/**
- * The layer an infra failure came from, as the layer that raised it classes it: never by message text (design 3.5).
- * `harness`: AutoCraft's own fault (a HarnessFault); its health check fails while a fault recorded after the last release
- * stands, and the first item step under a new code version releases it (src/runner/core-health.ts).
- */
-export const INFRA_LAYERS = ["workspace", "pod", "cluster", "runner", "call", "github", "network", "database", "lint", "harness"] as const;
+/** The layer an infra failure came from, as the layer that raised it classes it: never by message text (design 3.5). */
+export const INFRA_LAYERS = ["workspace", "pod", "cluster", "runner", "call", "github", "network", "database", "lint"] as const;
 export type InfraLayer = (typeof INFRA_LAYERS)[number];
+/**
+ * What an infra wait and a health check name: a layer, or `harness`, AutoCraft's own code. That is unhealthy while a run
+ * that ended on AutoCraft's own fault (FaultEnd, task_runs.fault) ended after the last release, and the first item step under a
+ * new code version releases it (src/runner/core-health.ts).
+ */
+export type HealthLayer = InfraLayer | "harness";
+export const HEALTH_LAYERS: readonly HealthLayer[] = [...INFRA_LAYERS, "harness"];
 
 /**
- * How a run ended: with one of the five outcomes (design 3.4), or an infra failure (no outcome, not a try). Outcome
- * `failed` is the one encoding of a work failure: it counts as a try and goes to the retry rule.
+ * How a run ended: with one of the five outcomes (design 3.4), an infra failure, or AutoCraft's own fault (neither has an
+ * outcome or counts as a try). Outcome `failed` is the one encoding of a work failure: it counts as a try and goes to the
+ * retry rule. Whose fault a failure was is the run's `fault` (task_runs.fault): `own` for a FaultEnd and a FailedEnd with
+ * `own`, none otherwise.
  */
 export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; result: TaskResult; pushedHead?: string };
 /**
@@ -220,7 +230,8 @@ export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; 
  * for a protected path the change needs (rule `protected-file`: the session reports it cannot be done without that file,
  * or the third refusal still names the path), never for a problem the session can fix. With `own`, the failed step was
  * AutoCraft's own and no model's work was judged (the mechanical or dependency check refusing the harness's merge of the
- * default branch, which adds nothing of its own, or the harness failing outside any layer): it counts as a try under the code it failed on, and new code releases it (triesAt).
+ * default branch, which adds nothing of its own): it counts as a try under the code it failed on, and new code releases it
+ * (triesAt).
  */
 export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult; cannot?: CannotBlock; own?: true };
 /** A person-only blocker found during a task. */
@@ -234,7 +245,12 @@ export type SessionLimit = "idle" | "cap";
  * from its workspace.
  */
 export type StoppedEnd = { end: "stopped"; limit: SessionLimit; error: string; note: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd;
+/**
+ * AutoCraft's own fault outside any layer (a HarnessFault): no try and no infra failure; the task waits for new code, which
+ * releases it (queuedHold, src/runner/core-health.ts).
+ */
+export type FaultEnd = { end: "fault"; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd;
 
 export type TaskRun = {
   id: number;
@@ -259,6 +275,7 @@ export type RetryDecision =
   | { type: "continue" }
   | { type: "backoff"; until: string; infraFailures: number }
   | { type: "infra"; layer: InfraLayer; infraFailures: number }
+  | { type: "fault" }
   | { type: "failed-twice"; tries: number; why: string };
 
 /**

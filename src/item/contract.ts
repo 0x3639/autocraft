@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import type { FindingClass, InfraLayer, Placement, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import type { FindingClass, HealthLayer, InfraLayer, Placement, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -111,7 +111,7 @@ export type WaitRefs = {
   access: `login:${string}`;
   paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}`;
   backoff: `task:${number}` | `item:${ItemId}`;
-  infra: InfraLayer;
+  infra: HealthLayer;
 };
 /** The re-check key of one wait kind: emitters and waiters share this one checked form. */
 export type RecheckKey = { [K in WaitKind]: { kind: K; ref: WaitRefs[K] } }[WaitKind];
@@ -170,7 +170,7 @@ export type PausedWait =
 export type BackoffWait =
   | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer }> & { ref: `task:${number}`; until: string })
   | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string });
-export type InfraWait = WaitBase<"infra", { layer: InfraLayer; taskId?: number; error?: string }>;
+export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
 
 /**
@@ -404,9 +404,10 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
  * (`triesKey`). `lastTaskId`: the newest counted task of the key. `own`: how many of the `work` tries failed for AutoCraft's own
  * fault (`FailedEnd.own`) under the code running now; such tries from before the last release by new code are not in `work`.
  * `stops`: the runs at the head whose session was stopped at its progress limits (StoppedEnd); they count as neither work nor infra.
+ * `lastLayer`: the layer of the newest run's infra end; `lastFault`: the newest run ended on AutoCraft's own fault (FaultEnd).
  */
 export type Tries = {
-  head: string | null; since: string | null; work: number; infra: number; own?: number; stops?: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean;
+  head: string | null; since: string | null; work: number; infra: number; own?: number; stops?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
   lastTaskId?: number;
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
@@ -642,7 +643,7 @@ type FactsBase = {
   /** Pauses that cover this item's steps, by task kind and `merge`. */
   paused: Partial<Record<TaskKind | "merge", Pause>>;
   /** Unhealthy layers, with when they went unhealthy. */
-  infra: Partial<Record<InfraLayer, string>>;
+  infra: Partial<Record<HealthLayer, string>>;
   /** When newly deployed code last released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it ends infra waits from before it. */
   released?: string;
   /**
@@ -844,7 +845,7 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "switch-changed"; repo: string | null }
   | { kind: "breaker-changed"; ref: `breaker:${string}` }
   | { kind: "limit-changed"; ref: `limit:${string}` }
-  | { kind: "health-changed"; layer: InfraLayer; healthy: boolean }
+  | { kind: "health-changed"; layer: HealthLayer; healthy: boolean }
   /** The app's permissions on an owner's repositories changed (an installation webhook): what GitHub refused may pass now. */
   | { kind: "permissions-changed"; owner: string }
   | { kind: "github-budget"; ref: Exclude<WaitRefs["github"], `item:${string}`> }

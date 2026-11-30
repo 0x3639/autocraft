@@ -544,6 +544,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["opus_review_history", "lifted_at", "TEXT"],
   // JSON Ignored[]: a person's `ignore`s, the links the PR goes on without (src/item/contract.ts ItemRow.ignored).
   ["item_state", "ignored", "TEXT NOT NULL DEFAULT '[]'"],
+  // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
+  ["task_runs", "fault", "TEXT"],
+  // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
+  ["remote_calls", "lane", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -566,6 +570,10 @@ const STATE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.item_workflows_pr ON item_workflows(repo, pr_number) WHERE pr_number IS NOT NULL",
   // One active pre-approved merge leg per PR: a second one is refused by the insert.
   "CREATE UNIQUE INDEX IF NOT EXISTS main.preapprovals_active ON preapprovals(repo, number) WHERE state IN ('fixup', 'review', 'ci', 'queued')",
+  // The runs that ended on AutoCraft's own fault (the health of `harness`), and those an older release marked with layer
+  // 'harness' instead, which src/db/run-faults.ts moves to the fault column.
+  "CREATE INDEX IF NOT EXISTS main.task_runs_fault ON task_runs(ended_at) WHERE fault IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS main.task_runs_layer_harness ON task_runs(id) WHERE layer = 'harness'",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.

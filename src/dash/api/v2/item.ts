@@ -21,7 +21,7 @@ import type { ItemQuestionShape, ItemResponse, ItemRunShape, ItemTaskShape } fro
 const TASKS = 20;
 
 export const endText = (e: import("../../../task/contract.ts").RunEnd | null): string | null =>
-  !e ? null : e.end === "infra" || e.end === "stopped" ? e.error : e.outcome === "failed" ? e.why : null;
+  !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" ? e.error : e.outcome === "failed" ? e.why : null;
 
 export function questionOf(q: Question): ItemQuestionShape {
   return {
