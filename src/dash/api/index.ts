@@ -43,6 +43,7 @@ import * as v2Queue from "./v2/queue.ts";
 import * as v2Agents from "./v2/agents.ts";
 import * as v2Stats from "./v2/stats.ts";
 import * as v2Github from "./v2/github.ts";
+import * as v2Events from "./v2/events.ts";
 import * as v2Request from "./v2/request.ts";
 import type { Db } from "../../db/index.ts";
 
@@ -176,6 +177,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/items", v2Items.list)),
     get("/api/v2/items/:repo/:n", v2Item.get),
     get("/api/v2/items/:repo/:n/github", v2Github.get),
+    get("/api/v2/items/:repo/:n/events", v2Events.get),
+    post("/api/v2/items/:repo/:n/notes/read", v2Item.notesRead),
     scoped(get("/api/v2/home", v2Home.get)),
     scoped(get("/api/v2/queue", v2Queue.get)),
     scoped(get("/api/v2/agents", v2Agents.get)),

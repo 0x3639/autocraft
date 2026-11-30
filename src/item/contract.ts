@@ -389,6 +389,13 @@ export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number })
 }
 
 /** Where a model task would run first, for the runner wait it reads until a runner claims it. */
+/**
+ * Whether a model can read and answer what one person writes on an item now (src/runner/core-route.ts talkOf): `own` their own
+ * Task Runner, `opted-in` another user's Interactive slots, `busy` those all in use (`ahead`: interactive calls queued before it),
+ * `none` nothing. `changes`: their own Task Runner can take a change, which runs nowhere else.
+ */
+export type Talk = { state: "own" | "opted-in" | "busy" | "none"; ahead?: number; changes: boolean };
+
 export type RunnerFacts = {
   /** The login whose runner is tried first (approver or starter), or null when only opted-in runners may take it. */
   first: string | null;
@@ -695,6 +702,12 @@ export type Next =
 /** What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw. */
 export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null };
 export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null };
+/** A message a model reads after the request returned (src/commands/request.ts): it waits for its `reply`, which its key names. */
+export type MessageEvent = { kind: "message"; by: By; text: string };
+/** AutoCraft's reply to a `message`: what the reading ran or why nothing ran. `to` is the message's event key. */
+export type ReplyEvent = { kind: "reply"; to: string; text: string };
+/** A message from one person to others (`@login …`): shown and sent to them, never run. */
+export type NoteEvent = { kind: "note"; by: By; text: string; to: string[] };
 
 /**
  * Everything that can change an item (closed set). Item events carry the item; resource events carry re-check keys and
@@ -717,6 +730,9 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "reopened" }
   | CommandEvent
   | AnswerEvent
+  | MessageEvent
+  | ReplyEvent
+  | NoteEvent
   | { kind: "auto-eligible" }
   /** An item started or stopped waiting on this one (`from`): a question for its dependants may be due or gone. */
   | { kind: "dependents-changed"; from: ItemKey }

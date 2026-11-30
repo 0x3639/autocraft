@@ -19,7 +19,7 @@ export const githubItemUrl = (repo: string, number: number, kind?: ItemKind | nu
 /** `/items/<repo>/<n>`; the repo is the short name the dashboard shows. */
 export const itemPath = (repo: string, number: number): string => `/items/${encodeURIComponent(shortRepo(repo))}/${number}`;
 
-const readableQuery = (q: string): string => encodeURIComponent(q).replace(/%3A/gi, ":").replace(/%2C/gi, ",").replace(/%2F/gi, "/").replace(/%20/g, "+");
+export const readableQuery = (q: string): string => encodeURIComponent(q).replace(/%3A/gi, ":").replace(/%2C/gi, ",").replace(/%2F/gi, "/").replace(/%20/g, "+");
 
 /** The Items list of a query, `/items?q=is:outside-held+author:eve`; `open` shows that item beside the list. */
 export const itemsPath = (q: string, open?: { repo: string; number: number }): string =>

@@ -48,6 +48,7 @@ import { depsReadDue, depsReadState, readsDeps } from "../deps/policy.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
 import { loadRouteView, ownRunner, runnerRoute } from "../runner/core-route.ts";
+import { loadQuiet } from "../data/security/index.ts";
 import { knownOwner, ownerOf } from "../owners.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
@@ -1033,7 +1034,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, tokens, snapshot, envs, merged, own, reads, dependents, prDeps, linkRepoRows] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, tokens, snapshot, envs, merged, own, reads, quiet, dependents, prDeps, linkRepoRows] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys), loadFailedBatches(db, prKeys),
     loadPermissions(db, permPairs), loadUserTokenStatus(db, [...new Set(permPairs.map((p) => p.login))]),
@@ -1045,6 +1046,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       return { k, question, tasks, effects };
     })),
     loadItemReads(db, prKeys),
+    prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
     dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
     loadPrDeps(db, prKeys.filter((k) => readsDeps(k.repo, depRepos.has(k.repo)))),
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
@@ -1191,7 +1193,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const liveTasks = liveOf(live.get(key) ?? []);
     const ownRunners: Record<string, RunnerFacts> = {};
     for (const s of [liveTasks.pushing?.task, ...liveTasks.readOnly.map((x) => x.task), ...row.requests])
-      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, s.kind, s.scope);
+      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, s.kind, s.scope, { quiet: quiet.has(key) });
     const isRedMain = redHeads.has(key);
     const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
     // A `do` next() starts is the automatic autorepin of a found link (a person's own `do` reads ownRunners).

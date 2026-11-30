@@ -3,7 +3,7 @@
 // references in it (refs or GitHub links) make the list exactly those items.
 import { forReader, parseItemQuery, PRESETS, type ItemQuery, type QueryKey } from "../../../core/item-query.ts";
 import { loadCards, loadCoreList, loadLabelCounts, VIEW_LABELS } from "../../../data/views/core-items.ts";
-import { coreTerms, countCorePresets } from "../../../data/views/core-query.ts";
+import { coreTerms, countCorePresets, loadRowFacts, type RowFactsData } from "../../../data/views/core-query.ts";
 import { refsIn } from "../../../commands/read.ts";
 import type { ItemKey, ItemKind, ViewLabel } from "../../../item/contract.ts";
 import { views } from "../../../item/view.ts";
@@ -11,12 +11,13 @@ import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
-import { factsOf, headOf, questionShape, reader, refOf, stateFields, veilFacts, veiled, stateFor } from "./common.ts";
+import { factsOf, headOf, questionShape, reader, refOf, stateFields, veilFacts, veilRowFacts, veiled, stateFor } from "./common.ts";
 import type { ItemsResponse, ItemsRow } from "./shapes.ts";
 import { relationsOf, type Relation } from "../../../deps/relations.ts";
 import { isHiddenRepo } from "../../../data/control/hidden.ts";
 
 const PAGE = 50;
+const NO_ROW_FACTS: RowFactsData = { priority: null, size: null, ci: null, comments: 0, reactions: 0, discord: 0, linked: null, labels: [], team: false, asksYou: false, waitsForRunner: false, duplicate: false };
 /** Qualifiers that say nothing a veiled row hides. */
 const VEIL_SAFE: readonly QueryKey[] = ["type", "state", "repo", "items"];
 const MAX_PAGE = 200;
@@ -92,8 +93,9 @@ export async function list(db: Db, req: Req): Promise<ItemsResponse> {
     query, reader: who, ...search,
   });
   const presetQueries = PRESETS.map((p) => ({ id: p.id, query: forReader(parseItemQuery(p.query), r.staff) }));
-  const [vs, cards, counts, presets, relations] = await Promise.all([
-    views(db, page.items), loadCards(db, page.items), loadLabelCounts(db, all), countCorePresets(db, all, who, presetQueries), relationsOf(db, page.items, (o) => !isHiddenRepo(r.hidden, o)),
+  const [vs, cards, counts, presets, facts, relations] = await Promise.all([
+    views(db, page.items), loadCards(db, page.items), loadLabelCounts(db, all), countCorePresets(db, all, who, presetQueries), loadRowFacts(db, page.items, who),
+    relationsOf(db, page.items, (o) => !isHiddenRepo(r.hidden, o)),
   ]);
   const openOf = (rs: Relation[] | undefined): Relation[] => (rs ?? []).filter((x) => x.state === "open");
   const probes = query.terms.some((t) => !VEIL_SAFE.includes(t.key));
@@ -105,8 +107,10 @@ export async function list(db: Db, req: Req): Promise<ItemsResponse> {
     // A veiled row shows no title or facts, so a search by them must not find it either.
     if (quiet && ((search && "title" in search) || probes)) continue;
     const state = stateFields(v);
+    const rowFacts = facts.get(refOf(item)) ?? NO_ROW_FACTS;
     rows.push({
-      item, kind: v.kind, ...(quiet ? veilFacts(factsOf(cards.get(refOf(item)))) : factsOf(cards.get(refOf(item)))), ...stateFor(state, r, quiet),
+      item, kind: v.kind, ...(quiet ? veilFacts(factsOf(cards.get(refOf(item)))) : factsOf(cards.get(refOf(item)))),
+      ...(quiet ? veilRowFacts(rowFacts) : rowFacts), ...stateFor(state, r, quiet),
       question: v.question && !quiet ? questionShape(v.question) : null, head: headOf(cards.get(refOf(item)), quiet),
       waitsOn: openOf(relations.get(refOf(item))?.waitsOn), neededBy: openOf(relations.get(refOf(item))?.neededBy),
     });

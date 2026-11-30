@@ -1,0 +1,101 @@
+// The item pane's body: the chat with AutoCraft beside a dock with the GitHub and Events tabs when the pane is wide enough, or
+// Chat · GitHub · Events as tabs when it is not (phones too). Every region scrolls itself. `tab=github|events` opens a tab (the
+// dock's view when wide) and `event=<id>` opens Events at that entry. The dock's view, width and whether it is open are kept per
+// viewer; the narrow tab is only in the URL.
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { t } from "../../../../../src/i18n/index.ts";
+import { useApi, usePagedQuery } from "../../../api/client";
+import type { ItemResponse, RequestResult } from "../../../api/v2";
+import { SideDock } from "../../../ui/organisms/SideDock";
+import { Composer } from "./Composer";
+import { GithubTab } from "./GithubTab";
+import { ItemChat, type Sent } from "./ItemChat";
+import { ItemEvents } from "./ItemEvents";
+import { entriesOf } from "./logParts";
+import { resultLine } from "./RequestBox";
+
+export type DockSide = "github" | "events";
+
+/** How long an earlier page of the item's log is kept while live changes read its newest page again. */
+const EARLIER_PAGE_KEEP_MS = 60_000;
+
+export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDockOpen, onChange }: {
+  d: ItemResponse;
+  me: string;
+  /** Tabs instead of the chat beside the dock. */
+  narrow: boolean;
+  dockView: DockSide;
+  onDockView: (v: DockSide) => void;
+  dockOpen: boolean;
+  onDockOpen: (open: boolean) => void;
+  onChange: () => void;
+}) {
+  const api = useApi();
+  const { repo, number } = d.item;
+  const [params, setParams] = useSearchParams();
+  const urlTab = params.get("tab");
+  const tab: "main" | DockSide = urlTab === "github" || urlTab === "events" ? urlTab : "main";
+  const focus = params.get("event");
+  const log = usePagedQuery(`v2:events:${repo}#${number}`, (a, before) => a.v2.events(repo, number, before), (p) => p.older, { keepPageMs: EARLIER_PAGE_KEEP_MS });
+  const entries = entriesOf(log.pages);
+  const cost = log.pages?.[0]?.cost ?? 0;
+  const [draft, setDraft] = useState("");
+  const [sent, setSent] = useState<Sent[]>([]);
+
+  // A tab named in the URL is the dock's view on a wide pane.
+  useEffect(() => {
+    if (tab === "main") return;
+    if (dockView !== tab) onDockView(tab);
+    if (!dockOpen) onDockOpen(true);
+  }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A sent message leaves once the log holds it.
+  useEffect(() => {
+    setSent((xs) => xs.filter((s) => s.state !== "sent" || !entries.some((e) => e.kind === "said" && e.actor === me && e.text.trim() === s.text && Date.parse(e.at) >= Date.parse(s.at) - 300_000)));
+  }, [entries.length, me]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const select = (v: "main" | DockSide, event?: string) => {
+    const n = new URLSearchParams(params);
+    v === "main" ? n.delete("tab") : n.set("tab", v);
+    event ? n.set("event", event) : n.delete("event");
+    setParams(n, { replace: true });
+    if (v !== "main") { onDockView(v); onDockOpen(true); }
+  };
+
+  const send = async (text: string): Promise<boolean> => {
+    const id = `sent-${Date.now()}`;
+    const at = new Date().toISOString();
+    setSent((xs) => [...xs, { id, text, at, state: "sending" }]);
+    try {
+      const r = await api.v2.request({ items: [d.item], text, ...(d.head ? { head: d.head } : {}), ...(d.question ? { questionId: d.question.id } : {}) });
+      setSent((xs) => xs.map((s) => (s.id === id ? { ...s, state: "sent", reply: resultLine(r.result), ok: applied(r.result), waiting: r.result.kind === "waiting" } : s)));
+      onChange();
+      log.refetch();
+      return true;
+    } catch (err) {
+      setSent((xs) => xs.map((s) => (s.id === id ? { ...s, state: "failed", reply: (err as Error).message } : s)));
+      return false;
+    }
+  };
+
+  const chat = (
+    <ItemChat d={d} entries={entries} sent={sent} me={me} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore}
+      onNotesSeen={() => void api.v2.notesRead(repo, number).catch(() => undefined)}
+      onShow={(v, event) => select(v, event)} onDismiss={(id) => setSent((xs) => xs.filter((s) => s.id !== id))} visible={!narrow || tab === "main"}
+      composer={d.canAct && d.talk ? <Composer repo={repo} draft={draft} onDraft={setDraft} question={d.question} talk={d.talk} onSend={send} /> : null} />
+  );
+  const github = <div className="h-full overflow-y-auto"><div className="px-4 py-3"><GithubTab repo={repo} number={number} /></div></div>;
+  const events = <ItemEvents entries={entries} cost={cost} focus={focus} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore} />;
+
+  return (
+    <SideDock id="item-dock" login={me} main={chat} mainLabel={t("Chat")} narrow={narrow}
+      tab={tab} onTab={(v) => select(v)} view={dockView} onView={(v) => select(v)} open={dockOpen} onOpen={onDockOpen}
+      views={[
+        { value: "github", label: t("GitHub"), content: github, defaultSize: 46 },
+        { value: "events", label: t("Events"), content: events, defaultSize: 46 },
+      ]} />
+  );
+}
+
+/** A result that took the message: applied, a note, or a message waiting for its reading. */
+const applied = (r: RequestResult) => r.kind === "waiting" || r.kind === "noted" || (r.kind === "applied" && r.items.every((i) => i.ok));

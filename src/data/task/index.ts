@@ -94,10 +94,11 @@ export async function queuedTasks(db: Db, o?: { repo?: string; kinds?: TaskKind[
   return (await q.all(sel)).map((r) => taskOf(r as TaskDbRow));
 }
 
-/** The item's tasks, oldest first; with `limit`, the latest that many. */
-export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number }): Promise<Task[]> {
+/** The item's tasks, oldest first. With `limit`, the latest that many (created at or before `atMost`, when given). */
+export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number; atMost?: string }): Promise<Task[]> {
   const q = queryDb(db);
-  const sel = q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
+  let sel = q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
+  if (o?.atMost !== undefined) sel = sel.where("created_at", "<=", o.atMost);
   const rows = await q.all(o?.limit === undefined ? sel.orderBy("id") : sel.orderBy("id", "desc").limit(o.limit));
   if (o?.limit !== undefined) rows.reverse();
   return rows.map((r) => taskOf(r as TaskDbRow));
@@ -342,6 +343,24 @@ export async function loadRun(db: Db, id: number): Promise<TaskRun | null> {
   return r ? runOf(r as RunDbRow) : null;
 }
 
+/** The runs of each task, oldest first; one statement. */
+export async function runsOfTasks(db: Db, taskIds: readonly number[]): Promise<Map<number, TaskRun[]>> {
+  const out = new Map<number, TaskRun[]>();
+  if (!taskIds.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("task_runs").select(RUN_COLS).where(kx.inList(db, "task_id", taskIds, "bigint")).orderBy("id"));
+  for (const r of rows.map((x) => runOf(x as RunDbRow))) (out.get(r.taskId) ?? out.set(r.taskId, []).get(r.taskId)!).push(r);
+  return out;
+}
+
+/** What the runs of all of an item's tasks cost together. */
+export async function itemRunCost(db: Db, item: ItemKey): Promise<number> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
+    .select((eb) => eb.fn.sum<number | string | null>("r.cost").as("cost")).where("t.repo", "=", item.repo).where("t.number", "=", item.number));
+  return Number(r?.cost ?? 0);
+}
+
 export async function runsOf(db: Db, taskId: number): Promise<TaskRun[]> {
   const q = queryDb(db);
   return (await q.all(q.k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id"))).map((r) => runOf(r as RunDbRow));
@@ -353,6 +372,21 @@ export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun
   let sel = q.k.selectFrom("task_runs").select(RUN_COLS).where("ended_at", "is", null);
   if (o?.runner !== undefined) sel = sel.where("runner_login", "=", o.runner);
   return (await q.all(sel.orderBy("id"))).map((r) => runOf(r as RunDbRow));
+}
+
+/**
+ * The logins of the runs claimed and not ended, each with whether it is a question of another person's that runs on the login's
+ * Interactive slots (a read-only `do` task whose requester is not the runner's user, src/runner/core-route.ts).
+ */
+export async function liveRunLanes(db: Db): Promise<{ login: string; interactive: boolean }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
+    .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by"])
+    .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
+  return rows.map((r) => ({
+    login: r.login as string,
+    interactive: r.kind === "do" && Number(r.pushes) === 0 && !!r.requested_by && (r.requested_by as string).toLowerCase() !== (r.login as string).toLowerCase(),
+  }));
 }
 /**
  * The newest run of each running task when that run has ended: its end was written but the reducer has not applied it (a

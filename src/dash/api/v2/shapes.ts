@@ -2,7 +2,7 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, View, ViewLabel } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 
 /** The state fields every surface shows, copied from `View`. */
@@ -29,7 +29,13 @@ export type ItemsQuery = {
 
 /** An item-to-item relation (src/deps/relations.ts): the other item, how it was found (`manifest`: the PR head pins it; `body`: the text says it depends on it; `command`: a person's autorepin), its state and the pin that names it. */
 export type RelationShape = { item: ItemKey; source: "manifest" | "body" | "command"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null };
-export type ItemsRow = ItemFacts & StateFields & {
+/** The facts a list row shows beside its title. `team` is true for an author on the repo's team; `asksYou` for an open question in the reader's inbox; `waitsForRunner` when the item's live work waits because no Task Runner can take it. A quiet row's `labels` and `linked` are empty. */
+export type RowFacts = {
+  priority: string | null; size: string | null; ci: "green" | "red" | "pending" | null; comments: number; reactions: number; discord: number;
+  linked: number | null; labels: string[]; team: boolean; asksYou: boolean; waitsForRunner: boolean; duplicate: boolean;
+};
+
+export type ItemsRow = ItemFacts & StateFields & RowFacts & {
   item: ItemKey; kind: ItemKind; question: QuestionShape | null; /** The mirror head of a pull request, to send back as `head` of a request; null for an issue. */ head: string | null;
   /** The open items it waits on, and the open items that wait on it. */
   waitsOn?: RelationShape[]; neededBy?: RelationShape[];
@@ -91,6 +97,70 @@ export type ItemResponse = ItemFacts & StateFields & {
   /** What the item waits on, and what waits on it ("waits on X", "needed by Y"), in repos the reader sees. */
   waitsOn: RelationShape[];
   neededBy: RelationShape[];
+  /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
+  talk: Talk | null;
+};
+
+// ---- Item events and chat log -----------------------------------------------------------------------------------------------
+
+/** Who an entry is from, for the Events filter: a person's words, AutoCraft's work and writes, GitHub, or bookkeeping (folded). */
+export type EventGroup = "people" | "autocraft" | "github" | "bookkeeping";
+
+/** One try of a task as the Events view unfolds it. */
+export type EventRunShape = ItemRunShape & {
+  /** The model the run's last call went to; null for a harness run. */
+  model: string | null;
+  /** From claim to end; null while it runs. */
+  durationMs: number | null;
+  /** Staff only: the agent run that holds the prompt and transcript (`/agents/<id>`). */
+  agentRun: number | null;
+};
+
+export type EventTaskShape = {
+  id: number; kind: TaskKind; scope: string | null; state: TaskState; outcome: Outcome | null; requestedBy: string | null; requestedVia: Via | null;
+  endedAt: string | null;
+  /** Staff only: the task's result summary. */
+  summary: string | null;
+  /** Staff only: AutoCraft's reply, for a task that replied. */
+  reply: string | null;
+};
+
+/**
+ * One entry of an item's log. `line` is the sentence people read (English, as `item_events.line`); `cost` is what the entry's runs
+ * spent, null for one that spent nothing. `id` is unique across sources: `e<n>` history line, `t<n>` task, `q<n>` question,
+ * `w<n>` GitHub write, `c<id>` GitHub comment or review, `a<id>` GitHub timeline event.
+ */
+export type ItemEntry = { id: string; at: string; group: EventGroup; actor: string | null; line: string; cost: number | null } & (
+  /** A person's command, answer, message or note: their words on the surface they used, and AutoCraft's confirmation line, refusal or reply. */
+  | {
+    kind: "said"; via: Via | null; text: string; reply: string; /** The question it answered. */ answers: number | null;
+    /** A message a model reads after the request returned, whose reply (then `reply`) has not come yet. */
+    waiting: boolean;
+    /** A note (`@login …`): the people it names; nothing runs. Null for commands, answers and messages. */
+    to: string[] | null;
+  }
+  /** Any other history line of the core. */
+  | { kind: "event"; event: EventKind; via: Via | null }
+  | { kind: "task"; task: EventTaskShape; runs: EventRunShape[] }
+  /** A question AutoCraft asked; the answer is its own `said` entry. */
+  | { kind: "question"; question: ItemQuestionShape }
+  /**
+   * A write AutoCraft made on GitHub and who it was made as: `person` as the login `as`, `app` as the GitHub App, `box` as the
+   * instance's own account. `error`: staff only.
+   */
+  | { kind: "write"; action: string; identity: "person" | "app" | "box"; as: string | null; state: "started" | "done" | "failed"; url: string | null; error: string | null }
+  /** A comment, review, label change or force push on GitHub, from the mirror. `review`: a review's verdict. */
+  | { kind: "github"; what: string; review: string | null; url: string | null }
+);
+
+/** `GET /api/v2/items/:repo/:n/events?before=&limit=`: the item's log, oldest first. Empty for a reader who may not see the item's text. */
+export type ItemEventsResponse = {
+  item: ItemKey;
+  entries: ItemEntry[];
+  /** Pass as `before` to read the entries before these; null when there are none. */
+  older: string | null;
+  /** What every run of the item cost. */
+  cost: number;
 };
 
 // ---- Home --------------------------------------------------------------------------------------------------------------------------
@@ -100,6 +170,8 @@ export type HomeResponse = {
   counts: Record<ViewLabel, number>;
   /** Open questions in the caller's inbox, oldest first. */
   inbox: (ItemFacts & StateFields & { item: ItemKey; question: QuestionShape })[];
+  /** Notes written to the caller that they have not read (opening the item reads them), oldest first. */
+  notes: (ItemFacts & StateFields & { item: ItemKey; note: { from: string; text: string; at: string } })[];
   /** Waiting items past their wait's bound, oldest wait first. */
   delayed: (ItemFacts & StateFields & { item: ItemKey })[];
   /** Per tracked repo: the queue length, what is queued and running. */

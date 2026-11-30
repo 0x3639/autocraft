@@ -26,6 +26,7 @@ function views(): [string, string][] {
     ["tasks", byRepo("repo")],
     ["questions", byRepo("repo")],
     ["item_events", byRepo("repo")],
+    ["item_notes", byRepo("repo")],
     ["token_usage", `repo IS NULL OR ${byRepo("repo")}`],
   ];
   return all.filter(([t]) => !DROP_RETIRED || !RETIRED_TABLES.includes(t));

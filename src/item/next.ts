@@ -449,7 +449,8 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}) } };
   }
   if (HARNESS_KINDS.includes(task.kind)) return "harness";
-  // runner: a person's task goes to their own runner first (a `do` task only there); any other then to the approver's or
+  // runner: a person's task goes to their own runner first (a `do` task only there, or a question on another user's Interactive
+  // slots, which ownRunners counts); any other then to the approver's or
   // starter's, then to opted-in runners (src/runner/core-route.ts pickRunner). The wait names the runner tried first that can
   // take it now, else the person's own.
   const own = task.requestedBy && task.requestedBy.login !== AUTO_RULE ? task.requestedBy.login : undefined;
@@ -793,7 +794,8 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
   return startSpec(f, { item: f.item, kind, scope, pushes: pushesOf(kind, scope), instruction: null, trigger, requestedBy: null, headAtStart: head }, why);
 }
 
-const KIND_WORDS: Record<TaskKind, string> = {
+/** A task kind in words, for history lines and questions. */
+export const KIND_WORDS: Record<TaskKind, string> = {
   review: "Review", fix: "Fix", "ci-fix": "CI fix", conflict: "Conflict fix", update: "Update from the default branch", implement: "Implementation", do: "The requested change",
 };
 

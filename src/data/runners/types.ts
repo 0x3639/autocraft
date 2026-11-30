@@ -68,11 +68,17 @@ export type StartedWork = {
   live: { repo: string; number: number; goal: string; state: string; started_by: string; approved_by: string | null }[];
   prs: { repo: string; prNumber: number; started_by: string; approved_by: string | null }[];
 };
+/**
+ * A login's leased calls: in its slots (`leased`, of them `bound` to it), and on its Interactive slots (`interactive`, of them
+ * `asks`: other people's questions, interactive.ask).
+ */
+export type LoginLeases = { leased: number; interactive: number; bound: number; asks: number };
+
 export type RunnerSnapshot = {
   at: number; runners: RunnerRow[]; settings: Map<LowerLogin, UserSettings>; cooled: Map<LowerLogin, { until: string; reason: string }>;
   denied: ReadonlySet<string>;
   /** Leases by user outside the own lane (`leased`), of them those of calls bound to the user (`bound`: NewCall.forLogin), and own-lane interactive ones. */
-  leasedByLogin: Map<LowerLogin, { leased: number; interactive: number; bound: number }>; started: StartedWork;
+  leasedByLogin: Map<LowerLogin, LoginLeases>; started: StartedWork;
 };
 export type LiveLease = {
   id: number; jobId: number | null; runId: number | null; login: string; promptId: string; items: ItemRef[]; repo: string | null; root: string | null;

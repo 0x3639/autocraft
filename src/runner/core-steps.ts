@@ -12,8 +12,10 @@ import { queueStatusEffects } from "../prstatus/write.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
+import { loadQuiet } from "../data/security/index.ts";
 import { drainInbox, emit } from "../item/events.ts";
-import { inboxDue, releaseFailedInbox } from "../data/item/index.ts";
+import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
+import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
 import { loadFacts, prefetchFreshness, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
@@ -160,7 +162,10 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
     return row && (!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner")) ? [{ task, row }] : [];
   });
   cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
-  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands);
+  // A question on a quiet pull request runs only on its sender's own runner (core-route.ts asksElsewhere).
+  const asks = [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
+  const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
+  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)) })));
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
 }
 
@@ -513,9 +518,28 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));
+  const lost = await answerLostMessages(db, now).catch((e) => (log(`unread messages: ${e instanceof Error ? e.message : String(e)}`), 0));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended` };
+  return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
+}
+
+/** A message's reading has this long to reply before the sweep answers it as lost (src/commands/request.ts readLater). */
+const LOST_READING_MS = 10 * 60_000;
+/** How far back the sweep looks for messages without a reply. */
+const LOST_READING_WINDOW_MS = 24 * 60 * 60_000;
+
+/** Answers the messages whose reading was lost (the process reading them stopped), so none waits for a reply forever. */
+async function answerLostMessages(db: Db, now: string): Promise<number> {
+  const at = Date.parse(now);
+  const lost = await unrepliedMessages(db, { since: new Date(at - LOST_READING_WINDOW_MS).toISOString(), before: new Date(at - LOST_READING_MS).toISOString() });
+  if (!lost.length) return 0;
+  // The reading may have applied the message before it stopped: then the reply says what ran, else nothing is claimed either way.
+  const text = (ran: string | null): string => ran
+    ? t("AutoCraft lost track of this message after it ran: {line}", { line: ran })
+    : t("AutoCraft lost track of this message; check the history before sending it again.");
+  await emit(db, ...lost.map((m): ItemEvent => ({ item: m.item, at: now, key: `reply:${m.key}`, kind: "reply", to: m.key, text: text(m.ran) })));
+  return lost.length;
 }
 
 /** Queues the overdue notices of waiting items (src/item/notices.ts); a notice already queued under its key is not added again. */

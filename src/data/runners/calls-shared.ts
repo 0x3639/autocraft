@@ -27,6 +27,8 @@ export const LEASE_PREFIX = "aclease_";
 export const QUEUE_CACHE_MS = 2_000;
 /** Prompts whose calls run on the interactive lane. */
 export const INTERACTIVE_PROMPTS: readonly string[] = ["discord.", "interactive."];
+/** The interactive call of another person's question (a read-only `do` task turn) on a user's Interactive slots. */
+export const ASK_PROMPT = "interactive.ask";
 /**
  * Prompts of an item workflow's work that is bound to a person (NewCall.forLogin, the implement step's calls on its starter's Task Runner):
  * a person who took the workflow's work onto their Task Runner may run such a call while no runner of that person could (cross.ts

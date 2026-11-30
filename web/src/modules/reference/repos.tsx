@@ -119,13 +119,13 @@ function RepoPage({ name }: { name: string }) {
             </span>
             <OnOff r={r} flip={flip} label={t("Automatic work on {repo}", { repo: r.name })} />
           </div>
+          <RepoGuidanceSection repo={name} />
           <Fold title={t("Unattended fixes")} className="border-t border-line pt-3">
             <p className="py-2 text-sm">
               {t("Small and medium bug fixes from listed authors run without a maintainer. The rule and the author lists are on")}{" "}
               <Link to="/contributors" className="rounded text-accent-ink underline underline-offset-2">{t("Contributors")}</Link>.
             </p>
           </Fold>
-          <RepoGuidanceSection repo={name} />
           {user.role !== "viewer" && r.canRun && <Settings name={name} />}
         </>
       )}

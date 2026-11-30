@@ -2,7 +2,7 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor } from "./topics";
 import { usePageProject, withProject } from "./scope";
-import type { AgentsResponse, HomeResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, StatsResponse, V2Enabled } from "./v2";
+import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, StatsResponse, V2Enabled } from "./v2";
 import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView } from "./types";
 import type {
   DownloadsReport,
@@ -103,6 +103,10 @@ export interface Api {
     agents(): Promise<AgentsResponse>;
     /** The item's text and conversation from the mirror: the GitHub tab. */
     github(repo: RepoName, number: number): Promise<ItemGithubResponse>;
+    /** The item's log, oldest first: the latest page, or the page before `before` (a response's `older`). */
+    events(repo: RepoName, number: number, before?: string | null): Promise<ItemEventsResponse>;
+    /** The viewer has seen the notes written to them on the item: they leave the viewer's inbox. */
+    notesRead(repo: RepoName, number: number): Promise<{ read: number }>;
     /** The work of the last 7 days: the task half of the Stats page. */
     stats(): Promise<StatsResponse>;
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */

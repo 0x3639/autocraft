@@ -29,7 +29,7 @@ export function RepoGuidanceSection({ repo }: { repo: string }) {
     if (shown && window.location.hash === "#guidance") document.getElementById("guidance")?.scrollIntoView();
   }, [shown]);
   return (
-    <Section id="guidance" title={t("Review guidance")} className="scroll-mt-4 border-t border-line pt-3">
+    <Section id="guidance" title={t("Repo guidance")} className="scroll-mt-4 border-t border-line pt-3">
       {!shown ? (
         error ? <ErrorLine error={error.message} /> : <p role="status" className="text-sm text-ink/50">{t("Loading.")}</p>
       ) : editing ? (
