@@ -560,15 +560,23 @@ async function failRepo(db: Db, client: Querier, name: string, e: unknown): Prom
  * A finished slice is stored up to its newest item (at most `to`: later slices are unread). Mid-slice, search sorts on
  * the time the index holds, which lags a recent change: only items last updated before `settledBefore` (the page's
  * request time less the index lag bound) sort at their updatedAt. Every unread item sorts after them, so the mark is the
- * newest of them. They must be in order on the page and not older than `prev`, the newest such item of the slice's
+ * newest of them less the index lag bound. They must be in order, within that bound, on the page and after `prev`, the newest such item of the slice's
  * earlier pages; otherwise (the sort not applied) the page moves nothing until its slice is finished.
  */
 export function pageMark(nodes: readonly { updatedAt: string }[], o: { to: string; done: boolean; sliceNewest: string | null; settledBefore: string; prev: string | null }): string | null {
   const cap = (t: string | null) => (t === null ? null : t < o.to ? t : o.to);
   if (o.done) return cap(o.sliceNewest);
   const settled = settledTimes(nodes, o.settledBefore);
-  if (!settled.length || (o.prev !== null && settled[0] < o.prev) || settled.some((t, i) => i > 0 && t < settled[i - 1])) return null;
-  return cap(settled[settled.length - 1]);
+  // Search orders on the index time, which trails updatedAt by up to the overlap, so neighbours may be out of order by that much.
+  const slack = (t: string) => iso(new Date(new Date(t).getTime() - SEARCH_OVERLAP_MS));
+  if (!settled.length) return null;
+  let top = o.prev;
+  for (const t of settled) {
+    if (top !== null && t < slack(top)) return null;
+    if (top === null || t > top) top = t;
+  }
+  // Every unread item has an index time at least that of each item read, so it was updated at most the overlap before the newest read.
+  return cap(slack(top!));
 }
 
 const settledTimes = (nodes: readonly { updatedAt: string }[], before: string): string[] => nodes.map((n) => n.updatedAt).filter((t) => t < before);
