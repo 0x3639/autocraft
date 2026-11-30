@@ -6,8 +6,8 @@ import { useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { PaperPlaneRightIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
-import { noteRecipients } from "../../../../../src/commands/note.ts";
-import { describe, parse, withoutMention } from "../../../../../src/commands/parse.ts";
+import { classifyText } from "../../../../../src/commands/classify.ts";
+import { describe } from "../../../../../src/commands/parse.ts";
 import { useQuery } from "../../../api/client";
 import type { ItemResponse, QuestionShape } from "../../../api/v2";
 import { Button } from "../../../ui/atoms/Button";
@@ -17,14 +17,18 @@ import { cn } from "../../../ui/cn";
 /** Whether a model can read what this reader writes here now (`ItemResponse.talk`). */
 export type ComposerTalk = NonNullable<ItemResponse["talk"]>;
 
-/** What a plain command runs, as the server's parser reads it (src/commands/request.ts); null for text a model has to read. */
-export function plainReading(text: string, question: QuestionShape | null, o: { slug?: string; repo: string }): string | null {
-  const body = (o.slug ? withoutMention(text, o.slug) : text).trim();
-  if (!body) return null;
-  const p = parse(body, { repo: o.repo });
-  if (p.kind === "yes") return question ? question.yesLine : t("yes");
-  if (p.kind === "commands") return describe(p.parts, p.items);
-  return null;
+/** What sending the text does, as the server reads it (the shared classifyText): a note, a plain command, or text a model reads. */
+export type Reading = { kind: "note"; to: string[] } | { kind: "plain"; line: string } | { kind: "free" };
+
+export function readingOf(text: string, question: QuestionShape | null, o: { slug?: string; repo: string }): Reading {
+  if (!text.trim()) return { kind: "free" };
+  const c = classifyText(text, { ...(o.slug ? { slug: o.slug } : {}), repo: o.repo, chat: true, notes: true });
+  if (c.kind === "note") return { kind: "note", to: c.to };
+  if (c.kind === "parsed") {
+    if (c.parsed.kind === "yes") return { kind: "plain", line: question ? question.yesLine : t("yes") };
+    if (c.parsed.kind === "commands") return { kind: "plain", line: describe(c.parsed.parts, c.parsed.items) };
+  }
+  return { kind: "free" };
 }
 
 export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
@@ -41,9 +45,10 @@ export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
   const [busy, setBusy] = useState(false);
   const { data: mention } = useQuery("mention", (a) => a.mention());
   const slug = mention?.mention ?? undefined;
-  const to = noteRecipients(draft, slug);
-  const plain = to.length ? null : plainReading(draft, question, { slug, repo });
-  const free = !!draft.trim() && plain === null && !to.length;
+  const reading = readingOf(draft, question, { slug, repo });
+  const to = reading.kind === "note" ? reading.to : [];
+  const plain = reading.kind === "plain" ? reading.line : null;
+  const free = !!draft.trim() && reading.kind === "free";
   const blocked = free && talk.state === "none";
   const status = !draft.trim() ? ""
     : to.length ? t("A note to {people}. It runs nothing.", { people: to.map((x) => `@${x}`).join(", ") })

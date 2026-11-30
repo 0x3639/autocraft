@@ -4,27 +4,20 @@ import { t } from "../../../../../src/i18n/index.ts";
 import { useQuery } from "../../../api/client";
 import type { AgentTask, ItemKey } from "../../../api/v2";
 import type { ViewProps } from "../../../registry/types";
+import { EmptyState } from "../../../ui/atoms/EmptyState";
 import { Pending } from "../../../ui/atoms/Pending";
 import { TimeAgo } from "../../../ui/atoms/TimeAgo";
 import { cn } from "../../../ui/cn";
-import { itemPath } from "../../../lib/links";
+import { ItemRef } from "../../../ui/molecules/ItemRef";
+import { RowList } from "../../../ui/molecules/RowList";
+import { Section } from "../../../ui/molecules/Section";
+import { Page } from "../../../ui/organisms/Page";
 import { labelText, StateLine } from "./StateLine";
 
 const ref = (k: ItemKey) => `${k.repo}#${k.number}`;
-const ItemLink = ({ k, title }: { k: ItemKey; title?: string }) => <Link className="font-medium underline" to={itemPath(k.repo, k.number)}>{ref(k)}{title ? ` ${title}` : ""}</Link>;
-const Page = ({ title, children }: { title: string; children: React.ReactNode }) => (
-  <div className="h-full overflow-y-auto">
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 pb-12 pt-5">
-      <h1 className="text-xl font-semibold">{title}</h1>
-      {children}
-    </div>
-  </div>
-);
-const Section = ({ title, children }: { title: string; children: React.ReactNode }) => (
-  <section className="flex flex-col gap-1"><h2 className="text-sm font-semibold">{title}</h2>{children}</section>
-);
-const Rows = ({ children }: { children: React.ReactNode }) => <ul className="divide-y divide-line rounded border border-line bg-panel">{children}</ul>;
-const Empty = ({ text }: { text: string }) => <p className="text-sm text-ink/60">{text}</p>;
+const ItemLink = ({ k, title }: { k: ItemKey; title?: string }) => <ItemRef repo={k.repo} number={k.number} title={title} github={false} className="w-auto flex-none" />;
+const Rows = RowList;
+const Empty = ({ text }: { text: string }) => <EmptyState className="px-0 py-0 text-ink/60">{text}</EmptyState>;
 
 export function HomeV2View(_: ViewProps) {
   const { data: d, error } = useQuery("v2:home", (a) => a.v2.home());
@@ -49,6 +42,16 @@ export function HomeV2View(_: ViewProps) {
           ))}</Rows>
         )}
       </Section>
+      {d.notes.length > 0 && (
+        <Section title={t("Notes to you")} count={d.notes.length}>
+          <Rows>{d.notes.map((r) => (
+            <li key={ref(r.item)} className="flex flex-col gap-1 px-3 py-2.5">
+              <ItemLink k={r.item} title={r.title} />
+              <p className="min-w-0 break-words text-sm text-ink/80"><span className="font-medium">@{r.note.from}</span>: {r.note.text} <TimeAgo iso={r.note.at} className="text-ink/50" /></p>
+            </li>
+          ))}</Rows>
+        </Section>
+      )}
       {d.delayed.length > 0 && (
         <Section title={t("Waiting longer than expected")}>
           <Rows>{d.delayed.map((r) => <li key={ref(r.item)} className="flex flex-col gap-1 px-3 py-2.5"><ItemLink k={r.item} title={r.title} /><StateLine s={r} /></li>)}</Rows>

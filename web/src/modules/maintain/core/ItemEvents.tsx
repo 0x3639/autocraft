@@ -8,6 +8,8 @@ import { t } from "../../../../../src/i18n/index.ts";
 import type { EventGroup, ItemEntry } from "../../../api/v2";
 import { clock, span } from "../../../lib/format";
 import { Button } from "../../../ui/atoms/Button";
+import { TextButton } from "../../../ui/atoms/TextButton";
+import { Th } from "../../../ui/atoms/Th";
 import { Logo } from "../../../ui/atoms/Logo";
 import { cn } from "../../../ui/cn";
 import { Segmented } from "../../../ui/molecules/Segmented";
@@ -68,9 +70,9 @@ export function ItemEvents({ entries, cost, focus, hasOlder, loadingOlder, onOld
       </ol>
       {filter === "all" && bookCount > 0 && (
         <div className="px-4 pb-4">
-          <button type="button" onClick={() => setBooks(!books)} aria-pressed={books} className="text-xs text-accent-ink underline max-md:min-h-11">
+          <TextButton onClick={() => setBooks(!books)} aria-pressed={books} className="text-xs">
             {books ? t("Hide {n} bookkeeping events", { n: bookCount }) : t("Show {n} bookkeeping events", { n: bookCount })}
-          </button>
+          </TextButton>
         </div>
       )}
     </div>
@@ -119,7 +121,7 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
         <div id={`runs-${e.id}`} className="ml-12 mt-1 overflow-x-auto">
           <table className="w-full min-w-[22rem] text-xs">
             <thead className="text-left text-ink/60">
-              <tr><th className="font-medium">{t("Try")}</th><th className="font-medium">{t("Task Runner")}</th><th className="font-medium">{t("Model")}</th><th className="font-medium">{t("Turns")}</th><th className="font-medium">{t("Time")}</th><th className="text-right font-medium">{t("Cost")}</th></tr>
+              <tr><Th className="h-auto px-0 pr-2">{t("Try")}</Th><Th className="h-auto px-0 pr-2">{t("Task Runner")}</Th><Th className="h-auto px-0 pr-2">{t("Model")}</Th><Th className="h-auto px-0 pr-2">{t("Turns")}</Th><Th className="h-auto px-0 pr-2">{t("Time")}</Th><Th className="h-auto px-0 pr-2" right>{t("Cost")}</Th></tr>
             </thead>
             <tbody>
               {runs.map((r) => (
