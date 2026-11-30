@@ -34,8 +34,8 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now()): Promise<
 
   if (!has("item") && (await itemWork(db, now))) job("item");
   if (!has("effects")) {
-    const e = await effectsWork(db, now);
-    if (e.due || (e.queues && ago("effects") >= QUEUE_POLL_MS) || (e.ci && ago("effects") >= CI_READ_MS)) job("effects");
+    const since = ago("effects");
+    if (await effectsWork(db, now, { queues: since >= QUEUE_POLL_MS, ci: since >= CI_READ_MS })) job("effects");
   }
   if (!has("sweep") && ago("sweep") >= SWEEP_EVERY_MS) job("sweep");
   const taken = new Set(live.filter((j) => j.step === "task").map((j) => taskOfParams(j.params)));

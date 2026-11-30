@@ -313,9 +313,9 @@ export function realMerge(state: SimState, gh: SimGithub, freshness: FreshnessRe
   });
 
   const adapter: MergeAdapter = {
-    run: (db: Db, queue, job, apply) => atSimTime(clock, async () => {
-      return await runQueue(db, queue, job, {
-        merge: mergeDeps, batch: batchDepsOf(queue.repo), log: process.env.SIM_MERGE_LOG ? (l) => process.stderr.write(`merge ${clock.now().slice(11, 16)} ${l}\n`) : () => {},
+    run: (db: Db, repo, job, apply) => atSimTime(clock, async () => {
+      return await runQueue(db, repo, job, {
+        merge: mergeDeps, batch: batchDepsOf(repo), log: process.env.SIM_MERGE_LOG ? (l) => process.stderr.write(`merge ${clock.now().slice(11, 16)} ${l}\n`) : () => {},
         apply: async (e) => {
           if (e.kind === "merge-started") calls.set(itemId(e.item), e.call.by);
           if (apply) await apply(e);

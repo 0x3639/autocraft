@@ -56,11 +56,12 @@ export const restMergeable: RestRead = async (repo, number) => {
 
 /**
  * Counts the reads of one repo's PRs that showed an unknown state, and drops the marks of those now known, closed or at a new head.
- * Returns the open PRs due for the REST request: READS_BEFORE_REQUEST reads at the head and not requested yet.
+ * Returns the open PRs due for the REST request: READS_BEFORE_REQUEST reads at the head and not requested yet. `loaded`: the
+ * marks as loadUnknownMarks read them, for a caller that notes several repos after one read (each touches only its own marks).
  */
-export async function noteUnknown(db: Db, repo: string, read: readonly PrChecks[], at: string): Promise<number[]> {
+export async function noteUnknown(db: Db, repo: string, read: readonly PrChecks[], at: string, loaded?: ReadonlyMap<string, UnknownMark>): Promise<number[]> {
   if (!read.length) return [];
-  const marks = await loadUnknownMarks(db);
+  const marks = loaded ?? await loadUnknownMarks(db);
   const put: UnknownMark[] = [], putFor: number[] = [], drop: number[] = [];
   // A mark left by a PR the read no longer follows (its goal ended) goes after a week; one still unknown then is counted afresh.
   const old = new Date(Date.parse(at) - MARK_DAYS * 86_400_000).toISOString();
@@ -75,7 +76,7 @@ export async function noteUnknown(db: Db, repo: string, read: readonly PrChecks[
     put.push(same ? { ...m, reads: m.reads + 1 } : { head: r.head_oid, since: at, reads: 1, requested: false, stuck: false });
     putFor.push(r.number);
   }
-  await db.write(async () => {
+  if (drop.length || put.length) await db.write(async () => {
     await removeLaneState(db, drop.map((n) => ({ kind: "mark", step: `${STEP}${n}`, repo })));
     await saveLaneState(db, put.map((m, i) => ({ kind: "mark", step: `${STEP}${putFor[i]}`, repo, value: JSON.stringify(m) })));
   });

@@ -4,7 +4,7 @@
 // model call. GitHub and git are faked.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { runQueue, type MergeEvent, type MergeQueue } from "../src/merge/adapter.ts";
+import { runQueue, type MergeEvent } from "../src/merge/adapter.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { endRun, insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
@@ -60,12 +60,8 @@ test("under the app identity a batch is built and opened as the app's bot, with 
     if (cmd === "git" && a[0] === "push") pushes.push(a.find((x) => x.startsWith("https://")) ?? "");
     return base.exec(cmd, args, opts);
   };
-  const queue: MergeQueue = {
-    repo: "app",
-    entries: [2, 3].map((n, i) => ({ item: { repo: "app", number: n }, head: `sha${n}`, approver: null, rank: { redMain: false, weight: 5, startedAt: `2026-01-01T00:0${i}:00Z` }, fresh: false, redMain: null })),
-  };
   const events: MergeEvent[] = [];
-  await runQueue(w.db, queue, { id: 1, resumes: 0 }, {
+  await runQueue(w.db, "app", { id: 1, resumes: 0 }, {
     merge: w.gh.mergeDeps(), batch: { ...base, exec, bot, writer: appLane(w.gh.querier) }, log: () => {}, apply: async (e) => { events.push(e); },
   });
 

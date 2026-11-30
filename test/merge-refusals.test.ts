@@ -4,7 +4,7 @@
 // event that may never come.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { runQueue, type MergeEvent, type MergeQueue } from "../src/merge/adapter.ts";
+import { runQueue, type MergeEvent } from "../src/merge/adapter.ts";
 import type { MergeDeps } from "../src/merge/index.ts";
 import { freeMergeRoom, holdMergeRoom } from "../src/merge/day-limit.ts";
 import { noteUnknown, requestUnknown, stuckHeads, READS_BEFORE_REQUEST } from "../src/merge/mergeable.ts";
@@ -33,16 +33,18 @@ async function setup(numbers: number[]): Promise<World> {
   return w;
 }
 
-const queue = (numbers: number[]): MergeQueue => ({
-  repo: "app",
-  entries: numbers.map((n, i) => ({ item: { repo: "app", number: n }, head: `sha${n}`, approver: null, rank: { redMain: false, weight: 5, startedAt: `2026-01-01T00:0${i}:00Z` }, fresh: true, redMain: null })),
-});
+/** Queues exactly `numbers` at their heads, as next() would have: the pass reads the queue from item_state. */
+async function queue(w: World, numbers: number[]): Promise<void> {
+  await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app'").run();
+  for (const n of numbers) await w.db.prepare("UPDATE item_state SET merge_head = ?, merge_mode = 'direct', merge_queued_at = ? WHERE repo = 'app' AND number = ?").run(`sha${n}`, T0, n);
+}
 
 /** One pass with the merge command answering `stderr` (exit 1), or merging when it is null; returns the refusals it reported. */
 async function pass(w: World, numbers: number[], stderr: string | null, over: Partial<MergeDeps> = {}) {
   const events: MergeEvent[] = [];
   const merge: MergeDeps = { ...w.gh.mergeDeps(), ...(stderr === null ? {} : { run: async () => ({ code: 1, stdout: "", stderr }) }), ...over };
-  await runQueue(w.db, queue(numbers), { id: 1, resumes: 0 }, { merge, batch: w.gh.batchDeps(), log: () => {}, apply: async (e) => { events.push(e); } });
+  await queue(w, numbers);
+  await runQueue(w.db, "app", { id: 1, resumes: 0 }, { merge, batch: w.gh.batchDeps(), log: () => {}, apply: async (e) => { events.push(e); } });
   return events.filter((e): e is Extract<MergeEvent, { kind: "refused" }> => e.kind === "refused");
 }
 
