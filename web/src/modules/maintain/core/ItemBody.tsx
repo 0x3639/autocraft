@@ -77,6 +77,7 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
 
   const chat = (
     <ItemChat d={d} entries={entries} sent={sent} me={me} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore}
+      onNotesSeen={() => void api.v2.notesRead(repo, number).catch(() => undefined)}
       onShow={(v, event) => select(v, event)} onDismiss={(id) => setSent((xs) => xs.filter((s) => s.id !== id))} visible={!narrow || tab === "main"}
       composer={d.canAct && d.talk ? <Composer repo={repo} draft={draft} onDraft={setDraft} question={d.question} talk={d.talk} onSend={send} /> : null} />
   );

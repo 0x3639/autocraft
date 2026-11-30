@@ -142,6 +142,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         const entries = before ? all.slice(0, cut) : all.slice(cut);
         return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: !before && cut > 0 ? "older" : null, cost: all.reduce((s, e) => s + (e.cost ?? 0), 0) });
       },
+      notesRead: () => wait({ read: 0 }),
       stats: () => wait({ now: new Date().toISOString(), days: 7, kinds: [{ kind: "review", done: 12, pushed: 0, replied: 11, nothing: 1, needsDecision: 0, failed: 0, cancelled: 0, infraFailures: 1 }], queued: 1, running: 1, cost: 4.2 }),
       request: (b) => {
         const text = b.text.trim();

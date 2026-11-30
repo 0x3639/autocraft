@@ -2,7 +2,7 @@
 // confirmation under each, AutoCraft's own lines and replies, one work row per task (it opens Events on that task), GitHub
 // activity folded into one line per stretch (it opens the GitHub tab), and the open question last. Bookkeeping stays in Events.
 // The log opens at the bottom and follows new entries while the reader is there; scrolled up, a New messages button shows.
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDownIcon, AtIcon, CaretRightIcon, CircleNotchIcon, GearSixIcon, GithubLogoIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import type { ItemEntry, ItemResponse, Part } from "../../../api/v2";
@@ -49,7 +49,10 @@ export function chatRows(entries: ItemEntry[]): Row[] {
   return out;
 }
 
-export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder, onShow, onDismiss, visible, composer }: {
+/** How long the chat is in view before the notes to the reader count as read, when none of them is on screen. */
+const NOTES_READ_AFTER_MS = 2000;
+
+export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder, onShow, onDismiss, visible, composer, onNotesSeen }: {
   d: ItemResponse;
   entries: ItemEntry[];
   sent: Sent[];
@@ -63,6 +66,8 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
   /** False while another tab covers the chat. */
   visible: boolean;
   composer: ReactNode;
+  /** The reader has seen the chat: once per item, when a note to them scrolls into view or the chat has been in view a moment. */
+  onNotesSeen: () => void;
 }) {
   const rows: Row[] = [...chatRows(entries), ...sent.map((s) => ({ k: "sent" as const, id: s.id, at: s.at, s }))];
   const log = useRef<HTMLOListElement>(null);
@@ -86,6 +91,24 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
     olderFrom.current = null;
   }, [firstId]);
   useLayoutEffect(() => { if (visible && stuck.current) toBottom(); }, [visible]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const itemKey = `${d.item.repo}#${d.item.number}`;
+  const seenFor = useRef<string | null>(null);
+  const seen = () => { if (seenFor.current !== itemKey) { seenFor.current = itemKey; onNotesSeen(); } };
+  useEffect(() => {
+    if (!visible || seenFor.current === itemKey) return;
+    const timer = setTimeout(seen, NOTES_READ_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [visible, itemKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const el = log.current;
+    if (!visible || !el || seenFor.current === itemKey || typeof IntersectionObserver === "undefined") return;
+    const notes = el.querySelectorAll("[data-note-to-me]");
+    if (!notes.length) return;
+    const io = new IntersectionObserver((xs) => { if (xs.some((x) => x.isIntersecting)) seen(); }, { root: el });
+    notes.forEach((n) => io.observe(n));
+    return () => io.disconnect();
+  }, [visible, itemKey, rows.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onScroll = () => {
     const el = log.current;
@@ -172,8 +195,9 @@ function ChatRow({ r, me, onShow, onDismiss }: { r: Row; me: string; onShow: (v:
   switch (r.k) {
     case "said": {
       const mine = r.e.actor === me;
+      const toMe = r.e.to?.some((x) => x.toLowerCase() === me.toLowerCase());
       return (
-        <li className={cn("flex flex-col", mine ? "items-end" : "items-start")}>
+        <li className={cn("flex flex-col", mine ? "items-end" : "items-start")} data-note-to-me={toMe || undefined}>
           <Meta end={mine}><span className="font-medium text-ink/85">{r.e.actor ?? t("Someone")}</span>{viaWords(r.e.via) && <span>{viaWords(r.e.via)}</span>}<span>{clock(r.at)}</span></Meta>
           <Bubble text={r.e.text} />
           {r.e.to ? <Aside icon="at" text={t("A note to {people}. It runs nothing.", { people: r.e.to.map((x) => `@${x}`).join(", ") })} />

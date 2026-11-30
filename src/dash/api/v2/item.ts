@@ -41,9 +41,18 @@ async function talkFor(db: Db, login: string, item: ItemKey): Promise<Talk> {
 }
 
 /**
- * The item page's response for the reader of `req`; 404 when the repo is not visible to them or the item is not on the core.
- * Opening the item reads the notes written to the reader on it.
+ * POST /api/v2/items/:repo/:n/notes/read: the reader has seen the notes written to them on the item, which leaves their inbox.
+ * The pane sends it once a note is in view; reading the item has no side effects.
  */
+export async function notesRead(db: Db, req: Req): Promise<{ read: number }> {
+  const number = Number(req.params.n);
+  if (!Number.isInteger(number)) throw new HttpError(400, "not an item number");
+  const repo = req.params.repo!;
+  await needVisible(db, req, repo);
+  return { read: await markNotesRead(db, { repo, number }, req.user.login, new Date().toISOString()) };
+}
+
+/** The item page's response for the reader of `req`; 404 when the repo is not visible to them or the item is not on the core. */
 export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<ItemResponse> {
   const { repo, number } = item;
   await needVisible(db, req, repo);
@@ -53,7 +62,7 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   const quiet = veiled(r, item);
   const staff = r.staff && !quiet;
   const [cards, tasks, questions, canAct] = await Promise.all([loadCards(db, [item]), tasksOf(db, item, { limit: TASKS }), questionsOf(db, item), mayRunRepo(req.user, repo)]);
-  const [talk] = await Promise.all([canAct ? talkFor(db, req.user.login, item) : Promise.resolve(null), markNotesRead(db, item, req.user.login, new Date().toISOString())]);
+  const talk = canAct ? await talkFor(db, req.user.login, item) : null;
   const runs = await Promise.all(tasks.map((t) => runsOf(db, t.id)));
   const taskShapes: ItemTaskShape[] = tasks.map((t, i) => ({
     id: t.id, kind: t.kind, scope: t.scope, pushes: t.pushes, state: t.state, outcome: t.outcome, requestedBy: t.requestedBy?.login ?? null, createdAt: t.createdAt,
