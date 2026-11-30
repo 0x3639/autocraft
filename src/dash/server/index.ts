@@ -42,6 +42,7 @@ import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } fro
 import * as sessions from "../../data/access/index.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
 import { loadToken, pruneTokens, type McpCaller } from "../mcp/tokens.ts";
+import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
 import * as remote from "../../remote/calls.ts";
 import { sweepTakers } from "../../remote/takers.ts";
@@ -975,18 +976,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
    * clients and proxies with idle timeouts keep the request open; JSON allows the leading whitespace. `signal` is the
    * client going away.
    */
-  function waitingJson(res: ServerResponse): { opts: { signal: AbortSignal; tick: () => void }; send: (body: unknown) => void } {
-    const ac = new AbortController();
-    res.on("close", () => { if (!res.writableEnded) ac.abort(); });
-    const headers = (): Record<string, string | string[]> => secure({ "cache-control": "no-store", "content-type": "application/json; charset=utf-8" }, "default-src 'none'");
-    return {
-      opts: { signal: ac.signal, tick: () => { if (!res.headersSent) res.writeHead(200, headers()); res.write(" "); } },
-      send: (body) => { if (!res.headersSent) res.writeHead(200, headers()); res.end(JSON.stringify(body)); },
-    };
+  function waitingJson(res: ServerResponse, token?: ProgressToken): { opts: { signal: AbortSignal; tick: () => void }; send: (body: unknown) => void } {
+    return toolWaiter(res, (type) => secure({ "cache-control": "no-store", "content-type": type }, "default-src 'none'"), token);
   }
 
   // POST /mcp/task/<server>: the tools of one server of a remote call as a Streamable HTTP MCP server (one JSON-RPC message
-  // per request, a JSON reply, no event stream), authenticated by the call's lease secret, for harnesses that take tools through MCP.
+  // per request; a JSON reply, or an event stream of progress notifications and the result for a long tool call that asked for
+  // progress, src/dash/mcp/progress.ts), authenticated by the call's lease secret, for harnesses that take tools through MCP.
   async function handleTaskMcp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const reply = (status: number, body: unknown, headers: Record<string, string> = {}): void => {
       res.writeHead(status, secure({ "cache-control": "no-store", ...(body === null ? {} : { "content-type": "application/json; charset=utf-8" }), ...headers }, "default-src 'none'"));
@@ -1015,7 +1011,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       throw e;
     }
     if (!msg || typeof msg !== "object" || Array.isArray(msg)) return reply(400, rpcError(-32600, "send one JSON-RPC message as an object; batches are not supported"));
-    const w = waitingJson(res);
+    const token = acceptsEvents(req.headers.accept) ? progressTokenOf(msg) : undefined;
+    const w = waitingJson(res, token);
     const call = (name: unknown, args: unknown): Promise<ToolResult> => callTaskTool(db, lease, bearer!, server, name, args, w.opts);
     const out: McpReply | null = await mcpReply({ name: `autocraft-${server}`, title: `AutoCraft ${server}`, tools, call }, msg as McpMsg);
     if (!out) return reply(202, null);

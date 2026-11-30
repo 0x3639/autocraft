@@ -111,7 +111,11 @@ export async function relayWorkspaceCall(db: Db, lease: { id: number; runId: num
       const gone = opts.signal?.aborted ? "the request was cancelled" : !r ? "the call is gone" : !await opts.live() ? "the lease is gone" : null;
       if (gone) {
         const withdrawn = await markCalls(db, [{ id, where: ["queued"], set: { state: "failed", result: JSON.stringify(refusal(gone)), finished_at: iso() } }]);
-        return withdrawn.size ? refusal(gone) : { text: `call ${id} did not finish before ${gone}; it runs on in the workspace (for a shell command: shell_status ${id})`, isError: true };
+        if (withdrawn.size) return refusal(gone);
+        // A foreground command whose caller left (the harness ended the request, or the connection dropped) has nobody to read
+        // its result, and its build would hold cargo's locks against the call the session makes next: it is killed.
+        if (opts.signal?.aborted && name === "shell" && (args as { background?: unknown } | null)?.background !== true) await abandon(db, ws.id, lease.runId, id);
+        return { text: `call ${id} did not finish before ${gone}; it runs on in the workspace (for a shell command: shell_status ${id})`, isError: true };
       }
       if (opts.tick && Date.now() - lastTick >= TICK_MS) {
         lastTick = Date.now();
@@ -121,6 +125,14 @@ export async function relayWorkspaceCall(db: Db, lease: { id: number; runId: num
   } finally {
     sub?.off();
   }
+}
+
+/** Queues a shell_kill of foreground shell call `id`, under the same run, for the job that serves the workspace. */
+async function abandon(db: Db, workspaceId: number, runId: number | null, id: number): Promise<void> {
+  await addWorkspaceCalls(db, [{
+    workspace_id: workspaceId, n: null, run_id: runId, tool: "shell_kill", args: JSON.stringify({ id }), state: "queued", result: null, created_at: iso(), started_at: null, deadline_at: null, finished_at: null,
+  }]);
+  await db.notify(CALL_CHANNEL, String(workspaceId));
 }
 
 /**

@@ -3,6 +3,7 @@
 // own data (the item, its parts, logs, instructions and earlier work) is one placeholder the kind fills (src/task/kinds). The
 // push check is one call without tools. No Node imports: the dashboard's mock imports the registry.
 import type { ClaudePrompt } from "./index.ts";
+import { SESSION_LIMIT_DEFAULTS } from "../task/contract.ts";
 
 /** A task's turn message: the kind's data block (`task`), and the repository's guidance when it has one. */
 export type TaskTurnInput = { ref: string; task: string; repo_guidance?: string };
@@ -24,7 +25,8 @@ export const REPO_GUIDANCE_DOC = "The repository's guidance from its maintainers
 export const PUSH_CHECK_DIFF_CAP = 150_000;
 
 const RESULT = "A Task Runner runs the turn with the claude CLI in the item's workspace pod (`--output-format json`); its `result` text is the reply. A result with `is_error` set or no `result` text counts as no reply.";
-const SESSION_LIMITS = { perCall: 1, attempts: 1, timeoutSeconds: 3600 };
+// The hard cap of a turn by default; a turn without progress stops sooner (SESSION_LIMIT_DEFAULTS.idleMinutes).
+const SESSION_LIMITS = { perCall: 1, attempts: 1, timeoutSeconds: SESSION_LIMIT_DEFAULTS.capMinutes * 60 };
 const SESSION_TOOLS = "The workspace tools (shell, shell_status, shell_kill, read, edit, write, glob, grep, app_start, app_stop, screenshot, fetch_dependencies) in the item's workspace pod with no network, and the item tools; a task that may not change files has no edit or write";
 const SESSION_TURNS = 200;
 const TURN_WHERE = "A turn of the item's session on a Task Runner, by its routing (the approver's or starter's runner first, then runners that opted in for the repo and task kind). item.session is the system prompt; this text, with the task's data, is the whole message on stdin. Follow-ups within the task (a request for the report, the gate's refusals) are messages on the same session";

@@ -32,10 +32,17 @@ export const workspaceEnv = (arch: KubeSettings["arch"]): Record<string, string>
   VK_ICD_FILENAMES: `/usr/share/vulkan/icd.d/lvp_icd.${arch}.json`, WGPU_BACKEND: "vulkan", LP_NUM_THREADS: "4",
 });
 
-/** Layout 2 at the CI paths (src/build/workspace-layout.ts): the env with the gate's step env and the checkout path. */
+/**
+ * Layout 2 at the CI paths (src/build/workspace-layout.ts): the env with the gate's step env and the checkout path, but
+ * incremental builds on. The session rebuilds its own crates after every edit, and without incremental each rebuild of a
+ * large crate starts from nothing. Cargo turns incremental off for every non-local package whatever the env says, so the
+ * fingerprints of the warm dependencies stay as the CI env built them; the dev profile's opt-level is left as the gate has it
+ * for the same reason (changing it would rebuild every dependency). sccache passes incremental crates through uncached. The
+ * gate's checks before a push run on a fresh build pod with the CI env as it is (src/task/gate.ts).
+ */
 export function workspaceEnvCi(arch: KubeSettings["arch"], prepared: WorkspacePrepared, checkout: string): Record<string, string> {
   const { CARGO_HOME: _home, CARGO_TARGET_DIR: _target, ...own } = workspaceEnv(arch);
-  return { ...ciStepEnv(prepared), ...own, CARGO_HOME: "/cache/cargo", WS_CHECKOUT: checkout };
+  return { ...ciStepEnv(prepared), ...own, CARGO_INCREMENTAL: "1", CARGO_HOME: "/cache/cargo", WS_CHECKOUT: checkout };
 }
 
 /** `storageBytes`: a size that overrides the environment's (a warm target on the volume). */
