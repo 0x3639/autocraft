@@ -57,8 +57,7 @@ const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
   { name: "work", mountPath: ci.checkout, subPath: "checkout" },
   { name: "work", mountPath: `${ci.checkout}/target`, subPath: "cargo-target" },
   { name: "work", mountPath: "/cache", subPath: "cache" },
-  ...(ci.prepared.craftFontsRef ? [{ name: "work", mountPath: "/craft-fonts", subPath: "ext/craft-fonts", readOnly: true }] : []),
-  ...(ci.prepared.craftI18nRev ? [{ name: "work", mountPath: "/craft-i18n", subPath: "ext/craft-i18n", readOnly: true }] : []),
+  ...ci.prepared.checkouts.filter((x) => x.ref).map((x) => ({ name: "work", mountPath: x.mount, subPath: `ext/${x.repo}`, readOnly: true })),
 ] : []);
 
 const podEnv = (s: KubeSettings, ci: WorkspaceCiLayout | undefined): Record<string, string> => (ci ? workspaceEnvCi(s.arch, ci.prepared, ci.checkout) : workspaceEnv(s.arch));
@@ -76,7 +75,7 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
   };
   const layout = ci ? [{
     name: LAYOUT_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
-    command: ["/bin/sh", "-c", LAYOUT_SH, "layout", ci.checkout],
+    command: ["/bin/sh", "-c", LAYOUT_SH, "layout", ci.checkout, ...ci.prepared.checkouts.filter((x) => x.ref).map((x) => x.repo)],
     resources: helper.resources, securityContext: SECURITY,
     volumeMounts: [{ name: "work", mountPath: "/work" }],
   }] : [];

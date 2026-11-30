@@ -30,7 +30,8 @@ import { WorkerApi } from "./client.ts";
 import { slugIn } from "../owners.ts";
 import { gateInputs } from "./environment.ts";
 import { collectArtifacts, contentTypeOf } from "./executor.ts";
-import { resolveGate } from "./gate.ts";
+import { checkoutRefs, checkoutsLine, resolveGate } from "./gate.ts";
+import { gateConfigOf } from "./ext-checkouts.ts";
 import { applyPatch } from "./patch.ts";
 import { downloadAndExtract } from "./tarball.ts";
 import { cargoLockOf, probeReflink, setExtMtimes, setMtimes, warmCopyPhase, writeChanged } from "./warm-copy.ts";
@@ -98,15 +99,16 @@ async function sourcePhase(e: PodEnv): Promise<number> {
     e.log(err ?? "patch applied");
     if (err) return fail(err);
   }
-  const out = { ok: true, env: {} as Record<string, string>, mounts: [] as { sub: string; target: string }[], packages: [] as string[], craftFontsRef: null as string | null, craftI18nRev: null as string | null, cacheVersion: null as string | null, warmCommand: null as string | null, cargoLock: cargoLockOf(src) };
+  const config = gateConfigOf(t.gateConfig);
+  const out = { ok: true, env: {} as Record<string, string>, mounts: [] as { sub: string; target: string }[], packages: [] as string[], checkouts: checkoutRefs(null, config.checkouts), cacheVersion: null as string | null, warmCommand: null as string | null, cargoLock: cargoLockOf(src) };
   try {
-    const gate = t.baseSha ? await resolveGate(t.repo, t.baseSha, slugOf, e.fetchImpl) : null;
-    if (!t.baseSha || !gate) e.log(`${t.baseSha ? "no CI gate for this repo at the base commit" : "no base commit for this task"}; the steps run in the toolchain image as it is`);
+    const gate = t.baseSha ? await resolveGate(t.repo, t.baseSha, slugOf, config, e.fetchImpl) : null;
+    if (!t.baseSha || !gate) e.log(`${!t.baseSha ? "no base commit for this task" : config.workflow === null ? "no gate workflow is configured" : "no CI gate for this repo at the base commit"}; the steps run in the toolchain image as it is`);
     else {
-      const g = await gateInputs(e.work, t.repo, t.baseSha, gate, { slugOf, fetchImpl: e.fetchImpl, log: e.log });
+      const g = await gateInputs(e.work, gate, { slugOf, gate: config, fetchImpl: e.fetchImpl, log: e.log });
       const root = realpathSync(e.work);
-      Object.assign(out, { env: g.env, packages: gate.packages, craftFontsRef: gate.craftFontsRef, craftI18nRev: g.craftI18nRev, cacheVersion: gate.cacheVersion, warmCommand: t.warm ? gate.warmCommand : null, mounts: g.mounts.map((m) => ({ sub: relative(root, realpathSync(m.source)), target: m.target })) });
-      e.log(`environment: gate ${gate.gateRef} (gate.yml sha256 ${gate.gateSha256?.slice(0, 16) ?? "unknown"}), packages ${gate.packages.join(" ") || "none"}, craft-fonts ${gate.craftFontsRef?.slice(0, 12) ?? "none"}, craft-i18n ${g.craftI18nRev?.slice(0, 12) ?? "none"}, cache version ${gate.cacheVersion ?? "none"}, gate env ${Object.keys(gate.env).join(", ") || "none"}${t.warm ? `, warm-command ${gate.warmCommand ? "from the gate" : "none (the default warm build)"}` : ""}`);
+      Object.assign(out, { env: g.env, packages: gate.packages, checkouts: checkoutRefs(gate, config.checkouts), cacheVersion: gate.cacheVersion, warmCommand: t.warm ? gate.warmCommand : null, mounts: g.mounts.map((m) => ({ sub: relative(root, realpathSync(m.source)), target: m.target })) });
+      e.log(`environment: gate ${gate.gateRef} (gate workflow sha256 ${gate.gateSha256?.slice(0, 16) ?? "unknown"}), packages ${gate.packages.join(" ") || "none"}, ${checkoutsLine(out.checkouts)}, cache version ${gate.cacheVersion ?? "none"}, gate env ${Object.keys(gate.env).join(", ") || "none"}${t.warm ? `, warm-command ${gate.warmCommand ? "from the gate" : "none (the default warm build)"}` : ""}`);
     }
   } catch (err) {
     return fail(`environment failed: ${(err as Error).message}`);

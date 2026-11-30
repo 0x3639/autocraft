@@ -13,6 +13,7 @@ import { downloadAndExtract } from "./tarball.ts";
 import { copyWarm, storeWarm, taskFieldProblem } from "./warm.ts";
 import { downloadWarm, uploadWarm } from "./warm-sync.ts";
 import { slugIn } from "../owners.ts";
+import { gateConfigOf } from "./ext-checkouts.ts";
 import { LIMITS, type ClaimedTask, type StepResult } from "./types.ts";
 
 export type TaskSink = {
@@ -137,7 +138,7 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
     }
     let prepared: PreparedEnv;
     try {
-      prepared = await prepareEnvironment(cfg, { ...task, display: task.requires.display === true }, toolchain!, image, paths.src, { slugOf: slugIn(task.owners), fetchImpl: o.fetchImpl, log: (s) => void emit("environment", s), note });
+      prepared = await prepareEnvironment(cfg, { ...task, display: task.requires.display === true }, toolchain!, image, paths.src, { slugOf: slugIn(task.owners), gate: gateConfigOf(task.gateConfig), fetchImpl: o.fetchImpl, log: (s) => void emit("environment", s), note });
     } catch (e) {
       await emit("environment", `environment failed: ${(e as Error).message}\n`);
       return { results, summary: `environment failed: ${(e as Error).message}`.slice(0, 300), cancelled: false };
