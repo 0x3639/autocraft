@@ -3529,8 +3529,9 @@ CREATE TABLE IF NOT EXISTS task_runs (
   ended_at TEXT,
   end_kind TEXT CHECK (end_kind IN ('outcome', 'infra')),
   outcome TEXT CHECK (outcome IN ('pushed', 'replied', 'nothing-to-do', 'needs-decision', 'failed')),
-  layer TEXT,                         -- end_kind infra: the InfraLayer that raised it; a failed outcome: 'harness' when AutoCraft's own step failed (FailedEnd.own)
+  layer TEXT,                         -- end_kind infra: the InfraLayer that raised it; null for AutoCraft's own fault (fault 'own')
   error TEXT,                         -- end_kind infra: the error text; a failed outcome: FailedEnd.why
+  fault TEXT,                         -- 'own' when the run failed for AutoCraft's own fault (FaultEnd, FailedEnd.own); null otherwise
   end_data TEXT,                      -- end_kind outcome: JSON {why, result, cannot, pushedHead} of the RunEnd
   gate TEXT,                          -- JSON GateRecord[]: each gate pass, each step's result
   turns INTEGER NOT NULL DEFAULT 0,

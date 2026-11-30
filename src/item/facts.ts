@@ -9,7 +9,7 @@ import {
   AUTO_RULE, BUILD_CHECK_NAME, autoRepinText, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
-import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { HARNESS_KINDS, HEALTH_LAYERS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
@@ -64,7 +64,7 @@ import type { StoredCheck } from "../github/pr-checks.ts";
 export type FactsDeps = {
   freshness: FreshnessRead;
   /** A layer's health check; `harness` reads AutoCraft's own faults from the database (src/runner/core-health.ts), in every process. */
-  layerHealthy: (layer: InfraLayer, db: Db) => Promise<boolean>;
+  layerHealthy: (layer: HealthLayer, db: Db) => Promise<boolean>;
   /** The PR's own diffs at two heads, for the workflow files of commits a person has not seen. */
   ownDiffs: OwnDiffReader;
   /** Reads a PR head's failed check logs (the no-new-failures rule turns failing checks into tests with it). */
@@ -108,7 +108,7 @@ let realFreshness: FreshnessRead | null = null;
 let realSensitive: SensitiveRead | null = null;
 let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
-const realLayerHealthy = (layer: InfraLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
+const realLayerHealthy = (layer: HealthLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
 const realDeps = (): FactsDeps => ({ freshness: (realFreshness ??= gitFreshness()), layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, ...installed });
 
 /**
@@ -1139,8 +1139,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const kind = rowOf(k).kind, text = prTexts.get(keyOf(k));
     return endsMergeBreaker(ends, { number: k.number, kind, closing: closingOf(text?.closing_issues), title: text?.title ?? "", body: text?.body ?? "", redMain });
   };
-  const health = new Map<InfraLayer, Promise<boolean>>();
-  const healthy = (l: InfraLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l, db)).get(l)!;
+  const health = new Map<HealthLayer, Promise<boolean>>();
+  const healthy = (l: HealthLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l, db)).get(l)!;
   const deferred = deps.readLater !== undefined && db.inTransaction();
   const knownBuildAt = async (repo: string, head: string): Promise<boolean | "unread"> => {
     const hit = knownBuildCache.get(`${repo}@${head}`);
@@ -1191,10 +1191,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const key = keyOf(k), row = rowOf(k);
     const t = tries.get(key) ?? {};
     // The layers this item's tries last failed on, while their health check still fails.
-    const infra: Partial<Record<InfraLayer, string>> = {};
+    const infra: Partial<Record<HealthLayer, string>> = {};
     for (const x of Object.values(t)) {
-      const l = x?.lastLayer;
-      if (!l || !INFRA_LAYERS.includes(l) || infra[l] !== undefined) continue;
+      if (!x) continue;
+      const l: HealthLayer | undefined = x.lastFault ? "harness" : x.lastLayer;
+      if (!l || !HEALTH_LAYERS.includes(l) || infra[l] !== undefined) continue;
       if (!(await healthy(l))) infra[l] = x.lastEndedAt ?? now;
     }
     const liveTasks = liveOf(live.get(key) ?? []);

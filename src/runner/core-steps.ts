@@ -24,7 +24,7 @@ import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
 import { HarnessFault } from "../task/session.ts";
-import { codeVersion, loadCoreHealth, recordFault, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
+import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
@@ -280,13 +280,11 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
-    // fault before it ran. An own fault ends on layer `harness`: listed on health, and the task waits for a deploy of new code
+    // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
     // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
     const message = e instanceof Error ? e.message : String(e);
-    const own = e instanceof HarnessFault;
-    if (own) await recordFault(db, { at: clock(), taskId: task.id, kind: task.kind, item: task.item, error: message }).catch(() => {});
-    end = own
-      ? { end: "infra", layer: "harness", error: `AutoCraft's own fault: ${message}` }
+    end = e instanceof HarnessFault
+      ? { end: "fault", error: `AutoCraft's own fault: ${message}` }
       : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
   } finally {
     executing.delete(run.id);
@@ -294,7 +292,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
   const at = clock();
   // The run's turns and cost were added turn by turn (noteRun).
   await finish(db, task, run.id, end, at);
-  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.outcome}`);
+  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "fault" ? end.error : end.outcome}`);
 }
 
 /**

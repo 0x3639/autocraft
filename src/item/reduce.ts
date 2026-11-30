@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
-import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
+import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
@@ -147,7 +147,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   // layer, so every infra wait is re-checked (queuedHold tries again at once), and a failed-twice question whose tries were
   // own faults loses its cause, so the step is tried again under the new code.
   if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) {
-    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.filter((l) => l !== "harness").map((ref) => ({ kind: "infra" as const, ref })))));
+    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })))));
     items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
   }
   const seen = new Set<string>();
@@ -466,7 +466,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
-  if (end.end === "infra" || end.outcome === "failed") {
+  if (end.end === "infra" || end.end === "fault" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
@@ -566,7 +566,7 @@ function postReply(it: Intent, task: Task, result: TaskResult, body: string): vo
 }
 
 /** The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. */
-function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, at: string, fns: PureFns): void {
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | FaultEnd, tries: Tries, at: string, fns: PureFns): void {
   const d: RetryDecision = fns.retryRule(tries, end, at);
   const work = end.end === "outcome";
   const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, sessionId: null, ...patch } });
@@ -585,8 +585,11 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
       requeue({ infraFailures: d.infraFailures, notBefore: d.until });
       break;
     case "infra":
+      requeue({ infraFailures: d.infraFailures, notBefore: null });
+      break;
+    case "fault":
       // AutoCraft's own fault counts as no layer's failure: the task's count stays.
-      requeue({ ...(d.layer !== "harness" && { infraFailures: d.infraFailures }), notBefore: null });
+      requeue({ notBefore: null });
       break;
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
