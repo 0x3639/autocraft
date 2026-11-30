@@ -27,7 +27,7 @@ export function HomeV2View(_: ViewProps) {
     ? t("0 Task Runners connected")
     : d.runners.length === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: d.runners.length, n: calls });
   return (
-    <Page title={t("Home")}>
+    <Page narrow title={t("Home")}>
       <Link to="/runner" className="flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm hover:bg-ink/[0.04]">
         <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", d.runners.length ? "bg-ok" : "bg-bad")} />
         <span className="min-w-0 flex-1">{runnerLine}{d.runners.length === 0 && <span className="font-semibold text-accent-ink"> · {t("Set up a Task Runner")}</span>}</span>
@@ -87,7 +87,7 @@ export function QueueV2View(_: ViewProps) {
   if (!d) return <Pending error={error} />;
   const live = [...(agents?.running ?? []), ...(agents?.queued ?? [])];
   return (
-    <Page title={t("Work queue")}>
+    <Page narrow title={t("Work queue")}>
       {live.length > 0 && <Section title={t("Tasks")}><TaskRows tasks={live} /></Section>}
       {d.repos.map((r) => (
         <Section key={r.repo} title={`${t("Merge queue")}: ${r.repo}`}>
@@ -125,7 +125,7 @@ export function AgentsV2View(_: ViewProps) {
   const { data: d, error } = useQuery("v2:agents", (a) => a.v2.agents());
   if (!d) return <Pending error={error} />;
   return (
-    <Page title={t("Agents")}>
+    <Page narrow title={t("Agents")}>
       <Section title={t("Running")}>{d.running.length ? <TaskRows tasks={d.running} /> : <Empty text={t("Nothing is running.")} />}</Section>
       <Section title={t("Waiting")}>{d.queued.length ? <TaskRows tasks={d.queued} /> : <Empty text={t("Nothing is waiting.")} />}</Section>
       <Section title={t("Recently finished")}>{d.recent.length ? <TaskRows tasks={d.recent} /> : <Empty text={t("Nothing yet.")} />}</Section>
