@@ -80,7 +80,9 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
           {e.kind === "said" ? (
             <>
               <span className="font-medium">{e.actor ?? t("Someone")}</span> <span className="text-ink/65">{viaWords(e.via)}</span>: <span className="whitespace-pre-wrap">“{e.text}”</span>
-              {e.reply && <span className="block text-ink/70">{e.reply}</span>}
+              <span className="block text-ink/70">
+                {e.to ? t("A note to {people}. It runs nothing.", { people: e.to.map((x) => `@${x}`).join(", ") }) : e.waiting ? t("Waiting for a Task Runner") : e.reply}
+              </span>
             </>
           ) : (
             <>

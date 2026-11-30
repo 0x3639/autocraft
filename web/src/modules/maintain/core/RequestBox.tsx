@@ -29,7 +29,8 @@ export function RequestBox({ items, placeholder, label, head, questionId, onDone
     setBusy(true);
     try {
       const r = await api.v2.request({ items, text: body, ...(head ? { head } : {}), ...(questionId !== undefined ? { questionId } : {}) });
-      const ok = r.result.kind === "applied" && r.result.items.every((i) => i.ok);
+      // A message waiting for its reading and a note were taken: their reply or delivery follows on the item.
+      const ok = r.result.kind === "waiting" || r.result.kind === "noted" || (r.result.kind === "applied" && r.result.items.every((i) => i.ok));
       setReply({ line: resultLine(r.result), ok });
       if (ok) setText("");
       onDone?.(r.item);

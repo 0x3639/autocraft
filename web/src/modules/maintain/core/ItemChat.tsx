@@ -3,7 +3,7 @@
 // activity folded into one line per stretch (it opens the GitHub tab), and the open question last. Bookkeeping stays in Events.
 // The log opens at the bottom and follows new entries while the reader is there; scrolled up, a New messages button shows.
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowDownIcon, CaretRightIcon, CircleNotchIcon, GearSixIcon, GithubLogoIcon, WarningCircleIcon } from "@phosphor-icons/react";
+import { ArrowDownIcon, AtIcon, CaretRightIcon, CircleNotchIcon, GearSixIcon, GithubLogoIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import type { ItemEntry, ItemResponse, Part } from "../../../api/v2";
 import { clock, span } from "../../../lib/format";
@@ -15,7 +15,7 @@ import { Markdown } from "../../../ui/molecules/Markdown";
 import { money, viaWords, withDays } from "./logParts";
 
 /** A message sent from this box that the log does not hold yet. */
-export type Sent = { id: string; text: string; at: string; state: "sending" | "sent" | "failed"; reply?: string; ok?: boolean };
+export type Sent = { id: string; text: string; at: string; state: "sending" | "sent" | "failed"; reply?: string; ok?: boolean; /** Taken, and waits for a Task Runner to read it. */ waiting?: boolean };
 
 type Said = Extract<ItemEntry, { kind: "said" }>;
 type TaskEntry = Extract<ItemEntry, { kind: "task" }>;
@@ -159,6 +159,15 @@ function Confirmation({ text, warn }: { text: string; warn?: boolean }) {
   );
 }
 
+function Aside({ icon, text }: { icon: "at" | "spin"; text: string }) {
+  return (
+    <p className="mt-1 flex max-w-[85%] items-start gap-1.5 text-xs text-ink/70">
+      {icon === "spin" ? <CircleNotchIcon aria-hidden className="mt-0.5 shrink-0 animate-spin" /> : <AtIcon aria-hidden className="mt-0.5 shrink-0" />}
+      <span className="min-w-0 break-words">{text}</span>
+    </p>
+  );
+}
+
 function ChatRow({ r, me, onShow, onDismiss }: { r: Row; me: string; onShow: (v: "github" | "events", event?: string) => void; onDismiss: (id: string) => void }) {
   switch (r.k) {
     case "said": {
@@ -167,7 +176,9 @@ function ChatRow({ r, me, onShow, onDismiss }: { r: Row; me: string; onShow: (v:
         <li className={cn("flex flex-col", mine ? "items-end" : "items-start")}>
           <Meta end={mine}><span className="font-medium text-ink/85">{r.e.actor ?? t("Someone")}</span>{viaWords(r.e.via) && <span>{viaWords(r.e.via)}</span>}<span>{clock(r.at)}</span></Meta>
           <Bubble text={r.e.text} />
-          {r.e.reply && <Confirmation text={r.e.reply} />}
+          {r.e.to ? <Aside icon="at" text={t("A note to {people}. It runs nothing.", { people: r.e.to.map((x) => `@${x}`).join(", ") })} />
+            : r.e.waiting ? <Aside icon="spin" text={t("Waiting for a Task Runner")} />
+            : r.e.reply && <Confirmation text={r.e.reply} />}
         </li>
       );
     }
@@ -178,7 +189,8 @@ function ChatRow({ r, me, onShow, onDismiss }: { r: Row; me: string; onShow: (v:
           <Meta end><span className="font-medium text-ink/85">{me}</span><span>{viaWords("dashboard")}</span><span>{clock(s.at)}</span></Meta>
           <Bubble text={s.text} dim={s.state === "sending"} failed={s.state === "failed"} />
           {s.state === "sending" && <p className="mt-1 flex items-center gap-1.5 text-xs text-ink/65"><CircleNotchIcon aria-hidden className="animate-spin" />{t("Sending")}</p>}
-          {s.state === "sent" && s.reply && <Confirmation text={s.reply} warn={!s.ok} />}
+          {s.state === "sent" && s.waiting && <Aside icon="spin" text={s.reply || t("Waiting for a Task Runner")} />}
+          {s.state === "sent" && !s.waiting && s.reply && <Confirmation text={s.reply} warn={!s.ok} />}
           {s.state === "failed" && (
             <p className="mt-1 flex flex-wrap items-center justify-end gap-x-2 text-xs text-bad">
               <WarningCircleIcon aria-hidden />{t("Not sent: {reason}", { reason: s.reply ?? "" })}

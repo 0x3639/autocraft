@@ -8,7 +8,7 @@ import { t } from "../../../../../src/i18n/index.ts";
 import { useApi, usePagedQuery } from "../../../api/client";
 import type { ItemResponse, RequestResult } from "../../../api/v2";
 import { SideDock } from "../../../ui/organisms/SideDock";
-import { Composer, type ComposerTalk } from "./Composer";
+import { Composer } from "./Composer";
 import { GithubTab } from "./GithubTab";
 import { ItemChat, type Sent } from "./ItemChat";
 import { ItemEvents } from "./ItemEvents";
@@ -17,7 +17,7 @@ import { resultLine } from "./RequestBox";
 
 export type DockSide = "github" | "events";
 
-export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDockOpen, talk, onChange }: {
+export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDockOpen, onChange }: {
   d: ItemResponse;
   me: string;
   /** Tabs instead of the chat beside the dock. */
@@ -26,7 +26,6 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   onDockView: (v: DockSide) => void;
   dockOpen: boolean;
   onDockOpen: (open: boolean) => void;
-  talk?: ComposerTalk;
   onChange: () => void;
 }) {
   const api = useApi();
@@ -66,7 +65,7 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
     setSent((xs) => [...xs, { id, text, at, state: "sending" }]);
     try {
       const r = await api.v2.request({ items: [d.item], text, ...(d.head ? { head: d.head } : {}), ...(d.question ? { questionId: d.question.id } : {}) });
-      setSent((xs) => xs.map((s) => (s.id === id ? { ...s, state: "sent", reply: resultLine(r.result), ok: applied(r.result) } : s)));
+      setSent((xs) => xs.map((s) => (s.id === id ? { ...s, state: "sent", reply: resultLine(r.result), ok: applied(r.result), waiting: r.result.kind === "waiting" } : s)));
       onChange();
       log.refetch();
       return true;
@@ -79,7 +78,7 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   const chat = (
     <ItemChat d={d} entries={entries} sent={sent} me={me} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore}
       onShow={(v, event) => select(v, event)} onDismiss={(id) => setSent((xs) => xs.filter((s) => s.id !== id))} visible={!narrow || tab === "main"}
-      composer={d.canAct ? <Composer draft={draft} onDraft={setDraft} question={d.question} talk={talk} onSend={send} /> : null} />
+      composer={d.canAct && d.talk ? <Composer repo={repo} draft={draft} onDraft={setDraft} question={d.question} talk={d.talk} onSend={send} /> : null} />
   );
   const github = <div className="h-full overflow-y-auto"><div className="px-4 py-3"><GithubTab repo={repo} number={number} /></div></div>;
   const events = <ItemEvents entries={entries} cost={cost} focus={focus} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore} />;
@@ -94,4 +93,5 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   );
 }
 
-const applied = (r: RequestResult) => r.kind === "applied" && r.items.every((i) => i.ok);
+/** A result that took the message: applied, a note, or a message waiting for its reading. */
+const applied = (r: RequestResult) => r.kind === "waiting" || r.kind === "noted" || (r.kind === "applied" && r.items.every((i) => i.ok));

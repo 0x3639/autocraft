@@ -848,6 +848,12 @@ const COMMAND_READ_INTERACTIVE: ClaudePrompt = {
   purpose: "The command.read prompt, on any Task Runner with a free Interactive slot, when the sender's own Task Runner does not take the call.",
 };
 
+const ASK_INTERACTIVE: ClaudePrompt = {
+  ...TASK_PROMPTS["task.do"],
+  id: "interactive.ask",
+  purpose: "The task.do prompt for a maintainer's question (read-only), on another user's free Interactive slot, when the sender's own Task Runner cannot take it. Never for a change, nor on a quiet pull request.",
+};
+
 const COMMAND_READ_JEV: JevPrompt = {
   id: "command.read.jev",
   stage: "Commands",
@@ -870,7 +876,7 @@ const COMMAND_READ_JEV: JevPrompt = {
   extra: [{ label: "Run", value: "Outside the pipeline, once per command read from a message" }],
 };
 
-export const CLAUDE_PROMPTS = { "classify.haiku": HAIKU, "referee.sonnet": REFEREE, "priority.haiku": PRIORITY_HAIKU, "dupes.haiku": DUPES_HAIKU, "dupes.compare-prs.opus": DUPES_COMPARE_PRS, "dupes.compare-issues.sonnet": DUPES_COMPARE_ISSUES, "areas.haiku": AREAS_HAIKU, "areas.propose": AREAS_PROPOSE, "areas.suggest": AREAS_SUGGEST, "discord.issue-questions": DISCORD_ISSUE_QUESTIONS, "discord.issue-draft": DISCORD_ISSUE_DRAFT, "discord.signal.haiku": DISCORD_SIGNAL_HAIKU, "discord.junk.haiku": DISCORD_JUNK_HAIKU, "discord.result.haiku": DISCORD_RESULT_HAIKU, "command.read": COMMAND_READ, "interactive.command-read": COMMAND_READ_INTERACTIVE, "lint.reference.haiku": REFERENCE_HAIKU, "postmerge.blocking.haiku": POSTMERGE_BLOCKING_HAIKU, "eval.investigate": EVAL_INVESTIGATE, ...TASK_PROMPTS } as const;
+export const CLAUDE_PROMPTS = { "classify.haiku": HAIKU, "referee.sonnet": REFEREE, "priority.haiku": PRIORITY_HAIKU, "dupes.haiku": DUPES_HAIKU, "dupes.compare-prs.opus": DUPES_COMPARE_PRS, "dupes.compare-issues.sonnet": DUPES_COMPARE_ISSUES, "areas.haiku": AREAS_HAIKU, "areas.propose": AREAS_PROPOSE, "areas.suggest": AREAS_SUGGEST, "discord.issue-questions": DISCORD_ISSUE_QUESTIONS, "discord.issue-draft": DISCORD_ISSUE_DRAFT, "discord.signal.haiku": DISCORD_SIGNAL_HAIKU, "discord.junk.haiku": DISCORD_JUNK_HAIKU, "discord.result.haiku": DISCORD_RESULT_HAIKU, "command.read": COMMAND_READ, "interactive.command-read": COMMAND_READ_INTERACTIVE, "interactive.ask": ASK_INTERACTIVE, "lint.reference.haiku": REFERENCE_HAIKU, "postmerge.blocking.haiku": POSTMERGE_BLOCKING_HAIKU, "eval.investigate": EVAL_INVESTIGATE, ...TASK_PROMPTS } as const;
 /** TypeSafe's published price per input token for jev-1.13.0, jev-1.14.0 and jev-latest ($0.042 per million); output tokens are free. */
 /** Models of the operator sessions that write text AutoCraft posts on their behalf (not a registered prompt's model): the security scan's questions. */
 export const OPERATOR_MODELS = { security: "claude-opus-5-5" } as const;
@@ -888,10 +894,10 @@ export function codeBody(id: ClaudePromptId): string {
   return b;
 }
 export type JevPromptId = keyof typeof JEV_PROMPTS;
-export const PROMPTS: (ClaudePrompt | JevPrompt)[] = [JEV, HAIKU, REFEREE, PRIORITY_JEV, PRIORITY_HAIKU, DUPES_JEV, DUPES_HAIKU, DUPES_COMPARE_PRS, DUPES_COMPARE_ISSUES, AREAS_JEV, AREAS_HAIKU, AREAS_PROPOSE, AREAS_SUGGEST, DISCORD_ISSUE_QUESTIONS, DISCORD_ISSUE_DRAFT, DISCORD_SIGNAL_JEV, DISCORD_SIGNAL_HAIKU, DISCORD_JUNK_JEV, DISCORD_JUNK_HAIKU, DISCORD_RESULT_HAIKU, COMMAND_READ, COMMAND_READ_INTERACTIVE, COMMAND_READ_JEV, REFERENCE_JEV, REFERENCE_HAIKU, EVAL_INVESTIGATE, ...Object.values(TASK_PROMPTS)];
+export const PROMPTS: (ClaudePrompt | JevPrompt)[] = [JEV, HAIKU, REFEREE, PRIORITY_JEV, PRIORITY_HAIKU, DUPES_JEV, DUPES_HAIKU, DUPES_COMPARE_PRS, DUPES_COMPARE_ISSUES, AREAS_JEV, AREAS_HAIKU, AREAS_PROPOSE, AREAS_SUGGEST, DISCORD_ISSUE_QUESTIONS, DISCORD_ISSUE_DRAFT, DISCORD_SIGNAL_JEV, DISCORD_SIGNAL_HAIKU, DISCORD_JUNK_JEV, DISCORD_JUNK_HAIKU, DISCORD_RESULT_HAIKU, COMMAND_READ, COMMAND_READ_INTERACTIVE, ASK_INTERACTIVE, COMMAND_READ_JEV, REFERENCE_JEV, REFERENCE_HAIKU, EVAL_INVESTIGATE, ...Object.values(TASK_PROMPTS)];
 
 /** What each Claude prompt is rendered from. */
-export type ClaudeInput = { "classify.haiku": Item[]; "referee.sonnet": Item[]; "priority.haiku": Item[]; "dupes.haiku": DupePair[]; "dupes.compare-prs.opus": ComparePrs[]; "dupes.compare-issues.sonnet": CompareIssues[]; "areas.haiku": AreaAsk[]; "areas.propose": AreaProposeInput[]; "areas.suggest": AreaSuggestInput[]; "discord.issue-questions": IssueQuestionsInput[]; "discord.issue-draft": IssueDraftInput[]; "discord.signal.haiku": SignalAsk[]; "discord.junk.haiku": JunkAsk[]; "discord.result.haiku": ResultAsk[]; "command.read": ReadAsk[]; "interactive.command-read": ReadAsk[]; "lint.reference.haiku": ReferenceLintInput[]; "postmerge.blocking.haiku": BlockingAsk[]; "eval.investigate": EvalInput[]; "item.session": SessionSystemInput[]; "task.push-check": PushCheckInput[] } & { [K in TaskPromptId]: TaskTurnInput[] };
+export type ClaudeInput = { "classify.haiku": Item[]; "referee.sonnet": Item[]; "priority.haiku": Item[]; "dupes.haiku": DupePair[]; "dupes.compare-prs.opus": ComparePrs[]; "dupes.compare-issues.sonnet": CompareIssues[]; "areas.haiku": AreaAsk[]; "areas.propose": AreaProposeInput[]; "areas.suggest": AreaSuggestInput[]; "discord.issue-questions": IssueQuestionsInput[]; "discord.issue-draft": IssueDraftInput[]; "discord.signal.haiku": SignalAsk[]; "discord.junk.haiku": JunkAsk[]; "discord.result.haiku": ResultAsk[]; "command.read": ReadAsk[]; "interactive.command-read": ReadAsk[]; "interactive.ask": TaskTurnInput[]; "lint.reference.haiku": ReferenceLintInput[]; "postmerge.blocking.haiku": BlockingAsk[]; "eval.investigate": EvalInput[]; "item.session": SessionSystemInput[]; "task.push-check": PushCheckInput[] } & { [K in TaskPromptId]: TaskTurnInput[] };
 
 /** Pretty JSON for text a stranger wrote, safe inside a tagged frame: JSON leaves "<" alone, so "</pr>" in a body would close the tag. */
 export const untrustedJson = (v: unknown): string => JSON.stringify(v, null, 1).replace(/</g, "\\u003c");
@@ -1000,7 +1006,7 @@ export type ResolvedTemplate = { text: string; version: string; rev: number | nu
  * the text without the guidance slot, so an unedited prompt keeps the version its template has always had.
  */
 /** Interactive ids: the same prompt run in Interactive slots, whose stored revision is the one of the prompt they repeat. */
-const SAME_TEMPLATE: Partial<Record<ClaudePromptId, ClaudePromptId>> = { "interactive.command-read": "command.read" };
+const SAME_TEMPLATE: Partial<Record<ClaudePromptId, ClaudePromptId>> = { "interactive.command-read": "command.read", "interactive.ask": "task.do" };
 
 export function resolvedTemplate(id: ClaudePromptId): ResolvedTemplate {
   const code = codeBody(id);
@@ -1162,6 +1168,7 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   "discord.result.haiku": ([a]) => ({ ask: resultState(a!) }),
   "command.read": ([a]) => ({ ask: readState(a!) }),
   "interactive.command-read": ([a]) => ({ ask: readState(a!) }),
+  "interactive.ask": ([t]) => ({ task: t!.task }),
   "discord.issue-questions": ([f]) => ({ form: untrustedJson({ repo: f!.repo, title: f!.title, description: f!.description, ...(f!.kind && { kind: f!.kind }) }) }),
   "discord.issue-draft": ([f]) => ({ form: untrustedJson({ repo: f!.repo, title: f!.title, description: f!.description, ...(f!.kind && { kind: f!.kind }), answers: f!.answers }) }),
   "areas.suggest": ([s]) => ({ repo: untrustedJson({ repo: s!.repo, areas: s!.areas, items: s!.items.map((i) => ({ ...i, body: i.body.slice(0, AREA_SUGGEST_BODY) })) }) }),
@@ -1196,6 +1203,7 @@ export const EXAMPLES: { [K in ClaudePromptId]: { input: ClaudeInput[K]; refs: s
   "discord.result.haiku": { input: SAMPLE_RESULT, refs: [] },
   "command.read": { input: SAMPLE_READ, refs: [] },
   "interactive.command-read": { input: SAMPLE_READ, refs: [] },
+  "interactive.ask": { input: SAMPLE_TASK_TURNS["task.do"], refs: SAMPLE_TASK_TURNS["task.do"].map((t) => t.ref) },
   "lint.reference.haiku": { input: SAMPLE_REFERENCE_LINT, refs: SAMPLE_REFERENCE_LINT.map((p) => p.ref) },
   "postmerge.blocking.haiku": { input: SAMPLE_BLOCKING, refs: SAMPLE_BLOCKING.map((a) => `${a.repo}#${a.number}`) },
   "eval.investigate": { input: withRepo(SAMPLE_EVAL), refs: [] },

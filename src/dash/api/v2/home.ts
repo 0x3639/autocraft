@@ -1,6 +1,7 @@
 // Home on the new core: the caller's inbox, delayed waits, per-repo counts and the runs in flight. GET /api/v2/home
 import { loadInboxItems, loadLabelCounts, loadLiveTasks, loadRepoCounts, loadWaitingItems, loadCards, loadLatestRuns } from "../../../data/views/core-items.ts";
 import { views } from "../../../item/view.ts";
+import { unreadNotes } from "../../../data/item/index.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
@@ -14,10 +15,12 @@ const RUNNING = 100;
 export async function get(db: Db, req: Req): Promise<HomeResponse> {
   const repos = await visibleRepos(db, req);
   const r = await reader(db, req);
-  const [inboxKeys, waitingKeys, counts, perRepo, live] = await Promise.all([
+  const [inboxKeys, waitingKeys, counts, perRepo, live, noteRows] = await Promise.all([
     loadInboxItems(db, repos, req.user.login, LIST), loadWaitingItems(db, repos, WAITING_SCAN), loadLabelCounts(db, repos), loadRepoCounts(db, repos), loadLiveTasks(db, repos, RUNNING),
+    unreadNotes(db, req.user.login, repos),
   ]);
-  const keys = [...inboxKeys, ...waitingKeys];
+  const notesShown = noteRows.filter((n) => !veiled(r, n.item)).slice(0, LIST);
+  const keys = [...inboxKeys, ...waitingKeys, ...notesShown.map((n) => n.item)];
   const [vs, cards, runs] = await Promise.all([views(db, keys), loadCards(db, keys), loadLatestRuns(db, live.filter((t) => t.state === "running").map((t) => t.id))]);
   const facts = (k: { repo: string; number: number }) => (veiled(r, k) ? veilFacts(factsOf(cards.get(refOf(k)))) : factsOf(cards.get(refOf(k))));
   const state = (k: { repo: string; number: number }) => {
@@ -29,6 +32,8 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
     const v = vs.get(refOf(k));
     if (v?.question && !veiled(r, k)) inbox.push({ item: k, ...facts(k), ...state(k), question: questionShape(v.question) });
   }
+  const notes: HomeResponse["notes"] = [];
+  for (const n of notesShown) if (vs.get(refOf(n.item))) notes.push({ item: n.item, ...facts(n.item), ...state(n.item), note: { from: n.from, text: n.text, at: n.at } });
   const delayed: HomeResponse["delayed"] = [];
   for (const k of waitingKeys) {
     if (vs.get(refOf(k))?.delayed && delayed.length < LIST) delayed.push({ item: k, ...facts(k), ...state(k) });
@@ -53,5 +58,5 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
     running.push({ taskId: t.id, item: t.item, kind: t.kind, runner: r.staff ? runner : null, since: runs.get(t.id)?.claimedAt ?? t.createdAt });
     if (runner && r.staff) perRunner.set(runner, (perRunner.get(runner) ?? 0) + 1);
   }
-  return { counts, inbox, delayed, repos: [...byRepo.values()], running, runners: [...perRunner].map(([login, n]) => ({ login, runs: n })) };
+  return { counts, inbox, notes, delayed, repos: [...byRepo.values()], running, runners: [...perRunner].map(([login, n]) => ({ login, runs: n })) };
 }

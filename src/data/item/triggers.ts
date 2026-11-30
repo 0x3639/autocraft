@@ -10,4 +10,5 @@ registerTriggerSource("core",
   { table: "tasks" },
   { table: "task_runs" },
   { table: "effects" },
+  { table: "item_notes" },
 );

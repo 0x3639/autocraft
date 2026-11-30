@@ -1,6 +1,6 @@
 // Core v2 contract: maintainer requests (design 6.3, 7). Every surface sends the same request() and reads the same view. A
 // command sets intent on the item row, queues a task, or both; nothing else. Types only.
-import type { ItemKey, Surface, View } from "../item/contract.ts";
+import type { ItemKey, Surface, Talk, View } from "../item/contract.ts";
 
 export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate"; of: ItemKey };
 
@@ -75,4 +75,11 @@ export type ItemResult =
 export type RequestResult =
   | { kind: "applied"; reading: Extract<Reading, { kind: "commands" }>; items: ItemResult[] }
   | { kind: "ambiguous"; reading: Extract<Reading, { kind: "ambiguous" }>; line: string }
-  | { kind: "refused"; code: RefusedCode; line: string };
+  | { kind: "refused"; code: RefusedCode; line: string }
+  /**
+   * The text needs a model reading, which runs after the request returned (the dashboard): the message is on each item at once
+   * (item event `message` under `key`), and the reading's result follows on the item's live topic as a `reply` event to `key`.
+   */
+  | { kind: "waiting"; key: string; talk: Talk; line: string }
+  /** A note (`@login …`): shown on the item and sent to the people it names; nothing runs. */
+  | { kind: "noted"; to: string[]; line: string };

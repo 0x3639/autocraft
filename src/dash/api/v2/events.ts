@@ -27,7 +27,8 @@ const AUTOCRAFT_KINDS: ReadonlySet<EventKind> = new Set(["auto-eligible", "permi
  * bookkeeping: the comment, the push write and the task have entries of their own.
  */
 function groupOf(e: LogEvent): EventGroup {
-  if (e.kind === "command" || e.kind === "answer") return "people";
+  if (e.kind === "command" || e.kind === "answer" || e.kind === "message" || e.kind === "note") return "people";
+  if (e.kind === "reply") return "autocraft";
   if (e.kind === "head-moved") return (e.data as { own?: unknown }).own === true ? "bookkeeping" : "github";
   if (GITHUB_KINDS.has(e.kind)) return "github";
   if (AUTOCRAFT_KINDS.has(e.kind)) return "autocraft";
@@ -98,14 +99,29 @@ export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: C
 export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | null) => boolean): ItemEntry[] {
   const out: ItemEntry[] = [];
   const asked = new Set<string>();
-  for (const e of historyFor(log.events, staff)) {
+  const events = historyFor(log.events, staff);
+  // A message's reply is shown under the message; one whose message is not in this page stands alone.
+  const replies = new Map<string, string>();
+  const messages = new Set(events.filter((e) => e.kind === "message" && e.key).map((e) => e.key!));
+  for (const e of events) {
+    const to = (e.data as { to?: unknown } | null)?.to;
+    if (e.kind === "reply" && typeof to === "string" && messages.has(to)) replies.set(to, e.line);
+  }
+  for (const e of events) {
     const base = { id: `e${e.id}`, at: e.at, group: groupOf(e), actor: e.actor, line: e.line, cost: null };
+    const d = (e.data ?? {}) as { text?: unknown; questionId?: unknown; to?: unknown };
+    const text = typeof d.text === "string" ? d.text : "";
     if (e.kind === "command" || e.kind === "answer") {
-      const d = e.data as { text?: unknown; questionId?: unknown };
       const gh = /^request:github:comment:(\d+)$/.exec(e.key ?? "");
       if (gh) asked.add(gh[1]!);
-      out.push({ ...base, kind: "said", via: e.via, text: typeof d.text === "string" ? d.text : "", reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null });
-    } else out.push({ ...base, kind: "event", event: e.kind, via: e.via });
+      out.push({ ...base, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, waiting: false, to: null });
+    } else if (e.kind === "message") {
+      const reply = e.key ? replies.get(e.key) : undefined;
+      out.push({ ...base, kind: "said", via: e.via, text, reply: reply ?? "", answers: null, waiting: reply === undefined, to: null });
+    } else if (e.kind === "note") {
+      out.push({ ...base, kind: "said", via: e.via, text, reply: "", answers: null, waiting: false, to: Array.isArray(d.to) ? d.to.filter((x): x is string => typeof x === "string") : [] });
+    } else if (e.kind === "reply" && typeof d.to === "string" && messages.has(d.to)) continue;
+    else out.push({ ...base, kind: "event", event: e.kind, via: e.via });
   }
   for (const t of log.tasks) {
     const runs = (log.runs.get(t.id) ?? []).map((run): EventRunShape => {

@@ -6,7 +6,7 @@ import { t } from "../i18n/index.ts";
 import { AUTO_RULE, type Ask, type By, type Facts, type ItemKey, type Question } from "./contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { loadConversationsOfItem, loadMessages } from "../data/chat/index.ts";
-import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, openQuestionsFor, withdrawQuestion } from "../data/item/index.ts";
+import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, noteParticipants, openQuestionsFor, withdrawQuestion } from "../data/item/index.ts";
 import { causeHolds } from "./next.ts";
 
 /** Opens the item's one question (inside the reducer's transaction). */
@@ -53,7 +53,7 @@ export async function inbox(db: Db, login: string): Promise<Question[]> {
   return await openQuestionsFor(db, login);
 }
 
-/** Who a new question goes to: the starter, the approver and the item's chat participants. */
+/** Who a new question goes to: the starter, the approver and the item's chat participants (notes' writers and recipients too). */
 export async function inboxOf(db: Db, item: ItemKey): Promise<string[]> {
   const out = new Map<string, string>();
   const add = (login: string | null | undefined): void => {
@@ -67,5 +67,7 @@ export async function inboxOf(db: Db, item: ItemKey): Promise<string[]> {
   const convs = await loadConversationsOfItem(db, item.repo, item.number);
   const messages = await loadMessages(db, convs.map((c) => c.id));
   for (const list of messages.values()) for (const m of list) if (m.kind === "said") add(m.author);
+  // A note makes its writer and the people it names participants.
+  for (const login of await noteParticipants(db, item)) add(login);
   return [...out.values()];
 }

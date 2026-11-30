@@ -437,7 +437,8 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}) } };
   }
   if (HARNESS_KINDS.includes(task.kind)) return "harness";
-  // runner: a person's task goes to their own runner first (a `do` task only there); any other then to the approver's or
+  // runner: a person's task goes to their own runner first (a `do` task only there, or a question on another user's Interactive
+  // slots, which ownRunners counts); any other then to the approver's or
   // starter's, then to opted-in runners (src/runner/core-route.ts pickRunner). The wait names the runner tried first that can
   // take it now, else the person's own.
   const own = task.requestedBy && task.requestedBy.login !== AUTO_RULE ? task.requestedBy.login : undefined;

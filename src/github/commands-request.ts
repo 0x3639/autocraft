@@ -36,5 +36,7 @@ export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: bool
     case "applied": return { ok: res.items.some((i) => i.ok), line: res.items.map((i) => i.line).join(" ") };
     case "ambiguous": return { ok: false, line: res.line };
     case "refused": return { ok: false, line: res.line, ...(res.code === "core-off" ? { coreOff: true as const } : {}) };
+    // Only the dashboard reads later or takes notes; a comment is read while the drain waits.
+    case "waiting": case "noted": return { ok: true, line: res.line };
   }
 }

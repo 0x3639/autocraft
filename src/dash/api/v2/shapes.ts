@@ -2,7 +2,7 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Via, View, ViewLabel } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 
 /** The state fields every surface shows, copied from `View`. */
@@ -88,6 +88,8 @@ export type ItemResponse = ItemFacts & StateFields & {
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
+  /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
+  talk: Talk | null;
 };
 
 // ---- Item events and chat log -----------------------------------------------------------------------------------------------
@@ -120,8 +122,14 @@ export type EventTaskShape = {
  * `w<n>` GitHub write, `c<id>` GitHub comment or review, `a<id>` GitHub timeline event.
  */
 export type ItemEntry = { id: string; at: string; group: EventGroup; actor: string | null; line: string; cost: number | null } & (
-  /** A person's command or answer: their words on the surface they used, and AutoCraft's confirmation line (or refusal). */
-  | { kind: "said"; via: Via | null; text: string; reply: string; /** The question it answered. */ answers: number | null }
+  /** A person's command, answer, message or note: their words on the surface they used, and AutoCraft's confirmation line, refusal or reply. */
+  | {
+    kind: "said"; via: Via | null; text: string; reply: string; /** The question it answered. */ answers: number | null;
+    /** A message a model reads after the request returned, whose reply (then `reply`) has not come yet. */
+    waiting: boolean;
+    /** A note (`@login …`): the people it names; nothing runs. Null for commands, answers and messages. */
+    to: string[] | null;
+  }
   /** Any other history line of the core. */
   | { kind: "event"; event: EventKind; via: Via | null }
   | { kind: "task"; task: EventTaskShape; runs: EventRunShape[] }
@@ -153,6 +161,8 @@ export type HomeResponse = {
   counts: Record<ViewLabel, number>;
   /** Open questions in the caller's inbox, oldest first. */
   inbox: (ItemFacts & StateFields & { item: ItemKey; question: QuestionShape })[];
+  /** Notes written to the caller that they have not read (opening the item reads them), oldest first. */
+  notes: (ItemFacts & StateFields & { item: ItemKey; note: { from: string; text: string; at: string } })[];
   /** Waiting items past their wait's bound, oldest wait first. */
   delayed: (ItemFacts & StateFields & { item: ItemKey })[];
   /** Per tracked repo: the queue length, what is queued and running. */

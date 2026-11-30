@@ -3621,6 +3621,21 @@ CREATE TABLE IF NOT EXISTS item_event_inbox (
 );
 CREATE INDEX IF NOT EXISTS item_event_inbox_due ON item_event_inbox(next_at) WHERE failed_at IS NULL;
 
+-- Notes from one person to others on an item (`@login …` written to AutoCraft, src/commands/request.ts): one row per recipient,
+-- in their inbox until they open the item (read_at). The item's history holds the note itself (item_events kind note).
+CREATE TABLE IF NOT EXISTS item_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  from_login TEXT NOT NULL,
+  to_login TEXT NOT NULL COLLATE NOCASE,
+  text TEXT NOT NULL,
+  at TEXT NOT NULL,
+  read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS item_notes_to ON item_notes(to_login, read_at);
+CREATE INDEX IF NOT EXISTS item_notes_item ON item_notes(repo, number);
+
 -- The outbox (design 3.6): writes that are not pushes, sent through src/github/write.ts by the effects worker.
 -- state: pending | done | failed. by_login: the person it runs as; NULL for the app.
 CREATE TABLE IF NOT EXISTS effects (

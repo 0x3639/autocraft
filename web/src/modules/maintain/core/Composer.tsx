@@ -1,50 +1,55 @@
-// The item chat's composer: one box for commands, answers and questions, the same text as on every other surface. A status row
-// says when no Task Runner can read free text or when runners are busy; under the box a live line says what plain commands run
-// (read by the parser the server runs) or that free text needs a Task Runner. Plain commands run without one.
+// The item chat's composer: one box for commands, answers, questions and notes, the same text as on every other surface. A status
+// row says when no Task Runner can read free text or when runners are busy; under the box a live line says what a plain command
+// runs (read by the parser the server runs), that a note to @login runs nothing, or that free text needs a Task Runner. Plain
+// commands and notes go out without one.
 import { useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { PaperPlaneRightIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
-import { describe, parse } from "../../../../../src/commands/parse.ts";
-import type { QuestionShape } from "../../../api/v2";
+import { noteRecipients } from "../../../../../src/commands/note.ts";
+import { describe, parse, withoutMention } from "../../../../../src/commands/parse.ts";
+import { useQuery } from "../../../api/client";
+import type { ItemResponse, QuestionShape } from "../../../api/v2";
 import { Button } from "../../../ui/atoms/Button";
 import { Textarea } from "../../../ui/atoms/Textarea";
 import { cn } from "../../../ui/cn";
 
-/**
- * Whether a model can read what this reader writes here now: their own Task Runner, one that opted in, all busy (`ahead`: calls
- * before theirs), or none. Plain commands run in every state.
- */
-export type ComposerTalk = { state: "own" | "opted-in" | "busy" | "none"; ahead?: number };
+/** Whether a model can read what this reader writes here now (`ItemResponse.talk`). */
+export type ComposerTalk = NonNullable<ItemResponse["talk"]>;
 
-/** What a plain command runs, as the parser reads it; null for text a model has to read. */
-export function plainReading(text: string, question: QuestionShape | null): string | null {
-  const body = text.trim();
+/** What a plain command runs, as the server's parser reads it (src/commands/request.ts); null for text a model has to read. */
+export function plainReading(text: string, question: QuestionShape | null, o: { slug?: string; repo: string }): string | null {
+  const body = (o.slug ? withoutMention(text, o.slug) : text).trim();
   if (!body) return null;
-  const p = parse(body);
+  const p = parse(body, { repo: o.repo });
   if (p.kind === "yes") return question ? question.yesLine : t("yes");
   if (p.kind === "commands") return describe(p.parts, p.items);
   return null;
 }
 
-export function Composer({ draft, onDraft, question, talk = { state: "own" }, onSend }: {
+export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
+  repo: string;
   draft: string;
   onDraft: (text: string) => void;
   question: QuestionShape | null;
-  talk?: ComposerTalk;
+  talk: ComposerTalk;
   /** Sends the text; resolves false when it was not sent, and the text goes back in the box. */
   onSend: (text: string) => Promise<boolean>;
 }) {
   const id = useId();
   const box = useRef<HTMLTextAreaElement>(null);
   const [busy, setBusy] = useState(false);
-  const plain = plainReading(draft, question);
-  const free = !!draft.trim() && plain === null;
+  const { data: mention } = useQuery("mention", (a) => a.mention());
+  const slug = mention?.mention ?? undefined;
+  const to = noteRecipients(draft, slug);
+  const plain = to.length ? null : plainReading(draft, question, { slug, repo });
+  const free = !!draft.trim() && plain === null && !to.length;
   const blocked = free && talk.state === "none";
   const status = !draft.trim() ? ""
+    : to.length ? t("A note to {people}. It runs nothing.", { people: to.map((x) => `@${x}`).join(", ") })
     : plain !== null ? t("Runs: {cmd}", { cmd: plain })
     : blocked ? t("Needs a Task Runner to read. Commands such as merge or hold run without one.")
-    : talk.state === "busy" ? t("Read when a Task Runner frees up.")
+    : talk.state === "busy" ? (talk.ahead ? t("Read when a Task Runner frees up ({n} calls ahead).", { n: talk.ahead }) : t("Read when a Task Runner frees up."))
     : "";
   const label = question ? t("Answer: yes, or say what to do instead") : t("Message AutoCraft");
 

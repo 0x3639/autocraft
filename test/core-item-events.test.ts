@@ -69,3 +69,24 @@ test("an item's log lists its history, tasks, writes and comments in order, with
   assert.deepEqual([...rest.entries, ...last.entries].map((e) => e.id), ids);
   assert.equal(rest.older, null);
 });
+
+test("a dashboard message shows its reply under it once the reply comes, and a note shows whom it is to", async () => {
+  const w = (current = await (await world()).repo());
+  await w.pr(1);
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  await run("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 1, 'pr', 'working', ?)", T0);
+  const line = "INSERT INTO item_events (repo, number, at, kind, event_key, actor, via, data, state_after, line) VALUES ('app', 1, ?, ?, ?, ?, ?, ?, 'working', ?)";
+  await run(line, at(1), "message", "msg:1", "op", "dashboard", JSON.stringify({ kind: "message", text: "why is CI red?" }), "op: why is CI red?");
+  await run(line, at(2), "note", "note:1", "op", "dashboard", JSON.stringify({ kind: "note", text: "@lee can you look", to: ["lee"] }), "op: @lee can you look");
+  const item = { repo: "app", number: 1 };
+  const said = async () => (await itemEvents(w.db, as("op", "operator"), item, { before: null, limit: 50 })).entries.filter((e): e is Extract<ItemEntry, { kind: "said" }> => e.kind === "said");
+
+  const before = await said();
+  assert.deepEqual(before.map((e) => [e.text, e.waiting, e.to]), [["why is CI red?", true, null], ["@lee can you look", false, ["lee"]]]);
+  await run(line, at(3), "reply", "reply:1", null, null, JSON.stringify({ kind: "reply", to: "msg:1", text: "A clippy warning fails the build." }), "A clippy warning fails the build.");
+  const after = await itemEvents(w.db, as("op", "operator"), item, { before: null, limit: 50 });
+  const message = after.entries.find((e) => e.kind === "said" && e.text === "why is CI red?");
+  assert.equal(message?.kind === "said" && message.reply, "A clippy warning fails the build.");
+  assert.equal(message?.kind === "said" && message.waiting, false);
+  assert.ok(!after.entries.some((e) => e.kind === "event" && e.event === "reply"), "the reply is the message's, not an entry of its own");
+});

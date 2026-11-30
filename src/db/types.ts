@@ -1284,6 +1284,17 @@ export interface ItemEvents {
   line: string;
 }
 
+export interface ItemNotes {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  from_login: string;
+  to_login: string;
+  text: string;
+  at: string;
+  read_at: string | null;
+}
+
 export interface ItemPlans {
   repo: string;
   number: number;
@@ -3200,6 +3211,7 @@ export interface DB {
   item_embeddings: ItemEmbeddings;
   item_event_inbox: ItemEventInbox;
   item_events: ItemEvents;
+  item_notes: ItemNotes;
   item_plans: ItemPlans;
   item_plans_rev: ItemPlansRev;
   item_priority: ItemPriority;
@@ -3439,6 +3451,7 @@ export interface DB {
   "main.item_embeddings": ItemEmbeddings;
   "main.item_event_inbox": ItemEventInbox;
   "main.item_events": ItemEvents;
+  "main.item_notes": ItemNotes;
   "main.item_plans": ItemPlans;
   "main.item_plans_rev": ItemPlansRev;
   "main.item_priority": ItemPriority;
@@ -3682,6 +3695,7 @@ export const COLUMNS = {
   item_embeddings: ["repo", "number", "model", "hash", "vec", "at"],
   item_event_inbox: ["id", "event", "tries", "next_at", "created_at", "failed_at", "error"],
   item_events: ["id", "repo", "number", "at", "kind", "event_key", "actor", "via", "data", "state_before", "state_after", "line"],
+  item_notes: ["id", "repo", "number", "from_login", "to_login", "text", "at", "read_at"],
   item_plans: ["repo", "number", "kind", "head", "state", "item_state", "actions", "wait", "reasons", "note", "view", "planned_at"],
   item_plans_rev: ["id", "rev"],
   item_priority: ["repo", "number", "text_hash", "impact", "jev_impact", "jev_p", "haiku_impact", "score", "model", "reason", "at"],
