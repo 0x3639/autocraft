@@ -7,7 +7,7 @@ import { loadPermissionDenials } from "../access/index.ts";
 import { loadTrackedRepos } from "../control/index.ts";
 import { loadStartedWork } from "../control/started.ts";
 import { loadQueue } from "./calls-read.ts";
-import { FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, TASK_PROMPT_LIKE } from "./calls-shared.ts";
+import { ASK_PROMPT, FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, TASK_PROMPT_LIKE, onInteractiveLane } from "./calls-shared.ts";
 import { withdrawCalls } from "./calls-queue.ts";
 import { DROP_REASON } from "./cooloffs.ts";
 import { runnerCredentials, runnerRowOf, STATUS_FRESH_MS } from "./helpers.ts";
@@ -49,9 +49,9 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
     q.all(q.k.selectFrom("main.remote_cooloffs").select(["login", "until", "reason"]).where("until", ">", now)),
     q.all(q.k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
-        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.lane", "=", kx.literal("interactive")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveLane(eb, "c.lane", "c.prompt_id")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.for_login", "is not", null).then(1).else(0).end()), eb.lit(0)).as("bound"),
-        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.and([eb("c.lane", "=", kx.literal("interactive")), eb("c.prompt_id", "like", TASK_PROMPT_LIKE)])).then(1).else(0).end()), eb.lit(0)).as("asks")])
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or([eb("c.prompt_id", "like", TASK_PROMPT_LIKE), eb("c.prompt_id", "=", ASK_PROMPT)])).then(1).else(0).end()), eb.lit(0)).as("asks")])
       .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"])),
     deps.started(db, now),
     deps.denials(db, { runners: true }, now),

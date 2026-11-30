@@ -5,7 +5,7 @@ import { indexedBy, inList, literal, ref, schemaEb } from "../../db/kx.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { aliveOf, goneCallExpr } from "./calls-expiry.ts";
 import { loadQueueFor } from "./calls-queue-load.ts";
-import { CALLER_STALE_MS, STICKY_LIVE_MS, lostLeaseExpr } from "./calls-shared.ts";
+import { CALLER_STALE_MS, STICKY_LIVE_MS, lostLeaseExpr, onInteractiveLane } from "./calls-shared.ts";
 import type { CallPoll, CallState, CallSummary, LowerLogin, PollRow, QueuedWait, QueueSnapshot, Tier } from "./types.ts";
 
 const items = (text: string): ItemRef[] => JSON.parse(text) as ItemRef[];
@@ -143,6 +143,6 @@ export async function loadLiveCallItems(db: Db): Promise<{ jobId: number | null;
 /** Interactive-lane calls other than Discord's (src/remote/interactive-slots.ts) queued and not leased. 1 statement. */
 export async function countQueuedInteractive(db: Db): Promise<number> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("remote_calls").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued").where("lane", "=", "interactive").where("prompt_id", "not like", "discord.%"));
+  const r = await q.get(q.k.selectFrom("remote_calls").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued").where((eb) => onInteractiveLane(eb, "lane", "prompt_id")).where("prompt_id", "not like", "discord.%"));
   return Number(r?.n ?? 0);
 }

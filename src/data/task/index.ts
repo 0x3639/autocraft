@@ -211,7 +211,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const ended = r.ended_at as string;
     const applying = running.has(taskId) && newest.get(taskId) === Number(r.id);
     const key = keyOfTask.get(taskId)!;
-    const own = r.fault === "own";
+    const own = ownFault(r);
     if (r.end_kind === "infra" && !own && (since === null || ended >= since) && !applying) e.infra += 1;
     // Each failed run raised its task's `tries` by one, so a released own fault can come off `work` again.
     const left = triesLeft.get(taskId) ?? 0;
@@ -245,9 +245,15 @@ const RUN_COLS = kx.cols("task_runs");
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
 
+/**
+ * Whether a run failed on AutoCraft's own fault: fault `own`, or layer `harness`, the only mark of a release before the fault
+ * column. Drop the layer test with the layer write in endRun, after the next deploy after 2026-12-07.
+ */
+const ownFault = (r: { fault: string | null; layer: string | null }): boolean => r.fault === "own" || r.layer === "harness";
+
 function endOf(r: RunDbRow): RunEnd | null {
   if (r.end_kind === null) return null;
-  const own = r.fault === "own";
+  const own = ownFault(r);
   if (r.end_kind === "infra") return own ? { end: "fault", error: r.error ?? "" } : { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
   const d = parse<OutcomeData>(r.end_data, {});
   if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? r.error ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}), ...(own ? { own: true as const } : {}) };
@@ -277,7 +283,9 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   const q = queryDb(db);
   let error: string | null = null, endData: string | null = null;
   // An own fault (and an own failed try, which triesAt releases under new code; a cannot end is never one) is fault `own`.
-  // AutoCraft's own fault is stored as an end without an outcome, as an infra end is, with no layer.
+  // AutoCraft's own fault is stored as an end without an outcome, as an infra end is. Layer `harness` beside fault `own` keeps
+  // a rollback to the release before the fault column reading both as AutoCraft's own; drop it after the next deploy after
+  // 2026-12-07 (with ownFault's layer test).
   const own = end.end === "fault" || (end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot);
   if (end.end === "infra" || end.end === "fault") error = end.error;
   else if (end.outcome === "failed") {
@@ -286,7 +294,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   }
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
-    ended_at: o.at, end_kind: end.end === "fault" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null, layer: end.end === "infra" ? end.layer : null,
+    ended_at: o.at, end_kind: end.end === "fault" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null, layer: end.end === "infra" ? end.layer : own ? "harness" : null,
     fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
   }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
@@ -295,7 +303,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
 /** Whether a run ended on AutoCraft's own fault (FaultEnd) after `after`, or ever when `after` is null. */
 export async function ownFaultAfter(db: Db, after: string | null): Promise<boolean> {
   const q = queryDb(db);
-  let sel = q.k.selectFrom("task_runs").select("id").where("fault", "=", "own").where("end_kind", "=", "infra");
+  let sel = q.k.selectFrom("task_runs").select("id").where((eb) => eb.or([eb("fault", "=", "own"), eb("layer", "=", "harness")])).where("end_kind", "=", "infra");
   if (after !== null) sel = sel.where("ended_at", ">", after);
   return (await q.get(sel.limit(1))) !== undefined;
 }
@@ -305,7 +313,7 @@ export async function ownFaultsSince(db: Db, since: string): Promise<{ taskId: n
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
     .select(["r.task_id", "t.kind", "t.repo", "t.number", "r.ended_at", "r.error"])
-    .where("r.fault", "=", "own").where("r.end_kind", "=", "infra").where("r.ended_at", ">=", since).orderBy("r.id", "desc").limit(50));
+    .where((eb) => eb.or([eb("r.fault", "=", "own"), eb("r.layer", "=", "harness")])).where("r.end_kind", "=", "infra").where("r.ended_at", ">=", since).orderBy("r.id", "desc").limit(50));
   const seen = new Set<number>();
   return rows.flatMap((r) => {
     const taskId = Number(r.task_id);

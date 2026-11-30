@@ -73,7 +73,7 @@ export type StartedWork = {
 };
 /**
  * A login's leased calls: in its slots (`leased`, of them `bound` to it), and on its Interactive slots (`interactive`, of them
- * `asks`: other people's questions, interactive.ask).
+ * `asks`: other people's questions to an item's session).
  */
 export type LoginLeases = { leased: number; interactive: number; bound: number; asks: number };
 

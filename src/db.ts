@@ -565,8 +565,8 @@ const STATE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.item_workflows_pr ON item_workflows(repo, pr_number) WHERE pr_number IS NOT NULL",
   // One active pre-approved merge leg per PR: a second one is refused by the insert.
   "CREATE UNIQUE INDEX IF NOT EXISTS main.preapprovals_active ON preapprovals(repo, number) WHERE state IN ('fixup', 'review', 'ci', 'queued')",
-  // The runs that ended on AutoCraft's own fault (the health of `harness`), and those an older release marked with layer
-  // 'harness' instead, which src/db/run-faults.ts moves to the fault column.
+  // The runs that ended on AutoCraft's own fault (the health of `harness`): fault 'own', or layer 'harness' alone from a release
+  // before the fault column.
   "CREATE INDEX IF NOT EXISTS main.task_runs_fault ON task_runs(ended_at) WHERE fault IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.task_runs_layer_harness ON task_runs(id) WHERE layer = 'harness'",
 ];

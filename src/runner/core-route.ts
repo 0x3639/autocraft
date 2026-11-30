@@ -252,12 +252,21 @@ function ownRoute(v: RouteView, task: Task, row: ItemRow, quiet: boolean): Route
 }
 
 /**
+ * The kind whose opt-in routes a task next() started (TaskTrigger.routeAs). An automatic autorepin a release before routeAs queued
+ * has none and routes as a fix-up; drop that fallback after the next deploy after 2026-12-07.
+ */
+function routeAsOf(task: Task): Exclude<TaskKind, "do"> | undefined {
+  if (task.requestedBy !== null) return undefined;
+  return task.trigger.routeAs ?? (task.kind === "do" && task.trigger.preset === "autorepin" ? "fix" : undefined);
+}
+
+/**
  * An opted-in runner for the task: the login with the most room first, so the work spreads. A person's `do` runs only on their
  * own runner; a task next() started with a `routeAs` kind (the automatic autorepin) goes to runners opted in to that kind.
  * Counts the claim in `v`.
  */
 function optedInRoute(v: RouteView, task: Task, row: ItemRow): Route | null {
-  const routeAs = task.requestedBy === null ? task.trigger.routeAs : undefined;
+  const routeAs = routeAsOf(task);
   if (task.kind === "do" && !routeAs) return null;
   const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
   const as = routeAs ? { kind: routeAs, scope: null } : { kind: task.kind, scope: task.scope };
