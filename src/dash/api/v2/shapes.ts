@@ -2,7 +2,7 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, View, ViewLabel } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Via, View, ViewLabel } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 
 /** The state fields every surface shows, copied from `View`. */
@@ -82,6 +82,62 @@ export type ItemResponse = ItemFacts & StateFields & {
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
+};
+
+// ---- Item events and chat log -----------------------------------------------------------------------------------------------
+
+/** Who an entry is from, for the Events filter: a person's words, AutoCraft's work and writes, GitHub, or bookkeeping (folded). */
+export type EventGroup = "people" | "autocraft" | "github" | "bookkeeping";
+
+/** One try of a task as the Events view unfolds it. */
+export type EventRunShape = ItemRunShape & {
+  /** The model the run's last call went to; null for a harness run. */
+  model: string | null;
+  /** From claim to end; null while it runs. */
+  durationMs: number | null;
+  /** Staff only: the agent run that holds the prompt and transcript (`/agents/<id>`). */
+  agentRun: number | null;
+};
+
+export type EventTaskShape = {
+  id: number; kind: TaskKind; scope: string | null; state: TaskState; outcome: Outcome | null; requestedBy: string | null; requestedVia: Via | null;
+  endedAt: string | null;
+  /** Staff only: the task's result summary. */
+  summary: string | null;
+  /** Staff only: AutoCraft's reply, for a task that replied. */
+  reply: string | null;
+};
+
+/**
+ * One entry of an item's log. `line` is the sentence people read (English, as `item_events.line`); `cost` is what the entry's runs
+ * spent, null for one that spent nothing. `id` is unique across sources: `e<n>` history line, `t<n>` task, `q<n>` question,
+ * `w<n>` GitHub write, `c<id>` GitHub comment or review, `a<id>` GitHub timeline event.
+ */
+export type ItemEntry = { id: string; at: string; group: EventGroup; actor: string | null; line: string; cost: number | null } & (
+  /** A person's command or answer: their words on the surface they used, and AutoCraft's confirmation line (or refusal). */
+  | { kind: "said"; via: Via | null; text: string; reply: string; /** The question it answered. */ answers: number | null }
+  /** Any other history line of the core. */
+  | { kind: "event"; event: EventKind; via: Via | null }
+  | { kind: "task"; task: EventTaskShape; runs: EventRunShape[] }
+  /** A question AutoCraft asked; the answer is its own `said` entry. */
+  | { kind: "question"; question: ItemQuestionShape }
+  /**
+   * A write AutoCraft made on GitHub and who it was made as: `person` as the login `as`, `app` as the GitHub App, `box` as the
+   * instance's own account. `error`: staff only.
+   */
+  | { kind: "write"; action: string; identity: "person" | "app" | "box"; as: string | null; state: "started" | "done" | "failed"; url: string | null; error: string | null }
+  /** A comment, review, label change or force push on GitHub, from the mirror. `review`: a review's verdict. */
+  | { kind: "github"; what: string; review: string | null; url: string | null }
+);
+
+/** `GET /api/v2/items/:repo/:n/events?before=&limit=`: the item's log, oldest first. Empty for a reader who may not see the item's text. */
+export type ItemEventsResponse = {
+  item: ItemKey;
+  entries: ItemEntry[];
+  /** Pass as `before` to read the entries before these; null when there are none. */
+  older: string | null;
+  /** What every run of the item cost. */
+  cost: number;
 };
 
 // ---- Home --------------------------------------------------------------------------------------------------------------------------

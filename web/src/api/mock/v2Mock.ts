@@ -1,7 +1,7 @@
 // Mock of the new core's dashboard API: a few items in different states, and a request call that answers with a confirmation line.
 import type { Api } from "../client";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { HomeResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, ViewLabel } from "../v2";
+import type { HomeResponse, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -34,6 +34,29 @@ const detail = (r: ItemsRow): ItemResponse => ({
   ],
 });
 
+const at = (hhmm: string, day = 29) => `2026-11-${day}T${hhmm}:00Z`;
+const run = (o: { id: number; runner: string; model: string; turns: number; minutes: number; cost: number; outcome: "replied" | "needs-decision" | "pushed"; from: string }) => ({
+  id: o.id, try: 1, runner: o.runner, claimedAt: at(o.from), endedAt: new Date(Date.parse(at(o.from)) + o.minutes * 60_000).toISOString(), end: "outcome" as const,
+  outcome: o.outcome, layer: null, turns: o.turns, cost: o.cost, model: o.model, durationMs: o.minutes * 60_000, error: null, agentRun: null,
+});
+const task = (id: number, kind: "review" | "fix" | "do", scope: string | null, by: string, outcome: "replied" | "needs-decision", summary: string) => ({
+  id, kind, scope, state: "done" as const, outcome, requestedBy: by, requestedVia: "github" as const, endedAt: null, summary, reply: null,
+});
+/** The log of photocraft#12031 (the item the design walks through); other items get its first lines. */
+const LOG: ItemEntry[] = [
+  { id: "e1", at: at("21:02", 28), group: "github", actor: "lee", line: "Pull request opened", cost: null, kind: "event", event: "opened", via: null },
+  { id: "e2", at: at("21:02", 28), group: "github", actor: "lee", line: "lee pushed 3f2a1c0", cost: null, kind: "event", event: "head-moved", via: null },
+  { id: "e4", at: at("08:14"), group: "people", actor: "mira", line: "Started by mira: full review, then merge when it is clean. Approved for merge by mira.", cost: null, kind: "said", via: "github", text: "@autocraftbot review and merge", reply: "Started by mira: full review, then merge when it is clean. Approved for merge by mira.", answers: null },
+  { id: "t6", at: at("08:15"), group: "autocraft", actor: "mira", line: "Review (full): replied", cost: 0.42, kind: "task", task: task(6, "review", "full", "mira", "replied", "One blocking problem: the reader drops the trailing byte."), runs: [run({ id: 61, runner: "mira", model: "opus", turns: 31, minutes: 18, cost: 0.42, outcome: "replied", from: "08:15" })] },
+  { id: "w7", at: at("08:33"), group: "autocraft", actor: null, line: "Posted review as mira", cost: null, kind: "write", action: "review-post", identity: "person", as: "mira", state: "done", url: null, error: null },
+  { id: "w8", at: at("08:33"), group: "bookkeeping", actor: null, line: "Edited comment as the app", cost: null, kind: "write", action: "pr-status-comment-edit", identity: "app", as: null, state: "done", url: null, error: null },
+  { id: "t9", at: at("08:34"), group: "autocraft", actor: null, line: "Fix: needs a decision", cost: 0.11, kind: "task", task: task(9, "fix", null, "mira", "needs-decision", "The fix goes against a maintainer statement."), runs: [run({ id: 91, runner: "mira", model: "sonnet", turns: 12, minutes: 7, cost: 0.11, outcome: "needs-decision", from: "08:34" })] },
+  { id: "q7", at: at("08:41"), group: "autocraft", actor: null, line: `Asked: ${question.text}`, cost: null, kind: "question", question: { ...question, state: "open", askedAt: at("08:41"), answeredBy: null, answerText: null, withdrawnWhy: null } },
+  { id: "e12", at: at("09:05"), group: "people", actor: "david", line: "Asked AutoCraft. david's Task Runner reads it.", cost: null, kind: "said", via: "discord", text: "is the streaming rule still right for chunks under 64 KiB? those are tiny", reply: "Asked AutoCraft. david's Task Runner reads it.", answers: null },
+  { id: "t13", at: at("09:05"), group: "autocraft", actor: "david", line: "The requested change (read-only): replied", cost: 0.04, kind: "task", task: { ...task(13, "do", "read-only", "david", "replied", "Answered david."), requestedVia: "discord" }, runs: [run({ id: 131, runner: "david", model: "sonnet", turns: 4, minutes: 1, cost: 0.04, outcome: "replied", from: "09:05" })] },
+  { id: "cH5", at: at("09:20"), group: "github", actor: "lee", line: "lee commented", cost: null, kind: "github", what: "comment", review: null, url: null },
+];
+
 export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
   return {
     v2: {
@@ -55,6 +78,10 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       github: (repo, number) => {
         const r = rows.find((x) => x.item.repo === repo && x.item.number === number);
         return wait({ item: { repo, number }, url: r?.url ?? null, author: r?.author ?? null, body: "Mock item text.", ci: null, comments: [] });
+      },
+      events: (repo, number) => {
+        const entries = repo === "photocraft" && number === 12031 ? LOG : LOG.slice(0, 2);
+        return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: null, cost: entries.reduce((s, e) => s + (e.cost ?? 0), 0) });
       },
       stats: () => wait({ now: new Date().toISOString(), days: 7, kinds: [{ kind: "review", done: 12, pushed: 0, replied: 11, nothing: 1, needsDecision: 0, failed: 0, cancelled: 0, infraFailures: 1 }], queued: 1, running: 1, cost: 4.2 }),
       request: (b) => {

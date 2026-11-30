@@ -15,10 +15,10 @@ import type { ItemQuestionShape, ItemResponse, ItemRunShape, ItemTaskShape } fro
 
 const TASKS = 20;
 
-const endText = (e: import("../../../task/contract.ts").RunEnd | null): string | null =>
+export const endText = (e: import("../../../task/contract.ts").RunEnd | null): string | null =>
   !e ? null : e.end === "infra" ? e.error : e.outcome === "failed" ? e.why : null;
 
-function questionOf(q: Question): ItemQuestionShape {
+export function questionOf(q: Question): ItemQuestionShape {
   return {
     id: q.id, kind: q.kind, text: q.text, yesRuns: q.recommendation, yesLine: commandsText(q.recommendation), options: q.options, state: q.state, askedAt: q.askedAt,
     answeredBy: q.answer?.by.login ?? null, answerText: q.answer?.text ?? null, withdrawnWhy: q.withdrawn?.why ?? null,
