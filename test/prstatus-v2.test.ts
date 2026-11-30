@@ -31,3 +31,12 @@ test("the GitHub comment shows the state's headline, not its whole sentence, and
   assert.match(statusText({ ...base, state: "merged", label: "Merged", line: "Merged.", headline: "Merged." }, o).line, /^\*\*Merged\.\*\*\n/);
 });
 
+
+test("the comment names each person once, with every role they hold", () => {
+  const line = (people: View["people"]): string => statusText({ ...base, people }, o).line;
+  const same = line({ startedBy: "ann", approvedBy: "ann", heldBy: null, answeredBy: null });
+  assert.equal(same.match(/ann/g)?.length, 1);
+  const two = line({ startedBy: "ann", approvedBy: "bob", heldBy: "ann", answeredBy: null });
+  assert.equal(two.match(/ann/g)?.length, 1);
+  assert.equal(two.match(/bob/g)?.length, 1);
+});

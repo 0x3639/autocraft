@@ -20,13 +20,16 @@ function queueLine(q: NonNullable<View["queue"]>): string {
 }
 
 function peopleLine(p: View["people"]): string | null {
-  const bits = [
-    p.startedBy ? t("Started by {login}", { login: p.startedBy }) : null,
-    p.approvedBy ? t("approved by {login}", { login: p.approvedBy }) : null,
-    p.heldBy ? t("held by {login}", { login: p.heldBy }) : null,
-    p.answeredBy ? t("answered by {login}", { login: p.answeredBy }) : null,
-  ].filter((x): x is string => x !== null);
-  return bits.length ? `${bits.join(", ")}.` : null;
+  // One clause per person, naming each role they hold in order: "Started and approved by a, held by b."
+  const roles: [string, string | null | undefined][] = [
+    [t("started"), p.startedBy], [t("approved"), p.approvedBy], [t("held"), p.heldBy], [t("answered"), p.answeredBy],
+  ];
+  const byLogin = new Map<string, string[]>();
+  for (const [role, login] of roles) if (login) byLogin.set(login, [...(byLogin.get(login) ?? []), role]);
+  if (!byLogin.size) return null;
+  const list = (xs: string[]): string => (xs.length === 1 ? xs[0]! : t("{list} and {last}", { list: xs.slice(0, -1).join(", "), last: xs.at(-1)! }));
+  const line = [...byLogin].map(([login, rs]) => t("{roles} by {login}", { roles: list(rs), login })).join(", ");
+  return `${line.charAt(0).toUpperCase()}${line.slice(1)}.`;
 }
 
 /**
