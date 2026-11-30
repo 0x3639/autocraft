@@ -9,11 +9,12 @@
 // a recent empty claim), offers the models the task needs and whose harness login is not about to refresh; and only while
 // its free slots, less every lease it holds and the tasks bound to it that have no lease yet, leave room.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, personOf, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
+import { AUTO_RULE, itemId, personOf, type ItemKey, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
-import { loadRunnerSnapshot, STATUS_FRESH_MS, type UserSettings } from "../data/runners/index.ts";
+import { countQueuedInteractive, loadRunnerSnapshot, STATUS_FRESH_MS, type UserSettings } from "../data/runners/index.ts";
+import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
 import { liveRunLanes } from "../data/task/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
@@ -185,6 +186,33 @@ export function talkOf(v: RouteView, login: string, repo: string, o: { quiet: bo
   const other = o.quiet ? null : interactiveRoute(v, login, repo, tiers);
   if (other === "busy") return { state: "busy", ahead: o.ahead, changes };
   return { state: other ? "opted-in" : "none", changes };
+}
+
+/** How long one person's talk state on the same items is reused: every change of the core reads an open item again. */
+const TALK_KEEP_MS = 3_000;
+const talkKept = new Map<string, { at: number; talk: Promise<Talk> }>();
+
+/**
+ * Whether a model can read what `login` writes on the items now (talkOf over the routing view and the queued interactive calls):
+ * the item page shows it before they type, and request() checks it before it records a message for a later reading. The repo is
+ * the first item's; any quiet item among them keeps the question off other users' Interactive slots.
+ */
+export function talkFor(db: Db, login: string, items: ItemKey | readonly ItemKey[]): Promise<Talk> {
+  const list: readonly ItemKey[] = Array.isArray(items) ? items : [items as ItemKey];
+  if (!list.length) return Promise.resolve({ state: "none", changes: false });
+  const now = Date.now();
+  const ids = list.map((i) => itemId(i));
+  const key = `${lower(login)}\n${ids.join(",")}`;
+  const hit = talkKept.get(key);
+  if (hit && now - hit.at < TALK_KEEP_MS) return hit.talk;
+  for (const [k, v] of talkKept) if (now - v.at >= TALK_KEEP_MS) talkKept.delete(k);
+  const talk = (async () => {
+    const [v, ahead, quiet] = await Promise.all([loadRouteView(db, now), countQueuedInteractive(db), loadQuiet(db, ids)]);
+    return talkOf(v, login, list[0]!.repo, { quiet: quiet.size > 0, ahead });
+  })();
+  talkKept.set(key, { at: now, talk });
+  void talk.catch(() => talkKept.delete(key));
+  return talk;
 }
 
 /**

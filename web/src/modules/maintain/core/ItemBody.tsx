@@ -2,18 +2,18 @@
 // Chat · GitHub · Events as tabs when it is not (phones too). Every region scrolls itself. `tab=github|events` opens a tab (the
 // dock's view when wide) and `event=<id>` opens Events at that entry. The dock's view, width and whether it is open are kept per
 // viewer; the narrow tab is only in the URL.
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useApi, usePagedQuery } from "../../../api/client";
-import type { ItemResponse, RequestResult } from "../../../api/v2";
+import type { ItemResponse } from "../../../api/v2";
+import { useRequest } from "../../../lib/useRequest";
 import { SideDock } from "../../../ui/organisms/SideDock";
 import { Composer } from "./Composer";
 import { GithubTab } from "./GithubTab";
-import { ItemChat, type Sent } from "./ItemChat";
+import { ItemChat } from "./ItemChat";
 import { ItemEvents } from "./ItemEvents";
 import { entriesOf } from "./logParts";
-import { resultLine } from "./RequestBox";
 
 export type DockSide = "github" | "events";
 
@@ -45,7 +45,8 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   useEffect(() => setRunning(runs), [runs]);
   const cost = log.pages?.[0]?.cost ?? 0;
   const [draft, setDraft] = useState("");
-  const [sent, setSent] = useState<Sent[]>([]);
+  const items = useMemo(() => [d.item], [d.item.repo, d.item.number]); // eslint-disable-line react-hooks/exhaustive-deps
+  const req = useRequest({ items, head: d.head, ...(d.question ? { questionId: d.question.id } : {}) });
 
   // A tab named in the URL is the dock's view on a wide pane.
   useEffect(() => {
@@ -53,10 +54,10 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
     if (dockView !== tab) onDockView(tab);
     if (!dockOpen) onDockOpen(true);
   }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
-  // A sent message leaves once the log holds it.
+  // A sent message leaves once the log holds its entry.
   useEffect(() => {
-    setSent((xs) => xs.filter((s) => s.state !== "sent" || !entries.some((e) => e.kind === "said" && e.actor === me && e.text.trim() === s.text && Date.parse(e.at) >= Date.parse(s.at) - 300_000)));
-  }, [entries.length, me]); // eslint-disable-line react-hooks/exhaustive-deps
+    req.settle(new Set(entries.flatMap((e) => (e.kind === "said" && e.key ? [e.key] : []))));
+  }, [entries.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const select = (v: "main" | DockSide, event?: string) => {
     const n = new URLSearchParams(params);
@@ -67,25 +68,16 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   };
 
   const send = async (text: string): Promise<boolean> => {
-    const id = `sent-${Date.now()}`;
-    const at = new Date().toISOString();
-    setSent((xs) => [...xs, { id, text, at, state: "sending" }]);
-    try {
-      const r = await api.v2.request({ items: [d.item], text, ...(d.head ? { head: d.head } : {}), ...(d.question ? { questionId: d.question.id } : {}) });
-      setSent((xs) => xs.map((s) => (s.id === id ? { ...s, state: "sent", reply: resultLine(r.result), ok: applied(r.result), waiting: r.result.kind === "waiting" } : s)));
-      onChange();
-      log.refetch();
-      return true;
-    } catch (err) {
-      setSent((xs) => xs.map((s) => (s.id === id ? { ...s, state: "failed", reply: (err as Error).message } : s)));
-      return false;
-    }
+    const r = await req.send(text);
+    onChange();
+    log.refetch();
+    return r.ok;
   };
 
   const chat = (
-    <ItemChat d={d} entries={entries} sent={sent} me={me} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore}
+    <ItemChat d={d} entries={entries} sent={req.sent} me={me} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore}
       onNotesSeen={() => void api.v2.notesRead(repo, number).catch(() => undefined)}
-      onShow={(v, event) => select(v, event)} onDismiss={(id) => setSent((xs) => xs.filter((s) => s.id !== id))} visible={!narrow || tab === "main"}
+      onShow={(v, event) => select(v, event)} onDismiss={req.dismiss} visible={!narrow || tab === "main"}
       composer={d.canAct && d.talk ? <Composer repo={repo} draft={draft} onDraft={setDraft} question={d.question} talk={d.talk} onSend={send} /> : null} />
   );
   const github = <div className="h-full overflow-y-auto"><div className="px-4 py-3"><GithubTab repo={repo} number={number} /></div></div>;
@@ -101,5 +93,3 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   );
 }
 
-/** A result that took the message: applied, a note, or a message waiting for its reading. */
-const applied = (r: RequestResult) => r.kind === "waiting" || r.kind === "noted" || (r.kind === "applied" && r.items.every((i) => i.ok));

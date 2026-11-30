@@ -252,8 +252,20 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   // A stale refusal is about the default branch, not the PR's checks or mergeability: it stays until the head moves or a merge starts.
   const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.stale) row.mergeRefused = null; };
   switch (event.kind) {
-    case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed": case "message": case "reply":
+    case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed": case "message":
       break;
+    // A reading's reply goes back to the surface the message came from when that surface takes late replies (Discord), once per
+    // message: only the first item's reply carries the target.
+    case "reply": {
+      const to = event.replyTo;
+      if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
+        it.effects.push({
+          item: event.item, as: null, key: `message-reply-to:${itemId(event.item)}:${event.to}`, kind: "reply", via: to.via, ref: to.ref, body: event.text,
+          ...(to.items ? { items: to.items } : {}), ...(to.follow ? { follow: to.follow } : {}),
+        });
+      }
+      break;
+    }
     // A note goes to each person it names as a notice; nothing runs.
     case "note":
       for (const login of event.to) {

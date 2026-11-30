@@ -763,10 +763,23 @@ export type Next =
 /** What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw. */
 export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null };
 export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null };
-/** A message a model reads after the request returned (src/commands/request.ts): it waits for its `reply`, which its key names. */
-export type MessageEvent = { kind: "message"; by: By; text: string };
-/** AutoCraft's reply to a `message`: what the reading ran or why nothing ran. `to` is the message's event key. */
-export type ReplyEvent = { kind: "reply"; to: string; text: string };
+/**
+ * A message a model reads after the request returned (src/commands/request.ts): its `read` job, keyed by the message's event
+ * key, reads it and answers with a `reply`. The first item's event holds what the reading needs: every item the message was
+ * sent for (`items`, when more than one), where a surface takes the reply (`replyTo`, and `replyAuthor`, the surface's keyed hash
+ * of the sender), the question and the head the sender saw.
+ */
+export type MessageEvent = { kind: "message"; by: By; text: string; items?: ItemKey[]; replyTo?: string; replyAuthor?: string; questionId?: number; head?: string };
+/** One item's line in the reply to a message, and whether the message's commands ran there. */
+export type ReplyLine = { item: ItemKey; line: string; ran: boolean };
+/** What a surface's follow of the items that ran records (src/discord/threads.ts): the sender, the commands read, the sender's keyed hash there. */
+export type ReplyFollow = { login: string; command: string; author?: string };
+/**
+ * AutoCraft's reply to a `message`: what the reading ran or why nothing ran. `to` is the message's event key. `replyTo`: the
+ * surface's reply target (a Discord message), which gets one reply for the whole message: only the first item's reply carries
+ * it, with every item's line (`items`) and what a follow of the items that ran records (`follow`).
+ */
+export type ReplyEvent = { kind: "reply"; to: string; text: string; replyTo?: { via: Via; ref: string; items?: ReplyLine[]; follow?: ReplyFollow } };
 /** A message from one person to others (`@login …`): shown and sent to them, never run. */
 export type NoteEvent = { kind: "note"; by: By; text: string; to: string[] };
 

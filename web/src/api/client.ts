@@ -126,7 +126,7 @@ export interface Api {
     /** Repos: every tracked repo the reader may see with its counts, switch and paused steps. */
     repos(): Promise<MaintainRepo[]>;
     /** Open questions addressed to the reader. */
-    asked(): Promise<{ count: number }>;
+    asked(): Promise<{ count: number; questions: number; notes: number }>;
   };
   repoSwitch: {
     get(repo: RepoName): Promise<RepoSwitch>;
