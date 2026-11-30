@@ -4,7 +4,7 @@
 // no-new-failures comparison while main is red. A mergeable state that became known emits `mergeable-changed`.
 import type { Db } from "../db/index.ts";
 import type { Querier } from "../mirror.ts";
-import { CHECKS_PER_QUERY, checksQuery, parseChecks, refreshChecks, saveChecks, type Overall, type PrChecks } from "../github/pr-checks.ts";
+import { CHECKS_PER_QUERY, parseChecks, prChecksFields, refreshChecks, saveChecks, type Overall, type PrChecks } from "../github/pr-checks.ts";
 import { ciReadRows, type CiReadRow } from "../data/item/index.ts";
 import { SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 import { perAlias, type Answer, type Field } from "../github/aliased.ts";
@@ -75,16 +75,9 @@ export async function ciReadWork(db: Db, now: string): Promise<boolean> {
 
 export type CiReadPass = { repo: string; read: number; error?: string };
 
-/**
- * The checks of PRs `numbers` of `repo` as one aliased field: the selection of each PR in checksQuery (src/github/pr-checks.ts),
- * under the repo.
- */
+/** The checks of PRs `numbers` of `repo` as one aliased field (prChecksFields in src/github/pr-checks.ts) under the repo. */
 export function checksField(repo: string, numbers: number[], owner: string = ownerOf(repo)): Field {
-  const text = checksQuery(numbers);
-  const open = "repository(owner: $owner, name: $name) {";
-  const from = text.indexOf(open), to = text.lastIndexOf("}", text.lastIndexOf("}") - 1);
-  if (from < 0 || to < from) throw new Error("the checks query has no repository selection to alias");
-  return { vars: { o: owner, n: repo }, decl: "$o: String!, $n: String!", body: `repository(owner: $o, name: $n) {${text.slice(from + open.length, to)}}` };
+  return { vars: { o: owner, n: repo }, decl: "$o: String!, $n: String!", body: `repository(owner: $o, name: $n) {${prChecksFields(numbers)}}` };
 }
 
 type Part = { repo: string; numbers: number[]; field: Field };

@@ -32,8 +32,9 @@ export type PrChecks = {
   cross_repo?: boolean; suites?: Suite[];
 };
 
-export function checksQuery(numbers: number[]): string {
-  const prs = numbers.map((n) => `
+/** The selection of each PR `numbers`, aliased `pr<number>`, inside a repository: parseChecks reads what it returns. */
+export function prChecksFields(numbers: number[]): string {
+  return numbers.map((n) => `
     pr${n}: pullRequest(number: ${n}) {
       number state isDraft headRefOid mergeable mergeStateStatus maintainerCanModify isCrossRepository
       commits(last: 1) { nodes { commit { oid
@@ -44,9 +45,12 @@ export function checksQuery(numbers: number[]): string {
         ... on StatusContext { context state }
       } } } } } }
     }`).join("");
+}
+
+export function checksQuery(numbers: number[]): string {
   return `query($owner: String!, $name: String!) {
   rateLimit { cost remaining resetAt }
-  repository(owner: $owner, name: $name) {${prs}
+  repository(owner: $owner, name: $name) {${prChecksFields(numbers)}
   }
 }`;
 }
