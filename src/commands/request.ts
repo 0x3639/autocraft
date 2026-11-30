@@ -34,7 +34,7 @@ import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
-import { answersQuestion, applicable, applyCommands } from "./apply.ts";
+import { answersQuestion, applicable, applyCommands, reviewedOf } from "./apply.ts";
 import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
@@ -182,12 +182,14 @@ function trackedRepo(tracked: ReadonlySet<string>, written: string): string | nu
 /**
  * The parser's reading as commands. A fix's words that name one open part of the item fix that part; other words are
  * instructions, run as a `do` task, or beside `implement` the implementation's instructions. `review` beside `merge` is
- * `review and merge`; `implement` beside it is `implement and merge`, and beside `review` it is `review and implement`.
+ * `review and merge`; `implement` beside it is `implement and merge`, and after `review` it is `review and implement`.
  */
 export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo: string; parts: readonly Part[] | null }): Command[] {
   if (p.kind === "yes") return [{ word: "yes" }, ...(p.weight === undefined ? [] : [{ word: "weight", weight: p.weight } as const])];
   const words = new Set(p.parts.map((x) => x.word));
   const implementing = words.has("implement");
+  const order = p.parts.map((x) => x.word);
+  const reviewFirst = words.has("review") && order.indexOf("review") < order.indexOf("implement");
   const out: Command[] = p.yes ? [{ word: "yes" }] : [];
   let fix: Extract<Command, { word: "fix" }> | null = null;
   const fixPart = (n: number): void => {
@@ -202,7 +204,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
       case "merge": if (!implementing) out.push({ word: "merge", fullReview: words.has("review") }); break;
       case "implement":
         if (x.args) instructions.push(x.args);
-        out.push({ word: "implement", thenMerge: words.has("merge"), ...(words.has("review") ? { reviewFirst: true as const } : {}) });
+        out.push({ word: "implement", thenMerge: words.has("merge"), ...(reviewFirst ? { reviewFirst: true as const } : {}) });
         break;
       case "fix-up": out.push({ word: "fix", parts: null }); break;
       case "fix": {
@@ -533,7 +535,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     // The head the person saw is the one a start accepts; without the surface's, the head when the request arrived.
     const seen = facts.kind === "pr" ? req.head ?? head : null;
     const applied = applyCommands(row, reading.commands, by, {
-      question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))],
+      question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts),
       ...(req.replyTo ? { replyRef: req.replyTo } : {}),
     });
     const base = { item: key, at: now, key: said, ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands };

@@ -2,7 +2,7 @@
 // commands, applied against the open question: a yes runs its recommendation (design 6.3). Pure; the reducer writes the result.
 import { t } from "../i18n/index.ts";
 import { parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
-import { AUTO_RULE, itemId, WEIGHT_MAX, WEIGHT_MIN, type By, type Goal, type ItemKey, type ItemRow, type LiveTasks, type Part, type Question } from "../item/contract.ts";
+import { AUTO_RULE, itemId, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { pushesOf, type TaskSpec } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
@@ -42,7 +42,39 @@ export type ApplyContext = {
   linked?: readonly Linked[];
   /** The tracked repos: an autorepin's target is read against them (TaskTrigger.upstream). Without them it names no upstream. */
   tracked?: readonly string[];
+  /** The item's review since it was started, as the facts read it (reviewedOf). Absent: none has ended. */
+  reviewed?: Reviewed;
 };
+
+/**
+ * `ended`: a pull request's full review, or an issue review, ended since the item was started (PrFacts.review.fullCovered,
+ * IssueFacts.reviewEnded); `recommendation`: what that review recommends. A fix-up or `review and implement` on an item whose
+ * start stays acts on it at once: no new review runs for it.
+ */
+export type Reviewed = { ended: boolean; recommendation: Recommendation | null };
+
+export function reviewedOf(f: Facts | null): Reviewed | undefined {
+  if (!f) return undefined;
+  return f.kind === "pr"
+    ? { ended: f.review.fullCovered, recommendation: f.review.recommendation }
+    : { ended: f.reviewEnded, recommendation: f.review?.recommendation ?? null };
+}
+
+/** Commands in an issue review's recommendation that say not to implement it now, whatever else it names. */
+const STOPS_IMPLEMENT: ReadonlySet<Command["word"]> = new Set(["close", "backlog", "hold", "ask-author", "release"]);
+
+/** The implement an issue review's recommendation runs, or null when it recommends anything else (`review and implement`). */
+export function recommendedImplement(rec: Recommendation | null | undefined): Extract<Command, { word: "implement" }> | null {
+  const commands = rec?.commands ?? [];
+  const implement = commands.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");
+  return implement && !commands.some((c) => STOPS_IMPLEMENT.has(c.word)) ? implement : null;
+}
+
+/** The parts with instructions for the implementation added as a person's planned part, once. */
+export function withInstructions(parts: readonly Part[], instructions: string | undefined): Part[] {
+  if (!instructions || parts.some((p) => p.source === "person" && p.title === instructions)) return [...parts];
+  return [...parts, { n: Math.max(0, ...parts.map((p) => p.n)) + 1, title: instructions, source: "person", blocking: false, state: "planned" }];
+}
 
 /** The head the person saw (`head` of a request, a command or an answer event); null when the surface did not give one. */
 export function seenHeadOf(x: object): string | null {
@@ -177,8 +209,10 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   if (o.question && answersQuestion(commands)) lines.push(t("Answered by {login}.", who));
   if (!o.question && row.parked && commands.some((c) => c.word === "yes")) list.unshift({ word: "resume" });
 
+  // The item's review that has ended already counts for this message: a start that stays keeps the facts' window (start()).
+  const reviewEnded = r.goal !== null && r.started !== null && r.started.login !== AUTO_RULE && o.reviewed?.ended === true;
   // A fix-up with nothing listed yet needs a review to find what to fix: a full review before the merge, or a review on its own,
-  // whose findings are planned for fixing (ItemRow.afterReview).
+  // whose findings are planned for fixing (ItemRow.afterReview). After a full review that left nothing open, there is nothing to fix.
   const fixUpBlind = r.kind === "pr" && list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
   // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again.
   const reapproves = o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access";
@@ -239,26 +273,30 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
           ? t("Approved for merge by {login} if the full review finds no blocker; AutoCraft makes its fixes and merges on green CI.", { login: r.approved.login })
           : t("Approved for merge by {login}; AutoCraft makes any outstanding fixes and merges on green CI.", { login: r.approved.login }));
         break;
-      case "implement":
-        // `review and implement`: the issue review runs first, and the reducer starts the implementation when it recommends one.
-        start(c.reviewFirst ? "review" : "implement");
-        if (c.reviewFirst) r.afterReview = "implement";
+      case "implement": {
+        // `review and implement`: the issue review runs first, and the reducer starts the implementation when it recommends one. A
+        // review that has ended already is acted on now: its recommendation implements, or comes back to the person.
+        const ended = c.reviewFirst === true && reviewEnded;
+        const recommended = ended ? recommendedImplement(o.reviewed?.recommendation) : null;
+        const reviews = c.reviewFirst === true && !recommended;
+        start(reviews ? "review" : "implement");
+        if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
-        if (c.instructions) {
-          const n = Math.max(0, ...r.parts.map((p) => p.n)) + 1;
-          r.parts.push({ n, title: c.instructions, source: "person", blocking: false, state: "planned" });
-        }
-        if (c.reviewFirst) {
+        r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+        if (ended && !recommended) lines.push(t("The issue review is done and recommends something other than implementing it: it comes back to you with its recommendation."));
+        else if (reviews) {
           lines.push(c.thenMerge
             ? t("Review started by {login}; AutoCraft implements the issue if the review recommends it, and the pull request merges when its review finds no blocker. Any other recommendation comes back to you.", who)
             : t("Review started by {login}; AutoCraft implements the issue if the review recommends it, and the pull request comes back with one recommendation. Any other recommendation comes back to you.", who));
         } else {
+          if (ended) lines.push(t("The issue review recommends implementing it."));
           lines.push(c.thenMerge
             ? t("Implementation started by {login}; the pull request merges when its review finds no blocker.", who)
             : t("Implementation started by {login}; the pull request comes back with one recommendation.", who));
         }
         if (c.instructions) lines.push(t("Your instructions are part of the implementation."));
         break;
+      }
       case "fix": {
         // A bare fix-up takes over the parts planned on the review's recommendation too, and leaves code that belongs upstream
         // to its follow-up: moving it is not a change to this PR.
@@ -276,15 +314,23 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
           planned.push(p.n);
         }
         const unstarted = r.goal === null;
+        const nothing = c.parts === null && !planned.length && !done.length;
         if (unstarted) start("review");
-        else if (c.parts === null && !planned.length && r.goal === "merge") r.fullReview = true;
+        else if (nothing && r.goal === "merge" && !(fixUpBlind && reviewEnded)) r.fullReview = true;
         if (planned.length) lines.push(t("Planned: part {parts}.", { parts: listOf(planned) }));
         if (done.length) lines.push(t("Part {parts} is fixed already.", { parts: listOf(done) }));
-        if (c.parts === null && !planned.length && !done.length) {
-          const approved = r.approved !== null || list.some((x) => x.word === "merge");
-          lines.push(!fixUpBlind || approved ? t("Nothing is listed to fix yet: a full review finds what to fix first.")
-            : !unstarted ? t("Nothing is listed to fix yet: a full review finds what to fix, and AutoCraft fixes it.")
-            : t("Fix-up started by {login}: a full review finds what to fix, AutoCraft fixes it, and it comes back with one recommendation.", who));
+        if (nothing) {
+          const merging = list.some((x) => x.word === "merge");
+          const approved = r.approved !== null || merging;
+          if (fixUpBlind && reviewEnded) {
+            // The full review since the start left nothing open: no new review runs for the fix-up.
+            lines.push(t("The full review found nothing left to fix."));
+            if (!merging) lines.push(approved ? t("AutoCraft goes on to the merge on green CI.") : t("It comes back with one recommendation."));
+          } else {
+            lines.push(!fixUpBlind || approved ? t("Nothing is listed to fix yet: a full review finds what to fix first.")
+              : !unstarted ? t("Nothing is listed to fix yet: the full review finds what to fix, AutoCraft fixes it, and it comes back with one recommendation.")
+              : t("Fix-up started by {login}: a full review finds what to fix, AutoCraft fixes it, and it comes back with one recommendation.", who));
+          }
         }
         break;
       }
@@ -394,7 +440,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   }
   // Set after the loop: a merge in the same message ("fix-up and merge") starts its goal after the fix-up. An item approved for
   // merge plans the review's blocking and recommended findings anyway (reduce.ts addFindings), and the rest are follow-ups.
-  if (fixUpBlind && r.goal !== null && r.approved === null) r.afterReview = "fix-up";
+  if (fixUpBlind && !reviewEnded && r.goal !== null && r.approved === null) r.afterReview = "fix-up";
   // A hold, backlog, close or release ends every pushing request of this message too; a question asked beside it still runs.
   const kept = all ? tasks.filter((x) => !x.pushes) : tasks;
   return {

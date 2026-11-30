@@ -743,6 +743,8 @@ export type IssueFacts = FactsBase & {
   github: { state: "open" | "closed"; author: string; authorActiveAt: string | null; defaultBranch: string; defaultHead: string | null };
   /** The issue review's result is ready to ask as a recommendation. */
   reviewDone: boolean;
+  /** An issue review since the item was started gave its recommendation, whatever the goal is now. */
+  reviewEnded: boolean;
   /** The newest issue review task and its recommendation; null when there is none. */
   review: { taskId: number; recommendation: Recommendation | null } | null;
   implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;

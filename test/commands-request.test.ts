@@ -26,7 +26,7 @@ function recommendation(): Question {
 }
 
 const factsOf = (row: ItemRow, question: Question | null): Facts =>
-  ({ item: ITEM, kind: "pr", row, question, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" } }) as unknown as Facts;
+  ({ item: ITEM, kind: "pr", row, question, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts;
 
 /** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
 function world(row: ItemRow, question: Question | null, o: { asked?: Question } = {}) {
@@ -264,6 +264,9 @@ test("review and implement on an issue reviews it first, and implement: words be
   const a = issue();
   await send("review and implement", a);
   assert.deepEqual([a.now().row.goal, a.now().row.afterReview], ["review", "implement"]);
+  const later = issue();
+  await send("implement and review", later);
+  assert.equal(later.now().row.goal, "implement", "a review named after implement is not a review first");
 
   const b = issue();
   await send("implement: store the setting per document", b);

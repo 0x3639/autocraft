@@ -6,7 +6,6 @@ import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import type { Command } from "../commands/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
@@ -15,7 +14,7 @@ import { releaseFailedBatch } from "../data/merge/index.ts";
 import { resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
-import { answersQuestion, applyCommands } from "../commands/apply.ts";
+import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -454,6 +453,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
   const applied = fns.applyCommands(row, commands, by, {
     question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
     linked: f?.links?.waitsOn.map((l) => ({ item: l.item, head: l.head })) ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
+    reviewed: reviewedOf(f),
   });
   if (under === null || applied.row.acceptedHead !== under) return applied;
   return { ...applied, row: { ...applied.row, acceptedHead: row.acceptedHead } };
@@ -533,6 +533,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
       // A person's do or ask that changed nothing still answers them: its reply, or else its summary.
+      reviewEnds(row, task, result, false);
       const body = result.reply ?? (task.kind === "do" ? result.summary : null);
       if (body) postReply(it, task, result, body);
       break;
@@ -689,17 +690,11 @@ function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean)
   const then = row.afterReview;
   row.afterReview = null;
   if (then !== "implement" || asks || row.goal !== "review") return;
-  const commands = result.recommendation?.commands ?? [];
-  const implement = commands.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");
-  if (!implement || commands.some((c) => STOPS_IMPLEMENT.has(c.word))) return;
+  const implement = recommendedImplement(result.recommendation);
+  if (!implement) return;
   row.goal = "implement";
-  if (implement.instructions && !row.parts.some((p) => p.source === "person" && p.title === implement.instructions)) {
-    row.parts = [...row.parts, { n: Math.max(0, ...row.parts.map((p) => p.n)) + 1, title: implement.instructions, source: "person", blocking: false, state: "planned" }];
-  }
+  row.parts = withInstructions(row.parts, implement.instructions);
 }
-
-/** Commands in an issue review's recommendation that say not to implement it now, whatever else it names. */
-const STOPS_IMPLEMENT: ReadonlySet<Command["word"]> = new Set(["close", "backlog", "hold", "ask-author", "release"]);
 
 /**
  * A task that stops at this head, and what its fix's recommended parts become: the parts of a fix's scope planned only because the

@@ -46,7 +46,7 @@ function issue(over: Partial<IssueFacts> = {}): IssueFacts {
     question: null, live: { pushing: null, readOnly: [] }, tries: {}, runner: { review: ready, implement: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "fff0000" },
-    reviewDone: false, review: null, implementationPr: null, closeRefused: null,
+    reviewDone: false, reviewEnded: false, review: null, implementationPr: null, closeRefused: null,
   };
   return { ...base, ...over };
 }

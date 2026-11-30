@@ -438,8 +438,13 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
 
 /** Issue path check 3: the issue review since the goal started gave its recommendation. */
 export function issueReviewDone(row: ItemRow, tasks: readonly Task[]): boolean {
+  return row.goal === "review" && issueReviewEnded(row, tasks);
+}
+
+/** An issue review since the item was started gave its recommendation, whatever the goal is now. */
+export function issueReviewEnded(row: ItemRow, tasks: readonly Task[]): boolean {
   const since = row.started?.at ?? null;
-  return row.goal === "review" && tasks.some((t) => readCode(t) && t.scope === "issue" && t.outcome === "replied" && (since === null || t.createdAt >= since));
+  return tasks.some((t) => readCode(t) && t.scope === "issue" && t.outcome === "replied" && (since === null || t.createdAt >= since));
 }
 
 /** The newest issue review task and its recommendation. */
@@ -1273,6 +1278,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         ...base, kind: "issue",
         github: { state: it.state === "OPEN" ? "open" : "closed", author: it.author ?? "", authorActiveAt: commented, defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null },
         reviewDone: issueReviewDone(row, tasks),
+        reviewEnded: issueReviewEnded(row, tasks),
         review: issueReview(tasks),
         implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
         closeRefused: closeRefused(effects, k, row.prNumber),

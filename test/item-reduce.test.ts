@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId } from "../src/item/contract.ts";
-import type { Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Wait } from "../src/item/contract.ts";
+import type { Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Recommendation, Wait } from "../src/item/contract.ts";
 import type { RunEnd, SessionReport, Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
@@ -539,10 +539,32 @@ test("a fix-up and a review and implement sent before the review carry on from i
   assert.ok(applyIntent({ ...plain, state: "working" }, ended, { facts: null, task: reviewTask("full"), end: review }).row.parts.every((p) => p.state === "listed"), "a review alone plans nothing");
 
   // Review and implement on an issue: the issue review runs first; its recommendation to implement starts the implementation.
-  const issue = applyCommands(rowOf(2, { kind: "issue" }), [{ word: "implement", thenMerge: false, reviewFirst: true }], by, { question: null, head: null, live }).row;
+  const issue = applyCommands(rowOf(1, { kind: "issue" }), [{ word: "implement", thenMerge: false, reviewFirst: true }], by, { question: null, head: null, live }).row;
   assert.equal(issue.goal, "review");
   const issueReview = (commands: Command[]): RunEnd => ({ end: "outcome", outcome: "replied", result: { summary: "reviewed", recommendation: { text: "Implement it.", commands } } });
   const after = (commands: Command[]) => applyIntent({ ...issue, state: "working" }, ended, { facts: null, task: reviewTask("issue"), end: issueReview(commands) }).row;
   assert.equal(after([{ word: "implement", thenMerge: false }]).goal, "implement");
   assert.equal(after([{ word: "close", reason: { as: "not-planned" } }]).goal, "review", "any other recommendation comes back to the person");
+});
+
+test("a fix-up or a review and implement on an item whose review has ended acts on it at once, with no new review", () => {
+  const mira = { login: "mira", at: T0, via: "github" as const };
+  const by = { ...mira, at: at(5) };
+  const live = { pushing: null, readOnly: [] };
+  const ended = (recommendation: Recommendation | null = null) => ({ question: null, head: "h1", live, reviewed: { ended: true, recommendation } });
+
+  // The full review since the start left nothing open: no review is promised and nothing waits on one.
+  const pr = rowOf(1, { state: "asking", goal: "review", started: mira, acceptedHead: "h1" });
+  const fixUp = applyCommands(pr, [{ word: "fix", parts: null }], by, ended());
+  assert.deepEqual([fixUp.row.goal, fixUp.row.afterReview, fixUp.row.approved], ["review", null, null]);
+  assert.notEqual(fixUp.line, applyCommands(pr, [{ word: "fix", parts: null }], by, { question: null, head: "h1", live }).line);
+
+  // An ended issue review's recommendation decides at once.
+  const issue = rowOf(2, { kind: "issue", state: "asking", goal: "review", started: mira });
+  const reviewFirst: Command[] = [{ word: "implement", thenMerge: false, reviewFirst: true }];
+  const implement = applyCommands(issue, reviewFirst, by, ended({ text: "Implement it.", commands: [{ word: "implement", thenMerge: false, instructions: "store it per document" }] })).row;
+  assert.deepEqual([implement.goal, implement.afterReview], ["implement", null]);
+  assert.ok(implement.parts.some((p) => p.source === "person" && p.state === "planned"), "the recommendation's instructions go with it");
+  const other = applyCommands(issue, reviewFirst, by, ended({ text: "Ask the reporter.", commands: [{ word: "ask-author" }] })).row;
+  assert.deepEqual([other.goal, other.afterReview], ["review", null], "any other recommendation comes back to the person");
 });
