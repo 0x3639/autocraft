@@ -14,6 +14,7 @@
 import * as dc from "../data/discord/index.ts";
 import type { FollowRow } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
+import { forgetReplyAuthor } from "../data/item/index.ts";
 import type { ItemRef } from "../commands/parsed.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { DiscordRest, MessageBody } from "./rest.ts";
@@ -83,9 +84,14 @@ export async function sendToFollow(rest: Pick<DiscordRest, "createMessage">, tar
   });
 }
 
-/** Part of a deletion request by Discord user id: opens every row to find the sender's. */
+/**
+ * Part of a deletion request by Discord user id: opens every row to find the sender's, and removes the sender's keyed hash from the
+ * late-read messages, their replies and reply effects that carry it for a follow (data/item forgetReplyAuthor). Returns the follow
+ * rows removed.
+ */
 export async function forgetFollowsOf(db: Db, keys: DiscordKeys, userId: string): Promise<number> {
   const want = keys.hash("author", userId);
+  await forgetReplyAuthor(db, want);
   return await dc.removeSealedFollows(db, (await dc.loadSealedFollows(db)).filter((r) => keys.open(r.sealed, r.targetHash)?.author === want));
 }
 

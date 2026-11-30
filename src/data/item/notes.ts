@@ -122,3 +122,47 @@ function textOf(data: unknown): string | null {
     return null;
   }
 }
+
+/**
+ * Part of a deletion request by Discord user id: removes the sender's keyed hash (`author`) from the message and reply events
+ * that carry it (MessageEvent.replyAuthor, ReplyEvent.replyTo.follow.author) and from reply effects, sent or not. Returns how
+ * many rows changed. The hash is base64url, whose `_` LIKE reads as any character: the match is checked again on the parsed row.
+ */
+export async function forgetReplyAuthor(db: Db, author: string): Promise<number> {
+  if (!author) return 0;
+  const q = queryDb(db);
+  const like = `%${author}%`;
+  const strip = (v: unknown): boolean => {
+    const e = v as { replyAuthor?: unknown; replyTo?: { follow?: { author?: unknown } }; follow?: { author?: unknown } } | null;
+    let changed = false;
+    if (e?.replyAuthor === author) { delete e.replyAuthor; changed = true; }
+    for (const f of [e?.replyTo?.follow, e?.follow]) if (f?.author === author) { delete f.author; changed = true; }
+    return changed;
+  };
+  return await db.write(async () => {
+    let n = 0;
+    const events = await q.all(q.k.selectFrom("item_events").select(["id", "data"]).where("kind", "in", ["message", "reply"]).where("data", "like", like));
+    for (const r of events) {
+      const data = parseJson(r.data);
+      if (!strip(data)) continue;
+      await q.run(q.k.updateTable("main.item_events").set({ data: JSON.stringify(data) }).where("id", "=", r.id));
+      n++;
+    }
+    const effects = await q.all(q.k.selectFrom("effects").select(["id", "payload"]).where("kind", "=", "reply").where("payload", "like", like));
+    for (const r of effects) {
+      const payload = parseJson(r.payload);
+      if (!strip(payload)) continue;
+      await q.run(q.k.updateTable("main.effects").set({ payload: JSON.stringify(payload) }).where("id", "=", r.id));
+      n++;
+    }
+    return n;
+  });
+}
+
+function parseJson(text: unknown): unknown {
+  try {
+    return typeof text === "string" ? JSON.parse(text) : text;
+  } catch {
+    return null;
+  }
+}
