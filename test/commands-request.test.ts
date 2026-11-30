@@ -209,10 +209,14 @@ test("a note goes only to the people who may read the item, and the reply names 
   assert.equal(w.events.length, 1);
 });
 
-test("ignore names the pull request a text link to it is dropped for, and keeps the reference as its argument", async () => {
+test("ignore drops a link to a pull request the item waits on, and is refused for one it does not", async () => {
   const a = world(rowOf(), null);
-  const r = await send("ignore craft-libs#212", a);
+  a.store.facts = async () => ({ ...factsOf(a.now().row, null), links: { waitsOn: [{ item: { repo: "lib", number: 212 }, source: "body", state: "open", pin: null, atHead: true, repinRan: false }], neededBy: [], depsUnread: false } }) as Facts;
+  const r = await send("ignore lib#212", a);
   assert.equal(r.kind, "applied");
   const e = a.events[0]!;
-  assert.ok(e.kind === "command" && e.commands.some((c) => c.word === "ignore" && c.target === "craft-libs#212"));
+  assert.ok(e.kind === "command" && e.commands.some((c) => c.word === "ignore" && c.target === "lib#212"));
+  const other = await send("ignore lib#213", a);
+  assert.notEqual(other.kind, "applied", "a pull request the item does not wait on is refused");
+  assert.equal(a.events.length, 1);
 });

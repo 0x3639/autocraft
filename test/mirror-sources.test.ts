@@ -52,6 +52,12 @@ test("derived git allowlist: new default-branch git sources of allowed owners re
   const after = reads;
   await refreshMirrorSources(db, client, heads);
   assert.equal(reads, after, "an unmoved head is not read again");
+  // A head whose manifests could not be read is read again once its backoff has passed, and counts the failures.
+  const { loadMirrorSources } = await import("../src/data/build/index.ts");
+  assert.equal((await loadMirrorSources(db, ["gone"])).get("gone")?.depsFails, 1);
+  await refreshMirrorSources(db, client, heads, () => {}, () => Date.now() + 2 * 60_000);
+  assert.ok(reads > after, "the failed read is tried again after its backoff");
+  assert.equal((await loadMirrorSources(db, ["gone"])).get("gone")?.depsFails, 2);
   assert.ok(lines.some((l) => /folder@f1: Cargo\.lock is a tree, not a file/.test(l)), "a Cargo.lock that is not a file gets its own note");
 
   const maps = new Map<string, KConfigMap>([

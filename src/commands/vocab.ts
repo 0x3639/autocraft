@@ -134,9 +134,9 @@ export const COMMANDS: readonly CommandDef[] = [
   {
     word: "ignore", usage: "ignore <pull request>", aliases: [], entry: null,
     short: tk("Go on without waiting for a pull request the description names."),
-    does: tk("This pull request stops waiting for the named pull request of another repository that its description says it depends on, also when the description says so again later. A pin on it in Cargo.toml still waits: repin it to go on."),
+    does: tk("This pull request stops waiting for the named pull request of another repository: for good when its description says it depends on it, and while the head stays as it is when Cargo.toml pins it. A new push that still pins it waits again."),
     back: tk("As the plan said before."),
-    example: "ignore craft-libs#212",
+    example: "ignore lib#212",
     more: true,
   },
 ];

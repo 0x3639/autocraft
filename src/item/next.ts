@@ -548,7 +548,7 @@ function otherName(f: Facts, k: ItemKey): string {
 /**
  * The relations a PR on its way to a merge waits on (LinkFacts.waitsOn), first match: an item closed without a merge asks the
  * PR's maintainers (only a person can say what replaces it); a chain of waits that comes back to the PR asks them which link
- * to drop (every PR of the chain is asked, so the maintainers of any of them can break it); an open item is waited on until it
+ * to drop (the PR whose wait closes the cycle asks: LinkFacts.cycle); an open item is waited on until it
  * merges or closes; a merged PR the current head pins a commit or branch of is repinned to its merge commit by an autorepin
  * (design 7.1), once per upstream: after it, the head no longer pins that PR (the link goes at the next read), or the pin
  * stays as it is and the normal flow goes on. An item the mirror does not have holds nothing. Null when nothing applies.
@@ -562,7 +562,7 @@ function linkNext(f: PrFacts): Next | null {
       ? `This PR pins ${ref}, which was closed without merging. Repin it to a merged commit, or say how to go on.`
       : `This PR says it depends on ${ref}, which was closed without merging. Say how to go on.`;
     const ask = cannotAsk(f, "upstream-closed", text, [{ word: "ask-author" }], itemId(closed.item));
-    const goOn: QuestionOption[] = closed.source === "body" ? [{ label: "Go on without it", commands: [{ word: "ignore", target: itemId(closed.item) }] }] : [];
+    const goOn: QuestionOption[] = [{ label: closed.source === "body" ? "Go on without it" : "Go on with the pin as it is", commands: [{ word: "ignore", target: itemId(closed.item) }] }];
     return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, ...goOn, { label: "Hold", commands: [{ word: "hold" }] }, { label: "Close", commands: [{ word: "close" }] }] }, why: `${itemId(closed.item)} was closed without merging` };
   }
   const open = links.filter((l) => l.state === "open");
@@ -570,8 +570,11 @@ function linkNext(f: PrFacts): Next | null {
   if (open.length && cycle) {
     const chain = [...cycle, f.item].map((k) => (itemId(k) === itemId(f.item) ? "this PR" : otherName(f, k))).join(" → ");
     const text = `This PR and the PRs it depends on wait on each other: ${chain}. Drop one of these dependencies (repin, or edit the text), or say how to go on.`;
-    const drop = open.filter((l) => l.source === "body" && cycle.some((k) => itemId(k) === itemId(l.item)));
-    const goOn: QuestionOption[] = drop.map((l) => ({ label: `Go on without ${otherName(f, l.item)}`, commands: [{ word: "ignore", target: itemId(l.item) }] }));
+    const drop = open.filter((l) => cycle.some((k) => itemId(k) === itemId(l.item)));
+    const goOn: QuestionOption[] = drop.map((l) => ({
+      label: l.source === "body" ? `Go on without ${otherName(f, l.item)}` : `Go on with the pin on ${otherName(f, l.item)} as it is`,
+      commands: [{ word: "ignore", target: itemId(l.item) }],
+    }));
     const ask = cannotAsk(f, "dependency-cycle", text, [{ word: "ask-author" }], cycle.map(itemId).join(" "));
     return { type: "ask", ask: { ...ask, options: [...goOn, { label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Hold", commands: [{ word: "hold" }] }] }, why: `A cycle of waits: ${cycle.map(itemId).join(" → ")}` };
   }

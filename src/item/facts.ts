@@ -44,7 +44,7 @@ import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { findWaitCycle, loadLinks, loadPrDeps, loadRepoDeps, type ItemLink } from "../data/deps/index.ts";
-import { depsReadDue, depsReadState, readsDeps, slugsOf } from "../deps/policy.ts";
+import { depsReadDue, depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
 import { loadRouteView, ownRunner, runnerRoute } from "../runner/core-route.ts";
@@ -1009,7 +1009,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
-  const depSlugs = depRepos.size ? await slugsOf(depRepos) : new Map<string, string>();
+  const depSlugs = await slugsOf(uniq.map((k) => k.repo));
   const present = uniq.filter((k) => rows.has(keyOf(k)) && tracked.has(k.repo));
   if (!present.length) return out;
   const rowOf = (k: ItemKey): ItemRow => rows.get(keyOf(k))!;
@@ -1049,7 +1049,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadItemReads(db, prKeys),
     prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
     dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
-    loadPrDeps(db, prKeys.filter((k) => readsDeps(k.repo, depRepos.has(k.repo), depSlugs))),
+    loadPrDeps(db, prKeys),
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
   ]));
 
@@ -1165,10 +1165,17 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       const ran = tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.instruction === text && x.state === "done");
       return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
     });
-    const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs);
+    // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
+    const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests((files.get(key) ?? []).map((f) => f.path));
+    const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
-    const cycle = row.goal === "merge" && waitsOn.some((l) => l.state === "open") ? await findWaitCycle(db, k) : null;
+    // The chain is followed only when the item's wait would change (it does not wait on its first open link yet), and so asked by
+    // the PR whose wait closes the cycle; an item asking about a cycle keeps following it, so the question holds while it does.
+    const firstOpen = waitsOn.find((l) => l.state === "open");
+    const w = row.wait;
+    const waitsThere = !!firstOpen && w?.kind === "item" && w.detail.why === "upstream-pr" && !!w.detail.item && keyOf(w.detail.item) === keyOf(firstOpen.item);
+    const cycle = row.goal === "merge" && firstOpen && !waitsThere ? await findWaitCycle(db, k) : null;
     const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(cycle ?? [])];
     const hidden = [...new Set(named.map((x) => x.repo).filter((r) => r !== k.repo && linkRepoRows.get(r)?.visibility?.toLowerCase() !== "public"))];
     // The head's manifests are read outside the transaction (src/deps/links.ts), and the item is reduced again.

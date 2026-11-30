@@ -137,3 +137,51 @@ test("a PR that pins a commit or branch of an open upstream PR, or says it depen
   const failed = (await loadPrDeps(db, [{ repo: "app", number: 6 }])).get("app#6");
   assert.ok(failed?.head === null && failed.fail?.count === 1, "a failed read is recorded, so the next read waits for its backoff");
 });
+
+test("a pin's link moves off a closed PR to one holding the same commit, ignore drops it at this head, and a PR adding the first pin is read", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { refreshItemLinks, ignoreTextLink } = await import("../src/deps/links.ts");
+  const { loadLinks } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const db = await connectDb(":memory:");
+  const PIN = "b".repeat(40), H = "a".repeat(40), H2 = "9".repeat(40);
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1), ('tool', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main'), ('tool', 'acme', 'public', 'main');
+    INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', 't');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
+      ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''), ('tool', 3, 'pr', 'OPEN', '${H}', 'first-pin', 'acme/tool', ''),
+      ('lib', 12, 'pr', 'OPEN', '${PIN}', 'feature', 'acme/lib', ''), ('lib', 15, 'pr', 'OPEN', '${"c".repeat(40)}', 'next', 'acme/lib', '');
+    INSERT INTO pr_commits (repo, number, oid, committed_at, seen_at) VALUES ('lib', 15, '${PIN}', 't', 't');
+    INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('tool', 3, '${H}', 'Cargo.toml', 1, 0, 'MODIFIED');`);
+  for (const [repo, number] of [["app", 5], ["tool", 3]] as const) {
+    const item = { repo, number };
+    await ensureItemRow(db, item, "pr", "t");
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
+  }
+  let reads = 0;
+  const files = async () => { reads++; return new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]]); };
+  const at = (min: number) => () => new Date(Date.parse("2026-11-30T10:00:00Z") + min * 60_000).toISOString();
+  const app5 = { repo: "app", number: 5 };
+  const on = async () => (await loadLinks(db, [app5])).from.get("app#5")?.map((l) => `${l.on.repo}#${l.on.number}`) ?? [];
+
+  await refreshItemLinks(db, app5, { files, now: at(0) });
+  assert.deepEqual(await on(), ["lib#12"], "the PR whose head is the pin");
+  await db.script(`UPDATE items SET state = 'CLOSED' WHERE repo = 'lib' AND number = 12`);
+  await refreshItemLinks(db, app5, { files, now: at(1) });
+  assert.deepEqual(await on(), ["lib#12"], "an unchanged head and text are not refreshed within the bound");
+  await refreshItemLinks(db, app5, { files, now: at(20) });
+  assert.deepEqual(await on(), ["lib#15"], "a closed PR gives way to an open one that holds the pin");
+
+  await ignoreTextLink(db, app5, "lib#15", "t");
+  await refreshItemLinks(db, app5, { files, now: at(40) });
+  assert.deepEqual(await on(), [], "ignore drops the pin's link while the head stays");
+  await db.script(`UPDATE items SET head_oid = '${H2}' WHERE repo = 'app' AND number = 5`);
+  await refreshItemLinks(db, app5, { files, now: at(41) });
+  assert.deepEqual(await on(), ["lib#15"], "a new head that still pins it waits again");
+
+  const before = reads;
+  await refreshItemLinks(db, { repo: "tool", number: 3 }, { files, now: at(0) });
+  assert.equal(reads, before + 1, "a PR changing Cargo.toml is read although its default branch depends on no tracked repo");
+  assert.deepEqual((await loadLinks(db, [{ repo: "tool", number: 3 }])).from.get("tool#3")?.map((l) => l.on.number), [15]);
+});

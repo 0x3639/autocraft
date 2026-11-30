@@ -115,12 +115,12 @@ async function publicRepos(db: Db, client: Querier, repos: string[]): Promise<Se
 }
 
 /** Reads the Cargo.lock of every head whose sha differs from the one its stored sources were read at, and stores the public git sources it names. Returns the repos read. */
-export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[], log: (line: string) => void = () => {}): Promise<number> {
+export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[], log: (line: string) => void = () => {}, now: () => number = Date.now): Promise<number> {
   if (!heads.length) return 0;
   const [stored, rows] = await db.together(() => Promise.all([loadMirrorSources(db, heads.map((h) => h.repo)), loadRepos(db, { names: heads.map((h) => h.repo), all: true })]));
   // A repo without a `repos` row has no owner to read its lockfile from.
   // A head whose dependencies were never read under this code is read once more, and one whose read failed after its backoff.
-  const at = new Date().toISOString();
+  const at = new Date(now()).toISOString();
   const retry = (s: MirrorSources | undefined): boolean => s?.deps === false && (!s.depsAt || Date.parse(at) - Date.parse(s.depsAt) >= depsBackoffMs(s.depsFails ?? 1));
   const due = heads.filter((h) => { const s = stored.get(h.repo); return (s?.sha !== h.sha || s.deps === undefined || retry(s)) && rows.has(h.repo); });
   const tracked = due.length ? [...(await loadTrackedRepos(db)).keys()] : [];
@@ -132,17 +132,17 @@ export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[
     const fresh = [...new Set(read.flatMap(({ was, got }) => ("repos" in got ? got.repos.filter((r) => !was?.repos.includes(r)) : [])))];
     const open = await publicRepos(db, client, fresh);
     const save = read.map(({ h, was, got, files }) => {
-      const at = `${h.repo}@${h.sha.slice(0, 8)}`;
+      const label = `${h.repo}@${h.sha.slice(0, 8)}`;
       if ("note" in got) {
-        if (got.note !== was?.note) log(`crate mirror: ${at}: ${got.note}`);
+        if (got.note !== was?.note) log(`crate mirror: ${label}: ${got.note}`);
         const fails = files !== null ? {} : { depsFails: was?.sha === h.sha && was.deps === false ? (was.depsFails ?? 1) + 1 : 1, depsAt: at };
         return { repo: h.repo, sources: { sha: h.sha, repos: was?.repos ?? [], note: got.note, deps: files !== null, ...fails } };
       }
       const keep = got.repos.filter((r) => was?.repos.includes(r) || open.has(r));
       const added = keep.filter((r) => !was?.repos.includes(r));
       const closed = got.repos.filter((r) => !keep.includes(r));
-      if (added.length) log(`crate mirror: ${at} names git source${added.length === 1 ? "" : "s"} ${added.join(", ")}`);
-      if (closed.length) log(`crate mirror: ${at} names git source${closed.length === 1 ? "" : "s"} the mirror cannot fetch (not public): ${closed.join(", ")}`);
+      if (added.length) log(`crate mirror: ${label} names git source${added.length === 1 ? "" : "s"} ${added.join(", ")}`);
+      if (closed.length) log(`crate mirror: ${label} names git source${closed.length === 1 ? "" : "s"} the mirror cannot fetch (not public): ${closed.join(", ")}`);
       return { repo: h.repo, sources: { sha: h.sha, repos: keep, note: null, deps: true } };
     });
     // The tracked repos each default branch depends on, and how (src/deps). A repo that could not be read keeps its last map.

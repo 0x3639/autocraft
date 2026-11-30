@@ -3,16 +3,17 @@
 // The reducer calls refreshItemLinks before the step of an open PR with a goal, outside its transaction (src/item/reduce.ts).
 // A manifest link is made only to an open PR, and kept while the head still pins that commit or branch, whatever the other
 // PR's state since: next() repins it once that PR merged, or asks once it closed.
+import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
-import { addCommandLink, failPrDeps, ignoreLink, loadLinks, loadPrDeps, loadRepoDeps, prsOnOwnBranch, prsWithCommit, replaceLinks, savePrDeps, type LinkSource } from "../data/deps/index.ts";
+import { addCommandLink, failPrDeps, ignoreLink, loadLinks, markLinked, loadPrDeps, loadRepoDeps, prsOnOwnBranch, prsWithCommit, replaceLinks, savePrDeps, type LinkSource } from "../data/deps/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
-import { loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
+import { loadFiles, loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
 import type { ItemKey } from "../item/contract.ts";
 import type { Task } from "../task/contract.ts";
 import { parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
 import { gh } from "../task/review/diff.ts";
-import { depsReadDue, DEPS_READ_TIMEOUT_MS, readsDeps, slugsOf } from "./policy.ts";
+import { depsReadDue, DEPS_READ_TIMEOUT_MS, LINKS_FRESH_MS, readsDeps, slugsOf, touchesManifests } from "./policy.ts";
 import { DEP_FILES, readDeps, trackedPins, type DepPin, type DepRead } from "./reader.ts";
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -77,8 +78,10 @@ export async function pinnedPrs(db: Db, self: string, byUpstream: ReadonlyMap<st
         const locked = p.commit.toLowerCase();
         found = (await prsOnOwnBranch(db, upstream, p.ref, slugs.get(upstream)!)).filter((x) => x.headOid?.toLowerCase() === locked);
       }
-      const keep = found.find((x) => kept.some((k) => k.on.repo === upstream && k.on.number === x.number && k.pin === pin));
-      const pick = keep ?? found.find((x) => x.state === "OPEN");
+      const was = found.find((x) => kept.some((k) => k.on.repo === upstream && k.on.number === x.number && k.pin === pin));
+      // A linked PR closed without a merge gives way to another that holds the same pin, open first, then merged.
+      const instead = was?.state === "CLOSED" ? found.find((x) => x.state === "OPEN") ?? found.find((x) => x.state === "MERGED") : undefined;
+      const pick = instead ?? was ?? found.find((x) => x.state === "OPEN");
       if (pick) out.set(`${upstream}#${pick.number}`, { on: { repo: upstream, number: pick.number }, pin });
     }
   }
@@ -118,30 +121,38 @@ const LINK_DEPS: LinkDeps = { files: ghHeadFiles, now: () => new Date().toISOStr
  * Brings the found links of an open PR with a goal up to date before its step (an item nobody started waits on nothing). The
  * head's manifests are read once per head, only where readsDeps says so, within DEPS_READ_TIMEOUT_MS; a failed read is recorded
  * (failPrDeps) and tried again after its backoff, so a GitHub outage never holds the step. The text's references come from the
- * mirror at every call. Returns the items whose dependents changed.
+ * mirror. A refresh at the head and text of the last one, within LINKS_FRESH_MS, reads nothing. Returns the items whose
+ * dependents changed.
  */
 export async function refreshItemLinks(db: Db, item: ItemKey, o: Partial<LinkDeps> = {}): Promise<ItemKey[]> {
   const d = { ...LINK_DEPS, ...o };
   const it = (await loadItems(db, [item], "text")).get(keyOf(item));
   if (!it || it.kind !== "pr" || it.state !== "OPEN" || !it.head_oid) return [];
-  if (!(await loadItemRows(db, [item])).get(keyOf(item))?.goal) return [];
+  const row = (await loadItemRows(db, [item])).get(keyOf(item));
+  if (!row?.goal) return [];
   const head = it.head_oid;
+  const body = it.body ?? "";
+  const bodyHash = createHash("sha256").update(body).digest("hex").slice(0, 32);
   const [stored, deps, had] = await db.together(() => Promise.all([loadPrDeps(db, [item]), loadRepoDeps(db, { repos: [item.repo] }), loadLinks(db, [item])]));
   const at = d.now();
   let read = stored.get(keyOf(item));
   const own = await slugsOf([item.repo]);
-  const reads = readsDeps(item.repo, deps.length > 0, own);
-  if (reads && depsReadDue(read, head, Date.parse(at))) {
+  // A PR on its way to a merge that changes a manifest may add its repo's first pin on a tracked repo.
+  const changes = !deps.length && row.goal === "merge" && touchesManifests(((await loadFiles(db, [item])).get(keyOf(item)) ?? []).map((f) => f.path));
+  const reads = readsDeps(item.repo, deps.length > 0, own, changes);
+  const due = reads && depsReadDue(read, head, Date.parse(at));
+  const last = read?.linked;
+  if (!due && last?.head === head && last.body === bodyHash && Date.parse(at) - Date.parse(last.at) < LINKS_FRESH_MS) return [];
+  if (due) {
     const files = await d.files(own.get(item.repo)!, head).catch(() => null);
     if (files) {
       const r: DepRead = readDeps(files);
       await savePrDeps(db, item, { head, ecosystems: r.ecosystems, pins: r.pins, readAt: at });
-      read = { head, ecosystems: r.ecosystems, pins: r.pins, note: null, readAt: at, fail: null };
+      read = { head, ecosystems: r.ecosystems, pins: r.pins, note: null, readAt: at, fail: null, linked: last ?? null };
     } else {
       await failPrDeps(db, item, head, "GitHub did not return the dependency manifests", at);
     }
   }
-  const body = it.body ?? "";
   const current = read?.head === head ? read.pins : [];
   // Most PRs pin nothing and name nothing: the tracked repos are read only for one that does.
   const tracked = current.length || NEEDS.test(body) ? [...(await loadTrackedRepos(db)).keys()] : [];
@@ -150,9 +161,12 @@ export async function refreshItemLinks(db: Db, item: ItemKey, o: Partial<LinkDep
   const slugs = current.length ? await slugsOf(tracked) : new Map<string, string>();
   const byUpstream = trackedPins(current, tracked, (n) => slugs.get(n) ?? null);
   const mains = byUpstream.size ? await loadLatestMainHeads(db, [...byUpstream.keys()]) : new Map();
-  const pinned = await pinnedPrs(db, item.repo, byUpstream, kept, (r) => mains.get(r)?.head_sha ?? null);
-  // Only PRs: an issue or an unknown item it names is not something a merge can wait on. A text link a person dropped stays out.
-  const ignored = new Set((had.ignored.get(keyOf(item)) ?? []).map(keyOf));
+  // A person's ignore keeps a text link out for good, and a pin while the head is the one they said it at.
+  const ignores = had.ignored.get(keyOf(item)) ?? [];
+  const ignored = new Set(ignores.map((x) => keyOf(x.on)));
+  const pinIgnored = new Set(ignores.filter((x) => x.head === head).map((x) => keyOf(x.on)));
+  const pinned = (await pinnedPrs(db, item.repo, byUpstream, kept, (r) => mains.get(r)?.head_sha ?? null)).filter((p) => !pinIgnored.has(keyOf(p.on)));
+  // Only PRs: an issue or an unknown item it names is not something a merge can wait on.
   const named = bodyRefs(body, item.repo, tracked).filter((k) => !ignored.has(keyOf(k)));
   const kinds = named.length ? await loadItems(db, named, "ref") : new Map<string, { kind: string }>();
   const links: { on: ItemKey; source: LinkSource; head: string | null; pin: string | null }[] = [
@@ -161,7 +175,9 @@ export async function refreshItemLinks(db: Db, item: ItemKey, o: Partial<LinkDep
   ];
   // A manifest link of an older head stays until this head is read: the pins it found may still hold.
   const sources: LinkSource[] = read?.head === head || !reads ? ["manifest", "body"] : ["body"];
-  return await replaceLinks(db, item, sources, links.filter((l) => sources.includes(l.source)), at);
+  const changed = await replaceLinks(db, item, sources, links.filter((l) => sources.includes(l.source)), at);
+  await markLinked(db, item, head, bodyHash, at);
+  return changed;
 }
 
 /** Records the relation of a person's autorepin task when it is inserted: the PR waits on the pull request it follows. */
@@ -173,9 +189,13 @@ export async function linkAutorepin(db: Db, task: Task, at: string): Promise<voi
   if (on) await addCommandLink(db, task.item, on, task.id, at);
 }
 
-/** A person's `ignore <pull request>`: the item drops its text link to that PR of a tracked repo and keeps it out. */
+/**
+ * A person's `ignore <pull request>`: the item drops its links to that PR of a tracked repo and keeps them out, the text link
+ * for good and a pin while the head stays the current one.
+ */
 export async function ignoreTextLink(db: Db, item: ItemKey, target: string, at: string): Promise<void> {
   const ref = parsePrRef(target);
   const on = ref ? trackedDep([...(await loadTrackedRepos(db)).keys()], ref) : null;
-  if (on) await ignoreLink(db, item, on, at);
+  const head = (await loadItems(db, [item], "pr")).get(keyOf(item))?.head_oid ?? null;
+  if (on) await ignoreLink(db, item, on, head, at);
 }

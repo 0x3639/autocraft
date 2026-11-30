@@ -41,7 +41,11 @@ export async function saveRepoDeps(db: Db, rows: { repo: string; sha: string; de
  * A PR's manifest reads: `head` the head last read (null: none read yet) with its `ecosystems` and `pins`; `fail` the head
  * whose read failed most recently, how often in a row, since when and when last (null: the last read went through).
  */
-export type PrDeps = { head: string | null; ecosystems: string[]; pins: DepPin[]; note: string | null; readAt: string | null; fail: PrDepsFail | null };
+export type PrDeps = {
+  head: string | null; ecosystems: string[]; pins: DepPin[]; note: string | null; readAt: string | null; fail: PrDepsFail | null;
+  /** The head and text hash the links were last brought up to date at, and when (markLinked). */
+  linked: { head: string; body: string; at: string } | null;
+};
 export type PrDepsFail = { head: string; count: number; since: string; at: string };
 
 /** The stored PR head reads, by `<repo>#<n>`. 1 statement. */
@@ -52,7 +56,8 @@ export async function loadPrDeps(db: Db, keys: readonly Key[]): Promise<Map<stri
   const rows = await q.all(q.k.selectFrom("pr_deps as d").selectAll().where(kx.refIn(db, "d", keys.map((k) => [k.repo, k.number] as const))), { label: "deps.loadPrDeps" });
   for (const r of rows) {
     const fail = r.fail_head && r.failed_since && r.failed_at ? { head: r.fail_head, count: Number(r.fails), since: r.failed_since, at: r.failed_at } : null;
-    out.set(refOf(r.repo, r.number), { head: r.head, ecosystems: parse<string[]>(r.ecosystems, []), pins: parse<DepPin[]>(r.pins, []), note: r.note, readAt: r.read_at, fail });
+    const linked = r.linked_head && r.linked_body !== null && r.linked_at ? { head: r.linked_head, body: r.linked_body, at: r.linked_at } : null;
+    out.set(refOf(r.repo, r.number), { head: r.head, ecosystems: parse<string[]>(r.ecosystems, []), pins: parse<DepPin[]>(r.pins, []), note: r.note, readAt: r.read_at, fail, linked });
   }
   return out;
 }
@@ -63,6 +68,17 @@ export async function savePrDeps(db: Db, item: Key, d: { head: string; ecosystem
   const row = { repo: item.repo, number: item.number, head: d.head, ecosystems: JSON.stringify(d.ecosystems), pins: JSON.stringify(d.pins), note: null, read_at: d.readAt, fail_head: null, fails: 0, failed_since: null, failed_at: null };
   await db.write(() => q.run(q.k.insertInto("main.pr_deps").values(row)
     .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "ecosystems", "pins", "note", "read_at", "fail_head", "fails", "failed_since", "failed_at"])))));
+}
+
+/**
+ * Records that the item's links were brought up to date at `head` with a text whose hash is `body` (refreshItemLinks skips a
+ * refresh that would read the same). 1 statement.
+ */
+export async function markLinked(db: Db, item: Key, head: string, body: string, at: string): Promise<void> {
+  const q = queryDb(db);
+  const row = { repo: item.repo, number: item.number, head: null, ecosystems: "[]", pins: "[]", note: null, read_at: null, linked_head: head, linked_body: body, linked_at: at };
+  await db.write(() => q.run(q.k.insertInto("main.pr_deps").values(row)
+    .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["linked_head", "linked_body", "linked_at"])))));
 }
 
 /** Records a failed read of `head` (`note`: why); the last good read stays. Returns the failure as stored. 1 transaction. */
@@ -79,8 +95,10 @@ export async function failPrDeps(db: Db, item: Key, head: string, note: string, 
 }
 
 export type LinkSource = "manifest" | "body" | "command";
-/** `ignored`: a person said the item goes on without a text link to `on` (ignoreLink); never a relation. */
+/** `ignored`: a person said the item goes on without its link to `on` (ignoreLink); never a relation. */
 type StoredSource = LinkSource | "ignored";
+/** A person's `ignore`: the item never waits on `on` for its text, and not for a pin at `head` (the head it was said at). */
+export type Ignored = { on: Key; head: string | null };
 
 /**
  * One relation: `item` waits on `on`. `head`/`pin`: the PR head a manifest link was read at and the commit or branch that
@@ -92,8 +110,8 @@ export type ItemLink = { item: Key; on: Key; source: LinkSource; head: string | 
  * The links from and to `keys`, by `<repo>#<n>`: what each waits on (`from`), what waits on it (`to`), and the text links a
  * person dropped from it (`ignored`). 1 statement.
  */
-export async function loadLinks(db: Db, keys: readonly Key[]): Promise<{ from: Map<string, ItemLink[]>; to: Map<string, ItemLink[]>; ignored: Map<string, Key[]> }> {
-  const from = new Map<string, ItemLink[]>(), to = new Map<string, ItemLink[]>(), ignored = new Map<string, Key[]>();
+export async function loadLinks(db: Db, keys: readonly Key[]): Promise<{ from: Map<string, ItemLink[]>; to: Map<string, ItemLink[]>; ignored: Map<string, Ignored[]> }> {
+  const from = new Map<string, ItemLink[]>(), to = new Map<string, ItemLink[]>(), ignored = new Map<string, Ignored[]>();
   if (!keys.length) return { from, to, ignored };
   const q = queryDb(db);
   const pairs = keys.map((k) => [k.repo, k.number] as const);
@@ -105,7 +123,7 @@ export async function loadLinks(db: Db, keys: readonly Key[]): Promise<{ from: M
   for (const r of rows) {
     if ((r.source as StoredSource) === "ignored") {
       const a = refOf(r.repo, Number(r.number));
-      if (want.has(a)) (ignored.get(a) ?? ignored.set(a, []).get(a)!).push({ repo: r.on_repo, number: Number(r.on_number) });
+      if (want.has(a)) (ignored.get(a) ?? ignored.set(a, []).get(a)!).push({ on: { repo: r.on_repo, number: Number(r.on_number) }, head: r.head });
       continue;
     }
     const link: ItemLink = {
@@ -231,14 +249,17 @@ export async function loadPinnedTargets(db: Db): Promise<{ repo: string; number:
   return out.sort((x, y) => x.repo.localeCompare(y.repo) || x.number - y.number);
 }
 
-/** Drops an item's text link to `on` and keeps it out at later reads (a person's `ignore`, recorded as source `ignored`). 1 transaction. */
-export async function ignoreLink(db: Db, item: Key, on: Key, at: string): Promise<void> {
+/**
+ * Drops an item's text and manifest links to `on` and keeps them out at later reads (a person's `ignore`, recorded as source
+ * `ignored` with the head it was said at): the text link for good, a pin while the head is `head`. 1 transaction.
+ */
+export async function ignoreLink(db: Db, item: Key, on: Key, head: string | null, at: string): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => {
     await q.run(q.k.deleteFrom("main.item_links").where("repo", "=", item.repo).where("number", "=", item.number)
-      .where("on_repo", "=", on.repo).where("on_number", "=", on.number).where("source", "=", "body"));
-    await q.run(q.k.insertInto("main.item_links").values({ repo: item.repo, number: item.number, on_repo: on.repo, on_number: on.number, source: "ignored", head: null, pin: null, task_id: null, at })
-      .onConflict((oc) => oc.columns(["repo", "number", "on_repo", "on_number", "source"]).doUpdateSet(kx.excluded(["at"]))));
+      .where("on_repo", "=", on.repo).where("on_number", "=", on.number).where(kx.inList(db, "source", ["body", "manifest"])));
+    await q.run(q.k.insertInto("main.item_links").values({ repo: item.repo, number: item.number, on_repo: on.repo, on_number: on.number, source: "ignored", head, pin: null, task_id: null, at })
+      .onConflict((oc) => oc.columns(["repo", "number", "on_repo", "on_number", "source"]).doUpdateSet(kx.excluded(["head", "at"]))));
   });
 }
 

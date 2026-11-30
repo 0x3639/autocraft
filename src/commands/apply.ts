@@ -1,7 +1,8 @@
 // Commands to intent (design 7.1): a command sets intent on the item row, queues a task, or both. An answer is the same
 // commands, applied against the open question: a yes runs its recommendation (design 6.3). Pure; the reducer writes the result.
 import { t } from "../i18n/index.ts";
-import { AUTO_RULE, itemId, WEIGHT_MAX, WEIGHT_MIN, type By, type Goal, type ItemRow, type LiveTasks, type Part, type Question } from "../item/contract.ts";
+import { parsePrRef } from "../task/kinds/repin-manifest.ts";
+import { AUTO_RULE, itemId, WEIGHT_MAX, WEIGHT_MIN, type By, type Goal, type ItemKey, type ItemRow, type LiveTasks, type Part, type Question } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { pushesOf, type TaskSpec } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
@@ -80,8 +81,11 @@ function partNamed(row: ItemRow, part: number | string): Part[] {
   return partsMatching(row.parts, part, ["planned", "listed"]);
 }
 
-/** Whether the commands may be applied to this item at all (a merge on an issue, implement on a PR). Pure. */
-export function applicable(row: ItemRow, commands: Command[]): { ok: true } | { ok: false; line: string } {
+/**
+ * Whether the commands may be applied to this item at all (a merge on an issue, implement on a PR, ignore on a pull request the
+ * item does not wait on). `linked`: the items the item waits on (LinkFacts.waitsOn). Pure.
+ */
+export function applicable(row: ItemRow, commands: Command[], linked: readonly ItemKey[] = []): { ok: true } | { ok: false; line: string } {
   const no = (line: string): { ok: false; line: string } => ({ ok: false, line });
   const ref = refText(row);
   if (row.state === "merged" || row.state === "closed") {
@@ -100,9 +104,14 @@ export function applicable(row: ItemRow, commands: Command[]): { ok: true } | { 
       case "autorepin":
         if (row.kind === "issue") return no(t("{ref} is an issue; autorepin is for pull requests.", { ref }));
         break;
-      case "ignore":
+      case "ignore": {
         if (row.kind === "issue") return no(t("{ref} is an issue; ignore is for pull requests.", { ref }));
+        const target = parsePrRef(c.target);
+        if (!target || !linked.some((k) => k.repo.toLowerCase() === target.name.toLowerCase() && k.number === target.number)) {
+          return no(t("{ref} does not wait on {target}: ignore names a pull request of a tracked repository that it waits on.", { ref, target: c.target }));
+        }
         break;
+      }
       case "fix":
         for (const n of c.parts ?? []) if (!row.parts.some((p) => p.n === n)) return no(t("{ref} has no part {n}.", { ref, n }));
         break;

@@ -2,6 +2,7 @@
 // and the facts (src/item/facts.ts). Pure.
 import type { PrDeps } from "../data/deps/index.ts";
 import { ensureOwner } from "../owners.ts";
+import { DEP_FILES } from "./reader.ts";
 
 /** The `owner/name` of each repo whose owner is known (read again on a miss, as ensureOwner does), by name. */
 export async function slugsOf(names: Iterable<string>): Promise<Map<string, string>> {
@@ -13,8 +14,19 @@ export async function slugsOf(names: Iterable<string>): Promise<Map<string, stri
   return out;
 }
 
-/** Whether a PR's head manifests are read: its repo's default branch depends on a tracked repo, and its owner is known. */
-export const readsDeps = (repo: string, dependsOnTracked: boolean, slugs: ReadonlyMap<string, string>): boolean => dependsOnTracked && slugs.has(repo);
+/**
+ * Whether a PR's head manifests are read: its repo's owner is known, and its default branch depends on a tracked repo or the PR
+ * (on its way to a merge) changes a dependency manifest, which may add the repo's first such dependency (touchesManifests).
+ */
+export const readsDeps = (repo: string, dependsOnTracked: boolean, slugs: ReadonlyMap<string, string>, changesManifests = false): boolean =>
+  (dependsOnTracked || changesManifests) && slugs.has(repo);
+
+const MANIFEST_NAMES = new Set(DEP_FILES.map((p) => p.split("/").pop()!));
+/** Whether a PR's changed files include a dependency manifest (a Cargo.toml or Cargo.lock anywhere in the tree). */
+export const touchesManifests = (paths: readonly string[]): boolean => paths.some((p) => MANIFEST_NAMES.has(p.split("/").pop()!));
+
+/** How long a refresh of an unchanged head and text stays good: then the links are read again (an upstream PR may have opened). */
+export const LINKS_FRESH_MS = 15 * 60_000;
 
 /** Failed reads of one head after which the PR stops waiting for them: CI built the pins it holds. */
 export const DEPS_GIVE_UP_FAILS = 3;

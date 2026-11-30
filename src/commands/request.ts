@@ -436,7 +436,7 @@ async function applyReading(db: Db, req: Request, s: RequestStore, targets: Targ
       const own = await s.ownRunner(db, login, key.repo, form, quiet.has(itemId(key)));
       if (!own.ready && !(form === "read-only" && own.why === "busy")) { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(form, own.why) }); continue; }
     }
-    const ok = applicable(row, reading.commands);
+    const ok = applicable(row, reading.commands, (facts.links?.waitsOn ?? []).map((l) => l.item));
     if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const question = facts.question?.state === "open" ? facts.question : null;
     const head = facts.kind === "pr" ? facts.github.head : null;

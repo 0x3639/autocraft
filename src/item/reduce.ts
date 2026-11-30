@@ -88,7 +88,7 @@ export type ReduceDeps = {
   /** An open PR's failed head logs and unseen workflow diffs from GitHub and git into the loader's caches, before the transaction. */
   prefetchReads: typeof prefetchReads;
   /** An open PR's found links (its head's dependency manifests, its text), before the transaction (src/deps/links.ts). */
-  prefetchLinks: (db: Db, item: ItemKey) => Promise<unknown>;
+  prefetchLinks: (db: Db, item: ItemKey) => Promise<ItemKey[]>;
   /** A person's `ignore`: the item drops its text link to the PR `target` names (src/deps/links.ts). */
   ignoreLink: (db: Db, item: ItemKey, target: string, at: string) => Promise<void>;
 };
@@ -698,7 +698,11 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
   if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible" });
   // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
   const headRead = await d.prefetchReads(db, item);
-  if (!db.inTransaction()) await d.prefetchLinks(db, item).catch(() => undefined);
+  if (!db.inTransaction()) {
+    // The items it started or stopped linking to hear it: a needed-by question may be due or gone on each.
+    const others = await d.prefetchLinks(db, item).catch(() => [] as ItemKey[]);
+    if (others.length) await db.write(() => d.emit(db, ...others.map((on): ItemEvent => ({ item: on, at, key: `dependents:${itemId(item)}:${at}`, kind: "dependents-changed", from: item }))));
+  }
   const missed: FreshWant[] = [];
   const later = new Map<string, () => Promise<unknown>>();
   const factsDeps = {
