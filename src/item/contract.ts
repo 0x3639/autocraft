@@ -150,7 +150,8 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  */
 export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
-export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line" }>;
+/** `hidden`: the item is in a repo the waiting item's viewers may not see; it is shown without its name. */
+export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
 /** `until` only for a limit, and always there (design I7): a switch, breaker or surge pause carries no time. */
 export type PausedWait =
@@ -235,8 +236,11 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /** `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a workflow file). */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
-/** `upstream-closed`: a PR waits on another PR (LinkFacts.waitsOn) that was closed without a merge. `needed-by`: items with a goal wait on this PR, which nobody started. */
-export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "ci-silent" | "upstream-closed" | "needed-by";
+/**
+ * `upstream-closed`: a PR waits on another PR (LinkFacts.waitsOn) that was closed without a merge. `needed-by`: items with a goal
+ * wait on this PR, which nobody started. `dependency-cycle`: the PR waits on an item that, along a chain of waits, waits on it.
+ */
+export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "ci-silent" | "upstream-closed" | "needed-by" | "dependency-cycle";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
@@ -607,14 +611,19 @@ type FactsBase = {
 
 /**
  * What an item waits on and what waits on it. `waitsOn`: the relations found without a command (a PR head that pins a commit
- * or branch of another tracked repo's open PR, or a text that says it depends on one), each with the other item's state as
- * the mirror has it (`unknown`: the mirror does not have it). A person's autorepin is held by its own task (`repins`).
- * `repinRan`: an automatic autorepin of that PR ended at the current head. `neededBy`: the items with a goal that wait on this
- * one (their wait is `item`, `upstream-pr`). `depsUnread`: the PR head's manifests are not read yet in a repo whose default
- * branch depends on a tracked repo, so a pin on an open PR may still be unknown.
+ * or branch of another tracked repo's PR, or a text that says it depends on one), each with the other item's state as the
+ * mirror has it (`unknown`: the mirror does not have it). A person's autorepin is held by its own task (`repins`).
+ * `atHead`: a manifest link was read at the item's current head (a text link always is). `repinRan`: an automatic autorepin
+ * of that PR ended on this item. `neededBy`: the items with a goal that wait on an item and have a link to this one.
+ * `depsUnread`: the PR head's manifests are not read yet (src/deps/policy.ts readsDeps), so a pin on an open PR may still be
+ * unknown; `depsGaveUp`: their reads failed past the bound (depsReadState), and the PR goes on without them. `cycle`: the chain
+ * of waits from this item that comes back to it (findWaitCycle). `hidden`: the other repos named here whose items this item's
+ * viewers may not see (not public, and not its own repo).
  */
-export type LinkFacts = { waitsOn: WaitLink[]; neededBy: ItemKey[]; depsUnread: boolean };
-export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; repinRan: boolean };
+export type LinkFacts = {
+  waitsOn: WaitLink[]; neededBy: ItemKey[]; depsUnread: boolean; depsGaveUp?: { head: string; fails: number }; cycle?: ItemKey[]; hidden?: string[];
+};
+export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; atHead: boolean; repinRan: boolean };
 
 /**
  * The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). `on: "github"`:

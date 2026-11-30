@@ -3,7 +3,7 @@
 import {
   AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, redMainCloseKey, refs, runsAs, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
-  type PausedWait, type PrFacts, type Question, type Tries, type Wait, type WaitKind,
+  type PausedWait, type PrFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
   HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
@@ -58,8 +58,9 @@ function common(f: Facts): Next | null {
     // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
     const chat = queuedChat(f);
     if (chat) return liveTask(f, chat, false);
-    // Items a person started wait on this PR, which nobody started: its own maintainers are asked, not the dependants'.
-    const needed = f.kind === "pr" ? f.links?.neededBy ?? [] : [];
+    // Items a person started wait on this PR, which nobody started: its own maintainers are asked, not the dependants'. A
+    // draft is its author's to finish first.
+    const needed = f.kind === "pr" && !f.github.draft ? f.links?.neededBy ?? [] : [];
     if (f.kind === "pr" && needed.length) return { type: "ask", ask: neededByAsk(f, needed), why: `${needed.map(itemId).join(", ")} wait on it; nobody started it` };
     return { type: "done", state: "idle", why: "No goal" };
   }
@@ -139,9 +140,6 @@ export function nextPr(f: PrFacts): Next {
     const ref = refs.login(gh.author);
     return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "ready" } }, [], "Draft: waits until marked ready");
   }
-  // A PR that needs another item first (a pin on an open PR of a tracked repo, or its text): it waits, then is repinned.
-  const linked = linkNext(f);
-  if (linked) return linked;
   // A PR AutoCraft cannot merge gets no model call: goal merge asks for the base before any review (a delta review of later
   // commits too) or fix.
   if (goal === "merge" && gh.base !== gh.defaultBranch) {
@@ -171,6 +169,10 @@ export function nextPr(f: PrFacts): Next {
   if (planned.length) return start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
+  // A PR that needs another item first (a pin on a PR of a tracked repo, or its text) is reviewed and fixed like any other, then
+  // waits here before the merge steps, and is repinned once that PR merged.
+  const linked = linkNext(f);
+  if (linked) return linked;
   // 13. A failed clean merge at this head means git cannot merge cleanly. A branch that cannot take the merge from AutoCraft at
   // all (a fork whose merge brings in workflow changes, or one GitHub refused the push on for good) has the conflict resolved on
   // AutoCraft's side, and a merge batch merges the head with the resolved tree (`forkResolved`); only when that fails is the
@@ -225,6 +227,7 @@ export function nextPr(f: PrFacts): Next {
   const paused = f.paused.merge;
   if (paused) return wait(pausedWait(f, paused), [], `Merging is paused by ${paused.ref}`);
   // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
+  // Past the bound of failed reads it goes on: CI built the pins the head holds (depsGaveUp, noted in the history).
   if (f.links?.depsUnread) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");
   // 19. A merge refused because the PR is behind a default branch that must be up to date, or because its CI ran on an older
   // default branch, goes to the next batch at once: the live read outran the mirror's default-branch head the freshness rule reads.
@@ -529,35 +532,56 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until a push changes what the head waits on, or the item it waited on is reopened.
         case "upstream-closed": return (f.links?.waitsOn ?? []).some((l) => l.state === "closed" && itemId(l.item) === c.detail);
         // Until someone starts the PR, or nothing waits on it any more.
-        case "needed-by": return !f.row.goal && (f.links?.neededBy.length ?? 0) > 0;
+        case "needed-by": return !f.row.goal && !f.github.draft && (f.links?.neededBy.length ?? 0) > 0;
+        // Until a link of the chain is gone (a push, an ignore, an item of it merged or closed).
+        case "dependency-cycle": return !!f.links?.cycle;
       }
   }
 }
 
+/** How a question or wait on `f` names another item: by name, unless its repo is hidden from `f`'s viewers (LinkFacts.hidden). */
+function otherName(f: Facts, k: ItemKey): string {
+  return f.links?.hidden?.includes(k.repo) ? "a private repository's PR" : itemId(k);
+}
+
 /**
- * The relations a PR waits on (LinkFacts.waitsOn), first match: an item closed without a merge asks the PR's maintainers (only
- * a person can say what replaces it); an open one is waited on until it merges or closes; a merged PR the head pins a commit or
- * branch of is repinned to its merge commit by an autorepin, once per head (design 7.1), after which the normal flow goes on.
- * An item the mirror does not have holds nothing. Null when nothing applies.
+ * The relations a PR on its way to a merge waits on (LinkFacts.waitsOn), first match: an item closed without a merge asks the
+ * PR's maintainers (only a person can say what replaces it); a chain of waits that comes back to the PR asks them which link
+ * to drop (every PR of the chain is asked, so the maintainers of any of them can break it); an open item is waited on until it
+ * merges or closes; a merged PR the current head pins a commit or branch of is repinned to its merge commit by an autorepin
+ * (design 7.1), once per upstream: after it, the head no longer pins that PR (the link goes at the next read), or the pin
+ * stays as it is and the normal flow goes on. An item the mirror does not have holds nothing. Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
   const links = f.links?.waitsOn ?? [];
   const closed = links.find((l) => l.state === "closed");
   if (closed) {
-    const ref = itemId(closed.item);
+    const ref = otherName(f, closed.item);
     const text = closed.source === "manifest"
       ? `This PR pins ${ref}, which was closed without merging. Repin it to a merged commit, or say how to go on.`
       : `This PR says it depends on ${ref}, which was closed without merging. Say how to go on.`;
-    const ask = cannotAsk(f, "upstream-closed", text, [{ word: "ask-author" }], ref);
-    return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Hold", commands: [{ word: "hold" }] }, { label: "Close", commands: [{ word: "close" }] }] }, why: `${ref} was closed without merging` };
+    const ask = cannotAsk(f, "upstream-closed", text, [{ word: "ask-author" }], itemId(closed.item));
+    const goOn: QuestionOption[] = closed.source === "body" ? [{ label: "Go on without it", commands: [{ word: "ignore", target: itemId(closed.item) }] }] : [];
+    return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, ...goOn, { label: "Hold", commands: [{ word: "hold" }] }, { label: "Close", commands: [{ word: "close" }] }] }, why: `${itemId(closed.item)} was closed without merging` };
   }
-  const open = links.find((l) => l.state === "open");
-  if (open) {
-    const ref = itemId(open.item);
-    const how = open.source === "manifest" ? `the head pins ${open.pin && /^[0-9a-f]{40}$/.test(open.pin) ? short(open.pin) : open.pin ?? "it"}` : "its text depends on it";
-    return wait({ kind: "item", ref, since: since(f, "item", ref), detail: { item: open.item, why: "upstream-pr" } }, [], `${ref} is open: ${how}`);
+  const open = links.filter((l) => l.state === "open");
+  const cycle = f.links?.cycle;
+  if (open.length && cycle) {
+    const chain = [...cycle, f.item].map((k) => (itemId(k) === itemId(f.item) ? "this PR" : otherName(f, k))).join(" → ");
+    const text = `This PR and the PRs it depends on wait on each other: ${chain}. Drop one of these dependencies (repin, or edit the text), or say how to go on.`;
+    const drop = open.filter((l) => l.source === "body" && cycle.some((k) => itemId(k) === itemId(l.item)));
+    const goOn: QuestionOption[] = drop.map((l) => ({ label: `Go on without ${otherName(f, l.item)}`, commands: [{ word: "ignore", target: itemId(l.item) }] }));
+    const ask = cannotAsk(f, "dependency-cycle", text, [{ word: "ask-author" }], cycle.map(itemId).join(" "));
+    return { type: "ask", ask: { ...ask, options: [...goOn, { label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Hold", commands: [{ word: "hold" }] }] }, why: `A cycle of waits: ${cycle.map(itemId).join(" → ")}` };
   }
-  const repin = links.find((l) => l.state === "merged" && l.source === "manifest" && !l.repinRan);
+  const first = open[0];
+  if (first) {
+    const ref = itemId(first.item);
+    const how = first.source === "manifest" ? `the head pins ${first.pin && /^[0-9a-f]{40}$/.test(first.pin) ? short(first.pin) : first.pin ?? "it"}` : "its text depends on it";
+    const hidden = f.links?.hidden?.includes(first.item.repo) ? { hidden: true as const } : {};
+    return wait({ kind: "item", ref, since: since(f, "item", ref), detail: { item: first.item, why: "upstream-pr", ...hidden } }, [], `${ref} is open: ${how}`);
+  }
+  const repin = links.find((l) => l.state === "merged" && l.source === "manifest" && l.atHead && !l.repinRan);
   if (repin) {
     const spec: TaskSpec = {
       item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: autoRepinText(repin.item),
@@ -570,11 +594,12 @@ function linkNext(f: PrFacts): Next | null {
 
 /** The question on a PR nobody started that items a person started wait on (LinkFacts.neededBy). */
 function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
-  const list = needed.map(itemId).join(", ");
+  const names = [...new Set(needed.map((k) => otherName(f, k)))];
+  const list = names.join(", ");
   const text = `${list} ${needed.length === 1 ? "waits" : "wait"} on this PR, and nobody has started it. Review and merge it?`;
   const reviewMerge: Command[] = [{ word: "merge", fullReview: true }];
   return {
-    ...cannotAsk(f, "needed-by", text, reviewMerge, list),
+    ...cannotAsk(f, "needed-by", text, reviewMerge, needed.map(itemId).join(", ")),
     options: [
       { label: "Review and merge", commands: reviewMerge }, { label: "Merge", commands: [{ word: "merge", fullReview: false }] },
       { label: "Review", commands: [{ word: "review" }] }, { label: "Hold", commands: [{ word: "hold" }] },

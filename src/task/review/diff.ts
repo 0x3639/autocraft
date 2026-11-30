@@ -224,11 +224,11 @@ export function codeDiff(text: string, keepTests: boolean | number = false): Cod
 }
 
 /** Runs gh with the read identity of the owner the arguments name, or of `owner` when given. */
-export async function gh(args: string[], owner?: string): Promise<{ code: number | null; out: string; err: string }> {
+export async function gh(args: string[], owner?: string, timeoutMs = 120_000): Promise<{ code: number | null; out: string; err: string }> {
   let env: Awaited<ReturnType<typeof readEnvFor>>;
   try { env = owner !== undefined ? await readEnv(owner) : await readEnvFor("gh", args); } catch (e) { return { code: -1, out: "", err: String((e as Error).message ?? e) }; }
   return new Promise((resolve) => {
-    const p = spawn("gh", args, { cwd: REPO_DIR, timeout: 120_000, ...(env ? { env } : {}) });
+    const p = spawn("gh", args, { cwd: REPO_DIR, timeout: timeoutMs, ...(env ? { env } : {}) });
     const out: Buffer[] = [];
     let err = "";
     p.stdout.on("data", (d: Buffer) => out.push(d));

@@ -245,13 +245,20 @@ export class GitMirrors {
   }
 
   /**
-   * The heads of the listed pull requests of `repo` (a build pins a commit of an open one), as `refs/pull/N/head`; refs of pull
-   * requests no longer listed are deleted. A failure is logged and leaves the branches fetched.
+   * The heads of the listed pull requests of `repo` (a build pins a commit of one), as `refs/pull/N/head`, each fetched on its
+   * own so one that fails leaves the others; refs of pull requests no longer listed are deleted. A failure is logged and keeps
+   * the ref fetched before.
    */
   async #fetchPulls(repo: string, dir: string): Promise<void> {
     const want = [...(this.#pulls().get(repo) ?? [])].sort((a, b) => a - b);
+    for (const n of want) {
+      try {
+        await this.#git(["-C", dir, "fetch", "--quiet", "origin", `+refs/pull/${n}/head:refs/pull/${n}/head`]);
+      } catch (e) {
+        this.#log("upstream-error", { host: "github.com", repo, error: `pull request ${n} head: ${(e as Error).message}` });
+      }
+    }
     try {
-      if (want.length) await this.#git(["-C", dir, "fetch", "--quiet", "origin", ...want.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`)]);
       const have = (await this.#git(["-C", dir, "for-each-ref", "--format=%(refname)", "refs/pull/"])).toString().split("\n").filter(Boolean);
       for (const ref of have) {
         const n = Number(/^refs\/pull\/(\d+)\/head$/.exec(ref)?.[1]);

@@ -5,7 +5,7 @@
 import { tk } from "../i18n/index.ts";
 import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "./parsed.ts";
 
-export type CommandWord = "review" | "fix-up" | "implement" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin";
+export type CommandWord = "review" | "fix-up" | "implement" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore";
 
 export type CommandDef = {
   word: CommandWord;
@@ -129,6 +129,14 @@ export const COMMANDS: readonly CommandDef[] = [
     does: tk("Once this pull request merges, the named pull request's Cargo dependencies on this repository are repinned to the merge commit, or with via, to the first commit of that branch that holds it. off drops it."),
     back: tk("Never."),
     example: "autorepin photocraft#812",
+    more: true,
+  },
+  {
+    word: "ignore", usage: "ignore <pull request>", aliases: [], entry: null,
+    short: tk("Go on without waiting for a pull request the description names."),
+    does: tk("This pull request stops waiting for the named pull request of another repository that its description says it depends on, also when the description says so again later. A pin on it in Cargo.toml still waits: repin it to go on."),
+    back: tk("As the plan said before."),
+    example: "ignore craft-libs#212",
     more: true,
   },
 ];

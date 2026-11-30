@@ -2165,16 +2165,21 @@ export interface PrCommits {
   first_seen_at: string | null;
   co_authors: string | null;
   message: string | null;
+  seen_at: string | null;
 }
 
 export interface PrDeps {
   repo: string;
   number: number;
-  head: string;
+  head: string | null;
   ecosystems: string;
   pins: string;
   note: string | null;
-  read_at: string;
+  read_at: string | null;
+  fail_head: string | null;
+  fails: Generated<number>;
+  failed_since: string | null;
+  failed_at: string | null;
 }
 
 export interface PrFiles {
@@ -3784,8 +3789,8 @@ export const COLUMNS = {
   postmerge_reviews: ["repo", "number", "merge_sha", "at", "model", "run_id", "findings", "error", "tries"],
   pr_builds: ["repo", "number", "head_sha", "base_sha", "scope", "task_id", "retried", "state", "summary", "ci_overall", "disagree", "created_at", "finished_at"],
   pr_checks: ["repo", "number", "head_oid", "state", "is_draft", "overall", "checks", "mergeable", "maintainer_can_modify", "fetched_at", "merge_state"],
-  pr_commits: ["repo", "number", "oid", "committed_at", "author", "first_seen_at", "co_authors", "message"],
-  pr_deps: ["repo", "number", "head", "ecosystems", "pins", "note", "read_at"],
+  pr_commits: ["repo", "number", "oid", "committed_at", "author", "first_seen_at", "co_authors", "message", "seen_at"],
+  pr_deps: ["repo", "number", "head", "ecosystems", "pins", "note", "read_at", "fail_head", "fails", "failed_since", "failed_at"],
   pr_files: ["repo", "number", "head", "path", "additions", "deletions", "change_type"],
   pr_head_failures: ["repo", "head_sha", "state", "keys", "reason", "read_at"],
   pr_status_comments: ["repo", "number", "comment_id", "author", "line", "steps", "final", "failures", "retry_at", "updated_at", "pinged", "ping_failures"],

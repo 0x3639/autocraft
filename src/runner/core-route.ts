@@ -3,7 +3,7 @@
 // `giveBackCheck` says when a bound call's runner can no longer take it. A person's own `do` task goes to their own runner,
 // outside its calls-at-once limit; any other task a person asked for to their runner first; then to the approver's or
 // starter's runner, then to a runner whose user opted in for the repo, the task kind and the item, never one that did not opt
-// in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
+// in. The automatic autorepin of a found link (a `do` next() starts) counts as a fix-up for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
 // a recent empty claim), offers the models the task needs and whose harness login is not about to refresh; and only while
 // its free slots, less every lease it holds and the tasks bound to it that have no lease yet, leave room.
 import type { Db } from "../db/index.ts";
@@ -101,10 +101,10 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
  * Mine: this user did) and Manual only. Any task on a red-main PR also passes the Fix red main opt-in for the repo, whatever
  * the rest says (owner, 11-28). A null row is automatic work not yet taken up. Pure.
  */
-function takesUnasked(st: UserSettings, login: string, o: { repo: string; kind: TaskKind; scope: TaskScope | null; row: ItemRow | null; redMain?: boolean }): boolean {
+function takesUnasked(st: UserSettings, login: string, o: { repo: string; kind: TaskKind; scope: TaskScope | null; row: ItemRow | null; redMain?: boolean; preset?: "autorepin" }): boolean {
   if ((o.redMain ?? !!o.row?.redMain) && st.fixRedMain && fixRedMainCovers(st, [o.repo])) return true;
   if (st.manualOnly || (st.repos.length > 0 && !st.repos.includes(o.repo))) return false;
-  const choice = taskChoiceOf(o.kind, o.scope);
+  const choice = o.kind === "do" && o.preset === "autorepin" ? taskChoiceOf("fix", null) : taskChoiceOf(o.kind, o.scope);
   if (choice === null || skipsIn(st.skipTasks).has(choice)) return false;
   if (st.taskItems === "all") return true;
   const by = [o.row?.approved?.login, o.row?.started?.login];
@@ -135,14 +135,15 @@ export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
 /**
  * The route of one model kind of an item: the approver's or starter's runner first, then the opted-in runners. Ready while one
  * of them can take the task now; opted-in runners whose slots are all taken read `busy`. `redMain`: the item is a red-main PR
- * (the row's mark when absent). A null row is automatic work not yet taken up.
+ * (the row's mark when absent). `preset`: a `do` next() starts (the automatic autorepin). A null row is automatic work not yet
+ * taken up.
  */
-export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean }): RunnerFacts {
+export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean; preset?: "autorepin" }): RunnerFacts {
   const scope = o.scope ?? null, tiers = tiersFor(o.kind, scope);
   const first = o.row ? firstLogin(o.row) : null;
   const own = first ? ownRunner(v, first, o.repo, o.kind, scope) : null;
   if (own?.ready) return own;
-  const opted = loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo: o.repo, kind: o.kind, scope, row: o.row, redMain: o.redMain }));
+  const opted = loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo: o.repo, kind: o.kind, scope, row: o.row, redMain: o.redMain, preset: o.preset }));
   const states = opted.map((l) => loginState(v, l, o.repo, tiers));
   if (states.some((x) => x.ok)) return { first, ready: true };
   if (own) return own;
@@ -178,13 +179,17 @@ function ownRoute(v: RouteView, task: Task, row: ItemRow): Route | null {
   return null;
 }
 
-/** An opted-in runner for the task: the login with the most room first, so the work spreads. Counts the claim in `v`. */
+/**
+ * An opted-in runner for the task: the login with the most room first, so the work spreads. A person's `do` runs only on their
+ * own runner; the automatic autorepin (a `do` nobody asked for) goes to runners opted in to fix-ups. Counts the claim in `v`.
+ */
 function optedInRoute(v: RouteView, task: Task, row: ItemRow): Route | null {
-  if (task.kind === "do") return null;
+  const preset = task.kind === "do" && task.requestedBy === null && task.trigger.preset === "autorepin" ? "autorepin" as const : undefined;
+  if (task.kind === "do" && !preset) return null;
   const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
   let best: { login: string; room: number } | null = null;
   for (const login of loginsOf(v.snapshot)) {
-    if (!takesUnasked(settingsOf(v.snapshot, login), login, { repo, kind: task.kind, scope: task.scope, row })) continue;
+    if (!takesUnasked(settingsOf(v.snapshot, login), login, { repo, kind: task.kind, scope: task.scope, row, preset })) continue;
     const st = loginState(v, login, repo, tiers);
     if (st.ok && (!best || st.room > best.room)) best = { login, room: st.room };
   }

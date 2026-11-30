@@ -1,6 +1,7 @@
 // The one state line (design 5.1, 8.3), for every state, wait kind and question kind, through i18n. Each names what ends it. T1.9.
 import type { ItemRow, Question, Wait } from "./contract.ts";
 import { delayedAfter, UPSTREAM_POLL_MS } from "./contract.ts";
+import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Task } from "../task/contract.ts";
 import { locale as activeLocale, setLocale, t } from "../i18n/index.ts";
@@ -39,6 +40,7 @@ export function commandText(c: Command): string {
     case "do": return `${c.form === "push" ? "do" : "ask"} ${oneLine(c.instructions, 80)}`;
     case "ask-author": return c.words ? `ask author ${oneLine(c.words, 80)}` : "ask author";
     case "weight": return `weight ${c.weight}`;
+    case "ignore": return `ignore ${c.target}`;
     case "close": return c.reason?.as === "duplicate" ? `close as duplicate of ${itemName(c.reason.of)}` : c.reason ? `close as ${c.reason.as}` : "close";
     default: return c.word;
   }
@@ -187,6 +189,7 @@ function waitText(wait: Wait): string {
         case "log": return t("Waiting for GitHub to provide the CI log; ends when it is readable.");
         case "changes-requested": return t("{reviewer} requested changes; ends when they approve or dismiss the review.", { reviewer: d.reviewer ?? t("A reviewer") });
         case "mirror": return t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives.");
+        case "deps": return t("Waiting to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads or an hour, when it goes on without them. GitHub is re-read every {minutes} minutes.", { n: DEPS_GIVE_UP_FAILS, minutes: UPSTREAM_POLL_MS / 60_000 });
         case "upstream": {
           const other = d.item ? itemName(d.item) : refTail(wait.ref);
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
@@ -205,7 +208,7 @@ function waitText(wait: Wait): string {
     }
     case "item": {
       const d = wait.detail;
-      const other = d.item ? itemName(d.item) : d.batch !== undefined ? t("batch {n}", { n: d.batch }) : refTail(wait.ref);
+      const other = d.hidden ? t("a private repository's PR") : d.item ? itemName(d.item) : d.batch !== undefined ? t("batch {n}", { n: d.batch }) : refTail(wait.ref);
       switch (d.why) {
         case "implementation-pr": return t("Waiting for the implementation PR {other}; ends when it merges or closes.", { other });
         case "car-ahead": return t("Waiting for {other}, the car ahead in the batch; ends when it merges or leaves the batch.", { other });
@@ -250,6 +253,9 @@ function cannotWhy(rule: string | null): string {
     case "base-not-default": return t("The PR's base is not the default branch");
     case "cannot-push": return t("AutoCraft cannot push to the PR's branch");
     case "ci-silent": return t("No check ran at this head");
+    case "upstream-closed": return t("A pull request it depends on was closed without merging");
+    case "needed-by": return t("Started work waits on this pull request, which nobody started");
+    case "dependency-cycle": return t("It and the pull requests it depends on wait on each other");
     default: return t("Only a person can do the next step");
   }
 }

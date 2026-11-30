@@ -145,3 +145,11 @@ test("a question from the dashboard with no Task Runner of the sender's own is r
   const g = offline(world(rowOf(), null));
   assert.equal((await send("ask why does the export drop the alpha channel?", g)).kind, "applied");
 });
+
+test("ignore names the pull request a text link to it is dropped for, and keeps the reference as its argument", async () => {
+  const a = world(rowOf(), null);
+  const r = await send("ignore craft-libs#212", a);
+  assert.equal(r.kind, "applied");
+  const e = a.events[0]!;
+  assert.ok(e.kind === "command" && e.commands.some((c) => c.word === "ignore" && c.target === "craft-libs#212"));
+});

@@ -22,6 +22,8 @@ export type Applied = {
   queuedBehind: number | null;
   /** The one-line confirmation, the same on every surface. */
   line: string;
+  /** `ignore`: the PRs (as written) whose text links the item drops. */
+  ignores?: string[];
 };
 
 export type ApplyContext = {
@@ -98,6 +100,9 @@ export function applicable(row: ItemRow, commands: Command[]): { ok: true } | { 
       case "autorepin":
         if (row.kind === "issue") return no(t("{ref} is an issue; autorepin is for pull requests.", { ref }));
         break;
+      case "ignore":
+        if (row.kind === "issue") return no(t("{ref} is an issue; ignore is for pull requests.", { ref }));
+        break;
       case "fix":
         for (const n of c.parts ?? []) if (!row.parts.some((p) => p.n === n)) return no(t("{ref} has no part {n}.", { ref, n }));
         break;
@@ -136,6 +141,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   let all = false;
   let queuedBehind: number | null = null;
   const lines: string[] = [];
+  const ignores: string[] = [];
   const who = { login: by.login };
 
   const list = expandAnswer(commands, o.question);
@@ -294,6 +300,10 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
           : reason === "not-planned" ? t("Closing as not planned, as {login}.", who) : t("Closing as completed, as {login}.", who));
         break;
       }
+      case "ignore":
+        ignores.push(c.target);
+        lines.push(t("Goes on without waiting for {target}.", { target: c.target }));
+        break;
       case "weight":
         r.weight = Math.min(WEIGHT_MAX, Math.max(WEIGHT_MIN, Math.round(c.weight)));
         lines.push(t("Weight {n}.", { n: r.weight }));
@@ -322,5 +332,6 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   return {
     row: r, tasks: kept, effects, cancel: all ? "all" : replaced, queuedBehind: all ? null : queuedBehind,
     line: lines.join(" ") || t("Nothing changed on {ref}.", { ref: refText(row) }),
+    ...(ignores.length ? { ignores } : {}),
   };
 }

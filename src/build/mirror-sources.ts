@@ -11,9 +11,12 @@
 // tracked repo whose `repos` row is private or internal is left out.
 import type { Db } from "../db/index.ts";
 import { normalizeRepo } from "../cratemirror/git.ts";
-import { loadMirrorSources, saveMirrorSources } from "../data/build/index.ts";
+import { loadMirrorSources, saveMirrorSources, type MirrorSources } from "../data/build/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
-import { loadOpenLinkTargets, saveRepoDeps } from "../data/deps/index.ts";
+import { loadPinnedTargets, saveRepoDeps } from "../data/deps/index.ts";
+import { loadItemRows } from "../data/item/index.ts";
+import { AUTO_RULE } from "../item/contract.ts";
+import { depsBackoffMs } from "../deps/policy.ts";
 import { DEP_FILES, readDeps, trackedPins } from "../deps/reader.ts";
 import { knownOwner } from "../owners.ts";
 import { envVar } from "../env.ts";
@@ -118,10 +121,11 @@ export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[
   if (!heads.length) return 0;
   const [stored, rows] = await db.together(() => Promise.all([loadMirrorSources(db, heads.map((h) => h.repo)), loadRepos(db, { names: heads.map((h) => h.repo), all: true })]));
   // A repo without a `repos` row has no owner to read its lockfile from.
-  // A head whose dependencies were never read under this code is read once more.
-  const due = heads.filter((h) => (stored.get(h.repo)?.sha !== h.sha || stored.get(h.repo)?.deps === undefined) && rows.has(h.repo));
-  const tracked = due.length ? [...(await loadTrackedRepos(db)).keys()] : [];
+  // A head whose dependencies were never read under this code is read once more, and one whose read failed after its backoff.
   const at = new Date().toISOString();
+  const retry = (s: MirrorSources | undefined): boolean => s?.deps === false && (!s.depsAt || Date.parse(at) - Date.parse(s.depsAt) >= depsBackoffMs(s.depsFails ?? 1));
+  const due = heads.filter((h) => { const s = stored.get(h.repo); return (s?.sha !== h.sha || s.deps === undefined || retry(s)) && rows.has(h.repo); });
+  const tracked = due.length ? [...(await loadTrackedRepos(db)).keys()] : [];
   for (let i = 0; i < due.length; i += LOCKS_PER_QUERY) {
     const chunk = due.slice(i, i + LOCKS_PER_QUERY);
     const answers = await perAlias(client, chunk.map((h) => lockField(rows.get(h.repo)!.owner, h.repo, h.sha)));
@@ -133,7 +137,8 @@ export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[
       const at = `${h.repo}@${h.sha.slice(0, 8)}`;
       if ("note" in got) {
         if (got.note !== was?.note) log(`crate mirror: ${at}: ${got.note}`);
-        return { repo: h.repo, sources: { sha: h.sha, repos: was?.repos ?? [], note: got.note, deps: files !== null } };
+        const fails = files !== null ? {} : { depsFails: was?.sha === h.sha && was.deps === false ? (was.depsFails ?? 1) + 1 : 1, depsAt: at };
+        return { repo: h.repo, sources: { sha: h.sha, repos: was?.repos ?? [], note: got.note, deps: files !== null, ...fails } };
       }
       const keep = got.repos.filter((r) => was?.repos.includes(r) || open.has(r));
       const added = keep.filter((r) => !was?.repos.includes(r));
@@ -169,17 +174,32 @@ export async function derivedAllowlist(db: Db, listed: Iterable<string>): Promis
   return [...out].sort();
 }
 
+/** The pull requests of one repo the derived list names at most: the newest are kept. */
+export const PULLS_PER_REPO = 50;
+
 /**
- * The open PRs items wait on (src/deps/links.ts) whose repo the mirror serves (`served`: `owner/repo`, lower case), as
- * `owner/repo/pull/N`, sorted: a PR that pins a commit of one builds only when the mirror holds its head.
+ * The PRs open items pin (src/data/deps loadPinnedTargets) whose repo the mirror serves (`served`: `owner/repo`, lower case), as
+ * `owner/repo/pull/N`, sorted: a PR that pins a commit of one builds only when the mirror holds its head, also after a squash
+ * merge. A fork's PR counts only once a person started or approved it, since the mirror would otherwise fetch any fork's code.
+ * At most PULLS_PER_REPO per repo, the newest.
  */
 export async function derivedPulls(db: Db, served: ReadonlySet<string>): Promise<string[]> {
-  const out: string[] = [];
-  for (const t of await loadOpenLinkTargets(db)) {
+  const targets = (await loadPinnedTargets(db)).flatMap((t) => {
     const slug = slugOrNull(t.repo)?.toLowerCase();
-    if (slug && served.has(slug)) out.push(`${slug}/pull/${t.number}`);
+    return slug && served.has(slug) ? [{ ...t, slug }] : [];
+  });
+  const forks = targets.filter((t) => t.headRepo !== null && t.headRepo.toLowerCase() !== t.slug);
+  const rows = forks.length ? await loadItemRows(db, forks) : new Map();
+  const byPerson = (t: { repo: string; number: number }): boolean => {
+    const r = rows.get(`${t.repo}#${t.number}`);
+    return [r?.approved?.login, r?.started?.login].some((l) => !!l && l !== AUTO_RULE);
+  };
+  const perRepo = new Map<string, number[]>();
+  for (const t of targets) {
+    if (forks.includes(t) && !byPerson(t)) continue;
+    (perRepo.get(t.slug) ?? perRepo.set(t.slug, []).get(t.slug)!).push(t.number);
   }
-  return out.sort();
+  return [...perRepo].flatMap(([slug, ns]) => ns.sort((a, b) => b - a).slice(0, PULLS_PER_REPO).map((n) => `${slug}/pull/${n}`)).sort();
 }
 
 /** The ConfigMap text of a derived list, read back by parseAllowlist and the mirror's readAllowlist; `pulls` add no repo. */

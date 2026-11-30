@@ -61,7 +61,7 @@ export async function saveActivity(db: Db, o: { reads: ActivityRead[]; attempts:
     if (r.pr) {
       prs.push(refKey(r.repo, r.number));
       for (const f of r.pr.files) files.set(`${r.repo}\0${r.number}\0${r.pr.head}\0${f.path}`, { ...base, head: r.pr.head, path: f.path, additions: f.additions, deletions: f.deletions, change_type: f.change_type });
-      for (const c of r.pr.commits) commits.set(`${r.repo}\0${r.number}\0${c.oid}`, { ...base, oid: c.oid, committed_at: c.committed_at, author: c.author, first_seen_at: r.readAt, message: c.message, co_authors: c.co_authors });
+      for (const c of r.pr.commits) commits.set(`${r.repo}\0${r.number}\0${c.oid}`, { ...base, oid: c.oid, committed_at: c.committed_at, author: c.author, first_seen_at: r.readAt, seen_at: r.readAt, message: c.message, co_authors: c.co_authors });
     }
     sync.set(refKey(r.repo, r.number), { ...base, head: r.head, updated_at: r.updatedAt, read_at: r.readAt, error: null, retry_at: null });
   }
@@ -80,7 +80,7 @@ export async function saveActivity(db: Db, o: { reads: ActivityRead[]; attempts:
     }
     for (const part of kx.batches([...commits.values()])) {
       await q.run(k.insertInto("main.pr_commits").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "oid"]).doUpdateSet((eb: any) => ({
-        committed_at: eb.ref("excluded.committed_at"), author: eb.ref("excluded.author"),
+        committed_at: eb.ref("excluded.committed_at"), author: eb.ref("excluded.author"), seen_at: eb.ref("excluded.seen_at"),
         message: eb.fn.coalesce("excluded.message", "main.pr_commits.message"), co_authors: eb.fn.coalesce("excluded.co_authors", "main.pr_commits.co_authors"),
       }))));
     }

@@ -79,3 +79,22 @@ test("derived git allowlist: new default-branch git sources of allowed owners re
   assert.ok(served.has("storytold/craft-libs"), "the hand-kept list stays");
   assert.deepEqual([...readAllowlist(staticFile, undefined, () => {}, join(dir, "absent.txt"))!].sort(), ["listed-org/base", "storytold/craft-libs"], "a missing derived file is an empty list");
 });
+
+test("the mirror holds the heads of the PRs open items pin, also once merged, and a fork's only once a person started it", async () => {
+  const { derivedPulls } = await import("../src/build/mirror-sources.ts");
+  const db = await connectDb(":memory:");
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility) VALUES ('app', 'acme', 'public'), ('lib', 'acme', 'public');
+    INSERT INTO items (repo, number, kind, state, head_repo) VALUES ('app', 1, 'pr', 'OPEN', 'acme/app'), ('app', 2, 'pr', 'CLOSED', 'acme/app'), ('app', 3, 'pr', 'OPEN', 'acme/app'),
+      ('lib', 10, 'pr', 'MERGED', 'acme/lib'), ('lib', 11, 'pr', 'OPEN', 'acme/lib'), ('lib', 12, 'pr', 'OPEN', 'someone/lib'), ('lib', 13, 'pr', 'MERGED', 'acme/lib');
+    INSERT INTO item_links (repo, number, on_repo, on_number, source, at) VALUES
+      ('app', 1, 'lib', 10, 'manifest', 't'), ('app', 2, 'lib', 11, 'manifest', 't'), ('app', 1, 'lib', 12, 'manifest', 't'), ('app', 3, 'lib', 13, 'body', 't');`);
+  const served = new Set(["acme/lib"]);
+  assert.deepEqual(await derivedPulls(db, served), ["acme/lib/pull/10"], "a merged PR an open item pins stays; a closed dependant's, an unstarted fork's and a merged text link's go");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const fork = { repo: "lib", number: 12 };
+  await ensureItemRow(db, fork, "pr", "t");
+  const r = (await loadItemRow(db, fork))!;
+  await writeItemRow(db, { ...r, state: "working", goal: "review", started: { login: "mira", at: "t", via: "github" } }, r.version);
+  assert.deepEqual(await derivedPulls(db, served), ["acme/lib/pull/10", "acme/lib/pull/12"]);
+});

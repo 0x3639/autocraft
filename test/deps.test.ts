@@ -97,29 +97,43 @@ test("a PR that pins a commit or branch of an open upstream PR, or says it depen
       ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', ''),
       ('lib', 13, 'pr', 'OPEN', '${"e".repeat(40)}', 'fix', 'acme/lib', ''),
       ('lib', 20, 'pr', 'OPEN', '${"f".repeat(40)}', 'later', 'acme/lib', '');
-    INSERT INTO pr_commits (repo, number, oid, committed_at) VALUES ('lib', 20, '${OLD}', '2026-11-29T00:00:00Z');`);
+    INSERT INTO pr_commits (repo, number, oid, committed_at, seen_at) VALUES ('lib', 20, '${OLD}', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z'),
+      ('lib', 13, '${OLD}', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z'), ('lib', 13, '${"7".repeat(40)}', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z');
+    INSERT INTO merge_batches (repo, branch, base_sha, commit_sha, state, pr_number, created_at, updated_at) VALUES ('lib', 'integration-lib-1', 'x', 'y', 'open', 21, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('lib', 21, 'pr', 'OPEN', '${OLD}', 'integration-lib-1', 'acme/lib', '');`);
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  for (const number of [5, 6]) {
+    const item = { repo: "app", number };
+    await ensureItemRow(db, item, "pr", "2026-11-30T00:00:00Z");
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "2026-11-30T00:00:00Z", via: "github" } }, r.version);
+  }
   const manifest = (rev: string) => `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\nlib-ui = { git = "https://github.com/acme/lib", branch = "fix" }\n`;
+  const lock = `[[package]]\nname = "lib-ui"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/lib?branch=fix#${"e".repeat(40)}"\n`;
   let reads = 0;
-  const files = (text: string) => async () => { reads++; return new Map([["Cargo.toml", text]]); };
+  const files = (text: string, locked = true) => async () => { reads++; return new Map([["Cargo.toml", text], ...(locked ? [["Cargo.lock", lock] as [string, string]] : [])]); };
   const now = () => "2026-11-30T10:00:00Z";
 
   const changed = await refreshItemLinks(db, { repo: "app", number: 5 }, { files: files(manifest(UP)), now });
-  assert.deepEqual(changed.map((k) => `${k.repo}#${k.number}`).sort(), ["lib#12", "lib#13"], "a rev at an open PR's head and a branch of an open PR in the repo itself");
+  assert.deepEqual(changed.map((k) => `${k.repo}#${k.number}`).sort(), ["lib#12", "lib#13"], "a rev at an open PR's head and a branch of an open PR in the repo itself at its locked head");
   await refreshItemLinks(db, { repo: "app", number: 5 }, { files: files(manifest(UP)), now });
   assert.equal(reads, 1, "a head's manifests are read once");
   assert.equal((await loadPrDeps(db, [{ repo: "app", number: 5 }])).get("app#5")?.head, "a".repeat(40));
 
   // The head moves to one that pins an older commit of another open PR: the links follow the new head.
   await db.script(`UPDATE items SET head_oid = '${"9".repeat(40)}' WHERE repo = 'app' AND number = 5`);
-  await refreshItemLinks(db, { repo: "app", number: 5 }, { files: files(`[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }\n`), now });
+  await refreshItemLinks(db, { repo: "app", number: 5 }, { files: files(`[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }\n`, false), now });
   const after = await loadLinks(db, [{ repo: "app", number: 5 }, { repo: "lib", number: 20 }, { repo: "lib", number: 12 }]);
-  assert.deepEqual(after.from.get("app#5")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}:${l.pin}`), [`lib#20:manifest:${OLD}`]);
+  assert.deepEqual(after.from.get("app#5")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}:${l.pin}`), [`lib#20:manifest:${OLD}`],
+    "the PR that holds the commit at its latest read, not one whose force-push left it behind, nor a merge-batch PR");
   assert.equal(after.to.get("lib#20")?.length, 1, "the upstream PR sees what waits on it");
   assert.equal(after.to.get("lib#12"), undefined, "a link the new head no longer has is gone");
 
   assert.deepEqual(bodyRefs("Needs acme/lib#13 and lib#14 first.\nFixes #3", "app", ["app", "lib"]).map((k) => k.number), [13, 14]);
+  await db.script(`INSERT INTO items (repo, number, kind, state) VALUES ('lib', 14, 'pr', 'OPEN')`);
   await refreshItemLinks(db, { repo: "app", number: 6 }, { files: async () => null, now });
   const body = (await loadLinks(db, [{ repo: "app", number: 6 }])).from.get("app#6")?.map((l) => `${l.on.number}:${l.source}`).sort();
   assert.deepEqual(body, ["13:body", "14:body"], "the text's references count without a manifest read");
-  assert.equal((await loadPrDeps(db, [{ repo: "app", number: 6 }])).size, 0, "a failed read stores nothing, so the next step reads again");
+  const failed = (await loadPrDeps(db, [{ repo: "app", number: 6 }])).get("app#6");
+  assert.ok(failed?.head === null && failed.fail?.count === 1, "a failed read is recorded, so the next read waits for its backoff");
 });

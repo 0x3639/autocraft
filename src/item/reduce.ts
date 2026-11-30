@@ -88,6 +88,8 @@ export type ReduceDeps = {
   prefetchReads: typeof prefetchReads;
   /** An open PR's found links (its head's dependency manifests, its text), before the transaction (src/deps/links.ts). */
   prefetchLinks: (db: Db, item: ItemKey) => Promise<unknown>;
+  /** A person's `ignore`: the item drops its text link to the PR `target` names (src/deps/links.ts). */
+  ignoreLink: (db: Db, item: ItemKey, target: string, at: string) => Promise<void>;
 };
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
@@ -114,6 +116,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive, prefetchReads,
   // Through a dynamic import: the links module reaches the GitHub reader, which this module's importers sit beside.
   prefetchLinks: async (db, item) => await (await import("../deps/links.ts")).refreshItemLinks(db, item),
+  ignoreLink: async (db, item, target, at) => await (await import("../deps/links.ts")).ignoreTextLink(db, item, target, at),
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
   stopTasks: (db, ids, at) => stopTasks(db, ids, at),
   endItemSessions: (db, item, at, why) => endItemSessions(db, item, at, why),
@@ -206,6 +209,8 @@ export type Intent = {
    * again: its ci-fix found the failure is not the PR's, or a person answered yes on that ci-fix's failed-twice question.
    */
   release: { batch: number; head: string; by: string; why: string } | null;
+  /** A person's `ignore`: the PRs (as written) whose text links the item drops. */
+  ignores?: string[];
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -401,11 +406,11 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
  * failed tries of the work already running still reach failed-twice and the failed-twice question stays open.
  */
 function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at: string, line: string, answered: boolean): Intent {
-  const changesWork = answered || applied.tasks.some((s) => s.pushes) || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0
+  const changesWork = answered || applied.tasks.some((s) => s.pushes) || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0 || !!applied.ignores?.length
     || intentOf(applied.row) !== intentOf(it.row);
   const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
-  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line };
+  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, ...(applied.ignores ? { ignores: applied.ignores } : {}) };
 }
 
 /** The row's intent a command can change, without the weight and the head the person saw. */
@@ -649,7 +654,7 @@ const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
 const WRITES = ["ensureItemRow", "writeItemRow", "insertEventLine", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
-  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseFailedBatch", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
+  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseFailedBatch", "stopTasks", "endItemSessions", "ignoreLink"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
   const refuse = () => Promise.reject(WOULD_WRITE);
@@ -750,6 +755,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
     for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); }
     for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
+    for (const target of it.ignores ?? []) { await d.ignoreLink(db, item, target, at); wrote = true; }
     if (it.release && (await d.releaseFailedBatch(db, it.release.by, { ...item, head: it.release.head }, it.release.batch, it.release.why))) {
       wrote = true;
       notes.push(`merge batch ${it.release.batch} set aside (${it.release.why}); back in the merge queue`);
@@ -890,6 +896,11 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     // 5. The history line (I9).
     const before = created ? null : original.state;
     const moved = before !== state || !sameWait(original.wait, wait);
+    // A PR that stops waiting for its head's dependency manifests without them says so (src/deps/policy.ts).
+    const gaveUp = facts.links?.depsGaveUp;
+    if (moved && gaveUp && original.wait?.kind === "github" && original.wait.detail.what === "deps") {
+      notes.push(`the dependency pins at ${gaveUp.head.slice(0, 7)} could not be read (${gaveUp.fails} tries): it goes on with the pins CI built`);
+    }
     const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null;
     const refused = it.refused;
     const lineDue = moved || (event !== null && LINE_KINDS.includes(event.kind)) || (event !== null && key !== null && changedAny) || refused !== null;
@@ -903,8 +914,11 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
     // An item that starts or stops waiting on another one tells it: a question for its dependants may be due or gone.
+    // Every open item it has a link to hears it, not only the one its wait names: each may be asked who starts it (needed-by).
     if (!sameWait(original.wait, wait)) {
-      const ons = new Map([original.wait, wait].flatMap((w) => (w?.kind === "item" && w.detail.why === "upstream-pr" && w.detail.item ? [[itemId(w.detail.item), w.detail.item] as const] : [])));
+      const named = [original.wait, wait].flatMap((w) => (w?.kind === "item" && w.detail.why === "upstream-pr" && w.detail.item ? [w.detail.item] : []));
+      const linked = named.length ? (facts.links?.waitsOn ?? []).filter((l) => l.state === "open").map((l) => l.item) : [];
+      const ons = new Map([...named, ...linked].map((k) => [itemId(k), k] as const));
       if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `dependents:${itemId(item)}:${at}`, kind: "dependents-changed", from: item })));
     }
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };

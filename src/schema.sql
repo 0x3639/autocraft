@@ -3655,28 +3655,34 @@ CREATE TABLE IF NOT EXISTS repo_deps (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS repo_deps_upstream ON repo_deps(upstream);
 
--- The manifests of an open PR's head, read when the head moves: ecosystems JSON string[], pins JSON DepPin[] (every GitHub
--- repo, tracked or not); note: why the head could not be read (pins then empty).
+-- The manifests of a PR's head, read when the head moves: head the head last read (null: none yet), ecosystems JSON string[],
+-- pins JSON DepPin[] (every GitHub repo, tracked or not). A failed read keeps the last good one and records fail_head (the
+-- head that failed), fails (failed reads of it in a row), failed_since and failed_at; note says why.
 CREATE TABLE IF NOT EXISTS pr_deps (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
-  head TEXT NOT NULL,
+  head TEXT,
   ecosystems TEXT NOT NULL,
   pins TEXT NOT NULL,
   note TEXT,
-  read_at TEXT NOT NULL,
+  read_at TEXT,
+  fail_head TEXT,
+  fails INTEGER NOT NULL DEFAULT 0,
+  failed_since TEXT,
+  failed_at TEXT,
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 
 -- Item-to-item relations: the item (repo, number) waits on (on_repo, on_number) until that one merges or closes.
 -- source: manifest (the PR head pins a commit or branch of the other PR; head and pin say which) | body (the PR's text says it
--- depends on the other) | command (an autorepin a person asked for; task_id is its task, the relation holds while it is live).
+-- depends on the other) | command (an autorepin a person asked for; task_id is its task, the relation holds while it is live)
+-- | ignored (a person said the item goes on without its text link to the other; no relation, it keeps the text link out).
 CREATE TABLE IF NOT EXISTS item_links (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
   on_repo TEXT NOT NULL,
   on_number INTEGER NOT NULL,
-  source TEXT NOT NULL CHECK (source IN ('manifest', 'body', 'command')),
+  source TEXT NOT NULL CHECK (source IN ('manifest', 'body', 'command', 'ignored')),
   head TEXT,
   pin TEXT,
   task_id INTEGER,

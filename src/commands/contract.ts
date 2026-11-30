@@ -30,6 +30,8 @@ export type Command =
   | { word: "weight"; weight: number }
   /** `target`: the argument as written (`<pull request> [via <branch>]`, or `off`). */
   | { word: "autorepin"; target?: string }
+  /** `target`: the pull request as written; the item goes on without its text link to it (src/deps/links.ts). */
+  | { word: "ignore"; target: string }
   | { word: "take" }
   /** Clears the goal; the item is idle (design 7.1). */
   | { word: "release" };

@@ -407,12 +407,16 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // Who last flipped the repo's switch (tracked_repos.pipeline), and when.
   ["tracked_repos", "switched_by", "TEXT"],
   ["tracked_repos", "switched_at", "TEXT"],
+  // When the sync last read the commit among the PR's commits: rows older than the PR's newest are from before a force-push.
+  ["pr_commits", "seen_at", "TEXT"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
 // Covering indexes on the hash columns let the planner compare stored hashes without reading item rows.
 // The trigger clears the hashes of an item whose hashed fields were edited without bringing its own (sync does).
 const BASE_INDEXES = [
+  // The PRs that hold a commit a dependency pin names (src/data/deps prsWithCommit).
+  "CREATE INDEX IF NOT EXISTS main.pr_commits_oid ON pr_commits(repo, oid)",
   // The refused runs newest first (the Agents page's Refused filter), and the later leases of a refused run's call.
   "CREATE INDEX IF NOT EXISTS main.agent_runs_refused ON agent_runs(id) WHERE refusal IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.agent_runs_call ON agent_runs(call_id, id) WHERE call_id IS NOT NULL",

@@ -170,6 +170,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
         out.push(c);
         break;
       }
+      case "ignore": if (x.args) out.push({ word: "ignore", target: x.args }); break;
       case "backlog": case "hold": case "resume": case "take": case "release": out.push({ word: x.word }); break;
     }
   }

@@ -629,7 +629,7 @@ const POSITION = /^(?:the\s+)?(?:last|final|latter|former|other|previous|next|re
  * Command words a typo of reads as: five letters or more, and never close, which acts on GitHub. Only a wrong letter or two letters
  * swapped count, so inflections and other words a letter longer or shorter don't.
  */
-const TYPO_WORDS: readonly string[] = [...COMMANDS.filter((c) => c.word.length >= 5 && c.word !== "autorepin" && c.word !== "close").map((c) => c.word), "fixup"];
+const TYPO_WORDS: readonly string[] = [...COMMANDS.filter((c) => c.word.length >= 5 && c.word !== "autorepin" && c.word !== "ignore" && c.word !== "close").map((c) => c.word), "fixup"];
 /** Real words a letter away from a command word. */
 const NOT_TYPOS = new Set(["verge", "serge", "emerge", "merged", "merger", "merges", "preview", "reviews", "closed", "clone", "close's", "closet", "cloze", "chose", "lose", "resumé"]);
 
@@ -693,6 +693,8 @@ function readWords(src: string, marks: readonly { tok: string }[] = [], code: re
       push({ word: "ask-author", ...(words ? { args: words } : {}) });
       return;
     }
+    const ignore = /^ignore\s+(\S+)$/i.exec(seg);
+    if (ignore && parsePrRef(ignore[1]!)) { push({ word: "ignore", args: ignore[1]! }); return; }
     if (!/^auto[-\s]?repin(?:\s|$)/i.test(seg)) {
       const bare = stripFiller(seg);
       yes ||= saysYes(seg);
@@ -758,7 +760,7 @@ function readWords(src: string, marks: readonly { tok: string }[] = [], code: re
     const c = commandOf(text) ?? commandOf(typoOf(text) ?? "");
     // `fix` with no part is the fix-up: it fixes every finding nobody dropped, which is what "fix them all" asks for too.
     if (c?.word === "fix") push({ word: "fix-up" });
-    else if (c && c.word !== "drop" && c.word !== "autorepin") push({ word: c.word });
+    else if (c && c.word !== "drop" && c.word !== "autorepin" && c.word !== "ignore") push({ word: c.word });
     else unknown.push(seg);
   };
   for (const raw of s.split(/\s*[,;\n]\s*|[.!]+\s+|\s+(?:and\s+then|then|and|&)\s+/i)) readSeg(raw);
@@ -819,7 +821,7 @@ const MARK_RE = /\u0001(\d+)\u0001/g;
 
 /**
  * Items written inline, taken out of the text: `[owner/]repo#n` and GitHub links anywhere, and `#n` when a repo is known (the last
- * one written before it, else `repo`). A `#n` after `drop` or `fix` stays a plan part, and the arguments of autorepin and of a close
+ * one written before it, else `repo`). A `#n` after `drop` or `fix` stays a plan part, and the arguments of autorepin, of ignore and of a close
  * as a duplicate stay their own. With `mark`, each item leaves a marker in the text instead of nothing.
  */
 function pullItems(text: string, repo: string | undefined, mark = false): { text: string; items: ItemRef[]; last: string | null; marks: { tok: string; ref: ItemRef }[] } {
@@ -828,7 +830,7 @@ function pullItems(text: string, repo: string | undefined, mark = false): { text
   let last = repo ?? null;
   const out = text.replace(/(^|[\s,;(])(https?:\/\/[^\s,;]+|(?:[\w.-]+\/)?[\w.-]*#\d+)(?=$|[\s,;)!?]|\.(?:\s|$))/g, (m, pre: string, raw: string, at: number) => {
     const before = text.slice(0, at + pre.length);
-    if (/auto[-\s]?repin\s*$/i.test(before) || /\bduplicate\s+of\s*$/i.test(before)) return m;
+    if (/auto[-\s]?repin\s*$/i.test(before) || /\bignore\s*$/i.test(before) || /\bduplicate\s+of\s*$/i.test(before)) return m;
     const tok = raw.replace(/[.)!?]+$/, "");
     let ref = refOf(tok);
     if (!ref && /^#\d+$/.test(tok)) {
