@@ -62,7 +62,7 @@ export type ChooseAsk = { ask: ReadAsk; candidates: Candidate[] };
 export type ReadDeps = {
   choose?: (db: Db, ask: ChooseAsk) => Promise<Distribution | null>;
   /** `ownOnly`: only the sender's own Task Runner may read it (a quiet item). */
-  translate?: (db: Db, ask: ReadAsk, login: string, o: { ownOnly: boolean }) => Promise<Translation | null>;
+  translate?: (db: Db, ask: ReadAsk, login: string, o: { ownOnly: boolean; takeWaitMs?: number }) => Promise<Translation | null>;
   score?: (db: Db, ask: ScoreAsk) => Promise<number | null>;
 };
 
@@ -80,6 +80,8 @@ export type ReadText = {
   condition?: boolean;
   /** The longest the reading may take (default READ_WAIT_MS). */
   waitMs?: number;
+  /** How long each translate call waits for a Task Runner to take it (default READ_TAKE_WAIT_MS): longer for a reading nobody waits on. */
+  takeWaitMs?: number;
   /** How the command read is parsed (the item's repo for a bare #n). */
   parse?: ParseOptions;
   deps?: ReadDeps;
@@ -155,9 +157,9 @@ const SCORE: JevStep<ScoreAsk, number> = {
 };
 
 /** One translate call; null when no Task Runner took it in time or it gave no answer. */
-async function translateOn(db: Db, id: "command.read" | "interactive.command-read", a: ReadAsk, forLogin?: string): Promise<Translation | null> {
+async function translateOn(db: Db, id: "command.read" | "interactive.command-read", a: ReadAsk, waitMs: number, forLogin?: string): Promise<Translation | null> {
   try {
-    const r = await runModelStep(db, TRANSLATE(id), a, { maxWaitMs: READ_TAKE_WAIT_MS, ...(forLogin ? { forLogin } : {}) });
+    const r = await runModelStep(db, TRANSLATE(id), a, { maxWaitMs: waitMs, ...(forLogin ? { forLogin } : {}) });
     return r.ok ? r.value : null;
   } catch {
     return null;
@@ -171,15 +173,16 @@ const reposOf = (a: ReadAsk): string[] => [...new Set([a.ref, ...a.items.map((i)
  * The sender's own Task Runner first; when it gives no answer, any Task Runner with a free Interactive slot, except for a quiet item
  * (`ownOnly`). A call no Task Runner can take is not made, so the sender does not wait out its queue time for nothing.
  */
-async function translate(db: Db, a: ReadAsk, login: string, o: { ownOnly: boolean }): Promise<Translation | null> {
+async function translate(db: Db, a: ReadAsk, login: string, o: { ownOnly: boolean; takeWaitMs?: number }): Promise<Translation | null> {
+  const wait = o.takeWaitMs ?? READ_TAKE_WAIT_MS;
   const repos = reposOf(a);
   const tier = (id: "command.read" | "interactive.command-read") => tierOfModel(CLAUDE_PROMPTS[id].models[0]!);
   try {
     const own = await ownTaker(db, login, { prompt_id: "command.read", repos, tier: tier("command.read") })
-      ? await translateOn(db, "command.read", a, login) : null;
+      ? await translateOn(db, "command.read", a, wait, login) : null;
     if (own || o.ownOnly) return own;
     return await interactiveTaker(db, { prompt_id: "interactive.command-read", repos, tier: tier("interactive.command-read") })
-      ? await translateOn(db, "interactive.command-read", a) : null;
+      ? await translateOn(db, "interactive.command-read", a, wait) : null;
   } finally {
     await removeRunTexts(db, { steps: [READ_STEP], finishedOnly: true }).catch(() => 0);
   }
@@ -251,7 +254,7 @@ export async function readCommandWith(db: Db, login: string, read: ReadText, ctx
 
 /** Haiku's translation of the text, checked by the parser and scored by Jev; null when there is none. */
 async function translated(db: Db, login: string, read: ReadText, ask: ReadAsk, quiet: boolean): Promise<Reading | null> {
-  const tr = await (read.deps?.translate ?? translate)(db, ask, login, { ownOnly: quiet });
+  const tr = await (read.deps?.translate ?? translate)(db, ask, login, { ownOnly: quiet, ...(read.takeWaitMs !== undefined && { takeWaitMs: read.takeWaitMs }) });
   if (!tr?.command) return null;
   if (readsAsk(tr.command)) {
     const p = await (read.deps?.score ?? score)(db, { message: ask.message, command: "ask" });

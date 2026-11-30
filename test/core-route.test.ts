@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { routeTasks, runnerRoute, type RouteView } from "../src/runner/core-route.ts";
+import { routeTasks, runnerRoute, talkOf, type RouteView } from "../src/runner/core-route.ts";
 import { AUTO_RULE, type ItemRow } from "../src/item/contract.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 import type { RunnerRow, UserSettings } from "../src/data/runners/types.ts";
@@ -24,7 +24,7 @@ const view = (runners: RunnerRow[], set: Record<string, Partial<UserSettings>> =
     at: NOW, runners, settings: new Map(Object.entries(set).map(([l, s]) => [l, settings(s)])), cooled: new Map(), denied: new Set(),
     leasedByLogin: new Map(runners.map((r) => [r.login, { leased: r.leased, interactive: 0, bound: 0 }])), started: { live: [], prs: [] },
   },
-  accepted: { top: ["opus"], mid: ["sonnet"], small: ["haiku"] }, pending: new Map(Object.entries(pending)), now: NOW,
+  accepted: { top: ["opus"], mid: ["sonnet"], small: ["haiku"] }, pending: new Map(Object.entries(pending)), interactivePending: new Map(), now: NOW,
 });
 const row = (n: number, o: Partial<ItemRow> = {}): ItemRow => ({
   item: { repo: "app", number: n }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: by("mira"), approved: by("mira"),
@@ -93,4 +93,22 @@ test("opted-in runners go by My tasks per kind, the item choice and Manual only;
   const fixer = { lee: { manualOnly: true, skipTasks: ["review", "fixup"], fixRedMain: true } };
   for (const kind of ["review", "ci-fix", "conflict"] as const) assert.deepEqual(routed(view(lee, fixer), red(kind)), { 5: "lee" }, kind);
   assert.deepEqual(routed(view(lee, fixer), auto3("review")), {});
+});
+
+test("a question the sender's runner cannot take goes to another user's Interactive slots; a change, a quiet item or no opt-in never does", () => {
+  const ask = (scope: "read-only" | "push", quiet = false) => ({ task: task(1, "do", { scope, pushes: scope === "push", requestedBy: by("mira") }), row: row(1), quiet });
+  const offline = runner("mira", { reportedAt: NOW - 60 * 60_000 });
+  const v = () => view([offline, runner("lee"), runner("ola")], { lee: { interactiveSlots: 1 } });
+  const r = routeTasks(v(), [ask("read-only")]).get(1);
+  assert.deepEqual([r?.login, r?.interactive], ["lee", true]);
+  assert.equal(routeTasks(v(), [ask("push")]).get(1), undefined);
+  assert.equal(routeTasks(v(), [ask("read-only", true)]).get(1), undefined);
+  assert.equal(routeTasks(view([offline, runner("ola")]), [ask("read-only")]).get(1), undefined);
+  // The composer's state says the same, and a full Interactive lane reads busy.
+  assert.equal(talkOf(v(), "mira", "app", { quiet: false, ahead: 0 }).state, "opted-in");
+  assert.equal(talkOf(view([offline, runner("ola")]), "mira", "app", { quiet: false, ahead: 0 }).state, "none");
+  const full = v();
+  full.interactivePending.set("lee", 1);
+  assert.deepEqual(talkOf(full, "mira", "app", { quiet: false, ahead: 2 }), { state: "busy", ahead: 2, changes: false });
+  assert.equal(routeTasks(full, [ask("read-only")]).get(1), undefined);
 });

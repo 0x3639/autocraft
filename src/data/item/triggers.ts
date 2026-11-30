@@ -8,4 +8,5 @@ registerTriggerSource("core",
   { table: "item_events" },
   { table: "tasks" },
   { table: "task_runs" },
+  { table: "item_notes" },
 );

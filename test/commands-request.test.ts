@@ -31,6 +31,7 @@ const factsOf = (row: ItemRow, question: Question | null): Facts =>
 /** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
 function world(row: ItemRow, question: Question | null, o: { asked?: Question } = {}) {
   const events: ItemEvent[] = [];
+  const notes: string[][] = [];
   let state = { row, question };
   const store: Partial<RequestStore> = {
     enabled: async () => true,
@@ -50,8 +51,10 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
     },
     view: async () => ({}) as View,
     ownRunner: async () => ({ first: "mira", ready: true }),
+    talk: async () => ({ state: "own", changes: true }),
+    note: async (_db, n) => { notes.push([...n.to]); },
   };
-  return { store, events, now: () => state };
+  return { store, events, notes, now: () => state };
 }
 
 const send = (text: string, w: ReturnType<typeof world>, extra: Partial<Request> = {}) =>
@@ -144,4 +147,45 @@ test("a question from the dashboard with no Task Runner of the sender's own is r
   // On GitHub the question waits on the item for the sender's runner.
   const g = offline(world(rowOf(), null));
   assert.equal((await send("ask why does the export drop the alpha channel?", g)).kind, "applied");
+});
+
+test("on the dashboard text the parser cannot read never holds the request: it waits for a busy Task Runner and the reply follows on the item", async () => {
+  const w = world(rowOf(), null);
+  w.store.talk = async () => ({ state: "busy", ahead: 2, changes: false });
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let reading: Promise<void> | undefined;
+  const r = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "get this in", via: "dashboard" }, {
+    store: w.store, now: () => AT, later: (p) => { reading = p; },
+    readers: { choose: async () => null, translate: async () => { await gate; return { command: "merge", confidence: 0.9 }; }, score: async () => 0.97 },
+  });
+  assert.equal(r.kind, "waiting");
+  assert.deepEqual(w.events.map((e) => e.kind), ["message"]);
+  release();
+  await reading;
+  assert.deepEqual(w.events.map((e) => e.kind), ["message", "command", "reply"]);
+  const reply = w.events[2]!;
+  assert.equal(reply.kind === "reply" && reply.to, r.kind === "waiting" && r.key);
+  assert.equal(w.now().row.goal, "merge");
+});
+
+test("with no Task Runner that can read, plain commands run and free text is refused at once; a note to a person runs nothing and needs none", async () => {
+  const none = (w: ReturnType<typeof world>) => { w.store.talk = async () => ({ state: "none", changes: false }); return w; };
+  const opts = (w: ReturnType<typeof world>) => ({ store: w.store, now: () => AT, readers: { choose: async () => null, translate: async () => null, score: async () => null } });
+  const ask = (w: ReturnType<typeof world>, text: string) => request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text, via: "dashboard" }, opts(w));
+
+  const free = none(world(rowOf(), null));
+  const r = await ask(free, "get this in");
+  assert.equal(r.kind === "refused" && r.code, "no-runner");
+  assert.equal(free.events.length, 0);
+  assert.equal((await ask(none(world(rowOf(), null)), "merge")).kind, "applied");
+
+  const n = none(world(rowOf(), null));
+  const noted = await ask(n, "@lee can you merge this when you are back?");
+  assert.equal(noted.kind, "noted");
+  assert.deepEqual(n.notes, [["lee"]]);
+  assert.deepEqual(n.events.map((e) => e.kind), ["note"]);
+  assert.equal(n.now().row.goal, null);
+  // A message to the app is no note.
+  assert.equal((await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "@autocraftbot merge", via: "dashboard" }, { ...opts(n), slug: "autocraftbot" })).kind, "applied");
 });

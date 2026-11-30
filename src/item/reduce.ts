@@ -2,6 +2,7 @@
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
+import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
@@ -225,6 +226,9 @@ export function applyEvent(row: ItemRow, event: ItemEvent, ctx: ApplyCtx = { fac
   return applyIntent(row, event, ctx).row;
 }
 
+/** The longest note text a notice quotes. */
+const NOTE_NOTICE_CHARS = 1000;
+
 /** The row's new intent and the task, question and effect writes one event makes. Pure. */
 export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
   const it = blank({ ...row0 });
@@ -235,7 +239,14 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   // A stale refusal is about the default branch, not the PR's checks or mergeability: it stays until the head moves or a merge starts.
   const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.stale) row.mergeRefused = null; };
   switch (event.kind) {
-    case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed":
+    case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed": case "message": case "reply":
+      break;
+    // A note goes to each person it names as a notice; nothing runs.
+    case "note":
+      for (const login of event.to) {
+        const text = t("{login} wrote to you on {ref}: {text}", { login: event.by.login, ref: itemId(event.item), text: event.text.length > NOTE_NOTICE_CHARS ? `${event.text.slice(0, NOTE_NOTICE_CHARS)}…` : event.text });
+        it.effects.push({ item: event.item, as: null, key: `note:${itemId(event.item)}:${event.key ?? event.at}:${login.toLowerCase()}`, kind: "notify", login, text });
+      }
       break;
     // A refusal for a draft or another base clears once the PR is marked ready or retargeted.
     case "draft-changed": case "base-changed":
@@ -626,7 +637,7 @@ const sameSpec = (a: TaskSpec, b: TaskSpec) =>
 
 function viaOf(event: ItemEvent | null): Via | null {
   if (!event) return null;
-  if (event.kind === "command" || event.kind === "answer") return event.by.via;
+  if (event.kind === "command" || event.kind === "answer" || event.kind === "message" || event.kind === "note") return event.by.via;
   if (event.kind === "auto-eligible") return "auto";
   if (event.kind === "migrated") return "migration";
   return null;

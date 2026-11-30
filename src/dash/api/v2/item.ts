@@ -1,10 +1,13 @@
 // One item on the new core: view() plus the item's tasks, runs and questions. GET /api/v2/items/:repo/:n
 import { loadCards } from "../../../data/views/core-items.ts";
-import { questionsOf } from "../../../data/item/index.ts";
+import { markNotesRead, questionsOf } from "../../../data/item/index.ts";
+import { countQueuedInteractive } from "../../../data/runners/index.ts";
+import { loadQuiet } from "../../../data/security/index.ts";
+import { loadRouteView, talkOf } from "../../../runner/core-route.ts";
 import { runsOf, tasksOf } from "../../../data/task/index.ts";
 import { commandsText } from "../../../item/line.ts";
 import { view } from "../../../item/view.ts";
-import type { ItemKey, Question } from "../../../item/contract.ts";
+import { itemId, type ItemKey, type Question, type Talk } from "../../../item/contract.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
@@ -31,7 +34,16 @@ export async function get(db: Db, req: Req): Promise<ItemResponse> {
   return itemResponse(db, req, { repo: req.params.repo!, number });
 }
 
-/** The item page's response for the reader of `req`; 404 when the repo is not visible to them or the item is not on the core. */
+/** Whether a model can read what the reader writes on the item now; the composer shows it before they type (Talk). */
+async function talkFor(db: Db, login: string, item: ItemKey): Promise<Talk> {
+  const [v, ahead, quiet] = await Promise.all([loadRouteView(db, Date.now()), countQueuedInteractive(db), loadQuiet(db, [itemId(item)])]);
+  return talkOf(v, login, item.repo, { quiet: quiet.size > 0, ahead });
+}
+
+/**
+ * The item page's response for the reader of `req`; 404 when the repo is not visible to them or the item is not on the core.
+ * Opening the item reads the notes written to the reader on it.
+ */
 export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<ItemResponse> {
   const { repo, number } = item;
   await needVisible(db, req, repo);
@@ -41,6 +53,7 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   const quiet = veiled(r, item);
   const staff = r.staff && !quiet;
   const [cards, tasks, questions, canAct] = await Promise.all([loadCards(db, [item]), tasksOf(db, item, { limit: TASKS }), questionsOf(db, item), mayRunRepo(req.user, repo)]);
+  const [talk] = await Promise.all([canAct ? talkFor(db, req.user.login, item) : Promise.resolve(null), markNotesRead(db, item, req.user.login, new Date().toISOString())]);
   const runs = await Promise.all(tasks.map((t) => runsOf(db, t.id)));
   const taskShapes: ItemTaskShape[] = tasks.map((t, i) => ({
     id: t.id, kind: t.kind, scope: t.scope, pushes: t.pushes, state: t.state, outcome: t.outcome, requestedBy: t.requestedBy?.login ?? null, createdAt: t.createdAt,
@@ -59,6 +72,6 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
     question: v.question && !quiet ? questionShape(v.question) : null, head: headOf(cards.get(refOf(item)), quiet),
     parts: quiet ? [] : v.parts, link: v.link, tasks: quiet ? [] : taskShapes,
     questions: quiet ? [] : questions.map(questionOf),
-    history: quiet ? [] : historyFor(v.history, r.staff), canAct,
+    history: quiet ? [] : historyFor(v.history, r.staff), canAct, talk,
   };
 }

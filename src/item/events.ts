@@ -119,7 +119,7 @@ export function eventKeyOf(event: ItemEvent): string | null {
 /** The person or thing that caused an event, for item_events.actor. */
 export function actorOf(event: ItemEvent): string | null {
   switch (event.kind) {
-    case "command": case "answer": return event.by.login;
+    case "command": case "answer": case "message": case "note": return event.by.login;
     case "head-moved": return event.own ? null : event.pusher;
     case "comment": return event.author;
     case "review-submitted": return event.reviewer;
@@ -152,6 +152,9 @@ function what(event: ItemEvent): string {
     case "reopened": return "Reopened; goal and approval cleared";
     case "command": return `${event.by.login}: ${event.text}`;
     case "answer": return `${event.by.login} answered: ${event.text}`;
+    case "message": return `${event.by.login}: ${event.text}`;
+    case "reply": return event.text;
+    case "note": return `${event.by.login}: ${event.text}`;
     case "auto-eligible": return "Started by the automatic merge rule";
     case "permissions-granted": return `GitHub permissions on ${event.owner} changed; the refused push is tried again`;
     case "run-claimed": return event.runner ? `Task ${event.taskId} claimed by ${event.runner}'s Task Runner` : `Task ${event.taskId} started`;
@@ -191,4 +194,4 @@ export function recheckLine(kind: EventKind, before: State | null, after: State,
 }
 
 /** The event kinds that always write a history line, even without a state change. */
-export const LINE_KINDS: readonly EventKind[] = ["command", "answer", "head-moved", "run-ended", "merge-event", "merged", "closed", "reopened"];
+export const LINE_KINDS: readonly EventKind[] = ["command", "answer", "message", "reply", "note", "head-moved", "run-ended", "merge-event", "merged", "closed", "reopened"];

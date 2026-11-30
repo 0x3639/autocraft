@@ -22,6 +22,8 @@ const counts = Object.fromEntries(LABELS.map((l) => [l, rows.filter((r) => r.lab
 
 const detail = (r: ItemsRow): ItemResponse => ({
   ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, questions: [], canAct: true,
+  // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none.
+  talk: r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
   tasks: r.kind === "pr" ? [{
     id: 3, kind: "review", scope: "full", pushes: false, state: "done", outcome: "replied", requestedBy: "mira", createdAt: "2026-11-29T01:00:00Z", endedAt: "2026-11-29T01:18:00Z",
     tries: 1, infraFailures: 0, notBefore: null, summary: "The reader drops the last byte of a chunk.", instruction: null,
@@ -49,7 +51,8 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         const r = rows.find((x) => x.item.repo === repo && x.item.number === number);
         return r ? wait(detail(r)) : Promise.reject(new Error(`no item ${repo}#${number}`));
       },
-      home: () => wait<HomeResponse>({ counts, inbox: rows.filter((r) => r.question).map((r) => ({ ...r, question: r.question! })), delayed: rows.filter((r) => r.delayed), repos: [], running: [], runners: [{ login: me.login, runs: 1 }] }),
+      home: () => wait<HomeResponse>({ counts, inbox: rows.filter((r) => r.question).map((r) => ({ ...r, question: r.question! })),
+        notes: [{ ...rows[1]!, note: { from: "lee", text: `@${me.login} can you check the shortcut clash with the crop tool?`, at: "2026-11-29T02:10:00Z" } }], delayed: rows.filter((r) => r.delayed), repos: [], running: [], runners: [{ login: me.login, runs: 1 }] }),
       queue: () => wait({ repos: [] }),
       agents: () => wait({ queued: [], running: [], recent: [], byRunner: [] }),
       github: (repo, number) => {

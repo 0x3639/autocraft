@@ -1,7 +1,7 @@
 // Task kind `do` (design 3.3, 7.2): do what the maintainer says, as their own harness would. Form `push` may change code and
 // ends in a reply, a gated push, or both; form `read-only` (`ask`, a question) answers in words and cannot push: its session
 // has no edit tools, and a push it reports ends the try as failed. A person's do task runs on their own Task Runner, outside
-// its calls-at-once limit. The autorepin preset is a push-form do task whose instruction the harness makes exact first.
+// its calls-at-once limit; their question it cannot take runs on another user's Interactive slots (src/runner/core-route.ts). The autorepin preset is a push-form do task whose instruction the harness makes exact first.
 import type { Db } from "../../db/index.ts";
 import type { KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
 import { t } from "../../i18n/index.ts";
