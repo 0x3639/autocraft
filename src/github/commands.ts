@@ -25,7 +25,8 @@ import { LOGIN } from "../access.ts";
 import { ownedBy, ownerOf, slugOf } from "../owners.ts";
 import { appPermission, type AppPermission } from "../remote/permission.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
-import { actRefusal, appSlug, isOwnLogin, ownLogins } from "./identity.ts";
+import { actRefusal, appSlug, githubIdentity, isOwnLogin, ownLogins } from "./identity.ts";
+import { pipelineLogin } from "./pipeline-account.ts";
 import { commentNames } from "./slugs.ts";
 import { installationToken } from "./install-token.ts";
 import { ghComment, WritePacedError, type Writer } from "./write.ts";
@@ -54,8 +55,9 @@ const posInt = (v: unknown): number | null => (typeof v === "number" && Number.i
 /**
  * Queues the command of a new `issue_comment` in a tracked repo (`repo`, as webhooks.ts resolved it). A redelivery of the same
  * comment adds nothing, and a comment written more than STALE_MS before the delivery queues nothing. Comments by bots and apps are
- * left alone, and so are AutoCraft's own accounts' (the box account, the app's bot), so no answer it posts is ever read as a command.
- * Returns true when a command was queued.
+ * left alone, and so are AutoCraft's own accounts' (the app's bot; the box account only while AutoCraft writes as it), so no answer
+ * it posts is ever read as a command. Under the app identity the box account is a person's account that AutoCraft does not post
+ * with, and its owner's commands count. Returns true when a command was queued.
  */
 export async function queueCommand(db: Db, repo: string, event: string, payload: unknown, slug: string | null | undefined, now: Date = new Date()): Promise<boolean> {
   if (event !== "issue_comment" || !slug) return false;
@@ -64,7 +66,7 @@ export async function queueCommand(db: Db, repo: string, event: string, payload:
   const comment = obj(p.comment), user = obj(comment.user), issue = obj(p.issue);
   if (user.type !== "User" || comment.performed_via_github_app) return false;
   const login = typeof user.login === "string" && LOGIN.test(user.login) ? user.login : null;
-  if (login && isOwnLogin(await ownLogins(db, repo, slug), login)) return false;
+  if (login && isOwnLogin(await commandOwnLogins(db, repo, slug), login)) return false;
   const githubId = posInt(user.id), commentId = posInt(comment.id), number = posInt(issue.number);
   const created = typeof comment.created_at === "string" ? Date.parse(comment.created_at) : NaN;
   if (!login || !githubId || !commentId || !number || !Number.isFinite(created)) return false;
@@ -75,6 +77,16 @@ export async function queueCommand(db: Db, repo: string, event: string, payload:
     comment_id: commentId, repo, number, pr: issue.pull_request ? 1 : 0, login, github_id: githubId,
     created_at: new Date(created).toISOString(), requested_at: now.toISOString(), parsed: JSON.stringify(parsed),
   }]) > 0;
+}
+
+/** The logins whose comments are never commands: ownLogins, less the box account while AutoCraft writes as the app. */
+async function commandOwnLogins(db: Db, repo: string, slug: string): Promise<Set<string>> {
+  const own = await ownLogins(db, repo, slug);
+  if (await githubIdentity(db) === "app") {
+    const box = (await pipelineLogin(db)).toLowerCase();
+    if (box) own.delete(box);
+  }
+  return own;
 }
 
 type Row = CommandRow;

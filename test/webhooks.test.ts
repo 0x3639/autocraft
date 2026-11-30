@@ -10,6 +10,7 @@ import { safeEqual } from "../src/dash/server/crypto.ts";
 import { checkDeliveries, parseDeliveries, type Delivery, type DeliveryPage } from "../src/github/deliveries.ts";
 import { drainSyncRequests, handleDelivery, resetDeliveryNote, signatureOf } from "../src/github/webhooks.ts";
 import { loadSyncState, saveSyncState } from "../src/data/mirror/index.ts";
+import { writeSetting } from "../src/data/control/index.ts";
 import { pollReason, writeItemNode } from "../src/mirror.ts";
 import type { AppSecrets } from "../src/dash/server/config.ts";
 import { validating } from "./gql.ts";
@@ -223,4 +224,21 @@ test("a delivery id above 2^53 reaches the redelivery request exactly", async ()
     await redeliverWebhook({ db, login: "t" }, { app, id: list[0]!.id, guid: "g", event: "issues", apiBase: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
   } finally { server.close(); }
   assert.deepEqual(paths, [`POST /app/hook/deliveries/${id}/attempts`]);
+});
+
+test("under the app identity a comment by the box account is a command; under the box identity it is AutoCraft's own", async () => {
+  const slug = "autocraft-bot";
+  const send = async (db: Awaited<ReturnType<typeof scratch>>, id: number) => {
+    const payload = { action: "created", repository: { full_name: "storytold/a", name: "a" }, issue: { number: 3 },
+      comment: { id, body: `@${slug} merge`, created_at: new Date().toISOString(), user: { login: "Owner", id: 5, type: "User" } } };
+    const raw = Buffer.from(JSON.stringify(payload));
+    await handleDelivery(db, SECRET, { event: "issue_comment", signature: signatureOf(SECRET, raw) }, raw, safeEqual, slug);
+    return (await db.all(db.k.selectFrom("github_commands").select("comment_id").where("comment_id", "=", id))).length;
+  };
+  const db = await scratch();
+  await writeSetting(db, "pipeline_login", "owner");
+  await writeSetting(db, "github_identity", "box");
+  assert.equal(await send(db, 81), 0);
+  await writeSetting(db, "github_identity", "app");
+  assert.equal(await send(db, 82), 1);
 });
