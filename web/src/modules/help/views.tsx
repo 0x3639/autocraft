@@ -225,7 +225,7 @@ function Commands() {
       </Part>
       <Part title={t("Combining")}>
         <p>
-          <Code>fix-up and merge</Code>, <Code>implement and merge</Code>, <Code>fix 1, drop 2, then merge</Code>, <Code>fix the export normals, then merge</Code>, <Code>review and fix the export normals</Code>.
+          <Code>fix-up and merge</Code>, <Code>implement and merge</Code>, <Code>review and implement</Code>, <Code>fix 1, drop 2, then merge</Code>, <Code>fix the export normals, then merge</Code>, <Code>review and fix the export normals</Code>.
         </p>
       </Part>
       <Part title={t("Writing normally")}>
@@ -384,7 +384,7 @@ function flows(): { title: string; note?: string; rows: FlowRow[] }[] {
     },
     {
       title: t("Review (issues)"),
-      note: t("The review reads the issue and the code and recommends one next step."),
+      note: t("The review reads the issue and the code and recommends one next step. With review and implement, AutoCraft implements the issue when the review recommends it, without asking."),
       rows: [
         { text: "review", kind: "you" }, { text: t("Model review of the issue against the code") },
         { text: t("one recommendation: implement, close, ask the reporter, or backlog"), kind: "asks" },

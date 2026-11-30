@@ -548,6 +548,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["opus_review_history", "lifted_at", "TEXT"],
   // JSON Ignored[]: a person's `ignore`s, the links the PR goes on without (src/item/contract.ts ItemRow.ignored).
   ["item_state", "ignored", "TEXT NOT NULL DEFAULT '[]'"],
+  // What follows the item's next review without asking: 'fix-up' or 'implement' (src/item/contract.ts ItemRow.afterReview).
+  ["item_state", "after_review", "TEXT"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.

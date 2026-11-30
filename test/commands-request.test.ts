@@ -14,7 +14,7 @@ function rowOf(o: Partial<ItemRow> = {}): ItemRow {
   return {
     item: ITEM, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
     parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
-    parked: null, prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: AT, ...o,
+    parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: AT, ...o,
   };
 }
 
@@ -257,4 +257,34 @@ test("ignore drops a link to a pull request the item waits on, and is refused fo
   const other = await send("ignore lib#213", a);
   assert.notEqual(other.kind, "applied", "a pull request the item does not wait on is refused");
   assert.equal(a.events.length, 1);
+});
+
+test("review and implement on an issue reviews it first, and implement: words become the implementation's instructions", async () => {
+  const issue = () => world(rowOf({ kind: "issue" }), null);
+  const a = issue();
+  await send("review and implement", a);
+  assert.deepEqual([a.now().row.goal, a.now().row.afterReview], ["review", "implement"]);
+
+  const b = issue();
+  await send("implement: store the setting per document", b);
+  const e = b.events[0]!;
+  assert.ok(e.kind === "command" && !e.commands?.some((c) => c.word === "do"), "no change is pushed to an issue");
+  assert.equal(b.now().row.goal, "implement");
+  assert.ok(b.now().row.parts.some((p) => p.source === "person" && p.state === "planned" && p.title.includes("per document")));
+});
+
+test("autorepin off ends the autorepins people asked for, and says when there is none", () => {
+  const by = { login: "mira", at: AT, via: "github" as const };
+  const repin = (id: number, requestedBy: typeof by | null) => ({
+    id, item: ITEM, kind: "do" as const, scope: "push" as const, pushes: true, instruction: "lib#4", trigger: { preset: "autorepin" as const }, requestedBy, headAtStart: "h1",
+    state: "queued" as const, outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: AT, endedAt: null,
+  });
+  const { id: _id, state: _s, outcome: _o, result: _r, pushedHead: _p, tries: _t, infraFailures: _i, notBefore: _n, sessionId: _x, createdAt: _c, endedAt: _e, ...queued } = repin(0, by);
+  const off = [{ word: "autorepin" as const, target: "off" }];
+  const on = applyCommands(rowOf({ goal: "merge", requests: [queued] }), off, by, { question: null, head: "h1", live: { pushing: { task: repin(5, by), claimed: true }, readOnly: [] } });
+  assert.deepEqual([on.tasks.length, on.cancel, on.row.requests.length], [0, [5], 0]);
+
+  const none = applyCommands(rowOf({ goal: "merge" }), off, by, { question: null, head: "h1", live: { pushing: { task: repin(6, null), claimed: true }, readOnly: [] } });
+  assert.deepEqual([none.tasks.length, none.cancel], [0, []], "AutoCraft's own repin of a merged pin is not a person's to turn off");
+  assert.notEqual(none.line, on.line);
 });

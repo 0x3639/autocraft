@@ -28,7 +28,7 @@ function rowOf(n: number, patch: Partial<ItemRow> = {}): ItemRow {
   return {
     item: key(n), kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
     parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
-    parked: null, prNumber: null, redMain: null, ignored: [], version: 0, updatedAt: T0, ...patch,
+    parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 0, updatedAt: T0, ...patch,
   };
 }
 
@@ -507,4 +507,37 @@ test("an approved item's full review plans the findings its recommendation fixes
   assert.deepEqual(states(mixed.row), ["1:planned", "2:listed", "4:listed"]);
   assert.equal(mixed.failedTwice?.ask.kind, "failed-twice", "a blocker that failed twice still asks");
   assert.equal(fix([1, 4], cannot).asks.length, 0, "a blocker beside it is tried alone first before the protected file is asked about");
+});
+
+test("a fix-up and a review and implement sent before the review carry on from its end without asking, and never approve the merge", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 7, runId: 1 };
+  const reviewTask = (scope: Task["scope"]): Task => ({
+    id: 7, item: key(1), kind: "review", scope, pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const live = { pushing: null, readOnly: [] };
+
+  // A fix-up on a PR nobody started: the full review's findings are planned for fixing, apart from code that belongs upstream.
+  const pr = applyCommands(rowOf(1), [{ word: "fix", parts: null }], by, { question: null, head: "h1", live }).row;
+  assert.deepEqual([pr.goal, pr.approved], ["review", null]);
+  const finding = (n: number, title: string, upstream?: string) => ({ n, title, detail: "", blocking: false, file: "src/lib.rs", line: n, ...(upstream && { placement: { upstream, issueIn: "upstream" as const } }) });
+  const review: RunEnd = { end: "outcome", outcome: "replied", result: {
+    summary: "two small things", findings: [finding(1, "Rename the helper"), finding(2, "Move the parser upstream", "lib"), finding(3, "Doc comment")],
+    recommendation: { text: "Merge.", commands: [{ word: "merge", fullReview: false }] },
+  } };
+  const fixed = applyIntent({ ...pr, state: "working" }, ended, { facts: null, task: reviewTask("full"), end: review }).row;
+  assert.deepEqual(fixed.parts.filter((p) => p.state === "planned").map((p) => p.n), [1, 3]);
+  assert.ok(fixed.parts.every((p) => !p.recommended), "the fixes are the person's: a failure asks them");
+  assert.deepEqual([fixed.goal, fixed.approved, fixed.afterReview], ["review", null, null]);
+  const plain = applyCommands(rowOf(1), [{ word: "review" }], by, { question: null, head: "h1", live }).row;
+  assert.ok(applyIntent({ ...plain, state: "working" }, ended, { facts: null, task: reviewTask("full"), end: review }).row.parts.every((p) => p.state === "listed"), "a review alone plans nothing");
+
+  // Review and implement on an issue: the issue review runs first; its recommendation to implement starts the implementation.
+  const issue = applyCommands(rowOf(2, { kind: "issue" }), [{ word: "implement", thenMerge: false, reviewFirst: true }], by, { question: null, head: null, live }).row;
+  assert.equal(issue.goal, "review");
+  const issueReview = (commands: Command[]): RunEnd => ({ end: "outcome", outcome: "replied", result: { summary: "reviewed", recommendation: { text: "Implement it.", commands } } });
+  const after = (commands: Command[]) => applyIntent({ ...issue, state: "working" }, ended, { facts: null, task: reviewTask("issue"), end: issueReview(commands) }).row;
+  assert.equal(after([{ word: "implement", thenMerge: false }]).goal, "implement");
+  assert.equal(after([{ word: "close", reason: { as: "not-planned" } }]).goal, "review", "any other recommendation comes back to the person");
 });

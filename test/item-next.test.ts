@@ -19,7 +19,7 @@ function row(over: Partial<ItemRow> = {}): ItemRow {
   return {
     item: { repo: REPO, number: 7 }, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null,
     acceptedHead: "aaa1111", seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: NOW, ...over,
+    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW, ...over,
   };
 }
 

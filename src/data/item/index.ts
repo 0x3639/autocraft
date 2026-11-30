@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type By, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
@@ -32,7 +32,7 @@ const keyOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
 // ---- item_state
 
 type StateDbRow = {
-  repo: string; number: number | string; kind: string; state: string; goal: string | null; full_review: number | string;
+  repo: string; number: number | string; kind: string; state: string; goal: string | null; full_review: number | string; after_review: string | null;
   started_by: string | null; started_at: string | null; started_via: string | null;
   approved_by: string | null; approved_at: string | null; approved_via: string | null;
   accepted_head: string | null; seen_head: string | null; weight: number | string; parts: string;
@@ -62,6 +62,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     state: r.state as State,
     goal: r.goal as ItemRow["goal"],
     fullReview: Number(r.full_review) === 1,
+    afterReview: (r.after_review ?? null) as AfterReview | null,
     started: by(r.started_by, r.started_at, r.started_via),
     approved: by(r.approved_by, r.approved_at, r.approved_via),
     acceptedHead: r.accepted_head,
@@ -88,7 +89,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
 function stateCols(row: ItemRow) {
   const w = row.wait as (Wait & { until?: string }) | null;
   return {
-    kind: row.kind, state: row.state, goal: row.goal, full_review: row.fullReview ? 1 : 0,
+    kind: row.kind, state: row.state, goal: row.goal, full_review: row.fullReview ? 1 : 0, after_review: row.afterReview,
     started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null,
     approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null,
     accepted_head: row.acceptedHead, seen_head: row.seenHead, weight: row.weight, parts: json(row.parts),

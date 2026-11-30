@@ -14,9 +14,13 @@ export type Command =
   | { word: "review" }
   /** `merge`: approved, no full review. `review and merge`: approved, a full review first. */
   | { word: "merge"; fullReview: boolean }
-  /** An issue: `implement` gives its PR goal review, `implement and merge` goal merge with a full review. */
-  | { word: "implement"; thenMerge: boolean; instructions?: string }
-  /** `fix <n…>` plans those parts; `fix-up` (parts omitted) plans every listed part. */
+  /**
+   * An issue: `implement` gives its PR goal review, `implement and merge` goal merge with a full review. `reviewFirst`
+   * (`review and implement`): the issue is reviewed first, and implemented when the review recommends it. `instructions`: the
+   * person's words for the implementation (`implement: <words>`).
+   */
+  | { word: "implement"; thenMerge: boolean; reviewFirst?: true; instructions?: string }
+  /** `fix <n…>` plans those parts; `fix-up` (parts omitted) plans every listed part, or what the next full review finds. */
   | { word: "fix"; parts: number[] | null }
   /** A part named by number, or by words from its title. */
   | { word: "drop"; part: number | string }
@@ -28,7 +32,7 @@ export type Command =
   | { word: "resume" }
   | { word: "close"; reason?: CloseReason }
   | { word: "weight"; weight: number }
-  /** `target`: the argument as written (`<pull request> [via <branch>]`, or `off`). */
+  /** `target`: the argument as written (`<pull request> [via <branch>]`, or `off`, which ends the person's autorepins on the item). */
   | { word: "autorepin"; target?: string }
   /** `target`: the pull request as written; the item goes on without its text link to it (src/deps/links.ts). */
   | { word: "ignore"; target: string }

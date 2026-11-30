@@ -47,6 +47,13 @@ export const SWEPT_STATES: readonly State[] = ["working", "waiting", "asking"];
 /** What a person asked for. `null` on the row is none. */
 export type Goal = "review" | "merge" | "implement";
 
+/**
+ * What a person asked to follow the item's next review without coming back to them (ItemRow.afterReview): `fix-up` plans the
+ * review's findings for fixing (a fix-up sent before anything was listed); `implement` starts the implementation when an issue
+ * review recommends it (`review and implement`).
+ */
+export type AfterReview = "fix-up" | "implement";
+
 export type ParkedKind = "hold" | "backlog";
 export type Parked = { kind: ParkedKind; by: string; at: string };
 
@@ -350,6 +357,8 @@ export type ItemRow = {
   goal: Goal | null;
   /** Goal merge: a full review first (`review and merge`). */
   fullReview: boolean;
+  /** Set by a command; the reducer clears it when the next review of the item ends. */
+  afterReview: AfterReview | null;
   started: By | null;
   /** The merge approval. On an issue: `implement and merge`. */
   approved: By | null;

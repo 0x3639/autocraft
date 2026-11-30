@@ -40,15 +40,15 @@ export const COMMANDS: readonly CommandDef[] = [
   {
     word: "fix-up", usage: "fix-up", aliases: ["fixup", "fix up"], entry: "fixup",
     short: tk("Start at Fix-up: fix what the review found."),
-    does: tk("Plans every finding nobody dropped and fixes them. With nothing found yet, a full review runs first: with merge, its recommended fixes are made before the merge; without merge, it comes back with its recommendation. fix alone means the same."),
+    does: tk("Plans every finding nobody dropped and fixes them. With nothing found yet, a full review runs first and AutoCraft fixes what it finds, apart from code that belongs upstream. With merge, it then merges on green CI; without merge, it comes back with one recommendation and merges only after a merge approval. fix alone means the same."),
     back: tk("When the work is done, with one recommendation. If the merge is approved: only at a blocker."),
     example: "fix-up and merge",
   },
   {
     word: "implement", usage: "implement", aliases: [], entry: "implement",
     short: tk("Start at Implement (issues)."),
-    does: tk("Issues only. Writes the change and its tests in a new pull request, then reviews and fixes it."),
-    back: tk("When the pull request's review is done, with one recommendation. If the merge is approved: only at a blocker."),
+    does: tk("Issues only. Writes the change and its tests in a new pull request, then reviews and fixes it. Words after a colon are the implementation's instructions: implement: store it per document. review and implement reviews the issue first and implements it when the review recommends that; any other recommendation comes back to you."),
+    back: tk("When the pull request's review is done, with one recommendation. If the merge is approved: only at a blocker. With review and implement, also when the issue review recommends something other than implementing."),
     example: "implement",
   },
   {
@@ -68,7 +68,7 @@ export const COMMANDS: readonly CommandDef[] = [
   {
     word: "fix", usage: "fix <part or instructions>", aliases: [], entry: null, answer: true,
     short: tk("Fix the named findings, or do what your words after fix say and merge."),
-    does: tk("Fixes the named findings or changes, by number or by words from the title. Words that match no part are your instructions: a model does what they say in the pull request's workspace, in any file but the protected ones and with no limit on changed lines, and its push passes the same checks as every push. On an item approved for merge, AutoCraft then merges on green CI. Instructions can also follow review, fix-up, implement or merge after a colon: implement: store it per document. Add don't merge or review only to have the work come back to you with one recommendation. With no part and no instructions, fix is fix-up."),
+    does: tk("Fixes the named findings or changes, by number or by words from the title. Words that match no part are your instructions: a model does what they say in the pull request's workspace, in any file but the protected ones and with no limit on changed lines, and its push passes the same checks as every push. On an item approved for merge, AutoCraft then merges on green CI. Instructions can also follow review, fix-up, implement or merge after a colon; after implement they are the implementation's instructions: implement: store it per document. Add don't merge or review only to have the work come back to you with one recommendation. With no part and no instructions, fix is fix-up."),
     back: tk("With instructions: a reply when the work is done; on an item approved for merge, only at a blocker. With parts: as the plan said before."),
     example: "fix the export normals and add a test for empty meshes",
   },
@@ -126,7 +126,7 @@ export const COMMANDS: readonly CommandDef[] = [
   {
     word: "autorepin", usage: "autorepin <pull request> [via <branch>]", aliases: ["auto-repin", "auto repin"], entry: null,
     short: tk("Repin this pull request's Cargo dependencies on another pull request once that one merges."),
-    does: tk("Waits for the named pull request of a tracked repository to merge, then repins this pull request's Cargo dependencies on it to the merge commit, or with via, to the first commit of that branch that holds it, and rebuilds the lockfile. AutoCraft does the same by itself for a merged pull request the head pins."),
+    does: tk("Waits for the named pull request of a tracked repository to merge, then repins this pull request's Cargo dependencies on it to the merge commit, or with via, to the first commit of that branch that holds it, and rebuilds the lockfile. autorepin off ends the autorepins people asked for on this pull request, waiting or running. AutoCraft does the same by itself for a merged pull request the head pins."),
     back: tk("Never."),
     example: "autorepin photocraft#812",
     more: true,

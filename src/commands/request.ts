@@ -181,28 +181,35 @@ function trackedRepo(tracked: ReadonlySet<string>, written: string): string | nu
 
 /**
  * The parser's reading as commands. A fix's words that name one open part of the item fix that part; other words are
- * instructions, run as a `do` task. `review` beside `merge` is `review and merge`; `implement` beside it is `implement and merge`.
+ * instructions, run as a `do` task, or beside `implement` the implementation's instructions. `review` beside `merge` is
+ * `review and merge`; `implement` beside it is `implement and merge`, and beside `review` it is `review and implement`.
  */
 export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo: string; parts: readonly Part[] | null }): Command[] {
   if (p.kind === "yes") return [{ word: "yes" }, ...(p.weight === undefined ? [] : [{ word: "weight", weight: p.weight } as const])];
   const words = new Set(p.parts.map((x) => x.word));
+  const implementing = words.has("implement");
   const out: Command[] = p.yes ? [{ word: "yes" }] : [];
   let fix: Extract<Command, { word: "fix" }> | null = null;
   const fixPart = (n: number): void => {
     if (!fix) out.push(fix = { word: "fix", parts: [] });
     if (fix.parts && !fix.parts.includes(n)) fix.parts.push(n);
   };
+  const instructions: string[] = [];
   for (const x of p.parts as CommandPart[]) {
     switch (x.word) {
-      case "review": if (!words.has("merge")) out.push({ word: "review" }); break;
-      case "no-merge": if (!words.has("review")) out.push({ word: "review" }); break;
-      case "merge": if (!words.has("implement")) out.push({ word: "merge", fullReview: words.has("review") }); break;
-      case "implement": out.push({ word: "implement", thenMerge: words.has("merge"), ...(x.args ? { instructions: x.args } : {}) }); break;
+      case "review": if (!words.has("merge") && !implementing) out.push({ word: "review" }); break;
+      case "no-merge": if (!words.has("review") && !implementing) out.push({ word: "review" }); break;
+      case "merge": if (!implementing) out.push({ word: "merge", fullReview: words.has("review") }); break;
+      case "implement":
+        if (x.args) instructions.push(x.args);
+        out.push({ word: "implement", thenMerge: words.has("merge"), ...(words.has("review") ? { reviewFirst: true as const } : {}) });
+        break;
       case "fix-up": out.push({ word: "fix", parts: null }); break;
       case "fix": {
         if (typeof x.part === "number") { fixPart(x.part); break; }
         const found = o.parts ? partsMatching(o.parts, x.part, ["planned", "listed"]) : [];
         if (found.length === 1) fixPart(found[0]!.n);
+        else if (implementing) instructions.push(x.text ?? x.part);
         else out.push({ word: "do", instructions: x.text ?? x.part, form: "push" });
         break;
       }
@@ -224,6 +231,8 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
       case "backlog": case "hold": case "resume": case "take": case "release": out.push({ word: x.word }); break;
     }
   }
+  const implement = out.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");
+  if (implement && instructions.length) implement.instructions = instructions.join("; ");
   return out;
 }
 

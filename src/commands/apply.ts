@@ -90,6 +90,7 @@ function repinOf(target: string | null, tracked: readonly string[] | undefined):
   const upstream = r && r !== "off" && tracked ? trackedDep(tracked, r.ref) : null;
   return upstream ? { upstream, ...(r && r !== "off" && r.via ? { via: r.via } : {}) } : {};
 }
+const isRepin = (s: Pick<TaskSpec, "kind" | "trigger">): boolean => s.kind === "do" && s.trigger.preset === "autorepin";
 const listOf = (ns: readonly number[]): string => (ns.length === 1 ? String(ns[0]) : `${ns.slice(0, -1).join(", ")} and ${ns.at(-1)}`);
 const isOpen = (p: Part): boolean => p.state === "planned" || p.state === "listed";
 
@@ -176,14 +177,16 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   if (o.question && answersQuestion(commands)) lines.push(t("Answered by {login}.", who));
   if (!o.question && row.parked && commands.some((c) => c.word === "yes")) list.unshift({ word: "resume" });
 
-  // A fix-up with nothing listed yet needs a review to find what to fix: a full review before the merge, or a review on its own.
-  const fixUpBlind = list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
+  // A fix-up with nothing listed yet needs a review to find what to fix: a full review before the merge, or a review on its own,
+  // whose findings are planned for fixing (ItemRow.afterReview).
+  const fixUpBlind = r.kind === "pr" && list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
   // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again.
   const reapproves = o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access";
   const keepApproval = (): By => (r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
   const start = (goal: Goal): void => {
     if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;
     r.goal = goal;
+    r.afterReview = null;
     r.parked = null;
     const accepted = o.seenHead ?? o.head;
     if (accepted) r.acceptedHead = accepted;
@@ -237,15 +240,24 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
           : t("Approved for merge by {login}; AutoCraft makes any outstanding fixes and merges on green CI.", { login: r.approved.login }));
         break;
       case "implement":
-        start("implement");
+        // `review and implement`: the issue review runs first, and the reducer starts the implementation when it recommends one.
+        start(c.reviewFirst ? "review" : "implement");
+        if (c.reviewFirst) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
         if (c.instructions) {
           const n = Math.max(0, ...r.parts.map((p) => p.n)) + 1;
           r.parts.push({ n, title: c.instructions, source: "person", blocking: false, state: "planned" });
         }
-        lines.push(c.thenMerge
-          ? t("Implementation started by {login}; the pull request merges when its review finds no blocker.", who)
-          : t("Implementation started by {login}; the pull request comes back with one recommendation.", who));
+        if (c.reviewFirst) {
+          lines.push(c.thenMerge
+            ? t("Review started by {login}; AutoCraft implements the issue if the review recommends it, and the pull request merges when its review finds no blocker. Any other recommendation comes back to you.", who)
+            : t("Review started by {login}; AutoCraft implements the issue if the review recommends it, and the pull request comes back with one recommendation. Any other recommendation comes back to you.", who));
+        } else {
+          lines.push(c.thenMerge
+            ? t("Implementation started by {login}; the pull request merges when its review finds no blocker.", who)
+            : t("Implementation started by {login}; the pull request comes back with one recommendation.", who));
+        }
+        if (c.instructions) lines.push(t("Your instructions are part of the implementation."));
         break;
       case "fix": {
         // A bare fix-up takes over the parts planned on the review's recommendation too, and leaves code that belongs upstream
@@ -263,11 +275,17 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
           delete p.droppedAt;
           planned.push(p.n);
         }
-        if (r.goal === null) start("review");
+        const unstarted = r.goal === null;
+        if (unstarted) start("review");
         else if (c.parts === null && !planned.length && r.goal === "merge") r.fullReview = true;
         if (planned.length) lines.push(t("Planned: part {parts}.", { parts: listOf(planned) }));
         if (done.length) lines.push(t("Part {parts} is fixed already.", { parts: listOf(done) }));
-        if (c.parts === null && !planned.length && !done.length) lines.push(t("Nothing is listed to fix yet: a full review finds what to fix first."));
+        if (c.parts === null && !planned.length && !done.length) {
+          lines.push(!fixUpBlind ? t("Nothing is listed to fix yet: a full review finds what to fix first.")
+            : !unstarted ? t("Nothing is listed to fix yet: a full review finds what to fix, and AutoCraft fixes it.")
+            : list.some((x) => x.word === "merge") ? t("Fix-up started by {login}: a full review finds what to fix, and AutoCraft fixes it.", who)
+            : t("Fix-up started by {login}: a full review finds what to fix, AutoCraft fixes it, and it comes back with one recommendation.", who));
+        }
         break;
       }
       case "drop": {
@@ -289,7 +307,20 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
       }
       case "autorepin": {
         const target = "target" in c && typeof c.target === "string" ? c.target : null;
-        placePushing(doSpec(target, "push", "autorepin"), target ? t("autorepin {target}", { target }) : t("autorepin"));
+        if (repinTarget(target) !== "off") {
+          placePushing(doSpec(target, "push", "autorepin"), target ? t("autorepin {target}", { target }) : t("autorepin"));
+          break;
+        }
+        // `autorepin off` ends the autorepins people asked for: the live one and those queued behind other work. The one AutoCraft
+        // starts by itself for a merged pin is not a person's and stays.
+        const live = o.live.pushing?.task;
+        const ended = live && isRepin(live) && live.requestedBy !== null && !replaced.includes(live.id) ? [live.id] : [];
+        replaced.push(...ended);
+        const waiting = r.requests.filter(isRepin).length;
+        r.requests = r.requests.filter((s) => !isRepin(s));
+        lines.push(ended.length || waiting
+          ? t("Autorepin turned off by {login}.", who)
+          : t("Nothing to turn off: no autorepin waits on {ref}.", { ref: refText(row) }));
         break;
       }
       case "ask-author":
@@ -353,6 +384,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         r.approved = null;
         r.started = null;
         r.fullReview = false;
+        r.afterReview = null;
         r.authorAsk = null;
         r.parked = null;
         clearWork();
@@ -360,6 +392,8 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         break;
     }
   }
+  // Set after the loop: a merge in the same message ("fix-up and merge") starts its goal after the fix-up.
+  if (fixUpBlind && r.goal !== null) r.afterReview = "fix-up";
   // A hold, backlog, close or release ends every pushing request of this message too; a question asked beside it still runs.
   const kept = all ? tasks.filter((x) => !x.pushes) : tasks;
   return {

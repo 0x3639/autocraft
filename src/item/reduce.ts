@@ -6,6 +6,7 @@ import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
+import type { Command } from "../commands/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
@@ -335,7 +336,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, triesSince: event.at });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, triesSince: event.at });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -511,6 +512,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       done("replied", result);
       // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row.
       if (!(task.kind === "review" && task.scope === "post-merge")) addFindings(row, task, result, result.recommendation);
+      reviewEnds(row, task, result, false);
       if (task.kind === "review" && task.scope === "delta") {
         if (result.accepted === true) row.acceptedHead = task.headAtStart;
         else if (result.accepted === false && !result.question) {
@@ -539,6 +541,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       done("needs-decision", result);
       // A full review's recommended fixes are planned before the question; the answer's commands (drop, close, hold) still win.
       addFindings(row, task, result, result.recommendation);
+      reviewEnds(row, task, result, true);
       const q = result.question;
       const text = q?.text ?? result.summary;
       const cause = q?.kind === "author-work"
@@ -645,12 +648,15 @@ function fixedBy(task: Task, result: TaskResult): Set<number> {
  */
 function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): void {
   const approved = row.goal === "merge" && row.approved !== null;
+  // A person's fix-up sent before anything was listed: the full review's findings are theirs to fix, approved or not.
+  const fixUp = row.kind === "pr" && row.afterReview === "fix-up" && task.kind === "review" && task.scope === "full";
   const fixes = approved && rec ? rec.commands.flatMap((c) => (c.word === "fix" ? [c.parts] : [])) : [];
   const named = new Set(fixes.flatMap((p) => p ?? []));
   const recommends = (n: number) => fixes.includes(null) || named.has(n);
-  const plan = (p: Part): Part => ({ ...p, state: "planned", ...(!p.blocking && { recommended: true as const }) });
+  const plan = (p: Part): Part => (fixUp ? { ...p, state: "planned" } : { ...p, state: "planned", ...(!p.blocking && { recommended: true as const }) });
   const before = new Set(row.parts.map((p) => p.n));
-  if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && recommends(p.n) ? plan(p) : p));
+  if (fixUp) row.parts = row.parts.map((p) => (p.state === "listed" && !p.placement ? plan(p) : p));
+  else if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && recommends(p.n) ? plan(p) : p));
   if (!result.findings?.length) return;
   const known = new Set(row.parts.filter((p) => p.state !== "dropped").map((p) => `${p.title}\u0000${p.file ?? ""}\u0000${p.line ?? ""}`));
   const taken = new Set(before);
@@ -666,10 +672,33 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     taken.add(n);
     const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), taskId: task.id, state: "listed" };
     // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
-    added.push(approved && (f.blocking || (recommends(said) && !f.placement)) ? plan(part) : part);
+    added.push((approved && f.blocking) || ((fixUp || (approved && recommends(said))) && !f.placement) ? plan(part) : part);
   });
   if (added.length) row.parts = [...row.parts, ...added];
 }
+
+/**
+ * The end of the review a person's command asked to follow (ItemRow.afterReview): a PR's full review, whose findings
+ * addFindings planned for the fix-up, or an issue review. An issue review that recommends implementing starts the
+ * implementation, with the recommendation's instructions as a part; any other recommendation, or a question (`asks`), comes back
+ * to the person.
+ */
+function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean): void {
+  if (row.afterReview === null || task.kind !== "review" || task.scope !== (row.kind === "pr" ? "full" : "issue")) return;
+  const then = row.afterReview;
+  row.afterReview = null;
+  if (then !== "implement" || asks || row.goal !== "review") return;
+  const commands = result.recommendation?.commands ?? [];
+  const implement = commands.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");
+  if (!implement || commands.some((c) => STOPS_IMPLEMENT.has(c.word))) return;
+  row.goal = "implement";
+  if (implement.instructions && !row.parts.some((p) => p.source === "person" && p.title === implement.instructions)) {
+    row.parts = [...row.parts, { n: Math.max(0, ...row.parts.map((p) => p.n)) + 1, title: implement.instructions, source: "person", blocking: false, state: "planned" }];
+  }
+}
+
+/** Commands in an issue review's recommendation that say not to implement it now, whatever else it names. */
+const STOPS_IMPLEMENT: ReadonlySet<Command["word"]> = new Set(["close", "backlog", "hold", "ask-author", "release"]);
 
 /**
  * A task that stops at this head, and what its fix's recommended parts become: the parts of a fix's scope planned only because the

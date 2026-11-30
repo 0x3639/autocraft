@@ -146,7 +146,7 @@ test("next(): red CI with checks still running waits; flaky tests rerun once bef
     row: {
       item: { repo: "app", number: 7 }, kind: "pr", state: "idle", goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: "h1", seenHead: null,
       weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null,
-      prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: at,
+      prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: at,
     },
     runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: "h1", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
