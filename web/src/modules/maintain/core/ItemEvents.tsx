@@ -15,6 +15,8 @@ import { safeHref } from "../../../ui/safeHref";
 import { money, viaWords, withDays } from "./logParts";
 
 type Filter = "all" | "people" | "autocraft" | "github";
+/** The most earlier pages read to find the entry `event=` names. */
+const FOCUS_PAGES = 5;
 const ICON: Record<EventGroup, PhosphorIcon | "logo"> = { people: UserIcon, autocraft: "logo", github: GithubLogoIcon, bookkeeping: GearSixIcon };
 
 export function ItemEvents({ entries, cost, focus, hasOlder, loadingOlder, onOlder }: {
@@ -30,15 +32,23 @@ export function ItemEvents({ entries, cost, focus, hasOlder, loadingOlder, onOld
   const [books, setBooks] = useState(false);
   const [opened, setOpened] = useState<Set<string>>(() => new Set(focus ? [focus] : []));
   const box = useRef<HTMLDivElement>(null);
-  const loaded = entries.some((e) => e.id === focus);
+  const target = focus ? entries.find((e) => e.id === focus) : undefined;
+  const loaded = !!target;
   useEffect(() => {
-    if (!focus || !loaded) return;
+    if (!focus || !target) return;
     setFilter("all");
+    if (target.group === "bookkeeping") setBooks(true);
     setOpened((o) => new Set(o).add(focus));
     requestAnimationFrame(() => box.current?.querySelector(`[data-event="${CSS.escape(focus)}"]`)?.scrollIntoView({ block: "center" }));
-  }, [focus, loaded]);
-  // An entry on an earlier page: read pages until it is there.
-  useEffect(() => { if (focus && !loaded && hasOlder && !loadingOlder) onOlder(); }, [focus, loaded, hasOlder, loadingOlder]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [focus, loaded]); // eslint-disable-line react-hooks/exhaustive-deps
+  // An entry on an earlier page: read a few pages back for it, never the whole log for an id that is not there.
+  const pagesFor = useRef<{ focus: string | null; read: number }>({ focus: null, read: 0 });
+  useEffect(() => {
+    if (pagesFor.current.focus !== focus) pagesFor.current = { focus, read: 0 };
+    if (!focus || loaded || !hasOlder || loadingOlder || pagesFor.current.read >= FOCUS_PAGES) return;
+    pagesFor.current.read += 1;
+    onOlder();
+  }, [focus, loaded, hasOlder, loadingOlder]); // eslint-disable-line react-hooks/exhaustive-deps
   const bookCount = entries.filter((e) => e.group === "bookkeeping").length;
   const rows = entries.filter((e) => (e.group === "bookkeeping" ? books && filter === "all" : filter === "all" || e.group === filter));
   const toggle = (id: string) => setOpened((o) => { const n = new Set(o); n.has(id) ? n.delete(id) : n.add(id); return n; });
