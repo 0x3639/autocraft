@@ -15,7 +15,6 @@ import { StoppedError } from "../agents/call.ts";
 import { isFenced } from "../db/fence.ts";
 import { envSettings } from "../build/envs.ts";
 import { FETCH_CALL_MS, mirrorDown, runMirrorPod } from "../build/workspace-fetch.ts";
-import { FETCH_LIMIT_SEC } from "../build/workspace-pods.ts";
 import { CALL_GRACE_MS, MAX_CALL_OUTPUT } from "../build/workspaces.ts";
 import { slugsOf } from "../deps/policy.ts";
 import type { DepPin } from "../deps/reader.ts";
@@ -25,8 +24,11 @@ import type { WorkspaceEnv } from "./workspace.ts";
 export const UPSTREAM_DIR = "/work/deps";
 /** Commits of the default branch fetched when no pinned commit could be, so the history has no date to start at. */
 export const UPSTREAM_DEPTH = 200;
-/** The clones' time in the pod, inside its deadline; the upstreams are cloned at once, each within it. */
-export const UPSTREAM_TOTAL_SEC = FETCH_LIMIT_SEC;
+/**
+ * The clones' time in the pod, well inside its deadline: the session starts only after them, so a slow mirror holds it up at
+ * most this long. The upstreams are cloned at once, each within it.
+ */
+export const UPSTREAM_TOTAL_SEC = 180;
 /** The clone pod's name suffix: one per workspace, so a restarted job replaces an earlier clone pod (runMirrorPod `stable`). */
 export const UPSTREAM_POD = "deps";
 const STAGE = "/tmp/upstreams";
