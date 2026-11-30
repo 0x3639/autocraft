@@ -185,6 +185,7 @@ test("an issue's task gets no PR diff, a CI fix whose failure logs are not serve
     ownDiffs: async () => ({ ok: true, before: diff("y").replace("@@ -1 +1 @@", "@@ -4 +4 @@"), after }),
     merged: async () => ({ ok: false, tooLarge: false, error: "unused" }),
     prDiff: async () => ({ ok: false, tooLarge: false, error: "unused" }),
+    upstreams: async () => [],
     baseRef: async () => "main",
   };
   const delta = task(11, { kind: "review", scope: "delta", pushes: false, headAtStart: HEAD2, trigger: { from: HEAD1 } });

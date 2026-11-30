@@ -41,8 +41,9 @@ export function refusal(texts: string[], login: string): string | null {
   return null;
 }
 
-export function issueBody(o: { number: number; body: string; file: string | null; line: number | null }): string {
+/** `from`: the pull request as named in another repo's issue (`owner/repo#n`); `#n` in the item's own repo. */
+export function issueBody(o: { number: number; body: string; file: string | null; line: number | null; from?: string }): string {
   const where = o.file ? `\n\nLocation: \`${o.file.replace(/`/g, "")}${o.line ? `:${o.line}` : ""}\`` : "";
   const text = `${cleanBody(o.body)}${where}`.slice(0, ISSUE_BODY_MAX);
-  return `Follow-up to #${o.number}.\n\n${text}\n`;
+  return `Follow-up to ${o.from ?? `#${o.number}`}.\n\n${text}\n`;
 }

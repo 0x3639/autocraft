@@ -125,17 +125,18 @@ async function recheckHeld(db: Db, row: EffectRow, now: string): Promise<void> {
 async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-issue" }>, result: unknown, now: string): Promise<unknown> {
   const number = (result as { number?: unknown } | null)?.number;
   if (typeof number !== "number") return result;
-  if (effect.part !== undefined) await markFiled(db, effect.item, effect.part, number);
+  if (effect.part !== undefined) await markFiled(db, effect.item, effect.part, number, effect.repo);
   if (!effect.regression) return result;
   return { ...(result as object), fix: await onRegression(db, effect.item, number, now) };
 }
 
-async function markFiled(db: Db, item: ItemKey, part: number, issue: number): Promise<void> {
+async function markFiled(db: Db, item: ItemKey, part: number, issue: number, repo?: string): Promise<void> {
+  const filedIn = repo && repo !== item.repo ? repo : undefined;
   for (let i = 0; i < 3; i++) {
     const done = await db.write(async () => {
       const row = await lockItemRow(db, item);
-      if (!row || row.parts.every((p) => p.n !== part || p.filedAs === issue)) return true;
-      return await writeItemRow(db, { ...row, parts: row.parts.map((p) => (p.n === part ? { ...p, filedAs: issue } : p)) }, row.version);
+      if (!row || row.parts.every((p) => p.n !== part || (p.filedAs === issue && p.filedIn === filedIn))) return true;
+      return await writeItemRow(db, { ...row, parts: row.parts.map((p) => (p.n === part ? { ...p, filedAs: issue, ...(filedIn && { filedIn }) } : p)) }, row.version);
     });
     if (done) return;
   }

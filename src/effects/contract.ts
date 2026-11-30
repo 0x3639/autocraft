@@ -39,8 +39,11 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   | { kind: "close"; reason: "completed" | "not-planned" | "duplicate"; duplicateOf?: ItemKey; comment?: string }
   /** One of AutoCraft's own branches; `remote`: its repository (owner/name), else the PR's head repository. */
   | { kind: "delete-branch"; branch: string; remote?: string }
-  /** A follow-up issue for a non-blocking finding, or a regression found after the merge. */
-  | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean }
+  /**
+   * A follow-up issue for a non-blocking finding, or a regression found after the merge. `repo`: the tracked repo it is filed
+   * in when that is not the item's (a placement finding's upstream).
+   */
+  | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean; repo?: string }
   | { kind: "open-red-main-pr"; branch: string; base: string; title: string; body: string }
   | { kind: "close-red-main-pr"; branch: string }
   | { kind: "ask-author"; author: string; body: string }

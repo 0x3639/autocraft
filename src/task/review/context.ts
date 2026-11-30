@@ -13,6 +13,9 @@ import { changedHunks } from "./own-diff.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
 import { DELTA_PATH } from "./prompts.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
+import { loadRepoDeps } from "../../data/deps/index.ts";
+import { loadTrackedRepos } from "../../data/control/index.ts";
+import { repoGuidance } from "../../prompts/index.ts";
 
 export type { KindContext } from "../contract.ts";
 
@@ -23,7 +26,18 @@ export type ReviewContextDeps = {
   baseRef(db: Db, task: Task): Promise<string | null>;
   /** The PR's diff at the task's head, null when it names none: the session's own read (InputDeps.prDiff), so the size judged is the diff placed. */
   prDiff(db: Db, task: Task): Promise<DiffResult | null>;
+  /** The tracked repos `repo`'s default branch depends on, when the repo has guidance (which says what belongs upstream); else none. */
+  upstreams(db: Db, repo: string): Promise<string[]>;
 };
+
+/** The tracked repos a repo with guidance depends on (repo_deps), by name. */
+export async function guidedUpstreams(db: Db, repo: string): Promise<string[]> {
+  if (!repoGuidance(repo).trim()) return [];
+  const names = [...new Set((await loadRepoDeps(db, { repos: [repo] })).map((d) => d.upstream))].filter((u) => u !== repo);
+  if (!names.length) return [];
+  const tracked = await loadTrackedRepos(db, names);
+  return names.filter((n) => tracked.has(n));
+}
 
 export const reviewContextDeps: ReviewContextDeps = {
   ownDiffs: roundOwnDiffs,
@@ -33,6 +47,7 @@ export const reviewContextDeps: ReviewContextDeps = {
     return row?.base_ref ?? null;
   },
   prDiff: async (_db, task) => task.headAtStart ? await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff) : null,
+  upstreams: guidedUpstreams,
 };
 
 const short = (sha: string): string => sha.slice(0, 8);
@@ -108,13 +123,20 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
   }
 }
 
-/** The review task's own inputs by scope. A diff GitHub or git cannot give is an infra failure of layer github. */
+/**
+ * The review task's own inputs by scope. A diff GitHub or git cannot give is an infra failure of layer github. A full review
+ * and the final check list the upstreams a placement finding may name.
+ */
 export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<KindContext> {
   const ref = `${task.item.repo}#${task.item.number}`;
   if (task.scope === "post-merge") {
     const m = await deps.merged(task.item.repo, task.item.number);
     if (!m.ok) throw new InfraError("github", `what ${ref} landed could not be read: ${m.error}`);
     return { text: null, files: [], diff: m.text };
+  }
+  if (task.scope === "full" || task.scope === "final") {
+    const upstreams = await deps.upstreams(db, task.item.repo);
+    return { text: null, files: [], ...(upstreams.length && { upstreams }) };
   }
   if (task.scope !== "delta" || !task.headAtStart) return { text: null, files: [] };
   const d = await deltaOf(db, task, deps);

@@ -11,7 +11,7 @@ import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import type { NoticeSender } from "./notice.ts";
-import { guardCoreEffect, guardCoreRuns } from "../github/guard.ts";
+import { guardCoreEffect, guardCoreFiling, guardCoreRuns } from "../github/guard.ts";
 import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
@@ -185,13 +185,15 @@ async function deleteBranch(db: Db, d: WriterDeps, e: Of<"delete-branch">, row: 
  * starts (the part's `filedAs`, a regression's fix) is the outbox's, after the write (src/effects/outbox.ts afterIssueFiled).
  */
 async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<{ number: number; url: string }> {
-  const g = await grants(db, e);
+  const repo = e.repo ?? e.item.repo;
+  const g = await guardCoreFiling(db, e.item, e.as, repo);
+  if ("refused" in g) throw new Error(g.refused);
   if (mayHaveSent(row)) {
-    const line = (await marked(d, e.item, "issues?state=all", ".pull_request == null and ", row))[0];
+    const line = (await marked(d, { repo, number: e.item.number }, "issues?state=all", ".pull_request == null and ", row))[0];
     const [n, url] = line?.split(" ") ?? [];
     if (n && url && Number.isInteger(Number(n))) return { number: Number(n), url };
   }
-  return await createIssue({ db, login: ACTOR }, g.repo, d.exec, { repo: e.item.repo, target: itemId(e.item), title: e.title, body: e.body, action: "core-followup" },
+  return await createIssue({ db, login: ACTOR }, g, d.exec, { repo, target: itemId(e.item), title: e.title, body: e.body, action: "core-followup" },
     { by: "model", kind: "follow-up", model: null }, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
 }
 

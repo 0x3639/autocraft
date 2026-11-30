@@ -110,12 +110,19 @@ export const FINDING_CLASSES = ["regression", "security", "data-loss", "off-purp
 export type FindingClass = (typeof FINDING_CLASSES)[number];
 
 /**
+ * Where a finding says code belongs: in `upstream`, a tracked repo the item's repo depends on, as the repo's guidance says. Its
+ * follow-up issue is filed in that repo (`issueIn` "upstream") or in the item's own (`here`), as the guidance says.
+ */
+export type Placement = { upstream: string; issueIn: "upstream" | "here" };
+
+/**
  * A finding of a review, as the session reports it with its file and line claim. `class`: why it blocks, with `why` in one
  * sentence; absent on a blocking finding the review gave no valid class (a post-merge one is classed after the review,
  * src/task/review/classify.ts) and on every non-blocking one. `unread`: a blocking post-merge finding with no class that Jev
  * and Haiku could not read (an outage, no Task Runner took the call), as opposed to one both read and could not class.
+ * `placement`: code the PR adds or changes that belongs upstream; such a finding never blocks.
  */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true };
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; placement?: Placement };
 export type FollowUp = { title: string; body: string };
 
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
@@ -371,7 +378,11 @@ export type TextProblem = { field: string; message: string; text: string };
  * What a kind reads for its prompt beyond the item: text for the prompt, files placed under `/work/inputs`, and a diff that
  * takes the place of the PR's own diff when present (a delta review's, a post-merge review's).
  */
-export type KindContext = { text: string | null; files: { path: string; text: string }[]; diff?: string | null };
+export type KindContext = {
+  text: string | null; files: { path: string; text: string }[]; diff?: string | null;
+  /** A review's: the tracked repos the item's repo depends on, listed when the repo has guidance (placement findings name one). */
+  upstreams?: string[];
+};
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */
 export type KindModule = {
