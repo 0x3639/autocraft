@@ -4,7 +4,8 @@ import { ownerOf } from "../owners.ts";
 import type { Querier } from "../mirror.ts";
 import { overallsAt, type Suite } from "../merge/ci-approval.ts";
 import type { Db } from "../db/index.ts";
-import { recordRuns } from "../data/merge/index.ts";
+import { loadRunApprovals, recordRuns } from "../data/merge/index.ts";
+import { effectsDoneSince } from "../data/item/index.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 
@@ -128,17 +129,71 @@ export function parseChecks(repo: string, repository: Record<string, PrNode | nu
 /**
  * Stores checks rows and what follows from them (approvable runs). Each part reads its
  * rows in one query per batch and writes in multi-row statements: on Postgres every statement is a network round trip.
+ * `checks-changed` goes only for PRs whose stored reading changed (readingsOf), in the same write: the CI read polls every
+ * PR waiting on its checks each minute, and a reading that repeats the stored one gives the reducer nothing new.
  */
 export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISOString()): Promise<void> {
   // A PR read twice keeps its last reading: a multi-row upsert cannot touch one row twice.
   rows = [...new Map(rows.map((r) => [`${r.repo}#${r.number}`, r])).values()];
-  await saveCheckRows(db, rows.map((r) => ({
-    repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft ? 1 : 0, overall: r.overall, checks: JSON.stringify(r.checks),
-    mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,
-  })), at);
-  // Under the box identity no event says its permissions changed: a refused approval is tried again once a sync reads other waiting runs.
-  await recordRuns(db, rows, at, { recheckDenied: await githubIdentity(db) === "box" });
-  await emitChecks(db, rows.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null })));
+  if (!rows.length) return;
+  const keys = rows.map((r) => ({ repo: r.repo, number: r.number }));
+  // Read before the write lock is taken, so the lock covers only the database work.
+  const recheckDenied = await githubIdentity(db) === "box";
+  await db.write(async () => {
+    const before = await readingsOf(db, keys);
+    await saveCheckRows(db, rows.map((r) => ({
+      repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft ? 1 : 0, overall: r.overall, checks: JSON.stringify(r.checks),
+      mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,
+    })), at);
+    // Under the box identity no event says its permissions changed: a refused approval is tried again once a sync reads other waiting runs.
+    await recordRuns(db, rows, at, { recheckDenied });
+    const after = await readingsOf(db, keys);
+    const reran = await rerunsSettled(db, rows, before);
+    const changed = rows.filter((r) => { const k = `${r.repo}#${r.number}`; return before.get(k)?.sig !== after.get(k)?.sig || reran.has(k); });
+    await emitChecks(db, changed.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null })));
+  });
+}
+
+/**
+ * What the item facts read of each PR's stored CI: its checks row and its runs waiting for approval, without the times of
+ * the reads (`sig`), and when the checks were last read.
+ */
+async function readingsOf(db: Db, keys: { repo: string; number: number }[]): Promise<Map<string, { sig: string; fetchedAt: string | null }>> {
+  const [checks, runs] = await Promise.all([loadChecks(db, keys), loadRunApprovals(db, keys)]);
+  const out = new Map<string, { sig: string; fetchedAt: string | null }>();
+  for (const { repo, number } of keys) {
+    const k = `${repo}#${number}`;
+    const c = checks.get(k);
+    const a = c ? runs.get(`${k}@${c.head_oid}`) : undefined;
+    const sig = JSON.stringify([
+      c ? [c.head_oid, c.state, c.is_draft, c.overall, c.checks, c.mergeable, c.merge_state ?? null, c.maintainer_can_modify] : null,
+      a ? [a.head, a.runs, a.approved, a.reread, a.failed, a.crossRepo, a.approvedAt] : null,
+    ]);
+    out.set(k, { sig, fetchedAt: c?.fetched_at ?? null });
+  }
+  return out;
+}
+
+/**
+ * PRs whose CI re-run at the read head was done after their previous read: this read is the first after it, which ends the
+ * re-run in flight (src/item/facts.ts ciEffects) even when the reading repeats the stored one.
+ */
+async function rerunsSettled(db: Db, rows: readonly PrChecks[], before: ReadonlyMap<string, { fetchedAt: string | null }>): Promise<Set<string>> {
+  const since = new Map<string, string>();
+  for (const r of rows) {
+    const at = before.get(`${r.repo}#${r.number}`)?.fetchedAt;
+    if (at) since.set(`${r.repo}#${r.number}`, at);
+  }
+  if (!since.size) return new Set();
+  const earliest = [...since.values()].sort()[0]!;
+  const heads = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r.head_oid]));
+  const out = new Set<string>();
+  for (const e of await effectsDoneSince(db, rows.filter((r) => since.has(`${r.repo}#${r.number}`)), earliest)) {
+    const k = `${e.effect.item.repo}#${e.effect.item.number}`;
+    const x = e.effect;
+    if (x.kind === "rerun-failed" && x.head === heads.get(k) && (e.doneAt ?? e.createdAt) >= since.get(k)!) out.add(k);
+  }
+  return out;
 }
 
 /** Fetches and stores the checks of the given PRs (all open PRs of the repo when none are given). */

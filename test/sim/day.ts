@@ -10,6 +10,7 @@ import { performance } from "node:perf_hooks";
 import type { Db, DbEvent } from "../../src/db/index.ts";
 import { saveSettings } from "../../src/data/control/settings.ts";
 import { setStageLimit } from "../../src/data/control/limits.ts";
+import { STEP_STATS, takeStepStats } from "../../src/item/step-stats.ts";
 import { effectsStep, itemStep, sweepStep, taskStep, taskWork } from "../../src/runner/core-steps.ts";
 import { SWEEP_EVERY_MS } from "../../src/item/sweep.ts";
 import { emit } from "../../src/item/events.ts";
@@ -316,6 +317,11 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
           for (const r of rows) { const k = r.state === "waiting" ? `waiting (${r.wait_kind})` : r.state; states[k] = (states[k] ?? 0) + 1; }
           hourly.push({ hour, states });
           log(`sim hour ${hour}: ${w.state.writes.filter((x) => x.kind === "merge").length} merges, ${flights.size} task jobs, ${emits.length} emits, wall ${Math.round((performance.now() - wall0) / 1000)} s`);
+          if (STEP_STATS) {
+            const stats = takeStepStats();
+            const total = stats.reduce((n, [, c]) => n + c.steps, 0);
+            log(`  steps ${total}: ${stats.slice(0, 12).map(([k, c]) => `\n    ${c.steps} steps (${c.events} events, ${c.dry} dry, ${c.locked} locked, ${c.applied} applied before, ${c.changed} changed) ${k}`).join("")}`);
+          }
         }
       }
     };
