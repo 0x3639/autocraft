@@ -232,6 +232,7 @@ export function createHttpApi(): Api {
     },
     agents: {
       transcript: (runId, id) => get(`/api/agents/${runId}/transcripts/${id}`),
+      runTranscript: (runId) => get(`/api/agents/${runId}/transcript`),
     },
     transcriptStore: {
       status: () => get("/api/admin/transcript-store"),

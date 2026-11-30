@@ -1,4 +1,5 @@
 // Pointers to stored model-call transcripts (agent_run_transcripts); the objects themselves are in the transcript store (src/transcripts).
+// A running call's live events (live_transcript_chunks) stay in the database until its stored transcript replaces them.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 
@@ -19,7 +20,7 @@ const toRow = (r: Raw): TranscriptRow => ({
   lines: Number(r.lines), toolCount: Number(r.tool_count), lastTool: r.last_tool, createdAt: r.created_at,
 });
 
-/** Records one stored transcript: 1 statement. */
+/** Records one stored transcript, which replaces the run's live events: 2 statements. */
 export async function insertTranscript(db: Db, t: NewTranscript): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => {
@@ -27,7 +28,40 @@ export async function insertTranscript(db: Db, t: NewTranscript): Promise<void> 
       run_id: t.runId, call_id: t.callId, attempt: t.attempt, outcome: t.outcome, store: t.store, bucket: t.bucket, object_key: t.objectKey, bytes: t.bytes,
       raw_bytes: t.rawBytes, sha256: t.sha256, lines: t.lines, tool_count: t.toolCount, last_tool: t.lastTool, created_at: t.createdAt,
     }));
+    await q.run(q.k.deleteFrom("main.live_transcript_chunks").where("run_id", "=", t.runId));
   });
+}
+
+/** One batch of a running call's live events, as sent: its lines (JSONL), how many events it holds and how many were left out before it. */
+export type LiveChunk = { lines: string; events: number; omitted: number };
+
+/**
+ * Appends one batch of live events to a run, while the run holds less than `capChars` characters of them; past that only the
+ * count is kept (the batch's events count as left out): 2 statements.
+ */
+export async function appendLiveChunk(db: Db, c: { runId: number; callId: number; lines: string[]; omitted: number; atMs: number }, capChars: number): Promise<void> {
+  const q = queryDb(db);
+  const text = c.lines.join("\n");
+  await db.write(async () => {
+    const used = Number((await q.get(q.k.selectFrom("main.live_transcript_chunks").select((eb) => eb.fn.sum<number>("bytes").as("n")).where("run_id", "=", c.runId)))?.n ?? 0);
+    const fits = used + text.length <= capChars;
+    await q.run(q.k.insertInto("main.live_transcript_chunks").values({
+      run_id: c.runId, call_id: c.callId, lines: fits ? text : "", events: fits ? c.lines.length : 0, omitted: c.omitted + (fits ? 0 : c.lines.length), bytes: fits ? text.length : 0, at_ms: c.atMs,
+    }));
+  });
+}
+
+/** A run's live events in the order they came: 1 statement. */
+export async function loadLiveChunks(db: Db, runId: number): Promise<LiveChunk[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.live_transcript_chunks").select(["lines", "events", "omitted"]).where("run_id", "=", runId).orderBy("id"));
+  return rows.map((r) => ({ lines: String(r.lines), events: Number(r.events), omitted: Number(r.omitted) }));
+}
+
+/** Drops the live events of runs that never got a stored transcript, sent before `beforeMs`: 1 statement. */
+export async function pruneLiveChunks(db: Db, beforeMs: number): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => await q.run(q.k.deleteFrom("main.live_transcript_chunks").where("at_ms", "<", beforeMs)));
 }
 
 /** The transcripts of a run, oldest first: 1 statement. */

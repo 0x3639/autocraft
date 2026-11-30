@@ -128,7 +128,10 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
                   <td>{r.runner ?? "–"}</td>
                   <td>{r.model ?? "–"}</td>
                   <td className="num">{r.turns}</td>
-                  <td>{r.durationMs !== null ? span(r.durationMs) : t("running")}</td>
+                  <td>
+                    {r.durationMs !== null ? span(r.durationMs) : t("running")}
+                    {r.durationMs === null && r.progress && <span className="block max-w-[10rem] break-words text-ink/65">{r.progress}</span>}
+                  </td>
                   <td className="num text-right">{money(r.cost)}</td>
                 </tr>
               ))}
@@ -136,7 +139,7 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
                 <tr key={`x${r.id}`}>
                   <td colSpan={6} className="pt-1 text-ink/75">
                     {r.error && <span className="block break-words text-bad">{t("Try {n}", { n: r.try })}: {r.error}</span>}
-                    {r.agentRun && <Link to={`/agents/${r.agentRun}`} className="text-accent-ink underline">{t("Prompt and transcript of try {n}", { n: r.try })}</Link>}
+                    {r.agentRun && <Link to={`/agents/${r.agentRun}/transcript`} className="text-accent-ink underline">{t("Prompt and transcript of try {n}", { n: r.try })}</Link>}
                   </td>
                 </tr>
               ))}

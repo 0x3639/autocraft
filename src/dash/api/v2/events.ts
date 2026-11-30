@@ -138,7 +138,7 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
         id: run.id, try: run.try, runner: run.runner?.login ?? null, claimedAt: run.claimedAt, endedAt: run.endedAt, end: run.end?.end ?? null,
         outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost,
         model: call?.model ?? null, durationMs: run.endedAt ? Math.max(0, Date.parse(run.endedAt) - Date.parse(run.claimedAt)) : null,
-        error: staff ? endText(run.end) : null, agentRun: staff ? call?.agentRun ?? null : null,
+        error: staff ? endText(run.end) : null, agentRun: staff ? call?.agentRun ?? null : null, progress: staff && !run.endedAt ? call?.progress ?? null : null,
       };
     });
     const cost = runs.reduce((s, x) => s + x.cost, 0);

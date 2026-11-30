@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.5.5";
+export const HELPER_VERSION = "1.5.6";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -62,6 +62,7 @@ export const ROUTES = {
   heartbeat: "/api/remote/heartbeat",
   submit: "/api/remote/submit",
   transcript: "/api/remote/transcript",
+  live: "/api/remote/live",
   release: "/api/remote/release",
   tarball: "/api/remote/tarball",
   tool: "/api/remote/tool",
@@ -148,6 +149,7 @@ const capacity = { slots: 1, busy: 0 };
  * @property {string[]} mcpServers
  * @property {boolean} keepSession  keep the harness session after the call, for follow-up turns
  * @property {boolean} [transcriptAfter]  the server stores the full session: send it to ROUTES.transcript once the submit is accepted
+ * @property {boolean} [liveEvents]  the server shows the session while it runs: send its events to ROUTES.live in batches (liveSender)
  * @property {{ parentCallId: number }} [resume]
  * @property {{ claude?: { args: string[], agents?: string } }} hints
  */
@@ -3309,7 +3311,8 @@ async function execute(b, x) {
       return { giveBack: late, noStrike: true };
     }
     const c = adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, mounts, taskDir: x.taskDir, mcpFile, sessionDir, resumeId, lease: { server, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
-    const r = await harness(c, b, x.beat ?? null, x.signal, adapter, x.root);
+    const live = b.liveEvents && x.lease ? liveSender(x.lease) : null;
+    const r = await harness(c, b, x.beat ?? null, x.signal, adapter, x.root, live);
     const reply = adapter.parse(r.stdout, x.model);
     if (r.gone) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
@@ -3394,6 +3397,83 @@ export function transcriptOf(ev) {
   return undefined;
 }
 
+/** How often a batch of live events goes, and the most a batch holds (src/remote/protocol.ts LIVE_FLUSH_S, LIVE_BATCH_EVENTS, LIVE_BATCH_MAX, LIVE_STRING_MAX). */
+const LIVE_FLUSH_MS = scaled(2000);
+const LIVE_BATCH_EVENTS = 50;
+const LIVE_BATCH_MAX = 512 * 1024;
+const LIVE_STRING_MAX = 16_000;
+/** Characters of live events one call sends at most; later events are only counted. */
+const LIVE_CALL_MAX = 8 * 1024 * 1024;
+/** Harness events the live view never shows: partial-message deltas and rate-limit notices. */
+const LIVE_SKIP = /^\{\s*"type"\s*:\s*"(?:stream_event|rate_limit_event)"/;
+
+/**
+ * A value with every string longer than LIVE_STRING_MAX cut, saying how much was cut, and image data replaced by its size.
+ * @param {unknown} v @returns {unknown}
+ */
+function liveValue(v) {
+  if (typeof v === "string") return v.length > LIVE_STRING_MAX ? `${v.slice(0, LIVE_STRING_MAX)}\n[${v.length - LIVE_STRING_MAX} more characters in the stored transcript]` : v;
+  if (Array.isArray(v)) return v.map(liveValue);
+  if (!v || typeof v !== "object") return v;
+  const o = /** @type {Record<string, any>} */ (v);
+  const data = o.type === "image" ? (typeof o.source?.data === "string" ? o.source.data : typeof o.data === "string" ? o.data : null) : null;
+  if (data !== null) return { type: "image", omitted: `${Math.round(data.length * 0.75)} bytes` };
+  return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, liveValue(x)]));
+}
+
+/** A transcript line for the live view: long strings cut (liveValue). @param {string} line */
+export function liveLine(line) {
+  if (line.length <= LIVE_STRING_MAX) return line;
+  try { return JSON.stringify(liveValue(JSON.parse(line))); } catch { return null; }
+}
+
+/**
+ * Sends a running call's events to ROUTES.live for its live transcript, in batches: one LIVE_FLUSH_MS after the first event
+ * of a batch, or at once when LIVE_BATCH_EVENTS are waiting. Best effort: one send at a time, no retry, a short timeout; the
+ * events of a failed send, and those past the batch or call limits, are only counted (`omitted` of the next send). A 410
+ * ends the sending. Nothing here waits on the harness or slows it.
+ * @param {LeaseRecord} lease
+ */
+function liveSender(lease) {
+  /** @type {string[]} */
+  let batch = [];
+  let chars = 0, omitted = 0, total = 0, busy = false, ended = false, closed = false, gone = false;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  const flush = () => {
+    clearTimeout(timer); timer = undefined;
+    if (busy || gone || (!batch.length && !omitted)) return;
+    const lines = redact(batch.join("\n")).split("\n"), left = omitted;
+    batch = []; chars = 0; omitted = 0; busy = true;
+    void api(lease.server, ROUTES.live, lease.secret, { events: lines, ...(left > 0 && { omitted: left }) }, { timeoutMs: 10_000 })
+      .catch((e) => { if (e instanceof Gone) gone = true; else omitted += left + lines.length; })
+      .finally(() => {
+        busy = false;
+        if (closed) return;
+        if (ended) { closed = true; flush(); }
+        else if (batch.length >= LIVE_BATCH_EVENTS) flush();
+        else if (batch.length && !timer) { timer = setTimeout(flush, LIVE_FLUSH_MS); timer.unref?.(); }
+      });
+  };
+  return {
+    /** @param {string} line a transcript line, `{"at","event"}` */
+    add(line) {
+      if (gone || ended) return;
+      const l = liveLine(line);
+      if (l === null || total + l.length > LIVE_CALL_MAX || chars + l.length > LIVE_BATCH_MAX) { omitted++; return; }
+      batch.push(l); chars += l.length; total += l.length;
+      if (batch.length >= LIVE_BATCH_EVENTS && !busy) flush();
+      else if (!timer) { timer = setTimeout(flush, LIVE_FLUSH_MS); timer.unref?.(); }
+    },
+    /** The harness ended: what is waiting goes in one last send (after the one in flight), then nothing more. */
+    end() {
+      if (ended) return;
+      ended = true;
+      if (!busy) { closed = true; flush(); }
+    },
+  };
+}
+
 /**
  * Runs the sandboxed harness: stdin in, stopped at the bundle's timeout, when the lease is gone or when `signal` aborts.
  * With a lease, the spawn moves its heartbeats to `running` (the time limit counts from there, here and on the server)
@@ -3401,9 +3481,10 @@ export function transcriptOf(ev) {
  * what the adapter reads (`compact`), and the tail of plain-text lines, which goes with stderr.
  * On macOS the harness runs in its own process group, recorded beside the slot, so a helper that crashed leaves a group
  * the next taker of the slot can stop (stopOrphan).
- * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root
+ * With `live`, each event line also goes to the live transcript.
+ * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live]
  */
-function harness(c, b, beat, signal, adapter, root) {
+function harness(c, b, beat, signal, adapter, root, live = null) {
   return new Promise((resolve) => {
     const group = process.platform === "darwin" && !!root;
     const p = spawn(c.cmd, c.args, { env: c.env, stdio: ["pipe", "pipe", "pipe"], ...(c.cwd && { cwd: c.cwd }), ...(group && { detached: true }) });
@@ -3421,9 +3502,8 @@ function harness(c, b, beat, signal, adapter, root) {
     /** @type {Events} */
     const events = { head: [], tail: [], omitted: 0 };
     let headChars = 0, tailChars = 0;
-    /** One event line for the transcript, the slot's root taken off. @param {string} l @param {string} at */
-    const record = (l, at) => {
-      const line = `{"at":"${at}","event":${root ? unrootedEvent(l, root) : l}}`;
+    /** One event line for the transcript, the slot's root taken off. @param {string} line the `{"at","event"}` line */
+    const record = (line) => {
       if (events.tail.length === 0 && headChars + line.length <= EVENTS_HEAD) { events.head.push(line); headChars += line.length; return; }
       events.tail.push(line); tailChars += line.length;
       while (tailChars > EVENTS_TAIL && events.tail.length > 1) { tailChars -= /** @type {string} */ (events.tail.shift()).length; events.omitted++; }
@@ -3435,7 +3515,11 @@ function harness(c, b, beat, signal, adapter, root) {
     const kill = () => { signalRun("SIGTERM"); setTimeout(() => signalRun("SIGKILL"), 5000).unref(); };
     /** @param {string} l @param {string} at */
     const keep = (l, at) => {
-      if (b.transcriptAfter && l.startsWith("{") && l.trimEnd().endsWith("}")) record(l.trimEnd(), at);
+      if ((b.transcriptAfter || live) && l.startsWith("{") && l.trimEnd().endsWith("}")) {
+        const e = l.trimEnd(), line = `{"at":"${at}","event":${root ? unrootedEvent(e, root) : e}}`;
+        if (b.transcriptAfter) record(line);
+        if (live && !LIVE_SKIP.test(e)) live.add(line);
+      }
       const k = adapter.compact(l);
       if (k !== null) { kept.push(k); stamps.push(at); }
       else if (!l.startsWith("{") && l.trim()) tail = `${tail}${l}\n`.slice(-STDOUT_TAIL);
@@ -3468,6 +3552,7 @@ function harness(c, b, beat, signal, adapter, root) {
       clearTimeout(timer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
       if (group) rmSync(groupFile, { force: true });
       if (partial) keep(partial, new Date().toISOString());
+      live?.end();
       const text = tail ? `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}stdout: ${tail}` : stderr;
       resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected });
     };

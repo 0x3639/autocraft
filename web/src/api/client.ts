@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor } from "./topics";
 import { usePageProject, withProject } from "./scope";
 import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, StatsResponse, V2Enabled } from "./v2";
-import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView } from "./types";
+import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView } from "./types";
 import type {
   DownloadsReport,
   DownloadsRange,
@@ -251,6 +251,8 @@ export interface Api {
   agents: {
     /** One full transcript of a run; operators and maintainers only. */
     transcript(runId: number, id: number): Promise<TranscriptView>;
+    /** A run's newest stored transcript, or its live events while none is stored; operators and maintainers only. */
+    runTranscript(runId: number): Promise<RunTranscriptView>;
   };
   /** Operator only: where model-call transcripts are stored. `test` without input checks the active store. */
   transcriptStore: {

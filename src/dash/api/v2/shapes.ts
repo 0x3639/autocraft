@@ -112,8 +112,10 @@ export type EventRunShape = ItemRunShape & {
   model: string | null;
   /** From claim to end; null while it runs. */
   durationMs: number | null;
-  /** Staff only: the agent run that holds the prompt and transcript (`/agents/<id>`). */
+  /** Staff only: the agent run of the try's latest model call, whose transcript (live while it runs) is at `/agents/<id>/transcript`. */
   agentRun: number | null;
+  /** Staff only, while the try runs: the Task Runner's latest progress line of that call. */
+  progress: string | null;
 };
 
 export type EventTaskShape = {

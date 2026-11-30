@@ -1,9 +1,11 @@
-// The full transcript of one attempt of a model call: model text, thinking, each tool call with its arguments and result.
+// The full transcript of one attempt of a model call: model text, thinking, each tool call with its arguments and result. A run's
+// page (`/agents/<run>/transcript`) shows its newest stored transcript, or, until one is stored, the events its Task Runner
+// sent while the call ran, following them as they come.
 import { useState } from "react";
 import { BrainIcon, ChatTextIcon, DownloadSimpleIcon, FlagCheckeredIcon, GearSixIcon, TerminalWindowIcon, UserIcon, WrenchIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
-import type { AgentRunTranscript, TranscriptEntry, TranscriptView } from "../../api/types";
+import type { AgentRunTranscript, RunTranscriptView, TranscriptEntry, TranscriptView } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { num } from "../../lib/format";
 import { Badge } from "../../ui/atoms/Badge";
@@ -119,6 +121,65 @@ function TranscriptBody({ v }: { v: TranscriptView }) {
         </p>
       )}
     </>
+  );
+}
+
+/** The live events of a run that has no stored transcript yet. The status line announces only the entry count, politely. */
+function LiveBody({ v }: { v: RunTranscriptView & { live: NonNullable<RunTranscriptView["live"]> } }) {
+  const x = v.live;
+  return (
+    <>
+      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
+        <span className="num font-medium">
+          {t("Run")} {v.runId}
+        </span>
+        <Badge tone={v.running ? "accent" : "neutral"}>{v.running ? t("Running") : t("Ended")}</Badge>
+        <span className="num text-ink/65" role="status" aria-live="polite">
+          {num(x.events)} {t("events")}
+        </span>
+      </div>
+      {x.earlier > 0 && (
+        <p className="mt-2 text-sm text-ink/60">
+          {num(x.earlier)} {t("earlier entries not shown")}
+        </p>
+      )}
+      <ol className="mt-3 divide-y divide-line">
+        {x.entries.map((e, i) => (
+          <Entry key={x.earlier + i} e={e} />
+        ))}
+      </ol>
+    </>
+  );
+}
+
+function StoredTranscript({ runId, id }: { runId: number; id: number }) {
+  const q = useQuery<TranscriptView>(`transcript-${runId}-${id}`, (a) => a.agents.transcript(runId, id));
+  if (q.error) return <ErrorLine error={q.error.message} className="mt-3" />;
+  return q.data ? <TranscriptBody v={q.data} /> : <p className="mt-3 text-sm text-ink/50">{t("Loading.")}</p>;
+}
+
+export function RunTranscriptPage({ params }: ViewProps) {
+  const runId = Number(params.id);
+  const q = useQuery<RunTranscriptView>(`run-transcript:${runId}`, (a) => a.agents.runTranscript(runId));
+  const v = q.data;
+  return (
+    <HostFrame.Provider value={{ title: t("Transcript"), back: { to: "/agents", label: t("Agents") } }}>
+      <Page title={t("Transcript")}>
+        {q.error && <ErrorLine error={q.error.message} className="mt-3" />}
+        {!v && !q.error && <p className="mt-3 text-sm text-ink/50">{t("Loading.")}</p>}
+        {v?.transcript && <StoredTranscript runId={runId} id={v.transcript.id} />}
+        {v && !v.transcript && v.live && <LiveBody v={{ ...v, live: v.live }} />}
+        {v && !v.transcript && !v.live && (
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
+            <span className="num font-medium">
+              {t("Run")} {v.runId}
+            </span>
+            <Badge tone={v.running ? "accent" : "neutral"}>{v.running ? t("Running") : t("Ended")}</Badge>
+            <span className="text-ink/65">{v.running ? t("No events yet.") : t("This run has no transcript.")}</span>
+          </div>
+        )}
+      </Page>
+    </HostFrame.Provider>
   );
 }
 

@@ -899,6 +899,17 @@ export type TranscriptEntry = {
   sub?: boolean;             // from a subagent (the explorer)
 };
 export type TranscriptView = { runId: number; transcript: AgentRunTranscript; entries: TranscriptEntry[]; omitted: number };
+/**
+ * A run's transcript page: the newest stored transcript (its entries read with `agents.transcript`), or, until one is stored,
+ * the live events the Task Runner sent while the call ran: the latest entries, `earlier` counting those before them.
+ */
+export type RunTranscriptView = {
+  runId: number;
+  running: boolean;
+  progress: string | null;   // running: the Task Runner's latest progress line
+  transcript: AgentRunTranscript | null;
+  live: { entries: TranscriptEntry[]; events: number; earlier: number } | null;
+};
 /** Where transcripts are stored; `active` null: transcripts are off. `source`: the admin setting or the environment. */
 export type TranscriptStoreStatus = {
   active: { kind: "local" | "s3"; source: "settings" | "environment"; dir: string | null; endpoint: string | null; bucket: string | null; prefix: string; accessKeyId: string | null } | null;

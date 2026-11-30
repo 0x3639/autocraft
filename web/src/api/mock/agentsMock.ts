@@ -1,6 +1,7 @@
-// Model-call transcripts and the transcript store on fake data: runs 4000 to 5011 finished, every fifth one failed after a retry.
+// Model-call transcripts and the transcript store on fake data: runs 4000 to 5011 finished, every fifth one failed after a retry;
+// runs from 5100 run now, with the live events their Task Runner sent so far.
 import type { Api } from "../client";
-import type { AgentRunTranscript, TranscriptEntry, TranscriptStoreStatus, TranscriptView } from "../types";
+import type { AgentRunTranscript, RunTranscriptView, TranscriptEntry, TranscriptStoreStatus, TranscriptView } from "../types";
 import { NOW } from "./fixtures";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
@@ -50,6 +51,16 @@ export function createAgentsMock(): Pick<Api, "agents" | "transcriptStore"> {
         const t = transcriptsOf(runId).find((x) => x.id === id);
         if (!t) return Promise.reject(new Error(`run ${runId} has no transcript ${id}`));
         const v: TranscriptView = { runId, transcript: t, entries: TRANSCRIPT_ENTRIES(startedAt(runId)), omitted: 0 };
+        return wait(v);
+      },
+      runTranscript(runId) {
+        const stored = transcriptsOf(runId).at(-1) ?? null;
+        const running = runId >= 5100;
+        const entries = TRANSCRIPT_ENTRIES(NOW - 3 * MIN).slice(0, -2);
+        const v: RunTranscriptView = {
+          runId, running, progress: running ? "Running cargo test -p png" : null, transcript: stored,
+          live: stored || !running ? null : { entries, events: entries.length + 3, earlier: 0 },
+        };
         return wait(v);
       },
     },

@@ -1664,6 +1664,17 @@ export interface LeaderLeases {
   expires_ms: number;
 }
 
+export interface LiveTranscriptChunks {
+  id: Generated<number>;
+  run_id: number;
+  call_id: number;
+  lines: string;
+  events: number;
+  omitted: Generated<number>;
+  bytes: number;
+  at_ms: number;
+}
+
 export interface LivenessItems {
   repo: string;
   number: number;
@@ -3277,6 +3288,7 @@ export interface DB {
   lane_next: LaneNext;
   lane_state: LaneState;
   leader_leases: LeaderLeases;
+  live_transcript_chunks: LiveTranscriptChunks;
   liveness_items: LivenessItems;
   liveness_state: LivenessState;
   main_ci: MainCi;
@@ -3520,6 +3532,7 @@ export interface DB {
   "main.lane_next": LaneNext;
   "main.lane_state": LaneState;
   "main.leader_leases": LeaderLeases;
+  "main.live_transcript_chunks": LiveTranscriptChunks;
   "main.liveness_items": LivenessItems;
   "main.liveness_state": LivenessState;
   "main.main_ci": MainCi;
@@ -3767,6 +3780,7 @@ export const COLUMNS = {
   lane_next: ["lane", "total", "items", "at"],
   lane_state: ["kind", "step", "repo", "value", "job_id", "at"],
   leader_leases: ["role", "holder", "epoch", "expires_ms"],
+  live_transcript_chunks: ["id", "run_id", "call_id", "lines", "events", "omitted", "bytes", "at_ms"],
   liveness_items: ["repo", "number", "kind", "verdict", "cause", "state", "wait", "phase", "since", "checked_at"],
   liveness_state: ["id", "checked_at", "open"],
   main_ci: ["repo", "head_sha", "branch", "state", "failing", "checks", "committed_at", "headline", "first_seen_at", "state_changed_at", "updated_at", "settled_state"],

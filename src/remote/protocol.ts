@@ -29,6 +29,8 @@ export const ROUTES = {
   submit: "/api/remote/submit",
   /** Lease secret of an attempt just submitted. Body `TranscriptUpload`, reply `{ ok: true }`, or 410 when no transcript is awaited for it (none asked, already sent, or past TRANSCRIPT_WAIT_S). */
   transcript: "/api/remote/transcript",
+  /** Lease secret of a live lease whose bundle asked for live events (`TaskBundle.liveEvents`). Body `LiveEvents`, reply `{ ok: true }`, or 410 when the lease is gone. */
+  live: "/api/remote/live",
   /** Lease secret. Body `Release`, reply `{ ok: true }`: the call goes back to the queue without using an attempt (the helper is too old, or its platform or harness login is missing). */
   release: "/api/remote/release",
   /** Lease secret. A private repo's checkout or a workspace entry as a tar stream: `?repo=<name>&sha=<sha>`. */
@@ -268,6 +270,8 @@ export type TaskBundle = {
   keepSession: boolean;
   /** The server stores the call's full session, set only on an instance with a transcript store: whatever the outcome, once the submit is accepted the helper sends it to ROUTES.transcript (helpers from 1.5.2). */
   transcriptAfter?: boolean;
+  /** The server shows the session while it runs, set only with `transcriptAfter`: the helper sends the harness's events to ROUTES.live in batches as they come (helpers from 1.5.6). */
+  liveEvents?: boolean;
   /** A follow-up turn: resume this helper's session of the parent call instead of starting one. The helper resumes with the session id it recorded; the hints never carry `--resume`. */
   resume?: { parentCallId: number };
   /** Exact arguments for adapters that can use them; an adapter without hints builds its own from the fields above. */
@@ -301,6 +305,19 @@ export const TRANSCRIPT_MAX = 16 * 1024 * 1024;
 export type TranscriptUpload = { transcript: string };
 /** How long after an accepted submit the server takes the attempt's transcript. */
 export const TRANSCRIPT_WAIT_S = 10 * 60;
+
+/**
+ * Events of a running call, for its live transcript: each a transcript line `{"at", "event"}` as JSON text, the slot's root
+ * taken off, known secrets redacted and long strings cut to LIVE_STRING_MAX. At most LIVE_BATCH_MAX characters of lines per
+ * send; `omitted` counts the events the helper left out since its last accepted send (a failed send, its own per-call cap).
+ * The helper sends a batch at most every LIVE_FLUSH_S, or sooner once LIVE_BATCH_EVENTS are waiting; a failed send is
+ * dropped, never retried, and never holds up the call. The final transcript replaces the live events.
+ */
+export type LiveEvents = { events: string[]; omitted?: number };
+export const LIVE_FLUSH_S = 2;
+export const LIVE_BATCH_EVENTS = 50;
+export const LIVE_BATCH_MAX = 512 * 1024;
+export const LIVE_STRING_MAX = 16_000;
 
 export type Submit =
   | { ok: true; text: string; /** The full model id the harness reported (e.g. from the CLI's result); matched by family against the claim's model for the tier. */ model: string; usage: Usage; /** Per model id, subagents (the explorer) included; `usage` is the whole call when this is absent. */ modelUsage?: Record<string, Usage>; /** The harness's cost for the whole call at list price, when it reports one (the Claude CLI's `total_cost_usd`). */ costUsd?: number; turns?: number; /** The harness session id, kept by the helper for follow-ups. */ sessionId?: string; /** Tool uses in order, subagents included. */ tools?: SubmitTool[]; transcript?: string; durationMs: number }

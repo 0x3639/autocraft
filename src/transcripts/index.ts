@@ -32,7 +32,7 @@ export const SETTING_KEY = "transcript_store";
 const SECRET_AAD = "settings:transcript_store";
 /** Per entry and per page, what the transcript view returns; the download has everything. */
 const ENTRY_TEXT_MAX = 20_000;
-const ENTRIES_MAX = 4000;
+export const ENTRIES_MAX = 4000;
 
 type Saved = { kind: "local" } | { kind: "s3"; endpoint: string; bucket: string; prefix: string; accessKeyId: string; secret: string | null };
 export type ActiveStore =

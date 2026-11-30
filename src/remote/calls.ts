@@ -23,6 +23,7 @@ import { ERROR_MAX } from "../data/inference/types.ts";
 import type { ClaimFacts, LiveLease, PollRow, QueueSnapshot, RefusalRetry, RunnerSnapshot } from "../data/runners/index.ts";
 import { familyOf, isEffort, isTier, meetsEffort, modelsOf, REMOTE_MODELS_KEY, TIERS } from "./mode.ts";
 import { expectTranscript, storeCallTranscript, takeTranscript, transcriptAwaited, transcriptsOn } from "../transcripts/index.ts";
+import { addLiveEvents, pruneLiveEvents } from "../transcripts/live.ts";
 import { ACCEPTED_PROTOCOLS, CLAIM_ID_TTL_S, ROUTES, TRANSCRIPT_MAX, TRANSCRIPT_WAIT_S, type Claim, type ClaimReply, type Effort, type HarnessId, type Heartbeat, type Release, type Reserve, type Submit, type SubmitReply, type TaskBundle, type Tier } from "./protocol.ts";
 import { claimReposOf } from "./my-repos.ts";
 import { skipsIn, taskOfStep } from "./my-tasks.ts";
@@ -154,6 +155,7 @@ export async function expireLeases(db: Db, nowMs: number = Date.now(), id?: numb
 /** Deletes ended calls, finished check relays, lease tombstones, drops and cool-offs that no longer count, and the last status of deleted tokens. The dashboard runs it once a minute. */
 export async function pruneRemote(db: Db, nowMs: number = Date.now()): Promise<void> {
   await runners.pruneRemote(db, nowMs);
+  await pruneLiveEvents(db, nowMs);
 }
 
 /**
@@ -673,7 +675,7 @@ export async function bundleOf(db: Db, secret: string | undefined): Promise<Task
   // A claim always records its harness.
   if (!l || l.harness === null) return null;
   const cut = l.lease.leaseTimeoutMs === null ? {} : { timeoutSeconds: Math.floor(l.lease.leaseTimeoutMs / 1000) };
-  return { ...forHarness(JSON.parse(l.bundle) as Omit<TaskBundle, "callId">, l.harness as HarnessId, l.lease.root ?? "", l.harnessVersion), ...cut, callId: l.lease.id, ...(await transcriptsOn(db) && { transcriptAfter: true }) };
+  return { ...forHarness(JSON.parse(l.bundle) as Omit<TaskBundle, "callId">, l.harness as HarnessId, l.lease.root ?? "", l.harnessVersion), ...cut, callId: l.lease.id, ...(await transcriptsOn(db) && { transcriptAfter: true, liveEvents: true }) };
 }
 
 /** A plain one-line progress text from the helper: control characters removed, scrubbed, cut. */
@@ -692,6 +694,14 @@ export async function heartbeat(db: Db, secret: string | undefined, raw: unknown
     root = l.root;
   }
   return (await runners.heartbeatLease(db, secret, { progress: progressLine(text === null ? null : unrooted(text, root)), phase: h?.phase ?? null }, nowMs)) !== null;
+}
+
+/** Takes a batch of a running call's events for its live transcript (src/transcripts/live.ts); false when the lease is gone (the route answers 410). */
+export async function liveEvents(db: Db, secret: string | undefined, raw: unknown, nowMs: number = Date.now()): Promise<boolean> {
+  const l = await liveLease(db, secret, nowMs);
+  if (!l) return false;
+  await addLiveEvents(db, l, raw, nowMs);
+  return true;
 }
 
 const count = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);

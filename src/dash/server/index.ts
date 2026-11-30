@@ -52,7 +52,7 @@ import { scaled, TIME_SCALE } from "../../remote/time-scale.ts";
 import { isBusy } from "../../db.ts";
 import { hasFreshRunner, parseStatus, storeStatus } from "../../remote/helpers.ts";
 import { addressKey, parseLoginStart, pollLogin, startLogin } from "../../remote/device-login.ts";
-import { ENCODINGS, ROUTES, toolContent, TRANSCRIPT_MAX, type ClaimReply, type LoginPollReply, type LoginStartReply, type StatusReply, type ToolReply } from "../../remote/protocol.ts";
+import { ENCODINGS, LIVE_BATCH_MAX, ROUTES, toolContent, TRANSCRIPT_MAX, type ClaimReply, type LoginPollReply, type LoginStartReply, type StatusReply, type ToolReply } from "../../remote/protocol.ts";
 import { userReserve } from "../../remote/reserve.ts";
 import { startLiveness } from "../../remote/liveness.ts";
 import { WORKSPACE_SERVER } from "../../build/workspace-tools.ts";
@@ -75,6 +75,8 @@ export const SUBMIT_BODY_LIMIT = 8 * 1024 * 1024;
 const TRANSCRIPT_BODY_LIMIT = TRANSCRIPT_MAX + 4 * 1024 * 1024;
 /** A task tool call: a `check` call carries the whole patch, as the local bridge allows. */
 const TOOL_BODY_LIMIT = 2 * 1024 * 1024;
+/** A batch of live events: LIVE_BATCH_MAX characters of lines, which JSON escaping makes larger. */
+const LIVE_BODY_LIMIT = 3 * LIVE_BATCH_MAX;
 /** A workspace `write` carries a file of up to 2 MiB, which JSON escaping can make several times larger. */
 const WORKSPACE_BODY_LIMIT = 12 * 1024 * 1024;
 const toolBodyLimit = (server: string): number => (server === WORKSPACE_SERVER ? WORKSPACE_BODY_LIMIT : TOOL_BODY_LIMIT);
@@ -292,6 +294,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const remoteStatusLimit = new RateLimiter(share(120), 60_000);
   // Bundle, heartbeat, release and submit of one lease: a heartbeat every 30 seconds and retries.
   const remoteLeaseLimit = new RateLimiter(share(120), 60_000);
+  // Live event batches of one lease: one every LIVE_FLUSH_S at most, sooner in bursts.
+  const remoteLiveLimit = new RateLimiter(share(120), 60_000);
   // Tool calls of one remote call (item, reference and check tools together).
   const remoteToolLimit = new RateLimiter(share(300), 60_000);
   const remoteArchiveLimit = new RateLimiter(share(20), 60_000); // tarball fetches per lease
@@ -932,12 +936,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         return await remote.uploadTranscript(db, bearer, await readRemoteJson(req, TRANSCRIPT_BODY_LIMIT)) ? reply(200, { ok: true }) : late();
       }
       const tool = path.startsWith(`${ROUTES.tool}/`) ? /^([a-z][a-z0-9_-]{0,40})\/([a-z][a-z0-9_]{0,60})$/.exec(path.slice(ROUTES.tool.length + 1)) : null;
-      if (![ROUTES.bundle, ROUTES.heartbeat, ROUTES.submit, ROUTES.release, ROUTES.tarball].includes(path as never) && !tool) return reply(404, { error: "not found" });
+      if (![ROUTES.bundle, ROUTES.heartbeat, ROUTES.live, ROUTES.submit, ROUTES.release, ROUTES.tarball].includes(path as never) && !tool) return reply(404, { error: "not found" });
       // An unknown secret counts against the address; a known one whose lease ended or went back to the queue is answered 410.
       const state = await remote.leaseState(db, bearer);
       if (!state) {
         if (!mcpLimitIp.allow(clientIp(req))) return tooMany();
         return reply(401, { error: "a lease secret is required (Authorization: Bearer <secret>)" }, { "www-authenticate": 'Bearer realm="autocraft"' });
+      }
+      if (path === ROUTES.live) {
+        if (!remoteLiveLimit.allow(String(state.id))) return tooMany();
+        return await remote.liveEvents(db, bearer, await readRemoteJson(req, LIVE_BODY_LIMIT)) ? reply(200, { ok: true }) : reply(410, { error: "the lease is gone (expired, withdrawn or already submitted)" });
       }
       if (path !== ROUTES.tarball && !tool && !remoteLeaseLimit.allow(String(state.id))) return tooMany();
       const gone = (): void => reply(410, { error: "the lease is gone (expired, withdrawn or already submitted)" });

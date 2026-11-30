@@ -1069,6 +1069,21 @@ CREATE TABLE IF NOT EXISTS agent_run_transcripts (
 );
 CREATE INDEX IF NOT EXISTS agent_run_transcripts_run ON agent_run_transcripts(run_id, id);
 
+-- Live events of a running model call (ROUTES.live), in the batches the Task Runner sent them, cleaned like a stored
+-- transcript's lines. The call's stored transcript replaces them; rows of a run that never got one go after a week.
+CREATE TABLE IF NOT EXISTS live_transcript_chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  call_id INTEGER NOT NULL,
+  lines TEXT NOT NULL,                -- JSONL, one {at, event} per line
+  events INTEGER NOT NULL,
+  omitted INTEGER NOT NULL DEFAULT 0, -- events left out before this batch (by the Task Runner, or past the per-run cap)
+  bytes INTEGER NOT NULL,
+  at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS live_transcript_chunks_run ON live_transcript_chunks(run_id, id);
+CREATE INDEX IF NOT EXISTS live_transcript_chunks_at ON live_transcript_chunks(at_ms);
+
 -- Transcripts a Task Runner may still send (ROUTES.transcript) for an attempt it has just submitted, by the lease secret's
 -- hash: the upload takes its row, and rows past `until_ms` are dropped on the next insert.
 CREATE TABLE IF NOT EXISTS transcript_waits (
