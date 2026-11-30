@@ -232,8 +232,9 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
           : t("Implementation started by {login}; the pull request comes back with one recommendation.", who));
         break;
       case "fix": {
-        // A bare fix-up takes over the parts planned on the review's recommendation too.
-        const named = c.parts ?? r.parts.filter((p) => p.state === "listed" || (p.state === "planned" && p.recommended)).map((p) => p.n);
+        // A bare fix-up takes over the parts planned on the review's recommendation too, and leaves code that belongs upstream
+        // to its follow-up: moving it is not a change to this PR.
+        const named = c.parts ?? r.parts.filter((p) => (p.state === "listed" && !p.placement) || (p.state === "planned" && p.recommended)).map((p) => p.n);
         const planned: number[] = [];
         const done: number[] = [];
         for (const p of r.parts) {

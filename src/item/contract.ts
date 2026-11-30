@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import type { FindingClass, InfraLayer, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import type { FindingClass, InfraLayer, Placement, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -79,13 +79,16 @@ export type Part = {
   droppedAt?: string;
   /** The head the push that fixed it made. */
   fixedAt?: string;
-  /** The follow-up issue filed for it. */
+  /** Code that belongs upstream (a review's placement finding): it is filed as a follow-up, never fixed by a bare fix-up. */
+  placement?: Placement;
+  /** The follow-up issue filed for it, and its repo when that is not the item's. */
   filedAs?: number;
   /**
    * Planned only because the full review of an item approved for merge recommended fixing it (it does not block): a fix of it
    * that will not be tried again at the head lists it again, as a follow-up, and the merge goes on.
    */
   recommended?: true;
+  filedIn?: string;
 };
 
 // ---- waits (5.1) ----------------------------------------------------------------------------------------------------------

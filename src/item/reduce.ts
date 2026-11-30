@@ -644,8 +644,9 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     const said = f.n ?? Math.max(0, ...before) + 1 + i;
     const n = taken.has(said) ? free() : said;
     taken.add(n);
-    const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, taskId: task.id, state: "listed" };
-    added.push(approved && (f.blocking || recommends(said)) ? plan(part) : part);
+    const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), taskId: task.id, state: "listed" };
+    // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
+    added.push(approved && (f.blocking || (recommends(said) && !f.placement)) ? plan(part) : part);
   });
   if (added.length) row.parts = [...row.parts, ...added];
 }

@@ -3,7 +3,7 @@
 // rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
+import { REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
@@ -41,12 +41,27 @@ export function classOf(v: unknown): FindingClass | null | "unknown" | undefined
 }
 
 /**
+ * A finding's placement: an upstream the task listed (matched without case), with where its follow-up is filed ("here" unless
+ * the report says "upstream"). Undefined for anything else.
+ */
+function placementOf(v: unknown, upstreams: readonly string[]): Placement | undefined {
+  const o = v as Record<string, unknown> | null;
+  if (!o || typeof o !== "object" || typeof o.upstream !== "string") return undefined;
+  const want = o.upstream.trim().toLowerCase().replace(/^.*\//, "");
+  const upstream = upstreams.find((u) => u.toLowerCase() === want);
+  if (!upstream) return undefined;
+  const at = o.issue_in ?? o.issueIn;
+  return { upstream, issueIn: typeof at === "string" && at.trim().toLowerCase() === "upstream" ? "upstream" : "here" };
+}
+
+/**
  * The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. With `first`, the first
  * new part number the prompt gave, each keeps the number its place in the report's list gives it (`n`). A class makes a finding
  * blocking and null makes it not. A class word that names none keeps the finding blocking with no class, so the post-merge
- * classifier or a person reads it; with no class at all, `blocking: true` keeps it blocking with no class.
+ * classifier or a person reads it; with no class at all, `blocking: true` keeps it blocking with no class. A placement that
+ * names one of `upstreams` (the task's list) makes a finding without a blocking class a placement finding, which never blocks.
  */
-export function findingsOf(v: unknown, first?: number): Finding[] {
+export function findingsOf(v: unknown, first?: number, upstreams: readonly string[] = []): Finding[] {
   if (!Array.isArray(v)) return [];
   const out: Finding[] = [];
   for (const [i, x] of v.entries()) {
@@ -57,11 +72,14 @@ export function findingsOf(v: unknown, first?: number): Finding[] {
     if (!title) continue;
     const file = text(o.file, 300).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
-    const read = classOf(o.class);
+    const named = classOf(o.class);
+    // A finding with a blocking class stays blocking: its placement is dropped.
+    const placement = named && named !== "unknown" ? undefined : placementOf(o.placement, upstreams);
+    const read = placement ? null : named;
     const cls = read === "unknown" ? undefined : read;
     const blocking = read === "unknown" || (read === undefined ? o.blocking === true : read !== null);
     const why = cls ? text(o.why, WHY_CHARS) : "";
-    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }) });
+    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }) });
   }
   return out;
 }
@@ -195,7 +213,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, 4000) : "";
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
-  const findings = scope === "issue" ? [] : findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined);
+  const findings = scope === "issue" ? [] : findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined, input?.context?.upstreams ?? []);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
   const result: TaskResult = { summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }) };

@@ -13,10 +13,11 @@ import { MIRROR_WAIT_CONTAINER, PULL_REASONS } from "./pods.ts";
 import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
 import {
-  FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchPodName, fetchSelector, workspaceFetchPodSpec,
+  FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, workspaceFetchPodSpec,
 } from "./workspace-pods.ts";
 import { cleanOutput, execInWorkspace, getWorkspace, type WorkspaceRow } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
+import { isFenced } from "../db/fence.ts";
 
 /** How long the call may take in all: the pod's start, its deadline and the diff, as the call row's deadline. */
 export const FETCH_CALL_MS = FETCH_START_MS + FETCH_DEADLINE_SEC * 1000 + 60_000;
@@ -25,7 +26,11 @@ const POLL_MS = 2000;
 const OK_LOG_BYTES = 4 * 1024;
 
 export type FetchResult = { text: string; isError?: boolean };
-export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null };
+/**
+ * `stable`: a name suffix the pod has instead of its call row's, one pod per workspace: a pod with that suffix from an earlier
+ * call (a job that restarted, an earlier pod of the workspace) is deleted, and gone, before the new one starts.
+ */
+export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string };
 
 const refused = (text: string): FetchResult => ({ text: `refused: ${text}`, isError: true });
 const failed = (text: string): FetchResult => ({ text: `failed: ${text}`, isError: true });
@@ -36,6 +41,20 @@ const terminated = (p: KPod, name: string) =>
 
 /** Runs cargo fetch in `dir` (a path in the workspace) for workspace call `row`; never throws for an outcome of the fetch. */
 export async function fetchDependencies(db: Db, api: KubeApi, workspaceId: number, row: number, dir: string, o: FetchOptions = {}): Promise<FetchResult> {
+  const r = await runMirrorPod(db, api, workspaceId, row, fetchCommand(dir), o);
+  if ("text" in r) return r;
+  if (r.pod.status?.phase !== "Succeeded") return failed(failure(r.pod, r.log, r.ms));
+  return await lockDiff(db, api, r.w, r.log, r.ms);
+}
+
+/** An ended mirror pod: the pod, the end of its main container's output, how long it took, and the workspace it ran on. */
+export type MirrorPodEnd = { pod: KPod; log: string; ms: number; w: WorkspaceRow };
+
+/**
+ * Runs `command` in a mirror pod (workspaceFetchPodSpec) on workspace `workspaceId`'s volume for workspace call `row`, waits for it
+ * to end and deletes it: the ended pod, or why it did not run (refused, failed). Never throws for an outcome of the pod.
+ */
+export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, row: number, command: string[], o: FetchOptions = {}): Promise<MirrorPodEnd | FetchResult> {
   const now = o.now ?? Date.now;
   const w = await getWorkspace(db, workspaceId);
   if (!w) return refused(`there is no workspace ${workspaceId}`);
@@ -47,26 +66,57 @@ export async function fetchDependencies(db: Db, api: KubeApi, workspaceId: numbe
   const images = workspaceImages(s, o.defaultImage === undefined ? envVar("IMAGE") ?? null : o.defaultImage);
   if (typeof images === "string") return failed(images);
   const ns = s.namespace;
-  const name = fetchPodName(w.pod, row);
+  const name = fetchPodName(w.pod, o.stable ?? row);
   const started = now();
-  // A job that restarted mid-fetch finds the pod it made and waits for it instead of fetching again.
-  const prior = (await api.listPods(ns, fetchSelector(w.id))).find((p) => p.metadata.name === name && !p.metadata.deletionTimestamp);
-  if (!prior) {
-    const ci = ciLayoutOf(w) ?? undefined;
-    effect("build-launch");
-    await api.createPod(ns, workspaceFetchPodSpec({ s, envId: w.env_id, id: w.id, ...images, name, pvc: w.pvc, ...(ci ? { ci } : {}), dir }));
+  try {
+    const pods = await api.listPods(ns, fetchSelector(w.id));
+    // A job that restarted mid-fetch finds the pod it made and waits for it instead of fetching again; a stable pod starts anew.
+    const prior = o.stable ? undefined : pods.find((p) => p.metadata.name === name && !p.metadata.deletionTimestamp);
+    if (o.stable) {
+      const gone = await removePods(api, ns, w.id, pods.filter((p) => p.metadata.name.endsWith(`-fetch-${o.stable}`)).map((p) => p.metadata.name), o.pollMs ?? POLL_MS, now);
+      if (gone) return failed(gone);
+    }
+    if (!prior) {
+      const ci = ciLayoutOf(w) ?? undefined;
+      effect("build-launch");
+      await api.createPod(ns, workspaceFetchPodSpec({ s, envId: w.env_id, id: w.id, ...images, name, pvc: w.pvc, ...(ci ? { ci } : {}), command }));
+    }
+  } catch (e) {
+    if (isFenced(e)) throw e;
+    await api.deletePod(ns, name).catch(() => {});
+    return failed(`the fetch pod could not be started: ${cleanOutput(Buffer.from((e as Error).message ?? String(e))).slice(0, 300)}`);
   }
   try {
     const pod = await finished(db, api, w, ns, name, started, o.pollMs ?? POLL_MS, now);
     if (typeof pod === "string") return failed(pod);
-    const ms = now() - started;
     const log = cleanOutput(Buffer.from(await api.podLog(ns, name, FETCH_CONTAINER, FETCH_LOG_TAIL + 1024).catch(() => "")));
-    if (pod.status?.phase !== "Succeeded") return failed(failure(pod, log, ms));
-    return await lockDiff(db, api, w, log, ms);
+    return { pod, log, ms: now() - started, w };
   } finally {
     await api.deletePod(ns, name).catch(() => {});
   }
 }
+
+/** How long earlier pods get to be gone (removePods). */
+const GONE_MS = 60_000;
+
+/** Deletes pods `names` of workspace `id` and waits until they are gone: null, or why they are not. */
+async function removePods(api: KubeApi, ns: string, id: number, names: string[], pollMs: number, now: () => number): Promise<string | null> {
+  if (!names.length) return null;
+  for (const n of names) await api.deletePod(ns, n);
+  const until = now() + GONE_MS;
+  for (;;) {
+    const left = (await api.listPods(ns, fetchSelector(id))).filter((p) => names.includes(p.metadata.name));
+    if (!left.length) return null;
+    if (now() > until) return `an earlier pod of the workspace (${left[0]!.metadata.name}) was not gone within ${GONE_MS / 1000} s`;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+/** Whether the pod failed because the crate mirror did not accept connections before its main container ran. */
+export const mirrorDown = (p: KPod): boolean => {
+  const wait = terminated(p, MIRROR_WAIT_CONTAINER);
+  return !!wait && wait.exitCode !== 0;
+};
 
 /** Waits until the fetch pod has ended; a string says why it will not. */
 async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name: string, started: number, pollMs: number, now: () => number): Promise<KPod | string> {
@@ -102,8 +152,7 @@ async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name:
 
 /** What a failed fetch pod says: the mirror down, the time limit, or cargo's error. */
 function failure(p: KPod, log: string, ms: number): string {
-  const wait = terminated(p, MIRROR_WAIT_CONTAINER);
-  if (wait && wait.exitCode !== 0) return "the crate mirror did not accept connections within 30 s (it may be down), so nothing was fetched; try again later, or report blocked with \"needs dependencies\"";
+  if (mirrorDown(p)) return "the crate mirror did not accept connections within 30 s (it may be down), so nothing was fetched; try again later, or report blocked with \"needs dependencies\"";
   const t = terminated(p, FETCH_CONTAINER);
   if (t?.exitCode === 124) return `cargo fetch did not finish within ${FETCH_LIMIT_SEC / 60} min\n${log}`;
   if (p.status?.reason === "DeadlineExceeded") return `the fetch pod passed its ${FETCH_DEADLINE_SEC / 60} min deadline\n${log}`;

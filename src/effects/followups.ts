@@ -1,15 +1,16 @@
 // After the merge (design 4.5): follow-up issues for listed parts, the post-merge review trigger, and the automatic fix of
 // a regression on the original approver's runner. Follow-ups never hold a merge: they are effects of a merged item, and
 // nothing in next() reads them. T2.12.
-import { loadMainFixApprovals, readConfig, SETTINGS } from "../data/control/index.ts";
+import { loadMainFixApprovals, loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
 import { effectsOf, ensureItemRow, eventApplied, loadItemRow } from "../data/item/index.ts";
 import { tasksOf } from "../data/task/index.ts";
 import type { Db } from "../db/index.ts";
 import { emit } from "../item/events.ts";
-import { AUTO_RULE, itemId, type ItemKey, type ItemRow } from "../item/contract.ts";
+import { AUTO_RULE, itemId, type ItemKey, type ItemRow, type Part } from "../item/contract.ts";
 import { pipelineLogin } from "../github/pipeline-account.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { openIssueTitles } from "../data/mirror/index.ts";
+import { loadRepos, openIssueTitles } from "../data/mirror/index.ts";
+import { knownOwner } from "../owners.ts";
 import { issueBody, issueTitle, refusal } from "./followup-template.ts";
 import type { FindingClass, TaskResult } from "../task/contract.ts";
 import type { Effect } from "./contract.ts";
@@ -47,8 +48,30 @@ async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[]): Promise<
     const k = findingKey(r.effect.title);
     (filed.get(k) ?? filed.set(k, []).get(k)!).push(r.effect.key);
   }
-  const open = await openIssueTitles(db, item.repo, effects.map((e) => e.title));
-  return effects.filter((e) => !open.has(e.title) && !(filed.get(findingKey(e.title)) ?? []).some((key) => key !== e.key));
+  const open = new Set<string>();
+  const byRepo = Map.groupBy(effects, (e) => e.repo ?? item.repo);
+  for (const [repo, es] of byRepo) for (const t of await openIssueTitles(db, repo, es.map((e) => e.title))) open.add(`${repo}\u0000${t}`);
+  return effects.filter((e) => !open.has(`${e.repo ?? item.repo}\u0000${e.title}`) && !(filed.get(findingKey(e.title)) ?? []).some((key) => key !== e.key));
+}
+
+/**
+ * The placement parts' upstreams: where each part's follow-up is filed, by part number (its upstream when the review said the
+ * guidance files such work there, the upstream is tracked, and nothing private leaves its repo: the item's repo is public, or the
+ * upstream is not; else the item's repo, absent from the map), and the upstreams a body may name (all but a non-public upstream
+ * of a public repo, as the issue may still be filed in the item's repo; src/github/guard.ts guardCoreFiling).
+ */
+async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Promise<{ filed: Map<number, string>; named: Set<string> }> {
+  const filed = new Map<number, string>();
+  const placed = parts.filter((p) => p.placement && p.placement.upstream !== item.repo);
+  if (!placed.length) return { filed, named: new Set() };
+  const names = [...new Set(placed.map((p) => p.placement!.upstream))];
+  const [tracked, repos] = await Promise.all([loadTrackedRepos(db, names), loadRepos(db, { names: [item.repo, ...names], all: true })]);
+  const pub = (r: string): boolean => repos.get(r)?.visibility?.toLowerCase() === "public";
+  for (const p of placed) {
+    const up = p.placement!.upstream;
+    if (p.placement!.issueIn === "upstream" && tracked.has(up) && (pub(item.repo) || !pub(up))) filed.set(p.n, up);
+  }
+  return { filed, named: new Set(names.filter((n) => !pub(item.repo) || pub(n))) };
 }
 
 /**
@@ -62,19 +85,25 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string): Promis
   if (!row || await quiet(db, item)) return [];
   const login = await pipelineLogin(db);
   const byFinding = new Map<string, IssueEffect>();
-  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, part?: number): void => {
+  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, part?: number, repo?: string): void => {
     const t = issueTitle(title);
-    const body = issueBody({ number: item.number, body: bodyText, file, line });
+    const owner = repo ? knownOwner(item.repo) : null;
+    const from = repo ? (owner ? `${owner}/${item.repo}#${item.number}` : `pull request ${item.number} of ${item.repo}`) : undefined;
+    const body = issueBody({ number: item.number, body: bodyText, file, line, ...(from && { from }) });
     if (!t || refusal([title, bodyText, t, body], login)) return;
     const k = findingKey(t);
     if (byFinding.get(k)?.part !== undefined) return;
-    byFinding.set(k, { item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }) });
+    byFinding.set(k, { item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }), ...(repo && { repo }) });
   };
   // Listed parts are filed only for items a person approved (design 2.1); a goal review's PR merged by hand files none.
   if (row.approved) {
-    for (const p of row.parts) {
-      if (p.state !== "listed" || p.filedAs !== undefined) continue;
-      add(`followup:${itemId(item)}:part:${p.n}`, p.title, p.detail ?? p.title, p.file ?? null, p.line ?? null, p.n);
+    const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined);
+    const { filed, named } = await placementRepos(db, item, listed);
+    for (const p of listed) {
+      const text = p.detail || p.title;
+      const up = p.placement?.upstream;
+      const body = up ? `${text}\n\nThis code belongs ${named.has(up) ? `in ${up}` : "in an upstream repository"}, following the guidance of ${item.repo}.` : text;
+      add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.n, filed.get(p.n));
     }
   }
   for (const t of await tasksOf(db, item)) {

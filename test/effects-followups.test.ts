@@ -6,7 +6,7 @@ import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
 import type { ItemRow } from "../src/item/contract.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
-import { writeSetting } from "../src/data/control/index.ts";
+import { addTrackedRepo, writeSetting } from "../src/data/control/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { effectsOf } from "../src/data/item/index.ts";
@@ -14,7 +14,8 @@ import type { EffectRow } from "../src/effects/contract.ts";
 import type { Exec } from "../src/github/git.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
-import { TEST_OWNER } from "./helpers/repos.ts";
+import { putRepos, TEST_OWNER } from "./helpers/repos.ts";
+import { findingsOf } from "../src/task/kinds/review.ts";
 import { testDatabase } from "./test-db.ts";
 
 const AT = "2026-11-29T10:00:00.000Z";
@@ -151,5 +152,34 @@ test("the same follow-ups from several tries are filed once, and filing again fi
   await enqueue(db, await followUpEffects(db, ITEM, AT), AT);
   await runOutbox(db, AT, { send });
   assert.equal(sent.length, 2, "a finding already filed for the item is not filed again");
+  await tdb.close();
+});
+
+test("code that belongs upstream is a non-blocking finding filed in the upstream, or in the PR's repo when that would leave a private repo", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const app = { repo: "widget", number: 9 };
+  await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "public" }]);
+  for (const name of ["widget", "corelib"]) await addTrackedRepo(db, { name, by: "mira" });
+  const reported = [
+    { title: "Move the colour parser to corelib", detail: "A general parser added here.", class: null, placement: { upstream: "CoreLib", issue_in: "upstream" }, file: "src/colour.rs", line: 3 },
+    { title: "The colour parser drops the alpha channel", detail: "Broken here.", class: "regression", placement: { upstream: "corelib", issue_in: "upstream" } },
+    { title: "Move the grid maths to elsewhere", detail: "Not a listed upstream.", class: null, placement: { upstream: "elsewhere", issue_in: "upstream" } },
+  ];
+  const [moved, broken, other] = findingsOf(reported, undefined, ["corelib"]);
+  assert.deepEqual([moved!.blocking, moved!.placement], [false, { upstream: "corelib", issueIn: "upstream" }], "a placement never blocks");
+  assert.deepEqual([broken!.blocking, broken!.placement], [true, undefined], "a blocking class keeps the finding blocking, without its placement");
+  assert.equal(other!.placement, undefined, "an upstream the task did not list is no placement");
+  const r = await ensureItemRow(db, app, "pr", AT);
+  const parts = [{ n: 1, title: moved!.title, detail: moved!.detail, source: "review" as const, blocking: false, file: moved!.file, line: moved!.line, placement: moved!.placement!, state: "listed" as const }];
+  assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts }, r.version));
+  const [up] = await followUpEffects(db, app, AT);
+  assert.ok(up?.kind === "open-issue" && up.repo === "corelib" && up.body.includes(`${TEST_OWNER}/widget#9`), "filed upstream, naming the PR across repos");
+  await putRepos(db, { name: "widget", visibility: "private" });
+  const [here] = await followUpEffects(db, app, AT);
+  assert.ok(here?.kind === "open-issue" && here.repo === undefined && here.body.startsWith("Follow-up to #9."), "a private repo's code is not described in a public upstream");
+  await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "private" }]);
+  const [hidden] = await followUpEffects(db, app, AT);
+  assert.ok(hidden?.kind === "open-issue" && !hidden.body.includes("in corelib"), "a public repo's follow-up never names a private upstream");
   await tdb.close();
 });

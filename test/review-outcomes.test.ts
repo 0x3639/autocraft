@@ -64,6 +64,7 @@ const deps = (o: Partial<ReviewContextDeps>): ReviewContextDeps => ({
   merged: async () => ({ ok: true, sha: null, text: small }),
   prDiff: async () => ({ ok: true, text: small }),
   ownDiffs: async () => ({ ok: true, before: small, after: small + fileDiff("src/more.rs", "fn more() {}") }),
+  upstreams: async () => [],
   ...o,
 });
 

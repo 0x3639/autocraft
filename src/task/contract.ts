@@ -5,6 +5,7 @@ import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
 import type { InputDeps, SessionDeps } from "./session.ts";
+import type { UpstreamClones } from "./upstreams.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
@@ -110,13 +111,20 @@ export const FINDING_CLASSES = ["regression", "security", "data-loss", "off-purp
 export type FindingClass = (typeof FINDING_CLASSES)[number];
 
 /**
+ * Where a finding says code belongs: in `upstream`, a tracked repo the item's repo depends on, as the repo's guidance says. Its
+ * follow-up issue is filed in that repo (`issueIn` "upstream") or in the item's own (`here`), as the guidance says.
+ */
+export type Placement = { upstream: string; issueIn: "upstream" | "here" };
+
+/**
  * A finding of a review, as the session reports it with its file and line claim. `class`: why it blocks, with `why` in one
  * sentence; absent on a blocking finding the review gave no valid class (a post-merge one is classed after the review,
  * src/task/review/classify.ts) and on every non-blocking one. `unread`: a blocking post-merge finding with no class that Jev
  * and Haiku could not read (an outage, no Task Runner took the call), as opposed to one both read and could not class.
+ * `placement`: code the PR adds or changes that belongs upstream; such a finding never blocks.
  */
 /** `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list. */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; n?: number };
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; n?: number; placement?: Placement };
 export type FollowUp = { title: string; body: string };
 
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
@@ -363,6 +371,8 @@ export type SessionInput = {
   context: KindContext | null;
   /** Whether the session's calls get the repo's reference documentation tools. */
   reference?: boolean;
+  /** The workspace's clones of the tracked repos the item's repo depends on; absent when it depends on none or the try resumed. */
+  upstreams?: UpstreamClones;
 };
 
 /** A public text of a report that the posted-text lint refused: where it is in the report, the text, and why. */
@@ -372,16 +382,21 @@ export type TextProblem = { field: string; message: string; text: string };
  * What a kind reads for its prompt beyond the item: text for the prompt, files placed under `/work/inputs`, and a diff that
  * takes the place of the PR's own diff when present (a delta review's, a post-merge review's).
  */
-export type KindContext = { text: string | null; files: { path: string; text: string }[]; diff?: string | null };
+export type KindContext = {
+  text: string | null; files: { path: string; text: string }[]; diff?: string | null;
+  /** A review's: the tracked repos the item's repo depends on, listed when the repo has guidance (placement findings name one). */
+  upstreams?: string[];
+};
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */
 export type KindModule = {
   kind: TaskKind;
   /**
    * The tree the workspace starts from. `parents`: a merge commit seed's parents besides the task's head, which the gate's
-   * input carries (GateInput.parents).
+   * input carries (GateInput.parents). `upstreams`: the workspace also gets read-only clones of the tracked repos the item's
+   * repo depends on (src/task/upstreams.ts).
    */
-  seed(task: Task): { at: "head" | "merge-commit" | "default-head"; ref: string | null; parents?: string[] };
+  seed(task: Task): { at: "head" | "merge-commit" | "default-head"; ref: string | null; parents?: string[]; upstreams?: true };
   /** The instruction the session gets. */
   prompt(input: SessionInput): string;
   scopeSentence(task: Task): string | null;

@@ -170,8 +170,11 @@ rc=$?
 tail -c ${FETCH_LOG_TAIL} /tmp/fetch.log
 exit $rc`;
 
-/** The fetch pod of workspace call `row`, named after the workspace's pod: a job that restarts mid-fetch finds it again. */
-export const fetchPodName = (pod: string, row: number): string => `${pod}-fetch-${row}`;
+/**
+ * The fetch pod of workspace call `row` (or of a stable suffix, one pod per workspace), named after the workspace's pod: a job
+ * that restarts mid-fetch finds it again.
+ */
+export const fetchPodName = (pod: string, row: number | string): string => `${pod}-fetch-${row}`;
 export const fetchSelector = (id: number): string => `app.kubernetes.io/name=${WORKSPACE_APP},${FETCH_LABEL}=${id}`;
 
 /**
@@ -185,11 +188,15 @@ export function fetchPodKept(p: { metadata: { name: string; labels?: Record<stri
   return !!w?.pod && p.metadata.name.startsWith(`${w.pod}-fetch-`) && now - created < FETCH_KEEP_MS;
 }
 
-export type FetchPodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; name: string; pvc: string; ci?: WorkspaceCiLayout; dir: string };
+/** `command`: what the pod runs, `fetchCommand` (cargo fetch) or the upstream clones' script (src/task/upstreams.ts). */
+export type FetchPodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; name: string; pvc: string; ci?: WorkspaceCiLayout; command: string[] };
+
+/** The fetch pod's command that runs `cargo fetch` in `dir`, a path in the workspace. */
+export const fetchCommand = (dir: string): string[] => ["/bin/sh", "-c", FETCH_SH, "fetch", dir];
 
 /**
  * A short-lived pod with network `mirror` on the workspace's volume, at the workspace's paths and env (without
- * CARGO_NET_OFFLINE and the display, with HOME=/tmp and no global or system git config), that runs `cargo fetch` in `dir`. Its mirror parts are a build pod's (mirrorParts):
+ * CARGO_NET_OFFLINE and the display, with HOME=/tmp and no global or system git config), that runs `command`. Its mirror parts are a build pod's (mirrorParts):
  * crates.io and GitHub resolve to the crate mirror and nothing else is reachable. The volume is local-path, so the pod runs
  * on the workspace's node beside its pod.
  */
@@ -214,7 +221,7 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
       ...(m.wait.length ? { initContainers: m.wait } : {}),
       containers: [{
         name: FETCH_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
-        command: ["/bin/sh", "-c", FETCH_SH, "fetch", c.dir],
+        command: c.command,
         workingDir: "/work",
         env: Object.entries(env).map(([name, value]) => ({ name, value })),
         resources: {

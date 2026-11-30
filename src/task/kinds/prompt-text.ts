@@ -7,6 +7,9 @@ import { renderClaude, repoGuidance } from "../../prompts/index.ts";
 import type { TaskPromptId } from "../../prompts/tasks.ts";
 import { REVIEW_SCOPES, type ReviewScope, type SessionInput, type Task } from "../contract.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
+import type { DepPin } from "../../deps/reader.ts";
+import type { Upstream, UpstreamClones } from "../upstreams.ts";
+import { repinSteps } from "./repin-manifest.ts";
 
 export const BODY_CAP = 8000;
 
@@ -114,4 +117,38 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
     ...logs,
     ...contextLines(i),
   ].join("\n"));
+}
+
+const pinText = (p: DepPin): string =>
+  `${p.how === "default" ? "its default branch" : `${p.how} ${p.ref ?? ""}`}${p.commit && p.commit !== p.ref ? ` (locked at ${p.commit})` : ""}${p.patch ? " in [patch]" : ""}${p.crates.length ? ` for ${listOf(p.crates)}` : ""}`;
+
+/** One upstream: how the repository pins it, where its clone is and what the clone holds. */
+function upstreamLine(u: Upstream): string {
+  const head = `origin/${u.branch}`;
+  const since = u.pins.map((p) => p.commit).find((c): c is string => !!c && !u.missing.includes(c));
+  const clone = u.skipped ? `Not cloned: ${u.skipped}.`
+    : !u.head ? "Its clone could not be made."
+    : `Clone at ${u.dir}, checked out at its default branch ${u.branch} (${head}) at ${u.head}.`
+      + (since ? ` The history since the pin: \`git -C ${u.dir} log ${since}..${head}\`.` : "")
+      + (u.missing.length ? ` Pinned commits not in the clone: ${u.missing.join(", ")}.` : "");
+  return `- ${u.slug}, pinned by ${u.pins.map(pinText).join("; ") || "no pin read"}. ${clone}`;
+}
+
+/**
+ * The note on the tracked repositories the item's repository depends on and their clones in the workspace (src/task/upstreams.ts);
+ * null when it depends on none.
+ */
+export function upstreamNote(u: UpstreamClones | undefined): string | null {
+  if (!u?.upstreams.length) return null;
+  return [
+    "Upstream repositories: tracked repositories this repository's default branch depends on, with read-only clones for reading their code and history. The clones have no remote you can reach, and nothing in them is part of your change. Their issues and pull requests are in the item tools."
+      + (u.problem ? ` The clones could not be made: ${u.problem}.` : ""),
+    ...u.upstreams.map(upstreamLine),
+  ].join("\n");
+}
+
+/** The repin steps of an implementation whose fix is already upstream, for each upstream with a clone; empty when there is none. */
+export function upstreamRepinLines(u: UpstreamClones | undefined): string[] {
+  const steps = (u?.upstreams ?? []).filter((x) => !x.skipped && x.head).map((x) => repinSteps(x.slug, "the chosen commit"));
+  return steps.length ? [...steps.map((s) => `- ${s[0]}`), steps[0]![1]!] : [];
 }
