@@ -30,15 +30,15 @@ export async function listMerges(db: Db, f: { refs?: KeySource; repo?: string; s
   return rows.map((r) => ({ rowid: Number(r.rowid), repo: r.repo, number: r.number, head: r.head_oid, runId: r.run_id, at: r.at, path: r.path, method: r.method, outcome: r.outcome, reason: r.reason, ci: r.ci, mergeable: r.mergeable }));
 }
 
-/** Distinct merged refs and the number of attempts since `f.since`, in one grouped statement. */
-export async function countMerges(db: Db, f: { since: string; repos?: string[] }): Promise<{ mergedRefs: RefKey[]; tries: number }> {
-  if (f.repos && f.repos.length === 0) return { mergedRefs: [], tries: 0 };
+/** How many distinct PRs merged since `f.since`: one aggregate statement over the merged rows (index merges_merged_at). */
+export async function countMerges(db: Db, f: { since: string; repos?: string[] }): Promise<number> {
+  if (f.repos && f.repos.length === 0) return 0;
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merges as m").where("m.at", ">=", f.since)
-    .$if(!!f.repos, (s) => s.where(kx.inList(db, "m.repo", f.repos!)))
-    .select((eb) => ["m.repo", "m.number", eb.fn.countAll<number>().as("tries"), eb.fn.sum<number>(eb.case().when("m.outcome", "=", "merged").then(1).else(0).end()).as("merged")])
-    .groupBy(["m.repo", "m.number"]));
-  return { mergedRefs: rows.filter((r) => Number(r.merged) > 0).map((r) => refOf(r.repo, r.number)), tries: rows.reduce((a, r) => a + Number(r.tries), 0) };
+  const merged = q.k.selectFrom("merges as m").select(["m.repo", "m.number"]).distinct()
+    .where("m.outcome", "=", kx.literal("merged")).where("m.at", ">=", f.since)
+    .$if(!!f.repos, (s) => s.where(kx.inList(db, "m.repo", f.repos!)));
+  const row = await q.get(q.k.selectFrom(merged.as("d")).select((eb) => eb.fn.countAll<number>().as("n")));
+  return Number(row?.n ?? 0);
 }
 
 /**

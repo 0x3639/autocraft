@@ -7,10 +7,10 @@ import type { RefKey, StatusRow } from "./types.ts";
 
 const T = "main.pr_status_comments";
 
-/** Every row of the repo, final ones included (a final row is never written again). */
-export async function loadStatusRows(db: Db, repo: string): Promise<StatusRow[]> {
+/** One item's row, final or not; null when it has none. */
+export async function loadStatusRow(db: Db, repo: string, number: number): Promise<StatusRow | null> {
   const q = queryDb(db);
-  return await q.all(q.k.selectFrom("main.pr_status_comments as c").select(kx.cols(T, "c")).where("c.repo", "=", repo).orderBy("c.number")) as StatusRow[];
+  return (await q.get(q.k.selectFrom("main.pr_status_comments as c").select(kx.cols(T, "c")).where("c.repo", "=", repo).where("c.number", "=", number)) as StatusRow | undefined) ?? null;
 }
 
 /** Batched upsert of whole rows, one per item (the last given wins). */

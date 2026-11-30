@@ -21,6 +21,12 @@ export async function loadBatchRun(db: Db, repo: string): Promise<BatchRun> {
   return { active: rows.map(toBatchView), size: sizeOf(size?.batch_size) };
 }
 
+/** The repos with a batch still being worked on (ACTIVE_BATCH). 1 statement. */
+export async function activeBatchRepos(db: Db): Promise<string[]> {
+  const q = queryDb(db);
+  return (await q.all(q.k.selectFrom("merge_batches").select("repo").distinct().where("state", "in", ACTIVE_BATCH))).map((r) => r.repo);
+}
+
 /** Batches by id, with members. 1 statement. */
 export async function loadBatches(db: Db, ids: number[]): Promise<Map<number, BatchView>> {
   if (ids.length === 0) return new Map();

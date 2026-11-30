@@ -250,7 +250,7 @@ function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
     if (m) m.roundTrips++;
     const observed = ctx.observed();
     if ((!m && !observed) || typeof text !== "string" || typeof a.at(-1) === "function") return query(...a);
-    const site = observed ? (ctx.site() ?? callSite(siteError())) : "";
+    const site = observed && ctx.sites() ? (ctx.site() ?? callSite(siteError())) : "";
     const t0 = performance.now();
     return (query(...a) as Promise<Pg.QueryResult | Pg.QueryResult[]>).then((r) => {
       const ms = performance.now() - t0;

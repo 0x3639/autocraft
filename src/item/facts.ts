@@ -1096,7 +1096,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   }));
   const stuck = await stuckHeads(db, unknownHeads);
   const mainHeads = new Map<string, Promise<MainHeadSummary[]>>();
-  const mergeLimitHit = mergeLimit !== null && merged !== null && merged.mergedRefs.length >= mergeLimit ? { until: nextDayOf(now) } : null;
+  const mergeLimitHit = mergeLimit !== null && merged !== null && merged >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
   // While a repo's merges are paused, the merges that end the pause (endsMergeBreaker) read their texts and the pause's causes.
   const pausedRepos = repoNames.filter((r) => trips.has(mergeBreakerKey(r)));

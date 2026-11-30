@@ -45,7 +45,7 @@ w.db.observe((e) => {
   trips++;
   const s = e.site.replace(/\(?file:\S*\/(?=src\/)/, "").replace(/\)$/, "");
   sites.set(s, (sites.get(s) ?? 0) + 1);
-});
+}, { sites: true });
 const deps: Partial<ReduceDeps> = { lockItemRow: async (db, item) => { if (db.inTransaction("write")) inside = true; return REDUCE_DEPS.lockItemRow(db, item); }, emit: async () => {} };
 
 async function measure(name: string, run: () => Promise<unknown>) {

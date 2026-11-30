@@ -21,7 +21,7 @@ export async function mergeDayLeft(db: Db, now: Date): Promise<number> {
   if (perDay === null) return Infinity;
   const day = dayStartOf(now.toISOString());
   const since = row?.resetAt && row.resetAt > day ? row.resetAt : day;
-  return perDay - (await countMerges(db, { since })).mergedRefs.length;
+  return perDay - await countMerges(db, { since });
 }
 
 /** PRs whose merge call is running in this process: taken from the room until their rows are written. */

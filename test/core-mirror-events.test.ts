@@ -94,6 +94,31 @@ test("the sweep applies the end or reopening the mirror shows, whatever the row'
   }
 });
 
+test("the sweep finds the broken invariants of resting rows from their live work, and gives an open item with no row one", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const head = "a".repeat(40);
+    const db = await world(t, {
+      1: { github: "OPEN", row: {} },
+      2: { github: "OPEN", row: { state: "parked", parked: { kind: "backlog", by: "maint", at: START } } },
+      3: { github: "OPEN", row: {} },
+    });
+    await insertTask(db, { item: key(1), kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: head }, at(1));
+    await db.write(() => insertQuestion(db, { item: key(2), kind: "cannot", text: "AutoCraft cannot push", recommendation: [], options: [], cause: { kind: "cannot", head, rule: "cannot-push", detail: "no", taskId: 0 }, taskId: null, askedAt: at(1), inbox: ["maint"] }));
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 5, kind: "issue", state: "OPEN", title: "Issue 5", author: "someone", created_at: START, updated_at: START }));
+
+    const r = await sweep(db, at(10));
+    const found = r.violations.map((v) => `${v.item.number} ${v.invariant}`).sort();
+    assert.deepEqual(found, ["1 I5", "2 I4", "5 I1"], "an idle row's live task, a parked row's open question, a missing row; the plain idle row is fine");
+    assert.equal((await loadItemRow(db, key(5)))?.state, "idle", "the missing row is created idle");
+    assert.deepEqual((await sweep(db, at(20))).violations.filter((v) => v.invariant === "I1"), [], "once created, it is not reported again");
+  } finally {
+    await t.close();
+  }
+});
+
 test("a write GitHub's budget holds back stays pending with no try counted, and goes out once the budget frees", async () => {
   const t = await testDatabase("", "sqlite");
   try {

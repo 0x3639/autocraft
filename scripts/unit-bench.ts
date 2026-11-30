@@ -112,7 +112,7 @@ try {
   // Task Runners are served on a handle whose lone writes take no writer lock (src/dash/index.ts).
   const remote = await connectDb(slow.toString(), { role: "dashboard-remote", rowWrites: true });
   const trips: { sql: string; site: string; ms: number }[] = [];
-  for (const h of [db, remote]) h.observe((e) => { if (e.kind === "query") trips.push({ sql: e.sql.replace(/\s+/g, " "), site: e.site, ms: e.ms }); });
+  for (const h of [db, remote]) h.observe((e) => { if (e.kind === "query") trips.push({ sql: e.sql.replace(/\s+/g, " "), site: e.site, ms: e.ms }); }, { sites: true });
   /** Runs the unit `runs` times (after `warm` unmeasured ones) and prints the median time and the round trips of its last run. */
   const unit = async (label: string, run: (i: number) => Promise<unknown>, o: { runs?: number; warm?: number; before?: () => Promise<void> | void } = {}): Promise<void> => {
     if (only && !label.includes(only)) return;

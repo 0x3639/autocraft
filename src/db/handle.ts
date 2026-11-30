@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, SelectQueryNode, TransactionBuilder } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
 import { bytesRead } from "./bytes-read.ts";
-import type { DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
+import type { DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
 import type { QueryDb } from "./query-db.ts";
 
 export type Op = "get" | "all" | "run";
@@ -31,8 +31,10 @@ export interface Tx {
 export interface EngineContext {
   /** The transaction of the current async context, in any state. */
   tx(): Tx | undefined;
-  /** Whether any observer listens: events cost a stack capture and a JSON size, so engines skip them otherwise. */
+  /** Whether any observer listens: events cost a JSON size, so engines skip them otherwise. */
   observed(): boolean;
+  /** Whether an observer asked for call sites (`ObserveOpts.sites`): only then is a stack captured per statement. */
+  sites(): boolean;
   emit(e: DbEvent): void;
   /** The counts of the meter running in the current async context (`db.meter`), which engines add round trips and time to. */
   meter(): DbStats | undefined;
@@ -177,7 +179,7 @@ interface Member {
   c: CompiledQuery<unknown>;
   alone: boolean;
   label?: string;
-  /** What observers see as its site; only taken while someone observes. */
+  /** What observers see as its site; only taken while an observer asks for sites. */
   site?: string;
   resolve(rows: readonly unknown[]): void;
   reject(e: unknown): void;
@@ -229,6 +231,8 @@ export class Handle implements QueryDb {
   /** The site of the statement a wave sends for several callers, for observers. */
   readonly #site = new AsyncLocalStorage<string>();
   readonly #observers = new Set<(e: DbEvent) => void>();
+  /** Observers that asked for call sites. */
+  #siteObservers = 0;
   readonly #warned = new Set<string>();
   /** The handle's one listening connection, opened at the first listen; it outlives a scope() change of engine. */
   #listener: Listener | undefined;
@@ -237,6 +241,7 @@ export class Handle implements QueryDb {
     this.#engine = make({
       tx: () => this.#als.getStore(),
       observed: () => this.#observers.size > 0,
+      sites: () => this.#siteObservers > 0,
       emit: (e) => this.#emit(e),
       meter: () => this.#meters.getStore(),
       site: () => this.#site.getStore(),
@@ -331,7 +336,7 @@ export class Handle implements QueryDb {
       const bytes = bytesRead(node, c.sql);
       if (bytes) throw new Error(`${o?.label ? `${o.label}: ` : ""}a read of bytes (${bytes}) inside db.together must be marked \`alone\`: a fused wave would return them as hex text`);
     }
-    const site = this.#observers.size ? (o?.label ?? callSite(siteError())) : undefined;
+    const site = this.#siteObservers ? (o?.label ?? callSite(siteError())) : undefined;
     const members = wave.members;
     return new Promise((resolve, reject) => members.push({ node, c, alone, label: o?.label, site, resolve, reject }));
   }
@@ -662,7 +667,7 @@ export class Handle implements QueryDb {
           noteSlowHold(where, holdMs);
           console.warn(`db: ${tx.lock ? `lock "${tx.lock}"` : "write lock"} held ${Math.round(holdMs)} ms by ${where}`);
         }
-        if (this.#observers.size) this.#emit({ kind: "write-lock", holdMs, site: callSite(site) });
+        if (this.#observers.size) this.#emit({ kind: "write-lock", holdMs, site: this.#siteObservers ? callSite(site) : "" });
       }
     }
     // Committed: outside the transaction and its lock now.
@@ -670,9 +675,18 @@ export class Handle implements QueryDb {
     return value;
   }
 
-  observe(fn: (e: DbEvent) => void): () => void {
-    this.#observers.add(fn);
-    return () => void this.#observers.delete(fn);
+  observe(fn: (e: DbEvent) => void, o?: ObserveOpts): () => void {
+    // A wrapper per call, so the same function observed twice counts twice and each stop removes its own.
+    const f = (e: DbEvent) => fn(e);
+    this.#observers.add(f);
+    if (o?.sites) this.#siteObservers++;
+    let on = true;
+    return () => {
+      if (!on) return;
+      on = false;
+      this.#observers.delete(f);
+      if (o?.sites) this.#siteObservers--;
+    };
   }
 
   async seqs(topics?: readonly string[]): Promise<Record<string, number>> {
