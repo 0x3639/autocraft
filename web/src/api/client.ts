@@ -5,6 +5,8 @@ import { usePageProject, withProject } from "./scope";
 import type { AgentsResponse, HomeResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, StatsResponse, V2Enabled } from "./v2";
 import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView } from "./types";
 import type {
+  DownloadsReport,
+  DownloadsRange,
   CacheReport,
   DiscordAccount,
   InferenceEffort,
@@ -215,6 +217,8 @@ export interface Api {
     unlinkOwn(): Promise<DiscordAccount>;
     linkCode(): Promise<DiscordLinkCode>;
   };
+  /** Release downloads, issues, PRs and stars over a range; `app` is a repo name or "all". */
+  downloads(range: DownloadsRange, app: string): Promise<DownloadsReport>;
   /** The name to type to address the app in a GitHub comment; null when no app is registered. */
   mention(): Promise<{ mention: string | null }>;
   /** Steps, jobs, the on/off switch and the stage limits: everyone reads; cancel, switch and limits are for operators. */

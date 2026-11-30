@@ -7,9 +7,10 @@
  */
 export type Topic =
   | "repos" | "sync" | "items" | "jobs" | "usage" | "agents" | "envs" | "tasks" | "workspaces" | "access"
-  | "settings" | "outside" | "mainci" | "limits" | "discord" | "discord-links" | "build-features" | "remote-helpers" | "prompts" | "core";
+  | "settings" | "outside" | "mainci" | "limits" | "discord" | "discord-links" | "downloads" | "build-features" | "remote-helpers" | "prompts" | "core";
 
 const RULES: [prefix: string, topics: Topic[]][] = [
+  ["downloads", ["downloads", "items"]],
   // The new core's pages (src/dash/api/v2): item_state, questions, item_events, tasks and runs move the `core` topic; a list also follows the mirror's items.
   ["v2:", ["core", "items"]],
   ["health", ["jobs", "envs", "sync", "settings", "repos", "mainci", "limits", "access", "core"]],

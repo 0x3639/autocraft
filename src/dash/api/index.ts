@@ -29,6 +29,7 @@ import * as pipeline from "./pipeline.ts";
 import * as outside from "./outside.ts";
 import * as prompts from "./prompts.ts";
 import { health } from "./health.ts";
+import { downloads } from "./downloads.ts";
 import * as sim from "./similar.ts";
 import * as inference from "./inference.ts";
 import { localEmbedder, type Embedder } from "../../embed/model.ts";
@@ -295,5 +296,6 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/build/features", build.features),
     { method: "POST", pattern: "/api/build/features", handler: ok(build.postFeature) },
     get("/api/health", health),
+    get("/api/downloads", downloads),
   ];
 }

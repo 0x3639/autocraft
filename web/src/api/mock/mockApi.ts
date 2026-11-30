@@ -14,6 +14,7 @@ import { createPipelineMock } from "./pipelineMock";
 import { createPromptsMock } from "./promptsMock";
 import { semanticHits } from "./similarFixtures";
 import type { DiscordFilingAdded, DiscordSetup } from "../types";
+import { downloadsReport } from "./downloadsMock";
 import { mainCi } from "./mainCiMock";
 import { MOCK_USERS, mockOwnerOf, NOW, REPOS, SEARCH_POOL, progress, type MockRole } from "./fixtures";
 
@@ -217,6 +218,7 @@ export function createMockApi(): Api {
     ...createRepoSwitchMock(me, changed),
     ...createV2Mock(me),
     ...createPromptsMock(me, changed, wait),
+    downloads: (range, app) => wait(downloadsReport(range, app), 80),
     mention: () => wait({ mention: "autocraftbot" }, 20),
     signOut: () => wait(undefined),
     subscribe(fn) {

@@ -46,6 +46,7 @@ const REFERENCE: Page[] = [
   { to: "/prompts", label: tk("Prompts") },
   { to: "/envs", label: tk("Environments"), also: ["/workspaces"] },
   { to: "/repos", label: tk("Repos") },
+  { to: "/downloads", label: tk("Downloads") },
   { to: "/audit", label: tk("Audit log") },
 ];
 const ADMIN: Page[] = [

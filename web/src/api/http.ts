@@ -263,6 +263,7 @@ export function createHttpApi(): Api {
       return () => void listeners.delete(fn);
     },
     semanticSearch: (q) => get(`/api/search?${new URLSearchParams({ q, mode: "semantic" })}`),
+    downloads: (range, app) => get(`/api/downloads${qs({ range, app })}`),
     mention: () => get("/api/mention"),
   };
 }

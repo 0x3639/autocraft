@@ -62,7 +62,7 @@ const REDIRECTS: [path: string, element: ReactElement][] = [
   ...["now", "activity", "stuck"].map((p): [string, ReactElement] => [p, <RedirectTo to="/" search="" />]),
   ["flow", <RedirectTo to="/help/workflows" search="" />],
   ["about/*", <RedirectTo to="/help" search="" />],
-  ...["reports", "progress", "cost", "classifiers", "rates", "downloads"].map((p): [string, ReactElement] => [p, <RedirectTo to="/stats" search="" />]),
+  ...["reports", "progress", "cost", "classifiers", "rates"].map((p): [string, ReactElement] => [p, <RedirectTo to="/stats" search="" />]),
   ["inference", <RedirectTo to="/admin/inference" search="" />],
   ["access", <RedirectTo to="/admin/users" search="" />],
   ["admin/audit", <RedirectTo to="/audit" />],

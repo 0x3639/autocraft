@@ -54,6 +54,7 @@ export function Overview({ children }: { children?: ReactNode }) {
           <span className="text-sm text-ink/55">
             Tracking since {since} · {p.repos.length} repos
           </span>
+          <Link to="/downloads" className="ml-auto text-sm underline hover:text-accent-ink">Downloads</Link>
         </div>
 
         <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
