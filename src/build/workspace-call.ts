@@ -31,6 +31,8 @@ export type WorkspaceCallRequest = {
   timeoutSeconds: number;
   /** The progress limits (TaskBundle.capSeconds, idleSeconds): helpers from 1.6.0 run to `cap` while the session progresses; older ones keep `timeoutSeconds`. */
   limits?: { capSeconds: number; idleSeconds: number };
+  /** The call is a turn of an item session (TaskBundle.itemSession): a turn limit or a login cut ends it with a `stop`. */
+  itemSession?: true;
   maxTurns: number;
   items: ItemRef[];
   level?: number;
@@ -80,7 +82,7 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
       ...(r.parentId !== undefined && { parentId: r.parentId }), ...(r.referenceRepo && extra.includes(REFERENCE_SERVER) && { referenceRepo: r.referenceRepo }),
       ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true }),
       bundle: {
-        promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), maxTurns: r.maxTurns,
+        promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
         stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true,
         ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
         hints: { claude: { args: workspaceClaudeArgs(r, servers) } },

@@ -179,7 +179,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
 /**
  * @typedef {{ ok: true, text: string, model: string, usage: Usage, modelUsage?: Record<string, Usage>, costUsd?: number, turns?: number, sessionId?: string, tools?: SubmitTool[], durationMs: number }
  *   | { ok: false, error: string, usage?: Usage, durationMs: number, refused?: boolean, stopReason?: string, subtype?: string, limit?: "idle" | "cap", lastText?: string }} Submit
- * `limit`: the helper stopped the run at its hard cap or for no progress (helpers from 1.6.0); `lastText`: then the model's last text.
+ * `limit`: the helper stopped the run at its hard cap or for no progress (helpers from 1.6.0); `lastText`: then, or with any failure of a bundle with `idleSeconds`, the model's last text.
  */
 /** @typedef {{ accepted: boolean, reason?: string }} SubmitReply */
 /** @typedef {{ reason: string, setup?: boolean, stopped?: boolean }} Release */
@@ -3196,11 +3196,11 @@ async function runLease(cfg, id, opt = {}) {
   const undelivered = (what, e) => (e instanceof Gone ? lost() : end("lost", `lost: ${lease.title}: ${what} did not reach the server: ${msg(e)}`));
   /**
    * @param {string} error @param {Usage} [usage] @param {boolean} [refused] @param {{ stopReason?: string, subtype?: string }} [stop] the harness's stop reason and result subtype @param {string} [transcript]
-   * @param {{ limit: "idle" | "cap", lastText?: string }} [limit] the run was stopped at its limit (a bundle with `idleSeconds`)
+   * @param {{ limit?: "idle" | "cap", lastText?: string }} [limit] the run was stopped at its limit, and the model's last text (a bundle with `idleSeconds`)
    */
   const fail = async (error, usage, refused, stop, transcript, limit) => {
     /** @type {Submit} */
-    const body = { ok: false, error: redact(error).slice(0, 2000), ...(usage && { usage }), durationMs: Date.now() - started, ...(refused && { refused: true }), ...(stop?.stopReason && { stopReason: stop.stopReason }), ...(stop?.subtype && { subtype: stop.subtype }), ...(limit && { limit: limit.limit, ...(limit.lastText && { lastText: limit.lastText.slice(-LAST_TEXT_CAP) }) }) };
+    const body = { ok: false, error: redact(error).slice(0, 2000), ...(usage && { usage }), durationMs: Date.now() - started, ...(refused && { refused: true }), ...(stop?.stopReason && { stopReason: stop.stopReason }), ...(stop?.subtype && { subtype: stop.subtype }), ...(limit?.limit && { limit: limit.limit }), ...(limit?.lastText && { lastText: limit.lastText.slice(-LAST_TEXT_CAP) }) };
     try { await call(ROUTES.submit, body); } catch (e) { return undelivered(`the failure (${error})`, e); }
     if (transcript) sendTranscript(lease, transcript);
     noteError(`${lease.title}: ${error}`, "call");
@@ -3293,7 +3293,8 @@ async function runLease(cfg, id, opt = {}) {
         try { await checkReady(cfg); } catch { /* reported with the next check */ }
         return await giveBack(`the provider refused the run for its usage limit: ${refusal.line}`);
       }
-      return await fail(`${reply.error ?? "no result"} (exit ${r.code}) ${r.stderr.trim().slice(-300)}`.trim(), reply.usage, reply.refused, reply, transcript);
+      // The model's last text goes with the failure: an item session's turn cut at its turn limit goes on from it.
+      return await fail(`${reply.error ?? "no result"} (exit ${r.code}) ${r.stderr.trim().slice(-300)}`.trim(), reply.usage, reply.refused, reply, transcript, b.idleSeconds && r.lastText ? { lastText: redact(r.lastText) } : undefined);
     }
     const usage = reply.usage ?? { inputTokens: 0, outputTokens: 0 };
     /** @type {Submit} */
