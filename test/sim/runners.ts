@@ -11,7 +11,7 @@ import type { SessionDeps } from "../../src/task/session.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { FakeRunners } from "./contract.ts";
 import type { SimPods } from "./pods.ts";
-import { TURN_CALL } from "../../src/task/session.ts";
+import { SESSION_LIMIT_DEFAULTS } from "../../src/task/contract.ts";
 import { LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS } from "../../src/remote/calls.ts";
 import { GIVE_BACK_AFTER_MS } from "../../src/runner/core-route.ts";
 import { markLoginRenewal } from "../../src/data/runners/index.ts";
@@ -107,7 +107,7 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
    */
   const loginWait = async (r: RunnerSim, item: ItemKey): Promise<void> => {
     const c = r.claude!, from = clock.ms();
-    const fits = () => roomMs(c, clock.ms()) >= Math.min(TURN_CALL.timeoutSeconds * 1000, LOGIN_CUT_MIN_MS);
+    const fits = () => roomMs(c, clock.ms()) >= Math.min(SESSION_LIMIT_DEFAULTS.capMinutes * 60_000, LOGIN_CUT_MIN_MS);
     if (fits()) return;
     await clock.sleep(Math.min(claudeLoginRoom(creds(c), from)!.refreshAt, from + GIVE_BACK_AFTER_MS) - from);
     state.classEvents.push({ kind: "idle", at: new Date(from).toISOString(), item, login: r.login, ms: clock.ms() - from, why: `the call waited for the Claude login's refresh with ${r.slots - r.busy} of ${r.slots} slots free` });

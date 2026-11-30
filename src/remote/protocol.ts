@@ -251,8 +251,18 @@ export type TaskBundle = {
   promptVersion: string;
   tier: Tier;
   effort: "low" | "medium" | "high" | "xhigh" | "max";
-  /** Wall-clock limit for the whole harness run: the call's own, or the lease's when cut to the claim's login room. */
+  /**
+   * Wall-clock limit for the whole harness run: the call's own, or the lease's when cut to the claim's login room. With
+   * `capSeconds`, the fixed limit of helpers before 1.6.0, which read neither of the two fields below.
+   */
   timeoutSeconds: number;
+  /**
+   * The progress limits of helpers from 1.6.0, set together: the run's hard cap from its spawn (in place of `timeoutSeconds`,
+   * and cut to the login room as it is), and how long it may show no progress (no output line from the harness and no tool
+   * call open; a tool call bounds itself by its own timeout) before the helper stops it. The call's `timeout_ms` is the cap.
+   */
+  capSeconds?: number;
+  idleSeconds?: number;
   maxTurns: number | null;
   /** The task budget of a call retried after it used every turn (src/remote/turn-limit.ts), in place of its prompt's; the `claude` hints carry it as they would the prompt's. */
   taskBudget?: number;
@@ -305,7 +315,12 @@ export const TRANSCRIPT_WAIT_S = 10 * 60;
 export type Submit =
   | { ok: true; text: string; /** The full model id the harness reported (e.g. from the CLI's result); matched by family against the claim's model for the tier. */ model: string; usage: Usage; /** Per model id, subagents (the explorer) included; `usage` is the whole call when this is absent. */ modelUsage?: Record<string, Usage>; /** The harness's cost for the whole call at list price, when it reports one (the Claude CLI's `total_cost_usd`). */ costUsd?: number; turns?: number; /** The harness session id, kept by the helper for follow-ups. */ sessionId?: string; /** Tool uses in order, subagents included. */ tools?: SubmitTool[]; transcript?: string; durationMs: number }
   | { ok: false; /** What went wrong, with the harness's own refusal or error text. */ error: string; /** The tokens the run used before it stopped. */ usage?: Usage; durationMs: number; transcript?: string; /** The model's safety filter declined the request: the server runs the call once more on another Task Runner or a lower tier, without using an attempt. */ refused?: boolean;
-      /** Why the harness's last model turn stopped, as it reports it (Claude: the result's `stop_reason`, such as refusal or max_tokens); helpers from 1.4.3. */ stopReason?: string; /** The harness's kind of result (Claude: the result's `subtype`, such as error_max_turns or error_during_execution); helpers from 1.4.3. */ subtype?: string };
+      /** Why the harness's last model turn stopped, as it reports it (Claude: the result's `stop_reason`, such as refusal or max_tokens); helpers from 1.4.3. */ stopReason?: string; /** The harness's kind of result (Claude: the result's `subtype`, such as error_max_turns or error_during_execution); helpers from 1.4.3. */ subtype?: string;
+      /** The helper stopped the run at its hard cap (`cap`) or for no progress (`idle`), for a bundle with `idleSeconds`; helpers from 1.6.0. */ limit?: "idle" | "cap";
+      /** With `limit`: the model's last text before the stop, at most LAST_TEXT_CAP characters. */ lastText?: string };
+
+/** The most of the model's last text a limit stop carries (Submit.lastText). */
+export const LAST_TEXT_CAP = 4000;
 
 export type SubmitReply = { accepted: boolean; reason?: string };
 

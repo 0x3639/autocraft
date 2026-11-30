@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.5.5";
+export const HELPER_VERSION = "1.6.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -140,7 +140,9 @@ const capacity = { slots: 1, busy: 0 };
  * @property {string} promptVersion
  * @property {Tier} tier
  * @property {"low" | "medium" | "high" | "xhigh" | "max"} effort
- * @property {number} timeoutSeconds
+ * @property {number} timeoutSeconds  the run's wall-clock limit, from its spawn, when the bundle has no `capSeconds`
+ * @property {number} [capSeconds]  the run's hard cap, from its spawn, in place of `timeoutSeconds` (helpers from 1.6.0)
+ * @property {number} [idleSeconds]  the run is stopped when it shows no progress for this long (no output line and no tool call open; helpers from 1.6.0)
  * @property {number | null} maxTurns
  * @property {string} stdin
  * @property {string | null} system
@@ -176,7 +178,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
 /** @typedef {{ name: string, args: string, resultBytes: number | null, isError: boolean, startedAt?: string, endedAt?: string }} SubmitTool */
 /**
  * @typedef {{ ok: true, text: string, model: string, usage: Usage, modelUsage?: Record<string, Usage>, costUsd?: number, turns?: number, sessionId?: string, tools?: SubmitTool[], durationMs: number }
- *   | { ok: false, error: string, usage?: Usage, durationMs: number, refused?: boolean, stopReason?: string, subtype?: string }} Submit
+ *   | { ok: false, error: string, usage?: Usage, durationMs: number, refused?: boolean, stopReason?: string, subtype?: string, limit?: "idle" | "cap", lastText?: string }} Submit
+ * `limit`: the helper stopped the run at its hard cap or for no progress (helpers from 1.6.0); `lastText`: then the model's last text.
  */
 /** @typedef {{ accepted: boolean, reason?: string }} SubmitReply */
 /** @typedef {{ reason: string, setup?: boolean, stopped?: boolean }} Release */
@@ -223,6 +226,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {(stdout: string, model: string) => Reply} parse
  * @property {(args: string[], sessionId: string) => string[]} resume  harness arguments for a follow-up turn
  * @property {(line: string) => string | null} progress  a progress line from one output line, or null
+ * @property {(line: string) => Activity | null} [activity]  the tool calls one output line opens and closes and the model text it holds; without it the run has no progress limit
  * @property {(cfg: Config) => string | undefined} token  the stored harness credential
  * @property {(cfg: Config, timeoutSeconds: number) => { token: string } | { problem: string }} [tokenFor]  the credential for a call of this timeout, or why the call can't run now (released, not failed)
  * @property {(cfg: Config) => { room: number, refreshAt: number } | null} [loginRoom]  the longest call timeout a claim may take before the login's refresh point (`refreshAt`, ms since epoch), or null when the login sets no limit
@@ -239,6 +243,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {(stdout: string, stamps: string[]) => SubmitTool[]} [tools]  the tool uses from the output; `stamps` holds the arrival time of each complete output line
  * @property {(line: string) => string | null} compact  the part of one output line that `parse` and `tools` read, or null: the run keeps only these
  */
+
+/** @typedef {{ opened: string[], closed: string[], text: string | null }} Activity */
 
 // ---------------------------------------------------------------------------
 // Pure functions (exported for tests).
@@ -589,6 +595,33 @@ export function claudeProgress(raw) {
   } catch { return null; }
 }
 
+/**
+ * The tool calls one stream-json line opens (tool_use in an assistant message) and closes (tool_result in a user message), and
+ * the assistant's text in it, for the run's progress limit. Subagent lines count like the main session's. @param {string} raw
+ * @returns {Activity | null}
+ */
+export function claudeActivity(raw) {
+  if (!raw.startsWith("{")) return null;
+  try {
+    const e = JSON.parse(raw);
+    const content = Array.isArray(e.message?.content) ? e.message.content : [];
+    /** @type {Activity} */
+    const a = { opened: [], closed: [], text: null };
+    for (const b of content) {
+      if (e.type === "assistant" && b?.type === "tool_use" && typeof b.id === "string") a.opened.push(b.id);
+      else if (e.type === "assistant" && b?.type === "text" && typeof b.text === "string" && b.text.trim() && typeof e.parent_tool_use_id !== "string") a.text = b.text;
+      else if (e.type === "user" && b?.type === "tool_result" && typeof b.tool_use_id === "string") a.closed.push(b.tool_use_id);
+    }
+    return a;
+  } catch { return null; }
+}
+
+/** A bundle's hard cap in seconds: `capSeconds` when the server sends the progress limits, else its fixed `timeoutSeconds`. @param {{ timeoutSeconds: number, capSeconds?: number }} b */
+export const capOf = (b) => b.capSeconds ?? b.timeoutSeconds;
+
+/** The most of the model's last text a limit stop sends. */
+export const LAST_TEXT_CAP = 4000;
+
 const MOUNT_PATH = /^\/[A-Za-z0-9._/-]{1,200}$/;
 /** Paths the sandbox itself uses; a bundle mount may not sit on or under them. */
 const FIXED_PATHS = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/dev", "/tmp", "/home", "/work", "/opt", "/mcp.json", "/agents.json", "/codex-home"];
@@ -736,6 +769,7 @@ const claudeAdapter = {
   compact: claudeCompact,
   resume: (args, sessionId) => claudeResume(args, sessionId),
   progress: claudeProgress,
+  activity: claudeActivity,
   versionInSandbox: (bin) => claudeSandbox({ claudeBin: bin, claudeArgs: ["--version"], mounts: [] }),
   install: (bin) => macInstall(bin, nodeOnPath()),
 };
@@ -3122,10 +3156,13 @@ async function runLease(cfg, id, opt = {}) {
   const lost = () => end("lost", `lost: ${lease.title}: the lease was withdrawn`);
   /** @param {string} what @param {unknown} e */
   const undelivered = (what, e) => (e instanceof Gone ? lost() : end("lost", `lost: ${lease.title}: ${what} did not reach the server: ${msg(e)}`));
-  /** @param {string} error @param {Usage} [usage] @param {boolean} [refused] @param {{ stopReason?: string, subtype?: string }} [stop] the harness's stop reason and result subtype @param {string} [transcript] */
-  const fail = async (error, usage, refused, stop, transcript) => {
+  /**
+   * @param {string} error @param {Usage} [usage] @param {boolean} [refused] @param {{ stopReason?: string, subtype?: string }} [stop] the harness's stop reason and result subtype @param {string} [transcript]
+   * @param {{ limit: "idle" | "cap", lastText?: string }} [limit] the run was stopped at its limit (a bundle with `idleSeconds`)
+   */
+  const fail = async (error, usage, refused, stop, transcript, limit) => {
     /** @type {Submit} */
-    const body = { ok: false, error: redact(error).slice(0, 2000), ...(usage && { usage }), durationMs: Date.now() - started, ...(refused && { refused: true }), ...(stop?.stopReason && { stopReason: stop.stopReason }), ...(stop?.subtype && { subtype: stop.subtype }) };
+    const body = { ok: false, error: redact(error).slice(0, 2000), ...(usage && { usage }), durationMs: Date.now() - started, ...(refused && { refused: true }), ...(stop?.stopReason && { stopReason: stop.stopReason }), ...(stop?.subtype && { subtype: stop.subtype }), ...(limit && { limit: limit.limit, ...(limit.lastText && { lastText: limit.lastText.slice(-LAST_TEXT_CAP) }) }) };
     try { await call(ROUTES.submit, body); } catch (e) { return undelivered(`the failure (${error})`, e); }
     if (transcript) sendTranscript(lease, transcript);
     noteError(`${lease.title}: ${error}`, "call");
@@ -3183,13 +3220,13 @@ async function runLease(cfg, id, opt = {}) {
     const b = await call(ROUTES.bundle, undefined, prep);
     // A bundle of the wrong shape is the server's fault, the same for every helper: the call fails rather than circling.
     if (typeof b?.callId !== "number" || typeof b.stdin !== "string" || !Array.isArray(b.mounts) || !Array.isArray(b.mcpServers)) return await fail("unreadable bundle");
-    timeoutSeconds = b.timeoutSeconds;
+    timeoutSeconds = capOf(b);
     const model = { ...adapter.defaultTiers, ...cfg.tiers }[b.tier];
     if (!model) return await giveBack(`no ${adapter.id} model is set for the ${b.tier} tier ("tiers" in the config)`);
     let runToken = token;
     if (adapter.tokenFor) {
-      let t = adapter.tokenFor(cfg, b.timeoutSeconds);
-      if ("problem" in t && t.problem !== CLAUDE_LOGIN_EXPIRES) { await sleep(2000); t = adapter.tokenFor(cfg, b.timeoutSeconds); }
+      let t = adapter.tokenFor(cfg, capOf(b));
+      if ("problem" in t && t.problem !== CLAUDE_LOGIN_EXPIRES) { await sleep(2000); t = adapter.tokenFor(cfg, capOf(b)); }
       // A call too long for the login goes back without a hold: shorter calls still fit, and readiness says when none does.
       if ("problem" in t) return t.problem === CLAUDE_LOGIN_EXPIRES ? await giveBack(t.problem, undefined, true) : await giveBack(t.problem, { readiness: "harness-missing", ms: TOKEN_HOLD_MS });
       runToken = t.token;
@@ -3197,14 +3234,17 @@ async function runLease(cfg, id, opt = {}) {
     tokens.push(runToken); secretsInUse.add(runToken);
     privateDir(join(cacheDir(), "tasks"));
     taskDir = mkdtempSync(join(cacheDir(), "tasks", `${b.callId}-`));
-    const late = adapter.tokenFor && (() => { const t = adapter.tokenFor?.(cfg, b.timeoutSeconds); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
+    const late = adapter.tokenFor && (() => { const t = adapter.tokenFor?.(cfg, capOf(b)); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
     const out = await execute(b, { adapter, bin: d.bin, token: runToken, model, taskDir, lease, root: lease.root ?? "", ...(lease.slot !== undefined && { slot: lease.slot }), ...(opt.signal && { signal: opt.signal }), prep, beat, ...(late && { late }) });
     if ("giveBack" in out) { const stopped = prepStopped(); return await giveBack(stopped ?? out.giveBack, undefined, !stopped && out.noStrike, !stopped && out.setup, stopped === STOPPING); }
     if ("fail" in out) return await fail(out.fail, out.usage);
     const { r, reply, tools } = out;
     if (r.gone) return lost();
     const transcript = b.transcriptAfter && r.events ? transcriptOf(r.events) : undefined;
-    if (r.timedOut) return await fail(`timed out after ${b.timeoutSeconds} s`, reply.usage, false, reply, transcript);
+    if (r.timedOut) {
+      const why = r.limit === "idle" ? `stopped after ${b.idleSeconds} s without progress` : `timed out after ${capOf(b)} s`;
+      return await fail(why, reply.usage, false, reply, transcript, b.idleSeconds ? { limit: r.limit ?? "cap", ...(r.lastText && { lastText: redact(r.lastText) }) } : undefined);
+    }
     if (r.stopped) return await giveBack(STOPPING, undefined, undefined, undefined, true);
     if (!reply.ok) {
       // The provider's usage limit: the call goes back without using an attempt, and the helper parks until the reset.
@@ -3395,7 +3435,7 @@ export function transcriptOf(ev) {
 }
 
 /**
- * Runs the sandboxed harness: stdin in, stopped at the bundle's timeout, when the lease is gone or when `signal` aborts.
+ * Runs the sandboxed harness: stdin in, stopped at the bundle's timeout, after `idleSeconds` without progress (the adapter's activity), when the lease is gone or when `signal` aborts.
  * With a lease, the spawn moves its heartbeats to `running` (the time limit counts from there, here and on the server)
  * and they carry the last progress line. Progress lines name paths without the slot's root. Of the output it keeps only
  * what the adapter reads (`compact`), and the tail of plain-text lines, which goes with stderr.
@@ -3414,6 +3454,13 @@ function harness(c, b, beat, signal, adapter, root) {
       try { writeFileSync(groupFile, JSON.stringify({ pgid: p.pid, started }), { mode: 0o600 }); } catch { /* the slot lock still guards the slot */ }
     }
     let stderr = "", partial = "", tail = "", gone = false, timedOut = false, stopped = false, settled = false;
+    // The progress limit: any output line is progress, and so is a tool call still open (its own timeout bounds it).
+    /** @type {"idle" | "cap" | undefined} */
+    let limit;
+    let lastActive = Date.now();
+    /** @type {string | undefined} */
+    let lastText;
+    const open = new Set();
     /** @type {string[]} the compacted output lines */
     const kept = [];
     /** @type {string[]} the arrival time of each kept line */
@@ -3445,8 +3492,15 @@ function harness(c, b, beat, signal, adapter, root) {
       const lines = (partial + d).split("\n");
       partial = lines.pop() ?? "";
       const at = new Date().toISOString();
+      if (lines.length) lastActive = Date.now();
       for (const l of lines) {
         keep(l, at);
+        const act = adapter.activity?.(l);
+        if (act) {
+          for (const id of act.opened) open.add(id);
+          for (const id of act.closed) open.delete(id);
+          if (act.text) lastText = act.text.slice(-LAST_TEXT_CAP);
+        }
         const x = adapter.progress(root ? l.split(root).join("") : l);
         if (x) beat?.progress(x);
         const bad = !unexpected && adapter.guard?.(l, b.mcpServers);
@@ -3456,7 +3510,11 @@ function harness(c, b, beat, signal, adapter, root) {
     p.stderr.on("data", (d) => { if (stderr.length < 16_000) stderr += d; });
     p.stdin.on("error", () => {});
     p.stdin.end(b.stdin);
-    const timer = setTimeout(() => { timedOut = true; kill(); }, b.timeoutSeconds * 1000);
+    const timer = setTimeout(() => { timedOut = true; limit = "cap"; kill(); }, capOf(b) * 1000);
+    const idleMs = b.idleSeconds && adapter.activity ? b.idleSeconds * 1000 : 0;
+    const idleTimer = idleMs ? setInterval(() => {
+      if (open.size === 0 && Date.now() - lastActive >= idleMs && !limit) { timedOut = true; limit = "idle"; kill(); }
+    }, Math.min(30_000, Math.max(1000, Math.floor(idleMs / 4)))) : undefined;
     const onAbort = () => { stopped = true; kill(); };
     const onGone = () => { gone = true; kill(); };
     signal?.addEventListener("abort", onAbort);
@@ -3465,11 +3523,11 @@ function harness(c, b, beat, signal, adapter, root) {
     const done = (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
+      clearTimeout(timer); clearInterval(idleTimer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
       if (group) rmSync(groupFile, { force: true });
       if (partial) keep(partial, new Date().toISOString());
       const text = tail ? `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}stdout: ${tail}` : stderr;
-      resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected });
+      resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected, limit, lastText });
     };
     p.on("error", (e) => { stderr += String(e); done(-1); });
     p.on("close", done);
@@ -4128,7 +4186,7 @@ async function cmdTry(argv) {
   const cfg = loadConfig();
   const adapter = adapterOf(cfg);
   const d = adapter.detect(cfg);
-  const t = adapter.tokenFor ? adapter.tokenFor(cfg, b.timeoutSeconds) : { token: adapter.token(cfg) ?? "" };
+  const t = adapter.tokenFor ? adapter.tokenFor(cfg, capOf(b)) : { token: adapter.token(cfg) ?? "" };
   if ("problem" in t) throw new Error(t.problem);
   const token = t.token;
   if (!d.bin || !token) throw new Error(`${adapter.id} binary or login missing`);

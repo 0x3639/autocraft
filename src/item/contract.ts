@@ -382,10 +382,11 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
  * the `work` tries failed for AutoCraft's own fault (`FailedEnd.own`) under the code running now; such tries from before the
  * last release by new code are not in `work`. `resolution`: the newest conflict task at the head that left the merge of the default
  * branch to a batch (`TaskResult.resolution`), and when it ended, counted or not: a reset of the tries keeps it. `pushDenied`: GitHub refused a counted
- * task's push of the merge to the PR's branch for good (`TaskResult.pushDenied`).
+ * task's push of the merge to the PR's branch for good (`TaskResult.pushDenied`). `stops`: the runs at the head whose session was
+ * stopped at its progress limits (StoppedEnd); they count as neither work nor infra.
  */
 export type Tries = {
-  head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean;
+  head: string | null; since: string | null; work: number; infra: number; own?: number; stops?: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean;
   lastTaskId?: number; forkWorkflows?: boolean; pushDenied?: boolean; resolution?: { commit: string | null; at: string };
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */

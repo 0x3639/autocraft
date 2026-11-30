@@ -58,8 +58,8 @@ export type ItemsResponse = {
 
 export type ItemRunShape = {
   id: number; try: number; runner: string | null; claimedAt: string; endedAt: string | null;
-  /** "outcome" or "infra" once ended. */
-  end: "outcome" | "infra" | null; outcome: Outcome | null; layer: InfraLayer | null;
+  /** "outcome", "infra" or "stopped" (the session was stopped at its progress limits) once ended. */
+  end: "outcome" | "infra" | "stopped" | null; outcome: Outcome | null; layer: InfraLayer | null;
   turns: number; cost: number;
   /** Staff only: the failure reason or infra error text. */
   error: string | null;

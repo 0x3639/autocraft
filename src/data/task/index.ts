@@ -3,7 +3,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { triesKey, type By, type ItemKey, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import type { CannotBlock, GateRecord, InfraLayer, RunEnd, Task, TaskKind, TaskResult, TaskRun, TaskSpec, TaskState, TaskTrigger } from "../../task/contract.ts";
+import type { CannotBlock, GateRecord, InfraLayer, RunEnd, SessionLimit, Task, TaskKind, TaskResult, TaskRun, TaskSpec, TaskState, TaskTrigger } from "../../task/contract.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
   if (text === null || text === undefined) return fallback;
@@ -212,7 +212,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const ended = r.ended_at as string;
     const applying = running.has(taskId) && newest.get(taskId) === Number(r.id);
     const key = keyOfTask.get(taskId)!;
-    if (r.end_kind === "infra" && r.layer !== "harness" && (since === null || ended >= since) && !applying) e.infra += 1;
+    const stopped = r.end_kind === "infra" && r.layer === STOPPED_LAYER;
+    if (stopped && (since === null || ended >= since) && !applying) e.stops = (e.stops ?? 0) + 1;
+    if (r.end_kind === "infra" && !stopped && r.layer !== "harness" && (since === null || ended >= since) && !applying) e.infra += 1;
     // Each failed run raised its task's `tries` by one, so a released own fault can come off `work` again.
     const left = triesLeft.get(taskId) ?? 0;
     if (r.outcome === "failed" && left > 0 && !applying) {
@@ -224,7 +226,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     } else if (r.end_kind === "outcome" && stalledTasks.has(taskId) && newest.get(taskId) === Number(r.id)) tried(key, ended, false);
     if (e.lastEndedAt === undefined || ended >= e.lastEndedAt) {
       e.lastEndedAt = ended;
-      if (r.end_kind === "infra") e.lastLayer = r.layer as InfraLayer;
+      if (r.end_kind === "infra" && !stopped) e.lastLayer = r.layer as InfraLayer;
       else delete e.lastLayer;
     }
   }
@@ -282,8 +284,19 @@ const RUN_COLS = kx.cols("task_runs");
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
 
+/**
+ * A progress stop (StoppedEnd) is stored as end_kind `infra` with this layer, which no InfraLayer takes, and its limit and note
+ * in `end_data`: the table's end_kind check predates it. Readers go through `endOf`; triesAt counts it apart from infra ends.
+ */
+export const STOPPED_LAYER = "stopped";
+type StoppedData = { limit: SessionLimit; note: string };
+
 function endOf(r: RunDbRow): RunEnd | null {
   if (r.end_kind === null) return null;
+  if (r.end_kind === "infra" && r.layer === STOPPED_LAYER) {
+    const d = parse<StoppedData>(r.end_data, { limit: "cap", note: "" });
+    return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note };
+  }
   if (r.end_kind === "infra") return { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
   const d = parse<OutcomeData>(r.end_data, {});
   if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? r.error ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}), ...(r.layer === "harness" ? { own: true as const } : {}) };
@@ -315,13 +328,17 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   // An own fault's failed try keeps layer `harness`, which triesAt reads to release it under new code; a cannot end is never one.
   const ownFault = end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot;
   if (end.end === "infra") error = end.error;
-  else if (end.outcome === "failed") {
+  else if (end.end === "stopped") {
+    error = end.error;
+    endData = json({ limit: end.limit, note: end.note } satisfies StoppedData);
+  } else if (end.outcome === "failed") {
     error = end.why;
     endData = json({ why: end.why, ...(end.result ? { result: end.result } : {}), ...(end.cannot ? { cannot: end.cannot } : {}) } satisfies OutcomeData);
   }
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
-    ended_at: o.at, end_kind: end.end, outcome: end.end === "outcome" ? end.outcome : null, layer: end.end === "infra" ? end.layer : ownFault ? "harness" : null, error, end_data: endData,
+    ended_at: o.at, end_kind: end.end === "stopped" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOPPED_LAYER : ownFault ? "harness" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
   }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
 }

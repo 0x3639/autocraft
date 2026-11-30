@@ -124,7 +124,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
         return {
           job_id: c.job.jobId, step: c.job.step, stage: c.job.stage, prompt_id: c.promptId, prompt_version: c.promptVersion, tier: c.tier, effort: c.effort, asked_model: c.askedModel,
           bundle: JSON.stringify(c.bundle), bundle_hash: hash, state: "queued" as const, items: JSON.stringify(c.items), repo: c.job.repo, class: c.job.cls, level: c.level,
-          since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: c.bundle.timeoutSeconds * 1000, parent_id: c.parentId ?? null,
+          since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
           sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, authors: JSON.stringify(names), for_login: forLogin, bound_slot: boundSlot ? 1 : 0,
         };
       });

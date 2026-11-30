@@ -227,7 +227,15 @@ export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result
 /** A person-only blocker found during a task. */
 export type CannotBlock = { rule: CannotRule; detail: string };
 export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd;
+/** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
+export type SessionLimit = "idle" | "cap";
+/**
+ * The try's model session was stopped at its progress limits (design 3.5): neither a work failure nor an infra one. `note`
+ * says what the stopped session did (its last text and the files it changed against the seed), for the try that goes on
+ * from its workspace.
+ */
+export type StoppedEnd = { end: "stopped"; limit: SessionLimit; error: string; note: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd;
 
 export type TaskRun = {
   id: number;
@@ -248,6 +256,8 @@ export type TaskRun = {
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
   | { type: "retry-now"; try: number; note: string }
+  /** The first progress stop at a head: the task goes on in the stopped run's session and workspace, as the same try. */
+  | { type: "continue" }
   | { type: "backoff"; until: string; infraFailures: number }
   | { type: "infra"; layer: InfraLayer; infraFailures: number }
   | { type: "failed-twice"; tries: number; why: string };
@@ -261,6 +271,14 @@ export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_
 export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
 /** Two failed work tries of one kind at one head ask failed-twice. */
 export const WORK_TRIES_MAX = 2;
+/** Progress stops of one kind at one head that go on from the workspace; the next one counts as a failed work try. */
+export const STOPS_CONTINUED_MAX = 1;
+/**
+ * The progress limits of a model session's turn, in minutes (settings `session_idle_minutes`, `session_cap_minutes`): the
+ * helper stops a turn that shows no progress (no tool call started or finished, no model output; a tool call still open
+ * counts as progress) for `idleMinutes`, and any turn at `capMinutes`. Helpers before 1.6.0 keep `fixedMinutes`.
+ */
+export const SESSION_LIMIT_DEFAULTS = { idleMinutes: 15, capMinutes: 180, fixedMinutes: 60 } as const;
 
 // ---- the gate (3.2) -------------------------------------------------------------------------------------------------------
 

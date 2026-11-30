@@ -6,7 +6,7 @@
 import { allocation } from "../agents/call.ts";
 import type { Db } from "../db/index.ts";
 import {
-  addWorkspaceCalls, claimQueuedCalls, countKeptImages, loadCallResult, loadRunningCalls, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
+  addWorkspaceCalls, claimQueuedCalls, countKeptImages, loadCallResult, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
 } from "../data/build/index.ts";
 import { scaled } from "../remote/time-scale.ts";
 import { assertFence } from "../db/fence.ts";
@@ -29,7 +29,7 @@ export const KEPT_IMAGES = 60;
 export const IMAGE_KEEP_MS = 30 * 24 * 3600_000;
 
 /** What the job runs a tool call on: a WorkspaceSession, or a stand-in in tests. */
-export type ToolSession = Pick<WorkspaceSession, "call">;
+export type ToolSession = Pick<WorkspaceSession, "call"> & Partial<Pick<WorkspaceSession, "stopShells">>;
 
 const refusal = (why: string): WorkspaceToolResult => ({ text: `refused: ${why}`, isError: true });
 const iso = (): string => new Date().toISOString();
@@ -183,6 +183,8 @@ export class WorkspaceServer {
   #sub: { off(): void } | null = null;
   /** Rows this process handed to the session and that have not settled. */
   readonly #running = new Set<number>();
+  /** The model run (lease) whose calls this server ran last. */
+  #runId: number | null = null;
 
   private constructor(db: Db, callId: number, workspaceId: number, session: ToolSession) {
     this.db = db;
@@ -220,6 +222,10 @@ export class WorkspaceServer {
     // One transaction: a call claimed by a pass that then fails would stay running with nothing that runs it.
     const parsed = await db.write(async () => {
       const rows = (await claimQueuedCalls(db, this.workspaceId, this.callId)).filter((r) => !this.#running.has(r.id));
+      const runId = rows.find((r) => r.runId !== null)?.runId ?? null;
+      // A later lease of the call: the earlier one ended without its reply (stopped, lost or given back), so its shells are stopped first.
+      if (runId !== null && this.#runId !== null && runId !== this.#runId) await this.#stopRun(this.#runId);
+      if (runId !== null) this.#runId = runId;
       // The session gets the whole arguments; the row keeps them cut to its record size.
       const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args) }));
       if (parsed.length) await markCalls(db, parsed.map((r) => ({ id: r.id, set: { args: JSON.stringify(capJson(r.parsed ?? {})) } })));
@@ -245,9 +251,18 @@ export class WorkspaceServer {
     return (await markCalls(this.db, [{ id, where: ["queued", "running"], set: { state, result: JSON.stringify(res), finished_at: iso() } }])).has(id);
   }
 
+  /** Kills the shell commands the run started that still run (WorkspaceSession.stopShells). */
+  async #stopRun(runId: number): Promise<void> {
+    if (!this.session.stopShells) return;
+    const rows = await loadRunShells(this.db, this.workspaceId, runId);
+    if (rows.length) await this.session.stopShells(rows);
+  }
+
   /**
    * The call has ended: stops listening and refuses the calls of its last lease that nobody will run. Refusing needs no
-   * live lease, since nothing runs. Calls running on the session finish and settle their rows.
+   * live lease, since nothing runs. Calls running on the session finish and settle their rows. A call that failed (stopped at
+   * its limits, its lease lost for good, withdrawn) has the shell commands of its last run killed: no session reads them, and
+   * their builds would hold cargo's locks against the next run. A call still queued or leased (a job restart) keeps them.
    */
   async end(): Promise<void> {
     try {
@@ -258,5 +273,7 @@ export class WorkspaceServer {
     const { db } = this;
     const refused = await refuseQueuedCalls(db, this.workspaceId, this.callId, JSON.stringify(refusal("the model call is over")));
     for (const id of refused) await db.notify(REPLY_CHANNEL, String(id));
+    const failed = await loadFailedRunOf(db, this.callId);
+    if (failed !== null) await this.#stopRun(failed);
   }
 }

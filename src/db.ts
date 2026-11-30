@@ -346,6 +346,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "setup_retries", "INTEGER NOT NULL DEFAULT 0"],
   // A lease whose time limit is cut to the room its Task Runner's harness login had before its refresh (src/remote/calls.ts LOGIN_CUT_MIN_MS); null: the call's own timeout_ms.
   ["remote_calls", "lease_timeout_ms", "INTEGER"],
+  // A run its helper stopped at its progress limits (TaskBundle.capSeconds, idleSeconds): JSON {limit, lastText}; the call failed without a retry.
+  ["remote_calls", "stop", "TEXT"],
   // When a Task Runner's harness login renews, while its claims name less room on that login than a longer call needs; null after a claim with room.
   ["remote_helpers", "login_renews_at", "INTEGER"],
   // The login whose conversation message the reply that wrote the choices answered.

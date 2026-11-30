@@ -421,6 +421,29 @@ export class WorkspaceSession {
     return { text: `${statusLine(h)}, ${h.bytes} bytes of output in all\n${body || "(no new output)"}`, acct: { ref: id, ms, bytes: h.bytes, ended: ended ? 1 : 0 } };
   }
 
+  /**
+   * Kills the shell commands of `rows` (shell calls of this workspace) that the session has not seen end, foreground and
+   * background: the calls of a model run that was stopped or lost, whose session will never read them and whose builds would
+   * hold cargo's locks against the next run. Errors are left to the pod's own limits. Returns the commands it killed.
+   */
+  async stopShells(rows: readonly number[]): Promise<number> {
+    await (this.loaded ??= this.load().catch((e: unknown) => {
+      this.loaded = null;
+      throw e;
+    }));
+    let n = 0;
+    for (const row of rows) {
+      const c = this.cmds.get(row);
+      if (!c || c.endMs !== null || c.n === 0) continue;
+      const r = await this.exec(["kill", String(c.n)], { maxOut: SMALL_OUT, timeoutMs: 30_000 }).catch(() => null);
+      if (r?.header?.kind === "status") {
+        this.ended(c);
+        n++;
+      }
+    }
+    return n;
+  }
+
   private async shellKill(a: Args, row: number): Promise<Out> {
     const id = a.id as number;
     const n = await this.shellCall(id);
