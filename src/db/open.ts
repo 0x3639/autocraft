@@ -168,6 +168,7 @@ export async function openDb(): Promise<Db> {
     // Landing records an older release kept in task results, including those its pods still write during a rollout.
     await (await import("./landing-records.ts")).copyLandingRecords(db).catch((e: Error) => console.error(`landing records not copied: ${e.message}`));
     await (await import("./run-faults.ts")).moveRunFaults(db).catch((e: Error) => console.error(`run faults not moved: ${e.message}`));
+    await (await import("./call-lanes.ts")).markCallLanes(db).catch((e: Error) => console.error(`call lanes not marked: ${e.message}`));
     return { db, close };
   });
   return (await proc).db;

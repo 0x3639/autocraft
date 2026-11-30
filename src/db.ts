@@ -541,6 +541,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["opus_review_history", "lifted_at", "TEXT"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
+  // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
+  ["remote_calls", "lane", "TEXT"],
 ];
 
 const STATE_INDEXES = [

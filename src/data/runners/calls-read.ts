@@ -140,9 +140,9 @@ export async function loadLiveCallItems(db: Db): Promise<{ jobId: number | null;
   return rows.map((r) => ({ jobId: r.job_id === null ? null : Number(r.job_id), items: items(r.items) }));
 }
 
-/** Interactive calls (prompt ids `interactive.`, src/remote/interactive-slots.ts) queued and not leased. 1 statement. */
+/** Interactive-lane calls other than Discord's (src/remote/interactive-slots.ts) queued and not leased. 1 statement. */
 export async function countQueuedInteractive(db: Db): Promise<number> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("remote_calls").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued").where("prompt_id", "like", "interactive.%"));
+  const r = await q.get(q.k.selectFrom("remote_calls").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued").where("lane", "=", "interactive").where("prompt_id", "not like", "discord.%"));
   return Number(r?.n ?? 0);
 }

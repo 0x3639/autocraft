@@ -17,7 +17,7 @@ import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LiveP
 import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadTask, noteRun, sessionsOf, updateSession,
 } from "../data/task/index.ts";
-import { adoptCall, ASK_PROMPT, loadCalls } from "../data/runners/index.ts";
+import { adoptCall, loadCalls } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, withdrawCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall } from "../build/workspace-call.ts";
@@ -728,7 +728,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   const interactive = o.task.kind === "do" && !o.task.pushes && !own;
   const tier: Tier = tierOfModel(p.model);
   const queue = async (parent: string | null): Promise<number> => await checked(await queueWorkspaceCall(db, {
-    workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, promptVersion: p.version, model: p.model, tier, effort: p.effort, stdin: o.prompt, system: p.system,
+    workspaceId: Number(o.workspace.id), promptId: p.id, ...(interactive && { lane: "interactive" as const }), promptVersion: p.version, model: p.model, tier, effort: p.effort, stdin: o.prompt, system: p.system,
     timeoutSeconds: TURN_CALL.timeoutSeconds, maxTurns: TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
     servers: [ITEM_SERVER], keepSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
