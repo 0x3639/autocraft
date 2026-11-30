@@ -5,7 +5,7 @@ import { jevLead } from "../../../../src/prompts/jev-body.ts";
 import { joinSegments, mergeEdit, segments, stripLocks } from "../../../../src/prompts/locks.ts";
 import { lineDiff } from "../../../../src/prompts/diff.ts";
 import { sha256Hex } from "../../../../src/prompts/sha256.ts";
-import { NOW } from "./fixtures";
+import { NOW, REPOS } from "./fixtures";
 
 type Rev = PromptRevisionInfo & { body: string; follows: boolean };
 
@@ -244,7 +244,7 @@ export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T,
       },
     },
     guidance: {
-      list: () => wait({ prompts: [...GUIDANCE_PROMPTS], repos: [...guidance.keys()].map(guidanceOf).filter((g) => g.text.trim()) }),
+      list: () => wait({ prompts: [...GUIDANCE_PROMPTS], repos: REPOS.map(guidanceOf) }),
       get: (repo) => wait(guidanceOf(repo)),
       check: (repo, b) => wait(checkGuidance(repo, b), 120),
       async save(repo, b) {
