@@ -75,16 +75,36 @@ export async function noteParticipants(db: Db, item: ItemKey): Promise<string[]>
 
 /**
  * Messages on the items written between `since` and `before` that have no reply (item_events kind message without a `reply:<key>`
- * event): their reading was lost, as when the process that read them stopped.
+ * event): their reading was lost, as when the process that read them stopped. `ran` is the history line of a command or answer
+ * the same person sent with the same text on the item after the message, which the reading applied before it stopped.
  */
-export async function unrepliedMessages(db: Db, o: { since: string; before: string }): Promise<{ item: ItemKey; key: string }[]> {
+export async function unrepliedMessages(db: Db, o: { since: string; before: string }): Promise<{ item: ItemKey; key: string; ran: string | null }[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("item_events").select(["repo", "number", "event_key"])
+  const rows = await q.all(q.k.selectFrom("item_events").select(["repo", "number", "event_key", "actor", "at", "data"])
     .where("kind", "=", "message").where("at", ">=", o.since).where("at", "<", o.before).where("event_key", "is not", null));
   if (!rows.length) return [];
   const replies = new Set((await q.all(q.k.selectFrom("item_events").select(["repo", "number", "event_key"])
     .where("kind", "=", "reply").where(kx.inList(db, "event_key", rows.map((r) => `reply:${r.event_key}`)))))
     .map((r) => `${r.repo}#${r.number}:${r.event_key}`));
-  return rows.filter((r) => !replies.has(`${r.repo}#${r.number}:reply:${r.event_key}`))
-    .map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, key: r.event_key! }));
+  const lost = rows.filter((r) => !replies.has(`${r.repo}#${r.number}:reply:${r.event_key}`));
+  const out: { item: ItemKey; key: string; ran: string | null }[] = [];
+  for (const r of lost) {
+    const text = textOf(r.data);
+    const after = r.actor === null || text === null ? [] : await q.all(q.k.selectFrom("item_events").select(["data", "line"])
+      .where("repo", "=", r.repo).where("number", "=", r.number).where("kind", "in", ["command", "answer"]).where("at", ">=", r.at)
+      .where((eb) => kx.ciEq(db, "actor", eb.val(r.actor!))).orderBy("id").limit(20));
+    const ran = after.find((e) => textOf(e.data) === text)?.line ?? null;
+    out.push({ item: { repo: r.repo, number: Number(r.number) }, key: r.event_key!, ran });
+  }
+  return out;
+}
+
+/** The text field of an event's data, or null. */
+function textOf(data: unknown): string | null {
+  try {
+    const v = (typeof data === "string" ? JSON.parse(data) : data) as { text?: unknown } | null;
+    return typeof v?.text === "string" ? v.text : null;
+  } catch {
+    return null;
+  }
 }

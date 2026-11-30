@@ -2,7 +2,7 @@
 // first, a person's command once (not again as their GitHub comment), cost per run and for the item, and no staff text for viewers.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { addNotes, noteAudience, noteParticipants, unreadNotes } from "../src/data/item/index.ts";
+import { addNotes, noteAudience, noteParticipants, unreadNotes, unrepliedMessages } from "../src/data/item/index.ts";
 import { itemEvents } from "../src/dash/api/v2/events.ts";
 import { itemResponse, notesRead } from "../src/dash/api/v2/item.ts";
 import type { ItemEntry } from "../src/dash/api/v2/shapes.ts";
@@ -110,4 +110,17 @@ test("reading an item leaves its notes unread until the pane says they were seen
   assert.equal((await unreadNotes(w.db, "op")).length, 1, "reading the item marks nothing");
   assert.deepEqual(await notesRead(w.db, { ...op, method: "POST", params: { repo: "app", n: "1" } }), { read: 1 });
   assert.equal((await unreadNotes(w.db, "op")).length, 0);
+});
+
+test("a message whose reading was lost says what its reading ran when the same person's command followed it", async () => {
+  const w = (current = await (await world()).repo());
+  await w.pr(1);
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  await run("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 1, 'pr', 'working', ?)", T0);
+  const line = "INSERT INTO item_events (repo, number, at, kind, event_key, actor, via, data, state_after, line) VALUES ('app', 1, ?, ?, ?, ?, 'dashboard', ?, 'working', ?)";
+  await run(line, at(1), "message", "message:a", "op", JSON.stringify({ kind: "message", text: "get this in" }), "op: get this in");
+  await run(line, at(2), "command", null, "op", JSON.stringify({ kind: "command", text: "get this in" }), "Approved for merge by op.");
+  await run(line, at(3), "message", "message:b", "op", JSON.stringify({ kind: "message", text: "why red?" }), "op: why red?");
+  const lost = await unrepliedMessages(w.db, { since: at(0), before: at(10) });
+  assert.deepEqual(lost.map((m) => [m.key, m.ran]), [["message:a", "Approved for merge by op."], ["message:b", null]]);
 });

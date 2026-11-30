@@ -534,8 +534,11 @@ async function answerLostMessages(db: Db, now: string): Promise<number> {
   const at = Date.parse(now);
   const lost = await unrepliedMessages(db, { since: new Date(at - LOST_READING_WINDOW_MS).toISOString(), before: new Date(at - LOST_READING_MS).toISOString() });
   if (!lost.length) return 0;
-  const text = t("AutoCraft stopped before it read this message. Nothing runs: send it again.");
-  await emit(db, ...lost.map((m): ItemEvent => ({ item: m.item, at: now, key: `reply:${m.key}`, kind: "reply", to: m.key, text })));
+  // The reading may have applied the message before it stopped: then the reply says what ran, else nothing is claimed either way.
+  const text = (ran: string | null): string => ran
+    ? t("AutoCraft lost track of this message after it ran: {line}", { line: ran })
+    : t("AutoCraft lost track of this message; check the history before sending it again.");
+  await emit(db, ...lost.map((m): ItemEvent => ({ item: m.item, at: now, key: `reply:${m.key}`, kind: "reply", to: m.key, text: text(m.ran) })));
   return lost.length;
 }
 
