@@ -34,10 +34,24 @@ export async function get(db: Db, req: Req): Promise<ItemResponse> {
   return itemResponse(db, req, { repo: req.params.repo!, number });
 }
 
+/** How long one reader's talk state on one item is reused: every change of the core reads the open item again. */
+const TALK_KEEP_MS = 3_000;
+const talkKept = new Map<string, { at: number; talk: Promise<Talk> }>();
+
 /** Whether a model can read what the reader writes on the item now; the composer shows it before they type (Talk). */
-async function talkFor(db: Db, login: string, item: ItemKey): Promise<Talk> {
-  const [v, ahead, quiet] = await Promise.all([loadRouteView(db, Date.now()), countQueuedInteractive(db), loadQuiet(db, [itemId(item)])]);
-  return talkOf(v, login, item.repo, { quiet: quiet.size > 0, ahead });
+function talkFor(db: Db, login: string, item: ItemKey): Promise<Talk> {
+  const now = Date.now();
+  const key = `${login.toLowerCase()}\n${itemId(item)}`;
+  const hit = talkKept.get(key);
+  if (hit && now - hit.at < TALK_KEEP_MS) return hit.talk;
+  for (const [k, v] of talkKept) if (now - v.at >= TALK_KEEP_MS) talkKept.delete(k);
+  const talk = (async () => {
+    const [v, ahead, quiet] = await Promise.all([loadRouteView(db, now), countQueuedInteractive(db), loadQuiet(db, [itemId(item)])]);
+    return talkOf(v, login, item.repo, { quiet: quiet.size > 0, ahead });
+  })();
+  talkKept.set(key, { at: now, talk });
+  void talk.catch(() => talkKept.delete(key));
+  return talk;
 }
 
 /**
