@@ -205,6 +205,8 @@ export function nextPr(f: PrFacts): Next {
       if (ci.fromDefault && workTries(f.tries.update) === 0) {
         return start(f, "update", null, {}, `CI is red with failures of the default branch at ${short(ci.fromDefault)}, which is green again`);
       }
+      // The failures are the default branch's, which is still red: no CI fix of this PR clears them (its red-main PR does).
+      if (ci.onDefault) return wait(mainWait(f, ci.onDefault), [], `CI is red with failures of the default branch, red at ${short(ci.onDefault.sha)}`);
       // 18
       return start(f, "ci-fix", null, {
         failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id),
@@ -649,6 +651,12 @@ function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
 function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "reportBy" | "restart" | "build"> = {}): Wait {
   const ref = refs.head(f.github.head);
   return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns, ...(f.ci.build ? { build: true as const } : {}), ...extra } };
+}
+
+/** The wait for the default branch whose red head `sha` fails the head's `checks` too (CiFacts.onDefault); its `main-ci` event re-checks it. */
+function mainWait(f: PrFacts, on: { sha: string; checks: string[] }): Wait {
+  const ref = refs.main(f.item.repo);
+  return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, main: on } };
 }
 
 /** A workspace of the repo got ready this long after a workspace or pod failure before it ends that failure's infra wait. */

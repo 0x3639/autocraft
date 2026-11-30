@@ -112,6 +112,11 @@ function waitText(wait: Wait): string {
   switch (wait.kind) {
     case "ci": {
       const d = wait.detail;
+      if (d.main) {
+        return d.main.checks.length
+          ? t("Waiting for {checks} to pass on the default branch; ends when it is green there.", { checks: d.main.checks.join(", ") })
+          : t("Waiting for the default branch's failing checks to pass; ends when it is green there.");
+      }
       if (d.batch !== undefined && d.reruns && !wait.ref.startsWith("queue:")) return t("Rerunning batch {batch}'s failed CI once; ends when the rerun finishes.", { batch: d.batch });
       const subject = wait.ref.startsWith("queue:")
         ? t("Waiting for the merge queue to place it in a batch; ends when a batch takes it or it merges directly.")

@@ -162,3 +162,76 @@ test("next(): red CI with checks still running waits; flaky tests rerun once bef
   const again = next(facts({ flakyTests: ["net::tests::retries"], rerunsAtHead: 1 }));
   assert.ok(again.type === "start-task" && again.task.kind === "ci-fix", again.why);
 });
+
+// ---- a check with a push and a pull_request run (G7b); a failure that names nothing while the default branch fails it (G7a, G7c) ----
+
+test("a check with a push and a pull_request run is read from the pull_request run, so the default branch's failure is excused", async () => {
+  const { excusedChecks, COMPARE_CAP } = await import("../src/mainci/no-new.ts");
+  const { readFailure } = await import("../src/task/ci-logs.ts");
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values(mainRow(main, "red", at)));
+  const greeting: CheckFailures = { steps: [{ step: "test", keys: ["test greeting"], targets: [], crash: false }], tests: ["greeting"], summary: null, bad: null, runId: 1 };
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { check: greeting }, reason: null, readAt: at });
+  // Both runs of `check` at a same-repo branch's head; the push run (10) tested the branch alone and failed another test.
+  const fakeGh = (pr: "failure" | "success") => async (args: string[]): Promise<string> => {
+    const a = args.join(" ");
+    if (a.includes("/check-runs")) {
+      return JSON.stringify({ check_runs: [
+        { id: 1, name: "check", status: "completed", conclusion: "failure", details_url: "https://github.com/o/app/actions/runs/10/job/1", started_at: at },
+        { id: 2, name: "check", status: "completed", conclusion: pr, details_url: "https://github.com/o/app/actions/runs/11/job/2", started_at: at },
+      ] });
+    }
+    if (a.includes("actions/runs/10")) return JSON.stringify({ event: "push", created_at: at });
+    if (a.includes("actions/runs/11")) return JSON.stringify({ event: "pull_request", created_at: at });
+    if (a.startsWith("run view 11")) return panics("greeting").split("\n").map((l) => `check\tRun ./check.sh\t${l}`).join("\n");
+    if (a.startsWith("run view 10")) return panics("other").split("\n").map((l) => `check\tRun ./check.sh\t${l}`).join("\n");
+    throw new Error(`unexpected gh ${a}`);
+  };
+  const now = Date.parse(at) + 1000;
+  const read = (pr: "failure" | "success") => async (_db: unknown, repo: string, head: string) => await readFailure(fakeGh(pr), repo, head, [], { cap: COMPARE_CAP });
+  assert.deepEqual(await excusedChecks(db, "app", { head: "p1", base: null }, ["check"], null, now, read("failure")), ["check"]);
+  // The pull_request run passed: the check fails nothing the comparison reads.
+  assert.deepEqual(await excusedChecks(db, "app", { head: "p2", base: null }, ["check"], null, now, read("success")), ["check"]);
+});
+
+test("a failure that names nothing waits while the default branch fails the same check, updates once it is green, and a PR-only one is ci-fix", async () => {
+  const { world, CHECK } = await import("./world-db.ts");
+  const { loadFacts } = await import("../src/item/facts.ts");
+  const { next } = await import("../src/item/next.ts");
+  const { waitLine } = await import("../src/item/line.ts");
+  const w = await (await world()).repo();
+  const t0 = "2026-11-29T00:00:00.000Z", t1 = "2026-11-29T01:00:00.000Z", t2 = "2026-11-29T03:00:00.000Z";
+  const red = "c".repeat(40), green = "d".repeat(40);
+  const head = (sha: string, state: string, seen: string, failing: string[]) =>
+    w.db.run(w.db.k.insertInto("main_ci").values({ ...mainRow(sha, state, seen), failing: JSON.stringify(failing.map((name) => ({ name, url: null }))) }));
+  await head(main, "green", t0, []);
+  await head(red, "red", t1, [CHECK]);
+  // The default branch's log names no test or location either (a plain grep in a script).
+  const plain: CheckFailures = { steps: [{ step: "Run ./check.sh", keys: [], targets: [], crash: false }], tests: [], summary: null, bad: null, runId: 3 };
+  await saveMainFailures(w.db, { repo: "app", headSha: red, state: "read", keys: { [CHECK]: plain }, reason: null, readAt: t1 });
+  const failsIn = async (n: number, check: string) => {
+    await w.pr(n, { ci: "failure" });
+    await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
+    await w.db.prepare("UPDATE pr_checks SET checks = ? WHERE repo = 'app' AND number = ?").run(JSON.stringify([{ name: check, state: "failure", conclusion: "failure", run: 20 + n }]), n);
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, updated_at)
+      VALUES ('app', ?, 'pr', 'waiting', 'merge', 'mira', ?, ?, 'ci', ?, ?, ?)`).run(n, t1, `sha${n}`, `head:sha${n}`, t1, t1);
+    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+      VALUES ('app', ?, 'review', 'final', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, `sha${n}`, t1, t1);
+  };
+  await failsIn(5, CHECK);
+  await failsIn(6, "unit");
+  const readHead = async (_db: unknown, _repo: string, h: string) => ({ kind: "failure" as const, failure: { head: h, checks: [{ name: h === "sha5" ? CHECK : "unit", conclusion: "failure", runId: 25, run: { attempt: 1, createdAt: "2026-11-29T01:30:00.000Z" }, steps: [{ job: "j", step: "Run ./check.sh", tail: "Error: Process completed with exit code 1.\n" }] }] } });
+  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas), freshness: async () => ({ fresh: true as const }), sensitive: async () => [] };
+  const plan = async (n: number, now: string) => next((await loadFacts(w.db, { repo: "app", number: n }, now, deps))!);
+
+  const waits = await plan(5, t2);
+  assert.ok(waits.type === "wait" && waits.wait.kind === "ci" && waits.wait.ref === "main:app", `the default branch's failure gets no CI fix: ${waits.why}`);
+  assert.match(waitLine(waits.wait), /to pass on the default branch; ends when it is green there/);
+  const own = await plan(6, t2);
+  assert.ok(own.type === "start-task" && own.task.kind === "ci-fix", `a check red only on the PR is the PR's to fix: ${own.why}`);
+
+  await head(green, "green", "2026-11-29T04:00:00.000Z", []);
+  const updates = await plan(5, "2026-11-29T05:00:00.000Z");
+  assert.ok(updates.type === "start-task" && updates.task.kind === "update", `the default branch is green again: ${updates.why}`);
+});

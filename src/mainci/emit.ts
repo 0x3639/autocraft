@@ -1,11 +1,12 @@
 // The item core's `main-ci` event (design 4.4): once per default-branch head that settles red (with its failing tests, as
-// main_ci_failures stores them) or green, after the poll stored it. Its re-check opens the repo's red-main PR, or closes it.
+// main_ci_failures stores them) or green, after the poll stored it. Its re-check opens the repo's red-main PR, or closes it, and
+// re-plans the items that wait for the default branch (ci `main:<repo>`).
 import type { Db } from "../db/index.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import { loadMainFailures } from "../data/merge/index.ts";
 import { emit } from "../item/events.ts";
 import { failuresOf } from "../item/facts.ts";
-import type { FailingTest } from "../item/contract.ts";
+import { refs, type FailingTest } from "../item/contract.ts";
 import { ghExec, type Gh } from "../merge/safe-merge.ts";
 import { settledMainHeads } from "./index.ts";
 import { recordMainFailures, UNREAD_BOUND_MS } from "./no-new.ts";
@@ -43,7 +44,7 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number } = {}): P
       }
       unreadSince.delete(key);
     }
-    await emit(db, { kind: "main-ci", repo, head: head.sha, red: head.red, failing, at, keys: [] });
+    await emit(db, { kind: "main-ci", repo, head: head.sha, red: head.red, failing, at, keys: [{ kind: "ci", ref: refs.main(repo) }] });
     sent.set(repo, mark);
     n++;
   }

@@ -13,6 +13,8 @@ export type CheckFailures = {
   signals?: { infra: boolean; build: boolean; places: string[] };
   /** The workflow run of the check (a PR head's read only): null when it is no `pull_request` run or GitHub did not say when it was made. */
   run?: CheckRun | null;
+  /** The run of its name a comparison reads (the `pull_request` one, else the newest) passed, though another run of the name failed. */
+  passed?: true;
 };
 /** A check's workflow run: its attempt and when GitHub made it, which fixes the default-branch head its merge commit holds. */
 export type CheckRun = { attempt: number; createdAt: string };

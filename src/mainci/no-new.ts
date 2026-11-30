@@ -38,8 +38,8 @@ function checkFailures(c: FailedCheck): CheckFailures {
   const steps = c.steps.map((s) => ({ step: s.step, keys: [...new Set(testLocations(s.tail, Infinity, true).places.map(keyOf))], targets: failedTargets(s.tail), crash: crashed(s.tail) }));
   const summary = summaryTests(c.steps.map((s) => s.tail).join("\n"));
   const tests = [...new Set([...(summary ?? []), ...steps.flatMap((s) => s.keys.filter((k) => k.startsWith("test ")).map((k) => k.slice(5)))])];
-  const bad = c.cut ? "its log is over the comparison's limit" : c.duplicate ? "more than one check run carries its name" : null;
-  return { steps, tests, summary, bad, runId: c.runId, signals: logSignals(c.steps.map((s) => s.tail).join("\n")), ...(c.run !== undefined && { run: c.run }) };
+  const bad = c.cut ? "its log is over the comparison's limit" : null;
+  return { steps, tests, summary, bad, runId: c.runId, signals: logSignals(c.steps.map((s) => s.tail).join("\n")), ...(c.run !== undefined && { run: c.run }), ...(c.passed && { passed: true as const }) };
 }
 
 export function headFailures(f: CiFailure): HeadFailures {
@@ -76,6 +76,17 @@ export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: stri
   const r = await mainFailures(db, gh, repo, sha, await optionalChecks(db, repo), now.toISOString());
   if ("keys" in r) return "read";
   return r.permanent ? "gone" : "unread";
+}
+
+/** The checks that failed at the default-branch head `sha` by name (the mirror's and its stored read's); none when it is not red. */
+async function checksRedAt(db: Db, repo: string, sha: string): Promise<Set<string>> {
+  const head = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
+  if (!head || (head.state !== "red" && head.settled_state !== "red")) return new Set();
+  const out = new Set<string>();
+  try { for (const f of JSON.parse(head.failing) as { name?: string }[]) if (f.name) out.add(f.name); } catch { /* malformed: none by name */ }
+  const stored = await loadMainFailures(db, repo, sha);
+  if (stored?.state === "read") for (const name of Object.keys(stored.keys)) out.add(name);
+  return out;
 }
 
 /** What one default-branch head contributes: its failing set, nothing when it is green or its log is gone, `unknown` while unread. */
@@ -131,14 +142,25 @@ export type HeadReadsInTx = { given?: ReadonlyMap<string, Reading>; missed?: () 
 
 export const headReadKey = (repo: string, head: string): string => `${repo}@${head}`;
 
+/**
+ * `byName`: a failing check whose log names nothing to compare counts as the default branch's where the same check failed there
+ * by name: at the CI's base, a head its run's merge commit may hold, or the current head. Only readings that make an item wait
+ * for the default branch or update from it use this (src/item/facts.ts fromDefault); the reading a merge takes never does.
+ */
+export type CompareOptions = HeadReadsInTx & { byName?: boolean };
+
 /** Parsed failures of PR heads already read, by `<repo>@<head>`; a head's logs do not change once its CI is red. Unread ones are not kept. */
 const headReads = new Map<string, HeadFailures>();
 const HEAD_READS_MAX = 500;
 
 const bare = (k: string): string => (k.startsWith("test ") ? k.slice(5) : k);
 
-/** The tests and locations one failed check of a PR head names, as failing entries; null when the check cannot be compared. */
+/**
+ * The tests and locations one failed check of a PR head names, as failing entries: none when the run of its name the read took
+ * passed; null when the check cannot be compared.
+ */
 function entriesOf(c: CheckFailures | undefined): FailingTest[] | null {
+  if (c?.passed) return [];
   if (!c || c.bad) return null;
   const keys = new Set<string>(c.tests);
   for (const s of c.steps) for (const k of s.keys) keys.add(bare(k));
@@ -218,7 +240,8 @@ function basesOfRun(heads: readonly { head_sha: string; first_seen_at: string; c
  * (`check:<name>`, src/item/facts.ts ciSummary) is turned into the tests and locations the head's failed log names (stored per head
  * in pr_head_failures and kept in process). A check whose log cannot be read yet makes the answer unknown, and new once the head's
  * logs have stayed unread past UNREAD_BOUND_MS since the first unread read; one GitHub no longer serves, one that names nothing or
- * one over the comparison's limit makes it new. `targets` are a red-main PR's target failures (design 4.4): they count as red,
+ * one over the comparison's limit makes it new (with `byName`, it is compared by its name instead). A check that several runs
+ * carry is read from one of them (src/task/ci-logs.ts oneRunPerName); when that run passed, the check fails nothing here. `targets` are a red-main PR's target failures (design 4.4): they count as red,
  * never as not new.
  *
  * The CI's base: for a batch PR `at.base`, or the default branch's current head. For a PR (`at.base` null) each check's own run
@@ -227,11 +250,14 @@ function basesOfRun(heads: readonly { head_sha: string; first_seen_at: string; c
  * failures are new. A PR whose CI ran before the default branch broke a test, and that broke the same test itself, is not excused
  * by the default branch failing it now. Entries no run is known for (not read from a check) compare with the current head.
  */
-export async function noNewFailures(db: Db, repo: string, at: { head: string; base: string | null }, failingIn: FailingTest[], targets: FailingTest[] | null = null, now: number = Date.now(), read: HeadRead = readHead, o: HeadReadsInTx = {}): Promise<boolean | "unknown"> {
+export async function noNewFailures(db: Db, repo: string, at: { head: string; base: string | null }, failingIn: FailingTest[], targets: FailingTest[] | null = null, now: number = Date.now(), read: HeadRead = readHead, o: CompareOptions = {}): Promise<boolean | "unknown"> {
   if (!failingIn.length) return true;
   const isCheck = (f: FailingTest): boolean => f.id.startsWith("check:") && f.check !== undefined;
-  /** `run`: undefined when no run is known for the entry; null when its run tested no merge with the default branch. */
-  let failing: { f: FailingTest; run?: CheckRun | null }[] = failingIn.map((f) => ({ f }));
+  /**
+   * `run`: undefined when no run is known for the entry; null when its run tested no merge with the default branch. `name`: a
+   * check compared by its name (`byName`).
+   */
+  let failing: { f: FailingTest; run?: CheckRun | null; name?: string }[] = failingIn.map((f) => ({ f }));
   if (failingIn.some(isCheck)) {
     const pr = await prHeadRead(db, repo, at.head, [...new Set(failingIn.filter(isCheck).map((f) => f.check!))], now, read, o);
     if (pr !== "unknown" && pr !== false) {
@@ -240,7 +266,11 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
         if (!isCheck(f)) { out.push({ f }); continue; }
         const c = pr[f.check!];
         const e = entriesOf(c);
-        if (!e) return false;
+        if (!e) {
+          if (!o.byName) return false;
+          out.push({ f, name: f.check!, ...(c?.run !== undefined && { run: c.run }) });
+          continue;
+        }
         out.push(...e.map((x) => ({ f: { ...x, check: f.check }, ...(at.base === null && c!.run !== undefined && { run: c!.run }) })));
       }
       failing = out;
@@ -249,14 +279,23 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   const norm = (f: FailingTest): string[] => failureKey(f).map(bare);
   const target = new Set((targets ?? []).flatMap(norm));
   if (failing.some(({ f }) => norm(f).some((k) => target.has(k)))) return false;
-  if (failing.some((x) => x.run === null)) return false;
+  if (failing.some((x) => x.run === null && !x.name)) return false;
   const current = (await loadLatestMainHeads(db, [repo])).get(repo);
   const heads = failing.some((x) => x.run) ? await loadMainHeadTimes(db, repo) : [];
   const sets = new Map<string, Promise<Set<string> | "unknown" | "late">>();
   const setOf = (sha: string): Promise<Set<string> | "unknown" | "late"> =>
     sets.get(sha) ?? sets.set(sha, setAt(db, repo, sha, now).then((x) => (typeof x === "string" ? x : new Set([...x].map(bare))))).get(sha)!;
+  const names = new Map<string, Promise<Set<string>>>();
+  const namesOf = (sha: string): Promise<Set<string>> => names.get(sha) ?? names.set(sha, checksRedAt(db, repo, sha)).get(sha)!;
   let unread = false, outside = false;
-  for (const { f, run } of failing) {
+  for (const { f, run, name } of failing) {
+    if (name) {
+      const shas = [...new Set([...(run ? basesOfRun(heads, run.createdAt) : []), at.base, current?.head_sha].filter((s): s is string => !!s))];
+      let any = false;
+      for (const sha of shas) if ((await namesOf(sha)).has(name)) any = true;
+      if (!any) outside = true;
+      continue;
+    }
     const keys = norm(f);
     const has = (s: Set<string> | "unknown" | "late"): boolean => {
       if (s === "unknown") { unread = true; return false; }

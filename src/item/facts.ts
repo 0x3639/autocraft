@@ -628,25 +628,37 @@ const FROM_DEFAULT_HEADS = 10;
 const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "optional"].includes(h.state) ? h.state : h.settled_state);
 
 /**
- * The earlier red default-branch head whose stored failures hold every failure of the PR's red head, while the current
- * default head (`current`) is green, and that the tree CI tested at the PR head holds (`tested`): the failures came in with
- * the default branch and left it since. Null otherwise, or when a log is unread. `heads` caches the repo's stored
- * default-branch heads for one load. A containment that cannot be read, or that `later` defers past the transaction,
- * counts as held: a needless update costs one CI run, while a ci-fix cannot fix the default branch's failure.
+ * Whether the failures of a PR's red head, which are new by the merge's reading, are the default branch's (design 4.3). A
+ * failing check whose log names nothing to compare counts as the default branch's where that check failed there by name
+ * (noNewFailures `byName`): it can be neither excused nor fixed by a CI fix.
+ * - `fromDefault`: the current default head (`current`) is green, and an earlier red head's failures hold every failure of the
+ *   PR, a head the tree CI tested at the PR head holds (`tested`): they came in with the default branch and left it since.
+ * - `onDefault`: the default branch is still red (its current head, or the newest settled one while the current one runs), and
+ *   its failures there hold every failure of the PR: the item waits for the default branch to turn green.
+ * Neither when a log is unread. `heads` caches the repo's stored default-branch heads for one load. A containment that cannot
+ * be read, or that `later` defers past the transaction, counts as held: a needless update costs one CI run, while a ci-fix
+ * cannot fix the default branch's failure.
  */
-async function fromDefault(db: Db, heads: Map<string, Promise<MainHeadSummary[]>>, item: ItemKey, head: string, failing: FailingTest[], current: string | null, nowMs: number, deps: Pick<FactsDeps, "readHead" | "tested">, later?: (read: () => Promise<unknown>) => void): Promise<string | null> {
+async function fromDefault(db: Db, heads: Map<string, Promise<MainHeadSummary[]>>, item: ItemKey, head: string, failing: FailingTest[], current: string | null, nowMs: number, deps: Pick<FactsDeps, "readHead" | "tested">, later?: (read: () => Promise<unknown>) => void): Promise<Pick<CiFacts, "fromDefault" | "onDefault">> {
   const repo = item.repo;
-  if (!current || !failing.length) return null;
+  if (!current || !failing.length) return {};
   const rows = await (heads.get(repo) ?? heads.set(repo, loadMainCi(db, { repos: [repo] }).then((m) => m.get(repo) ?? [])).get(repo)!);
   const now = rows.find((h) => h.head_sha === current);
-  if (!now || !["green", "optional"].includes(settledOf(now) ?? "")) return null;
-  const red = rows.filter((h) => h.head_sha !== current && settledOf(h) === "red")
-    .sort((a, b) => (b.committed_at ?? b.first_seen_at).localeCompare(a.committed_at ?? a.first_seen_at)).slice(0, FROM_DEFAULT_HEADS);
+  if (!now) return {};
+  const holds = async (base: string): Promise<boolean> => (await noNewFailures(db, repo, { head, base }, failing, null, nowMs, deps.readHead, { byName: true })) === true;
+  const newestFirst = (a: MainHeadSummary, b: MainHeadSummary): number => (b.committed_at ?? b.first_seen_at).localeCompare(a.committed_at ?? a.first_seen_at);
+  if (!["green", "optional"].includes(settledOf(now) ?? "")) {
+    const settled = settledOf(now) ? now : rows.filter((h) => h.head_sha !== current && settledOf(h) !== null).sort(newestFirst)[0];
+    if (!settled || settledOf(settled) !== "red" || !(await holds(settled.head_sha))) return {};
+    return { onDefault: { sha: settled.head_sha, checks: [...new Set(failing.flatMap((f) => (f.check ? [f.check] : [])))] } };
+  }
+  const red = rows.filter((h) => h.head_sha !== current && settledOf(h) === "red").sort(newestFirst).slice(0, FROM_DEFAULT_HEADS);
   const matched: string[] = [];
-  for (const r of red) if ((await noNewFailures(db, repo, { head, base: r.head_sha }, failing, null, nowMs, deps.readHead)) === true) matched.push(r.head_sha);
-  if (!matched.length) return null;
+  for (const r of red) if (await holds(r.head_sha)) matched.push(r.head_sha);
+  if (!matched.length) return {};
   const held = await testedHolds(deps.tested, item, head, matched, later);
-  return matched.find((sha) => held === null || held.has(sha)) ?? null;
+  const sha = matched.find((s) => held === null || held.has(s));
+  return sha ? { fromDefault: sha } : {};
 }
 
 /**
@@ -1195,11 +1207,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       restart: restartAt(effects, head),
       ...(build ? { build } : {}),
     };
-    // A red head with new failures may have taken them in with the default branch: only where the merge rule can use it.
+    // A red head with new failures may have taken them in with the default branch, or the default branch may fail them now:
+    // only where the merge rule can use it.
     if (row.goal === "merge" && !redMain && !build && ci.state === "red" && ci.noNewFailures === false) {
-      const from = await fromDefault(db, mainHeads, k, head, sum.failing, latestMain.get(k.repo)?.head_sha ?? null, nowMs, deps,
-        deferred ? (read) => deps.readLater!(`tested:${keyOf(k)}@${head}`, read) : undefined);
-      if (from) ci.fromDefault = from;
+      Object.assign(ci, await fromDefault(db, mainHeads, k, head, sum.failing, latestMain.get(k.repo)?.head_sha ?? null, nowMs, deps,
+        deferred ? (read) => deps.readLater!(`tested:${keyOf(k)}@${head}`, read) : undefined));
     }
     // Freshness reads git: only where the merge rule can use it.
     if (row.goal === "merge" && defaultBranch && (ci.state === "green" || (ci.state === "red" && ci.noNewFailures === true)))

@@ -88,7 +88,7 @@ export type WaitKind = (typeof WAIT_KINDS)[number];
  * is `paused` `limit:<action>` (with `until`); `github` `budget:<action>` is only a limit GitHub imposes.
  */
 export type WaitRefs = {
-  ci: `head:${string}` | `batch:${number}` | `queue:${string}`;
+  ci: `head:${string}` | `batch:${number}` | `queue:${string}` | `main:${string}`;
   runner: `login:${string}` | `repo:${string}`;
   pod: `workspace:${string}` | `build:${string}`;
   github: `item:${ItemId}` | "rate-limit" | `budget:${string}`;
@@ -107,6 +107,8 @@ export const refs = {
   head: (sha: string) => `head:${sha}` as const,
   batch: (id: number) => `batch:${id}` as const,
   queue: (repo: string) => `queue:${repo}` as const,
+  /** `main:<repo>`: the repo's default branch, whose `main-ci` event re-checks it. */
+  main: (repo: string) => `main:${repo}` as const,
   login: (login: string) => `login:${login}` as const,
   repo: (repo: string) => `repo:${repo}` as const,
   pool: (pool: "workspace" | "build", repo: string): WaitRefs["pod"] => `${pool}:${repo}`,
@@ -123,9 +125,10 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
 /**
  * `reportBy`: while no check has reported at the head, when its report bound ends (`ciReportBoundMs`); the CI report timer
  * (waitsDue) re-plans the item then. `restart`: the head's workflow runs were cancelled and rerun once because none reported.
- * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5).
+ * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5). `main` (ref `main:<repo>`): the
+ * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` event re-checks it.
  */
-export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number; reportBy?: string; restart?: true; build?: true }>;
+export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[] } }>;
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
@@ -162,7 +165,7 @@ export type WaitBound = number | "ci-median-x2" | "follows-item" | "until" | nul
  * `delayedAfter` is the kind's bound; `delayedAfter(wait)` below gives the bound of one wait, by its detail.
  */
 export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; recheck: string; delayedAfter: WaitBound }> = {
-  ci: { waitsFor: "Checks at the head, or a batch's CI", endsOn: "Check results settle; the head changes", recheck: "Checks webhook; mirror poll", delayedAfter: "ci-median-x2" },
+  ci: { waitsFor: "Checks at the head, a batch's CI, or the default branch's CI that fails the head's checks", endsOn: "Check results settle; the head changes; the default branch's head settles", recheck: "Checks webhook; mirror poll; the default branch's CI event", delayedAfter: "ci-median-x2" },
   runner: { waitsFor: "A Task Runner that may take the task", endsOn: "A runner claims it", recheck: "Runner heartbeat, settings or opt-in change", delayedAfter: 30 * 60_000 },
   pod: { waitsFor: "A workspace or build pod", endsOn: "The pod is ready", recheck: "Pod events; capacity freed", delayedAfter: 30 * 60_000 },
   github: { waitsFor: "Data or permission GitHub has not given", endsOn: "The data arrives; the rule clears", recheck: "Any mirror event on the item; the registered poll", delayedAfter: 30 * 60_000 },
@@ -178,8 +181,10 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
  * One wait's bound before the row reads Delayed: the kind's, except where design 5.1 sets none by detail: a reviewer's
  * requested changes (github) and a switch or breaker (paused; only a limit's `until` bounds it). An autorepin's upstream
  * (github) has none either: another repository's merges and branches set its pace, and the task itself ends it after 7 days.
+ * Nor has a wait for the default branch (ci `main`): its red-main PR and health check carry that delay.
  */
 export function delayedAfter(wait: Wait): WaitBound {
+  if (wait.kind === "ci" && wait.detail.main) return null;
   if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream")) return null;
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
@@ -408,10 +413,17 @@ export type CiFacts = {
   noNewFailures: boolean | "unknown";
   /**
    * The failures came in with the default branch (design 4.3): none is in the default branch's set at its current head, which is
-   * green, and every one is in the set of an earlier red default-branch head, this sha. The branch took in a red default branch
+   * green, and every one is in the set of an earlier red default-branch head, this sha (a check whose log names no test or location
+   * failed there by its name). The branch took in a red default branch
    * (or its CI tested one), so merging the current default branch clears them. Absent otherwise.
    */
   fromDefault?: string;
+  /**
+   * The failures are the default branch's, which is still red (design 4.3): its red head `sha` fails every one, a check whose log
+   * names no test or location by its name. `checks` are the PR's failing checks. The item waits for the default branch (next.ts
+   * mainWait) instead of a CI fix; once it is green, `fromDefault` takes over. Absent otherwise.
+   */
+  onDefault?: { sha: string; checks: string[] };
   /** Fresh by src/merge/fresh.ts; `unknown` while it cannot be read. */
   fresh: boolean | "unknown";
   /** Fork runs wait for approval at this head. */
@@ -662,7 +674,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `item-moved`: `{ kind: "item", ref: "<repo>#<n>" }` of the item that moved (its dependants wait on it).
  * - `batch-changed`: `{ kind: "ci", ref: "batch:<id>" }` and `{ kind: "item", ref: "batch:<id>" }` (members and the cars
  *   behind it), and `{ kind: "ci", ref: "queue:<repo>" }` when a batch forms.
- * - `main-ci`: also opens or closes the repo's red-main PR (src/item/red-main.ts).
+ * - `main-ci`: `{ kind: "ci", ref: "main:<repo>" }`; also opens or closes the repo's red-main PR (src/item/red-main.ts).
  * - `runner-changed`, `opt-in-changed`: `{ kind: "runner", ref: "login:<login>" }`, and `repo:<repo>` for each repo it serves.
  * - `pod-ready`, `capacity-freed`: `{ kind: "pod", ref: "<pool>:<repo>" }`; a ready workspace also `{ kind: "infra", ref: "workspace" }`.
  * - `signed-in`: `{ kind: "access", ref: "login:<login>" }`.

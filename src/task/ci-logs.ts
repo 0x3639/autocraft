@@ -8,8 +8,10 @@ import { slugOf } from "../owners.ts";
 export type FailedStep = { job: string; step: string; tail: string };
 export type FailedCheck = {
   name: string; conclusion: string; runId: number | null; /** When the check run started and completed (ISO), if GitHub said. */ startedAt?: string | null; completedAt?: string | null; steps: FailedStep[];
-  /** A comparison's reading only (CompareRead): the steps reached its cap, or another check run of the head has the same name. */
-  cut?: boolean; duplicate?: boolean;
+  /** A comparison's reading only (CompareRead): the steps reached its cap. */
+  cut?: boolean;
+  /** A comparison's reading only: the run of its name the comparison reads (oneRunPerName) passed, though another run of it failed. */
+  passed?: true;
   /** A PR head's comparison reading only: the check's workflow run (src/mainci/no-new.ts readHead). */
   run?: { attempt: number; createdAt: string } | null;
 };
@@ -24,12 +26,15 @@ export const TOTAL_CAP = 16_000;
 const MAX_STEPS = 3;
 
 const FAILED = new Set(["failure", "timed_out", "cancelled", "startup_failure", "stale"]);
+const PASSED = new Set(["success", "neutral", "skipped"]);
 /** Colour codes, raw or in the caret notation (`^[[1m`) some job logs carry them in. */
 const ANSI = /(?:\u001b|\^\[)\[[0-9;?]*[A-Za-z]/g;
 const STAMP = /^\d{4}-\d\d-\d\dT[\d:.]+Z ?/;
 const GATE = /gate/i;
 
 type CheckRuns = { check_runs?: { id?: number; name?: string; status?: string; conclusion?: string | null; details_url?: string | null; started_at?: string | null; completed_at?: string | null }[] };
+type CheckRunRow = NonNullable<CheckRuns["check_runs"]>[number];
+const runIdOf = (c: CheckRunRow): number | null => Number(/\/actions\/runs\/(\d+)/.exec(c.details_url ?? "")?.[1]) || null;
 /** `checkId`: the check run's id, which for a GitHub Actions check is its job's id. */
 type Run = { name: string; conclusion: string; runId: number | null; checkId: number | null; startedAt: string | null; completedAt: string | null };
 
@@ -45,7 +50,7 @@ type Run = { name: string; conclusion: string; runId: number | null; checkId: nu
 export function failedRuns(reply: CheckRuns, optional: string[] = [], every = false): { runs: Run[]; gates: "passed" | "running" | "none" } {
   const all = reply.check_runs ?? [];
   const failed = all.filter((c) => c.status === "completed" && FAILED.has(c.conclusion ?? "") && !optional.includes(c.name ?? "?"))
-    .map((c) => ({ name: c.name ?? "?", conclusion: c.conclusion ?? "failure", runId: Number(/\/actions\/runs\/(\d+)/.exec(c.details_url ?? "")?.[1]) || null, checkId: c.id ?? null, startedAt: c.started_at ?? null, completedAt: c.completed_at ?? null }));
+    .map((c) => ({ name: c.name ?? "?", conclusion: c.conclusion ?? "failure", runId: runIdOf(c), checkId: c.id ?? null, startedAt: c.started_at ?? null, completedAt: c.completed_at ?? null }));
   if (every) return { runs: failed, gates: "none" };
   const gate = failed.filter((c) => GATE.test(c.name));
   const gateChecks = all.filter((c) => GATE.test(c.name ?? ""));
@@ -196,10 +201,48 @@ export type Reading = { kind: "failure"; failure: CiFailure } | { kind: "skip"; 
 
 /**
  * How a comparison reads (src/mainci/no-new.ts), never shown to a model: every failed check (failedRuns `every`), each failed step
- * whole up to `cap` characters per step instead of the tails a fix reads; a check whose steps reach it is marked `cut`, and one whose
- * name another check run of the head also carries is marked `duplicate`.
+ * whole up to `cap` characters per step instead of the tails a fix reads; a check whose steps reach it is marked `cut`. A name that
+ * several check runs of the head carry is read from one of them (oneRunPerName).
  */
 export type CompareRead = { cap: number };
+
+/**
+ * The check run a comparison reads for each name several check runs of the head carry (a workflow on both `push` and
+ * `pull_request` makes two at a same-repo branch's head): the `pull_request` one, which tested the PR merged with the default
+ * branch, else the newest. One read of the workflow run per run id, only for names with a failed run. `passed`: the read runs that
+ * passed while another run of their name failed; `running`: the names whose read run has not completed.
+ */
+async function oneRunPerName(gh: Gh, repo: string, reply: CheckRuns, failed: Run[]): Promise<{ runs: Run[]; passed: CheckRunRow[]; running: string[] }> {
+  const byName = new Map<string, CheckRunRow[]>();
+  for (const c of reply.check_runs ?? []) (byName.get(c.name ?? "?") ?? byName.set(c.name ?? "?", []).get(c.name ?? "?")!).push(c);
+  const events = new Map<number, { event: string | null; createdAt: string | null }>();
+  const eventOf = async (id: number | null): Promise<{ event: string | null; createdAt: string | null }> => {
+    if (id === null) return { event: null, createdAt: null };
+    if (!events.has(id)) {
+      const r = JSON.parse(await gh(["api", `repos/${slugOf(repo)}/actions/runs/${id}`])) as { event?: string; created_at?: string };
+      events.set(id, { event: r.event ?? null, createdAt: r.created_at ?? null });
+    }
+    return events.get(id)!;
+  };
+  const chosen = new Map<string, CheckRunRow>();
+  for (const [name, all] of byName) {
+    if (all.length < 2 || !failed.some((r) => r.name === name)) continue;
+    const seen = await Promise.all(all.map(async (c) => ({ c, ...(await eventOf(runIdOf(c))) })));
+    const pr = seen.filter((x) => x.event === "pull_request");
+    const when = (x: (typeof seen)[number]): string => x.createdAt ?? x.c.started_at ?? "";
+    const newest = (pr.length ? pr : seen).reduce((a, b) => (when(b) > when(a) || (when(b) === when(a) && (b.c.id ?? 0) > (a.c.id ?? 0)) ? b : a)).c;
+    // A run that ended without running the code (waiting for approval) says nothing: the failed runs are read.
+    if (newest.status === "completed" && !FAILED.has(newest.conclusion ?? "") && !PASSED.has(newest.conclusion ?? "")) continue;
+    chosen.set(name, newest);
+  }
+  const read = (r: Run): boolean => !chosen.has(r.name) || r.checkId === (chosen.get(r.name)!.id ?? null);
+  const passed: CheckRunRow[] = [], running: string[] = [];
+  for (const [name, c] of chosen) {
+    if (c.status !== "completed") running.push(name);
+    else if (failed.some((r) => r.name === name) && !failed.some((r) => r.name === name && read(r))) passed.push(c);
+  }
+  return { runs: failed.filter(read), passed, running };
+}
 
 /**
  * Reads the failed checks of `head` and the failed steps' log tails. A head with no failed check run (a commit status
@@ -207,11 +250,15 @@ export type CompareRead = { cap: number };
  */
 export async function readFailure(gh: Gh, repo: string, head: string, optional: string[] = [], compare?: CompareRead): Promise<Reading> {
   const reply = JSON.parse(await gh(["api", `repos/${slugOf(repo)}/commits/${head}/check-runs?per_page=100`])) as CheckRuns;
-  const { runs, gates } = failedRuns(reply, optional, !!compare);
+  const found = failedRuns(reply, optional, !!compare);
+  const { gates } = found;
+  const one = compare ? await oneRunPerName(gh, repo, reply, found.runs) : { runs: found.runs, passed: [], running: [] };
+  const runs = one.runs;
   const cap = compare?.cap ?? STEP_TAIL;
   if (gates === "running") return { kind: "unread", why: "the gate checks are still running", failure: { head, checks: [] }, permanent: false };
   if (gates === "passed") return { kind: "skip", why: "the gate checks passed; only an optional check failed" };
-  if (!runs.length) return { kind: "skip", why: "no failed check run at the head (a commit status or a run waiting for approval failed)" };
+  if (one.running.length) return { kind: "unread", why: `the run of ${one.running.join(", ")} the comparison reads is still running`, failure: { head, checks: [] }, permanent: false };
+  if (!runs.length && !one.passed.length) return { kind: "skip", why: "no failed check run at the head (a commit status or a run waiting for approval failed)" };
   // Per run: its failed steps, or "jobs" when the run goes on and each failed check's own job log is read instead.
   const logs = new Map<number, FailedStep[] | "jobs">();
   const checks: FailedCheck[] = [];
@@ -272,11 +319,7 @@ export async function readFailure(gh: Gh, repo: string, head: string, optional: 
     }
     checks.push({ name: r.name, conclusion: r.conclusion, runId: r.runId, completedAt: r.completedAt, steps: kept });
   }
-  if (compare) {
-    const names = (reply.check_runs ?? []).map((c) => c.name ?? "?");
-    const duplicates = [...new Set(names.filter((n, i) => names.indexOf(n) !== i))];
-    if (duplicates.length) for (const c of checks) if (duplicates.includes(c.name)) c.duplicate = true;
-  }
+  for (const c of one.passed) checks.push({ name: c.name ?? "?", conclusion: c.conclusion ?? "success", runId: runIdOf(c), startedAt: c.started_at ?? null, completedAt: c.completed_at ?? null, steps: [], passed: true });
   if (gone !== null) return { kind: "unread", why: gone, failure: { head, checks }, permanent: true };
   return unread === null ? { kind: "failure", failure: { head, checks } } : { kind: "unread", why: unread, failure: { head, checks }, permanent: false };
 }
