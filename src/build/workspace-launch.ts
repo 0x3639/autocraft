@@ -28,7 +28,7 @@
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
 import { exec, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
-import { ownerOf } from "../owners.ts";
+import { ownerOf, slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reviewWorkspaceJob } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
@@ -350,8 +350,8 @@ async function prepare(c: Ctx, id: number): Promise<void> {
   if (!w || w.state !== "requested" || w.prepared !== null) return;
   try {
     const f = c.d.fetchImpl ?? fetch;
-    const gate = await resolveGate(w.repo, w.base_sha, f);
-    const rev = gate ? await resolveI18nRev(w.repo, w.base_sha, f) : null;
+    const gate = await resolveGate(w.repo, w.base_sha, slugOf, f);
+    const rev = gate ? await resolveI18nRev(w.repo, w.base_sha, slugOf, f) : null;
     const g = await cloneWith(w.repo, w.base_sha);
     const lock = await g.git(["cat-file", "blob", `${w.base_sha}:Cargo.lock`]);
     const p: WorkspacePrepared = {

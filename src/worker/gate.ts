@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { slugOf } from "../owners.ts";
 // The CI gate of a repo, read from its default branch so a task's environment matches upstream CI
 // on Linux: apt packages, the craft-fonts and craft-i18n checkouts, and the gate's extra env.
 // The inputs come from the workflow at the task's BASE commit, never from the PR being tested:
@@ -196,7 +195,7 @@ async function getText(url: string, fetchImpl: typeof fetch): Promise<string | n
  * `.github/workflows/ci.yml` or it does not call the suite's gate. A network or HTTP error throws,
  * so a task never runs in a stock environment by accident.
  */
-export async function resolveGate(repo: string, sha: string, fetchImpl: typeof fetch = fetch): Promise<GateEnv | null> {
+export async function resolveGate(repo: string, sha: string, slugOf: (repo: string) => string, fetchImpl: typeof fetch = fetch): Promise<GateEnv | null> {
   if (!/^[A-Za-z0-9._-]{1,100}$/.test(repo) || !SHA.test(sha)) return null;
   const ci = await getText(`${RAW}/${slugOf(repo)}/${sha}/.github/workflows/ci.yml`, fetchImpl);
   const call = ci === null ? null : parseGateCall(ci);
@@ -207,7 +206,7 @@ export async function resolveGate(repo: string, sha: string, fetchImpl: typeof f
 }
 
 /** craft-i18n.rev at `sha` (the task's base commit): the commit of craft-i18n the task gets, or null when the repo has no such file or it is not one commit id. */
-export async function resolveI18nRev(repo: string, sha: string, fetchImpl: typeof fetch = fetch): Promise<string | null> {
+export async function resolveI18nRev(repo: string, sha: string, slugOf: (repo: string) => string, fetchImpl: typeof fetch = fetch): Promise<string | null> {
   if (!/^[A-Za-z0-9._-]{1,100}$/.test(repo) || !SHA.test(sha)) return null;
   const text = await getText(`${RAW}/${slugOf(repo)}/${sha}/craft-i18n.rev`, fetchImpl);
   const rev = text === null ? "" : text.replace(/\s+/g, "");

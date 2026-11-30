@@ -40,7 +40,7 @@ test("a signing worker takes no PR-code task, a PR build needs a base commit, an
 test("the i18n commit comes from the base commit, symlinked cache directories are not read, and manifests name the build scripts", async () => {
   const urls: string[] = [];
   const fake = (async (u: string) => { urls.push(u); return new Response(`${sha("d")}\n`); }) as unknown as typeof fetch;
-  assert.equal(await resolveI18nRev("app", sha("b"), fake), sha("d"));
+  assert.equal(await resolveI18nRev("app", sha("b"), (r) => `acme/${r}`, fake), sha("d"));
   assert.ok(urls[0]!.includes(`/${sha("b")}/craft-i18n.rev`));
 
   const root = mkdtempSync(join(tmpdir(), "trust-"));

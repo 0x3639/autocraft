@@ -9,7 +9,6 @@ import { join } from "node:path";
 import type { WorkerConfig } from "./config.ts";
 import { isCommitId, resolveGate, resolveI18nRev, type GateEnv } from "./gate.ts";
 import { downloadAndExtract } from "./tarball.ts";
-import { slugOf } from "../owners.ts";
 
 /** The largest craft-fonts or craft-i18n archive a build pod or a workspace session takes in. */
 export const EXT_ARCHIVE_MAX_BYTES = 1024 ** 3;
@@ -87,12 +86,12 @@ export async function ensureImage(cfg: WorkerConfig, toolchain: string, baseImag
 }
 
 /** Directory with the files of `<owner>/<repo>` at `ref`, fetched once per commit and kept in the worker's work dir. */
-export function ensureCheckout(cfg: WorkerConfig, repo: "craft-fonts" | "craft-i18n", ref: string, fetchImpl?: typeof fetch): Promise<string> {
-  return fetchCheckout(cfg.workDir, repo, ref, fetchImpl);
+export function ensureCheckout(cfg: WorkerConfig, repo: "craft-fonts" | "craft-i18n", ref: string, slugOf: (repo: string) => string, fetchImpl?: typeof fetch): Promise<string> {
+  return fetchCheckout(cfg.workDir, repo, ref, slugOf, fetchImpl);
 }
 
 /** `<workDir>/ext/<repo>/<ref>` with the files of the repo at `ref`, fetched once per commit. */
-export async function fetchCheckout(workDir: string, repo: "craft-fonts" | "craft-i18n", ref: string, fetchImpl?: typeof fetch): Promise<string> {
+export async function fetchCheckout(workDir: string, repo: "craft-fonts" | "craft-i18n", ref: string, slugOf: (repo: string) => string, fetchImpl?: typeof fetch): Promise<string> {
   if (!isCommitId(ref)) throw new Error(`${repo} ref is not a full commit id`);
   const dir = join(workDir, "ext", repo, ref);
   if (existsSync(join(dir, ".complete"))) return dir;
@@ -117,7 +116,8 @@ export async function fetchCheckout(workDir: string, repo: "craft-fonts" | "craf
 /** Software Vulkan/GL drivers for tasks that render a UI (requires.display): the derived image adds them, other images keep their tags. */
 export const DISPLAY_PACKAGES = ["mesa-vulkan-drivers", "libvulkan1", "libgl1-mesa-dri", "libegl1"];
 
-export type PrepareOptions = { fetchImpl?: typeof fetch; log: (s: string) => void; note?: (s: string) => void };
+/** `slugOf`: `owner/name` of a repo, from the owners the server sent with the task (owners.ts slugIn). */
+export type PrepareOptions = { slugOf: (repo: string) => string; fetchImpl?: typeof fetch; log: (s: string) => void; note?: (s: string) => void };
 
 /**
  * The environment of a task: the task's base commit (a default-branch commit the runner names, never
@@ -130,7 +130,7 @@ export async function prepareEnvironment(cfg: WorkerConfig, task: { repo: string
   const display = task.display === true;
   const stock: PreparedEnv = { image: toolImage, env: {}, mounts: [], info: { image: toolImage, baseImage, packages: [], craftFontsRef: null, craftI18nRev: null } };
   const base = task.baseSha;
-  const gate = base ? await resolveGate(task.repo, base, o.fetchImpl) : null;
+  const gate = base ? await resolveGate(task.repo, base, o.slugOf, o.fetchImpl) : null;
   if (!base || !gate) {
     const why = base ? "no CI gate for this repo at the base commit" : "no base commit for this task";
     if (!display) {
@@ -156,10 +156,10 @@ export async function prepareEnvironment(cfg: WorkerConfig, task: { repo: string
  */
 export async function gateInputs(workDir: string, repo: string, base: string, gate: GateEnv, o: PrepareOptions): Promise<{ env: Record<string, string>; mounts: ExtraMount[]; craftI18nRev: string | null }> {
   const mounts: ExtraMount[] = [];
-  if (gate.craftFontsRef) mounts.push({ source: await fetchCheckout(workDir, "craft-fonts", gate.craftFontsRef, o.fetchImpl), target: "/craft-fonts" });
+  if (gate.craftFontsRef) mounts.push({ source: await fetchCheckout(workDir, "craft-fonts", gate.craftFontsRef, o.slugOf, o.fetchImpl), target: "/craft-fonts" });
   // The commit comes from the base commit, so a PR cannot make the host download a commit of its choosing.
-  const rev = await resolveI18nRev(repo, base, o.fetchImpl);
-  if (rev) mounts.push({ source: await fetchCheckout(workDir, "craft-i18n", rev, o.fetchImpl), target: "/craft-i18n" });
+  const rev = await resolveI18nRev(repo, base, o.slugOf, o.fetchImpl);
+  if (rev) mounts.push({ source: await fetchCheckout(workDir, "craft-i18n", rev, o.slugOf, o.fetchImpl), target: "/craft-i18n" });
   if (gate.dropped.length) o.log(`gate env left out: ${gate.dropped.join(", ")}\n`);
   return { env: gateStepEnv(gate, rev), mounts, craftI18nRev: rev };
 }

@@ -1,4 +1,4 @@
-// A build pod has no database: the owners it needs come with its task (adoptOwners), never from a guess.
+// A build pod has no database: the owners it needs come with its task (slugIn), never from a guess.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
