@@ -37,8 +37,12 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   const urlTab = params.get("tab");
   const tab: "main" | DockSide = urlTab === "github" || urlTab === "events" ? urlTab : "main";
   const focus = params.get("event");
-  const log = usePagedQuery(`v2:events:${repo}#${number}`, (a, before) => a.v2.events(repo, number, before), (p) => p.older, { keepPageMs: EARLIER_PAGE_KEEP_MS });
+  // A running try's progress line comes from its model call: the log follows call changes only while a try of the item runs.
+  const [running, setRunning] = useState(false);
+  const log = usePagedQuery(`v2:events:${repo}#${number}`, (a, before) => a.v2.events(repo, number, before), (p) => p.older, { keepPageMs: EARLIER_PAGE_KEEP_MS, ...(running && { moreTopics: ["remote-calls"] }) });
   const entries = entriesOf(log.pages);
+  const runs = entries.some((e) => e.kind === "task" && e.runs.some((r) => r.endedAt === null));
+  useEffect(() => setRunning(runs), [runs]);
   const cost = log.pages?.[0]?.cost ?? 0;
   const [draft, setDraft] = useState("");
   const [sent, setSent] = useState<Sent[]>([]);

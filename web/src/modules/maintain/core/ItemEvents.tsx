@@ -1,6 +1,6 @@
 // The item's Events: every entry of its log oldest first with day dividers, filtered to People, AutoCraft or GitHub, with
 // bookkeeping folded behind one toggle. A task unfolds its runs (try, Task Runner, model, turns, time, cost); failure text and the
-// prompt and transcript link show only when the read carries them (staff). The header holds the filter and the item's total cost.
+// transcript link show only when the read carries them (staff). The header holds the filter and the item's total cost.
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { CaretDownIcon, CaretRightIcon, GearSixIcon, GithubLogoIcon, UserIcon, type Icon as PhosphorIcon } from "@phosphor-icons/react";
@@ -139,7 +139,7 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
                 <tr key={`x${r.id}`}>
                   <td colSpan={6} className="pt-1 text-ink/75">
                     {r.error && <span className="block break-words text-bad">{t("Try {n}", { n: r.try })}: {r.error}</span>}
-                    {r.agentRun && <Link to={`/agents/${r.agentRun}/transcript`} className="text-accent-ink underline">{t("Prompt and transcript of try {n}", { n: r.try })}</Link>}
+                    {r.agentRun && <Link to={`/agents/${r.agentRun}/transcript`} className="text-accent-ink underline">{t("Transcript of try {n}", { n: r.try })}</Link>}
                   </td>
                 </tr>
               ))}

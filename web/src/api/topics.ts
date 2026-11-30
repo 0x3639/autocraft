@@ -13,8 +13,9 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["downloads", ["downloads", "items"]],
   // The new core's pages (src/dash/api/v2): item_state, questions, item_events, tasks and runs move the `core` topic; a list also follows the mirror's items.
   ["v2:", ["core", "items"]],
-  // An item's log also lists AutoCraft's GitHub writes (audit rows), the mirror's comments and its timeline events (trace), and a running try's progress line (remote-calls).
-  ["v2:events:", ["core", "items", "github", "trace", "remote-calls"]],
+  // An item's log also lists AutoCraft's GitHub writes (audit rows), the mirror's comments and its timeline events (trace). While a try
+  // of the item runs, the item page also follows `remote-calls` for its progress line (ItemBody).
+  ["v2:events:", ["core", "items", "github", "trace"]],
   // A run's transcript: its live events until the stored transcript replaces them, and the run's state. A stored transcript never changes.
   ["run-transcript:", ["live-transcripts", "agents"]],
   ["transcript-", []],
