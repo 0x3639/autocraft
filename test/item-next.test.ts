@@ -7,6 +7,7 @@ import { next } from "../src/item/next.ts";
 import { pausesOf, podsOf, pushesBetween, reviewFacts } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
+import { endsWithoutProgress } from "../src/data/task/index.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
 
@@ -161,6 +162,27 @@ describe("next() on a pull request", () => {
     assert.ok(asked.effects.some((e) => e.kind === "ask-author" && /fork/.test(e.body)));
     const replied = decide(pr({ row: approved({ wait: asked.wait }), review: covered, github: { ...fork, authorActiveAt: "2026-11-29T10:05:00.000Z" }, merge: conflicting, tries: { update: skipped }, now: "2026-11-29T10:10:00.000Z" }));
     assert.ok(replied.type === "ask" && replied.ask.kind === "cannot", "an author who replied without pushing leaves it to the maintainers");
+  });
+
+  test("a fork's branch that cannot take the default branch leaves its own red CI to a batch, whose failure gets the CI fix", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const fork = { ...pr().github, fork: true };
+    // A diff-mode check fails on the stale default branch the fork's own CI tested; the default branch shows no such failure.
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "lint", check: "lint" }], failingChecks: ["lint"], noNewFailures: false };
+    const plain = decide(pr({ row: approved(), review: covered, github: fork, ci: red }));
+    assert.ok(plain.type === "start-task" && plain.task.kind === "ci-fix", "no sign of the fork route yet: the own CI gets its fix");
+    // Its update pushed nothing, or a fix of its own CI found nothing it could put on the head: no batch tested the head yet.
+    const viaUpdate = { update: { head: "aaa1111", since: null, work: 1, infra: 0, nothingToDo: true, forkWorkflows: true } };
+    const viaFix = { "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, forkWorkflows: true } };
+    for (const tries of [viaUpdate, viaFix]) {
+      const n = decide(pr({ row: approved(), review: covered, github: fork, ci: red, tries }));
+      assert.ok(n.type === "merge" && n.mode === "batch", "the batch on the current default branch decides");
+    }
+    assert.equal(endsWithoutProgress({ kind: "ci-fix", scope: null, pushes: true }, "nothing-to-do", { summary: "", forkWorkflows: [".github/workflows/ci.yml"] }), false, "that fix is no failed try");
+    // The batch's run of this head failed with the PR alone: that failure is the PR's own, and gets the CI fix.
+    const alone = { ...pr().merge, failedAlone: { batch: 8, commit: "ddd4444", summary: null, failing: [{ id: "lint", check: "lint" }] } };
+    const fixed = decide(pr({ row: approved(), review: covered, github: fork, ci: { ...red, fresh: false }, merge: alone, tries: viaFix }));
+    assert.ok(fixed.type === "start-task" && fixed.task.kind === "ci-fix" && fixed.task.trigger.failedBatch?.id === 8);
   });
 
   test("author commits, conflicts, fork runs, person-only rules and repeated failures", () => {

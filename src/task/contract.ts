@@ -138,7 +138,8 @@ export type TaskResult = {
   /**
    * `update`, `conflict` (nothing-to-do): the PR's branch is on a fork, and merging the default branch into it brings in these CI
    * workflow files, which GitHub lets no app push to a fork. Nothing was pushed: the PR merges through a batch, or its author
-   * updates the branch.
+   * updates the branch. `ci-fix` of the PR's own CI (no failed batch): the same merge kept the session's change to the head, so
+   * the PR's own CI tested a default branch the branch cannot take; the PR merges through a batch, whose failure is its to fix.
    */
   forkWorkflows?: string[];
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */

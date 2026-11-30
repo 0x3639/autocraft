@@ -57,7 +57,10 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
         return harnessError(e);
       }
       const m = merged;
-      return await runTask(db, task, run, m ? { ...ciFix, seed: () => ({ at: "merge-commit", ref: m.commit }) } : ciFix, deps.session);
+      const end = await runTask(db, task, run, m ? { ...ciFix, seed: () => ({ at: "merge-commit", ref: m.commit }) } : ciFix, deps.session);
+      // With `forkWorkflows`, a fix of a fork PR's own CI at such a merge marks its end (runCiFix).
+      if (!forkWorkflows || !m || task.trigger.failedBatch || end.end !== "outcome" || end.outcome === "failed" || !world.state.items.get(itemId(task.item))?.fork) return end;
+      return { ...end, result: { ...end.result, forkWorkflows: [".github/workflows/ci.yml"] } };
     },
   };
   // With `forkWorkflows`, a fork PR's merge of the default branch always brings in workflow changes: its update and conflict

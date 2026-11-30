@@ -153,9 +153,10 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps
   }
   if (!merged) return await runTask(db, task, run, ciFixKind, deps.session);
   const m = merged;
-  let onHead: boolean;
+  let workflows: string[];
   try {
-    onHead = (await workflowsBetween(m.git, m.head, m.commit)).length > 0 && await (deps.fork ?? forkHead)(db, task);
+    workflows = await workflowsBetween(m.git, m.head, m.commit);
+    if (workflows.length && !await (deps.fork ?? forkHead)(db, task)) workflows = [];
   } catch (e) {
     return harnessError(e);
   }
@@ -164,5 +165,10 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps
     seed: () => ({ at: "merge-commit", ref: m.commit, parents: [m.sha] }),
     prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) } }),
   };
-  return await runTask(db, task, run, kind, onHead ? onHeadSession(task, m, deps) : deps.session);
+  if (!workflows.length) return await runTask(db, task, run, kind, deps.session);
+  const end = await runTask(db, task, run, kind, onHeadSession(task, m, deps));
+  // A fix of the PR's own CI on such a branch says so: that CI tested a default branch the branch cannot take, so the PR goes
+  // on through a merge batch (TaskResult.forkWorkflows). A batch's failure is the PR's own on the current default branch.
+  if (end.end !== "outcome" || end.outcome === "failed" || task.trigger.failedBatch) return end;
+  return { ...end, result: { ...end.result, forkWorkflows: workflows } };
 }

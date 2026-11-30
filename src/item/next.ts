@@ -189,14 +189,15 @@ export function nextPr(f: PrFacts): Next {
   // GitHub marks CI red when one job fails, while others still run: it serves no log of a run in progress and refuses to rerun it,
   // so the comparison, a rerun and a CI fix wait until every check at the head ended (the checks' results end the wait).
   if (ci.state === "red" && ci.running > 0) return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} failed in ${ci.failingChecks.join(", ") || "a check"}; ${ci.running} of ${ci.total} checks still run`);
-  // The update of a fork's branch whose merge brings in workflow changes pushed nothing: a merge batch tests the PR on the
-  // default branch instead (19), and with it the default branch's fix of the failures that came in with it.
-  const forkStale = f.tries.update?.forkWorkflows === true;
+  // A fork's branch whose merge brings in workflow changes cannot take the default branch (its update pushed nothing, or its
+  // ci-fix of its own CI could only work on its head): its own CI tested a stale default branch, so a merge batch tests the PR
+  // on the current one instead (19). Its own red CI starts no CI fix; a failure in the batch does (18a).
+  const forkStale = f.tries.update?.forkWorkflows === true || f.tries["ci-fix"]?.forkWorkflows === true;
   if (ci.state === "red") {
     // 16. A red-main PR's targets count as red: it exists to fix them.
     const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
-    const mainFixes = forkStale && !!ci.fromDefault && !ci.onDefault && !targetsFail;
-    if (!(ci.noNewFailures === true && !targetsFail) && !mainFixes) {
+    const batchDecides = forkStale && !ci.onDefault && !targetsFail;
+    if (!(ci.noNewFailures === true && !targetsFail) && !batchDecides) {
       // 17
       // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one.
       if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {

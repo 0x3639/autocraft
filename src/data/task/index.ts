@@ -126,8 +126,9 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
  * with no accepted verdict.
  */
 export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  // A nothing-to-do that marked parts fixed (a fix that found them made) moved the item on.
-  if (outcome === "nothing-to-do") return !result?.fixedParts?.length;
+  // A nothing-to-do that marked parts fixed (a fix that found them made) moved the item on, and so did a ci-fix of a fork's own
+  // CI that found nothing on a branch that cannot take the default branch: the PR goes to a merge batch (next() 16).
+  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !(task.kind === "ci-fix" && result?.forkWorkflows?.length);
   if (outcome !== "replied") return false;
   if (task.pushes) return true;
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
