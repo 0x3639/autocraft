@@ -1,4 +1,5 @@
-// The text side of autorepin: the pull request a command names and the branch after `via`. Pure.
+// The text side of a repin: the pull request a command names, the branch after `via`, and the steps a session follows to set a
+// pin (an autorepin's, an implementation's that bumps a pin). Pure.
 import type { ItemKey } from "../../item/contract.ts";
 import { ownedBy } from "../../owners.ts";
 
@@ -47,4 +48,17 @@ export function trackedDep(tracked: readonly string[], ref: PrRef): ItemKey | nu
   const name = tracked.find((n) => n.toLowerCase() === ref.name.toLowerCase());
   if (!name || (ref.owner !== null && !ownedBy(name, ref.owner))) return null;
   return { repo: name, number: ref.number };
+}
+
+/**
+ * The steps that set every rev of `slug`'s git dependencies to `commit` and rebuild Cargo.lock in the pod. `branch`: a pull
+ * request's branch in that repo, whose sources get the rev in its place.
+ */
+export function repinSteps(slug: string, commit: string, branch?: string): string[] {
+  return [
+    `In every Cargo.toml, set the \`rev\` of each git dependency on https://github.com/${slug} (dependencies of every kind, [workspace.dependencies], [patch]) to ${commit}.`
+      + (branch ? ` A source on ${slug} with \`branch = "${branch}"\` (that pull request's branch) gets \`rev = "${commit}"\` in place of the branch.` : "")
+      + ` Leave other sources on ${slug} without a \`rev\` (a branch, a tag) as they are.`,
+    "Then rebuild Cargo.lock in the pod so it matches: fetch the dependencies, update only the repinned packages, and build to check the workspace still compiles. Cargo.lock may change only those packages and what the new commit brings with them.",
+  ];
 }

@@ -25,13 +25,14 @@ import { pipelineAccount } from "../github/pipeline-account.ts";
 import { workspaceDiff } from "./diff.ts";
 import { ownerOf } from "../owners.ts";
 import type { GateInput, ItemSession, KindModule, SessionInput } from "./contract.ts";
+import { cloneUpstreams, type UpstreamClones } from "./upstreams.ts";
 
 export type Seed = ReturnType<KindModule["seed"]>;
 /**
- * A ready workspace: its id (workspaces.id as text), its repo, the commit its tree was seeded at, and the dependency fetch at
- * that seed (absent when the workspace was not seeded in this call).
+ * A ready workspace: its id (workspaces.id as text), its repo, the commit its tree was seeded at, and the dependency fetch and
+ * upstream clones at that seed (absent when the workspace was not seeded in this call, or the repo depends on no tracked repo).
  */
-export type WorkspaceRef = { id: string; repo: string; head: string; dependencies?: DependencyFetch };
+export type WorkspaceRef = { id: string; repo: string; head: string; dependencies?: DependencyFetch; upstreams?: UpstreamClones };
 /** A file the harness writes into the pod for the session (a CI log, the PR diff). */
 export type InputFile = { path: string; text: string };
 /** The dependency fetch at seed: none needed, needed but no crate mirror, or its outcome. */
@@ -103,7 +104,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const cur = session.workspaceId !== null ? await getWorkspace(db, Number(session.workspaceId)) : undefined;
   const usable = !!cur && cur.repo === repo && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
   let id = usable ? cur!.id : await make(cur ? `workspace ${cur.id} was ${cur.state}` : null);
-  let dependencies: DependencyFetch;
+  let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
   for (;;) {
     const ready = await readyRow(e, id);
     // A workspace a stop ended reads as lost: the stop, never a new workspace.
@@ -114,7 +115,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
       continue;
     }
     if (made) {
-      dependencies = await fetchIfNeeded(e, ready, at);
+      seeded = await afterSeed(e, ready, at);
       break;
     }
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
@@ -131,10 +132,16 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     if (!await updateSession(db, session.id, { workspaceId: String(id), head: at })) throw new Error(`item session ${session.id} ended meanwhile`);
     session.head = at;
     e.log(`item session ${session.id}: workspace ${id} reseeded at ${short(at)}`);
-    dependencies = await fetchIfNeeded(e, { ...ready, base_sha: at }, at);
+    seeded = await afterSeed(e, { ...ready, base_sha: at }, at);
     break;
   }
-  return { id: String(id), repo, head: at, dependencies };
+  return { id: String(id), repo, head: at, dependencies: seeded.dependencies, ...(seeded.upstreams && { upstreams: seeded.upstreams }) };
+}
+
+/** What a seeded tree gets, side by side: its crates when its lockfiles changed, and the upstream clones. */
+async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string): Promise<{ dependencies: DependencyFetch; upstreams?: UpstreamClones }> {
+  const [dependencies, upstreams] = await Promise.all([fetchIfNeeded(e, w, at), cloneUpstreams(e, w)]);
+  return { dependencies, ...(upstreams && { upstreams }) };
 }
 
 /**

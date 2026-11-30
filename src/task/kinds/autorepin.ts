@@ -12,7 +12,7 @@ import { exec, fixupDir, Git } from "../../github/git.ts";
 import { t } from "../../i18n/index.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { gh } from "../review/diff.ts";
-import { trackedDep, type PrRef, type RepinTarget } from "./repin-manifest.ts";
+import { repinSteps, trackedDep, type PrRef, type RepinTarget } from "./repin-manifest.ts";
 
 export { repinTarget, type RepinTarget } from "./repin-manifest.ts";
 
@@ -160,10 +160,7 @@ export function autorepinInstruction(pin: Extract<RepinPin, { state: "ready" }>)
   return [
     `Autorepin: ${AUTOREPIN_INSTRUCTION}`,
     `The commit to pin to is ${pin.commit} (${pin.what}).`,
-    `In every Cargo.toml, set the \`rev\` of each git dependency on https://github.com/${dep} (dependencies of every kind, [workspace.dependencies], [patch]) to ${pin.commit}.`
-      + (pin.branch ? ` A source on ${dep} with \`branch = "${pin.branch}"\` (that pull request's branch) gets \`rev = "${pin.commit}"\` in place of the branch.` : "")
-      + ` Leave other sources on ${dep} without a \`rev\` (a branch, a tag) as they are.`,
-    "Then rebuild Cargo.lock in the pod so it matches: fetch the dependencies, update only the repinned packages, and build to check the workspace still compiles. Cargo.lock may change only those packages and what the new commit brings with them.",
+    ...repinSteps(dep, pin.commit, pin.branch),
     `Change nothing else. If the pull request pins nothing on that repository with a \`rev\`${pin.branch ? " or that branch" : ""}, change nothing and report failed, saying so.`,
   ].join("\n");
 }

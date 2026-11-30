@@ -2,7 +2,11 @@
 // commit the lockfile resolved, across dependency tables, [workspace.dependencies], crate tables and [patch].
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readDeps, trackedPins } from "../src/deps/reader.ts";
+import { readDeps, trackedPins, type DepPin } from "../src/deps/reader.ts";
+import type { Task } from "../src/task/contract.ts";
+import { implementPrompt } from "../src/task/kinds/implement.ts";
+import { upstreamNote } from "../src/task/kinds/prompt-text.ts";
+import { parseUpstreamLog, UPSTREAM_DIR, upstreamSpec, type UpstreamClones } from "../src/task/upstreams.ts";
 
 const MANIFEST = `
 [workspace]
@@ -185,4 +189,33 @@ test("a pin's link moves off a closed PR to one holding the same commit, ignore 
   await refreshItemLinks(db, { repo: "tool", number: 3 }, { files, now: at(0) });
   assert.equal(reads, before + 1, "a PR changing Cargo.toml is read although its default branch depends on no tracked repo");
   assert.deepEqual((await loadLinks(db, [{ repo: "tool", number: 3 }])).from.get("tool#3")?.map((l) => l.on.number), [15]);
+});
+
+test("an implementation's message names each upstream's clone, pin and history, with repin steps, from what the clone pod reported", () => {
+  const PIN = "1".repeat(40), HEAD = "2".repeat(40), GONE = "3".repeat(40);
+  const pins: DepPin[] = [
+    { repo: "acme/lib", how: "rev", ref: PIN, commit: PIN, crates: ["lib-core"], patch: false },
+    { repo: "acme/lib", how: "rev", ref: GONE, commit: GONE, crates: ["lib-io"], patch: false },
+  ];
+  const spec = upstreamSpec("lib", "acme/lib", "main", pins)!;
+  assert.equal(upstreamSpec("lib", "acme/lib", "--upload-pack=x", pins), null, "a branch git would read as an option never reaches the script");
+  const found = parseUpstreamLog(`noise\nUPSTREAM lib ${HEAD} ${GONE}\n`, [spec]).get("lib")!;
+  const clones: UpstreamClones = {
+    problem: null,
+    upstreams: [
+      { repo: "lib", slug: "acme/lib", dir: `${UPSTREAM_DIR}/lib`, branch: "main", pins, skipped: null, ...found },
+      { repo: "secret", slug: "acme/secret", dir: `${UPSTREAM_DIR}/secret`, branch: "main", pins: [], head: null, missing: [], skipped: "it is not a public repository" },
+    ],
+  };
+  const note = upstreamNote(clones)!;
+  assert.ok(note.includes(`git -C ${UPSTREAM_DIR}/lib log ${PIN}..origin/main`), "the history since a pin the clone holds");
+  assert.ok(note.includes(`Pinned commits not in the clone: ${GONE}`), "a pin the pod could not fetch is named");
+  assert.ok(note.includes("acme/secret") && note.includes("Not cloned"), "an upstream that is not cloned is named with why");
+
+  const task = { id: 1, item: { repo: "app", number: 7 }, kind: "implement", scope: null, pushes: true, instruction: null, trigger: {}, headAtStart: HEAD } as unknown as Task;
+  const input = { task, item: { title: "Crash on load", body: "", comments: [] }, diff: null, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null };
+  const withUp = implementPrompt({ ...input, upstreams: clones });
+  assert.ok(withUp.includes("https://github.com/acme/lib") && withUp.includes("rebuild Cargo.lock"), "the repin steps of the cloned upstream");
+  assert.ok(!withUp.includes("https://github.com/acme/secret"), "no repin steps for an upstream with no clone");
+  assert.ok(!implementPrompt(input).includes("rebuild Cargo.lock"), "a repo without upstreams gets no repin steps");
 });

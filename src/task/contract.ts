@@ -5,6 +5,7 @@ import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
 import type { InputDeps, SessionDeps } from "./session.ts";
+import type { UpstreamClones } from "./upstreams.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
@@ -362,6 +363,8 @@ export type SessionInput = {
   context: KindContext | null;
   /** Whether the session's calls get the repo's reference documentation tools. */
   reference?: boolean;
+  /** The workspace's clones of the tracked repos the item's repo depends on; absent when it depends on none or the try resumed. */
+  upstreams?: UpstreamClones;
 };
 
 /** A public text of a report that the posted-text lint refused: where it is in the report, the text, and why. */

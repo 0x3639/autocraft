@@ -42,11 +42,12 @@ import {
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
-import { taskPromptId } from "./kinds/prompt-text.ts";
+import { taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
 import { REFERENCE_SERVER } from "../remote/bundle.ts";
 import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
+import type { UpstreamClones } from "./upstreams.ts";
 
 /** Turns one try sends at most, whatever they are (the task, report requests, gate follow-ups); past it the try fails. */
 export const TRY_TURNS_MAX = 8;
@@ -316,7 +317,7 @@ export async function logsFirst(db: Db, task: Task, deps: SessionDeps): Promise<
 }
 
 /** The inputs the harness places for a task (design 3.1), with the files written into the pod: CI logs and the PR diff. */
-export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule }): Promise<{ input: SessionInput; files: InputFile[] }> {
+export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule; upstreams?: UpstreamClones }): Promise<{ input: SessionInput; files: InputFile[] }> {
   const d: InputDeps = { ...inputDeps, ...o.inputs };
   // The kind's own diff (a delta's, what a merge landed) takes the place of the PR's diff when it gives one. An issue's task
   // starts at the default branch head, so a head alone does not make the item a PR.
@@ -336,6 +337,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const input: SessionInput = {
     task, item, diff, ciLogs: logs.map((l, i) => ({ check: l.check, path: files[i]!.path })), instruction: task.instruction ?? "",
     parts, ownerStatements, earlier, question, context, standing, reference: task.kind === "review" && d.reference(task.item.repo),
+    ...(o.upstreams && { upstreams: o.upstreams }),
   };
   return { input, files };
 }
@@ -499,12 +501,12 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await bindTaskSession(db, task.id, session.id);
     ws = await w.workspaceFor(db, session, seed, stopIfEnded);
     await noteRun(db, run.id, { workspaceId: ws.id });
-    const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
+    const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
     await w.placeInputs(db, ws, input, files);
     const quiet = task.pushes && await d.quiet(db, task.item);
     // The kind's prompt renders its active revision and the repo's guidance from the revisions as they are now.
     await ensurePrompts(db);
-    const prompt = [kind.prompt(input), dependencyNote(ws.dependencies)].filter((x) => x !== null).join("\n\n");
+    const prompt = [kind.prompt(input), dependencyNote(ws.dependencies), upstreamNote(ws.upstreams)].filter((x) => x !== null).join("\n\n");
     return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
