@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { PromptCheckReply, PromptDiffReply, PromptGuidanceList, PromptHistory, PromptInfo, PromptSaveBody, PromptSaveReply, PromptsReport, RepoGuidance } from "../../../web/src/api/types.ts";
 import type { Db } from "../../db/index.ts";
 import {
-  PromptViewError, activeRow, checkSave, editStates, ensurePrompts, isClaudePrompt, isJevPrompt, listRevisions, promptDiff, repoGuidance, revisionInfo,
+  PromptViewError, checkSave, editStates, ensurePrompts, isClaudePrompt, isJevPrompt, listRevisions, promptDiff, repoGuidance, revisionInfo,
   rollback, saveEdit, saveReply, useRelease, type SaveResult,
 } from "../../data/prompts/index.ts";
 import { BASE_SCOPE, GUIDANCE_PROMPTS, GUIDANCE_PROMPT_ID, promptInfo, promptsReport, sameTemplateOf } from "../../prompts/index.ts";
@@ -134,10 +134,10 @@ export async function diff(db: Db, req: Req): Promise<PromptDiffReply> {
   return { id, scope, from, to, diff: await viewed(() => promptDiff(db, id, scope, from, to)) };
 }
 
-/** GET /api/prompt-guidance: the visible repos that have guidance. */
+/** GET /api/prompt-guidance: every visible repo with its guidance state (rev null when it has none). */
 export async function guidanceList(db: Db, req: Req): Promise<PromptGuidanceList> {
   await ensurePrompts(db);
-  const repos = (await allVisibleRepos(db, req)).filter((r) => activeRow(GUIDANCE_PROMPT_ID, r)?.body);
+  const repos = await allVisibleRepos(db, req);
   return { prompts: [...GUIDANCE_PROMPTS], repos: await Promise.all(repos.map(async (r) => repoGuidance(db, r, await mayRunRepo(req.user, r)))) };
 }
 
