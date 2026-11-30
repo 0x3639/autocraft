@@ -21,6 +21,7 @@ import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { liftMergeBreakers, tripForPostMerge } from "./merge-breaker.ts";
+import { noteStep } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 
 // ---- seams ----------------------------------------------------------------------------------------------------------------
@@ -154,6 +155,12 @@ const LIVE: TaskState[] = ["queued", "running"];
 
 /** Events whose step can set the merge goal, so freshness is read before it whatever the row's goal. */
 const MAY_MERGE: readonly EventKind[] = ["command", "answer", "auto-eligible"];
+
+/**
+ * Item events that most often change nothing (a reading of what next() read already, a comment from someone the item does
+ * not wait on): like a re-check, their step runs first on a read snapshot and takes the write lock only when it writes.
+ */
+const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "review-submitted", "draft-changed", "base-changed"];
 
 type TaskMove = { id: number; from: TaskState[]; patch: Parameters<typeof taskData.moveTask>[3] };
 
@@ -624,10 +631,20 @@ function dryDeps(d: ReduceDeps): ReduceDeps {
  * write the state, the event line and the effects, all in one write transaction (I2, I9). A state change sends
  * `item-moved` for the items that wait on this one, after the commit.
  *
- * A re-check (no event) first runs on a read snapshot, without the write lock: most re-checks (the sweep, re-check keys, due
- * waits) change nothing, and those end there. One that would write runs again in the write transaction, on facts read there.
+ * A re-check (no event) or a READ_FIRST event first runs on a read snapshot, without the write lock: most of them (the sweep,
+ * re-check keys, due waits, repeated CI readings) change nothing, and those end there. One that would write runs again in the write transaction, on facts read there.
  */
 async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
+  // An event applied before changes nothing (a reading sent again, an inbox row left behind): found on a read snapshot, it
+  // ends here, before the prefetches and the write lock. The locked run checks again for one applied in between.
+  const known = event && !db.inTransaction() ? eventKeyOf(event) : null;
+  if (known) {
+    const seen = await db.read(async () => ((await d.eventApplied(db, item, known)) ? await d.lockItemRow(db, item) : null)).catch(() => null);
+    if (seen) {
+      noteStep(lineKind, "applied", false);
+      return { item, before: seen.state, after: seen.state, next: nextOfRow(seen, "the event was applied before"), changed: false, line: null };
+    }
+  }
   // Freshness reads git: before the transaction here, or, inside a caller's transaction (the migration), by that caller.
   const tried = db.inTransaction() ? [] : await d.prefetchFreshness(db, item, { mayMerge: event !== null && MAY_MERGE.includes(event.kind) });
   // So does the sensitive-content check of a rule-approved head (GitHub); a step inside a caller's transaction reads it unread.
@@ -646,6 +663,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     for (const read of later.values()) await read().catch(() => undefined);
     if ((fresh || later.size > 0) && again) await step(db, item, at, null, "checks-changed", d, undefined, false);
   };
+  let appliedBefore = false;
   // The step's body, in its transaction: the write transaction, or a re-check's read snapshot with `dryDeps`.
   const apply = async (d: ReduceDeps): Promise<Reduced> => {
     const key = event ? eventKeyOf(event) : null;
@@ -662,7 +680,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const original = row;
     const unchanged = (why: string): Reduced => ({ item, before: original.state, after: original.state, next: nextOfRow(original, why), changed: false, line: null });
-    if (key && (await d.eventApplied(db, item, key))) return unchanged("the event was applied before");
+    if (key && (await d.eventApplied(db, item, key))) { appliedBefore = true; return unchanged("the event was applied before"); }
     const facts0 = await d.loadFacts(db, item, at, factsDeps);
     if (!facts0) return unchanged("the item is not in the mirror or its repo is not tracked");
 
@@ -845,20 +863,23 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
   };
-  if (event === null && !db.inTransaction()) {
+  if ((event === null || READ_FIRST.includes(event.kind)) && !db.inTransaction()) {
     // Any failure of the read-only run (a write seam, or a write a loader makes) leaves the answer to the locked run.
     const dry = await db.read(() => apply(dryDeps(d))).catch(() => null);
     if (dry) {
+      noteStep(lineKind, "dry", dry.changed);
       await after();
       return dry;
     }
     missed.length = 0;
     later.clear();
   }
-  return await db.write(async () => {
+  const out = await db.write(async () => {
     db.afterCommit(after);
     return await apply(d);
   });
+  noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
+  return out;
 }
 
 /** A failed-alone event's own step takes the failing tests from the event: the history line that keeps them is written after next(). */

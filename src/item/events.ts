@@ -6,6 +6,7 @@ import type { Db } from "../db/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { addInbox, claimDueInbox, removeInbox, retryInbox } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
+import { noteEmit, underEmitter } from "./step-stats.ts";
 import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
 
 /**
@@ -16,6 +17,7 @@ import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type Rechec
  */
 export async function emit(db: Db, ...events: Event[]): Promise<void> {
   if (!events.length || !(await coreOn(db))) return;
+  noteEmit(events);
   const at = new Date().toISOString();
   if (db.inTransaction("write")) {
     const ids = await addInbox(db, events, at, new Date(Date.parse(at) + INBOX_LEASE_MS).toISOString());
@@ -45,7 +47,7 @@ async function applyOne(db: Db, e: Event, row: { id: number | null; tries: numbe
   // import would make every module that reads them load the whole core (an import cycle).
   const { reduce } = await import("./reduce.ts");
   try {
-    await reduce(db, e);
+    await underEmitter(e, () => reduce(db, e));
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     const at = new Date().toISOString();
