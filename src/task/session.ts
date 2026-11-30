@@ -94,8 +94,6 @@ export type InputDeps = {
   ownerStatements(db: Db, item: ItemKey): Promise<string[]>;
   /** The default branch head, for a seed at `default-head` that names no commit. */
   defaultHead(db: Db, repo: string): Promise<string>;
-  /** The parents of commit `sha` in AutoCraft's clone; none when the clone cannot give them. */
-  parentsOf(db: Db, repo: string, sha: string): Promise<string[]>;
   /** Whether the item is a quiet security PR, whose pushes the gate checks for giveaway wording. */
   quiet(db: Db, item: ItemKey): Promise<boolean>;
 };
@@ -267,17 +265,6 @@ export const inputDeps: InputDeps = {
     if (r.code !== 0 || !SHA.test(sha)) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
     return sha;
   },
-  async parentsOf(_db, repo, sha) {
-    if (!SHA.test(sha)) return [];
-    const g = new Git(exec, fixupDir(), repo);
-    try {
-      await g.init();
-      const r = await g.git(["rev-list", "--parents", "-n", "1", sha]);
-      return r.code === 0 ? r.stdout.trim().split(/\s+/).slice(1).filter((p) => SHA.test(p)) : [];
-    } catch {
-      return [];
-    }
-  },
   quiet: async (db, item) => (await loadQuiet(db, [refKey(item.repo, item.number)])).size > 0,
 };
 
@@ -426,16 +413,15 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
 }
 
 /**
- * The seed of a try a restart cut off: the tree its workspace holds. A merge seed the kind makes again at every try (ci-fix)
- * is a newer commit than that tree, so the tree's own parents besides the task's head are read from AutoCraft's clone; when the
- * clone cannot give them the seed has none, and the gate judges the change against the head alone.
+ * The seed of a try a restart cut off: the tree its workspace holds. A merge seed is a commit only AutoCraft's clone holds,
+ * which the kind makes again at every try from fetchable parents: the try goes on only when the kind made that same commit
+ * again (with its parents for the gate). Null when it made another (the default branch moved, CI tested another base): the
+ * tree's commit can be neither fetched nor trusted, so the try starts again at the new seed.
  */
-async function resumedSeed(db: Db, task: Task, kind: KindModule, d: InputDeps, head: string): Promise<Seed & { ref: string }> {
+function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref: string }) | null {
   const s = kind.seed(task);
   if (s.at !== "merge-commit") return { at: s.at, ref: head };
-  if (s.ref === head) return { at: s.at, ref: head, ...(s.parents?.length ? { parents: s.parents } : {}) };
-  const parents = (await d.parentsOf(db, task.item.repo, head)).filter((p) => p !== task.headAtStart);
-  return { at: s.at, ref: head, ...(parents.length ? { parents } : {}) };
+  return s.ref === head ? { at: s.at, ref: head, ...(s.parents?.length ? { parents: s.parents } : {}) } : null;
 }
 
 /**
@@ -446,7 +432,8 @@ async function resumedSeed(db: Db, task: Task, kind: KindModule, d: InputDeps, h
  * lease or push ends the try as nothing-to-do (`superseded`). An error a layer raised (InfraError) ends the run as infra.
  * Before every turn and every push the task is read again: one no longer `running` throws TaskStoppedError. Any other error
  * throws HarnessFault. A read-only session ends with its task. A harness kind (`update`) runs no model: the seed commit is the
- * change, pushed through `mergeGate`. A run begun before a restart goes on from its last call (cutOff).
+ * change, pushed through `mergeGate`. A run begun before a restart goes on from its last call (cutOff) when its seed is the
+ * same commit again (resumedSeed).
  */
 export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule, deps: SessionDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
@@ -470,11 +457,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     }
     if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed: await seedOf(db, task, kind, d), mergeOf, record, now, stopIfEnded });
     const cut = await cutOff(db, task, run, deps, w);
-    if (cut?.go) {
+    // The tree is the one the workspace was seeded at for this try, whatever the default branch did since.
+    const resumed = cut?.go ? resumedSeed(task, kind, cut.go.ws.head) : null;
+    if (cut?.go && !resumed && "adopt" in cut.go.first) await withdrawCall(db, Number(cut.go.first.adopt), "the merge its workspace was seeded at could not be made again after the job restarted, so the try starts again");
+    if (cut?.go && resumed) {
       session = cut.session;
       ws = cut.go.ws;
-      // The tree is the one the workspace was seeded at for this try, whatever the default branch did since.
-      const seed = await resumedSeed(db, task, kind, d, ws.head);
+      const seed = resumed;
       const quiet = task.pushes && await d.quiet(db, task.item);
       const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
       return await turns(db, { task, run, kind, session, ws, seed, prompt: "", first: cut.go.first, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });

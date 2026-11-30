@@ -90,7 +90,10 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   const m = await mergeDefault(s);
   if (m.state !== "clean") return null;
   const who = await (deps.identity ?? defaultIdentity)(db, task.item.repo);
-  const commit = await s.git.commitMerge(m.tree, [s.head, at], `${mergeTitle(s)}\n`, who);
+  // Dated at its later parent, so the same merge is the same commit at every try: a try a restart cut off makes again, in a
+  // clone that may never have held it, the seed its workspace holds (the commit was never pushed, so it cannot be fetched).
+  const times = (await s.git.must(["show", "-s", "--format=%ct", s.head, at])).trim().split("\n").map(Number);
+  const commit = await s.git.commitMerge(m.tree, [s.head, at], `${mergeTitle(s)}\n`, who, `${Math.max(...times)} +0000`);
   await s.git.must(["update-ref", ciFixSeedRef(task.item.number), commit]);
   return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), git: s.git, head: s.head };
 }

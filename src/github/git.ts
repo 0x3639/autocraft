@@ -186,9 +186,15 @@ export class Git {
     return this.must(["diff-tree", "-p", "-r", "--no-renames", "--no-ext-diff", "--no-textconv", from, to]);
   }
 
-  /** A commit of `tree` with the given parents, first parent first. */
-  async commitMerge(tree: string, parents: string[], message: string, who: { name: string; email: string }): Promise<string> {
-    const env = { GIT_AUTHOR_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email };
+  /**
+   * A commit of `tree` with the given parents, first parent first. `date` (git's date forms, e.g. `<unix seconds> +0000`) dates it
+   * as author and committer; without it the commit takes the current time.
+   */
+  async commitMerge(tree: string, parents: string[], message: string, who: { name: string; email: string }, date?: string): Promise<string> {
+    const env = {
+      GIT_AUTHOR_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email,
+      ...(date !== undefined && { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }),
+    };
     return (await this.must(["commit-tree", tree, ...parents.flatMap((p) => ["-p", p]), "-F", "-"], { input: message, env })).trim();
   }
 }
