@@ -27,18 +27,18 @@ export type ItemsQuery = {
   cursor?: string; limit?: number;
 };
 
-/** An item-to-item relation (src/deps/relations.ts): the other item, how it was found (`manifest`: the PR head pins it; `body`: the text says it depends on it; `command`: a person's autorepin), its state and the pin that names it. */
-export type RelationShape = { item: ItemKey; source: "manifest" | "body" | "command"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null };
 /** The facts a list row shows beside its title. `team` is true for an author on the repo's team; `asksYou` for an open question in the reader's inbox; `waitsForRunner` when the item's live work waits because no Task Runner can take it. A quiet row's `labels` and `linked` are empty. */
 export type RowFacts = {
   priority: string | null; size: string | null; ci: "green" | "red" | "pending" | null; comments: number; reactions: number; discord: number;
   linked: number | null; labels: string[]; team: boolean; asksYou: boolean; waitsForRunner: boolean; duplicate: boolean;
 };
 
+/**
+ * One row. A quiet pull request is veiled for a reader without internals: only `item`, `kind` and `label` say anything (the
+ * line is the label, every other field blank).
+ */
 export type ItemsRow = ItemFacts & StateFields & RowFacts & {
   item: ItemKey; kind: ItemKind; question: QuestionShape | null; /** The mirror head of a pull request, to send back as `head` of a request; null for an issue. */ head: string | null;
-  /** The open items it waits on, and the open items that wait on it. */
-  waitsOn?: RelationShape[]; neededBy?: RelationShape[];
 };
 export type ItemsResponse = {
   rows: ItemsRow[];
@@ -77,7 +77,10 @@ export type ItemTaskShape = {
 };
 export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "withdrawn"; askedAt: string; answeredBy: string | null; answerText: string | null; withdrawnWhy: string | null };
 
-/** `GET /api/v2/items/:repo/:n` */
+/**
+ * `GET /api/v2/items/:repo/:n`: the item's state, its open question and what the reader may do. Its log (tasks, runs, questions,
+ * history) is `GET /api/v2/items/:repo/:n/events`. A quiet pull request is veiled for a reader without internals, as a row is.
+ */
 export type ItemResponse = ItemFacts & StateFields & {
   item: ItemKey;
   /** A pull request's head now; send it back as `head` with a request so the start accepts the head the page showed. */
@@ -86,17 +89,8 @@ export type ItemResponse = ItemFacts & StateFields & {
   question: QuestionShape | null;
   parts: Part[];
   link: ItemKey | null;
-  /** The item's tasks, oldest first (the latest 20). */
-  tasks: ItemTaskShape[];
-  /** Every question the item had, oldest first. */
-  questions: ItemQuestionShape[];
-  /** `item_events` lines, oldest first. Empty for a reader who may not see the item's text. */
-  history: { at: string; kind: EventKind; actor: string | null; line: string }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
-  /** What the item waits on, and what waits on it ("waits on X", "needed by Y"), in repos the reader sees. */
-  waitsOn: RelationShape[];
-  neededBy: RelationShape[];
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
   talk: Talk | null;
 };
@@ -134,6 +128,8 @@ export type ItemEntry = { id: string; at: string; group: EventGroup; actor: stri
   /** A person's command, answer, message or note: their words on the surface they used, and AutoCraft's confirmation line, refusal or reply. */
   | {
     kind: "said"; via: Via | null; text: string; reply: string; /** The question it answered. */ answers: number | null;
+    /** The event key, which a request's result names as `said`. */
+    key: string | null;
     /** A message a model reads after the request returned, whose reply (then `reply`) has not come yet. */
     waiting: boolean;
     /** A note (`@login …`): the people it names; nothing runs. Null for commands, answers and messages. */

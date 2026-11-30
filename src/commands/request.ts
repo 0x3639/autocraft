@@ -32,7 +32,7 @@ import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type Part, type Question, type Reduced, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
-import type { CommandPart, ItemRef, Parsed } from "./parsed.ts";
+import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands } from "./apply.ts";
 import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
