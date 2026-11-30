@@ -13,6 +13,11 @@ export type ItemKey = { repo: string; number: number };
 /** `<repo>#<n>`: an item's map key, and the ref of a wait on it. */
 export type ItemId = `${string}#${number}`;
 export const itemId = (k: ItemKey): ItemId => `${k.repo}#${k.number}`;
+/**
+ * The key of the close of the red-main PR `pr` once the default branch is green at `main`: the `main-ci` event's close and the
+ * item's own close of a PR that carries no change share it, so a green head closes the PR once.
+ */
+export const redMainCloseKey = (pr: ItemKey, main: string): string => `red-main:close:${itemId(pr)}@${main}`;
 /** Where a person acted. */
 export type Surface = "github" | "discord" | "agent" | "dashboard" | "cli";
 /** Where an intent came from: a person on a surface, the automatic merge rule, the Fix red main approval, or the cut-over. */
@@ -598,6 +603,13 @@ export type PrFacts = FactsBase & {
    * default-branch head it was cut from, src/item/red-main.ts) and the failures stored for that head. Null for any other PR.
    */
   redMain: FailingTest[] | null;
+  /**
+   * A red-main PR's branch, change and default branch; absent for any other PR (a red-main PR without it reads as `unread`).
+   * `change`: whether the head differs from the default branch it merges into (GitHub's changed files, additions and
+   * deletions of the head); `unread` while the mirror has none. `main`: the default branch's newest head and whether it counts
+   * as red; null with no head stored. A red-main PR with no change merges nothing: it is closed once the default branch is green.
+   */
+  redMainChange?: { branch: string; change: "none" | "some" | "unread"; main: { sha: string; red: boolean } | null };
   /**
    * The sensitive-content reasons of the current head (src/core/sensitive.ts: README, brand files, CI and build configuration,
    * third-party links), loaded only for a goal-merge PR the automatic rule alone approved: the rule's intake checks the head it

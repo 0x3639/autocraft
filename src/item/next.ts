@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, refs, runsAs, triesKey,
+  AUTO_RULE, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, redMainCloseKey, refs, runsAs, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type Question, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -122,6 +122,12 @@ export function nextPr(f: PrFacts): Next {
   // 2–6a
   const shared = common(f);
   if (shared) return shared;
+  // A red-main PR that carries no change has nothing to merge: once the default branch is green it is closed (design 4.4).
+  const empty = f.redMain ? f.redMainChange : undefined;
+  if (empty?.change === "none" && empty.main && !empty.main.red) {
+    const close: Effect = { item: f.item, as: null, key: redMainCloseKey(f.item, empty.main.sha), kind: "close-red-main-pr", branch: empty.branch };
+    return wait(mainWait(f, { sha: empty.main.sha, checks: [] }), [close], `The red-main PR carries no change and the default branch is green at ${short(empty.main.sha)}: it is closed`);
+  }
   const goal = f.row.goal;
   const head = gh.head;
   // 7
@@ -226,6 +232,15 @@ export function nextPr(f: PrFacts): Next {
       ...(alone.commit ? { ciAt: alone.commit } : {}), ...(f.redMain ? { redMain: true as const } : {}),
     };
     return start(f, "ci-fix", null, trigger, `Failed alone in merge batch ${alone.batch}`);
+  }
+  // 18b. A red-main PR merges only a change. One with none waits for the default branch: its green head closes the PR.
+  if (f.redMain) {
+    const rm = f.redMainChange;
+    if (!rm || rm.change === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} changes anything is not read yet` }, "The red-main PR's change is not read yet");
+    if (rm.change === "none") {
+      const at = rm.main?.sha ?? "";
+      return wait(mainWait(f, { sha: at, checks: [] }), [], `The red-main PR carries no change; the default branch is red${at ? ` at ${short(at)}` : ""}`);
+    }
   }
   // CI is green, or red with no new failures. A rule only a person can satisfy refuses a batched merge as well as a direct
   // one, so check 22 and the approver's access come before the queue.

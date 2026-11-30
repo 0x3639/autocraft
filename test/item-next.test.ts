@@ -216,8 +216,23 @@ describe("next() on a pull request", () => {
     const targets = decide(pr({ row: rowRm, redMain, ci: { ...pr().ci, state: "red", failing: [{ id: "suite::flaky" }], failingChecks: ["test"], noNewFailures: true } }));
     assert.ok(targets.type === "start-task" && targets.task.kind === "ci-fix");
     // Targets fixed; only failures the default branch also has, and not among its targets: it merges.
-    const fixed = decide(pr({ row: rowRm, redMain, ci: { ...pr().ci, state: "red", failing: [{ id: "other::test" }], failingChecks: ["test"], noNewFailures: true } }));
+    const redMainChange = { branch: `autocraft/red-main-${"a".repeat(40)}`, change: "some" as const, main: { sha: "ccc3333", red: true } };
+    const fixed = decide(pr({ row: rowRm, redMain, redMainChange, ci: { ...pr().ci, state: "red", failing: [{ id: "other::test" }], failingChecks: ["test"], noNewFailures: true } }));
     assert.ok(fixed.type === "merge");
+  });
+
+  test("an approved red-main PR with green CI merges only a change; with none it is closed once the default branch is green", () => {
+    const redMain = [{ id: "suite::flaky" }];
+    const rowRm = approved({ approved: { ...MIRA, via: "red-main" } });
+    const branch = `autocraft/red-main-${"a".repeat(40)}`;
+    const green = { sha: "bbb2222", red: false };
+    const changed = decide(pr({ row: rowRm, redMain, redMainChange: { branch, change: "some", main: green } }));
+    assert.ok(changed.type === "merge");
+    const empty = decide(pr({ row: rowRm, redMain, redMainChange: { branch, change: "none", main: green } }));
+    assert.ok(empty.type === "wait" && empty.effects.some((e) => e.kind === "close-red-main-pr" && e.branch === branch));
+    // Green CI with nothing on it while the default branch still counts as red: nothing merges, the default branch's CI decides.
+    const stillRed = decide(pr({ row: rowRm, redMain, redMainChange: { branch, change: "none", main: { sha: "ccc3333", red: true } } }));
+    assert.ok(stillRed.type === "wait" && stillRed.wait.ref === `main:${REPO}` && !stillRed.effects.length);
   });
 
   test("a PR that failed alone in a batch goes to its CI fix, and a re-approval keeps the full review", () => {

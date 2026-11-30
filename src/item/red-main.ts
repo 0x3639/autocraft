@@ -6,7 +6,7 @@
 import type { Db } from "../db/index.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
-import { itemId, WEIGHT_MAX, type FailingTest, type ItemEvent, type ItemKey } from "./contract.ts";
+import { itemId, redMainCloseKey, WEIGHT_MAX, type FailingTest, type ItemEvent, type ItemKey } from "./contract.ts";
 import { effectsOf, eventApplied } from "../data/item/index.ts";
 import { loadItems, loadMainCi, loadRepos, openPrsOnBranch } from "../data/mirror/index.ts";
 import { loadMainFixApprovals } from "../data/control/index.ts";
@@ -80,14 +80,19 @@ export async function openRedMainPr(db: Db, repo: string): Promise<ItemKey | nul
   return (await redMainState(db, repo)).pr;
 }
 
-/** Whether the repo's default branch counts as red now (src/mainci/classify.ts `derive` over its stored heads). */
-export async function mainIsRed(db: Db, repo: string, nowMs: number = Date.now()): Promise<boolean> {
+/** The repo's default branch now: its newest head and whether it counts as red (src/mainci/classify.ts `derive` over its stored heads). Null with no head stored. */
+export async function mainNow(db: Db, repo: string, nowMs: number = Date.now()): Promise<{ sha: string; red: boolean } | null> {
   const heads = (await loadMainCi(db, { repos: [repo] })).get(repo) ?? [];
   const d = derive(heads.map((h) => ({
     sha: h.head_sha, state: h.state as MainCiState, settledState: h.settled_state as MainCiState | null, committedAt: h.committed_at,
     headline: h.headline, firstSeenAt: h.first_seen_at, stateChangedAt: h.state_changed_at,
   })), nowMs);
-  return d?.state === "red";
+  return d ? { sha: d.current.sha, red: d.state === "red" } : null;
+}
+
+/** Whether the repo's default branch counts as red now. */
+export async function mainIsRed(db: Db, repo: string, nowMs: number = Date.now()): Promise<boolean> {
+  return (await mainNow(db, repo, nowMs))?.red === true;
 }
 
 /** The intent of the red-main PR `pr`, given in the name of the Fix red main approver. */
@@ -129,7 +134,7 @@ export async function onMainCi(db: Db, repo: string, head: string, red: boolean,
   const s = await redMainState(db, repo);
   if (!red) {
     // Keyed by the green head: a close skipped because main was red again by the time it was sent must not stop a later green head's close.
-    if (s.pr && s.branch) await enqueue(db, [{ kind: "close-red-main-pr", item: s.pr, as: null, key: `red-main:close:${itemId(s.pr)}@${head}`, branch: s.branch }], at);
+    if (s.pr && s.branch) await enqueue(db, [{ kind: "close-red-main-pr", item: s.pr, as: null, key: redMainCloseKey(s.pr, head), branch: s.branch }], at);
     return;
   }
   const approval = (await loadMainFixApprovals(db, [repo])).get(repo);

@@ -39,7 +39,7 @@ import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
 import type { Reading } from "../task/ci-logs.ts";
-import { redMainHead, redMainIntentKey, redMainState } from "./red-main.ts";
+import { mainNow, redMainHead, redMainIntentKey, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
@@ -974,6 +974,13 @@ export function redMainPrs(prs: { item: ItemKey; headRef: string | null; headRep
   return out;
 }
 
+/** Whether a PR's head differs from its base, by GitHub's counts of the head; `unread` while the mirror has none. */
+function changeOf(it: { changed_files: number | null; additions: number | null; deletions: number | null }): "none" | "some" | "unread" {
+  const counts = [it.changed_files, it.additions, it.deletions];
+  if (counts.some((n) => n !== null && Number(n) > 0)) return "some";
+  return counts.every((n) => n !== null) ? "none" : "unread";
+}
+
 /** The row carries the red-main intent: only src/item/red-main.ts gives a command with via `red-main`, and the reducer keeps the targets it found. */
 const redIntentOf = (row: ItemRow): boolean => row.redMain !== null || row.approved?.via === "red-main" || row.started?.via === "red-main";
 
@@ -1098,6 +1105,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   }));
   const stuck = await stuckHeads(db, unknownHeads);
   const mainHeads = new Map<string, Promise<MainHeadSummary[]>>();
+  const mainNows = new Map<string, ReturnType<typeof mainNow>>();
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
   // While a repo's merges are paused, the merges that end the pause (endsMergeBreaker) read their texts and the pause's causes.
@@ -1184,6 +1192,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     }), rerunInFlight);
     const fails = mainFails.get(key);
     const redMain = isRedMain ? (fails?.state === "read" ? failuresOf(fails.keys) : []) : null;
+    const redMainChange = isRedMain ? { branch: it.head_ref ?? "", change: changeOf(it), main: await (mainNows.get(k.repo) ?? mainNows.set(k.repo, mainNow(db, k.repo, nowMs)).get(k.repo)!) } : undefined;
     const fork = forkRuns(approval, head);
     const readAt = reads.get(key) ?? null;
     const accepted = acceptedBy(edges, row.acceptedHead, head, readAt);
@@ -1256,6 +1265,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
       },
       redMain,
+      ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? { sensitive: sensitiveCache.get(sensitiveKey(k, head)) ?? "unread" } : {}),
       ci,
       review: reviewFacts(row, head, tasks, edges, readAt),
