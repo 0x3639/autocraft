@@ -22,3 +22,13 @@ test("an open question shows what a yes runs and how to answer", () => {
   assert.ok(s.body.endsWith(MARKER));
   assert.ok(!s.line.includes(MARKER));
 });
+
+test("the GitHub comment shows only the state's first clause, without runner, counts or what ends it", () => {
+  const o = { slug: "bot", base: null };
+  const working = statusText({ ...base, state: "working", label: "Working", line: "Implementing the issue (on mira's Task Runner); ends when the run finishes." }, o).line;
+  assert.ok(working.startsWith("**Working.** Implementing the issue."));
+  assert.ok(!/Task Runner|ends when/.test(working));
+  const ci = (running: number): string => statusText({ ...base, line: `Waiting for CI on batch 4 (${running} of 7 checks running); ends when the checks settle.` }, o).line;
+  assert.equal(ci(2), ci(5), "a changing count does not edit the comment");
+});
+
