@@ -110,10 +110,15 @@ export async function loadLatestMainHeads(db: Db, repos?: string[]): Promise<Map
   const out = new Map<string, LatestMainHead>();
   if (repos && !repos.length) return out;
   const q = queryDb(db);
-  const ranked = q.k.selectFrom("main.main_ci as m")
-    .select((eb) => ["m.repo", "m.head_sha", "m.state", "m.committed_at", "m.updated_at", eb.fn.agg<number>("row_number").over((o) => o.partitionBy("m.repo").orderBy("m.updated_at", "desc").orderBy("m.first_seen_at", "desc")).as("rn")])
-    .$if(!!repos, (b) => b.where(kx.inList(db, "m.repo", repos!)));
-  const rows = await q.all(q.k.selectFrom(ranked.as("t")).select(["t.repo", "t.head_sha", "t.state", "t.committed_at", "t.updated_at"]).where("t.rn", "=", 1));
+  // For named repos, each one's newest row through the index main_ci_repo_latest: the repo's history is never read whole.
+  const newest = q.k.selectFrom("main.main_ci as x").select("x.head_sha").whereRef("x.repo", "=", "r.repo" as never).orderBy("x.updated_at", "desc").orderBy("x.first_seen_at", "desc").limit(1);
+  const rows = repos
+    ? await q.all(q.k.selectFrom(kx.valuesTable(db, repos.map((repo) => ({ repo })), { repo: "text" }, "r"))
+      .innerJoin("main.main_ci as m", (j) => j.onRef("m.repo", "=", "r.repo").on("m.head_sha", "=", newest))
+      .select(["m.repo", "m.head_sha", "m.state", "m.committed_at", "m.updated_at"]))
+    : await q.all(q.k.selectFrom(q.k.selectFrom("main.main_ci as m")
+      .select((eb) => ["m.repo", "m.head_sha", "m.state", "m.committed_at", "m.updated_at", eb.fn.agg<number>("row_number").over((o) => o.partitionBy("m.repo").orderBy("m.updated_at", "desc").orderBy("m.first_seen_at", "desc")).as("rn")]).as("t"))
+      .select(["t.repo", "t.head_sha", "t.state", "t.committed_at", "t.updated_at"]).where("t.rn", "=", 1));
   for (const r of rows) out.set(r.repo, { head_sha: r.head_sha, state: r.state, committed_at: r.committed_at, updated_at: r.updated_at });
   return out;
 }

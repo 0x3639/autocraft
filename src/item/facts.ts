@@ -980,7 +980,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Wave 1: the rows and what every item reads.
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login"]),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login"]),
   ]));
   const present = uniq.filter((k) => rows.has(keyOf(k)) && tracked.has(k.repo));
   if (!present.length) return out;
@@ -1332,7 +1332,7 @@ export function pushesBetween(edges: readonly OwnEdge[], base: string, top: stri
 export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: FailingTest[] | null, depsIn?: Partial<FactsDeps>): Promise<CiFacts> {
   const read = depsIn?.readHead ?? readHead;
   const [checks, approvals, optionalOf, noCi, effects] = await db.together(() => Promise.all([
-    loadChecks(db, [item]), loadRunApprovals(db, [item]), optionalChecksOf(db), reposWithNoCi(db), effectsOf(db, item),
+    loadChecks(db, [item]), loadRunApprovals(db, [item]), optionalChecksOf(db), reposWithNoCi(db, [item.repo]), effectsOf(db, item),
   ]));
   const stored = checks.get(keyOf(item));
   const approval = approvals.get(headOf(item.repo, item.number, head));

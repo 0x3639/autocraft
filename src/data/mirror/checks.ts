@@ -52,10 +52,15 @@ export async function loadRepoCiSignals(db: Db, repos?: string[]): Promise<Map<s
   const out = new Map<string, RepoCiSignals>();
   if (repos && !repos.length) return out;
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom((eb) => eb.selectFrom("pr_checks").select(["repo", "overall", (e) => e.fn.agg<number>("row_number", []).over((o) => o.partitionBy("repo").orderBy("fetched_at", "desc")).as("n")])
-      .$if(!!repos, (b) => b.where(kx.inList(db, "repo", repos!))).as("c"))
-    .select((eb) => ["c.repo", eb.fn.countAll<number>().as("rows"), eb.fn.sum<number>(eb.case().when(eb.or([eb("c.overall", "is", null), eb("c.overall", "=", "none")])).then(eb.lit(0)).else(eb.lit(1)).end()).as("reported")])
-    .where("c.n", "<=", NO_CI_SAMPLE).groupBy("c.repo"), { label: "mirror.loadRepoCiSignals" });
+  const signals = (c: AnyQ) => (q.k.selectFrom(c.as("c") as never) as AnyQ).select((eb: kx.AnyEb) => ["c.repo", eb.fn.countAll<number>().as("rows"),
+    eb.fn.sum<number>(eb.case().when(eb.or([eb("c.overall", "is", null), eb("c.overall", "=", "none")])).then(eb.lit(0)).else(eb.lit(1)).end()).as("reported")]).groupBy("c.repo");
+  // A named repo's newest rows through the index pr_checks_repo_fetched, one statement per repo (one wave inside `together`):
+  // the repo's other PRs are not read.
+  const parts = repos
+    ? await Promise.all(repos.map((repo) => q.all(signals(q.k.selectFrom("pr_checks").select(["repo", "overall"]).where("repo", "=", repo).orderBy("fetched_at", "desc").limit(NO_CI_SAMPLE) as AnyQ), { label: "mirror.loadRepoCiSignals" })))
+    : [await q.all(signals((q.k.selectFrom((eb) => eb.selectFrom("pr_checks").select(["repo", "overall", (e) => e.fn.agg<number>("row_number", []).over((o) => o.partitionBy("repo").orderBy("fetched_at", "desc")).as("n")]).as("r"))
+      .selectAll() as AnyQ).where("r.n", "<=", NO_CI_SAMPLE)), { label: "mirror.loadRepoCiSignals" })];
+  const rows = parts.flat() as { repo: string; rows: number; reported: number }[];
   for (const r of rows) out.set(r.repo, { known: true, noCi: Number(r.reported) === 0 });
   for (const repo of repos ?? []) if (!out.has(repo)) out.set(repo, { known: false, noCi: false });
   return out;

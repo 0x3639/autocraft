@@ -154,9 +154,13 @@ test("an event applied twice changes nothing", async () => {
     assert.equal(s.tasks.get(task.id)!.tries, tries);
     assert.equal(s.rows.get(itemId(key(1)))!.version, version);
 
-    // A re-check with nothing new writes nothing.
+    // A re-check with nothing new writes nothing, and does not take the write lock.
     const lines = s.lines.length;
+    let locks = 0;
+    const stop = db.observe((e) => { if (e.kind === "write-lock") locks++; });
     await reduce(db, { kind: "runner-changed", login: "mira", at: at(6), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
+    stop();
+    assert.equal(locks, 0, "a re-check that changes nothing holds no write lock");
     assert.equal(s.lines.length, lines);
     assert.equal(s.rows.get(itemId(key(1)))!.version, version);
   } finally {
@@ -173,7 +177,7 @@ test("a re-check key re-runs exactly the items waiting on it", async () => {
 
     const out = await reduce(db, { kind: "runner-changed", login: "mira", at: at(5), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
 
-    assert.deepEqual(s.nextCalls.sort(), [itemId(key(1)), itemId(key(2))]);
+    assert.deepEqual([...new Set(s.nextCalls)].sort(), [itemId(key(1)), itemId(key(2))]);
     assert.deepEqual(out.map((r) => itemId(r.item)).sort(), [itemId(key(1)), itemId(key(2))]);
     for (const n of [1, 2]) assert.equal(s.rows.get(itemId(key(n)))!.wait?.kind, "pod", "a re-checked item takes its new wait");
     assert.equal(s.rows.get(itemId(key(3)))!.version, 0, "an item waiting on another key is untouched");

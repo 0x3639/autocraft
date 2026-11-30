@@ -2104,6 +2104,10 @@ CREATE TABLE IF NOT EXISTS main_ci (
   PRIMARY KEY (repo, head_sha)
 );
 CREATE INDEX IF NOT EXISTS main_ci_repo_time ON main_ci(repo, committed_at);
+-- A repo's latest polled head (loadLatestMainHeads), read without its history.
+CREATE INDEX IF NOT EXISTS main_ci_repo_latest ON main_ci(repo, updated_at, first_seen_at);
+-- A repo's newest PR check rows (loadRepoCiSignals), read without its other PRs.
+CREATE INDEX IF NOT EXISTS pr_checks_repo_fetched ON pr_checks(repo, fetched_at);
 
 -- The failing tests and locations of a red default-branch head, per failed check, from its failure logs (src/mainci/no-new.ts).
 -- One row per head, read once by the first comparison against it. state: read | unread (a log could not be read yet; the next
