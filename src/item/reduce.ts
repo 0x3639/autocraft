@@ -472,10 +472,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
-      // Recommended parts alone ask nothing. Beside other parts, a fix with a try left goes on with those only, so a blocker
-      // that needs the file asks about it then; the file may have been needed only for a part now listed.
-      const left = listRecommended(row, task);
-      if (left.listed && (!left.others || tries.work + 1 < WORK_TRIES_MAX)) return;
+      if (!fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX })) return;
       it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
       return;
     }
@@ -539,9 +536,8 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       break;
     }
   }
-  // A fix that made no progress while its parts stay planned counts as a failed try, and step() asks at the second; the parts
-  // planned only on the review's recommendation are listed again first.
-  if (task.kind === "fix" && taskData.endsWithoutProgress(task, end.outcome, result) && fns.retryRule(tries, { end: "trigger-holds" }, at).type === "failed-twice") listRecommended(row, task);
+  // A fix that made no progress while its parts stay planned counts as a failed try, and step() asks at the second.
+  if (task.kind === "fix" && taskData.endsWithoutProgress(task, end.outcome, result) && fns.retryRule(tries, { end: "trigger-holds" }, at).type === "failed-twice") fixStops(row, task, { kind: "stalled" });
 }
 
 /**
@@ -598,12 +594,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | FaultEnd, tri
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
       {
         const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
-        // AutoCraft's own fault is tried again under new code (Tries.own), so its recommended parts stay planned; a failure of
-        // the work lists them, and asks only about the other parts.
-        if (!own) {
-          const left = listRecommended(it.row, task);
-          if (left.listed && !left.others) break;
-        }
+        if (!fixStops(it.row, task, { kind: "failed-twice", own })) break;
         it.failedTwice = { ask: failedTwiceAsk(task, task.id, d.why, own), own };
       }
       break;
@@ -658,10 +649,23 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
 }
 
 /**
- * A fix that is not tried again at this head (it failed twice, or only a person can clear what stops it) lists again the parts
- * of its scope that are planned only because the full review recommended them: they become follow-ups, and the merge goes on.
- * `listed`: it listed some; `others`: other parts of its scope are still planned.
+ * A task that stops at this head, and what its fix's recommended parts become: the parts of a fix's scope planned only because the
+ * full review recommended them are listed again (follow-ups; the merge goes on), and the return says whether the stop still asks.
+ * - `cannot` (only a person can clear what stops it): recommended parts alone ask nothing; beside other parts, a fix with a try
+ *   left (`triesLeft`) goes on with those only, so a blocker that needs the file asks then (the file may have been needed only
+ *   for a part now listed).
+ * - `failed-twice`: asks about the other parts only. AutoCraft's own fault (`own`) is tried again under new code (Tries.own), so
+ *   its recommended parts stay planned and it asks.
+ * - `stalled` (no progress a second time while the parts stay planned): lists them; step() asks.
  */
+function fixStops(row: ItemRow, task: Task, stop: { kind: "cannot"; triesLeft: boolean } | { kind: "failed-twice"; own: boolean } | { kind: "stalled" }): boolean {
+  if (stop.kind === "failed-twice" && stop.own) return true;
+  const { listed, others } = listRecommended(row, task);
+  if (stop.kind === "cannot") return !(listed && (!others || stop.triesLeft));
+  return !(listed && !others);
+}
+
+/** Lists again the planned recommended parts of a fix's scope. `listed`: it listed some; `others`: other parts of its scope stay planned. */
 function listRecommended(row: ItemRow, task: Task): { listed: boolean; others: boolean } {
   if (task.kind !== "fix") return { listed: false, others: false };
   const scope = new Set(task.trigger.parts ?? []);
