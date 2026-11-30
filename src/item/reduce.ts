@@ -56,6 +56,8 @@ export type ReduceDeps = {
   headAccepted: typeof headAccepted;
   /** For someone else's push: the heads of our own pushes it dropped, when the branch went back under the accepted head. */
   droppedPushes: typeof droppedPushes;
+  /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
+  resolutionBranches: typeof resolutionBranches;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -110,7 +112,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   },
   loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, headAccepted, droppedPushes, resolutionBranches, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
@@ -942,7 +944,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     // The branches that held the PR's conflict resolutions for a batch are AutoCraft's own: they go once the PR ended.
     if ((entering("merged") || entering("closed")) && facts.kind === "pr") {
-      for (const b of await resolutionBranches(db, item)) {
+      for (const b of await d.resolutionBranches(db, item)) {
         effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
       }
     }

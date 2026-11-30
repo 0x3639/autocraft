@@ -121,6 +121,22 @@ function liveTask(f: Facts, task: Task, claimed: boolean): Next {
 /** The trigger of the automatic autorepin next() starts: a `do` that routes as a fix-up (design 7.1). */
 export const AUTOREPIN_TRIGGER: TaskTrigger = { preset: "autorepin", routeAs: "fix" };
 
+/**
+ * The red-main PR that carries no change has nothing to merge (design 4.4): once the default branch is green it is closed
+ * (`closes`), until then it waits for the default branch. Null for any other PR.
+ */
+function noChange(f: PrFacts): { next: Next; closes: boolean } | null {
+  const rm = f.redMain ? f.redMainChange : undefined;
+  if (rm?.change !== "none") return null;
+  const main = rm.main;
+  if (main && !main.red) {
+    const close: Effect = { item: f.item, as: null, key: redMainCloseKey(f.item, main.sha), kind: "close-red-main-pr", branch: rm.branch };
+    return { closes: true, next: wait(mainWait(f, { sha: main.sha, checks: [] }), [close], `The red-main PR carries no change and the default branch is green at ${short(main.sha)}: it is closed`) };
+  }
+  const at = main?.sha ?? "";
+  return { closes: false, next: wait(mainWait(f, { sha: at, checks: [] }), [], `The red-main PR carries no change; the default branch is red${at ? ` at ${short(at)}` : ""}`) };
+}
+
 /** Design 2.7: the first check that applies decides. */
 export function nextPr(f: PrFacts): Next {
   const gh = f.github;
@@ -130,12 +146,9 @@ export function nextPr(f: PrFacts): Next {
   // 2–6a
   const shared = common(f);
   if (shared) return shared;
-  // A red-main PR that carries no change has nothing to merge: once the default branch is green it is closed (design 4.4).
-  const empty = f.redMain ? f.redMainChange : undefined;
-  if (empty?.change === "none" && empty.main && !empty.main.red) {
-    const close: Effect = { item: f.item, as: null, key: redMainCloseKey(f.item, empty.main.sha), kind: "close-red-main-pr", branch: empty.branch };
-    return wait(mainWait(f, { sha: empty.main.sha, checks: [] }), [close], `The red-main PR carries no change and the default branch is green at ${short(empty.main.sha)}: it is closed`);
-  }
+  // A red-main PR with no change is closed as soon as the default branch is green, before any other check.
+  const empty = noChange(f);
+  if (empty?.closes) return empty.next;
   const goal = f.row.goal;
   const head = gh.head;
   // 7
@@ -210,10 +223,7 @@ export function nextPr(f: PrFacts): Next {
   if (f.redMain) {
     const rm = f.redMainChange;
     if (!rm || rm.change === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} changes anything is not read yet` }, "The red-main PR's change is not read yet");
-    if (rm.change === "none") {
-      const at = rm.main?.sha ?? "";
-      return wait(mainWait(f, { sha: at, checks: [] }), [], `The red-main PR carries no change; the default branch is red${at ? ` at ${short(at)}` : ""}`);
-    }
+    if (empty) return empty.next;
   }
   // CI is green, or red with no new failures. A rule only a person can satisfy refuses a batched merge as well as a direct
   // one, so check 22 and the approver's access come before the queue.

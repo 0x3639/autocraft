@@ -266,38 +266,50 @@ export async function ignoreLink(db: Db, item: Key, on: Key, head: string | null
 }
 
 /**
- * A chain of waits that comes back to `start`: `start` waits on an open item that waits on … that waits on `start`, along
- * manifest and text links and live command links, `maxDepth` steps at most. The chain from `start` to the item that waits on
- * it; null when there is none. 2 statements per step.
+ * For each of `starts`, a chain of waits that comes back to it: the start waits on an open item that waits on … that waits on the
+ * start, along manifest and text links and live command links, `maxDepth` steps at most. The chain from the start to the item that
+ * waits on it, keyed by the start's ref; a start with none is absent. The searches go step by step together: 2 statements per step.
  */
-export async function findWaitCycle(db: Db, start: Key, maxDepth = 8): Promise<Key[] | null> {
+export async function findWaitCycles(db: Db, starts: readonly Key[], maxDepth = 8): Promise<Map<string, Key[]>> {
   const q = queryDb(db);
-  const startKey = refOf(start.repo, start.number);
-  const prev = new Map<string, string | null>([[startKey, null]]);
-  const keyed = new Map<string, Key>([[startKey, start]]);
-  let frontier: Key[] = [start];
-  for (let depth = 0; depth < maxDepth && frontier.length; depth++) {
-    const { from } = await loadLinks(db, frontier);
-    const edges = frontier.flatMap((k) => (from.get(refOf(k.repo, k.number)) ?? []).filter((l) => l.source !== "command" || l.taskLive).map((l) => [refOf(k.repo, k.number), l.on] as const));
-    if (!edges.length) return null;
-    const ons = [...new Map(edges.map(([, on]) => [refOf(on.repo, on.number), on])).values()];
+  const out = new Map<string, Key[]>();
+  type Search = { startKey: string; prev: Map<string, string | null>; keyed: Map<string, Key>; frontier: Key[] };
+  let searches: Search[] = [...new Map(starts.map((k) => [refOf(k.repo, k.number), k])).entries()]
+    .map(([startKey, k]) => ({ startKey, prev: new Map<string, string | null>([[startKey, null]]), keyed: new Map([[startKey, k]]), frontier: [k] }));
+  for (let depth = 0; depth < maxDepth && searches.length; depth++) {
+    const nodes = [...new Map(searches.flatMap((x) => x.frontier).map((k) => [refOf(k.repo, k.number), k])).values()];
+    const { from } = await loadLinks(db, nodes);
+    const edgesOf = (x: Search) => x.frontier.flatMap((k) => (from.get(refOf(k.repo, k.number)) ?? []).filter((l) => l.source !== "command" || l.taskLive).map((l) => [refOf(k.repo, k.number), l.on] as const));
+    const edges = new Map(searches.map((x) => [x, edgesOf(x)] as const));
+    searches = searches.filter((x) => edges.get(x)!.length > 0);
+    const ons = [...new Map([...edges.values()].flat().map(([, on]) => [refOf(on.repo, on.number), on])).values()];
+    if (!ons.length) break;
     const open = new Set((await q.all(q.k.selectFrom("items as i").select(["i.repo", "i.number"]).where("i.state", "=", "OPEN")
-      .where(kx.refIn(db, "i", ons.map((o) => [o.repo, o.number] as const))), { label: "deps.findWaitCycle" })).map((r) => refOf(r.repo, Number(r.number))));
-    const next: Key[] = [];
-    for (const [by, on] of edges) {
-      const k = refOf(on.repo, on.number);
-      if (!open.has(k)) continue;
-      if (k === startKey) {
-        const chain: Key[] = [];
-        for (let at: string | null = by; at !== null; at = prev.get(at) ?? null) chain.unshift(keyed.get(at)!);
-        return chain;
+      .where(kx.refIn(db, "i", ons.map((o) => [o.repo, o.number] as const))), { label: "deps.findWaitCycles" })).map((r) => refOf(r.repo, Number(r.number))));
+    const going: Search[] = [];
+    for (const x of searches) {
+      const next: Key[] = [];
+      let found = false;
+      for (const [by, on] of edges.get(x)!) {
+        const k = refOf(on.repo, on.number);
+        if (!open.has(k)) continue;
+        if (k === x.startKey) {
+          const chain: Key[] = [];
+          for (let at: string | null = by; at !== null; at = x.prev.get(at) ?? null) chain.unshift(x.keyed.get(at)!);
+          out.set(x.startKey, chain);
+          found = true;
+          break;
+        }
+        if (x.prev.has(k)) continue;
+        x.prev.set(k, by);
+        x.keyed.set(k, on);
+        next.push(on);
       }
-      if (prev.has(k)) continue;
-      prev.set(k, by);
-      keyed.set(k, on);
-      next.push(on);
+      if (found || !next.length) continue;
+      x.frontier = next;
+      going.push(x);
     }
-    frontier = next;
+    searches = going;
   }
-  return null;
+  return out;
 }

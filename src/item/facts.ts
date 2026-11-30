@@ -39,11 +39,11 @@ import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
 import type { Reading } from "../task/ci-logs.ts";
-import { mainNow, redMainHead, redMainIntentKey, redMainState } from "./red-main.ts";
+import { mainNow, redMainHead, redMainIntentKey, redMainState, type RedMainState } from "./red-main.ts";
 import { AUTOREPIN_TRIGGER, implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
-import { findWaitCycle, loadLinks, loadPrDeps, loadRepoDeps, type ItemLink } from "../data/deps/index.ts";
+import { findWaitCycles, loadLinks, loadPrDeps, loadRepoDeps, type ItemLink } from "../data/deps/index.ts";
 import { depsReadDue, depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
@@ -241,7 +241,7 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
   // What the tree CI tested holds (git, GitHub), for the update of a red head whose failures the default branch brought in.
   if (row.goal === "merge" && !row.redMain && ci.state === "red" && ci.noNewFailures === false) {
     const current = (await loadLatestMainHeads(db, [item.repo])).get(item.repo)?.head_sha ?? null;
-    await fromDefault(db, new Map(), item, head, ci.failing, current, Date.now(), { readHead, tested: deps.tested });
+    await fromDefault(db, loadCache(db), item, head, ci.failing, current, Date.now(), { readHead, tested: deps.tested });
   }
   if (forkRuns(approvals.get(headOf(item.repo, item.number, head)), head).awaiting) {
     const [made, tasks, reads] = await db.together(() => Promise.all([loadMadePushes(db, [item]), tasksOf(db, item, { limit: 500 }), loadItemReads(db, [item])]));
@@ -647,10 +647,21 @@ const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "opti
  * be read, or that `later` defers past the transaction, counts as held: a needless update costs one CI run, while a ci-fix
  * cannot fix the default branch's failure.
  */
-async function fromDefault(db: Db, heads: Map<string, Promise<MainHeadSummary[]>>, item: ItemKey, head: string, failing: FailingTest[], current: string | null, nowMs: number, deps: Pick<FactsDeps, "readHead" | "tested">, later?: (read: () => Promise<unknown>) => void): Promise<Pick<CiFacts, "fromDefault" | "onDefault">> {
+/** What fromDefault reads once per repo in one load: the stored default-branch heads and the red-main state. */
+type RepoReads = { heads: (repo: string) => Promise<MainHeadSummary[]>; red: (repo: string) => Promise<RedMainState> };
+
+function loadCache(db: Db): RepoReads {
+  const heads = new Map<string, Promise<MainHeadSummary[]>>(), red = new Map<string, Promise<RedMainState>>();
+  return {
+    heads: (repo) => heads.get(repo) ?? heads.set(repo, loadMainCi(db, { repos: [repo] }).then((m) => m.get(repo) ?? [])).get(repo)!,
+    red: (repo) => red.get(repo) ?? red.set(repo, redMainState(db, repo)).get(repo)!,
+  };
+}
+
+async function fromDefault(db: Db, reads: RepoReads, item: ItemKey, head: string, failing: FailingTest[], current: string | null, nowMs: number, deps: Pick<FactsDeps, "readHead" | "tested">, later?: (read: () => Promise<unknown>) => void): Promise<Pick<CiFacts, "fromDefault" | "onDefault">> {
   const repo = item.repo;
   if (!current || !failing.length) return {};
-  const rows = await (heads.get(repo) ?? heads.set(repo, loadMainCi(db, { repos: [repo] }).then((m) => m.get(repo) ?? [])).get(repo)!);
+  const rows = await reads.heads(repo);
   const now = rows.find((h) => h.head_sha === current);
   if (!now) return {};
   const holds = async (base: string): Promise<boolean> => (await noNewFailures(db, repo, { head, base }, failing, null, nowMs, deps.readHead, { byName: true })) === true;
@@ -658,7 +669,7 @@ async function fromDefault(db: Db, heads: Map<string, Promise<MainHeadSummary[]>
   if (!["green", "optional"].includes(settledOf(now) ?? "")) {
     const settled = settledOf(now) ? now : rows.filter((h) => h.head_sha !== current && settledOf(h) !== null).sort(newestFirst)[0];
     if (!settled || settledOf(settled) !== "red" || !(await holds(settled.head_sha))) return {};
-    const red = await redMainState(db, repo);
+    const red = await reads.red(repo);
     return { onDefault: { sha: settled.head_sha, checks: [...new Set(failing.flatMap((f) => (f.check ? [f.check] : [])))], ...(red.pr || red.opening ? { redMainPr: true as const } : {}) } };
   }
   const red = rows.filter((h) => h.head_sha !== current && settledOf(h) === "red").sort(newestFirst).slice(0, FROM_DEFAULT_HEADS);
@@ -1059,7 +1070,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Only repos with a PR on a red-main branch name read their red-main state; the branch name alone proves nothing.
   const onRedBranch = prKeys.filter((k) => redMainHead(prs.get(keyOf(k))?.item.head_ref ?? ""));
   const redRepos = [...new Set(onRedBranch.map((k) => k.repo))];
-  const redStates = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, (await redMainState(db, r)).pr] as const))));
+  const repoReads = loadCache(db);
+  const redStates = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, (await repoReads.red(r)).pr] as const))));
   const intents = new Set(await db.together(() => Promise.all(onRedBranch.map(async (k) => (redIntentOf(rowOf(k)) || (await eventApplied(db, k, redMainIntentKey(k))) ? [keyOf(k)] : []))).then((xs) => xs.flat())));
   const redHeads = redMainPrs(prKeys.flatMap((k) => { const it = prs.get(keyOf(k))?.item; return it ? [{ item: k, headRef: it.head_ref, headRepo: it.head_repo, intent: intents.has(keyOf(k)) }] : []; }),
     redStates, cfg.pipelineLogin);
@@ -1124,7 +1136,6 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     return h && !(m?.head_oid === h && (m.mergeable === "MERGEABLE" || m.mergeable === "CONFLICTING")) ? [[keyOf(k), h] as const] : [];
   }));
   const stuck = await stuckHeads(db, unknownHeads);
-  const mainHeads = new Map<string, Promise<MainHeadSummary[]>>();
   const mainNows = new Map<string, ReturnType<typeof mainNow>>();
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
@@ -1149,6 +1160,19 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     return (await readKnownBuildInto(deps.knownBuild, repo, head)) ?? "unread";
   };
 
+  /**
+   * Whether an item's chain of waits is followed (findWaitCycles): only for a PR on its way to a merge whose wait would change (it
+   * does not wait on its first open link yet), and so asked by the PR whose wait closes the cycle; an item asking about a cycle
+   * keeps following it, so the question holds while it does.
+   */
+  const followsCycle = (k: ItemKey, row: ItemRow): boolean => {
+    if (row.goal !== "merge") return false;
+    const firstOpen = foundOf(k).find((l) => { const st = upstreams.get(keyOf(l.on))?.state; return st !== undefined && prState(st) === "open"; });
+    const w = row.wait;
+    return !!firstOpen && !(w?.kind === "item" && w.detail.why === "upstream-pr" && !!w.detail.item && keyOf(w.detail.item) === keyOf(firstOpen.on));
+  };
+  const cycles = await findWaitCycles(db, own.flatMap(({ k }) => (followsCycle(k, rowOf(k)) ? [k] : [])));
+
   /** An item's relations (LinkFacts); the cycle is followed only for a PR on its way to a merge that waits on an open one. */
   const linkFactsOf = async (k: ItemKey, row: ItemRow, tasks: readonly Task[], itemHead: string | null): Promise<LinkFacts> => {
     const key = keyOf(k);
@@ -1169,12 +1193,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
-    // The chain is followed only when the item's wait would change (it does not wait on its first open link yet), and so asked by
-    // the PR whose wait closes the cycle; an item asking about a cycle keeps following it, so the question holds while it does.
-    const firstOpen = waitsOn.find((l) => l.state === "open");
-    const w = row.wait;
-    const waitsThere = !!firstOpen && w?.kind === "item" && w.detail.why === "upstream-pr" && !!w.detail.item && keyOf(w.detail.item) === keyOf(firstOpen.item);
-    const cycle = row.goal === "merge" && firstOpen && !waitsThere ? await findWaitCycle(db, k) : null;
+    const cycle = cycles.get(key) ?? null;
     const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(cycle ?? [])];
     const hidden = [...new Set(named.map((x) => x.repo).filter((r) => r !== k.repo && linkRepoRows.get(r)?.visibility?.toLowerCase() !== "public"))];
     // The head's manifests are read outside the transaction (src/deps/links.ts), and the item is reduced again.
@@ -1283,7 +1302,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // A red head with new failures may have taken them in with the default branch, or the default branch may fail them now:
     // only where the merge rule can use it.
     if (row.goal === "merge" && !redMain && !build && ci.state === "red" && ci.noNewFailures === false) {
-      Object.assign(ci, await fromDefault(db, mainHeads, k, head, sum.failing, latestMain.get(k.repo)?.head_sha ?? null, nowMs, deps,
+      Object.assign(ci, await fromDefault(db, repoReads, k, head, sum.failing, latestMain.get(k.repo)?.head_sha ?? null, nowMs, deps,
         deferred ? (read) => deps.readLater!(`tested:${keyOf(k)}@${head}`, read) : undefined));
     }
     // Freshness reads git: only where the merge rule can use it.
