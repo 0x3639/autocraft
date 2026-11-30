@@ -193,8 +193,8 @@ export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; 
  * that rule instead of applying the retry rule, and the run counts as no try. A try ends so when the gate refused a push
  * for a protected path the change needs (rule `protected-file`: the session reports it cannot be done without that file,
  * or the third refusal still names the path), never for a problem the session can fix. With `own`, the failed step was
- * AutoCraft's own and no model's work was judged (the harness's merge of the default branch refused, or the harness failing
- * outside any layer): it counts as a try under the code it failed on, and new code releases it (triesAt).
+ * AutoCraft's own and no model's work was judged (the mechanical or dependency check refusing the harness's merge of the
+ * default branch, which adds nothing of its own, or the harness failing outside any layer): it counts as a try under the code it failed on, and new code releases it (triesAt).
  */
 export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult; cannot?: CannotBlock; own?: true };
 /** A person-only blocker found during a task. */

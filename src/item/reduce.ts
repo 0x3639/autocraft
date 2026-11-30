@@ -825,7 +825,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking") {
-      const why = facts.question.kind === "failed-twice" && lineKind === "health-changed" ? `new AutoCraft code tries again what failed for its own fault (${n.why})` : n.why;
+      // New code released its own faults after the question was asked (Facts.released): the tries it named no longer count.
+      const q = facts.question;
+      const why = q.kind === "failed-twice" && facts.released !== undefined && facts.released > q.askedAt ? `new AutoCraft code tries again what failed for its own fault (${n.why})` : n.why;
       await d.withdraw(db, facts.question, why, at);
       notes.push(`question withdrawn: ${why}`);
     }

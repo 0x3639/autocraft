@@ -12,7 +12,7 @@ import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type Tas
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
 import { slugOf } from "../../owners.ts";
-import { runTask, type SessionDeps } from "../session.ts";
+import { logsFirst, runTask, type SessionDeps } from "../session.ts";
 import { gate, gateDeps } from "../gate.ts";
 import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "../workspace.ts";
 import type { Git } from "../../github/git.ts";
@@ -147,7 +147,11 @@ function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDep
  * One try of a ci-fix: the item session in a workspace seeded at the tree CI tested (`mergedSeed`), or at the head. A fork's
  * branch that the merge would give workflow changes gets the session's change alone, on its head (`onHeadSession`).
  */
-export async function runCiFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Promise<RunEnd> {
+export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDeps): Promise<RunEnd> {
+  // A run resumed after a restart goes on with its call (session.ts cutOff), whose inputs were read when it began.
+  const first = run.callId === null ? await logsFirst(db, task, depsIn.session) : { deps: depsIn.session };
+  if ("end" in first) return first.end;
+  const deps: CiFixDeps = { ...depsIn, session: first.deps };
   let merged: Awaited<ReturnType<typeof mergedSeed>>;
   try {
     merged = await mergedSeed(db, task, deps);

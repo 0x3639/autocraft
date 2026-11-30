@@ -70,7 +70,7 @@ function gateSeams(checked: GateInput[], pushed: GateInput[], tree: TreeReader):
   };
 }
 
-test("a clean update needs no model and pushes a merge commit; a conflict fails the update try", async () => {
+test("a clean update needs no model and pushes a merge commit; a conflict fails the update try; a refused push or lint is no fault of AutoCraft's own", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
   const db = await t.open({ app: true });
@@ -93,6 +93,12 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     assert.equal(conflict.end === "outcome" && conflict.outcome, "failed");
     assert.match(conflict.end === "outcome" && conflict.outcome === "failed" ? conflict.why : "", /a\.txt/);
     assert.equal(pushed.length, 1, "a conflicting update pushes nothing");
+
+    // GitHub denies the push: only a person can clear it. A lint failure of the merged tree is a work failure.
+    const denied = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, push: async () => ({ ok: false, detail: "no permission", denied: true }) }, source: async () => r.side(r.clean) });
+    assert.ok(denied.end === "outcome" && denied.outcome === "failed" && denied.cannot?.rule === "cannot-push" && !denied.own);
+    const lint = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => [{ step: "lint", code: "clippy", detail: "unused import" }] }, source: async () => r.side(r.clean) });
+    assert.ok(lint.end === "outcome" && lint.outcome === "failed" && !lint.own && !lint.cannot);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

@@ -361,11 +361,12 @@ test("new code tries again what failed for AutoCraft's own fault and what waits 
       await endRun(db, run.id, { end: "outcome", outcome: "failed", why: "the gate refused the merge", ...(own && { own: true as const }) }, { at: at(min) });
       return await reduceItem(db, { item: key(n), at: at(min), kind: "run-ended", taskId: task.id, runId: run.id }, deps);
     };
-    for (const [n, own] of [[1, true], [2, false]] as const) {
+    // Item 1 fails for AutoCraft's own fault, item 2 in its work, item 4 first for its own fault and last in its work.
+    for (const [n, owns] of [[1, [true, true, true]], [2, [false, false, false]], [4, [true, true, false]]] as const) {
       assert.equal((await approve(n)).after, "working", "the harness merges the default branch");
-      assert.notEqual((await fail(n, 1, own)).after, "asking", "a failed update goes on to the conflict fix");
-      assert.notEqual((await fail(n, 2, own)).after, "asking", "the first failure tries again");
-      assert.equal((await fail(n, 3, own)).after, "asking");
+      assert.notEqual((await fail(n, 1, owns[0])).after, "asking", "a failed update goes on to the conflict fix");
+      assert.notEqual((await fail(n, 2, owns[1])).after, "asking", "the first failure tries again");
+      assert.equal((await fail(n, 3, owns[2])).after, "asking");
       assert.equal((await openQuestion(db, key(n)))?.kind, "failed-twice");
     }
     assert.match((await openQuestion(db, key(1)))!.text, /AutoCraft's own/);
@@ -385,6 +386,11 @@ test("new code tries again what failed for AutoCraft's own fault and what waits 
     assert.equal((await loadItemRow(db, key(2)))?.state, "asking");
     assert.equal((await openQuestion(db, key(2)))?.kind, "failed-twice");
     assert.notEqual((await loadItemRow(db, key(3)))?.wait?.kind, "infra", "the infra wait ends at once under new code");
+    assert.equal((await openQuestion(db, key(4)))?.kind, "failed-twice", "a question whose last failure was the work's stays");
+    // A version releases once: its second start, or a return to it after a newer one, releases nothing.
+    assert.equal(await releaseFaults(db, "v2", at(6)), false);
+    assert.ok(await releaseFaults(db, "v3", at(7)));
+    assert.equal(await releaseFaults(db, "v2", at(8)), false);
   } finally {
     await db.close();
   }

@@ -89,8 +89,11 @@ export type InputDeps = {
   isPr(db: Db, item: ItemKey): Promise<boolean>;
   /** The PR's diff at the task's head (the cached read), null when the task names no head. The session gets its text; a review's size check reads it before the seed. */
   prDiff(db: Db, task: Task): Promise<DiffResult | null>;
-  /** The failing checks' logs at the task's head, one text per check; `unread`: no failed step's log of the check could be read. */
-  ciLogs(db: Db, task: Task): Promise<{ check: string; text: string; unread?: true }[]>;
+  /**
+   * The failing checks' logs at the task's head, one text per check. `notYet`: the check failed in an Actions run whose failed
+   * steps' log GitHub has not served yet, and a later read may find it (not gone, not a timeout or cancel).
+   */
+  ciLogs(db: Db, task: Task): Promise<{ check: string; text: string; notYet?: true }[]>;
   ownerStatements(db: Db, item: ItemKey): Promise<string[]>;
   /** The default branch head, for a seed at `default-head` that names no commit. */
   defaultHead(db: Db, repo: string): Promise<string>;
@@ -253,10 +256,11 @@ export const inputDeps: InputDeps = {
       throw new InfraError("github", `the CI logs of ${task.item.repo}@${at.slice(0, 8)} could not be read: ${(e as Error).message}`);
     }
     if (r.kind === "skip") return [];
+    const later = r.kind === "unread" && !r.permanent;
     return r.failure.checks.filter((c) => every || want.includes(c.name))
       .map((c) => c.steps.length
         ? { check: c.name, text: c.steps.map((s) => `==> ${s.job} / ${s.step}\n${s.tail}\n`).join("\n") }
-        : { check: c.name, text: "(no failed step's log could be read)\n", unread: true as const });
+        : { check: c.name, text: "(no failed step's log could be read)\n", ...(later && c.conclusion === "failure" && c.runId !== null && { notYet: true as const }) });
   },
   ownerStatements: async (db, item) => (await relatedStatements(db, item.repo, item.number)).map((s) => `${s.where} (${s.at.slice(0, 10)}): ${s.text}`),
   async defaultHead(_db, repo) {
@@ -291,6 +295,26 @@ async function placedDiff(db: Db, task: Task, d: InputDeps): Promise<string | nu
   return r.text;
 }
 
+/**
+ * A task's CI logs read before its seed and pod: with none of the failed steps' logs served yet (`notYet`) the run ends on the
+ * github layer, whose retries and infra wait read them again, at no merge's or pod's cost; otherwise the session deps whose
+ * session reads these logs instead of reading them again.
+ */
+export async function logsFirst(db: Db, task: Task, deps: SessionDeps): Promise<{ end: RunEnd } | { deps: SessionDeps }> {
+  let logs: Awaited<ReturnType<InputDeps["ciLogs"]>>;
+  try {
+    logs = await (deps.inputs?.ciLogs ?? inputDeps.ciLogs)(db, task);
+  } catch (e) {
+    const layer = infraLayerOf(e);
+    if (!layer) throw e;
+    return { end: { end: "infra", layer, error: (e as Error).message } };
+  }
+  if (logs.length && logs.every((l) => l.notYet)) {
+    return { end: { end: "infra", layer: "github", error: `no failed step's log of ${logs.map((l) => l.check).join(", ")} could be read yet` } };
+  }
+  return { deps: { ...deps, inputs: { ...deps.inputs, ciLogs: async () => logs } } };
+}
+
 /** The inputs the harness places for a task (design 3.1), with the files written into the pod: CI logs and the PR diff. */
 export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule }): Promise<{ input: SessionInput; files: InputFile[] }> {
   const d: InputDeps = { ...inputDeps, ...o.inputs };
@@ -305,11 +329,6 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo),
   ]);
-  // A CI fix with no failing check's log to read has nothing to work from: no model runs, and the run ends on the github layer,
-  // whose retries and infra wait read the logs again (and new code re-checks it at once).
-  if (task.kind === "ci-fix" && logs.length && logs.every((l) => l.unread)) {
-    throw new InfraError("github", `no failed step's log of ${logs.map((l) => l.check).join(", ")} could be read`);
-  }
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);
@@ -375,7 +394,7 @@ function withModel(end: RunEnd, model: string | undefined): RunEnd {
  * failure of the work, so it is not `failed`: nothing was pushed, and the work is done again at the new head, whose head-moved
  * event resets the tries. A refusal at an unchanged head makes the trigger still hold, so the reducer counts it as a try.
  */
-const superseded = (g: Extract<GateResult, { pass: false }>): RunEnd => g.problems.some((p) => p.code === "push-denied") ? pushDenied(g) : ({
+export const superseded = (g: Extract<GateResult, { pass: false }>): RunEnd => g.problems.some((p) => p.code === "push-denied") ? pushDenied(g) : ({
   end: "outcome", outcome: "nothing-to-do",
   result: { summary: `Nothing was pushed: the gate refused the push at ${g.step}: ${g.problems.map((p) => p.detail).join("; ") || "no reason given"}.` },
 });
