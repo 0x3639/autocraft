@@ -14,16 +14,18 @@ import { Logo } from "../../../ui/atoms/Logo";
 import { cn } from "../../../ui/cn";
 import { Segmented } from "../../../ui/molecules/Segmented";
 import { safeHref } from "../../../ui/safeHref";
-import { money, viaWords, withDays } from "./logParts";
+import { costText, viaWords, withDays } from "./logParts";
 
 type Filter = "all" | "people" | "autocraft" | "github";
 /** The most earlier pages read to find the entry `event=` names. */
 const FOCUS_PAGES = 5;
 const ICON: Record<EventGroup, PhosphorIcon | "logo"> = { people: UserIcon, autocraft: "logo", github: GithubLogoIcon, bookkeeping: GearSixIcon };
 
-export function ItemEvents({ entries, cost, focus, hasOlder, loadingOlder, onOlder }: {
+export function ItemEvents({ entries, cost, costUnreported, focus, hasOlder, loadingOlder, onOlder }: {
   entries: ItemEntry[];
   cost: number;
+  /** Turns of the item's runs that reported no cost. */
+  costUnreported?: number;
   /** The entry to scroll to and unfold (`event=` in the URL). */
   focus: string | null;
   hasOlder: boolean;
@@ -61,7 +63,7 @@ export function ItemEvents({ entries, cost, focus, hasOlder, loadingOlder, onOld
         <Segmented label={t("Show events")} value={filter} onChange={setFilter}
           options={[{ value: "all", label: t("All") }, { value: "people", label: t("People") }, { value: "autocraft", label: "AutoCraft" }, { value: "github", label: t("GitHub") }]} />
         <span className="flex-1" />
-        <span className="num text-xs text-ink/75">{t("Cost {sum}", { sum: money(cost) })}</span>
+        <span className="num text-xs text-ink/75">{t("Cost {sum}", { sum: costText(cost, costUnreported) })}</span>
       </div>
       {hasOlder && <div className="flex justify-center px-4 pt-2"><Button onClick={onOlder} loading={loadingOlder}>{t("Show earlier events")}</Button></div>}
       <ol aria-label={t("Events")} className="flex flex-col px-4 py-2">
@@ -109,7 +111,7 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
             </>
           )}
         </span>
-        {e.cost !== null && e.cost > 0 && <span className="num shrink-0 text-xs text-ink/75">{money(e.cost)}</span>}
+        {((e.cost ?? 0) > 0 || !!e.costUnreported) && <span className="num shrink-0 text-xs text-ink/75">{costText(e.cost ?? 0, e.costUnreported)}</span>}
         {runs.length > 0 && (
           <button type="button" aria-expanded={open} aria-controls={`runs-${e.id}`} onClick={onToggle} aria-label={t("{n} runs of {what}", { n: runs.length, what: e.line })}
             className="inline-flex shrink-0 items-center gap-1 rounded px-1 text-xs text-ink/65 hover:bg-ink/[0.06] hover:text-ink max-md:min-h-11">
@@ -134,7 +136,7 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
                     {r.durationMs !== null ? span(r.durationMs) : t("running")}
                     {r.durationMs === null && r.progress && <span className="block max-w-[10rem] break-words text-ink/65">{r.progress}</span>}
                   </td>
-                  <td className="num text-right">{money(r.cost)}</td>
+                  <td className="num text-right">{costText(r.cost, r.costUnreported)}</td>
                 </tr>
               ))}
               {runs.filter((r) => r.error || r.agentRun).map((r) => (

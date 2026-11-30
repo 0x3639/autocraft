@@ -14,7 +14,7 @@ import type { CoreSteps, SimWorld } from "./contract.ts";
 import { sim, simWorld } from "./world.ts";
 import { classFindings } from "./check.ts";
 import { fileURLToPath } from "node:url";
-import { STOPPED_LAYER } from "../../src/data/task/index.ts";
+import { isStopLayer, STOP_LAYERS } from "../../src/data/task/index.ts";
 import { STOPS_CONTINUED_MAX } from "../../src/task/contract.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
@@ -377,17 +377,20 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
     {
       const runs = rdb.prepare("SELECT r.id, r.task_id, r.workspace_id, r.end_kind, r.layer, r.outcome, t.repo, t.number FROM task_runs r JOIN tasks t ON t.id = r.task_id ORDER BY r.task_id, r.id").all() as { id: number; task_id: number; workspace_id: string | null; end_kind: string | null; layer: string | null; outcome: string | null; repo: string; number: number }[];
       const went = new Map<number, number>();
-      for (let i = 1; i < runs.length; i++) {
-        const prev = runs[i - 1]!, run = runs[i]!;
-        if (prev.task_id !== run.task_id || prev.end_kind !== "infra" || prev.layer !== STOPPED_LAYER || prev.workspace_id === null || run.workspace_id === null) continue;
-        const id = `${run.repo}#${run.number}`;
+      for (let i = 0; i < runs.length; i++) {
+        const prev = runs[i]!, run = runs[i + 1];
+        if (prev.end_kind !== "infra" || !isStopLayer(prev.layer)) continue;
+        seen.add("progress-stop");
+        const id = `${prev.repo}#${prev.number}`;
+        const before = went.get(prev.task_id) ?? 0;
+        if (prev.layer === STOP_LAYERS.wentOn) went.set(prev.task_id, before + 1);
+        if ((went.get(prev.task_id) ?? 0) > STOPS_CONTINUED_MAX) add({ check: "stop-continue", item: id, detail: `task ${prev.task_id} went on from a progress stop ${went.get(prev.task_id)} times` });
+        if (!run || run.task_id !== prev.task_id || prev.workspace_id === null || run.workspace_id === null) continue;
         if (run.workspace_id === prev.workspace_id) {
-          went.set(run.task_id, (went.get(run.task_id) ?? 0) + 1);
-          if (run.outcome === "pushed") seen.add("stop-continued-pushed");
-        } else if (!s.pods.released(prev.workspace_id) && went.get(run.task_id) === undefined) {
+          if (run.end_kind === "outcome") seen.add("stop-continued-ended");
+        } else if (!s.pods.released(prev.workspace_id) && before < STOPS_CONTINUED_MAX) {
           add({ check: "stop-continue", item: id, detail: `run ${run.id} after the progress stop of run ${prev.id} started in a new workspace while ${prev.workspace_id} still held the tree` });
         }
-        if ((went.get(run.task_id) ?? 0) > STOPS_CONTINUED_MAX) add({ check: "stop-continue", item: id, detail: `task ${run.task_id} went on from a progress stop ${went.get(run.task_id)} times` });
       }
     }
     // The failure classes staging found (G1, G4, G9-G12).

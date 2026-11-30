@@ -240,11 +240,23 @@ export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
 /** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
 export type SessionLimit = "idle" | "cap";
 /**
+ * Why a turn's call ended before its reply without ending the run: the harness used every turn it may take (`turns`), or the
+ * Task Runner's harness login had to be renewed (`login`). The run goes on in the same tree in a new harness session with a
+ * note of what the cut one did (src/task/session.ts), and counts as no stop.
+ */
+export type TurnCut = "turns" | "login";
+/** Why a helper ended a turn's call before its reply: a progress limit or a cut (remote_calls.stop). */
+export type TurnStopLimit = SessionLimit | TurnCut;
+/** Cuts of the harness login one task goes on from; the next one is the call's failure. */
+export const LOGIN_CUTS_MAX = 3;
+/**
  * The try's model session was stopped at its progress limits (design 3.5): neither a work failure nor an infra one. `note`
  * says what the stopped session did (its last text and the files it changed against the seed), for the try that goes on
- * from its workspace.
+ * from its workspace. `wentOn`, once the task's next run started: whether that run went on from this stop's workspace
+ * (false: the tree or session was gone, and it started at the kind's seed); only stops that went on count toward
+ * STOPS_CONTINUED_MAX. `fromStop`: the run that stopped had itself gone on from an earlier stop's workspace.
  */
-export type StoppedEnd = { end: "stopped"; limit: SessionLimit; error: string; note: string };
+export type StoppedEnd = { end: "stopped"; limit: SessionLimit; error: string; note: string; wentOn?: boolean; fromStop?: true };
 /**
  * AutoCraft's own fault outside any layer (a HarnessFault): no try and no infra failure; the task waits for new code, which
  * releases it (queuedHold, src/runner/core-health.ts).
@@ -264,14 +276,17 @@ export type TaskRun = {
   end: RunEnd | null;
   gate: GateRecord[];
   turns: number;
+  /** The costs its turns reported, in USD. */
   cost: number;
+  /** Turns that reported no cost (a turn its helper stopped); absent when every turn reported one. */
+  costUnreported?: number;
   transcript: string | null;
 };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
 export type RetryDecision =
   | { type: "retry-now"; try: number; note: string }
-  /** The first progress stop at a head: the task goes on in the stopped run's session and workspace, as the same try. */
+  /** A progress stop of a task with no stop that went on: the task goes on in the stopped run's session and workspace, as the same try. */
   | { type: "continue" }
   | { type: "backoff"; until: string; infraFailures: number }
   | { type: "infra"; layer: InfraLayer; infraFailures: number }
@@ -287,7 +302,7 @@ export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_
 export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
 /** Two failed work tries of one kind at one head ask failed-twice. */
 export const WORK_TRIES_MAX = 2;
-/** Progress stops of one kind at one head that go on from the workspace; the next one counts as a failed work try. */
+/** Progress stops of one task that go on from the workspace; the task's next stop counts as a failed work try. */
 export const STOPS_CONTINUED_MAX = 1;
 /**
  * The progress limits of a model session's turn, in minutes (settings `session_idle_minutes`, `session_cap_minutes`): the

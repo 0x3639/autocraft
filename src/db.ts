@@ -349,6 +349,10 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "lease_timeout_ms", "INTEGER"],
   // A run its helper stopped at its progress limits (TaskBundle.capSeconds, idleSeconds): JSON {limit, lastText}; the call failed without a retry.
   ["remote_calls", "stop", "TEXT"],
+  // The turns of a task run whose call ended because its Task Runner's harness login had to be renewed (TurnCut `login`), summed per task against LOGIN_CUTS_MAX.
+  ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
+  // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.
+  ["task_runs", "cost_unreported", "INTEGER NOT NULL DEFAULT 0"],
   // When a Task Runner's harness login renews, while its claims name less room on that login than a longer call needs; null after a claim with room.
   ["remote_helpers", "login_renews_at", "INTEGER"],
   // The login whose conversation message the reply that wrote the choices answered.

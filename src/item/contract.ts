@@ -403,11 +403,10 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
  * The retry counts of one task kind at one head since `ItemRow.triesSince` (design 3.5); a `do` task counts on its own
  * (`triesKey`). `lastTaskId`: the newest counted task of the key. `own`: how many of the `work` tries failed for AutoCraft's own
  * fault (`FailedEnd.own`) under the code running now; such tries from before the last release by new code are not in `work`.
- * `stops`: the runs at the head whose session was stopped at its progress limits (StoppedEnd); they count as neither work nor infra.
  * `lastLayer`: the layer of the newest run's infra end; `lastFault`: the newest run ended on AutoCraft's own fault (FaultEnd).
  */
 export type Tries = {
-  head: string | null; since: string | null; work: number; infra: number; own?: number; stops?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
+  head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
   lastTaskId?: number;
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */

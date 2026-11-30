@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId, type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
 import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { stopsOfRuns } from "../src/data/task/stops.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
 import { ciFixKind, mergedSeed } from "../src/task/kinds/ci-fix.ts";
 import { openBatch } from "../src/data/merge/index.ts";
@@ -56,6 +57,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
     insertTask: async (_db, sp, createdAt) => structuredClone(add(sp, createdAt)),
     loadTask: async (_db, id) => structuredClone(s.tasks.get(id) ?? null),
     loadRun: async (_db, id) => structuredClone(s.runs.get(id) ?? null),
+    taskStops: async (_db, taskId, ex) => stopsOfRuns([...s.runs.values()].filter((r) => r.taskId === taskId), ex),
     moveTask: async (_db, id, from, patch) => {
       const t = s.tasks.get(id);
       if (!t || !from.includes(t.state)) return false;

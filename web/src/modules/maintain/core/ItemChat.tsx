@@ -14,7 +14,7 @@ import { TextButton } from "../../../ui/atoms/TextButton";
 import { Logo } from "../../../ui/atoms/Logo";
 import { cn } from "../../../ui/cn";
 import { Markdown } from "../../../ui/molecules/Markdown";
-import { money, viaWords, withDays } from "./logParts";
+import { costText, viaWords, withDays } from "./logParts";
 
 type Said = Extract<ItemEntry, { kind: "said" }>;
 type TaskEntry = Extract<ItemEntry, { kind: "task" }>;
@@ -238,7 +238,7 @@ function ChatRow({ r, me, onShow, onDismiss }: { r: Row; me: string; onShow: (v:
             className="relative flex w-full items-center gap-2.5 rounded-lg border border-line px-3 py-2 text-left text-sm hover:bg-ink/[0.04] max-md:min-h-11">
             {running ? <CircleNotchIcon aria-hidden className="shrink-0 animate-spin text-accent-ink" /> : <GearSixIcon aria-hidden className="shrink-0 text-accent-ink" />}
             <span className="min-w-0 flex-1 break-words"><span className="font-medium">{e.line}</span>{facts && <span className="text-ink/65"> · {facts}</span>}</span>
-            {e.cost !== null && e.cost > 0 && <span className="num shrink-0 text-xs text-ink/65">{money(e.cost)}</span>}
+            {((e.cost ?? 0) > 0 || !!e.costUnreported) && <span className="num shrink-0 text-xs text-ink/65">{costText(e.cost ?? 0, e.costUnreported)}</span>}
             <span className="shrink-0 text-xs text-ink/55">{clock(r.at)}</span>
             <CaretRightIcon aria-hidden className="shrink-0 text-ink/55" />
             <span className="sr-only">{t("Open in Events")}</span>

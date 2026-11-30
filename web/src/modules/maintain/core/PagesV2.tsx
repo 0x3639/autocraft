@@ -8,6 +8,7 @@ import { EmptyState } from "../../../ui/atoms/EmptyState";
 import { Pending } from "../../../ui/atoms/Pending";
 import { TimeAgo } from "../../../ui/atoms/TimeAgo";
 import { cn } from "../../../ui/cn";
+import { costText } from "../../../lib/format";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { RowList } from "../../../ui/molecules/RowList";
 import { Section } from "../../../ui/molecules/Section";
@@ -131,7 +132,7 @@ export function AgentsV2View(_: ViewProps) {
       <Section title={t("Recently finished")}>{d.recent.length ? <TaskRows tasks={d.recent} /> : <Empty text={t("Nothing yet.")} />}</Section>
       {d.byRunner.length > 0 && (
         <Section title={t("Task Runners")}>
-          <Rows>{d.byRunner.map((r) => <li key={r.login} className="px-3 py-2 text-sm">{r.login}: {t("{n} running", { n: r.running })} · ${r.cost24h.toFixed(2)} / 24h</li>)}</Rows>
+          <Rows>{d.byRunner.map((r) => <li key={r.login} className="px-3 py-2 text-sm">{r.login}: {t("{n} running", { n: r.running })} · {costText(r.cost24h, r.costUnreported24h)} / 24h</li>)}</Rows>
         </Section>
       )}
     </Page>

@@ -1,6 +1,7 @@
 // Lease completion writers (package runners-a).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import * as kx from "../../db/kx.ts";
 import { finishRuns, saveTools, setReportedModel } from "../inference/index.ts";
 import { noteFailure, noteSuccess } from "./cooloffs.ts";
 import { ITEM_WITHDRAWN_PREFIX, REFUSED_PREFIX, dropQueueCache, sha256hex } from "./calls-shared.ts";
@@ -156,4 +157,11 @@ export async function discardGoneLease(db: Db, lease: LiveLease, a: { usage: Tok
 /** Unleases with `released_by` and the skip `wait` (src/remote/calls.ts releaseWait), tombstone and run finish. False when the lease was not the one named. */
 export async function releaseLease(db: Db, lease: LiveLease, reason: string, now: number, wait: { ms: number | null; setupRetry: boolean } = { ms: null, setupRetry: false }): Promise<boolean> {
   return await unlease(db, { id: lease.id, runId: lease.runId, hash: lease.secretHash }, reason, now, { login: lease.login, waitMs: wait.ms, setupRetry: wait.setupRetry });
+}
+
+/** Whether call `id` is a turn of an item session (its stored bundle's `itemSession`). Reads the bundle, so only the rare submit paths that need it ask. 1 statement. */
+export async function loadItemSession(db: Db, id: number): Promise<boolean> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select((eb) => kx.jsonBool(db, eb.ref("bundle"), "$.itemSession").as("flag")).where("id", "=", id));
+  return Number(r?.flag) === 1;
 }

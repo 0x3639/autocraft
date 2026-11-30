@@ -260,11 +260,17 @@ export type TaskBundle = {
   timeoutSeconds: number;
   /**
    * The progress limits of helpers from 1.6.0, set together: the run's hard cap from its spawn (in place of `timeoutSeconds`,
-   * and cut to the login room as it is), and how long it may show no progress (no output line from the harness and no tool
-   * call open; a tool call bounds itself by its own timeout) before the helper stops it. The call's `timeout_ms` is the cap.
+   * and cut to the login room as it is), and how long it may show no progress (no output line from the harness, and no tool
+   * call open within its own limit plus 5 minutes) before the helper stops it. The call's `timeout_ms` is the cap.
    */
   capSeconds?: number;
   idleSeconds?: number;
+  /**
+   * Stored with the call only, never sent (bundleOf leaves it out): the call is a turn of an item session
+   * (src/task/session.ts), whose run goes on in the same tree when the helper cuts the turn at its turn limit or its login's
+   * room, so the server ends the call with a `stop` instead of failing it or returning it to the queue.
+   */
+  itemSession?: true;
   maxTurns: number | null;
   /** The task budget of a call retried after it used every turn (src/remote/turn-limit.ts), in place of its prompt's; the `claude` hints carry it as they would the prompt's. */
   taskBudget?: number;
@@ -334,7 +340,7 @@ export type Submit =
   | { ok: false; /** What went wrong, with the harness's own refusal or error text. */ error: string; /** The tokens the run used before it stopped. */ usage?: Usage; durationMs: number; transcript?: string; /** The model's safety filter declined the request: the server runs the call once more on another Task Runner or a lower tier, without using an attempt. */ refused?: boolean;
       /** Why the harness's last model turn stopped, as it reports it (Claude: the result's `stop_reason`, such as refusal or max_tokens); helpers from 1.4.3. */ stopReason?: string; /** The harness's kind of result (Claude: the result's `subtype`, such as error_max_turns or error_during_execution); helpers from 1.4.3. */ subtype?: string;
       /** The helper stopped the run at its hard cap (`cap`) or for no progress (`idle`), for a bundle with `idleSeconds`; helpers from 1.6.0. */ limit?: "idle" | "cap";
-      /** With `limit`: the model's last text before the stop, at most LAST_TEXT_CAP characters. */ lastText?: string };
+      /** With `limit`, or a failure of a bundle with `idleSeconds` (helpers from 1.6.0): the model's last text before the end, at most LAST_TEXT_CAP characters. */ lastText?: string };
 
 /** The most of the model's last text a limit stop carries (Submit.lastText). */
 export const LAST_TEXT_CAP = 4000;

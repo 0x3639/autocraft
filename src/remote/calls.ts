@@ -25,6 +25,7 @@ import { familyOf, isEffort, isTier, meetsEffort, modelsOf, REMOTE_MODELS_KEY, T
 import { expectTranscript, storeCallTranscript, takeTranscript, transcriptAwaited, transcriptsOn } from "../transcripts/index.ts";
 import { addLiveEvents, pruneLiveEvents } from "../transcripts/live.ts";
 import { ACCEPTED_PROTOCOLS, CLAIM_ID_TTL_S, LAST_TEXT_CAP, ROUTES, TRANSCRIPT_MAX, TRANSCRIPT_WAIT_S, type Claim, type ClaimReply, type Effort, type HarnessId, type Heartbeat, type Release, type Reserve, type Submit, type SubmitReply, type TaskBundle, type Tier } from "./protocol.ts";
+import type { TurnStopLimit } from "../task/contract.ts";
 import { claimReposOf } from "./my-repos.ts";
 import { skipsIn, taskOfStep } from "./my-tasks.ts";
 import { itemsFit, type ItemFilter } from "./task-items.ts";
@@ -674,7 +675,7 @@ export async function bundleOf(db: Db, secret: string | undefined): Promise<Task
   const l = secret ? await runners.loadLeaseBundle(db, secret, Date.now()) : null;
   // A claim always records its harness.
   if (!l || l.harness === null) return null;
-  const b = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
+  const { itemSession: _stored, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
   const room = l.lease.leaseTimeoutMs === null ? null : Math.floor(l.lease.leaseTimeoutMs / 1000);
   // The cut applies to the limit each helper runs to: the fixed one, and the cap of the progress limits.
   const cut = room === null ? {} : { timeoutSeconds: Math.min(b.timeoutSeconds, room), ...(b.capSeconds !== undefined && { capSeconds: Math.min(b.capSeconds, room) }) };
@@ -802,18 +803,24 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
     }
     return { accepted: true };
   }
-  // A lease cut to its login's room that ran out: the call goes back to the queue without using an attempt or a cool-off strike,
-  // and runs with its own time limit after the login's refresh.
+  const lastText = typeof s.lastText === "string" ? scrub(unrooted(s.lastText, l.root)).slice(-LAST_TEXT_CAP) : "";
+  /** Ends the call with `stop` for its caller to go on from (src/task/session.ts): no retry of its own, no cool-off strike. */
+  const stopped = async (limit: TurnStopLimit): Promise<SubmitReply> => {
+    if (await runners.stopLease(db, l, { error, stop: JSON.stringify({ limit, ...(lastText && { lastText }) } satisfies CallStop), usage, duration, output }, nowMs)) await keep("failed");
+    return { accepted: true };
+  };
+  // A lease cut to its login's room that ran out: an item session's turn ends with a `login` stop, and the session goes on in the
+  // same tree; any other call goes back to the queue without using an attempt or a cool-off strike, and runs with its own time
+  // limit after the login's refresh.
   if (l.leaseTimeoutMs !== null && l.startedAt !== null && nowMs - l.startedAt >= l.leaseTimeoutMs - CUT_END_MARGIN_MS) {
+    if (await runners.loadItemSession(db, l.id)) return await stopped("login");
     if (await runners.returnLease(db, l, `returned to the queue: the run reached the ${Math.round(l.leaseTimeoutMs / 60_000)} min its Task Runner's harness login had before its refresh`, { usage, output }, nowMs)) await keep("failed");
     return { accepted: true };
   }
   // A run stopped at its progress limits ends the call: the item session goes on from its workspace (src/task/session.ts).
-  if (s.limit === "idle" || s.limit === "cap") {
-    const lastText = typeof s.lastText === "string" ? scrub(unrooted(s.lastText, l.root)).slice(-LAST_TEXT_CAP) : "";
-    if (await runners.stopLease(db, l, { error, stop: JSON.stringify({ limit: s.limit, ...(lastText && { lastText }) } satisfies CallStop), usage, duration, output }, nowMs)) await keep("failed");
-    return { accepted: true };
-  }
+  if (s.limit === "idle" || s.limit === "cap") return await stopped(s.limit);
+  // An item session's turn that used every turn ends with a `turns` stop: the session goes on in the same tree.
+  if (s.subtype === TURN_LIMIT_SUBTYPE && await runners.loadItemSession(db, l.id)) return await stopped("turns");
   // The last attempt's tokens stay with the failed call.
   // A run that used every turn goes back with more of them (src/remote/turn-limit.ts).
   const turnLimit = s.subtype === TURN_LIMIT_SUBTYPE ? { promptBudget: taskBudgetOf(l.promptId, true) } : undefined;
@@ -888,13 +895,13 @@ export async function releaseCall(db: Db, secret: string | undefined, raw: unkno
 
 // ---- the caller's side -------------------------------------------------------------
 
-/** What remote_calls.stop holds: the limit a helper stopped the run at, and the model's last text. */
-export type CallStop = { limit: "idle" | "cap"; lastText?: string };
+/** What remote_calls.stop holds: why the call ended before its reply (a progress limit, or a turn or login cut of an item session's turn), and the model's last text. */
+export type CallStop = { limit: TurnStopLimit; lastText?: string };
 
 export type Outcome =
   /** `byModel`: tokens per model id as the helper reported them (subagents included), when it did. `costUsd`: the harness's cost of the whole call, when it reported one. */
   | { state: "done"; text: string; usage: Usage; byModel: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }> | null; costUsd: number | null; turns: number | null; sessionId: string | null; runId: number | null }
-  /** `stop`: the helper stopped the run at a progress limit (Submit.limit), with the model's last text. */
+  /** `stop`: the run ended at a progress limit (Submit.limit) or, for an item session's turn, at a turn or login cut, with the model's last text. */
   | { state: "failed"; error: string; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } | null; runId: number | null; stop?: CallStop }
   /** A follow-up turn that the session's helper did not take in time (STICKY_MS, STICKY_CAP_MS); it was withdrawn. */
   | { state: "unclaimed" };

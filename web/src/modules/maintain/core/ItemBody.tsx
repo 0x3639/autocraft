@@ -43,7 +43,7 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   const entries = entriesOf(log.pages);
   const runs = entries.some((e) => e.kind === "task" && e.runs.some((r) => r.endedAt === null));
   useEffect(() => setRunning(runs), [runs]);
-  const cost = log.pages?.[0]?.cost ?? 0;
+  const cost = log.pages?.[0]?.cost ?? 0, costUnreported = log.pages?.[0]?.costUnreported;
   const [draft, setDraft] = useState("");
   const items = useMemo(() => [d.item], [d.item.repo, d.item.number]); // eslint-disable-line react-hooks/exhaustive-deps
   const req = useRequest({ items, head: d.head, ...(d.question ? { questionId: d.question.id } : {}) });
@@ -81,7 +81,7 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
       composer={d.canAct && d.talk ? <Composer repo={repo} draft={draft} onDraft={setDraft} question={d.question} talk={d.talk} onSend={send} /> : null} />
   );
   const github = <div className="h-full overflow-y-auto"><div className="px-4 py-3"><GithubTab repo={repo} number={number} /></div></div>;
-  const events = <ItemEvents entries={entries} cost={cost} focus={focus} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore} />;
+  const events = <ItemEvents entries={entries} cost={cost} costUnreported={costUnreported} focus={focus} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore} />;
 
   return (
     <SideDock id="item-dock" login={me} main={chat} mainLabel={t("Chat")} narrow={narrow}

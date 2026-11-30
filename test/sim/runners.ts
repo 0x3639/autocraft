@@ -201,7 +201,7 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
       let end: SessionReport | InfraLayer | undefined;
       if (first !== undefined && typeof first === "object" && "minutes" in first) {
         const stop = await sessionWork(first, workspace.id);
-        if (stop) return { callId: `sim-call-${state.seq++}`, report: null, cost: 0.01, stopped: stop };
+        if (stop) return { callId: `sim-call-${state.seq++}`, report: null, cost: null, stopped: stop };
         queue!.shift();
         end = defaultReport(kind, readOnly);
       } else end = queue?.shift() as SessionReport | InfraLayer | undefined;
