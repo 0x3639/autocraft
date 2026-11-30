@@ -25,8 +25,9 @@ export const headOf = (card: ItemCardFacts | undefined, quiet: boolean): string 
 export const veiled = (r: Reader, i: ItemKey): boolean => r.quiet.has(refOf(i));
 
 export const veilFacts = (f: ItemFacts): ItemFacts => ({ ...f, title: "", url: null });
-/** A quiet row also shows no labels and no linked item. */
-export const veilRowFacts = <T extends { labels: string[]; linked: number | null }>(f: T): T => ({ ...f, labels: [], linked: null });
+/** A quiet row also shows no labels, linked item, size, CI state or duplicate mark. */
+export const veilRowFacts = <T extends { labels: string[]; linked: number | null; size: string | null; ci: string | null; duplicate: boolean }>(f: T): T =>
+  ({ ...f, labels: [], linked: null, size: null, ci: null, duplicate: false });
 export const veilState = <T extends StateFields>(s: T): T => ({ ...s, line: s.label });
 
 /** The state fields as the reader may read them: the label only for a quiet pull request, and for a line that names a repo hidden from the reader. */

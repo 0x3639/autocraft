@@ -60,7 +60,7 @@ export function ItemsV2View({ user }: ViewProps) {
       <PanelGroup direction="horizontal" autoSaveId="items:split" storage={storage} className="h-full">
         <Panel id="list" order={0} defaultSize={open ? 34 : 100} minSize={open ? 22 : 100} maxSize={open ? 60 : 100}>
           <div ref={listRef} className={cn("h-full", !open && "mx-auto max-w-4xl border-x border-line")}>
-            <ItemsList open={open} compact={listWidth > 0 && listWidth < NARROW_LIST} hrefOf={hrefOf} onMove={(k) => nav(splitHref(k), { replace: true })} onFull={full} />
+            <ItemsList open={open} compact={listWidth > 0 && listWidth < NARROW_LIST} hrefOf={hrefOf} onMove={(k) => nav(splitHref(k), { replace: true })} onFull={full} onClose={close} />
           </div>
         </Panel>
         {open && (

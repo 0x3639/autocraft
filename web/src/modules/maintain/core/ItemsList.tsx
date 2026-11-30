@@ -109,9 +109,11 @@ export type ItemsListProps = {
   onMove?: (k: ItemKey) => void;
   /** `o` in the list: the open item's full page. */
   onFull?: () => void;
+  /** Escape in the list: close the open item. */
+  onClose?: () => void;
 };
 
-export function ItemsList({ open, compact, hrefOf, onMove, onFull }: ItemsListProps) {
+export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: ItemsListProps) {
   const [params, setParams] = useSearchParams();
   const user = useUser();
   const staff = user.role !== "viewer";
@@ -168,6 +170,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull }: ItemsListPr
     const el = e.target as HTMLElement;
     if (e.metaKey || e.ctrlKey || e.altKey || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || (el.tagName === "INPUT" && (el as HTMLInputElement).type !== "checkbox")) return;
     if (e.key === "o" && open && onFull) { e.preventDefault(); onFull(); return; }
+    if (e.key === "Escape" && open && onClose) { e.preventDefault(); onClose(); return; }
     const links = [...(list.current?.querySelectorAll<HTMLAnchorElement>("a[data-item]") ?? [])];
     const at = links.indexOf(document.activeElement as HTMLAnchorElement);
     if (e.key === "x" && at >= 0 && staff) { e.preventDefault(); toggle(links[at]!.dataset.item!); return; }

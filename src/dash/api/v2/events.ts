@@ -67,7 +67,15 @@ function readCursor(text: string | null): Cursor | null {
   if (i <= 0 || text.length > 300) throw new HttpError(400, "before is not a cursor of this list");
   return { at: text.slice(0, i), id: text.slice(i + 1) };
 }
-const earlier = (a: Cursor, b: Cursor): boolean => a.at < b.at || (a.at === b.at && a.id < b.id);
+/** Entries at the same time: by source (the id's first letter), then by the source's id, as a number when it is one. */
+function idBefore(a: string, b: string): boolean {
+  if (a[0] !== b[0]) return a < b;
+  const x = a.slice(1), y = b.slice(1);
+  const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+  if (nx && ny) return x.length !== y.length ? x.length < y.length : x < y;
+  return x < y;
+}
+const earlier = (a: Cursor, b: Cursor): boolean => a.at < b.at || (a.at === b.at && idBefore(a.id, b.id));
 
 export async function get(db: Db, req: Req): Promise<ItemEventsResponse> {
   const number = Number(req.params.n);
