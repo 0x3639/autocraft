@@ -99,6 +99,9 @@ export const PS_RTT_MS = 20;
 
 type Sample = { ms: number; at: string; trips: number };
 
+/** The largest of `xs` (0 for none), without spreading them as arguments: a day has more samples than a call takes. */
+const maxOf = (xs: readonly number[]): number => xs.reduce((m, x) => (x > m ? x : m), 0);
+
 const timing = (xs: Sample[]): Timing => {
   if (!xs.length) return { n: 0, totalMs: 0, maxMs: 0, p50: 0, p95: 0, p99: 0, maxAt: null, tripsP50: 0, tripsMax: 0, remoteP99: 0, remoteMax: 0 };
   const sorted = [...xs].sort((a, b) => a.ms - b.ms);
@@ -108,7 +111,7 @@ const timing = (xs: Sample[]): Timing => {
   const remote = xs.map((x) => x.ms + x.trips * PS_RTT_MS);
   return {
     n: xs.length, totalMs: round(xs.reduce((s, x) => s + x.ms, 0)), maxMs: round(max.ms), p50: q(0.5), p95: q(0.95), p99: q(0.99), maxAt: max.at,
-    tripsP50: pct(trips, 0.5), tripsMax: Math.max(...trips), remoteP99: pct(remote, 0.99), remoteMax: round(Math.max(...remote)),
+    tripsP50: pct(trips, 0.5), tripsMax: maxOf(trips), remoteP99: pct(remote, 0.99), remoteMax: round(maxOf(remote)),
   };
 };
 const round = (x: number) => Math.round(x * 10) / 10;
@@ -343,7 +346,7 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
   }
   const wallMs = performance.now() - wall0;
 
-  const r = await report(w.state, { maxStepMs: Math.max(0, ...steps.item.map((x) => x.ms)) });
+  const r = await report(w.state, { maxStepMs: maxOf(steps.item.map((x) => x.ms)) });
 
   // ---- merge latency of ready, fresh PRs merged directly
   const mergeWrites = r.writes.filter((x) => x.kind === "merge" && x.item);
@@ -387,11 +390,11 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
       slowest: [...all].sort((a, b) => b.maxMs - a.maxMs).slice(0, 12),
       heaviest: [...all].sort((a, b) => b.totalMs - a.totalMs).slice(0, 12),
     },
-    directMerge: { n: mins.length, p50Min: pct(mins, 0.5), p95Min: pct(mins, 0.95), maxMin: round(Math.max(0, ...mins)), over10: directMin.filter((x) => x.min > 10).map((x) => ({ item: x.item, min: round(x.min) })) },
+    directMerge: { n: mins.length, p50Min: pct(mins, 0.5), p95Min: pct(mins, 0.95), maxMin: round(maxOf(mins)), over10: directMin.filter((x) => x.min > 10).map((x) => ({ item: x.item, min: round(x.min) })) },
     batchMerges,
-    commandToMerge: { n: cmd.length, p50Min: pct(cmd, 0.5), p95Min: pct(cmd, 0.95), maxMin: round(Math.max(0, ...cmd)) },
+    commandToMerge: { n: cmd.length, p50Min: pct(cmd, 0.5), p95Min: pct(cmd, 0.95), maxMin: round(maxOf(cmd)) },
     writeLock: {
-      n: holds.length, p50Ms: pct(holds, 0.5), p99Ms: pct(holds, 0.99), maxMs: round(Math.max(0, ...holds)),
+      n: holds.length, p50Ms: pct(holds, 0.5), p99Ms: pct(holds, 0.99), maxMs: round(maxOf(holds)),
       busiestMinute: [...lockByMinute.entries()].reduce((a, [minute, v]) => (v.heldMs > a.heldMs ? { minute, n: v.n, heldMs: round(v.heldMs) } : a), { minute: 0, n: 0, heldMs: 0 }),
     },
     hourly,
