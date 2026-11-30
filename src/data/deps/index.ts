@@ -183,7 +183,9 @@ export async function prsWithCommit(db: Db, repo: string, sha: string): Promise<
   const others = held.map((r) => Number(r.number)).filter((n) => !heads.some((h) => Number(h.number) === n));
   const latest = others.length ? await q.all(q.k.selectFrom("pr_commits").select((eb) => ["number", eb.fn.max("seen_at").as("m")])
     .where("repo", "=", repo).where(kx.inList(db, "number", others, "bigint")).groupBy("number"), { label: "deps.prsWithCommit" }) : [];
-  const current = new Set(held.filter((r) => (r.seen_at ?? null) === (latest.find((l) => Number(l.number) === Number(r.number))?.m ?? null)).map((r) => Number(r.number)));
+  // A row with no seen_at predates per-read marks: whether the PR still holds it is unknown (a force-push or a retarget to
+  // another base may have dropped it), so only rows of the PR's latest read count.
+  const current = new Set(held.filter((r) => r.seen_at != null && r.seen_at === latest.find((l) => Number(l.number) === Number(r.number))?.m).map((r) => Number(r.number)));
   const states = current.size ? await q.all(q.k.selectFrom("items").select(["number", "state"]).where("repo", "=", repo).where("kind", "=", "pr")
     .where(kx.inList(db, "number", [...current], "bigint")), { label: "deps.prsWithCommit" }) : [];
   const all: PinnedPr[] = [

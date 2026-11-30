@@ -96,9 +96,10 @@ test("a PR that pins a commit or branch of an open upstream PR, or says it depen
       ('app', 6, 'pr', 'OPEN', '${"d".repeat(40)}', 'other', 'acme/app', 'Needs acme/lib#13 and lib#14 first.'),
       ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', ''),
       ('lib', 13, 'pr', 'OPEN', '${"e".repeat(40)}', 'fix', 'acme/lib', ''),
+      ('lib', 19, 'pr', 'OPEN', '${"8".repeat(40)}', 'retargeted', 'acme/lib', ''),
       ('lib', 20, 'pr', 'OPEN', '${"f".repeat(40)}', 'later', 'acme/lib', '');
     INSERT INTO pr_commits (repo, number, oid, committed_at, seen_at) VALUES ('lib', 20, '${OLD}', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z'),
-      ('lib', 13, '${OLD}', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z'), ('lib', 13, '${"7".repeat(40)}', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z');
+      ('lib', 19, '${OLD}', '2026-11-27T00:00:00Z', NULL), ('lib', 13, '${OLD}', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z'), ('lib', 13, '${"7".repeat(40)}', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z');
     INSERT INTO merge_batches (repo, branch, base_sha, commit_sha, state, pr_number, created_at, updated_at) VALUES ('lib', 'integration-lib-1', 'x', 'y', 'open', 21, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z');
     INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('lib', 21, 'pr', 'OPEN', '${OLD}', 'integration-lib-1', 'acme/lib', '');`);
   const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
@@ -125,7 +126,7 @@ test("a PR that pins a commit or branch of an open upstream PR, or says it depen
   await refreshItemLinks(db, { repo: "app", number: 5 }, { files: files(`[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }\n`, false), now });
   const after = await loadLinks(db, [{ repo: "app", number: 5 }, { repo: "lib", number: 20 }, { repo: "lib", number: 12 }]);
   assert.deepEqual(after.from.get("app#5")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}:${l.pin}`), [`lib#20:manifest:${OLD}`],
-    "the PR that holds the commit at its latest read, not one whose force-push left it behind, nor a merge-batch PR");
+    "the PR that holds the commit at its latest read, not one whose force-push left it behind, one whose rows were never re-read, nor a merge-batch PR");
   assert.equal(after.to.get("lib#20")?.length, 1, "the upstream PR sees what waits on it");
   assert.equal(after.to.get("lib#12"), undefined, "a link the new head no longer has is gone");
 
