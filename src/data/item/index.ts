@@ -414,6 +414,13 @@ export async function openQuestionsOf(db: Db, items: readonly ItemKey[]): Promis
   return out;
 }
 
+/** The items with an open question of `kind`, by repo and number (the partial index questions_open). */
+export async function itemsWithOpenQuestion(db: Db, kind: Question["kind"]): Promise<ItemKey[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(["repo", "number"]).where("state", "=", "open").where("kind", "=", kind).orderBy("repo").orderBy("number"));
+  return rows.map((r) => ({ repo: r.repo, number: Number(r.number) }));
+}
+
 export async function loadQuestion(db: Db, id: number): Promise<Question | null> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("questions").select(QUESTION_COLS).where("id", "=", id));

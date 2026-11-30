@@ -359,9 +359,11 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
 /**
  * The retry counts of one task kind at one head since `ItemRow.triesSince` (design 3.5); a `do` task counts on its own
  * (`triesKey`). `lastTaskId`: the newest counted task of the key. `forkWorkflows`: a counted task of the key found the head on a
- * fork that cannot take the default branch, which brings in CI workflow changes (`TaskResult.forkWorkflows`).
+ * fork that cannot take the default branch, which brings in CI workflow changes (`TaskResult.forkWorkflows`). `own`: how many of
+ * the `work` tries failed for AutoCraft's own fault (`FailedEnd.own`) under the code running now; such tries from before the
+ * last release by new code are not in `work`.
  */
-export type Tries = { head: string | null; since: string | null; work: number; infra: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean; lastTaskId?: number; forkWorkflows?: boolean };
+export type Tries = { head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean; lastTaskId?: number; forkWorkflows?: boolean };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
 export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
 /** The tries key of a task; null for a do spec not yet inserted (it has no tries). */

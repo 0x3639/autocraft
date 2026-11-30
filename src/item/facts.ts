@@ -44,6 +44,7 @@ import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { layerHealthy } from "../effects/infra.ts";
+import { loadCoreHealth } from "../runner/core-health.ts";
 import { loadRouteView, ownRunner, runnerRoute } from "../runner/core-route.ts";
 import { knownOwner, ownerOf } from "../owners.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
@@ -1050,11 +1051,13 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const headOfItem = (k: ItemKey): string | null => (rowOf(k).kind === "pr" ? prs.get(keyOf(k))?.item.head_oid ?? null : null);
   // The surge breaker pauses automatic work on outside authors' items only: who is outside is read only while it is tripped.
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
+  // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
+  const releasedAt = (await loadCoreHealth(db)).releasedAt ?? null;
   const [commentStats, batchRows, mainFails, tries, outside, pool] = await db.together(() => Promise.all([
     Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...redHeads].map(async ([key, sha]) => [key, await loadMainFailures(db, key.slice(0, key.lastIndexOf("#")), sha)] as const)).then((xs) => new Map(xs)),
-    Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince)] as const)).then((xs) => new Map(xs)),
+    Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince, releasedAt)] as const)).then((xs) => new Map(xs)),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     workspacePool(db, envs),
   ]));

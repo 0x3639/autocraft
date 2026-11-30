@@ -12,7 +12,8 @@ import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
-import { endRun, insertRun, insertTask, loadRun, moveTask, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, loadRun, moveTask, runsOf, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { testDb } from "./test-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -194,7 +195,7 @@ test("a re-check key re-runs exactly the items waiting on it", async () => {
  * Facts read from the real item, task and question tables; GitHub, CI and resources are fixed: an open PR at h1 with green,
  * fresh CI, and a runner opted in for the repo when `optedIn`. The real next(), retry rule and questions run on them.
  */
-function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun> }): Partial<ReduceDeps> {
+function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun>; conflicting?: boolean }): Partial<ReduceDeps> {
   const route = { first: null, ready: o.optedIn, ...(o.optedIn ? {} : { why: "not-opted-in" as const }) };
   return {
     itemKindOf: async () => "pr",
@@ -210,14 +211,14 @@ function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun> }): Partial<
       return {
         kind: "pr", item, row, now, question: await openQuestion(db, item),
         live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })) },
-        tries: await triesAt(db, item, head, row.triesSince),
+        tries: await triesAt(db, item, head, row.triesSince, (await loadCoreHealth(db)).releasedAt ?? null),
         runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
         github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
-        merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, behind: null, mergeable: o.conflicting ? "conflicting" : "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
       } satisfies Facts;
     },
   };
@@ -327,6 +328,53 @@ test("a weight keeps the tries window, and a task queued before a reset still re
     const q = await openQuestion(db, key(1));
     assert.equal(q?.kind, "failed-twice");
     assert.equal((await recheckItem(db, key(1), at(5), "sweep", { deps })).after, "asking", "the question's cause still holds after the task ended");
+  } finally {
+    await db.close();
+  }
+});
+
+test("tries failed for AutoCraft's own fault ask failed-twice until new code is deployed, which tries again; the work's failures keep asking", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const deps = { ...realDeps({ optedIn: true, runs: new Map(), conflicting: true }), loadRun };
+    // Approved for merge at h1 with a final review covering it, while the branch conflicts with the default branch.
+    const approve = async (n: number) => {
+      await reduceItem(db, { item: key(n), at: T0, key: `comment:m${n}`, kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
+      const review = await insertTask(db, { item: key(n), kind: "review", scope: "final", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+      for (const t of await tasksOf(db, key(n))) if (t.id !== review.id) await moveTask(db, t.id, ["queued", "running"], { state: "cancelled", at: at(0) });
+      await moveTask(db, review.id, ["queued"], { state: "done", at: at(0), outcome: "replied", result: { summary: "fine" } });
+      return await recheckItem(db, key(n), at(0), "recheck", { deps });
+    };
+    // Ends the item's live task's run (claiming it first when queued) as a failed try.
+    const fail = async (n: number, min: number, own: boolean) => {
+      const task = (await tasksOf(db, key(n))).find((t) => t.state === "queued" || t.state === "running")!;
+      if (task.state === "queued") {
+        await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
+        await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
+      }
+      const run = (await runsOf(db, task.id)).at(-1)!;
+      await endRun(db, run.id, { end: "outcome", outcome: "failed", why: "the gate refused the merge", ...(own && { own: true as const }) }, { at: at(min) });
+      return await reduceItem(db, { item: key(n), at: at(min), kind: "run-ended", taskId: task.id, runId: run.id }, deps);
+    };
+    for (const [n, own] of [[1, true], [2, false]] as const) {
+      assert.equal((await approve(n)).after, "working", "the harness merges the default branch");
+      assert.notEqual((await fail(n, 1, own)).after, "asking", "a failed update goes on to the conflict fix");
+      assert.notEqual((await fail(n, 2, own)).after, "asking", "the first failure tries again");
+      assert.equal((await fail(n, 3, own)).after, "asking");
+      assert.equal((await openQuestion(db, key(n)))?.kind, "failed-twice");
+    }
+    assert.match((await openQuestion(db, key(1)))!.text, /AutoCraft's own/);
+    assert.doesNotMatch((await openQuestion(db, key(2)))!.text, /AutoCraft's own/);
+    assert.equal((await recheckItem(db, key(1), at(4), "sweep", { deps })).after, "asking", "the same code does not try again");
+
+    // New code releases the own faults: the item whose tries failed for AutoCraft's own fault tries again, the other still asks.
+    assert.ok(await releaseFaults(db, "v2", at(5)));
+    await reduce(db, { kind: "health-changed", layer: "harness", healthy: true, at: at(5), keys: [{ kind: "infra", ref: "harness" }] }, { deps });
+    assert.notEqual((await loadItemRow(db, key(1)))?.state, "asking");
+    assert.equal(await openQuestion(db, key(1)), null, "the question is withdrawn");
+    assert.ok((await tasksOf(db, key(1))).some((t) => t.state === "queued" || t.state === "running"), "the step runs again");
+    assert.equal((await loadItemRow(db, key(2)))?.state, "asking");
+    assert.equal((await openQuestion(db, key(2)))?.kind, "failed-twice");
   } finally {
     await db.close();
   }

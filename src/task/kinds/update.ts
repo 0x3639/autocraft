@@ -124,10 +124,12 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   await (deps.recordGate ?? addGateRecord)(db, run.id, { at: now(), turn: 0, result: g });
   if (g.pass) return { end: "outcome", outcome: "pushed", result: { summary: `${title}.` }, pushedHead: g.head };
   if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
-  return failed(`the gate refused the merge at ${g.step}: ${g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ")}`);
+  return ownFailed(`the gate refused the merge at ${g.step}: ${g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ")}`);
 }
 
 const failed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", why, result: { summary: why } });
+/** A failed try of AutoCraft's own step, which no model made: new code may pass it (FailedEnd.own). */
+const ownFailed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", why, result: { summary: why }, own: true });
 
 /**
  * The end of a session's report for a kind whose result is only its summary, reply, follow-ups or question. The report is the
@@ -143,11 +145,11 @@ export function reportEnd(r: SessionReport, repo: string): RunEnd {
   return { end: "outcome", outcome: "needs-decision", result: { ...result, question } };
 }
 
-/** A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try. */
+/** A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try as AutoCraft's own. */
 export function harnessError(e: unknown): RunEnd {
   const layer = infraLayerOf(e);
   if (layer) return { end: "infra", layer, error: (e as Error).message };
-  return failed(`the harness failed: ${(e as Error).message}`);
+  return ownFailed(`the harness failed: ${(e as Error).message}`);
 }
 
 export const updateKind: KindModule = {

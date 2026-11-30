@@ -646,7 +646,8 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
   const key = triesKey({ kind });
   const t = key ? f.tries[key] : undefined;
   if (t && workTries(t) >= WORK_TRIES_MAX) {
-    return { type: "ask", ask: failedTwiceAsk({ kind, scope, instruction: null, trigger, headAtStart: head }, t.lastTaskId ?? 0), why: `${why}; two tries failed at this head` };
+    const own = (t.own ?? 0) >= workTries(t);
+    return { type: "ask", ask: failedTwiceAsk({ kind, scope, instruction: null, trigger, headAtStart: head }, t.lastTaskId ?? 0, undefined, own), why: `${why}; two tries failed at this head` };
   }
   return startSpec(f, { item: f.item, kind, scope, pushes: pushesOf(kind, scope), instruction: null, trigger, requestedBy: null, headAtStart: head }, why);
 }
@@ -657,9 +658,10 @@ const KIND_WORDS: Record<TaskKind, string> = {
 
 /**
  * The failed-twice question (design 3.5), asked by next() before a third try and by the reducer when a task's second try
- * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again.
+ * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again. `own`: every try
+ * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
-export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string): Ask {
+export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false): Ask {
   const again: Command[] = task.kind === "do" && task.instruction ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }] : [];
   const what = `${KIND_WORDS[task.kind]}${task.kind === "review" && task.scope ? ` (${task.scope})` : ""}`;
   const checks = task.trigger.failingChecks;
@@ -667,7 +669,8 @@ export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction"
   const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
   const at = task.headAtStart ? short(task.headAtStart) : "the head";
   const fromDefault = task.kind === "ci-fix" ? task.trigger.fromDefault : undefined;
-  const whose = fromDefault ? ` The failures are the default branch's: they also failed there at ${short(fromDefault)}.` : "";
+  const whose = (fromDefault ? ` The failures are the default branch's: they also failed there at ${short(fromDefault)}.` : "")
+    + (own ? " Both failures were AutoCraft's own, not the work's: a new AutoCraft version tries again by itself." : "");
   return {
     kind: "failed-twice",
     text: batch
