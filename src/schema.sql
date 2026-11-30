@@ -3639,6 +3639,39 @@ CREATE TABLE IF NOT EXISTS item_notes (
 CREATE INDEX IF NOT EXISTS item_notes_to ON item_notes(to_login, read_at);
 CREATE INDEX IF NOT EXISTS item_notes_item ON item_notes(repo, number);
 
+-- Where a PR's branch refused the default branch's merge from AutoCraft at a head (design 2.7 check 13), one row per head:
+-- why fork-workflows (the merge brings CI workflow changes to a branch on the author's fork, which GitHub lets no app push) |
+-- push-denied (GitHub refuses AutoCraft's pushes to a fork's branch for good, or the fork allows no edits by maintainers);
+-- detail says what was refused; task_id: the task that found it. The item facts read it as the PR's landing (src/data/landing).
+CREATE TABLE IF NOT EXISTS landing_refusals (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  why TEXT NOT NULL CHECK (why IN ('fork-workflows', 'push-denied')),
+  detail TEXT NOT NULL,
+  task_id INTEGER,
+  at TEXT NOT NULL,
+  PRIMARY KEY (repo, number, head)
+) WITHOUT ROWID;
+
+-- The conflict resolutions AutoCraft made on its own side for a merge batch (design 4.2): for PR (repo, number) at head, the
+-- merge of the default branch at base. commit_sha: the resolved merge commit (parents head and base), on AutoCraft's branch
+-- `branch` of `remote` (owner/name) and kept in AutoCraft's clone; null when the default branch merged cleanly, so the batch
+-- merges the head as it is. task_id: the conflict task that made it. The newest row at a head is the one a batch takes.
+CREATE TABLE IF NOT EXISTS resolutions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  base TEXT NOT NULL,
+  commit_sha TEXT,
+  remote TEXT,
+  branch TEXT,
+  task_id INTEGER,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resolutions_item ON resolutions(repo, number, head);
+
 -- The outbox (design 3.6): writes that are not pushes, sent through src/github/write.ts by the effects worker.
 -- state: pending | done | failed. by_login: the person it runs as; NULL for the app.
 CREATE TABLE IF NOT EXISTS effects (

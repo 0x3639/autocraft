@@ -9,7 +9,7 @@
 // a recent empty claim), offers the models the task needs and whose harness login is not about to refresh; and only while
 // its free slots, less every lease it holds and the tasks bound to it that have no lease yet, leave room.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
+import { AUTO_RULE, personOf, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
@@ -28,7 +28,7 @@ const lower = (s: string) => s.toLowerCase();
 const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
 
 /** The person whose runner a task of the row goes to first: the approver, else the starter; never the automatic rule. */
-const firstLogin = (row: ItemRow): string | null => [row.approved?.login, row.started?.login].find(person) ?? null;
+const firstLogin = (row: ItemRow): string | null => personOf(row);
 
 /**
  * What the routing reads: the runners, the accepted model families, and the core tasks each login holds that have no lease yet,

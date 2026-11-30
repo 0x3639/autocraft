@@ -15,7 +15,8 @@ import { loadMirrorSources, saveMirrorSources, type MirrorSources } from "../dat
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadPinnedTargets, saveRepoDeps } from "../data/deps/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
-import { AUTO_RULE } from "../item/contract.ts";
+import { startedByPerson, type ItemRow } from "../item/contract.ts";
+import { isFork } from "../github/pushable.ts";
 import { depsBackoffMs, slugsOf } from "../deps/policy.ts";
 import { DEP_FILES, readDeps, trackedPins } from "../deps/reader.ts";
 import { envVar } from "../env.ts";
@@ -189,11 +190,11 @@ export async function derivedPulls(db: Db, served: ReadonlySet<string>): Promise
     const slug = slugs.get(t.repo)?.toLowerCase();
     return slug && served.has(slug) ? [{ ...t, slug }] : [];
   });
-  const forks = targets.filter((t) => t.headRepo !== null && t.headRepo.toLowerCase() !== t.slug);
-  const rows = forks.length ? await loadItemRows(db, forks) : new Map();
+  const forks = targets.filter((t) => isFork({ repo: t.repo, head_repo: t.headRepo }));
+  const rows = forks.length ? await loadItemRows(db, forks) : new Map<string, ItemRow>();
   const byPerson = (t: { repo: string; number: number }): boolean => {
     const r = rows.get(`${t.repo}#${t.number}`);
-    return [r?.approved?.login, r?.started?.login].some((l) => !!l && l !== AUTO_RULE);
+    return !!r && startedByPerson(r);
   };
   const perRepo = new Map<string, number[]>();
   for (const t of targets) {

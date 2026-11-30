@@ -367,7 +367,7 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
       const asked = (rdb.prepare("SELECT count(*) AS n FROM comments WHERE repo = ? AND number = ? AND body LIKE '%comes from a fork%'").get(repo, number) as { n: number }).n;
       const failed = (rdb.prepare("SELECT coalesce(max(t), 0) AS n FROM (SELECT sum(tries) AS t FROM tasks WHERE repo = ? AND number = ? AND kind = 'conflict' GROUP BY head_at_start)").get(repo, number) as { n: number }).n;
       if (asked && failed < 2) add({ check: "fork-conflict", item: itemId(it.key), detail: `its author was asked to resolve a conflict after ${failed} failed resolutions at a head` });
-      const resolved = (rdb.prepare("SELECT count(*) AS n FROM tasks WHERE repo = ? AND number = ? AND kind = 'conflict' AND result LIKE '%\"resolution\"%'").get(repo, number) as { n: number }).n;
+      const resolved = (rdb.prepare("SELECT count(*) AS n FROM resolutions WHERE repo = ? AND number = ?").get(repo, number) as { n: number }).n;
       if (resolved) seen.add(it.state === "merged" ? "fork-conflict-merged" : "fork-conflict-resolved");
     }
     // The failure classes staging found (G1, G4, G9-G12).

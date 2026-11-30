@@ -40,6 +40,7 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     tries: {}, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     ci: { head: HEAD, state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
     review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 12, recommendation: null },

@@ -23,6 +23,7 @@ const facts = (o: { row?: ItemRow; ci: CiFacts; redMain?: PrFacts["redMain"]; tr
     kind: "pr", item: r.item, row: r, now: T, question: null, live: { pushing: null, readOnly: [] }, tries: o.tries ?? {},
     runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {}, pods: o.pods ?? { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: "h", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    landing: { to: "branch", why: null, resolution: null },
     redMain: o.redMain ?? null, ci: o.ci,
     // By default the first step of a PR approved for merge without a full review: no final check covers the head yet.
     review: { headAccepted: true, fullCovered: false, finalCovered: o.finalCovered ?? false, reviewDone: false, lastReviewTaskId: null, recommendation: null },

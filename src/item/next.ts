@@ -173,24 +173,23 @@ export function nextPr(f: PrFacts): Next {
   // waits here before the merge steps, and is repinned once that PR merged.
   const linked = linkNext(f);
   if (linked) return linked;
-  // 13. A failed clean merge at this head means git cannot merge cleanly. A branch that cannot take the merge from AutoCraft at
-  // all (a fork whose merge brings in workflow changes, or one GitHub refused the push on for good) has the conflict resolved on
-  // AutoCraft's side, and a merge batch merges the head with the resolved tree (`forkResolved`); only when that fails is the
+  // 13. The PR's landing (PrFacts.landing) decides where the merge of the default branch goes. On the branch: `update`, and
+  // `conflict` once git cannot merge cleanly. On AutoCraft's side (the branch cannot take that merge from AutoCraft): the conflict
+  // is resolved there and a merge batch merges the head with the resolved tree (`ownSideConflict`); only when that fails is the
   // author asked.
-  const resolved = forkResolved(f);
+  const ownSide = f.landing.to === "own-side";
+  const resolved = resolutionHolds(f);
   if (f.merge.mergeable === "conflicting" && !resolved) {
-    if (cannotTake(f.tries.update) || cannotTake(f.tries.conflict) || f.tries.conflict?.resolution) return forkConflict(f);
+    if (ownSide) return ownSideConflict(f);
     if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
   const ci = f.ci;
-  // A fork's branch whose merge brings in workflow changes cannot take the default branch (its update pushed nothing, or its
-  // ci-fix of its own CI could only work on its head): its own CI tested a stale default branch, so a merge batch tests the PR
-  // on the current one instead (19). Its own red CI starts no CI fix; a failure in the batch does (18a). A PR whose conflict was
-  // resolved on AutoCraft's side has no CI of its own that says anything (GitHub runs none on a conflicting PR): only the
-  // batch's does.
-  const forkStale = resolved || cannotTake(f.tries.update) || f.tries["ci-fix"]?.forkWorkflows === true;
-  const own = resolved ? null : ownCi(f, forkStale);
+  // A landing on AutoCraft's side means the PR's own CI tested a default branch the branch cannot take, so a merge batch tests
+  // the PR on the current one instead (19). Its own red CI starts no CI fix; a failure in the batch does (18a). A PR whose
+  // conflict was resolved on AutoCraft's side has no CI of its own that says anything (GitHub runs none on a conflicting PR):
+  // only the batch's does.
+  const own = resolved ? null : ownCi(f, ownSide);
   if (own) return own;
   // 18a. The PR's own CI passes, but it failed alone in a batch on the default branch at this head: the batch's failures are
   // its to fix. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's yes on its failed-twice
@@ -234,11 +233,11 @@ export function nextPr(f: PrFacts): Next {
   const batch = f.merge.batch;
   const refused = f.merge.refused;
   const staleNow = !!refused?.stale;
-  if (ci.fresh === "unknown" && !batch && !staleNow && !forkStale) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
-  if (ci.fresh === false || batch || staleNow || forkStale) {
+  if (ci.fresh === "unknown" && !batch && !staleNow && !ownSide) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
+  if (ci.fresh === false || batch || staleNow || ownSide) {
     const why = batch ? `In batch ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next batch merges the head with it"
       : staleNow ? `The merge was refused (${refused!.reason}): the next batch`
-      : forkStale ? "The branch cannot take the default branch's merge from AutoCraft: the next batch" : "CI is green and stale: the next batch";
+      : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next batch" : "CI is green and stale: the next batch";
     return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
   }
   // 20. A refusal with a time (GitHub or the network failed, or the reason says nothing yet) is tried again then; any other
@@ -272,8 +271,8 @@ export function nextPr(f: PrFacts): Next {
   return { type: "merge", mode: "direct", head, hold: mergeHold(f, "direct"), why: "CI is green and fresh" };
 }
 
-/** Checks 14–18: the PR's own CI at its head. `forkStale`: a merge batch tests the PR instead (19), so its own red CI gets no fix. */
-function ownCi(f: PrFacts, forkStale: boolean): Next | null {
+/** Checks 14–18: the PR's own CI at its head. `ownSide`: a merge batch tests the PR instead (19), so its own red CI gets no fix. */
+function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   const ci = f.ci;
   const head = f.github.head;
   // 14
@@ -296,7 +295,7 @@ function ownCi(f: PrFacts, forkStale: boolean): Next | null {
   if (ci.state === "red") {
     // 16. A red-main PR's targets count as red: it exists to fix them.
     const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
-    const batchDecides = forkStale && !ci.onDefault && !targetsFail;
+    const batchDecides = ownSide && !ci.onDefault && !targetsFail;
     if (!(ci.noNewFailures === true && !targetsFail) && !batchDecides) {
       // 17
       // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one.
@@ -528,6 +527,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // was asked (permissions-granted: the app's permissions changed, so the push is tried again).
         case "cannot-push": return f.github.head === c.head && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""))
           && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // Until the head moves, or the tries were reset after it was asked.
+        case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
         // Until a push changes what the head waits on, or the item it waited on is reopened.
@@ -656,32 +657,28 @@ function authorRoute(f: PrFacts): Next | null {
   return wait({ kind: "author", ref, since: at, detail: { what: "push", asked: words } }, [effect], "The review found the PR incomplete: its author was asked");
 }
 
-/** A task of the key found the PR's branch unable to take the default branch's merge from AutoCraft. */
-const cannotTake = (t: Tries | undefined): boolean => t?.forkWorkflows === true || t?.pushDenied === true;
-
 /**
- * The conflict resolution a merge batch takes for this head, or false: the newest conflict task at the head that left the merge
- * of the default branch to a batch (resolved on AutoCraft's side, or clean then), unless a batch found that same resolution no
- * longer merging with the default branch (`MergeFacts.refused.conflict`). A head that merged cleanly then has no commit to tell
- * one from the next, so a refusal after it counts.
+ * Whether the PR's conflict resolution on AutoCraft's side (`Landing.resolution`) still holds for a merge batch: no batch found
+ * that same resolution no longer merging with the default branch (`MergeFacts.refused.conflict`). A head that merged cleanly then
+ * has no commit to tell one from the next, so a refusal after it counts.
  */
-function forkResolved(f: PrFacts): boolean {
-  const r = f.tries.conflict?.resolution;
+function resolutionHolds(f: PrFacts): boolean {
+  const r = f.landing.resolution;
   if (!r) return false;
   const judged = f.merge.refused?.conflict;
   return !(judged && judged.commit === r.commit && (r.commit !== null || f.merge.refused!.at >= r.at));
 }
 
 /**
- * Check 13 for a branch that conflicts with the default branch and cannot take its merge from AutoCraft (a fork whose merge
- * brings in CI workflow changes, which GitHub lets no app push there, or a branch GitHub refused the push on for good): a
- * conflict task resolves it on AutoCraft's side, and a merge
- * batch merges the head with the resolved tree (19), which lands the PR's own commits unchanged. Two failed tries at the head
- * ask the author (`forkConflictRoute`).
+ * Check 13 for a branch that conflicts with the default branch and whose landing is on AutoCraft's side: a conflict task resolves it
+ * there (its push target is AutoCraft's own branch), and a merge batch merges the head with the resolved tree (19), which lands the
+ * PR's own commits unchanged. Two failed tries at the head ask the author (`ownSideConflictRoute`), unless both were AutoCraft's own
+ * fault, which the failed-twice question names (new code tries again).
  */
-function forkConflict(f: PrFacts): Next {
-  if (workTries(f.tries.conflict) >= WORK_TRIES_MAX) return forkConflictRoute(f);
-  const stale = f.tries.conflict?.resolution && f.merge.refused?.conflict;
+function ownSideConflict(f: PrFacts): Next {
+  const t = f.tries.conflict;
+  if (workTries(t) >= WORK_TRIES_MAX && (t?.own ?? 0) < workTries(t)) return ownSideConflictRoute(f);
+  const stale = f.landing.resolution && f.merge.refused?.conflict;
   const why = stale ? `The conflict's resolution no longer merges with the default branch at ${short(f.merge.refused!.conflict!.main)}: it is resolved again`
     : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge batch";
   return start(f, "conflict", null, { batchResolve: true }, why);
@@ -693,9 +690,9 @@ function forkConflict(f: PrFacts): Next {
  * goes on. A bot author, an author who replied without pushing since this ask, or a branch in the repo itself (one GitHub refuses
  * AutoCraft's pushes on, such as a protected branch) makes it a question for the maintainers, who can resolve the conflict on GitHub.
  */
-function forkConflictRoute(f: PrFacts): Next {
+function ownSideConflictRoute(f: PrFacts): Next {
   const branch = f.github.defaultBranch;
-  const workflows = f.tries.update?.forkWorkflows || f.tries.conflict?.forkWorkflows;
+  const workflows = f.landing.why === "fork-workflows";
   const why = workflows ? `, which has changed CI workflow files (.github/workflows) since. GitHub lets no app push workflow changes to a fork`
     : `. GitHub refuses AutoCraft's pushes to this branch`;
   const text = `${f.github.fork ? "This pull request comes from a fork, and its branch" : "This pull request's branch"} conflicts with ${branch}${why}, and AutoCraft could not resolve the conflict on its own side.`;

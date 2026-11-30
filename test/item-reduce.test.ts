@@ -89,6 +89,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
         live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })) },
         tries: {}, runner: {}, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
         github: { state: "open", draft: false, head: "h1", base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         review: reviewFacts(row, "h1", live, ownEdges([], live)),
         merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
@@ -217,6 +218,7 @@ function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun>; conflicting
         runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
         github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
@@ -472,12 +474,12 @@ test("an approved item's full review plans the findings its recommendation fixes
   for (const [why, end] of [["failed twice", failed], ["needs a protected file", cannot], ["made no progress twice", { end: "outcome", outcome: "nothing-to-do", result: { summary: "nothing" } }]] as const) {
     const alone = fix([4], end);
     assert.equal(alone.row.parts[2]?.state, "listed", `a recommended part whose fix ${why} is listed again`);
-    assert.equal(alone.asks.length, 0, `and its fix ${why} asks nobody: the merge goes on`);
+    assert.ok(!alone.asks.length && !alone.failedTwice, `and its fix ${why} asks nobody: the merge goes on`);
   }
   const own = fix([4], { ...failed, own: true });
   assert.equal(own.row.parts[2]?.state, "planned", "AutoCraft's own failure keeps it planned for new code");
   const mixed = fix([1, 4], failed);
   assert.deepEqual(states(mixed.row), ["1:planned", "2:listed", "4:listed"]);
-  assert.equal(mixed.asks[0]?.kind, "failed-twice", "a blocker that failed twice still asks");
+  assert.equal(mixed.failedTwice?.kind, "failed-twice", "a blocker that failed twice still asks");
   assert.equal(fix([1, 4], cannot).asks.length, 0, "a blocker beside it is tried alone first before the protected file is asked about");
 });

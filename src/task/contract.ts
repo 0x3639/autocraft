@@ -66,9 +66,8 @@ export type TaskTrigger = {
   /** A preset of `do` (autorepin). */
   preset?: "autorepin";
   /**
-   * `conflict` of a PR whose branch cannot take the default branch from AutoCraft (a fork the merge would give CI workflow
-   * changes): the resolved merge stays on AutoCraft's side, and a merge batch merges the PR's head with the resolved tree.
-   * Nothing is pushed to the PR's branch. Its failed-twice end asks the author instead of the maintainers (next() 13).
+   * `conflict` of a PR whose landing is on AutoCraft's side (PrFacts.landing): its push target is AutoCraft's own branch
+   * (`pushTarget`), and a merge batch merges the PR's head with the resolved tree. Nothing is pushed to the PR's branch.
    */
   batchResolve?: true;
   /** The surface and message a `do` reply goes back to. */
@@ -151,24 +150,18 @@ export type TaskResult = {
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
   /**
-   * `update`, `conflict` (nothing-to-do): the PR's branch is on a fork, and merging the default branch into it brings in these CI
-   * workflow files, which GitHub lets no app push to a fork. Nothing was pushed: the PR merges through a batch, and a conflict
-   * is resolved for that batch on AutoCraft's side (`resolution`). `ci-fix` of the PR's own CI (no failed batch): the same merge kept the session's change to the head, so
-   * the PR's own CI tested a default branch the branch cannot take; the PR merges through a batch, whose failure is its to fix.
+   * `update`, `conflict` (nothing-to-do), `ci-fix`: this try found that the PR's branch cannot take the default branch's merge from
+   * AutoCraft, and recorded it as the head's landing refusal (src/data/landing): the PR goes on through a merge batch. That moves
+   * the item on, so the end is no try without progress.
    */
-  forkWorkflows?: string[];
+  landing?: { why: "fork-workflows" | "push-denied"; detail: string };
   /**
-   * `conflict` (nothing-to-do): the merge of the default branch at `base` that a merge batch takes for the PR's head. `commit`:
-   * the resolved merge commit (parents head and `base`), pushed to AutoCraft's own branch `branch` of `remote` (owner/name; the
-   * base repository on the app identity) and kept in AutoCraft's clone; null when the default branch merged cleanly, so the
-   * batch merges the head as it is.
+   * `conflict` whose push target is AutoCraft's own side: the merge of the default branch at `base` that a merge batch takes for the
+   * PR's head, also recorded in `resolutions`. Outcome `pushed` (no pushed head of the PR): `commit` is the resolved merge commit
+   * (parents head and `base`) on AutoCraft's branch `branch` of `remote` (owner/name) and in AutoCraft's clone. Outcome
+   * `nothing-to-do` (kept): `commit` is null, the default branch merged cleanly and the batch merges the head as it is.
    */
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
-  /**
-   * `update`, `conflict` (nothing-to-do): GitHub refused the push of the merge to the PR's branch for good (a fork that allows
-   * no edits by maintainers, a protected branch); why. The PR merges through a batch, which takes a conflict's resolution.
-   */
-  pushDenied?: string;
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
   /** Outcome `failed` on a decision that could not be read: the question as the model reported it, so the history shows what it asked. */
@@ -269,7 +262,7 @@ export type GateStep = (typeof GATE_STEPS)[number];
 
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
-  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "build-test" | "out-of-scope" | "blocking" | "push-refused" | "push-denied"
+  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "build-test" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
   | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
 
@@ -278,6 +271,16 @@ export type GateResult =
   /** `pr`: the pull request the push opened (an `implement` task's own branch). */
   | { pass: true; head: string; pr?: number; steps: { step: GateStep; ok: true }[] }
   | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string } };
+
+/**
+ * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app
+ * push): what it said, and whether it was the workflow refusal. Null for a pass or any other refusal.
+ */
+export function deniedPush(g: GateResult): { detail: string; workflows: boolean } | null {
+  if (g.pass || g.step !== "push") return null;
+  const denied = g.problems.filter((p) => p.code === "push-denied" || p.code === "push-workflows");
+  return denied.length ? { detail: denied.map((p) => p.detail).join("; "), workflows: denied.some((p) => p.code === "push-workflows") } : null;
+}
 
 /** A gate pass as kept on its run (task_runs.gate). */
 /** `commit`: the commit the pass judged (`GateInput.commit`), so a later try can find the change whose push or PR failed. */

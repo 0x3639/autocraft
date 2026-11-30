@@ -21,6 +21,7 @@ import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts"
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
 import { endsWithoutProgress, insertTask, moveTask, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { resolutionAt } from "../src/data/landing/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -101,9 +102,9 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     const own = await runUpdate(db, task("update", r.clean), run, deny);
     assert.ok(own.end === "outcome" && own.outcome === "failed" && own.cannot?.rule === "cannot-push", "a refusal in the repo itself asks a person");
     await putRepos(db, { name: "demo" });
-    await db.prepare("UPDATE items SET head_repo = 'someone/demo' WHERE number = 7").run();
+    await db.prepare("UPDATE items SET head_repo = 'someone/demo', maintainer_can_modify = 1 WHERE number = 7").run();
     const denied = await runUpdate(db, task("update", r.clean), run, deny);
-    assert.ok(denied.end === "outcome" && denied.outcome === "nothing-to-do" && denied.result.pushDenied, "a push a fork's branch refuses for good leaves the merge to a batch");
+    assert.ok(denied.end === "outcome" && denied.outcome === "nothing-to-do" && denied.result.landing?.why === "push-denied", "a push a fork's branch refuses for good leaves the merge to a batch");
     const lint = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => [{ step: "lint", code: "clippy", detail: "unused import" }] }, source: async () => r.side(r.clean) });
     assert.ok(lint.end === "outcome" && lint.outcome === "failed" && !lint.own && !lint.cannot);
   } finally {
@@ -134,16 +135,18 @@ test("on a fork's branch, an update or conflict whose merge brings in workflow c
     const checked: GateInput[] = [], pushed: GateInput[] = [];
     const deps = { gate: gateSeams(checked, pushed, git), recordGate: async () => {}, identity: async () => who };
 
-    const end = await runUpdate(db, task("update", clean), run, { ...deps, source: async () => side(clean), fork: async () => true });
+    const onFork = async () => ({ fork: true, editsOff: false, app: true });
+    const end = await runUpdate(db, task("update", clean), run, { ...deps, source: async () => side(clean), branch: onFork });
     assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do");
-    assert.deepEqual(end.result.forkWorkflows, [ci]);
+    assert.equal(end.result.landing?.why, "fork-workflows");
+    assert.match(end.result.landing?.detail ?? "", /ci\.yml/);
     assert.equal(pushed.length, 0);
-    const same = await runUpdate(db, task("update", clean), run, { ...deps, source: async () => side(clean), fork: async () => false });
+    const same = await runUpdate(db, task("update", clean), run, { ...deps, source: async () => side(clean), branch: async () => ({ fork: false, editsOff: false, app: true }) });
     assert.equal(same.end === "outcome" && same.outcome, "pushed", "a branch in the repo itself takes the merge");
 
     const session = { turn: async () => { throw new Error("no model runs"); } } as unknown as SessionDeps;
-    const conflict = await runConflict(db, task("conflict", conflicting), run, { ...deps, session, source: async () => side(conflicting), fork: async () => true });
-    assert.ok(conflict.end === "outcome" && conflict.outcome === "nothing-to-do" && conflict.result.forkWorkflows?.length === 1);
+    const conflict = await runConflict(db, task("conflict", conflicting), run, { ...deps, session, source: async () => side(conflicting), branch: onFork });
+    assert.ok(conflict.end === "outcome" && conflict.outcome === "nothing-to-do" && conflict.result.landing?.why === "fork-workflows");
     assert.equal(pushed.length, 1);
   } finally {
     await t.close();
@@ -193,7 +196,7 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     };
     const fixTask: Task = { ...task("ci-fix", head), trigger: { failingChecks: ["test"], failingTests: ["t1"] } };
     const deps = {
-      session, identity: async () => who, fork: async () => true,
+      session, identity: async () => who, branch: async () => ({ fork: true, editsOff: false, app: true }),
       tested: async () => ({ merge: true, base: null }), source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }),
     };
 
@@ -308,27 +311,34 @@ test("a conflict resolved for a batch passes the same gate and goes to AutoCraft
 
     assert.equal(pushed.length, 0, "nothing is pushed to the PR's branch");
     assert.equal(kept.length, 1, "the resolution is pushed to AutoCraft's own branch");
-    assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do" && end.result.resolution?.remote === "acme/demo" && end.result.resolution.branch === "autocraft/resolved-7");
+    assert.ok(end.end === "outcome" && end.outcome === "pushed" && !end.pushedHead && end.result.resolution?.remote === "acme/demo" && end.result.resolution.branch === "autocraft/resolved-7");
     assert.equal(checked.length, 1, "the resolution passed the push check");
-    assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do" && end.result.resolution);
+    assert.ok(end.end === "outcome" && end.outcome === "pushed" && end.result.resolution);
     const sha = end.result.resolution.commit!;
     assert.equal(end.result.resolution.base, r.main);
     assert.equal((await r.git.must(["rev-parse", resolvedRef(7)])).trim(), sha, "the resolution is kept where the batch builds");
     assert.deepEqual((await r.git.must(["rev-list", "--parents", "-n1", sha])).trim().split(" ").slice(1), [r.conflicting, r.main]);
     assert.equal(await r.git.must(["cat-file", "blob", `${sha}:a.txt`]), "uno\ntwo\nthree\n");
-    assert.equal(endsWithoutProgress({ kind: "conflict", scope: null, pushes: true }, "nothing-to-do", end.result), false, "it is no failed try");
+    assert.equal((await resolutionAt(db, { repo: "demo", number: 7 }, r.conflicting))?.commit, sha, "the batch finds the resolution for the head");
+
+
 
     const clean = await runConflict(db, forBatch(r.clean), run, { session, gate: gateSeams(checked, pushed, r.git), resolutionPush, identity: async () => who, source: async () => r.side(r.clean) });
     assert.ok(clean.end === "outcome" && clean.outcome === "nothing-to-do" && clean.result.resolution?.commit === null, "a clean merge leaves the head as it is to the batch");
+    assert.equal(endsWithoutProgress({ kind: "conflict", scope: null, pushes: true }, "nothing-to-do", clean.result), false, "it is no failed try");
 
-    // A plain conflict task whose push GitHub refuses for good (a fork with edits by maintainers off) keeps its gated resolution
-    // for the batch instead of asking.
-    const deny: GateDeps = { ...gateSeams(checked, pushed, r.git), push: async () => ({ ok: false, denied: true, detail: "the fork does not allow edits by maintainers" }) };
+    // A plain conflict task on a fork that allows no edits by maintainers pushes nothing and runs no model: the refusal is the head's
+    // landing, and the resolution is made on AutoCraft's side next. One whose push GitHub refuses for good asks nobody either.
     await putRepos(db, { name: "demo" });
-    await db.prepare("UPDATE items SET head_repo = 'someone/demo' WHERE number = 7").run();
+    await db.prepare("UPDATE items SET head_repo = 'someone/demo', maintainer_can_modify = 0 WHERE number = 7").run();
+    const editsOff = await runConflict(db, task("conflict", r.conflicting), run, { session, gate: gateSeams(checked, pushed, r.git), resolutionPush, identity: async () => who, source: async () => r.side(r.conflicting) });
+    assert.ok(editsOff.end === "outcome" && editsOff.outcome === "nothing-to-do" && editsOff.result.landing?.why === "push-denied");
+    assert.equal(checked.length, 1, "no session ran");
+    const deny: GateDeps = { ...gateSeams(checked, pushed, r.git), push: async () => ({ ok: false, denied: true, detail: "the fork does not allow edits by maintainers" }) };
+    await db.prepare("UPDATE items SET maintainer_can_modify = 1 WHERE number = 7").run();
     const refused = await runConflict(db, task("conflict", r.conflicting), run, { session, gate: deny, resolutionPush, identity: async () => who, source: async () => r.side(r.conflicting) });
-    assert.ok(refused.end === "outcome" && refused.outcome === "nothing-to-do" && refused.result.pushDenied && refused.result.resolution?.commit);
-    assert.equal(kept.length, 2);
+    assert.ok(refused.end === "outcome" && refused.outcome === "nothing-to-do" && refused.result.landing?.why === "push-denied" && !refused.result.resolution);
+    assert.equal(kept.length, 1);
 
     // GitHub refusing AutoCraft's own branch for good (a ruleset on autocraft/* branches) fails the try, which counts towards
     // asking a person, instead of a retry that runs the session again forever.
@@ -366,6 +376,7 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
         runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
         github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),

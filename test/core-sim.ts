@@ -17,6 +17,7 @@ import { gate } from "../src/task/gate.ts";
 import type { Git } from "../src/github/git.ts";
 import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
+import { addResolution, recordRefusal } from "../src/data/landing/index.ts";
 import { pairKey, sha, SIM_APP, SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
 import { realMerge, type RealMerge } from "./sim/merge-real.ts";
 import type { HeadRead } from "../src/mainci/no-new.ts";
@@ -59,15 +60,17 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
       }
       const m = merged;
       const end = await runTask(db, task, run, m ? { ...ciFix, seed: () => ({ at: "merge-commit", ref: m.commit }) } : ciFix, deps.session);
-      // With `forkWorkflows`, a fix of a fork PR's own CI at such a merge marks its end (runCiFix).
-      if (!forkWorkflows || !m || task.trigger.failedBatch || end.end !== "outcome" || end.outcome === "failed" || !world.state.items.get(itemId(task.item))?.fork) return end;
-      return { ...end, result: { ...end.result, forkWorkflows: [".github/workflows/ci.yml"] } };
+      // With `forkWorkflows`, a fix of a fork PR's own CI at such a merge records the branch's landing refusal (runCiFix).
+      if (!forkWorkflows || !m || task.trigger.failedBatch || end.end !== "outcome" || end.outcome === "failed" || !world.state.items.get(itemId(task.item))?.fork || !task.headAtStart) return end;
+      const landing = { why: "fork-workflows" as const, detail: ".github/workflows/ci.yml" };
+      await recordRefusal(db, { ...task.item, head: task.headAtStart }, { ...landing, taskId: task.id, at: world.clock.now() });
+      return { ...end, result: { ...end.result, landing } };
     },
   };
   // With `forkWorkflows`, a fork PR's merge of the default branch always brings in workflow changes: its update and conflict
-  // tasks push nothing (forkWorkflowsEnd), and the PR goes on through a batch. A conflict resolved for the batch
-  // (`batchResolve`, runConflict) runs its session and gate, keeps the resolved commit instead of pushing it, and settles the
-  // PR's conflicts with what the default branch holds now.
+  // tasks push nothing and record the branch's landing refusal (landsOwnSide), and the PR goes on through a batch. A conflict
+  // resolved for the batch (`batchResolve`, runConflict) runs its session and gate, pushes the resolved commit to AutoCraft's side
+  // instead of the PR's branch, records it, and settles the PR's conflicts with what the default branch holds now.
   for (const kind of forkWorkflows ? (["update", "conflict"] as const) : []) {
     const base = kinds[kind];
     kinds[kind] = {
@@ -76,7 +79,9 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
         const it = world.state.items.get(itemId(task.item));
         if (!it?.fork) return await runTask(db, task, run, base, deps.session);
         if (!task.trigger.batchResolve) {
-          return { end: "outcome", outcome: "nothing-to-do", result: { summary: "The fork's branch cannot take the workflow changes.", forkWorkflows: [".github/workflows/ci.yml"] } };
+          const landing = { why: "fork-workflows" as const, detail: ".github/workflows/ci.yml" };
+          if (task.headAtStart) await recordRefusal(db, { ...task.item, head: task.headAtStart }, { ...landing, taskId: task.id, at: world.clock.now() });
+          return { end: "outcome", outcome: "nothing-to-do", result: { summary: "The fork's branch cannot take the workflow changes.", landing } };
         }
         const repo = world.state.repos.get(task.item.repo)!;
         const keep = { ...deps.gate, push: async (input: { commit: string }) => ({ ok: true as const, head: input.commit }) };
@@ -84,7 +89,8 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
         if (end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
         world.state.resolutions.set(end.pushedHead, { item: itemId(task.item), against: new Set(repo.landed.keys()) });
         const resolution = { commit: end.pushedHead, base: repo.mainHead, remote: `sim/${task.item.repo}`, branch: `autocraft/resolved-${task.item.number}` };
-        return { end: "outcome", outcome: "nothing-to-do", result: { ...end.result, resolution } };
+        if (task.headAtStart) await addResolution(db, { ...task.item, head: task.headAtStart }, { ...resolution, taskId: task.id, at: world.clock.now() });
+        return { end: "outcome", outcome: "pushed", result: { ...end.result, resolution } };
       },
     };
   }
