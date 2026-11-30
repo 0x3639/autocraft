@@ -635,11 +635,12 @@ function dryDeps(d: ReduceDeps): ReduceDeps {
  * re-check keys, due waits, repeated CI readings) change nothing, and those end there. One that would write runs again in the write transaction, on facts read there.
  */
 async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
-  // An event applied before changes nothing (a reading sent again, an inbox row left behind): found on a read snapshot, it
-  // ends here, before the prefetches and the write lock. The locked run checks again for one applied in between.
+  // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
+  // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
+  // run checks again for one applied in between.
   const known = event && !db.inTransaction() ? eventKeyOf(event) : null;
-  if (known) {
-    const seen = await db.read(async () => ((await d.eventApplied(db, item, known)) ? await d.lockItemRow(db, item) : null)).catch(() => null);
+  if (known && (await d.eventApplied(db, item, known).catch(() => false))) {
+    const seen = await db.read(() => d.lockItemRow(db, item)).catch(() => null);
     if (seen) {
       noteStep(lineKind, "applied", false);
       return { item, before: seen.state, after: seen.state, next: nextOfRow(seen, "the event was applied before"), changed: false, line: null };
