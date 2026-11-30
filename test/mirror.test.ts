@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Client, untilCutoff } from "../src/mirror.ts";
+import { Client, pageMark, untilCutoff } from "../src/mirror.ts";
 import { validating } from "./gql.ts";
 
 const page = (...times: string[]) => times.map((updatedAt) => ({ updatedAt }));
@@ -281,4 +281,11 @@ test("the open-PR references follow an edit of the PR's text, from sync and from
   assert.notEqual((await db.get(db.k.selectFrom("items").select("text_refs").where("repo", "=", "a").where("number", "=", 7)))!.text_refs, null);
   await db.run(db.k.updateTable("items").set({ body: "Closes #6" }).where("repo", "=", "a").where("number", "=", 7));
   assert.deepEqual((await issuesWithOpenPr(db, "a")).get(6), { number: 7, closes: true });
+});
+
+test("a search page moves the mark although index lag puts neighbours slightly out of order, but not when the sort is not applied", () => {
+  const o = { to: "2026-06-01T12:00:00Z", done: false, sliceNewest: null, settledBefore: "2026-06-01T11:00:00Z", prev: null };
+  const lagged = pageMark(page("2026-06-01T10:00:00Z", "2026-06-01T10:05:00Z", "2026-06-01T10:02:00Z"), o);
+  assert.ok(lagged && lagged <= "2026-06-01T10:05:00Z" && lagged > "2026-06-01T09:00:00Z");
+  assert.equal(pageMark(page("2026-06-01T10:50:00Z", "2026-06-01T08:00:00Z"), o), null);
 });
