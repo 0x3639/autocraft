@@ -261,7 +261,10 @@ export type TaskRun = {
   end: RunEnd | null;
   gate: GateRecord[];
   turns: number;
+  /** The costs its turns reported, in USD. */
   cost: number;
+  /** Turns that reported no cost (a turn its helper stopped); absent when every turn reported one. */
+  costUnreported?: number;
   transcript: string | null;
 };
 

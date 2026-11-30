@@ -79,15 +79,16 @@ export async function bindTaskSession(db: Db, taskId: number, sessionId: number)
   await db.write(async () => await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId)));
 }
 
-/** Records the workspace and the latest model call of a live run. 1 statement. */
-export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; addTurns?: number; addCost?: number; addLoginCuts?: number }): Promise<void> {
-  if (p.callId === undefined && p.workspaceId === undefined && !p.addTurns && !p.addCost && !p.addLoginCuts) return;
+/** Records the workspace and the latest model call of a live run, and adds a turn's cost (`addCostUnreported`: turns that reported none). 1 statement. */
+export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number }): Promise<void> {
+  if (p.callId === undefined && p.workspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts) return;
   const q = queryDb(db);
   await db.write(async () => await q.run(q.k.updateTable("main.task_runs").set((eb) => ({
     ...(p.callId !== undefined && { call_id: p.callId }),
     ...(p.workspaceId !== undefined && { workspace_id: p.workspaceId }),
     ...(p.addTurns && { turns: eb("turns", "+", p.addTurns) }),
     ...(p.addCost && { cost: eb("cost", "+", p.addCost) }),
+    ...(p.addCostUnreported && { cost_unreported: eb("cost_unreported", "+", p.addCostUnreported) }),
     ...(p.addLoginCuts && { login_cuts: eb("login_cuts", "+", p.addLoginCuts) }),
   })).where("id", "=", runId).where("ended_at", "is", null)));
 }

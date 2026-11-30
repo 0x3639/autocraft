@@ -39,7 +39,7 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
   const focus = params.get("event");
   const log = usePagedQuery(`v2:events:${repo}#${number}`, (a, before) => a.v2.events(repo, number, before), (p) => p.older, { keepPageMs: EARLIER_PAGE_KEEP_MS });
   const entries = entriesOf(log.pages);
-  const cost = log.pages?.[0]?.cost ?? 0;
+  const cost = log.pages?.[0]?.cost ?? 0, costUnreported = log.pages?.[0]?.costUnreported;
   const [draft, setDraft] = useState("");
   const [sent, setSent] = useState<Sent[]>([]);
 
@@ -85,7 +85,7 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
       composer={d.canAct && d.talk ? <Composer repo={repo} draft={draft} onDraft={setDraft} question={d.question} talk={d.talk} onSend={send} /> : null} />
   );
   const github = <div className="h-full overflow-y-auto"><div className="px-4 py-3"><GithubTab repo={repo} number={number} /></div></div>;
-  const events = <ItemEvents entries={entries} cost={cost} focus={focus} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore} />;
+  const events = <ItemEvents entries={entries} cost={cost} costUnreported={costUnreported} focus={focus} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore} />;
 
   return (
     <SideDock id="item-dock" login={me} main={chat} mainLabel={t("Chat")} narrow={narrow}

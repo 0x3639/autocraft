@@ -89,7 +89,7 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
     summary: staff ? t.result?.summary ?? null : null, instruction: staff ? t.instruction : null, conflicts: staff ? t.result?.conflicts ?? [] : [],
     runs: (runs[i] ?? []).map((run): ItemRunShape => ({
       id: run.id, try: run.try, runner: run.runner?.login ?? null, claimedAt: run.claimedAt, endedAt: run.endedAt, end: run.end?.end ?? null,
-      outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost,
+      outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost, ...(run.costUnreported && { costUnreported: run.costUnreported }),
       error: staff ? endText(run.end) : null,
     })),
   }));

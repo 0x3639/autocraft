@@ -100,7 +100,7 @@ export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: C
   shown.sort((a, b) => (earlier(a, b) ? 1 : earlier(b, a) ? -1 : 0));
   const page = shown.slice(0, o.limit);
   const more = shown.length > o.limit || [log.events, log.tasks, log.writes, log.comments, log.activity].some((rows) => rows.length > o.limit);
-  return { item, entries: page.reverse(), older: more && page.length ? cursorOf(page[0]!) : null, cost: log.cost };
+  return { item, entries: page.reverse(), older: more && page.length ? cursorOf(page[0]!) : null, cost: log.cost, ...(log.costUnreported > 0 && { costUnreported: log.costUnreported }) };
 }
 
 /** Every entry the log's rows make for a reader (`staff`: operators and maintainers), unordered. */
@@ -136,14 +136,14 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
       const call = run.callId === null ? undefined : log.calls.get(run.callId);
       return {
         id: run.id, try: run.try, runner: run.runner?.login ?? null, claimedAt: run.claimedAt, endedAt: run.endedAt, end: run.end?.end ?? null,
-        outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost,
+        outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost, ...(run.costUnreported && { costUnreported: run.costUnreported }),
         model: call?.model ?? null, durationMs: run.endedAt ? Math.max(0, Date.parse(run.endedAt) - Date.parse(run.claimedAt)) : null,
         error: staff ? endText(run.end) : null, agentRun: staff ? call?.agentRun ?? null : null,
       };
     });
-    const cost = runs.reduce((s, x) => s + x.cost, 0);
+    const cost = runs.reduce((s, x) => s + x.cost, 0), unreported = runs.reduce((s, x) => s + (x.costUnreported ?? 0), 0);
     out.push({
-      id: `t${t.id}`, at: t.createdAt, group: "autocraft", actor: t.requestedBy?.login ?? null, line: taskLine(t), cost: cost > 0 ? cost : null, kind: "task", runs,
+      id: `t${t.id}`, at: t.createdAt, group: "autocraft", actor: t.requestedBy?.login ?? null, line: taskLine(t), cost: cost > 0 ? cost : null, ...(unreported > 0 && { costUnreported: unreported }), kind: "task", runs,
       task: {
         id: t.id, kind: t.kind, scope: t.scope, state: t.state, outcome: t.outcome, requestedBy: t.requestedBy?.login ?? null, requestedVia: t.requestedBy?.via ?? null,
         endedAt: t.endedAt, summary: staff ? t.result?.summary ?? null : null, reply: staff ? t.result?.reply ?? null : null,

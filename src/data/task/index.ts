@@ -287,7 +287,7 @@ export async function resolutionBranches(db: Db, item: ItemKey): Promise<{ remot
 type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
   workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
-  error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; transcript: string | null;
+  error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
 };
 const RUN_COLS = kx.cols("task_runs");
 
@@ -313,7 +313,8 @@ function endOf(r: RunDbRow): RunEnd | null {
 const runOf = (r: RunDbRow): TaskRun => ({
   id: Number(r.id), taskId: Number(r.task_id), try: Number(r.try),
   runner: r.runner_login === null ? null : { login: r.runner_login, helper: r.runner_helper }, callId: r.call_id, workspaceId: r.workspace_id,
-  claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost), transcript: r.transcript,
+  claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost),
+  ...(Number(r.cost_unreported) > 0 && { costUnreported: Number(r.cost_unreported) }), transcript: r.transcript,
 });
 
 export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
@@ -377,12 +378,13 @@ export async function runsOfTasks(db: Db, taskIds: readonly number[]): Promise<M
   return out;
 }
 
-/** What the runs of all of an item's tasks cost together. */
-export async function itemRunCost(db: Db, item: ItemKey): Promise<number> {
+/** What the runs of all of an item's tasks cost together: the reported costs, and the turns that reported none. */
+export async function itemRunCost(db: Db, item: ItemKey): Promise<{ cost: number; costUnreported: number }> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select((eb) => eb.fn.sum<number | string | null>("r.cost").as("cost")).where("t.repo", "=", item.repo).where("t.number", "=", item.number));
-  return Number(r?.cost ?? 0);
+    .select((eb) => [eb.fn.sum<number | string | null>("r.cost").as("cost"), eb.fn.sum<number | string | null>("r.cost_unreported").as("unreported")])
+    .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
+  return { cost: Number(r?.cost ?? 0), costUnreported: Number(r?.unreported ?? 0) };
 }
 
 export async function runsOf(db: Db, taskId: number): Promise<TaskRun[]> {

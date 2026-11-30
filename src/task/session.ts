@@ -75,8 +75,9 @@ export type EarlierCall = "open" | "read" | "ended";
 /**
  * A turn's reply: the report, or null with why the reply was not one; `model`: the model the turn ran on. `stopped`: the helper
  * ended the turn before its reply, at a progress limit or a cut (TurnStopLimit), with the model's last text; the report is then null.
+ * `cost`: what the turn's call reported, in USD; null when it reported none (a stopped turn: its tokens stay on its agent run).
  */
-export type TurnReply = { callId: string; report: SessionReport | null; error?: string; cost: number; model?: string; stopped?: { limit: TurnStopLimit; error: string; lastText: string | null } };
+export type TurnReply = { callId: string; report: SessionReport | null; error?: string; cost: number | null; model?: string; stopped?: { limit: TurnStopLimit; error: string; lastText: string | null } };
 
 /** The item's own facts a session's inputs come from; each has a real default, and the simulator and tests replace them. */
 export type InputDeps = {
@@ -685,9 +686,9 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     const r = await c.deps.turn({ db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }) });
     adopt = undefined;
     n++;
-    await updateSession(db, session.id, { lastCallId: r.callId, addTurns: 1, addCost: r.cost });
+    await updateSession(db, session.id, { lastCallId: r.callId, addTurns: 1, addCost: r.cost ?? 0 });
     session.lastCallId = r.callId;
-    await noteRun(db, run.id, { callId: r.callId, addTurns: 1, addCost: r.cost });
+    await noteRun(db, run.id, { callId: r.callId, addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) });
     resume = r.callId;
     if (r.stopped) {
       const limit = r.stopped.limit;
@@ -839,7 +840,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   const queue = async (parent: string | null): Promise<number> => await checked(await queueWorkspaceCall(db, {
     workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, promptVersion: p.version, model: p.model, tier, effort: p.effort, stdin: o.prompt, system: p.system,
     timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
-    servers: [ITEM_SERVER], keepSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
+    servers: [ITEM_SERVER], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
     ...(o.reference && { servers: [ITEM_SERVER, REFERENCE_SERVER], referenceRepo: o.task.item.repo }),
   }));
@@ -881,7 +882,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // from the workspace.
   if (out.state === "failed" && out.stop) {
     const limit: TurnStopLimit = out.stop.limit;
-    return { callId: String(id), cost: 0, model: p.model, report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null } };
+    return { callId: String(id), cost: null, model: p.model, report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null } };
   }
   if (out.state === "failed") throw new InfraError("call", `call ${id} failed: ${out.error.slice(0, 300)}`);
   const parsed = parseReport(out.text);

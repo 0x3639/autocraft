@@ -60,7 +60,8 @@ export type ItemRunShape = {
   id: number; try: number; runner: string | null; claimedAt: string; endedAt: string | null;
   /** "outcome", "infra" or "stopped" (the session was stopped at its progress limits) once ended. */
   end: "outcome" | "infra" | "stopped" | null; outcome: Outcome | null; layer: InfraLayer | null;
-  turns: number; cost: number;
+  /** `cost`: what its turns reported, in USD; `costUnreported`: its turns that reported no cost (absent: none), shown as not reported, never as $0. */
+  turns: number; cost: number; costUnreported?: number;
   /** Staff only: the failure reason or infra error text. */
   error: string | null;
 };
@@ -127,10 +128,10 @@ export type EventTaskShape = {
 
 /**
  * One entry of an item's log. `line` is the sentence people read (English, as `item_events.line`); `cost` is what the entry's runs
- * spent, null for one that spent nothing. `id` is unique across sources: `e<n>` history line, `t<n>` task, `q<n>` question,
+ * reported they spent, null for none; `costUnreported`: the turns of its runs that reported no cost (absent: none). `id` is unique across sources: `e<n>` history line, `t<n>` task, `q<n>` question,
  * `w<n>` GitHub write, `c<id>` GitHub comment or review, `a<id>` GitHub timeline event.
  */
-export type ItemEntry = { id: string; at: string; group: EventGroup; actor: string | null; line: string; cost: number | null } & (
+export type ItemEntry = { id: string; at: string; group: EventGroup; actor: string | null; line: string; cost: number | null; costUnreported?: number } & (
   /** A person's command, answer, message or note: their words on the surface they used, and AutoCraft's confirmation line, refusal or reply. */
   | {
     kind: "said"; via: Via | null; text: string; reply: string; /** The question it answered. */ answers: number | null;
@@ -159,8 +160,9 @@ export type ItemEventsResponse = {
   entries: ItemEntry[];
   /** Pass as `before` to read the entries before these; null when there are none. */
   older: string | null;
-  /** What every run of the item cost. */
+  /** What every run of the item reported it cost; `costUnreported`: their turns that reported no cost (absent: none). */
   cost: number;
+  costUnreported?: number;
 };
 
 // ---- Home --------------------------------------------------------------------------------------------------------------------------
@@ -206,11 +208,13 @@ export type QueueResponse = { repos: { repo: string; entries: QueueEntryShape[] 
 export type AgentTask = {
   id: number; item: ItemKey; kind: TaskKind; scope: string | null; pushes: boolean; state: TaskState; title: string | null;
   requestedBy: string | null; createdAt: string; notBefore: string | null; runner: string | null; claimedAt: string | null; turns: number; cost: number;
+  /** The newest run's turns that reported no cost (absent: none). */
+  costUnreported?: number;
   /** How the newest run or task ended; null while live. */
   outcome: Outcome | null; layer: InfraLayer | null; endedAt: string | null;
 };
 /** `GET /api/v2/agents`: queued and running tasks, then the newest ended ones. */
-export type AgentsResponse = { queued: AgentTask[]; running: AgentTask[]; recent: AgentTask[]; byRunner: { login: string; running: number; cost24h: number }[] };
+export type AgentsResponse = { queued: AgentTask[]; running: AgentTask[]; recent: AgentTask[]; byRunner: { login: string; running: number; cost24h: number; /** Turns of the last 24 h that reported no cost (absent: none). */ costUnreported24h?: number }[] };
 
 // ---- Requests ----------------------------------------------------------------------------------------------------------------------
 
@@ -231,7 +235,7 @@ export type { State, Goal };
 /** One task kind's tasks of the last 7 days: how many ended, and how. `infraFailures` counts the tries lost to infrastructure. */
 export type StatsTaskKind = { kind: TaskKind; done: number; pushed: number; replied: number; nothing: number; needsDecision: number; failed: number; cancelled: number; infraFailures: number };
 /** `GET /api/v2/stats`: the work of the last 7 days over the repos the reader sees. The item numbers of the Stats page are in `GET /api/progress`. */
-export type StatsResponse = { now: string; days: number; kinds: StatsTaskKind[]; queued: number; running: number; /** Staff only: the cost of the runs; null for other readers. */ cost: number | null };
+export type StatsResponse = { now: string; days: number; kinds: StatsTaskKind[]; queued: number; running: number; /** Staff only: the reported cost of the runs; null for other readers. */ cost: number | null; /** Staff only: their turns that reported no cost (absent: none). */ costUnreported?: number };
 
 // ---- GitHub side of an item ------------------------------------------------------------------------------------------------------
 

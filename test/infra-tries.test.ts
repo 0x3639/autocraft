@@ -1,7 +1,7 @@
 // The infra failure and progress-stop counts of design 3.5, as triesAt and taskStops read them from the task tables.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { endRun, insertRun, insertTask, markStop, moveTask, taskStops, triesAt } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, itemRunCost, markStop, moveTask, noteRun, runsOf, taskStops, triesAt } from "../src/data/task/index.ts";
 import type { ItemKey } from "../src/item/contract.ts";
 import type { RunEnd } from "../src/task/contract.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -62,4 +62,16 @@ test("a progress stop stays pending across an infra end; the stop after one that
   assert.equal((await taskStops(db, task.id)).pending, null, "a stop after one that went on does not go on");
   // New code released the own faults after all of this; the newest try was the counted stop, so the own fault stays counted.
   assert.equal((await triesAt(db, item, "h1", null, at(10)))[`do:${task.id}`]?.work, 2);
+});
+
+test("a turn that reported no cost is counted apart from the reported costs, for the run and the item", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "do", scope: "read-only", pushes: false, instruction: "check it", trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  await moveTask(db, task.id, ["queued"], { state: "running", at: at(1) });
+  const r = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: "w1", claimedAt: at(1) });
+  await noteRun(db, r.id, { addTurns: 1, addCost: 0.5 });
+  await noteRun(db, r.id, { addTurns: 1, addCost: 0, addCostUnreported: 1 });
+  const [run] = await runsOf(db, task.id);
+  assert.deepEqual([run?.cost, run?.costUnreported], [0.5, 1]);
+  assert.deepEqual(await itemRunCost(db, item), { cost: 0.5, costUnreported: 1 });
 });

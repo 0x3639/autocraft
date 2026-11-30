@@ -30,8 +30,9 @@ export type ItemLog = {
   activity: LogActivity[];
   /** By the run's `callId`. */
   calls: Map<string, LogCall>;
-  /** The runs of every task of the item, not only the page's. */
+  /** What the runs of every task of the item cost, not only the page's: the reported costs, and the turns that reported none. */
   cost: number;
+  costUnreported: number;
 };
 
 const parse = (text: string | null): Record<string, unknown> => {
@@ -91,6 +92,6 @@ export async function loadItemLog(db: Db, item: ItemKey, o: { atMost: string | n
     }),
     comments: comments.map((r) => ({ id: r.id, kind: r.kind === "review" ? "review" : "comment", author: r.author, at: r.created_at!, body: r.body ?? "", reviewState: r.review_state, url: r.url })),
     activity: activity.map((r) => ({ id: r.id, kind: r.kind, at: r.at, actor: r.actor, label: r.label, afterOid: r.after_oid })),
-    calls, cost,
+    calls, cost: cost.cost, costUnreported: cost.costUnreported,
   };
 }
