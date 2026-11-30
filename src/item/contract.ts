@@ -583,6 +583,8 @@ type FactsBase = {
   paused: Partial<Record<TaskKind | "merge", Pause>>;
   /** Unhealthy layers, with when they went unhealthy. */
   infra: Partial<Record<InfraLayer, string>>;
+  /** When newly deployed code last released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it ends infra waits from before it. */
+  released?: string;
   /**
    * The upstream pull requests of the item's live and requested autorepins, keyed by the task's instruction (the target as
    * written); none for a target that names no tracked repository.
@@ -709,7 +711,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `signed-in`: `{ kind: "access", ref: "login:<login>" }`.
  * - `switch-changed`, `breaker-changed`, `limit-changed`: `{ kind: "paused", ref }` as in the wait ref table; a
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
- * - `health-changed`: `{ kind: "infra", ref: <layer> }`.
+ * - `health-changed`: `{ kind: "infra", ref: <layer> }`; new code's release of AutoCraft's own faults (layer `harness`, healthy)
+ *   also re-checks every infra wait and the open failed-twice questions.
  * - `permissions-changed`: `{ kind: "github", ref: "item:<repo>#<n>" }` of the owner's items that wait on GitHub.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.

@@ -208,10 +208,11 @@ function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun>; conflicting
       const tasks = await tasksOf(db, item);
       const live = tasks.filter((t) => t.state === "queued" || t.state === "running");
       const pushing = live.find((t) => t.pushes);
+      const released = (await loadCoreHealth(db)).releasedAt;
       return {
-        kind: "pr", item, row, now, question: await openQuestion(db, item),
+        kind: "pr", item, row, now, question: await openQuestion(db, item), ...(released !== undefined && { released }),
         live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })) },
-        tries: await triesAt(db, item, head, row.triesSince, (await loadCoreHealth(db)).releasedAt ?? null),
+        tries: await triesAt(db, item, head, row.triesSince, released ?? null),
         runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
         github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
@@ -333,7 +334,7 @@ test("a weight keeps the tries window, and a task queued before a reset still re
   }
 });
 
-test("tries failed for AutoCraft's own fault ask failed-twice until new code is deployed, which tries again; the work's failures keep asking", async () => {
+test("new code tries again what failed for AutoCraft's own fault and what waits on an infra layer; the work's failures keep asking", async () => {
   const db = await connectDb(":memory:");
   try {
     const deps = { ...realDeps({ optedIn: true, runs: new Map(), conflicting: true }), loadRun };
@@ -345,14 +346,18 @@ test("tries failed for AutoCraft's own fault ask failed-twice until new code is 
       await moveTask(db, review.id, ["queued"], { state: "done", at: at(0), outcome: "replied", result: { summary: "fine" } });
       return await recheckItem(db, key(n), at(0), "recheck", { deps });
     };
-    // Ends the item's live task's run (claiming it first when queued) as a failed try.
-    const fail = async (n: number, min: number, own: boolean) => {
+    // Ends the item's live task's run (claiming it first when queued) as a failed try, or as an infra failure on `layer`.
+    const fail = async (n: number, min: number, own: boolean, layer?: "lint") => {
       const task = (await tasksOf(db, key(n))).find((t) => t.state === "queued" || t.state === "running")!;
       if (task.state === "queued") {
         await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
         await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
       }
       const run = (await runsOf(db, task.id)).at(-1)!;
+      if (layer) {
+        await endRun(db, run.id, { end: "infra", layer, error: "owner unknown" }, { at: at(min) });
+        return await reduceItem(db, { item: key(n), at: at(min), kind: "run-lost", taskId: task.id, runId: run.id, layer, error: "owner unknown" }, deps);
+      }
       await endRun(db, run.id, { end: "outcome", outcome: "failed", why: "the gate refused the merge", ...(own && { own: true as const }) }, { at: at(min) });
       return await reduceItem(db, { item: key(n), at: at(min), kind: "run-ended", taskId: task.id, runId: run.id }, deps);
     };
@@ -366,6 +371,10 @@ test("tries failed for AutoCraft's own fault ask failed-twice until new code is 
     assert.match((await openQuestion(db, key(1)))!.text, /AutoCraft's own/);
     assert.doesNotMatch((await openQuestion(db, key(2)))!.text, /AutoCraft's own/);
     assert.equal((await recheckItem(db, key(1), at(4), "sweep", { deps })).after, "asking", "the same code does not try again");
+    // A third item's step fails on an infra layer past its retries: it waits on that layer.
+    await approve(3);
+    for (const min of [1, 2, 3, 4]) await fail(3, min / 2, false, "lint");
+    assert.equal((await loadItemRow(db, key(3)))?.wait?.kind, "infra");
 
     // New code releases the own faults: the item whose tries failed for AutoCraft's own fault tries again, the other still asks.
     assert.ok(await releaseFaults(db, "v2", at(5)));
@@ -375,6 +384,7 @@ test("tries failed for AutoCraft's own fault ask failed-twice until new code is 
     assert.ok((await tasksOf(db, key(1))).some((t) => t.state === "queued" || t.state === "running"), "the step runs again");
     assert.equal((await loadItemRow(db, key(2)))?.state, "asking");
     assert.equal((await openQuestion(db, key(2)))?.kind, "failed-twice");
+    assert.notEqual((await loadItemRow(db, key(3)))?.wait?.kind, "infra", "the infra wait ends at once under new code");
   } finally {
     await db.close();
   }

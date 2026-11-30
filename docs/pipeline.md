@@ -231,7 +231,7 @@ There is no file allowlist per task kind and no line limit. A push that passed t
 
 Every run ends in one outcome: `pushed`, `replied`, `nothing-to-do`, `needs-decision` (one question with options) or `failed`. A run that ends without an outcome failed for one of two reasons:
 
-- **Infrastructure** (a lost pod, a workspace transport error, a runner that lost its lease, GitHub 5xx, a database reset, classed by the layer that raised it). It is not a try. It retries after 1, 5 and 15 minutes (wait `backoff`); the fourth failure waits on `infra` naming the layer, re-checked when that layer's health check passes, and never asks a person.
+- **Infrastructure** (a lost pod, a workspace transport error, a runner that lost its lease, GitHub 5xx, a database reset, classed by the layer that raised it). It is not a try. It retries after 1, 5 and 15 minutes (wait `backoff`); the fourth failure waits on `infra` naming the layer, re-checked when that layer's health check passes or new code is deployed, and never asks a person. A CI fix for which no failing check's log can be read runs no model: it ends on the `github` layer, so the logs are read again on that series.
 - **Work** (outcome `failed`, or `nothing-to-do` while the trigger still holds). Try 2 starts at once in a fresh session with a note of what try 1 did. Two failed tries of one kind at one head become the question `failed-twice`. A try whose failed step was AutoCraft's own, with no model's work judged (the harness's merge of the default branch refused, or the harness failing outside any layer), counts only under the code it failed on: the first step under newly deployed code withdraws such a question and tries the step again.
 
 A new head, a new instruction or an answer resets both counts.

@@ -1158,7 +1158,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       if (u) repins[text] = { item: u, ...repinWaits(deps, text, upstreams.get(keyOf(u))?.state, row.wait, u) };
     }
     const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key), readyAt: pool.readyAt.get(k.repo) });
-    const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, repins, paced: pacedOf(effects) };
+    const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, ...(releasedAt !== null && { released: releasedAt }), repins, paced: pacedOf(effects) };
 
     if (row.kind === "issue") {
       const it = issues.get(key);

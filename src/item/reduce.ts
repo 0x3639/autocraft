@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
-import { HARNESS_KINDS, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
+import { HARNESS_KINDS, INFRA_LAYERS, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { FORK_WORKFLOWS_REASON } from "../core/rules.ts";
 import * as itemData from "../data/item/index.ts";
@@ -129,9 +129,13 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   // A question's cause can read the default branch: a failed-alone batch is set aside once the branch moves past its base, and
   // failures can be the default branch's. Questions carry no re-check key, so each default-branch head re-runs the repo's.
   if (event.kind === "main-ci") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
-  // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): a failed-twice question whose tries
-  // were own faults loses its cause, and the step is tried again under the new code.
-  if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
+  // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any
+  // layer, so every infra wait is re-checked (queuedHold tries again at once), and a failed-twice question whose tries were
+  // own faults loses its cause, so the step is tried again under the new code.
+  if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) {
+    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.filter((l) => l !== "harness").map((ref) => ({ kind: "infra" as const, ref })))));
+    items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
+  }
   const seen = new Set<string>();
   const out: Reduced[] = [];
   for (const item of items) {
