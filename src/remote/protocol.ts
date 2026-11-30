@@ -258,8 +258,8 @@ export type TaskBundle = {
   timeoutSeconds: number;
   /**
    * The progress limits of helpers from 1.6.0, set together: the run's hard cap from its spawn (in place of `timeoutSeconds`,
-   * and cut to the login room as it is), and how long it may show no progress (no output line from the harness and no tool
-   * call open; a tool call bounds itself by its own timeout) before the helper stops it. The call's `timeout_ms` is the cap.
+   * and cut to the login room as it is), and how long it may show no progress (no output line from the harness, and no tool
+   * call open within its own limit plus 5 minutes) before the helper stops it. The call's `timeout_ms` is the cap.
    */
   capSeconds?: number;
   idleSeconds?: number;

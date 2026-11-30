@@ -142,7 +142,7 @@ const capacity = { slots: 1, busy: 0 };
  * @property {"low" | "medium" | "high" | "xhigh" | "max"} effort
  * @property {number} timeoutSeconds  the run's wall-clock limit, from its spawn, when the bundle has no `capSeconds`
  * @property {number} [capSeconds]  the run's hard cap, from its spawn, in place of `timeoutSeconds` (helpers from 1.6.0)
- * @property {number} [idleSeconds]  the run is stopped when it shows no progress for this long (no output line and no tool call open; helpers from 1.6.0)
+ * @property {number} [idleSeconds]  the run is stopped when it shows no progress for this long (no output line, and no tool call open within its own limit and TOOL_GRACE_MS; helpers from 1.6.0)
  * @property {number | null} maxTurns
  * @property {string} stdin
  * @property {string | null} system
@@ -244,7 +244,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {(line: string) => string | null} compact  the part of one output line that `parse` and `tools` read, or null: the run keeps only these
  */
 
-/** @typedef {{ opened: string[], closed: string[], text: string | null }} Activity */
+/** @typedef {{ opened: { id: string, limitMs: number }[], closed: string[], text: string | null }} Activity  `limitMs`: the tool call's own limit (toolLimitMs) */
 
 // ---------------------------------------------------------------------------
 // Pure functions (exported for tests).
@@ -596,6 +596,41 @@ export function claudeProgress(raw) {
 }
 
 /**
+ * How long a tool call may run by its own limit, from its name and input: the workspace shell's `timeout_sec` and
+ * `shell_status`'s `wait_sec`, the dependency fetch's whole limit, Bash's `timeout`; TOOL_DEFAULT_MS for any other tool.
+ * @param {string} name @param {unknown} input
+ */
+export function toolLimitMs(name, input) {
+  const i = /** @type {Record<string, unknown>} */ (input && typeof input === "object" ? input : {});
+  const num = (/** @type {unknown} */ v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  if (name === "Bash") return i.run_in_background === true ? 60_000 : num(i.timeout) ?? 120_000;
+  const tool = /^mcp__.+?__([a-z_]+)$/.exec(name)?.[1];
+  // The job's own grace past the pod's limit (src/build/workspace-tools.ts) is inside TOOL_GRACE_MS.
+  if (tool === "shell") return i.background === true ? 60_000 : (num(i.timeout_sec) ?? 120) * 1000;
+  if (tool === "shell_status") return (num(i.wait_sec) ?? 0) * 1000 + 30_000;
+  if (tool === "fetch_dependencies") return 16 * 60_000;
+  return TOOL_DEFAULT_MS;
+}
+/** A tool call's own limit when toolLimitMs knows none for it. */
+export const TOOL_DEFAULT_MS = 10 * 60_000;
+/**
+ * How long past its own limit an open tool call still counts as progress: the workspace relay refuses a call no job has taken
+ * within 5 minutes (src/build/workspace-relay.ts QUEUED_LIMIT_MS), and a call can wait that long for the workspace's turn.
+ */
+export const TOOL_GRACE_MS = 5 * 60_000;
+
+/**
+ * How long a run has shown no progress at `now`: since its last output line, or since the latest point an open tool call
+ * covers (its start, its own limit and TOOL_GRACE_MS), whichever is later. @param {number} now @param {number} lastActive
+ * @param {Iterable<number>} openUntil the end of each open tool call's cover
+ */
+export function idleFor(now, lastActive, openUntil) {
+  let covered = lastActive;
+  for (const until of openUntil) covered = Math.max(covered, Math.min(now, until));
+  return now - covered;
+}
+
+/**
  * The tool calls one stream-json line opens (tool_use in an assistant message) and closes (tool_result in a user message), and
  * the assistant's text in it, for the run's progress limit. Subagent lines count like the main session's. @param {string} raw
  * @returns {Activity | null}
@@ -608,7 +643,7 @@ export function claudeActivity(raw) {
     /** @type {Activity} */
     const a = { opened: [], closed: [], text: null };
     for (const b of content) {
-      if (e.type === "assistant" && b?.type === "tool_use" && typeof b.id === "string") a.opened.push(b.id);
+      if (e.type === "assistant" && b?.type === "tool_use" && typeof b.id === "string") a.opened.push({ id: b.id, limitMs: toolLimitMs(typeof b.name === "string" ? b.name : "", b.input) });
       else if (e.type === "assistant" && b?.type === "text" && typeof b.text === "string" && b.text.trim() && typeof e.parent_tool_use_id !== "string") a.text = b.text;
       else if (e.type === "user" && b?.type === "tool_result" && typeof b.tool_use_id === "string") a.closed.push(b.tool_use_id);
     }
@@ -643,7 +678,8 @@ export const BWRAP = "/usr/bin/bwrap";
  * paths, empty home, the binary read-only, every mount read-only, network shared, everything else a new
  * namespace. `env` is the process's whole environment; the token is only there, never in `args`.
  * Every `--add-dir` the arguments name exists, empty when nothing is mounted there.
- * @param {{ claudeBin: string, oauthToken?: string, claudeArgs: string[], mounts: { host: string, path: string }[], agentsFile?: string, mcpFile?: string, sessionDir?: string }} s
+ * `mcpToolTimeoutMs` sets MCP_TOOL_TIMEOUT, which bounds a tool call for a client that sends no progress token.
+ * @param {{ claudeBin: string, oauthToken?: string, claudeArgs: string[], mounts: { host: string, path: string }[], agentsFile?: string, mcpFile?: string, sessionDir?: string, mcpToolTimeoutMs?: number }} s
  */
 export function claudeSandbox(s) {
   const mounts = s.mounts.map((m) => ({ host: m.host, path: checkMountPath(m.path) }));
@@ -651,7 +687,7 @@ export function claudeSandbox(s) {
   const empty = addDirs.filter((d) => !mounts.some((m) => m.path === d)).map(checkMountPath);
   // Parents of nested mounts (`/repos` for `/repos/<name>`) exist even when the arguments do not name them.
   const parents = [...new Set(mounts.map((m) => dirname(m.path)).filter((d) => d !== "/" && !mounts.some((m) => m.path === d)))];
-  const env = { HOME: SANDBOX_HOME, CLAUDE_CONFIG_DIR: SANDBOX_CONFIG, PATH: "/usr/bin", LANG: "C.UTF-8", DISABLE_AUTOUPDATER: "1" };
+  const env = { HOME: SANDBOX_HOME, CLAUDE_CONFIG_DIR: SANDBOX_CONFIG, PATH: "/usr/bin", LANG: "C.UTF-8", DISABLE_AUTOUPDATER: "1", ...(s.mcpToolTimeoutMs && { MCP_TOOL_TIMEOUT: String(s.mcpToolTimeoutMs) }) };
   const repo = mounts.filter((m) => m.path === "/repo"), rest = mounts.filter((m) => m.path !== "/repo");
   const args = [
     "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
@@ -757,11 +793,13 @@ const claudeAdapter = {
     if (!hint) throw new Error("the bundle has no claude arguments");
     let args = withoutResume(withModel(hint.args, t.model));
     if (t.resumeId) args = claudeResume(args, t.resumeId);
+    // A tool call may run as long as the run: the workspace tools send progress, and this bounds them for a client that does not ask for it.
+    const mcpToolTimeoutMs = t.bundle.mcpServers.length ? capOf(t.bundle) * 1000 : undefined;
     // macOS: the session store is the whole config directory (a resume finds its session there); otherwise one under tmp/.
-    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CLAUDE_CONFIG_DIR: t.sessionDir ?? `${t.mac.root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_OAUTH_TOKEN: t.token } });
+    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CLAUDE_CONFIG_DIR: t.sessionDir ?? `${t.mac.root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_OAUTH_TOKEN: t.token, ...(mcpToolTimeoutMs && { MCP_TOOL_TIMEOUT: String(mcpToolTimeoutMs) }) } });
     const agentsFile = hint.agents !== undefined ? join(t.taskDir, "agents.json") : undefined;
     if (agentsFile) writeFileSync(agentsFile, hint.agents ?? "", { mode: 0o600 });
-    return claudeSandbox({ claudeBin: t.bin, oauthToken: t.token, claudeArgs: args, mounts: t.mounts, agentsFile, mcpFile: t.mcpFile || undefined, sessionDir: t.sessionDir });
+    return claudeSandbox({ claudeBin: t.bin, oauthToken: t.token, claudeArgs: args, mounts: t.mounts, agentsFile, mcpFile: t.mcpFile || undefined, sessionDir: t.sessionDir, mcpToolTimeoutMs });
   },
   parse: parseClaudeOutput,
   guard: claudeMcpProblem,
@@ -3454,13 +3492,14 @@ function harness(c, b, beat, signal, adapter, root) {
       try { writeFileSync(groupFile, JSON.stringify({ pgid: p.pid, started }), { mode: 0o600 }); } catch { /* the slot lock still guards the slot */ }
     }
     let stderr = "", partial = "", tail = "", gone = false, timedOut = false, stopped = false, settled = false;
-    // The progress limit: any output line is progress, and so is a tool call still open (its own timeout bounds it).
+    // The progress limit: any output line is progress, and so is a tool call still open, up to its own limit and TOOL_GRACE_MS.
     /** @type {"idle" | "cap" | undefined} */
     let limit;
     let lastActive = Date.now();
     /** @type {string | undefined} */
     let lastText;
-    const open = new Set();
+    /** @type {Map<string, number>} each open tool call's id and the end of its cover */
+    const open = new Map();
     /** @type {string[]} the compacted output lines */
     const kept = [];
     /** @type {string[]} the arrival time of each kept line */
@@ -3497,7 +3536,7 @@ function harness(c, b, beat, signal, adapter, root) {
         keep(l, at);
         const act = adapter.activity?.(l);
         if (act) {
-          for (const id of act.opened) open.add(id);
+          for (const o of act.opened) open.set(o.id, Date.now() + o.limitMs + TOOL_GRACE_MS);
           for (const id of act.closed) open.delete(id);
           if (act.text) lastText = act.text.slice(-LAST_TEXT_CAP);
         }
@@ -3513,7 +3552,7 @@ function harness(c, b, beat, signal, adapter, root) {
     const timer = setTimeout(() => { timedOut = true; limit = "cap"; kill(); }, capOf(b) * 1000);
     const idleMs = b.idleSeconds && adapter.activity ? b.idleSeconds * 1000 : 0;
     const idleTimer = idleMs ? setInterval(() => {
-      if (open.size === 0 && Date.now() - lastActive >= idleMs && !limit) { timedOut = true; limit = "idle"; kill(); }
+      if (!limit && idleFor(Date.now(), lastActive, open.values()) >= idleMs) { timedOut = true; limit = "idle"; kill(); }
     }, Math.min(30_000, Math.max(1000, Math.floor(idleMs / 4)))) : undefined;
     const onAbort = () => { stopped = true; kill(); };
     const onGone = () => { gone = true; kill(); };
