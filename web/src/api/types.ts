@@ -897,6 +897,8 @@ export type TranscriptEntry = {
   truncated?: number;
   isError?: boolean;
   sub?: boolean;             // from a subagent (the explorer)
+  parent?: string;           // sub: the id of the tool call that started the subagent
+  id?: string;               // tool and result: the tool call's id, which pairs a call with its result
 };
 export type TranscriptView = { runId: number; transcript: AgentRunTranscript; entries: TranscriptEntry[]; omitted: number };
 /**

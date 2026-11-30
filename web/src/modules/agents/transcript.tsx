@@ -1,90 +1,24 @@
-// The full transcript of one attempt of a model call: model text, thinking, each tool call with its arguments and result. A run's
+// The full transcript of one attempt of a model call as a thread (thread.tsx): the model's text in full, tool calls with their
+// results, thinking and events folded to a line each. A run's
 // page (`/agents/<run>/transcript`) shows its newest stored transcript, or, until one is stored, the events its Task Runner
 // sent while the call ran, following them as they come.
-import { useState } from "react";
-import { BrainIcon, ChatTextIcon, DownloadSimpleIcon, FlagCheckeredIcon, GearSixIcon, TerminalWindowIcon, UserIcon, WrenchIcon } from "@phosphor-icons/react";
+import { DownloadSimpleIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
-import type { AgentRunTranscript, RunTranscriptView, TranscriptEntry, TranscriptView } from "../../api/types";
+import type { AgentRunTranscript, RunTranscriptView, TranscriptView } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { num } from "../../lib/format";
 import { Badge } from "../../ui/atoms/Badge";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { HostFrame, Page } from "../../ui/organisms/Page";
-import { cn } from "../../ui/cn";
+import { TranscriptThread } from "./thread";
 
-const KIND: Record<TranscriptEntry["kind"], { label: string; Icon: typeof ChatTextIcon }> = {
-  system: { label: "Session", Icon: GearSixIcon },
-  user: { label: "Prompt", Icon: UserIcon },
-  text: { label: "Model", Icon: ChatTextIcon },
-  thinking: { label: "Thinking", Icon: BrainIcon },
-  tool: { label: "Tool call", Icon: WrenchIcon },
-  result: { label: "Tool result", Icon: TerminalWindowIcon },
-  final: { label: "Result", Icon: FlagCheckeredIcon },
-  event: { label: "Event", Icon: GearSixIcon },
-};
 const OUTCOME: Record<AgentRunTranscript["outcome"], { label: string; tone: "ok" | "bad" | "warn" }> = {
   done: { label: "Done", tone: "ok" },
   failed: { label: "Failed", tone: "bad" },
   refused: { label: "Refused", tone: "warn" },
 };
-/** Lines of a long tool call or result shown before "Show all". */
-const FOLD_LINES = 14;
-
-const clock = (iso: string | null) => (iso ? new Date(iso).toISOString().slice(11, 19) : "");
 const kib = (n: number) => (n < 1024 * 1024 ? `${num(Math.max(1, Math.round(n / 1024)))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
-
-function EntryText({ e }: { e: TranscriptEntry }) {
-  const lines = e.text.split("\n");
-  const foldable = (e.kind === "tool" || e.kind === "result" || e.kind === "event") && lines.length > FOLD_LINES;
-  const [open, setOpen] = useState(false);
-  const shown = foldable && !open ? lines.slice(0, FOLD_LINES).join("\n") : e.text;
-  const mono = e.kind !== "text" && e.kind !== "thinking" && e.kind !== "user";
-  return (
-    <>
-      {e.text && (
-        <pre className={cn("whitespace-pre-wrap break-words text-sm leading-relaxed", mono ? "code rounded border border-line bg-sunken p-2 text-xs" : "font-sans", e.kind === "thinking" && "text-ink/70", e.isError && "border-bad/40")}>
-          {shown}
-        </pre>
-      )}
-      {(foldable || (e.truncated ?? 0) > 0) && (
-        <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-ink/60">
-          {foldable && (
-            <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="min-h-7 font-medium text-accent-ink hover:underline max-md:min-h-11">
-              {open ? t("Show less") : `${t("Show all")} (${num(lines.length)} ${t("lines")})`}
-            </button>
-          )}
-          {(e.truncated ?? 0) > 0 && (
-            <span>
-              {num(e.truncated!)} {t("more characters in the download")}
-            </span>
-          )}
-        </div>
-      )}
-    </>
-  );
-}
-
-function Entry({ e }: { e: TranscriptEntry }) {
-  const k = KIND[e.kind];
-  return (
-    <li className={cn("flex gap-3 py-3", e.sub && "border-l-2 border-line pl-3")}>
-      <k.Icon aria-hidden className={cn("mt-0.5 shrink-0 text-[16px]", e.isError ? "text-bad" : "text-ink/55")} />
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-baseline gap-x-2 text-xs">
-          <span className="font-semibold text-ink/80">{t(k.label)}</span>
-          {e.name && <span className="code text-ink">{e.name}</span>}
-          {e.sub && <span className="text-ink/60">{t("subagent")}</span>}
-          {e.isError && <span className="font-medium text-bad">{t("error")}</span>}
-          <span className="num ml-auto text-ink/50">{clock(e.at)}</span>
-        </div>
-        <div className="mt-1">
-          <EntryText e={e} />
-        </div>
-      </div>
-    </li>
-  );
-}
 
 function TranscriptBody({ v }: { v: TranscriptView }) {
   const x = v.transcript;
@@ -110,11 +44,7 @@ function TranscriptBody({ v }: { v: TranscriptView }) {
           {t("Download JSONL")}
         </a>
       </div>
-      <ol className="mt-3 divide-y divide-line">
-        {v.entries.map((e, i) => (
-          <Entry key={i} e={e} />
-        ))}
-      </ol>
+      <TranscriptThread entries={v.entries} />
       {v.omitted > 0 && (
         <p className="mt-2 text-sm text-ink/60">
           {num(v.omitted)} {t("more entries in the download")}
@@ -143,11 +73,7 @@ function LiveBody({ v }: { v: RunTranscriptView & { live: NonNullable<RunTranscr
           {num(x.earlier)} {t("earlier entries not shown")}
         </p>
       )}
-      <ol className="mt-3 divide-y divide-line">
-        {x.entries.map((e, i) => (
-          <Entry key={x.earlier + i} e={e} />
-        ))}
-      </ol>
+      <TranscriptThread entries={x.entries} base={x.earlier} live={v.running} />
     </>
   );
 }
