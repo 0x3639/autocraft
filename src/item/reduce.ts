@@ -613,7 +613,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult): void {
     if (known.has(k)) continue;
     known.add(k);
     const planned = f.blocking && row.goal === "merge" && row.approved !== null;
-    added.push({ n: ++n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, taskId: task.id, state: planned ? "planned" : "listed" });
+    added.push({ n: ++n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), taskId: task.id, state: planned ? "planned" : "listed" });
   }
   if (added.length) row.parts = [...row.parts, ...added];
 }

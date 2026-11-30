@@ -3,7 +3,7 @@
 // switch, and merges read GitHub live so the head has not moved.
 import type { Querier } from "../mirror.ts";
 import { refreshChecks } from "./pr-checks.ts";
-import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
+import { loadRepoGuards, loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
@@ -232,6 +232,18 @@ export async function guardCoreEffect(db: Db, ref: Ref, as: string | null): Prom
   const item = { scope: "item", action: { kind: "act" }, repo: ref.repo, number: ref.number, as: id } as unknown as GuardedItem;
   const repo = { scope: "repo", need: "comment", repo: ref.repo, as: id } as unknown as GuardedRepo;
   return { item, repo };
+}
+
+/**
+ * The item core's grant to file an item's follow-up issue in `repo`: guardCoreEffect's rule for the item, and, for a repo that is
+ * not the item's (a placement finding's upstream), that repo is tracked.
+ */
+export async function guardCoreFiling(db: Db, ref: Ref, as: string | null, repo: string): Promise<GuardedRepo | Refused> {
+  const g = await guardCoreEffect(db, ref, as);
+  if ("refused" in g) return g;
+  if (repo === ref.repo) return g.repo;
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) return { refused: `${ref.repo}#${ref.number}: ${repo} is not a tracked repo` };
+  return { ...g.repo, repo } as unknown as GuardedRepo;
 }
 
 /** The item core's grant for a run write of a PR at `head` (fork-run approval, a rerun of failed jobs): guardCoreEffect's rule. */
