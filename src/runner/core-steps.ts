@@ -94,7 +94,7 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o
 /**
  * `health-changed` for each layer whose health changed, as stored in the database (src/runner/core-health.ts), so a flip is
  * seen once whichever job finds it. The first item step under new code releases AutoCraft's own faults and re-checks every
- * item that waits on layer `harness`; a restart of the same code does not. Then the checks due (layersToProbe) run, and an
+ * item that waits on an infra layer or asks failed-twice; a restart of the same code does not. Then the checks due (layersToProbe) run, and an
  * infra wait on a layer whose result flipped is re-checked.
  */
 async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<number> {

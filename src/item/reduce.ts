@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
-import { HARNESS_KINDS, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
+import { HARNESS_KINDS, INFRA_LAYERS, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { FORK_WORKFLOWS_REASON } from "../core/rules.ts";
 import * as itemData from "../data/item/index.ts";
@@ -38,6 +38,8 @@ export type ReduceDeps = {
   itemsWaitingOn: typeof itemData.itemsWaitingOn;
   /** Items in the given states, of one repo: a default-branch move re-checks the repo's open questions. */
   itemsInStates: typeof itemData.itemsInStates;
+  /** Items with an open question of one kind: new code re-checks failed-twice questions, whose own-fault tries it releases. */
+  itemsWithOpenQuestion: typeof itemData.itemsWithOpenQuestion;
   waitsDue: typeof itemData.waitsDue;
   eventApplied: typeof itemData.eventApplied;
   insertEventLine: typeof itemData.insertEventLine;
@@ -93,7 +95,7 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 
 export const REDUCE_DEPS: ReduceDeps = {
   lockItemRow: itemData.lockItemRow, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
-  itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
+  itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
   insertEventLine: itemData.insertEventLine,
   insertTask: taskData.insertTask, loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
@@ -127,6 +129,13 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   // A question's cause can read the default branch: a failed-alone batch is set aside once the branch moves past its base, and
   // failures can be the default branch's. Questions carry no re-check key, so each default-branch head re-runs the repo's.
   if (event.kind === "main-ci") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
+  // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any
+  // layer, so every infra wait is re-checked (queuedHold tries again at once), and a failed-twice question whose tries were
+  // own faults loses its cause, so the step is tried again under the new code.
+  if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) {
+    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.filter((l) => l !== "harness").map((ref) => ({ kind: "infra" as const, ref })))));
+    items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
+  }
   const seen = new Set<string>();
   const out: Reduced[] = [];
   for (const item of items) {
@@ -545,7 +554,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
-      it.asks.push(failedTwiceAsk(task, task.id, d.why));
+      it.asks.push(failedTwiceAsk(task, task.id, d.why, end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work));
       break;
   }
 }
@@ -816,8 +825,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking") {
-      await d.withdraw(db, facts.question, n.why, at);
-      notes.push(`question withdrawn: ${n.why}`);
+      const why = facts.question.kind === "failed-twice" && lineKind === "health-changed" ? `new AutoCraft code tries again what failed for its own fault (${n.why})` : n.why;
+      await d.withdraw(db, facts.question, why, at);
+      notes.push(`question withdrawn: ${why}`);
     }
     const entering = (s: State) => state === s && original.state !== s;
     if (entering("merged") || entering("closed")) {

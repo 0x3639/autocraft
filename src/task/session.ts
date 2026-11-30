@@ -89,8 +89,8 @@ export type InputDeps = {
   isPr(db: Db, item: ItemKey): Promise<boolean>;
   /** The PR's diff at the task's head (the cached read), null when the task names no head. The session gets its text; a review's size check reads it before the seed. */
   prDiff(db: Db, task: Task): Promise<DiffResult | null>;
-  /** The failing checks' logs at the task's head, one text per check. */
-  ciLogs(db: Db, task: Task): Promise<{ check: string; text: string }[]>;
+  /** The failing checks' logs at the task's head, one text per check; `unread`: no failed step's log of the check could be read. */
+  ciLogs(db: Db, task: Task): Promise<{ check: string; text: string; unread?: true }[]>;
   ownerStatements(db: Db, item: ItemKey): Promise<string[]>;
   /** The default branch head, for a seed at `default-head` that names no commit. */
   defaultHead(db: Db, repo: string): Promise<string>;
@@ -254,7 +254,9 @@ export const inputDeps: InputDeps = {
     }
     if (r.kind === "skip") return [];
     return r.failure.checks.filter((c) => every || want.includes(c.name))
-      .map((c) => ({ check: c.name, text: c.steps.map((s) => `==> ${s.job} / ${s.step}\n${s.tail}\n`).join("\n") || "(no failed step's log could be read)\n" }));
+      .map((c) => c.steps.length
+        ? { check: c.name, text: c.steps.map((s) => `==> ${s.job} / ${s.step}\n${s.tail}\n`).join("\n") }
+        : { check: c.name, text: "(no failed step's log could be read)\n", unread: true as const });
   },
   ownerStatements: async (db, item) => (await relatedStatements(db, item.repo, item.number)).map((s) => `${s.where} (${s.at.slice(0, 10)}): ${s.text}`),
   async defaultHead(_db, repo) {
@@ -303,6 +305,11 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo),
   ]);
+  // A CI fix with no failing check's log to read has nothing to work from: no model runs, and the run ends on the github layer,
+  // whose retries and infra wait read the logs again (and new code re-checks it at once).
+  if (task.kind === "ci-fix" && logs.length && logs.every((l) => l.unread)) {
+    throw new InfraError("github", `no failed step's log of ${logs.map((l) => l.check).join(", ")} could be read`);
+  }
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);

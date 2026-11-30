@@ -17,6 +17,7 @@ import { lintPlan, readLint } from "../src/task/lint/index.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
 import { fitDiscussion, liveEntries, type LivePr, type Writers } from "../src/task/review/discussion.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
+import { infraLayerOf } from "../src/effects/infra.ts";
 import { runTask, sessionInput, sessionFor, TaskStoppedError, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import type { InputFile, Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -151,7 +152,7 @@ test("a stubbed runner drives a pushing turn through a gate refusal, a resumed t
   await t.close();
 });
 
-test("an issue's task gets no PR diff, and a delta review of an unchanged own diff ends accepted before any turn", async () => {
+test("an issue's task gets no PR diff, a CI fix with no readable failure log runs no model, and a delta review of an unchanged own diff ends accepted before any turn", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const inputs = {
@@ -166,6 +167,12 @@ test("an issue's task gets no PR diff, and a delta review of an unchanged own di
     assert.equal(input.diff, null);
     assert.equal(files.length, 0);
   }
+  // Every failing check's log unreadable: the run ends on the github layer, which reads the logs again; one readable log is enough.
+  const fix = task(12, { kind: "ci-fix", scope: null, pushes: true, trigger: { failingChecks: ["gate (windows)", "gate (linux)"] } });
+  const unread = (check: string) => ({ check, text: "(no failed step's log could be read)\n", unread: true as const });
+  await assert.rejects(sessionInput(db, fix, session, { run: run(12, 12), inputs: { ...inputs, ciLogs: async () => [unread("gate (windows)"), unread("gate (linux)")] } }), (e) => infraLayerOf(e) === "github");
+  const one = await sessionInput(db, fix, session, { run: run(12, 12), inputs: { ...inputs, ciLogs: async () => [unread("gate (windows)"), { check: "gate (linux)", text: "error[E0308]" }] } });
+  assert.equal(one.files.length, 2);
 
   const diff = (line: string) => `diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-x\n+${line}\n`;
   let after = diff("y");

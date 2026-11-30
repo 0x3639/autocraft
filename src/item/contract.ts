@@ -359,9 +359,11 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
 /**
  * The retry counts of one task kind at one head since `ItemRow.triesSince` (design 3.5); a `do` task counts on its own
  * (`triesKey`). `lastTaskId`: the newest counted task of the key. `forkWorkflows`: a counted task of the key found the head on a
- * fork that cannot take the default branch, which brings in CI workflow changes (`TaskResult.forkWorkflows`).
+ * fork that cannot take the default branch, which brings in CI workflow changes (`TaskResult.forkWorkflows`). `own`: how many of
+ * the `work` tries failed for AutoCraft's own fault (`FailedEnd.own`) under the code running now; such tries from before the
+ * last release by new code are not in `work`.
  */
-export type Tries = { head: string | null; since: string | null; work: number; infra: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean; lastTaskId?: number; forkWorkflows?: boolean };
+export type Tries = { head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean; lastTaskId?: number; forkWorkflows?: boolean };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
 export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
 /** The tries key of a task; null for a do spec not yet inserted (it has no tries). */
@@ -581,6 +583,8 @@ type FactsBase = {
   paused: Partial<Record<TaskKind | "merge", Pause>>;
   /** Unhealthy layers, with when they went unhealthy. */
   infra: Partial<Record<InfraLayer, string>>;
+  /** When newly deployed code last released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it ends infra waits from before it. */
+  released?: string;
   /**
    * The upstream pull requests of the item's live and requested autorepins, keyed by the task's instruction (the target as
    * written); none for a target that names no tracked repository.
@@ -707,7 +711,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `signed-in`: `{ kind: "access", ref: "login:<login>" }`.
  * - `switch-changed`, `breaker-changed`, `limit-changed`: `{ kind: "paused", ref }` as in the wait ref table; a
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
- * - `health-changed`: `{ kind: "infra", ref: <layer> }`.
+ * - `health-changed`: `{ kind: "infra", ref: <layer> }`; new code's release of AutoCraft's own faults (layer `harness`, healthy)
+ *   also re-checks every infra wait and the open failed-twice questions.
  * - `permissions-changed`: `{ kind: "github", ref: "item:<repo>#<n>" }` of the owner's items that wait on GitHub.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.
