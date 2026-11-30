@@ -74,7 +74,7 @@ export function implementEnd(_task: Task, report: SessionReport): RunEnd {
 
 export const implementKind: KindModule = {
   kind: "implement",
-  seed: () => ({ at: "default-head", ref: null }),
+  seed: () => ({ at: "default-head", ref: null, upstreams: true }),
   prompt: implementPrompt,
   scopeSentence: () => SCOPE_SENTENCES.implement ?? null,
   end: implementEnd,

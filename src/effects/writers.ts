@@ -184,17 +184,21 @@ async function deleteBranch(db: Db, d: WriterDeps, e: Of<"delete-branch">, row: 
  * Files a follow-up issue; `body` carries the row's marker, by which a resend finds the issue instead. What the filed issue
  * starts (the part's `filedAs`, a regression's fix) is the outbox's, after the write (src/effects/outbox.ts afterIssueFiled).
  */
-async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<{ number: number; url: string }> {
-  const repo = e.repo ?? e.item.repo;
-  const g = await guardCoreFiling(db, e.item, e.as, repo);
+async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<{ number: number; url: string; repo: string }> {
+  const g = await guardCoreFiling(db, e.item, e.as, e.repo ?? e.item.repo);
   if ("refused" in g) throw new Error(g.refused);
+  const repo = g.repo;
   if (mayHaveSent(row)) {
-    const line = (await marked(d, { repo, number: e.item.number }, "issues?state=all", ".pull_request == null and ", row))[0];
-    const [n, url] = line?.split(" ") ?? [];
-    if (n && url && Number.isInteger(Number(n))) return { number: Number(n), url };
+    // An earlier send may have filed it in the other repo the grant could name.
+    for (const r of new Set([repo, e.repo ?? repo, e.item.repo])) {
+      const line = (await marked(d, { repo: r, number: e.item.number }, "issues?state=all", ".pull_request == null and ", row))[0];
+      const [n, url] = line?.split(" ") ?? [];
+      if (n && url && Number.isInteger(Number(n))) return { number: Number(n), url, repo: r };
+    }
   }
-  return await createIssue({ db, login: ACTOR }, g, d.exec, { repo, target: itemId(e.item), title: e.title, body: e.body, action: "core-followup" },
+  const made = await createIssue({ db, login: ACTOR }, g, d.exec, { repo, target: itemId(e.item), title: e.title, body: e.body, action: "core-followup" },
     { by: "model", kind: "follow-up", model: null }, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
+  return { ...made, repo };
 }
 
 /**

@@ -162,11 +162,13 @@ test("code that belongs upstream is a non-blocking finding filed in the upstream
   await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "public" }]);
   for (const name of ["widget", "corelib"]) await addTrackedRepo(db, { name, by: "mira" });
   const reported = [
-    { title: "Move the colour parser to corelib", detail: "A general parser added here.", class: "regression", placement: { upstream: "CoreLib", issue_in: "upstream" }, file: "src/colour.rs", line: 3 },
+    { title: "Move the colour parser to corelib", detail: "A general parser added here.", class: null, placement: { upstream: "CoreLib", issue_in: "upstream" }, file: "src/colour.rs", line: 3 },
+    { title: "The colour parser drops the alpha channel", detail: "Broken here.", class: "regression", placement: { upstream: "corelib", issue_in: "upstream" } },
     { title: "Move the grid maths to elsewhere", detail: "Not a listed upstream.", class: null, placement: { upstream: "elsewhere", issue_in: "upstream" } },
   ];
-  const [moved, other] = findingsOf(reported, ["corelib"]);
-  assert.deepEqual([moved!.blocking, moved!.placement], [false, { upstream: "corelib", issueIn: "upstream" }], "a placement never blocks, whatever its class says");
+  const [moved, broken, other] = findingsOf(reported, ["corelib"]);
+  assert.deepEqual([moved!.blocking, moved!.placement], [false, { upstream: "corelib", issueIn: "upstream" }], "a placement never blocks");
+  assert.deepEqual([broken!.blocking, broken!.placement], [true, undefined], "a blocking class keeps the finding blocking, without its placement");
   assert.equal(other!.placement, undefined, "an upstream the task did not list is no placement");
   const r = await ensureItemRow(db, app, "pr", AT);
   const parts = [{ n: 1, title: moved!.title, detail: moved!.detail, source: "review" as const, blocking: false, file: moved!.file, line: moved!.line, placement: moved!.placement!, state: "listed" as const }];
@@ -176,5 +178,8 @@ test("code that belongs upstream is a non-blocking finding filed in the upstream
   await putRepos(db, { name: "widget", visibility: "private" });
   const [here] = await followUpEffects(db, app, AT);
   assert.ok(here?.kind === "open-issue" && here.repo === undefined && here.body.startsWith("Follow-up to #9."), "a private repo's code is not described in a public upstream");
+  await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "private" }]);
+  const [hidden] = await followUpEffects(db, app, AT);
+  assert.ok(hidden?.kind === "open-issue" && !hidden.body.includes("in corelib"), "a public repo's follow-up never names a private upstream");
   await tdb.close();
 });

@@ -437,7 +437,7 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
   const s = kind.seed(task);
   const ref = s.ref ?? (s.at === "default-head" ? await d.defaultHead(db, task.item.repo) : task.headAtStart);
   if (!ref) throw new Error(`task ${task.id} (${task.kind}): the seed ${s.at} names no commit`);
-  return { at: s.at, ref, ...(s.parents?.length ? { parents: s.parents } : {}) };
+  return { at: s.at, ref, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.upstreams && { upstreams: s.upstreams }) };
 }
 
 /**

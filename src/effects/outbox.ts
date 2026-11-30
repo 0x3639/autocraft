@@ -125,7 +125,8 @@ async function recheckHeld(db: Db, row: EffectRow, now: string): Promise<void> {
 async function afterIssueFiled(db: Db, effect: Extract<Effect, { kind: "open-issue" }>, result: unknown, now: string): Promise<unknown> {
   const number = (result as { number?: unknown } | null)?.number;
   if (typeof number !== "number") return result;
-  if (effect.part !== undefined) await markFiled(db, effect.item, effect.part, number, effect.repo);
+  const filedIn = (result as { repo?: unknown }).repo;
+  if (effect.part !== undefined) await markFiled(db, effect.item, effect.part, number, typeof filedIn === "string" ? filedIn : effect.repo);
   if (!effect.regression) return result;
   return { ...(result as object), fix: await onRegression(db, effect.item, number, now) };
 }

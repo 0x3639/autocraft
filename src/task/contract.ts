@@ -392,9 +392,10 @@ export type KindModule = {
   kind: TaskKind;
   /**
    * The tree the workspace starts from. `parents`: a merge commit seed's parents besides the task's head, which the gate's
-   * input carries (GateInput.parents).
+   * input carries (GateInput.parents). `upstreams`: the workspace also gets read-only clones of the tracked repos the item's
+   * repo depends on (src/task/upstreams.ts).
    */
-  seed(task: Task): { at: "head" | "merge-commit" | "default-head"; ref: string | null; parents?: string[] };
+  seed(task: Task): { at: "head" | "merge-commit" | "default-head"; ref: string | null; parents?: string[]; upstreams?: true };
   /** The instruction the session gets. */
   prompt(input: SessionInput): string;
   scopeSentence(task: Task): string | null;

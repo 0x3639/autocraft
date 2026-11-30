@@ -115,7 +115,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
       continue;
     }
     if (made) {
-      seeded = await afterSeed(e, ready, at);
+      seeded = await afterSeed(e, ready, at, seed.upstreams === true);
       break;
     }
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
@@ -132,16 +132,16 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     if (!await updateSession(db, session.id, { workspaceId: String(id), head: at })) throw new Error(`item session ${session.id} ended meanwhile`);
     session.head = at;
     e.log(`item session ${session.id}: workspace ${id} reseeded at ${short(at)}`);
-    seeded = await afterSeed(e, { ...ready, base_sha: at }, at);
+    seeded = await afterSeed(e, { ...ready, base_sha: at }, at, seed.upstreams === true);
     break;
   }
   return { id: String(id), repo, head: at, dependencies: seeded.dependencies, ...(seeded.upstreams && { upstreams: seeded.upstreams }) };
 }
 
-/** What a seeded tree gets, side by side: its crates when its lockfiles changed, and the upstream clones. */
-async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string): Promise<{ dependencies: DependencyFetch; upstreams?: UpstreamClones }> {
-  const [dependencies, upstreams] = await Promise.all([fetchIfNeeded(e, w, at), cloneUpstreams(e, w)]);
-  return { dependencies, ...(upstreams && { upstreams }) };
+/** What a seeded tree gets, side by side: its crates when its lockfiles changed, and the upstream clones when the seed asks. */
+async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams: boolean): Promise<{ dependencies: DependencyFetch; upstreams?: UpstreamClones }> {
+  const [dependencies, clones] = await Promise.all([fetchIfNeeded(e, w, at), upstreams ? cloneUpstreams(e, w) : undefined]);
+  return { dependencies, ...(clones && { upstreams: clones }) };
 }
 
 /**

@@ -57,7 +57,7 @@ function placementOf(v: unknown, upstreams: readonly string[]): Placement | unde
  * The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. A class makes a finding
  * blocking and null makes it not. A class word that names none keeps the finding blocking with no class, so the post-merge
  * classifier or a person reads it; with no class at all, `blocking: true` keeps it blocking with no class. A placement that
- * names one of `upstreams` (the task's list) makes the finding a placement finding, which never blocks.
+ * names one of `upstreams` (the task's list) makes a finding without a blocking class a placement finding, which never blocks.
  */
 export function findingsOf(v: unknown, upstreams: readonly string[] = []): Finding[] {
   if (!Array.isArray(v)) return [];
@@ -70,8 +70,10 @@ export function findingsOf(v: unknown, upstreams: readonly string[] = []): Findi
     if (!title) continue;
     const file = text(o.file, 300).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
-    const placement = placementOf(o.placement, upstreams);
-    const read = placement ? null : classOf(o.class);
+    const named = classOf(o.class);
+    // A finding with a blocking class stays blocking: its placement is dropped.
+    const placement = named && named !== "unknown" ? undefined : placementOf(o.placement, upstreams);
+    const read = placement ? null : named;
     const cls = read === "unknown" ? undefined : read;
     const blocking = read === "unknown" || (read === undefined ? o.blocking === true : read !== null);
     const why = cls ? text(o.why, WHY_CHARS) : "";

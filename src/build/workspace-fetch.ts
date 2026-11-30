@@ -17,6 +17,7 @@ import {
 } from "./workspace-pods.ts";
 import { cleanOutput, execInWorkspace, getWorkspace, type WorkspaceRow } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
+import { isFenced } from "../db/fence.ts";
 
 /** How long the call may take in all: the pod's start, its deadline and the diff, as the call row's deadline. */
 export const FETCH_CALL_MS = FETCH_START_MS + FETCH_DEADLINE_SEC * 1000 + 60_000;
@@ -25,7 +26,11 @@ const POLL_MS = 2000;
 const OK_LOG_BYTES = 4 * 1024;
 
 export type FetchResult = { text: string; isError?: boolean };
-export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null };
+/**
+ * `stable`: a name suffix the pod has instead of its call row's, one pod per workspace: a pod with that suffix from an earlier
+ * call (a job that restarted, an earlier pod of the workspace) is deleted, and gone, before the new one starts.
+ */
+export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string };
 
 const refused = (text: string): FetchResult => ({ text: `refused: ${text}`, isError: true });
 const failed = (text: string): FetchResult => ({ text: `failed: ${text}`, isError: true });
@@ -61,14 +66,25 @@ export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, ro
   const images = workspaceImages(s, o.defaultImage === undefined ? envVar("IMAGE") ?? null : o.defaultImage);
   if (typeof images === "string") return failed(images);
   const ns = s.namespace;
-  const name = fetchPodName(w.pod, row);
+  const name = fetchPodName(w.pod, o.stable ?? row);
   const started = now();
-  // A job that restarted mid-fetch finds the pod it made and waits for it instead of fetching again.
-  const prior = (await api.listPods(ns, fetchSelector(w.id))).find((p) => p.metadata.name === name && !p.metadata.deletionTimestamp);
-  if (!prior) {
-    const ci = ciLayoutOf(w) ?? undefined;
-    effect("build-launch");
-    await api.createPod(ns, workspaceFetchPodSpec({ s, envId: w.env_id, id: w.id, ...images, name, pvc: w.pvc, ...(ci ? { ci } : {}), command }));
+  try {
+    const pods = await api.listPods(ns, fetchSelector(w.id));
+    // A job that restarted mid-fetch finds the pod it made and waits for it instead of fetching again; a stable pod starts anew.
+    const prior = o.stable ? undefined : pods.find((p) => p.metadata.name === name && !p.metadata.deletionTimestamp);
+    if (o.stable) {
+      const gone = await removePods(api, ns, w.id, pods.filter((p) => p.metadata.name.endsWith(`-fetch-${o.stable}`)).map((p) => p.metadata.name), o.pollMs ?? POLL_MS, now);
+      if (gone) return failed(gone);
+    }
+    if (!prior) {
+      const ci = ciLayoutOf(w) ?? undefined;
+      effect("build-launch");
+      await api.createPod(ns, workspaceFetchPodSpec({ s, envId: w.env_id, id: w.id, ...images, name, pvc: w.pvc, ...(ci ? { ci } : {}), command }));
+    }
+  } catch (e) {
+    if (isFenced(e)) throw e;
+    await api.deletePod(ns, name).catch(() => {});
+    return failed(`the fetch pod could not be started: ${cleanOutput(Buffer.from((e as Error).message ?? String(e))).slice(0, 300)}`);
   }
   try {
     const pod = await finished(db, api, w, ns, name, started, o.pollMs ?? POLL_MS, now);
@@ -77,6 +93,22 @@ export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, ro
     return { pod, log, ms: now() - started, w };
   } finally {
     await api.deletePod(ns, name).catch(() => {});
+  }
+}
+
+/** How long earlier pods get to be gone (removePods). */
+const GONE_MS = 60_000;
+
+/** Deletes pods `names` of workspace `id` and waits until they are gone: null, or why they are not. */
+async function removePods(api: KubeApi, ns: string, id: number, names: string[], pollMs: number, now: () => number): Promise<string | null> {
+  if (!names.length) return null;
+  for (const n of names) await api.deletePod(ns, n);
+  const until = now() + GONE_MS;
+  for (;;) {
+    const left = (await api.listPods(ns, fetchSelector(id))).filter((p) => names.includes(p.metadata.name));
+    if (!left.length) return null;
+    if (now() > until) return `an earlier pod of the workspace (${left[0]!.metadata.name}) was not gone within ${GONE_MS / 1000} s`;
+    await new Promise((r) => setTimeout(r, pollMs));
   }
 }
 

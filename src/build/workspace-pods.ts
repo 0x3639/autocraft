@@ -170,8 +170,11 @@ rc=$?
 tail -c ${FETCH_LOG_TAIL} /tmp/fetch.log
 exit $rc`;
 
-/** The fetch pod of workspace call `row`, named after the workspace's pod: a job that restarts mid-fetch finds it again. */
-export const fetchPodName = (pod: string, row: number): string => `${pod}-fetch-${row}`;
+/**
+ * The fetch pod of workspace call `row` (or of a stable suffix, one pod per workspace), named after the workspace's pod: a job
+ * that restarts mid-fetch finds it again.
+ */
+export const fetchPodName = (pod: string, row: number | string): string => `${pod}-fetch-${row}`;
 export const fetchSelector = (id: number): string => `app.kubernetes.io/name=${WORKSPACE_APP},${FETCH_LABEL}=${id}`;
 
 /**

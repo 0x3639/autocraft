@@ -149,6 +149,6 @@ export function upstreamNote(u: UpstreamClones | undefined): string | null {
 
 /** The repin steps of an implementation whose fix is already upstream, for each upstream with a clone; empty when there is none. */
 export function upstreamRepinLines(u: UpstreamClones | undefined): string[] {
-  const steps = (u?.upstreams ?? []).filter((x) => !x.skipped).map((x) => repinSteps(x.slug, "the chosen commit"));
+  const steps = (u?.upstreams ?? []).filter((x) => !x.skipped && x.head).map((x) => repinSteps(x.slug, "the chosen commit"));
   return steps.length ? [...steps.map((s) => `- ${s[0]}`), steps[0]![1]!] : [];
 }

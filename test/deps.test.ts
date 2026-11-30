@@ -205,6 +205,7 @@ test("an implementation's message names each upstream's clone, pin and history, 
     upstreams: [
       { repo: "lib", slug: "acme/lib", dir: `${UPSTREAM_DIR}/lib`, branch: "main", pins, skipped: null, ...found },
       { repo: "secret", slug: "acme/secret", dir: `${UPSTREAM_DIR}/secret`, branch: "main", pins: [], head: null, missing: [], skipped: "it is not a public repository" },
+      { repo: "broken", slug: "acme/broken", dir: `${UPSTREAM_DIR}/broken`, branch: "main", pins: [], head: null, missing: [], skipped: null },
     ],
   };
   const note = upstreamNote(clones)!;
@@ -217,5 +218,6 @@ test("an implementation's message names each upstream's clone, pin and history, 
   const withUp = implementPrompt({ ...input, upstreams: clones });
   assert.ok(withUp.includes("https://github.com/acme/lib") && withUp.includes("rebuild Cargo.lock"), "the repin steps of the cloned upstream");
   assert.ok(!withUp.includes("https://github.com/acme/secret"), "no repin steps for an upstream with no clone");
+  assert.ok(!withUp.includes("https://github.com/acme/broken"), "no repin steps for an upstream whose clone failed");
   assert.ok(!implementPrompt(input).includes("rebuild Cargo.lock"), "a repo without upstreams gets no repin steps");
 });

@@ -16,6 +16,8 @@ import { PR_DIFF_PATH } from "../workspace.ts";
 import { loadRepoDeps } from "../../data/deps/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
 import { repoGuidance } from "../../prompts/index.ts";
+import { ensurePrompts } from "../../data/prompts/index.ts";
+import { loadRepos } from "../../data/mirror/index.ts";
 
 export type { KindContext } from "../contract.ts";
 
@@ -30,13 +32,18 @@ export type ReviewContextDeps = {
   upstreams(db: Db, repo: string): Promise<string[]>;
 };
 
-/** The tracked repos a repo with guidance depends on (repo_deps), by name. */
+/**
+ * The tracked repos a repo with guidance depends on (repo_deps), by name. A public repo's list leaves out upstreams that are not
+ * public, so its review never names one.
+ */
 export async function guidedUpstreams(db: Db, repo: string): Promise<string[]> {
+  await ensurePrompts(db);
   if (!repoGuidance(repo).trim()) return [];
   const names = [...new Set((await loadRepoDeps(db, { repos: [repo] })).map((d) => d.upstream))].filter((u) => u !== repo);
   if (!names.length) return [];
-  const tracked = await loadTrackedRepos(db, names);
-  return names.filter((n) => tracked.has(n));
+  const [tracked, repos] = await Promise.all([loadTrackedRepos(db, names), loadRepos(db, { names: [repo, ...names], all: true })]);
+  const pub = (r: string): boolean => repos.get(r)?.visibility?.toLowerCase() === "public";
+  return names.filter((n) => tracked.has(n) && (!pub(repo) || pub(n)));
 }
 
 export const reviewContextDeps: ReviewContextDeps = {

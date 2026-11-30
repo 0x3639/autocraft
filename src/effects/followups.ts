@@ -55,22 +55,23 @@ async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[]): Promise<
 }
 
 /**
- * Where each placement part's follow-up is filed, by part number: its upstream when the review said the guidance files such work
- * there, the upstream is tracked, and nothing private leaves its repo (the item's repo is public, or the upstream is not); else
- * the item's repo (absent from the map).
+ * The placement parts' upstreams: where each part's follow-up is filed, by part number (its upstream when the review said the
+ * guidance files such work there, the upstream is tracked, and nothing private leaves its repo: the item's repo is public, or the
+ * upstream is not; else the item's repo, absent from the map), and the upstreams a body may name (all but a non-public upstream
+ * of a public repo, as the issue may still be filed in the item's repo; src/github/guard.ts guardCoreFiling).
  */
-async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Promise<Map<number, string>> {
-  const out = new Map<number, string>();
-  const asked = parts.filter((p) => p.placement?.issueIn === "upstream" && p.placement.upstream !== item.repo);
-  if (!asked.length) return out;
-  const names = [...new Set(asked.map((p) => p.placement!.upstream))];
+async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Promise<{ filed: Map<number, string>; named: Set<string> }> {
+  const filed = new Map<number, string>();
+  const placed = parts.filter((p) => p.placement && p.placement.upstream !== item.repo);
+  if (!placed.length) return { filed, named: new Set() };
+  const names = [...new Set(placed.map((p) => p.placement!.upstream))];
   const [tracked, repos] = await Promise.all([loadTrackedRepos(db, names), loadRepos(db, { names: [item.repo, ...names], all: true })]);
   const pub = (r: string): boolean => repos.get(r)?.visibility?.toLowerCase() === "public";
-  for (const p of asked) {
+  for (const p of placed) {
     const up = p.placement!.upstream;
-    if (tracked.has(up) && (pub(item.repo) || !pub(up))) out.set(p.n, up);
+    if (p.placement!.issueIn === "upstream" && tracked.has(up) && (pub(item.repo) || !pub(up))) filed.set(p.n, up);
   }
-  return out;
+  return { filed, named: new Set(names.filter((n) => !pub(item.repo) || pub(n))) };
 }
 
 /**
@@ -97,11 +98,12 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string): Promis
   // Listed parts are filed only for items a person approved (design 2.1); a goal review's PR merged by hand files none.
   if (row.approved) {
     const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined);
-    const elsewhere = await placementRepos(db, item, listed);
+    const { filed, named } = await placementRepos(db, item, listed);
     for (const p of listed) {
       const text = p.detail || p.title;
-      const body = p.placement ? `${text}\n\nThis code belongs in ${p.placement.upstream}, following the guidance of ${item.repo}.` : text;
-      add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.n, elsewhere.get(p.n));
+      const up = p.placement?.upstream;
+      const body = up ? `${text}\n\nThis code belongs ${named.has(up) ? `in ${up}` : "in an upstream repository"}, following the guidance of ${item.repo}.` : text;
+      add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.n, filed.get(p.n));
     }
   }
   for (const t of await tasksOf(db, item)) {
