@@ -22,7 +22,7 @@ const settings = (o: Partial<UserSettings> = {}): UserSettings => ({
 const view = (runners: RunnerRow[], set: Record<string, Partial<UserSettings>> = {}, pending: Record<string, number> = {}): RouteView => ({
   snapshot: {
     at: NOW, runners, settings: new Map(Object.entries(set).map(([l, s]) => [l, settings(s)])), cooled: new Map(), denied: new Set(),
-    leasedByLogin: new Map(runners.map((r) => [r.login, { leased: r.leased, interactive: 0, bound: 0 }])), started: { live: [], prs: [] },
+    leasedByLogin: new Map(runners.map((r) => [r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }])), started: { live: [], prs: [] },
   },
   accepted: { top: ["opus"], mid: ["sonnet"], small: ["haiku"] }, pending: new Map(Object.entries(pending)), interactivePending: new Map(), now: NOW,
 });
@@ -104,6 +104,7 @@ test("a question the sender's runner cannot take goes to another user's Interact
   assert.equal(routeTasks(v(), [ask("push")]).get(1), undefined);
   assert.equal(routeTasks(v(), [ask("read-only", true)]).get(1), undefined);
   assert.equal(routeTasks(view([offline, runner("ola")]), [ask("read-only")]).get(1), undefined);
+  assert.equal(routeTasks(view([offline, runner("ola", { role: "operator" })]), [ask("read-only")]).get(1), undefined, "an operator's default slot serves Discord calls only");
   // The composer's state says the same, and a full Interactive lane reads busy.
   assert.equal(talkOf(v(), "mira", "app", { quiet: false, ahead: 0 }).state, "opted-in");
   assert.equal(talkOf(view([offline, runner("ola")]), "mira", "app", { quiet: false, ahead: 0 }).state, "none");

@@ -23,7 +23,6 @@ import type { Tier } from "../remote/protocol.ts";
 import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
-import { slotsOf } from "../remote/interactive-slots.ts";
 
 const lower = (s: string) => s.toLowerCase();
 const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
@@ -55,7 +54,8 @@ export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
     m.set(lower(r.login), (m.get(lower(r.login)) ?? 0) + 1);
   }
   for (const [login, n] of pending) pending.set(login, Math.max(0, n - (snapshot.leasedByLogin.get(login)?.bound ?? 0)));
-  for (const [login, n] of interactivePending) interactivePending.set(login, Math.max(0, n - (snapshot.leasedByLogin.get(login)?.interactive ?? 0)));
+  // Only question calls stand for question runs: a Discord call or a command reading leased on the same slots is no run's.
+  for (const [login, n] of interactivePending) interactivePending.set(login, Math.max(0, n - (snapshot.leasedByLogin.get(login)?.asks ?? 0)));
   return { snapshot, accepted, pending, interactivePending, now: nowMs };
 }
 
@@ -105,7 +105,8 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
   const takers = turn ? active.filter((r) => offers(r, turn)) : active;
   if (!takers.length || tiers.some((t) => !active.some((r) => offers(r, t)))) return { ok: false, why: "no-model" };
   if (lane === "interactive") {
-    const slots = slotsOf(settingsOf(s, login).interactiveSlots, takers[0]!.role ?? "");
+    // Other people's questions only on slots the user set: an operator's default slot serves Discord calls alone.
+    const slots = settingsOf(s, login).interactiveSlots ?? 0;
     if (slots <= 0) return { ok: false, why: "not-opted-in" };
     const used = (s.leasedByLogin.get(key)?.interactive ?? 0) + (v.interactivePending.get(key) ?? 0);
     return slots - used > 0 ? { ok: true, room: slots - used } : { ok: false, why: "busy" };
