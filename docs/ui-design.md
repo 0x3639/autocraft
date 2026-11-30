@@ -93,22 +93,35 @@ Rules:
 
 ### Items
 
-- `/items` is one browser: the search box with qualifiers, the "Match: Words | Meaning" toggle (in the Filters panel on phones) and the Filters button on one row; the active filters as removable chips; the Filters panel, closed by default; then the views as chips. Grammar and views: dashboard-spec.md, Items.
-- Each filter in the panel is a select over one qualifier with its label above it; the empty option is "Any". A value typed in the box that a list lacks still shows as picked. The Filters button counts the active filters. Qualifiers the server did not apply are listed as not applied, in warning text.
-- Every change of the query adds one history entry; the query and the page offset are the URL (`?q=is:open+label:bug&offset=50`).
-- Desktop rows have two lines: `ItemRef` without its GitHub button (kind icon, `repo#number`, title), then AutoCraft's state and the markers, size (`S`, `M`, `L`, `XL`), CI, counts, the linked item and the labels as `LabelPill`s. A right column holds the GitHub button over the author, a team icon for authors on the team, and the time. A row click opens the item in the side panel, which shows only while an item is open, and the row is marked selected.
-- Phone rows have three lines, the last two starting under the title text: the item link at full width (no GitHub button; it covers the row); one strip that never wraps with the state, priority, size, CI, comments and linked item, each in a fixed-width slot so they line up from row to row (a missing value takes no slot); then "Asks you", Duplicate and two labels with "+n", and the author, team icon and time at the right.
-- The views wrap to at most two lines; the rest go into a More menu. The search row wraps the Match toggle and the Filters button under the box when it is narrow.
+- `/items` is one page with two panes: the list, and the item named by `open=` beside it. With nothing open, the list is centred at most 896 px wide. With an item open, the list takes 34 % of the content (22 to 60 %) and the item pane the rest; the divider between them is a focusable separator ("Resize the item list") that the pointer, arrow keys, Home and End move. The widths are kept per viewer (`layoutStorage(login)`, localStorage).
+- Phones (< 768 px) show the list or the item, never both: a row opens the item's full page, and an `open=` link shows the item with a back link to the list.
+- The page never scrolls. The list pane scrolls its rows under a sticky search block; the command bar sits under the rows while rows are ticked. The item pane's header stays put and its body scrolls.
+- The search block: the title, the search box with qualifiers and the Filters button on one row (the button shows only its icon in a narrow pane), then the quick views. The Filters panel is closed by default; each filter is a select over one qualifier with its label above it, and the empty option is "Any". The active filters show as removable chips; qualifiers the server did not apply are listed as not applied, in warning text. The query is the URL (`?q=is:open+label:bug`). Grammar and views: dashboard-spec.md, Items.
+- Rows: a checkbox (staff), the item link (`ItemRef` without its GitHub button; it covers the row), the row facts, and the state sentence. The open row has an accent edge and `aria-current`.
+- Wide rows (list pane 520 px and wider): one wrapping line of facts: "Asks you" or "No Task Runner", the state badge with its icon and step ("Working · Review"), priority, Duplicate, size (`S`, `M`, `L`, `XL`), CI, comments, Discord mentions, the linked item and the labels as pills; then the state sentence. A right column holds the GitHub button over the author, a team icon for authors on the team, and the time.
+- Narrow rows (phones, and a list pane under 520 px): one strip that never wraps with the state (icon and a short word), priority, size, CI, comments, linked item and Discord mentions, each in a fixed-width slot so they line up from row to row (a missing value takes no slot); the state sentence on one line; then "Asks you" or "No Task Runner", Duplicate and labels up to two pieces with "+n", and the author, team icon and time at the right. The GitHub button leaves the row; the item header has it.
+- Every fact has an accessible name ("Priority P1", "Size S", "CI passed", "6 comments", "Closes #12029", "On the team"); a short state word carries the full state for screen readers.
+
+| URL | Shows |
+|---|---|
+| `/items?q=…` | The list |
+| `/items?q=…&open=photocraft/12031` | The list and the item beside it (`open=photocraft%2312031` also works) |
+| `/items/photocraft/12031` | The item's full page |
+| `…&tab=github` | The item's GitHub tab |
+
+| Key | In the list |
+|---|---|
+| `j` / `k`, ↓ / ↑, Home / End | Move focus between the rows' links. With an item open, the focused row opens after 250 ms, replacing the history entry |
+| Enter | Opens the focused row, pushing a history entry |
+| `x` | Ticks the focused row |
+| `o` | Full page of the open item |
+| Esc, in the item pane outside a text box | Closes the item; focus returns to its row |
 
 ### Home
 
 - One Task Runner line first ("0 Task Runners connected", "3 others available"), then problems (Needs attention: each row links to what it names and carries its action, such as Resume or Release, at its right), then the reader's own items: those they started, approved, held, resumed, answered or wrote about, newest conversation entry first. Show more opens `/items?filter=mine`. Viewers see the recently updated items of the repos they can see instead.
 - Each row has its item link and GitHub button and the conversation's last message. A row whose open question is addressed to the reader is marked, and the Home entry in the sidebar counts those questions.
 - Editable fields use 16 px text on phones, so the page does not zoom on focus.
-
-### Items
-
-- The Items page is one paged list with a search box that takes qualifiers, a row of views, a Filters panel, and a command bar pinned under the list while rows are ticked, which runs a command on the ticked rows, each on its own (dashboard-spec.md, Items).
 
 ### Item page
 
@@ -160,12 +173,13 @@ The top bar shows the reader's role badge (Operator / Maintainer / Viewer).
 
 ### Item detail
 
-One column (at most `max-w-3xl`), the same in the page and in the panel the Items list opens beside itself; on phones the list opens the page.
+One item pane (`ItemPane`), the same beside the Items list (split) and on the item's full page (`/items/:repo/:number`); the full page gives it the content width.
 
-- Header: the item's `ItemRef` (kind and state icon, `repo#number`, title) and the GitHub button, then the `StateLine`: the label as a `Badge` (tone per label: Working accent, Waiting and Waiting for author warn, Needs answer bad, Merged merged, the rest neutral) and the one state sentence, marked when the wait is past its bound. Below it, an issue's implementation PR or the issue a PR fixes.
-- Tabs (`Tabs`): **AutoCraft** (the default) and **GitHub**.
+- Header, which never scrolls: the item's `ItemRef` (kind and state icon, `repo#number`, title) as the heading, then the GitHub button; in a split Full page (`o`) and Close (Esc), on the full page Show list, which returns to the list with its last search and this item beside it. On phones a back link to the list replaces them. Under it the `StateLine`: the label as a `Badge` (tone per label: Working accent, Waiting and Waiting for author warn, Needs answer bad, Merged merged, the rest neutral) and the one state sentence, marked when the wait is past its bound. Then one line of facts, hidden on phones: approved for merge by, weight when not normal, an issue's implementation PR or the issue a PR fixes, and the head.
+- Body, which scrolls inside the pane under its tabs (`Tabs`): **AutoCraft** (the default) and **GitHub** (`tab=github`).
 - AutoCraft tab: the open question (`QuestionBox`: the recommendation, what a yes runs, the answer box) for readers who may act; the numbered parts with their state, marking a part that blocks the merge; the chat box (`RequestBox`), which sends a command, an answer or a question; the history, one line per `item_events` row oldest first, each with its time; and the tasks, each with its kind, state, outcome and number of tries.
 - GitHub tab (`GithubTab`): the item's text and conversation as the mirror has them, and a pull request's CI summary.
+- While the item read loads, the header shows the ref and the body placeholder lines; an item the reader cannot read shows "photocraft#12031 is not tracked by AutoCraft, or you cannot see it." with Retry.
 - Every line is plain words from `view()`: the page draws no state of its own.
 
 ### Progress (part of Stats)
