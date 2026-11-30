@@ -15,7 +15,7 @@ import type { TaskSpec } from "../../task/contract.ts";
 export { ciMedianMsOf } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
-export { addNotes, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, type NoteRow } from "./notes.ts";
+export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
   if (text === null || text === undefined) return fallback;
@@ -503,6 +503,18 @@ export async function insertEventLine(db: Db, line: Omit<EventLine, "id">, event
 export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Promise<boolean> {
   const q = queryDb(db);
   return !!(await q.get(q.k.selectFrom("item_events").select("id").where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey)));
+}
+
+/**
+ * What a person's command or answer under `eventKey` on the item came to: its history line (null when it has none) and whether
+ * it ran commands (an answer read as nothing did not); null when the item has no event under the key.
+ */
+export async function saidEventOf(db: Db, item: ItemKey, eventKey: string): Promise<{ line: string | null; ran: boolean } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_events").select(["kind", "data", "line"]).where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey));
+  if (!r) return null;
+  const data = parse<{ commands?: unknown } | null>(r.data, null);
+  return { line: r.line, ran: r.kind === "command" || (r.kind === "answer" && Array.isArray(data?.commands)) };
 }
 
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */

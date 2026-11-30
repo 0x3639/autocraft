@@ -58,6 +58,8 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
     queueReading: async (_db, m) => { queued.push(m); },
     message: async (_db, item, key) => (events.find((e) => e.kind === "message" && e.key === key && e.item.number === item.number) as Extract<ItemEvent, { kind: "message" }> | undefined) ?? null,
     applied: async (_db, item, key) => events.some((e) => e.key === key && e.item.number === item.number),
+    said: async (_db, item, key) => (events.some((e) => e.key === key && e.item.number === item.number && e.kind === "command") ? { line: "Approved for merge by mira.", ran: true } : null),
+    write: async (_db, fn) => await fn(),
     slug: async () => [],
   };
   return { store, events, notes, queued, now: () => state };
@@ -174,17 +176,47 @@ test("on a surface that takes a late reply, text the parser cannot read is recor
   // A job that resumes after a restart finds the reply and applies nothing again.
   await readMessage(null as never, w.queued[0]!, { store: w.store, now: () => AT, readers });
   assert.equal(w.events.length, 3);
+
+  // A job that stopped after it applied the reading, before it replied, answers with what ran and reads nothing again.
+  w.events.pop();
+  let reads = 0;
+  await readMessage(null as never, w.queued[0]!, { store: w.store, now: () => AT, readers: { ...readers, translate: async () => (reads++, { command: "merge", confidence: 0.9 }) } });
+  assert.equal(reads, 0);
+  assert.deepEqual(w.events.map((e) => e.kind), ["message", "command", "reply"]);
+  assert.equal(w.events[2]!.kind === "reply" && w.events[2]!.text, "Approved for merge by mira.");
 });
 
-test("with no Task Runner that can read, plain commands run and free text is refused at once; a note to a person runs nothing and needs none", async () => {
+test("a replayed surface message is recorded and read once, and its reply goes to the surface once, from the first item", async () => {
+  const w = world(rowOf(), null);
+  w.store.facts = async (_db, item) => factsOf({ ...w.now().row, item }, null);
+  w.store.tracked = async () => new Set(["photocraft"]);
+  const readers = { choose: async () => null, translate: async () => ({ command: "hold", confidence: 0.9 }), score: async () => 0.97 };
+  const items = [ITEM, { repo: "photocraft", number: 13 }];
+  const sent = () => request(null as never, { actor: { login: "mira", githubId: 1 }, on: null, items, text: "pause these two", via: "discord", replyTo: "discord:1/2/3" },
+    { store: w.store, now: () => AT, readers, replyLater: true });
+  const [a, b] = [await sent(), await sent()];
+  assert.equal(a.kind === "waiting" && b.kind === "waiting" && a.said === b.said, true, "the same message key");
+  assert.deepEqual(w.events.map((e) => e.kind), ["message", "message"]);
+  assert.equal(w.queued.length, 1);
+  await readMessage(null as never, w.queued[0]!, { store: w.store, now: () => AT, readers });
+  const replies = w.events.filter((e): e is Extract<ItemEvent, { kind: "reply" }> => e.kind === "reply");
+  assert.equal(replies.length, 2);
+  assert.deepEqual(replies.map((r) => !!r.replyTo), [true, false]);
+  assert.deepEqual(replies[0]!.replyTo?.items?.map((x) => x.item.number), [12, 13]);
+});
+
+test("with no Task Runner that can read, plain commands run, free text is read and says no Task Runner was free; a note to a person runs nothing and needs none", async () => {
   const none = (w: ReturnType<typeof world>) => { w.store.talk = async () => ({ state: "none", changes: false }); return w; };
-  const opts = (w: ReturnType<typeof world>) => ({ ...DASHBOARD, store: w.store, now: () => AT, readers: { choose: async () => null, translate: async () => null, score: async () => null } });
+  const opts = (w: ReturnType<typeof world>) => ({ ...DASHBOARD, store: w.store, now: () => AT, readers: { choose: async () => null, translate: async () => "no-runner" as const, score: async () => null } });
   const ask = (w: ReturnType<typeof world>, text: string) => request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text, via: "dashboard" }, opts(w));
 
   const free = none(world(rowOf(), null));
   const r = await ask(free, "get this in");
-  assert.equal(r.kind === "refused" && r.code, "no-runner");
-  assert.equal(free.events.length, 0);
+  assert.equal(r.kind, "waiting");
+  await readMessage(null as never, free.queued[0]!, opts(free));
+  const reply = free.events.at(-1)!;
+  assert.match(reply.kind === "reply" ? reply.text : "", /Task Runner/);
+  assert.equal(free.now().row.goal, null);
   assert.equal((await ask(none(world(rowOf(), null)), "merge")).kind, "applied");
 
   const n = none(world(rowOf(), null));

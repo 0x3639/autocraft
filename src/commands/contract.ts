@@ -59,6 +59,8 @@ export type Request = {
   via: Surface;
   /** Where a reply goes back on the surface (a Discord interaction, a comment id). */
   replyTo?: string;
+  /** The sender's keyed hash on the reply surface (Discord): a late reply's thread follow records it, for a deletion request. */
+  replyAuthor?: string;
   /** The question the text answers, when the surface knows it. */
   questionId?: number;
   /** The pull request's head the person saw: the head the comment was written at, or the head of the dashboard's view. */

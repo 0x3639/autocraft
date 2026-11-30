@@ -11,6 +11,7 @@ import { loadQuiet } from "../../data/security/index.ts";
 import type { Db } from "../../db/index.ts";
 import { t } from "../../i18n/index.ts";
 import { historyFor } from "../api/v2/common.ts";
+import { visibleTo } from "../api/visible.ts";
 import type { User } from "../types.ts";
 
 const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
@@ -39,7 +40,7 @@ export async function getItemV2(db: Db, user: User, item: ItemKey): Promise<{ he
 
 /** `my_items`: the open questions addressed to the user, the notes to them they have not read, and the user's own open items, newest first. */
 export async function myItemsV2(db: Db, user: User): Promise<{ header: string; data: Record<string, unknown> }> {
-  const [asked, noteRows] = await Promise.all([openQuestionsFor(db, user.login), unreadNotes(db, user.login)]);
+  const [asked, noteRows] = await Promise.all([openQuestionsFor(db, user.login), visibleTo(db, user).then((repos) => unreadNotes(db, user.login, repos))]);
   const keys = await itemsOfLogin(db, user.login, ["idle", "working", "waiting", "asking", "parked"], 500);
   const [askedViews, openViews] = await Promise.all([views(db, asked.map((q) => ({ repo: q.item.repo, number: q.item.number }))), views(db, keys)]);
   const login = user.login.toLowerCase();
