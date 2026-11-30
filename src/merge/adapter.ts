@@ -8,7 +8,7 @@ import { guardQueuedBatch, guardQueuedMerge } from "../github/guard.ts";
 import { sizeOf } from "../core/rules.ts";
 import type { Identity } from "../github/identity.ts";
 import { loadJobs } from "../data/jobs/index.ts";
-import { mergeQueueRows } from "../data/item/index.ts";
+import { allMergeQueueRows, mergeQueueRows } from "../data/item/index.ts";
 import { compareQueueRank } from "./rank.ts";
 import { getBatch, loadBatchRun, loadBatches } from "../data/merge/index.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, type BatchView } from "../data/merge/types.ts";
@@ -214,7 +214,9 @@ export async function runQueue(db: Db, queue: MergeQueue, job: MergeJob, deps: P
       try {
         // The rows read under the lease: what this round covers, so a row queued after it is a new round's.
         const rows = await mergeQueueRows(db, repo);
-        const q = given ?? rankQueue(repo, rows);
+        // A queue read before the pass keeps only the entries still queued at the same head: a row may have left the queue since.
+        const queued = new Set(rows.map((r) => `${r.item.number}@${r.mergeQueued!.head}`));
+        const q = given ? { repo, entries: given.entries.filter((e) => queued.has(`${e.item.number}@${e.head}`)) } : rankQueue(repo, rows);
         const covered = new Map(q.entries.map((e) => [e.item.number, e.head]));
         seen = new Set(rows.filter((r) => covered.get(r.item.number) === r.mergeQueued!.head).map(markOf));
         batches.push(...await onePass(db, q, job, apply, deps, log));
@@ -319,6 +321,11 @@ export async function mergeCallLive(db: Db, started: MergeStarted): Promise<bool
  */
 export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
   return rankQueue(repo, await mergeQueueRows(db, repo));
+}
+
+/** Every repo's queue that has entries, ranked as `queueOf` says, from one read of the queued rows. */
+export async function queuesOf(db: Db): Promise<Map<string, MergeQueue>> {
+  return new Map([...await allMergeQueueRows(db)].map(([repo, rows]) => [repo, rankQueue(repo, rows)]));
 }
 
 /** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says. */

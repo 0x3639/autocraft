@@ -784,6 +784,8 @@ CREATE TABLE IF NOT EXISTS merges (
   ci TEXT, mergeable TEXT             -- CI and mergeable state GitHub reported at the attempt
 );
 CREATE INDEX IF NOT EXISTS merges_item ON merges(repo, number, at);
+-- The PRs merged since a time (countMerges, the daily merge limit), read without the refusals or older merges.
+CREATE INDEX IF NOT EXISTS merges_merged_at ON merges(at, repo, number) WHERE outcome = 'merged';
 
 -- Full-text search over item titles and bodies and comment bodies. Both are
 -- external-content tables (the text stays in items and comments only), kept
@@ -3472,6 +3474,12 @@ CREATE TABLE IF NOT EXISTS item_state (
 -- The re-check index: an event that carries a (kind, ref) key re-runs exactly the items waiting on it.
 CREATE INDEX IF NOT EXISTS item_state_wait ON item_state(wait_kind, wait_ref) WHERE state = 'waiting';
 CREATE INDEX IF NOT EXISTS item_state_state ON item_state(state);
+-- The merge queues of all repos (mergeQueueRows), read without the rows that are not queued.
+CREATE INDEX IF NOT EXISTS item_state_queue ON item_state(repo, number) WHERE merge_head IS NOT NULL;
+-- The PRs the CI read picks from (ciReadRows): open states with a goal; the query names these terms as literals.
+CREATE INDEX IF NOT EXISTS item_state_ci ON item_state(repo, number) WHERE kind = 'pr' AND state IN ('working', 'waiting', 'asking');
+-- The rows changed since a time (statusCandidates' changedSince).
+CREATE INDEX IF NOT EXISTS item_state_updated ON item_state(updated_at);
 
 -- A piece of work on an item. kind: review | fix | ci-fix | conflict | update | implement | do. scope: a review's scope
 -- (full, delta, final, post-merge, issue) or a do task's form (push, read-only). state: queued | running | done | cancelled.

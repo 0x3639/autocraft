@@ -69,6 +69,15 @@ export type DbEvent =
   /** A write transaction ended; `holdMs` is how long it held the write lock. */
   | { kind: "write-lock"; holdMs: number; site: string };
 
+/** Options of `db.observe`. */
+export interface ObserveOpts {
+  /**
+   * Fill each event's `site` with the code that made the call (its label, or a stack frame). A stack capture per statement is
+   * costly, so it is taken only while an observer asks for it; otherwise `site` is empty.
+   */
+  sites?: boolean;
+}
+
 /** Options of a QueryDb read. */
 export interface QueryOpts {
   /**
@@ -187,6 +196,6 @@ export interface Db {
    */
   listen(channel: string, fn: (payload: string | null) => void, o?: ListenOptions): Subscription | null;
   /** Calls `fn` for every round trip and write-lock release; returns the function that stops it. */
-  observe(fn: (e: DbEvent) => void): () => void;
+  observe(fn: (e: DbEvent) => void, o?: ObserveOpts): () => void;
   close(): Promise<void>;
 }

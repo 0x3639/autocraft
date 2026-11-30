@@ -94,10 +94,19 @@ export async function view(db: Db, item: ItemKey, o: { ciMedianMs?: number | nul
   return row ? ((await views(db, [item], o, new Map([[itemId(item), row]]))).get(itemId(item)) ?? null) : null;
 }
 
+/** Items whose view inputs one `together` scope gathers. */
+const VIEW_CHUNK = 100;
+
 export async function views(db: Db, items: ItemKey[], o: { ciMedianMs?: number | null; now?: string } = {}, loaded?: Map<string, ItemRow>): Promise<Map<string, View>> {
   const rows = loaded ?? await loadItemRows(db, items);
   const got = new Map<string, Awaited<ReturnType<typeof gather>>>();
-  for (const [id, row] of rows) got.set(id, await gather(db, row, o));
+  // A chunk's items gather side by side in one `together` scope: each read of gather is one fused round trip for the chunk.
+  const list = [...rows];
+  for (let i = 0; i < list.length; i += VIEW_CHUNK) {
+    const part = list.slice(i, i + VIEW_CHUNK);
+    const gathered = await db.together(() => Promise.all(part.map(([, row]) => gather(db, row, o))));
+    part.forEach(([id], j) => got.set(id, gathered[j]!));
+  }
   const held = new Map<string, { item: ItemKey; call: HeldCall }>();
   for (const [id, g] of got) if (g.held) held.set(id, { item: g.input.row.item, call: g.held });
   const why = await heldWhy(db, held);

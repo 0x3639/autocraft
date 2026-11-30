@@ -31,7 +31,7 @@ export async function expectFlat(unit: (size: number) => Promise<FlatUnit>, smal
       if (e.kind !== "query") return;
       const text = `${e.sql.replace(/\s+/g, " ").replace(/\((?:(?:\?|\$\d+), )*(?:\?|\$\d+)\)/g, "(..)").replace(/\(\.\.\)(?:, \(\.\.\))+/g, "(..)").slice(0, 160)} <- ${e.site.replace(/\(?file:\S*\/(?=src\/)/, "")}`;
       texts.set(text, (texts.get(text) ?? 0) + 1);
-    });
+    }, { sites: true });
     try {
       return { ...(await u.db.meter(() => u.run())).stats, texts };
     } finally {

@@ -313,6 +313,11 @@ export function literal<V extends string | number>(value: V): RawBuilder<V> {
   return sql.lit(value);
 }
 
+/** `e IN (...)` of constants written into the statement text (see `literal`), for a query that should match a partial index's IN term. */
+export function literalIn(e: Ex, values: readonly (string | number)[]): RawBuilder<SqlBool> {
+  return sql`${x(e)} IN (${sql.join(values.map((v) => sql.lit(v)))})`;
+}
+
 // ---- comparison and ordering ----------------------------------------------------------------------------------------
 
 /** Case-insensitive equality (ASCII, as SQLite's NOCASE); also for a citext column against a text one on Postgres. */

@@ -120,6 +120,18 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
   return rows.map((r) => itemRowOf(r as StateDbRow));
 }
 
+/** Every repo's rows in the merge queue (merge_head set, index item_state_queue), by repo, unordered. */
+export async function allMergeQueueRows(db: Db): Promise<Map<string, ItemRow[]>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("merge_head", "is not", null));
+  const out = new Map<string, ItemRow[]>();
+  for (const r of rows) {
+    const row = itemRowOf(r as StateDbRow);
+    (out.get(row.item.repo) ?? out.set(row.item.repo, []).get(row.item.repo)!).push(row);
+  }
+  return out;
+}
+
 /** The issue whose implementation PR is `pr` (the item_state row with that pr_number), or null. */
 export async function issueOfPr(db: Db, pr: ItemKey): Promise<ItemKey | null> {
   const q = queryDb(db);
@@ -221,6 +233,34 @@ export async function itemsInStates(db: Db, states: readonly State[], o?: { repo
 }
 
 /**
+ * Idle and parked rows with a live task or an open question: what the sweep checks of them (I4, I5, I10), since the schema's
+ * checks hold the rest of their invariants. Read from the live tasks and the open questions (partial indexes tasks_live and
+ * questions_open), never from every idle row. By repo and number.
+ */
+export async function restingRowsWithWork(db: Db): Promise<ItemKey[]> {
+  const q = queryDb(db);
+  const work = q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).where(kx.literalIn("t.state", ["queued", "running"]))
+    .union(q.k.selectFrom("main.questions as qq").select(["qq.repo", "qq.number"]).where("qq.state", "=", kx.literal("open")));
+  const rows = await q.all(q.k.selectFrom(work.as("w"))
+    .innerJoin("main.item_state as s", (j) => j.onRef("s.repo", "=", "w.repo").onRef("s.number", "=", "w.number"))
+    .select(["s.repo", "s.number"]).where(kx.inList(db, "s.state", ["idle", "parked"]))
+    .orderBy("s.repo").orderBy("s.number"));
+  return rows.map((r) => ({ repo: r.repo, number: Number(r.number) }));
+}
+
+/** Open mirror items of tracked repos with no item_state row (invariant I1), at most `limit`, by repo and number: one anti-join. */
+export async function openItemsWithoutRow(db: Db, limit = 500): Promise<{ item: ItemKey; kind: ItemKind }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.items as i")
+    .innerJoin("main.tracked_repos as tr", "tr.name", "i.repo")
+    .select(["i.repo", "i.number", "i.kind"])
+    .where("i.state", "=", "OPEN").where(kx.inList(db, "i.kind", ["pr", "issue"]))
+    .where((eb) => eb.not(eb.exists(eb.selectFrom("main.item_state as s").select("s.number").whereRef("s.repo", "=", "i.repo").whereRef("s.number", "=", "i.number"))))
+    .orderBy("i.repo").orderBy("i.number").limit(limit));
+  return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, kind: r.kind as ItemKind }));
+}
+
+/**
  * Rows whose state the mirror contradicts (design 2.6 sweep): an open row whose mirror item merged or closed, and a closed
  * row whose mirror item is open again. At most `limit`, by repo and number.
  */
@@ -241,9 +281,10 @@ export type StatusCandidate = { item: ItemKey; line: string | null };
 /**
  * The items whose status comment may need a write: those with a posted comment that is not final, and open ones a person or
  * the automatic rule started (a goal or a starter) with no comment yet or a final one that was not deleted. With `changedSince` or `items`, only those whose row
- * changed at or after it, or that are named.
+ * changed at or after it, or that are named. With `sweep`, only open started items and those whose row changed after their
+ * comment's last write: a line that changes without a row change (CI counts, a runner's state) is a started item's.
  */
-export async function statusCandidates(db: Db, o: { changedSince?: string; items?: readonly ItemKey[] } = {}): Promise<StatusCandidate[]> {
+export async function statusCandidates(db: Db, o: { changedSince?: string; items?: readonly ItemKey[]; sweep?: boolean } = {}): Promise<StatusCandidate[]> {
   const since = o.changedSince, named = o.items?.length ? o.items : undefined;
   if (since === undefined && o.items !== undefined && named === undefined) return [];
   const q = queryDb(db);
@@ -259,6 +300,12 @@ export async function statusCandidates(db: Db, o: { changedSince?: string; items
         eb.or([eb("s.goal", "is not", null), eb("s.started_by", "is not", null)]),
       ]),
     ]));
+  if (o.sweep) {
+    sel = sel.where((eb) => eb.or([
+      eb("s.updated_at", ">", eb.ref("c.updated_at")),
+      eb.and([kx.inList(db, "s.state", ["merged", "closed"], "text", true), eb.or([eb("s.goal", "is not", null), eb("s.started_by", "is not", null)])]),
+    ]));
+  }
   if (since !== undefined || named !== undefined) {
     sel = sel.where((eb) => eb.or([
       ...(since !== undefined ? [eb("s.updated_at", ">=", since)] : []),

@@ -4,7 +4,7 @@
 // GitHub is not posted again, and one showing the merged or closed line is final until the item is open and started again.
 import type { Db } from "../db/index.ts";
 import { guardRepo } from "../github/guard.ts";
-import { countPendingFirstPosts, loadStatusRows, saveStatusComments, type StatusRow } from "../data/github/index.ts";
+import { countPendingFirstPosts, loadStatusRow, saveStatusComments, type StatusRow } from "../data/github/index.ts";
 import { countAudit, loadStageLimits } from "../data/control/index.ts";
 import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "./limit.ts";
 import { statusCandidates } from "../data/item/index.ts";
@@ -16,7 +16,7 @@ import { mentionName, shownMention } from "../github/slugs.ts";
 import { ghComment, ghEditComment, type Writer } from "../github/write.ts";
 import { envVar } from "../env.ts";
 import { AUTO_RULE, itemId, type ItemKey, type View } from "../item/contract.ts";
-import { view } from "../item/view.ts";
+import { view, views } from "../item/view.ts";
 import { statusText } from "./status.ts";
 
 export const ACTOR = "pr-status";
@@ -37,28 +37,45 @@ export async function statusFor(db: Db, item: ItemKey, now?: string): Promise<Re
 }
 
 async function statusOf(db: Db, v: View, _now?: string): Promise<ReturnType<typeof statusText>> {
-  const slug = shownMention(appSlug(), await mentionName(db));
-  return statusText(v, { slug, base: envVar("BASE_URL")?.replace(/\/+$/, "") || null });
+  return statusWith(v, await shownSlug(db));
 }
+
+/** The name the comment tells people to type: one read for a whole pass. */
+async function shownSlug(db: Db): Promise<string | null> {
+  return shownMention(appSlug(), await mentionName(db));
+}
+
+const statusWith = (v: View, slug: string | null): ReturnType<typeof statusText> =>
+  statusText(v, { slug, base: envVar("BASE_URL")?.replace(/\/+$/, "") || null });
+
+/** Candidates whose views one call of `views` builds. */
+const STATUS_CHUNK = 200;
 
 /**
  * Queues a `status-comment` effect for each candidate item (src/data/item/index.ts statusCandidates: a posted comment that
  * is not final, or an open started item with none yet) whose line differs from the posted one; `o` narrows the candidates to
- * rows changed since a time or named items. Only candidates are rendered. The key holds the line's hash, so a pass that
- * runs twice queues it once. Returns how many were queued.
+ * rows changed since a time or named items, or (`sweep`) to open started items and rows changed since their comment's last
+ * write. Only candidates are rendered, their views built in batches. The key holds the line's hash, so a pass that runs
+ * twice queues it once. Returns how many were queued.
  */
-export async function queueStatusEffects(db: Db, at: string, o: { changedSince?: string; items?: readonly ItemKey[] } = {}): Promise<number> {
+export async function queueStatusEffects(db: Db, at: string, o: { changedSince?: string; items?: readonly ItemKey[]; sweep?: boolean } = {}): Promise<number> {
   const edits: Effect[] = [];
   const firsts: { effect: Effect; person: boolean }[] = [];
-  for (const { item, line } of await statusCandidates(db, o)) {
-    const v = await view(db, item, { now: at });
-    // Started: a person (or the automatic rule) gave it a goal, or it has a comment already.
-    if (!v || (v.state === "idle" && v.goal === null && line === null)) continue;
-    const s = await statusOf(db, v, at);
-    if (line === s.line) continue;
-    const effect: Effect = { item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body };
-    if (line === null) firsts.push({ effect, person: byPerson(v.people.startedBy) || byPerson(v.people.approvedBy) });
-    else edits.push(effect);
+  const candidates = await statusCandidates(db, o);
+  const slug = candidates.length ? await shownSlug(db) : null;
+  for (let i = 0; i < candidates.length; i += STATUS_CHUNK) {
+    const part = candidates.slice(i, i + STATUS_CHUNK);
+    const shown = await views(db, part.map((c) => c.item), { now: at });
+    for (const { item, line } of part) {
+      const v = shown.get(itemId(item));
+      // Started: a person (or the automatic rule) gave it a goal, or it has a comment already.
+      if (!v || (v.state === "idle" && v.goal === null && line === null)) continue;
+      const s = statusWith(v, slug);
+      if (line === s.line) continue;
+      const effect: Effect = { item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body };
+      if (line === null) firsts.push({ effect, person: byPerson(v.people.startedBy) || byPerson(v.people.approvedBy) });
+      else edits.push(effect);
+    }
   }
   // First posts within the day's limit, those of items a person started or approved first; the rest are queued by a later
   // pass (every item change and the sweep) once the day turns, the count is reset or the limit is raised.
@@ -82,7 +99,7 @@ const byPerson = (login: string | null | undefined): boolean => !!login && login
 /** The sender of the `status-comment` effect (install it with installEffectWriters). */
 export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; runId?: string } = {}): Promise<{ commentId: string | null }> {
   const { repo, number } = e.item;
-  const prev = (await loadStatusRows(db, repo)).find((r) => r.number === number) ?? null;
+  const prev = await loadStatusRow(db, repo, number);
   // Deleted on GitHub (final with no comment id): never posted again.
   if (prev?.final && prev.comment_id === null && prev.line !== null) return { commentId: null };
   const at = (o.now?.() ?? new Date()).toISOString();

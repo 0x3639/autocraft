@@ -14,6 +14,9 @@ export type CiReadRow = {
   checksHead: string | null; overall: string | null; mergeable: string | null; fetchedAt: string | null; anyChecks: boolean;
 };
 
+/** The open states with a goal (idle has none), written as literals so both engines read through the partial index item_state_ci. */
+const CI_STATES = ["working", "waiting", "asking"] as const;
+
 export async function ciReadRows(db: Db): Promise<CiReadRow[]> {
   const q = queryDb(db);
   const rows = await q.all(
@@ -21,7 +24,7 @@ export async function ciReadRows(db: Db): Promise<CiReadRow[]> {
       .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
       .leftJoin("main.pr_checks as c", (j) => j.onRef("c.repo", "=", "s.repo").onRef("c.number", "=", "s.number"))
       .select(["s.repo", "s.number", "s.wait_kind", "s.wait_ref", "i.head_oid", "i.ci_state", "c.head_oid as checks_head", "c.overall", "c.checks", "c.mergeable", "c.fetched_at"])
-      .where("s.kind", "=", "pr").where("s.goal", "is not", null).where(kx.inList(db, "s.state", ["parked", "merged", "closed"], "text", true))
+      .where("s.kind", "=", kx.literal("pr")).where(kx.literalIn("s.state", CI_STATES)).where("s.goal", "is not", null)
       .where("i.kind", "=", "pr").where("i.state", "=", "OPEN")
       .orderBy("s.repo").orderBy("s.number"),
     { label: "item.ciReadRows" },

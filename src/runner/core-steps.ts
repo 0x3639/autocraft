@@ -7,7 +7,7 @@ import { cancelGateBuildTasks } from "../task/stop.ts";
 import { gate, gateDeps as realGateDeps, type GateDeps } from "../task/gate.ts";
 import { effectWritersInstalled, installEffectWriters, runOutbox, sendEffect, type EffectSender } from "../effects/outbox.ts";
 import { coreWriters } from "../effects/writers.ts";
-import { mergeAdapter, queueOf, type MergeAdapter, type MergeEvent, type MergeJob, type MergePass } from "../merge/adapter.ts";
+import { mergeAdapter, queuesOf, type MergeAdapter, type MergeEvent, type MergeJob, type MergePass, type MergeQueue } from "../merge/adapter.ts";
 import { queueStatusEffects } from "../prstatus/write.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
@@ -30,7 +30,7 @@ import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
-import { loadBatchRun } from "../data/merge/index.ts";
+import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
 import { loadRouteView, routeTasks } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -413,9 +413,10 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   // publish or git fetch in one repo does not hold the others; each repo's own lease keeps one pass per repo (src/merge/adapter.ts).
   const repos = await queueRepos(db, woken);
   let stopped: StoppedError | null = null;
-  const passOf = async (repo: string): Promise<void> => {
+  const passOf = async (queue: MergeQueue): Promise<void> => {
+    const repo = queue.repo;
     try {
-      const pass = await merge.run(db, await queueOf(db, repo), job, apply);
+      const pass = await merge.run(db, queue, job, apply);
       did += pass.events.length + pass.batches.length;
       for (const e of pass.events) touch(e.item);
       await emitPass(db, pass, clock());
@@ -453,13 +454,14 @@ export const MERGE_PASSES_AT_ONCE = 8;
 /** The lane_state mark of the effects step's status-comment pass: the `now` of the last pass. */
 const STATUS_MARK = "core_status";
 
-/** The repos a merge pass is due for: those `woken`, and those with a queue or an active batch. */
-async function queueRepos(db: Db, woken: ReadonlySet<string>): Promise<string[]> {
-  const out: string[] = [];
-  for (const repo of [...(await loadTrackedRepos(db)).keys()].sort()) {
-    if (woken.has(repo) || (await queueOf(db, repo)).entries.length || (await loadBatchRun(db, repo)).active.length) out.push(repo);
-  }
-  return out;
+/**
+ * The tracked repos a merge pass is due for, each with its queue: those `woken`, and those with a queue or an active batch. Three
+ * reads in one wave, whatever the number of repos; the pass keeps the entries still queued when it takes the repo's lease.
+ */
+async function queueRepos(db: Db, woken: ReadonlySet<string>): Promise<MergeQueue[]> {
+  const [tracked, queues, batched] = await db.together(() => Promise.all([loadTrackedRepos(db), queuesOf(db), activeBatchRepos(db)]));
+  const due = new Set([...woken, ...queues.keys(), ...batched]);
+  return [...tracked.keys()].filter((r) => due.has(r)).sort().map((repo) => queues.get(repo) ?? { repo, entries: [] });
 }
 
 /** A merge pass as events: each item's merge event, then each batch's move as a re-check of its members and the cars behind. */
@@ -495,8 +497,9 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   const log = o.log ?? (() => {});
   // The automatic rule's new work: idle PRs that meet it now (a verdict, an opt-in, a switch or a tier changed since).
   const eligible = await emitAutoEligible(db, now).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
-  // Status comments whose state line changed without a row change (CI counts, a runner's state), over every candidate.
-  await queueStatusEffects(db, now).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
+  // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
+  // changed since their comment's last write that an effects pass missed.
+  await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);

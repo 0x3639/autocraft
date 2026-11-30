@@ -225,7 +225,7 @@ try {
       const spans: [number, number][] = [];
       const sent: string[] = [];
       const t0 = performance.now();
-      const off = db.observe((e) => { if (e.kind !== "query") return; const end = performance.now(); spans.push([end - e.ms, end]); sent.push(`    @${Math.round(end - e.ms - t0)} ${Math.round(e.ms)} ms ${e.rows} rows ${e.bytes} B  ${e.site.replace(/file:\S*\/(?=src\/)/g, "").replace(/ \+ /g, "\n        ")}`); if (statements) { const t = e.sql.replace(/\s+/g, " ").slice(0, 160); texts.set(t, (texts.get(t) ?? 0) + 1); } });
+      const off = db.observe((e) => { if (e.kind !== "query") return; const end = performance.now(); spans.push([end - e.ms, end]); sent.push(`    @${Math.round(end - e.ms - t0)} ${Math.round(e.ms)} ms ${e.rows} rows ${e.bytes} B  ${e.site.replace(/file:\S*\/(?=src\/)/g, "").replace(/ \+ /g, "\n        ")}`); if (statements) { const t = e.sql.replace(/\s+/g, " ").slice(0, 160); texts.set(t, (texts.get(t) ?? 0) + 1); } }, { sites: true });
       last = await call();
       times.push(performance.now() - t0);
       off();

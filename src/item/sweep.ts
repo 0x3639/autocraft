@@ -8,8 +8,6 @@ import type { Task } from "../task/contract.ts";
 import type { Question } from "./contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
-import { loadTrackedRepos } from "../data/control/index.ts";
-import { loadOpenNumbers } from "../data/mirror/index.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { recheckItem, reduceItem, stateOf } from "./reduce.ts";
 import { liftMergeBreakers } from "./merge-breaker.ts";
@@ -20,14 +18,13 @@ export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | 
 export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[] };
 
 const PAGE = 200;
-const OPEN_STATES: readonly State[] = ["idle", "working", "waiting", "asking", "parked"];
 
 /** What the sweep reads and runs; each absent entry is the real one. */
 export type SweepDeps = {
   itemsInStates: typeof itemData.itemsInStates;
   loadItemRow: typeof itemData.loadItemRow;
   loadItemRows: typeof itemData.loadItemRows;
-  ensureItemRow: typeof itemData.ensureItemRow;
+  ensureItemRows: typeof itemData.ensureItemRows;
   openQuestionsOf: typeof itemData.openQuestionsOf;
   liveTasksMany: typeof taskData.liveTasksMany;
   liveRuns: typeof taskData.liveRuns;
@@ -35,33 +32,28 @@ export type SweepDeps = {
   mergeCallLive: typeof mergeCallLive;
   /** Lifts the merge breakers whose causes ended (src/item/merge-breaker.ts): a fix or revert the reducer did not see. */
   liftMergeBreakers: (db: Db) => Promise<string[]>;
-  /** Open mirror items of tracked repos, by kind: what I1 says has a row. */
-  openItems: (db: Db) => Promise<{ item: ItemKey; kind: ItemRow["kind"] }[]>;
+  /** Open mirror items of tracked repos with no row (I1), at most `limit`. */
+  openItemsWithoutRow: typeof itemData.openItemsWithoutRow;
+  /** Idle and parked rows with a live task or an open question: the only ones of them whose invariants the schema does not hold. */
+  restingRowsWithWork: typeof itemData.restingRowsWithWork;
   rowsOffMirror: typeof itemData.rowsOffMirror;
   reduceItem: (db: Db, event: ItemEvent) => ReturnType<typeof reduceItem>;
 };
 
-async function openItems(db: Db): Promise<{ item: ItemKey; kind: ItemRow["kind"] }[]> {
-  const repos = [...(await loadTrackedRepos(db)).keys()];
-  const [prs, issues] = await db.together(() => Promise.all([loadOpenNumbers(db, repos, "pr"), loadOpenNumbers(db, repos, "issue")]));
-  const out: { item: ItemKey; kind: ItemRow["kind"] }[] = [];
-  for (const [kind, map] of [["pr", prs], ["issue", issues]] as const) for (const [repo, numbers] of map) for (const number of numbers) out.push({ item: { repo, number }, kind });
-  return out;
-}
-
 export const SWEEP_DEPS: SweepDeps = {
   itemsInStates: itemData.itemsInStates, loadItemRow: itemData.loadItemRow, loadItemRows: itemData.loadItemRows,
-  ensureItemRow: itemData.ensureItemRow, openQuestionsOf: itemData.openQuestionsOf,
+  ensureItemRows: itemData.ensureItemRows, openQuestionsOf: itemData.openQuestionsOf,
   liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
   recheckItem: (db, item, at) => recheckItem(db, item, at, "sweep"),
-  mergeCallLive, openItems, liftMergeBreakers: (db) => liftMergeBreakers(db), rowsOffMirror: itemData.rowsOffMirror,
+  mergeCallLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftMergeBreakers: (db) => liftMergeBreakers(db), rowsOffMirror: itemData.rowsOffMirror,
   reduceItem: (db, event) => reduceItem(db, event),
 };
 
 /**
  * Applies the end or reopening the mirror shows for a row it contradicts, in any state, then re-runs every working, waiting
  * and asking item (a state or wait either changes is a missed event, `corrected`), then checks
- * I1–I5 and I10 on every open row. An open mirror item with no row gets one (state idle) and is reported under I1.
+ * I1–I5 and I10 on every open row that can break one (every working, waiting and asking row; an idle or parked one with a live
+ * task or an open question). An open mirror item with no row gets one (state idle) and is reported under I1.
  */
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
@@ -93,7 +85,15 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Pro
 
   const runsByTask = new Map<number, number>();
   for (const run of await d.liveRuns(db)) runsByTask.set(run.taskId, (runsByTask.get(run.taskId) ?? 0) + 1);
-  for await (const page of pages(db, d, OPEN_STATES)) {
+  // Working, waiting and asking rows in pages; of the idle and parked rows only those with a live task or an open question: the
+  // schema's checks hold every other invariant of a resting row (no wait, no goal when idle, its parked fields), so the
+  // others cannot break one.
+  const checks = async function* (): AsyncGenerator<ItemKey[]> {
+    yield* pages(db, d, SWEPT_STATES);
+    const resting = await d.restingRowsWithWork(db);
+    for (let i = 0; i < resting.length; i += PAGE) yield resting.slice(i, i + PAGE);
+  };
+  for await (const page of checks()) {
     const [rows, tasks, questions] = await db.together(() => Promise.all([
       d.loadItemRows(db, page),
       d.liveTasksMany(db, page),
@@ -110,17 +110,20 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Pro
     }
   }
 
-  const open = await d.openItems(db);
-  for (let i = 0; i < open.length; i += PAGE) {
-    const chunk = open.slice(i, i + PAGE);
-    const rows = await d.loadItemRows(db, chunk.map((o) => o.item));
-    const missing = chunk.filter((o) => !rows.has(itemId(o.item)));
-    if (!missing.length) continue;
-    await db.write(async () => { for (const m of missing) await d.ensureItemRow(db, m.item, m.kind, now); });
+  // I1: open items of tracked repos with no row, by one anti-join per chunk; each chunk's rows are created before the next read.
+  for (let round = 0; round < I1_ROUNDS; round++) {
+    const missing = await d.openItemsWithoutRow(db, I1_CHUNK);
+    if (!missing.length) break;
+    await d.ensureItemRows(db, missing, now);
     for (const m of missing) report.violations.push({ item: m.item, invariant: "I1", detail: "an open item of a tracked repo had no row; created idle" });
+    if (missing.length < I1_CHUNK) break;
   }
   return report;
 }
+
+/** Rows the I1 check creates per read, and reads per sweep: the rest are created by the next sweep. */
+const I1_CHUNK = 500;
+const I1_ROUNDS = 20;
 
 async function* pages(db: Db, d: SweepDeps, states: readonly State[]): AsyncGenerator<ItemKey[]> {
   let after: ItemKey | undefined;
