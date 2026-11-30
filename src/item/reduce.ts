@@ -47,6 +47,8 @@ export type ReduceDeps = {
   insertTask: typeof taskData.insertTask;
   loadTask: typeof taskData.loadTask;
   loadRun: typeof taskData.loadRun;
+  /** For a run's end: the task's progress stops before it (whether one went on, and one its next run goes on from). */
+  taskStops: typeof taskData.taskStops;
   moveTask: typeof taskData.moveTask;
   insertRun: typeof taskData.insertRun;
   /** The mirror's kind of an item the core has no row for yet; null when the mirror does not have it. */
@@ -108,7 +110,7 @@ export const REDUCE_DEPS: ReduceDeps = {
     if (task.kind === "do" && task.trigger.preset === "autorepin" && task.requestedBy) await (await import("../deps/links.ts")).linkAutorepin(db, task, at);
     return task;
   },
-  loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
+  loadTask: taskData.loadTask, loadRun: taskData.loadRun, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
   loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   tripForPostMerge, liftMergeBreakers,
@@ -221,6 +223,8 @@ export type ApplyCtx = {
   end?: RunEnd | null;
   /** For a run's end: the task's start head was accepted (I8). Absent: only when it is the row's accepted head itself. */
   startAccepted?: boolean;
+  /** For a run's end: the task's progress stops before this run (src/data/task/stops.ts). Absent: none. */
+  stops?: taskData.TaskStops | null;
   /** For an answer: the task its question's cause names (a failed-twice question's task). */
   causeTask?: Task | null;
   /**
@@ -359,7 +363,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead));
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS);
       // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
       // at the head counts as the failed try that asks.
@@ -373,7 +377,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "run-lost": {
       const task = ctx.task;
       if (!task || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false);
+      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS);
       break;
     }
     case "merge-event": {
@@ -456,8 +460,10 @@ function triesOf(f: Facts | null, task: Task): Tries {
 
 const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "the head");
 
-/** `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). */
-function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean): void {
+const NO_STOPS: taskData.TaskStops = { wentOn: 0, pending: null };
+
+/** `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). `stops`: the task's progress stops before this run. */
+function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops): void {
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
@@ -472,7 +478,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
       return;
     }
-    retry(it, task, end, tries, at, fns);
+    retry(it, task, end, tries, at, fns, stops);
     return;
   }
   const result = end.result;
@@ -562,12 +568,17 @@ function postReply(it: Intent, task: Task, result: TaskResult, body: string): vo
   }
 }
 
-/** The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. */
-function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd, tries: Tries, at: string, fns: PureFns): void {
-  const d: RetryDecision = fns.retryRule(tries, end, at);
+/**
+ * The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. An
+ * infra end while the task's next run is to go on from a progress stop (`stops.pending`) keeps the task's session, so the
+ * run after the backoff still goes on from that stop's workspace.
+ */
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops): void {
+  const d: RetryDecision = fns.retryRule(tries, end, at, stops.wentOn);
   // A progress stop that does not go on counts as a failed work try (the retry rule's `why` names it).
   const work = end.end === "outcome" || end.end === "stopped";
-  const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, sessionId: null, ...patch } });
+  const keepSession = end.end === "infra" && stops.pending !== null;
+  const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, ...(!keepSession && { sessionId: null }), ...patch } });
   const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: end.end === "outcome" ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
   switch (d.type) {
     case "continue":
@@ -798,6 +809,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     let end: RunEnd | null = null;
     if (event?.kind === "run-ended" || event?.kind === "run-lost") task = await d.loadTask(db, event.taskId);
     if (event?.kind === "run-ended") end = (await d.loadRun(db, event.runId))?.end ?? null;
+    const stops = task && (event?.kind === "run-ended" || event?.kind === "run-lost") ? await d.taskStops(db, task.id, event.runId) : null;
     const dropped = event?.kind === "head-moved" && !event.own && original.kind === "pr" ? await d.droppedPushes(db, original, event.head) : null;
     let startAccepted: boolean | undefined;
     if (task?.headAtStart && end?.end === "outcome" && end.outcome === "pushed" && original.kind === "pr") {
@@ -805,7 +817,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const q0 = facts0.question;
     const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId) : null;
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, causeTask, dropped, fns: d }) : blank(original);
+    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, stops, causeTask, dropped, fns: d }) : blank(original);
     let wrote = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);

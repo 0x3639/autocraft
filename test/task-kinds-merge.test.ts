@@ -20,7 +20,7 @@ import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
-import { endsWithoutProgress, insertTask, moveTask, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endsWithoutProgress, insertTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -351,6 +351,7 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
   const deps: Partial<ReduceDeps> = {
     itemKindOf: async () => "pr",
     loadRun: async (_db, id) => structuredClone(runs.get(id) ?? null),
+    taskStops: async (_db, taskId, ex) => stopsOfRuns([...runs.values()].filter((r) => r.taskId === taskId), ex),
     emit: async () => {},
     loadFacts: async (db, item, now) => {
       const row = await loadItemRow(db, item);

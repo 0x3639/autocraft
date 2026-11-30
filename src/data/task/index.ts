@@ -3,7 +3,8 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { triesKey, type By, type ItemKey, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import type { CannotBlock, GateRecord, InfraLayer, RunEnd, SessionLimit, Task, TaskKind, TaskResult, TaskRun, TaskSpec, TaskState, TaskTrigger } from "../../task/contract.ts";
+import { STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
   if (text === null || text === undefined) return fallback;
@@ -147,7 +148,8 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
  * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. Not counted:
- * AutoCraft's own faults (layer `harness`) and the newest run of a running task, whose end the reducer is applying now.
+ * AutoCraft's own faults (layer `harness`), progress stops, and the newest run of a running task, whose end the reducer is
+ * applying now. A progress stop the retry rule did not let go on (its task had a stop that went on already) was a failed work try.
  * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as layer `harness`) counts under the code it
  * failed on: once new code released the own faults (`releasedAt`, src/runner/core-health.ts releaseFaults) after it
  * ended, it no longer counts, so the step is tried again under the new code, unless the newest counted try of its key was
@@ -204,6 +206,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const releasable = new Map<TriesKey, number>();
   const lastTry = new Map<TriesKey, { at: string; own: boolean }>();
   const tried = (key: TriesKey, at: string, own: boolean) => { if (at >= (lastTry.get(key)?.at ?? "")) lastTry.set(key, { at, own }); };
+  // Per task: its stops that a later run went on from, before the run read now (stopsOfRuns).
+  const wentOn = new Map<number, number>();
   for (const r of runRows) {
     if (r.ended_at === null) continue;
     const taskId = Number(r.task_id);
@@ -212,12 +216,18 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const ended = r.ended_at as string;
     const applying = running.has(taskId) && newest.get(taskId) === Number(r.id);
     const key = keyOfTask.get(taskId)!;
-    const stopped = r.end_kind === "infra" && r.layer === STOPPED_LAYER;
-    if (stopped && (since === null || ended >= since) && !applying) e.stops = (e.stops ?? 0) + 1;
+    const stopped = r.end_kind === "infra" && isStopLayer(r.layer as string | null);
+    const before = wentOn.get(taskId) ?? 0;
+    if (stopped && wentOnOfLayer(r.layer as string) === true) wentOn.set(taskId, before + 1);
+    // A stop that could not go on ended the try as a failed one, which raised the task's `tries` as a failed end does.
+    const countedStop = stopped && before >= STOPS_CONTINUED_MAX;
     if (r.end_kind === "infra" && !stopped && r.layer !== "harness" && (since === null || ended >= since) && !applying) e.infra += 1;
     // Each failed run raised its task's `tries` by one, so a released own fault can come off `work` again.
     const left = triesLeft.get(taskId) ?? 0;
-    if (r.outcome === "failed" && left > 0 && !applying) {
+    if (countedStop && left > 0 && !applying) {
+      triesLeft.set(taskId, left - 1);
+      tried(key, ended, false);
+    } else if (r.outcome === "failed" && left > 0 && !applying) {
       triesLeft.set(taskId, left - 1);
       const own = r.layer === "harness";
       tried(key, ended, own);
@@ -284,18 +294,15 @@ const RUN_COLS = kx.cols("task_runs");
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
 
-/**
- * A progress stop (StoppedEnd) is stored as end_kind `infra` with this layer, which no InfraLayer takes, and its limit and note
- * in `end_data`: the table's end_kind check predates it. Readers go through `endOf`; triesAt counts it apart from infra ends.
- */
-export const STOPPED_LAYER = "stopped";
-type StoppedData = { limit: SessionLimit; note: string };
+/** What `end_data` holds for a progress stop (src/data/task/stops.ts STOP_LAYERS); readers go through `endOf`. */
+type StoppedData = { limit: SessionLimit; note: string; fromStop?: true };
 
 function endOf(r: RunDbRow): RunEnd | null {
   if (r.end_kind === null) return null;
-  if (r.end_kind === "infra" && r.layer === STOPPED_LAYER) {
+  if (r.end_kind === "infra" && isStopLayer(r.layer)) {
     const d = parse<StoppedData>(r.end_data, { limit: "cap", note: "" });
-    return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note };
+    const wentOn = wentOnOfLayer(r.layer as string);
+    return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note, ...(wentOn !== undefined && { wentOn }), ...(d.fromStop && { fromStop: true as const }) };
   }
   if (r.end_kind === "infra") return { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
   const d = parse<OutcomeData>(r.end_data, {});
@@ -330,7 +337,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   if (end.end === "infra") error = end.error;
   else if (end.end === "stopped") {
     error = end.error;
-    endData = json({ limit: end.limit, note: end.note } satisfies StoppedData);
+    endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);
   } else if (end.outcome === "failed") {
     error = end.why;
     endData = json({ why: end.why, ...(end.result ? { result: end.result } : {}), ...(end.cannot ? { cannot: end.cannot } : {}) } satisfies OutcomeData);
@@ -338,7 +345,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
     ended_at: o.at, end_kind: end.end === "stopped" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
-    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOPPED_LAYER : ownFault ? "harness" : null, error, end_data: endData,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : ownFault ? "harness" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
   }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
 }
@@ -383,6 +390,18 @@ export async function runsOf(db: Db, taskId: number): Promise<TaskRun[]> {
   return (await q.all(q.k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id"))).map((r) => runOf(r as RunDbRow));
 }
 
+/** A task's progress stops as its runs show them (stopsOfRuns); `exclude`: the run whose end is being applied. 1 statement. */
+export async function taskStops(db: Db, taskId: number, exclude: number | null = null): Promise<TaskStops> {
+  return stopsOfRuns(await runsOf(db, taskId), exclude);
+}
+
+/** Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). 1 statement. */
+export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: wentOn ? STOP_LAYERS.wentOn : STOP_LAYERS.dropped })
+    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS))));
+}
+
 /** Runs claimed and not ended, for the sweep and the runner lease checks. */
 export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun[]> {
   const q = queryDb(db);
@@ -418,3 +437,4 @@ export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): 
   return (await q.all(sel.orderBy("r.id"))).map((r: unknown) => runOf(r as RunDbRow));
 }
 export * from "./sessions.ts";
+export * from "./stops.ts";

@@ -12,6 +12,7 @@ import { installFactsDeps } from "../src/item/facts.ts";
 import { KINDS } from "../src/task/kinds/index.ts";
 import { mergedSeed, type CiFixDeps } from "../src/task/kinds/ci-fix.ts";
 import { harnessError } from "../src/task/kinds/update.ts";
+import { commandsFrom } from "../src/task/kinds/review.ts";
 import { runTask } from "../src/task/session.ts";
 import { gate } from "../src/task/gate.ts";
 import type { Git } from "../src/github/git.ts";
@@ -24,7 +25,7 @@ import type { FreshnessRead } from "../src/merge/fresh.ts";
 
 /**
  * Stand-ins for the task kinds: each seeds at the item's head (an issue at the default branch), and its end is the
- * session's report as it came; a fix's push fixes the parts it was asked to, an implementation names the PR its push
+ * session's report as it came, with a recommendation's commands written as text read as the review kind reads them; a fix's push fixes the parts it was asked to, an implementation names the PR its push
  * opened, and that PR takes the issue's intent (implement and merge: a full review, then merge, approved by the issue's
  * approver), as the implement kind hands it over. What a kind adds beyond that (its prompt, its own reading of the pod) is
  * the kind's own and not what the wiring test checks.
@@ -39,9 +40,11 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
       if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: r.summary, ...(r.cannot ? { cannot: r.cannot } : {}) };
       const pr = kind === "implement" && r.outcome === "pushed" ? opened.get(itemId(task.item)) : undefined;
       const fixed = kind === "fix" && r.outcome === "pushed" ? task.trigger.parts : undefined;
+      const rec = r.recommendation;
+      const recommendation = rec && { text: rec.text, commands: Array.isArray(rec.commands) ? rec.commands : commandsFrom(rec.commands, task.item.repo) ?? [] };
       return {
         end: "outcome", outcome: r.outcome,
-        result: { summary: r.summary, reply: r.reply, findings: r.findings, followUps: r.followUps, question: r.question, recommendation: r.recommendation, accepted: r.accepted, notThePrs: r.notThePrs, ...(pr !== undefined && { openedPr: pr }), ...(fixed && { fixedParts: fixed }) },
+        result: { summary: r.summary, reply: r.reply, findings: r.findings, followUps: r.followUps, question: r.question, recommendation, accepted: r.accepted, notThePrs: r.notThePrs, ...(pr !== undefined && { openedPr: pr }), ...(fixed && { fixedParts: fixed }) },
       };
     },
   }])) as Record<TaskKind, KindModule>;
