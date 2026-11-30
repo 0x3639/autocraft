@@ -207,41 +207,55 @@ export type Reading = { kind: "failure"; failure: CiFailure } | { kind: "skip"; 
 export type CompareRead = { cap: number };
 
 /**
- * The check run a comparison reads for each name several check runs of the head carry (a workflow on both `push` and
- * `pull_request` makes two at a same-repo branch's head): the `pull_request` one, which tested the PR merged with the default
- * branch, else the newest. One read of the workflow run per run id, only for names with a failed run. `passed`: the read runs that
- * passed while another run of their name failed; `running`: the names whose read run has not completed.
+ * The check run a comparison reads for each check that several check runs of the head carry. A check is its name within one
+ * workflow: an Actions check run is named after its job, so two workflows' `build` jobs are two checks, each compared. A workflow on
+ * both `push` and `pull_request` makes two runs of each of its checks at a same-repo branch's head; the comparison reads the
+ * `pull_request` one, which tested the PR merged with the default branch, else the newest. One read of the workflow run per run id,
+ * only for names with a failed run. `passed`: the read runs that passed while another run of their check failed; `running`: the names
+ * whose read run has not completed.
  */
 async function oneRunPerName(gh: Gh, repo: string, reply: CheckRuns, failed: Run[]): Promise<{ runs: Run[]; passed: CheckRunRow[]; running: string[] }> {
   const byName = new Map<string, CheckRunRow[]>();
   for (const c of reply.check_runs ?? []) (byName.get(c.name ?? "?") ?? byName.set(c.name ?? "?", []).get(c.name ?? "?")!).push(c);
-  const events = new Map<number, { event: string | null; createdAt: string | null }>();
-  const eventOf = async (id: number | null): Promise<{ event: string | null; createdAt: string | null }> => {
-    if (id === null) return { event: null, createdAt: null };
-    if (!events.has(id)) {
-      const r = JSON.parse(await gh(["api", `repos/${slugOf(repo)}/actions/runs/${id}`])) as { event?: string; created_at?: string };
-      events.set(id, { event: r.event ?? null, createdAt: r.created_at ?? null });
+  type Seen = { event: string | null; createdAt: string | null; workflow: string | null };
+  const runs = new Map<number, Seen>();
+  const runOf = async (id: number | null): Promise<Seen> => {
+    if (id === null) return { event: null, createdAt: null, workflow: null };
+    if (!runs.has(id)) {
+      const r = JSON.parse(await gh(["api", `repos/${slugOf(repo)}/actions/runs/${id}`])) as { event?: string; created_at?: string; workflow_id?: number; path?: string };
+      runs.set(id, { event: r.event ?? null, createdAt: r.created_at ?? null, workflow: r.workflow_id !== undefined ? String(r.workflow_id) : r.path ?? null });
     }
-    return events.get(id)!;
+    return runs.get(id)!;
   };
+  const keyOf = (name: string, runId: number | null): string => `${name}\u0000${runId === null ? "" : runs.get(runId)?.workflow ?? ""}`;
   const chosen = new Map<string, CheckRunRow>();
   for (const [name, all] of byName) {
     if (all.length < 2 || !failed.some((r) => r.name === name)) continue;
-    const seen = await Promise.all(all.map(async (c) => ({ c, ...(await eventOf(runIdOf(c))) })));
-    const pr = seen.filter((x) => x.event === "pull_request");
-    const when = (x: (typeof seen)[number]): string => x.createdAt ?? x.c.started_at ?? "";
-    const newest = (pr.length ? pr : seen).reduce((a, b) => (when(b) > when(a) || (when(b) === when(a) && (b.c.id ?? 0) > (a.c.id ?? 0)) ? b : a)).c;
-    // A run that ended without running the code (waiting for approval) says nothing: the failed runs are read.
-    if (newest.status === "completed" && !FAILED.has(newest.conclusion ?? "") && !PASSED.has(newest.conclusion ?? "")) continue;
-    chosen.set(name, newest);
+    const seen = await Promise.all(all.map(async (c) => ({ c, ...(await runOf(runIdOf(c))) })));
+    const byCheck = new Map<string, typeof seen>();
+    for (const x of seen) { const k = keyOf(name, runIdOf(x.c)); (byCheck.get(k) ?? byCheck.set(k, []).get(k)!).push(x); }
+    for (const [key, group] of byCheck) {
+      if (group.length < 2 || !failed.some((r) => keyOf(r.name, r.runId) === key)) continue;
+      const pr = group.filter((x) => x.event === "pull_request");
+      const when = (x: (typeof seen)[number]): string => x.createdAt ?? x.c.started_at ?? "";
+      const newest = (pr.length ? pr : group).reduce((a, b) => (when(b) > when(a) || (when(b) === when(a) && (b.c.id ?? 0) > (a.c.id ?? 0)) ? b : a)).c;
+      // A run that ended without running the code (waiting for approval) says nothing: the failed runs are read.
+      if (newest.status === "completed" && !FAILED.has(newest.conclusion ?? "") && !PASSED.has(newest.conclusion ?? "")) continue;
+      chosen.set(key, newest);
+    }
   }
-  const read = (r: Run): boolean => !chosen.has(r.name) || r.checkId === (chosen.get(r.name)!.id ?? null);
-  const passed: CheckRunRow[] = [], running: string[] = [];
-  for (const [name, c] of chosen) {
-    if (c.status !== "completed") running.push(name);
-    else if (failed.some((r) => r.name === name) && !failed.some((r) => r.name === name && read(r))) passed.push(c);
+  const read = (r: Run): boolean => {
+    const c = chosen.get(keyOf(r.name, r.runId));
+    return c === undefined || r.checkId === (c.id ?? null);
+  };
+  const passed: CheckRunRow[] = [], running = new Set<string>();
+  for (const [key, c] of chosen) {
+    const name = c.name ?? "?";
+    const own = failed.filter((r) => keyOf(r.name, r.runId) === key);
+    if (c.status !== "completed") running.add(name);
+    else if (own.length && !own.some(read)) passed.push(c);
   }
-  return { runs: failed.filter(read), passed, running };
+  return { runs: failed.filter(read), passed, running: [...running] };
 }
 
 /**

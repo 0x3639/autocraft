@@ -129,7 +129,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
   /** The CI read hands its reading to the core through the checks store, which keys the event by what it read. */
   const readChecks = async (row: { repo: string; number: number; head_oid: string; overall: string; checks: string }): Promise<void> => {
     state.emitted++;
-    await atSimTime(clock, () => state.core.checks(state.db, [row]));
+    await atSimTime(clock, () => state.core.checks(state.db, [{ ...row, read_at: now() }]));
   };
 
   /**

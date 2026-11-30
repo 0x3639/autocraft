@@ -1,20 +1,20 @@
-// A PR that turns CONFLICTING with no change to its checks is a new reading the item must be re-planned for; unchanged
-// readings apply nothing. And the lines the staging run found misleading: CI that has not reported, a quota-held runner.
+// A PR that turns CONFLICTING with no change to its checks is a new reading the item must be re-planned for, and so is a
+// reading that repeats one from before another came between; unchanged readings apply nothing. And the lines the staging run found misleading: CI that has not reported, a quota-held runner.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { testDatabase } from "./test-db.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
-import { emitChecks } from "../src/mirror-events.ts";
+import { saveChecks, type PrChecks } from "../src/github/pr-checks.ts";
 import { waitLine } from "../src/item/line.ts";
 import { statusText } from "../src/prstatus/status.ts";
-import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import type { Wait } from "../src/item/contract.ts";
 
 const HEAD = "a".repeat(40);
 
-test("a change of mergeable alone gives a new checks event; the same reading gives none", async () => {
+test("a change of mergeable alone, or a red reading again after a rerun went pending, gives a new checks event; the same reading gives none", async () => {
   const t = await testDatabase("", "sqlite");
   try {
     const db = await t.open({ app: true });
@@ -28,13 +28,32 @@ test("a change of mergeable alone gives a new checks event; the same reading giv
     await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 1, kind: "pr", state: "OPEN", title: "Fix", author: "someone", additions: 5, deletions: 0, head_oid: HEAD, head_ref: "fix", head_repo: "someone/app", base_ref: "main", created_at: START, updated_at: START }));
     const row = await ensureItemRow(db, { repo: "app", number: 1 }, "pr", START);
     assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "review", started: { login: "maint", at: START, via: "github" as const } }, row.version));
-    const base = { repo: "app", number: 1, head_oid: HEAD, overall: "success", checks: "[]" };
+    const base: PrChecks = { repo: "app", number: 1, head_oid: HEAD, state: "OPEN", is_draft: false, overall: "success", checks: [], mergeable: "MERGEABLE", merge_state: "CLEAN", maintainer_can_modify: true };
     const keys = async () => (await q.all(q.k.selectFrom("main.item_events").select("event_key").where("event_key", "like", "checks:%"))).length;
-    await emitChecks(db, [{ ...base, mergeable: "MERGEABLE", merge_state: "CLEAN" }]);
-    await emitChecks(db, [{ ...base, mergeable: "MERGEABLE", merge_state: "CLEAN" }]);
-    const same = await keys();
-    await emitChecks(db, [{ ...base, mergeable: "CONFLICTING", merge_state: "DIRTY" }]);
-    assert.equal(await keys(), same + 1);
+    // Clears the stored plan, so a re-plan on the next reading writes a line and a reading dropped as applied writes none.
+    const clear = async () => {
+      const now = (await loadItemRow(db, { repo: "app", number: 1 }))!;
+      assert.ok(await writeItemRow(db, { ...now, state: "working", wait: null }, now.version));
+    };
+    let minute = 0;
+    const read = async (r: Partial<PrChecks>) => await saveChecks(db, [{ ...base, ...r }], new Date(Date.parse(START) + ++minute * 60_000).toISOString());
+    await read({});
+    const first = await keys();
+    await read({});
+    assert.equal(await keys(), first);
+    // A red reading, then the re-run of the failed check pending, then red again: a reading identical to the first red one.
+    const red: Partial<PrChecks> = { overall: "failure", checks: [{ name: "ci / test", state: "failure", run: 7 }] };
+    await read(red);
+    const r1 = await keys();
+    assert.equal(r1, first + 1);
+    await read({ overall: "pending", checks: [{ name: "ci / test", state: "pending", run: 7 }] });
+    await clear();
+    const pending = await keys();
+    await read(red);
+    assert.equal(await keys(), pending + 1);
+    await clear();
+    await read({ ...red, mergeable: "CONFLICTING", merge_state: "DIRTY" });
+    assert.equal(await keys(), pending + 2);
   } finally {
     await t.close();
   }

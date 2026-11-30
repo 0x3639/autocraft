@@ -147,10 +147,9 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
     })), at);
     // Under the box identity no event says its permissions changed: a refused approval is tried again once a sync reads other waiting runs.
     await recordRuns(db, rows, at, { recheckDenied });
-    const after = await readingsOf(db, keys);
-    const reran = await rerunsSettled(db, rows, before);
+    const [after, reran] = await db.together(() => Promise.all([readingsOf(db, keys), rerunsSettled(db, rows, before)]));
     const changed = rows.filter((r) => { const k = `${r.repo}#${r.number}`; return before.get(k)?.sig !== after.get(k)?.sig || reran.has(k); });
-    await emitChecks(db, changed.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null })));
+    await emitChecks(db, changed.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null, read_at: at })));
   });
 }
 
@@ -159,7 +158,7 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
  * the reads (`sig`), and when the checks were last read.
  */
 async function readingsOf(db: Db, keys: { repo: string; number: number }[]): Promise<Map<string, { sig: string; fetchedAt: string | null }>> {
-  const [checks, runs] = await Promise.all([loadChecks(db, keys), loadRunApprovals(db, keys)]);
+  const [checks, runs] = await db.together(() => Promise.all([loadChecks(db, keys), loadRunApprovals(db, keys)]));
   const out = new Map<string, { sig: string; fetchedAt: string | null }>();
   for (const { repo, number } of keys) {
     const k = `${repo}#${number}`;
