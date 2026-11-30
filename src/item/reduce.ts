@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
-import { HARNESS_KINDS, INFRA_LAYERS, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
+import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { FORK_WORKFLOWS_REASON } from "../core/rules.ts";
 import * as itemData from "../data/item/index.ts";
@@ -465,7 +465,10 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
-      if (listRecommended(row, task)) return;
+      // Recommended parts alone ask nothing. Beside other parts, a fix with a try left goes on with those only, so a blocker
+      // that needs the file asks about it then; the file may have been needed only for a part now listed.
+      const left = listRecommended(row, task);
+      if (left.listed && (!left.others || tries.work + 1 < WORK_TRIES_MAX)) return;
       it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
       return;
     }
@@ -517,7 +520,8 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     }
     case "needs-decision": {
       done("needs-decision", result);
-      addFindings(row, task, result);
+      // A full review's recommended fixes are planned before the question; the answer's commands (drop, close, hold) still win.
+      addFindings(row, task, result, result.recommendation);
       const q = result.question;
       const text = q?.text ?? result.summary;
       const cause = q?.kind === "author-work"
@@ -584,9 +588,14 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
-      if (listRecommended(it.row, task)) break;
       {
         const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
+        // AutoCraft's own fault is tried again under new code (Tries.own), so its recommended parts stay planned; a failure of
+        // the work lists them, and asks only about the other parts.
+        if (!own) {
+          const left = listRecommended(it.row, task);
+          if (left.listed && !left.others) break;
+        }
         // A conflict AutoCraft could not resolve on its own side goes to the PR's author, who can update the branch (next() 13),
         // unless AutoCraft's own fault failed it.
         if (own || !(task.kind === "conflict" && task.trigger.batchResolve)) it.asks.push(failedTwiceAsk(task, task.id, d.why, own));
@@ -608,9 +617,11 @@ function fixedBy(task: Task, result: TaskResult): Set<number> {
 }
 
 /**
- * A review's findings become parts, each numbered by its place in the review's list, as the review's commands name them. On an
- * item approved for merge the blocking ones are planned, and so is what a full review's recommendation (`rec`) names for fixing
- * (`fix <n…>`, or `fix-up` for every finding and listed part): those that do not block are `recommended`. The rest are listed.
+ * A review's findings become parts, each numbered as the review's commands name it: the number its prompt gave (`Finding.n`),
+ * or after the item's parts for a finding without one, or when a part added since the prompt holds that number (the commands
+ * then name it by the number the prompt gave). On an item approved for merge the blocking ones are planned, and so is what a
+ * full review's recommendation (`rec`) names for fixing (`fix <n…>`, or `fix-up` for every finding and listed part): those that
+ * do not block are `recommended`. The rest are listed.
  */
 function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): void {
   const approved = row.goal === "merge" && row.approved !== null;
@@ -618,18 +629,23 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const named = new Set(fixes.flatMap((p) => p ?? []));
   const recommends = (n: number) => fixes.includes(null) || named.has(n);
   const plan = (p: Part): Part => ({ ...p, state: "planned", ...(!p.blocking && { recommended: true as const }) });
+  const before = new Set(row.parts.map((p) => p.n));
   if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && recommends(p.n) ? plan(p) : p));
   if (!result.findings?.length) return;
   const known = new Set(row.parts.filter((p) => p.state !== "dropped").map((p) => `${p.title}\u0000${p.file ?? ""}\u0000${p.line ?? ""}`));
-  const base = row.parts.reduce((m, p) => Math.max(m, p.n), 0);
+  const taken = new Set(before);
+  const free = () => Math.max(0, ...taken) + 1;
   const added: Part[] = [];
   result.findings.forEach((f, i) => {
     const k = `${f.title}\u0000${f.file ?? ""}\u0000${f.line ?? ""}`;
     if (known.has(k)) return;
     known.add(k);
-    const n = base + 1 + i;
+    // The number the commands name it by: the prompt's, else its place after the parts the item had.
+    const said = f.n ?? Math.max(0, ...before) + 1 + i;
+    const n = taken.has(said) ? free() : said;
+    taken.add(n);
     const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, taskId: task.id, state: "listed" };
-    added.push(approved && (f.blocking || recommends(n)) ? plan(part) : part);
+    added.push(approved && (f.blocking || recommends(said)) ? plan(part) : part);
   });
   if (added.length) row.parts = [...row.parts, ...added];
 }
@@ -637,10 +653,10 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
 /**
  * A fix that is not tried again at this head (it failed twice, or only a person can clear what stops it) lists again the parts
  * of its scope that are planned only because the full review recommended them: they become follow-ups, and the merge goes on.
- * True when it listed some and no other part of its scope is still planned, so there is nothing to ask.
+ * `listed`: it listed some; `others`: other parts of its scope are still planned.
  */
-function listRecommended(row: ItemRow, task: Task): boolean {
-  if (task.kind !== "fix") return false;
+function listRecommended(row: ItemRow, task: Task): { listed: boolean; others: boolean } {
+  if (task.kind !== "fix") return { listed: false, others: false };
   const scope = new Set(task.trigger.parts ?? []);
   let listed = false, others = false;
   row.parts = row.parts.map((p) => {
@@ -650,7 +666,7 @@ function listRecommended(row: ItemRow, task: Task): boolean {
     const { recommended: _r, ...rest } = p;
     return { ...rest, state: "listed" };
   });
-  return listed && !others;
+  return { listed, others };
 }
 
 /** The state and wait the row takes for a next() result. A wait on the same kind and ref keeps its `since`. Pure. */

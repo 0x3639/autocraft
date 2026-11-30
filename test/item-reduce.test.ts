@@ -444,32 +444,40 @@ test("a run's end and a review move only what they prove", () => {
   assert.equal(applyIntent(refused, review("APPROVED"), { facts: null }).row.mergeRefused, null);
 });
 
-test("an approved item's full review plans the findings its recommendation fixes, and a failed fix of those lists them again", () => {
+test("an approved item's full review plans the findings its recommendation fixes, and a fix of those that cannot go on lists them again", () => {
   const by = { login: "mira", at: T0, via: "github" as const };
   const task = (kind: Task["kind"], scope: Task["scope"], trigger: Task["trigger"]): Task => ({
     id: 7, item: key(1), kind, scope, pushes: kind !== "review", instruction: null, trigger, requestedBy: null, headAtStart: "h1",
     state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
   });
   const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 7, runId: 1 };
-  const finding = (title: string, blocking: boolean) => ({ title, detail: "", blocking, file: "src/lib.rs", line: 3 });
+  // The review's third finding had no title and was dropped: the others keep the numbers the review gave them.
+  const finding = (n: number, title: string, blocking: boolean) => ({ n, title, detail: "", blocking, file: "src/lib.rs", line: n });
   const review: RunEnd = { end: "outcome", outcome: "replied", result: {
-    summary: "two small things and one regression",
-    findings: [finding("Breaks the empty list", true), finding("Doc comment on the wrong item", false), finding("Rework the parser", false)],
-    recommendation: { text: "Fix 1 and 2, then merge.", commands: [{ word: "fix", parts: [1, 2] }, { word: "merge", fullReview: false }] },
+    summary: "one regression and two small things",
+    findings: [finding(1, "Breaks the empty list", true), finding(2, "Rework the parser", false), finding(4, "Doc comment on the wrong item", false)],
+    recommendation: { text: "Fix 1 and 4, then merge.", commands: [{ word: "fix", parts: [1, 4] }, { word: "merge", fullReview: false }] },
   } };
-  const reviewed = (row: ItemRow) => applyIntent(row, ended, { facts: null, task: task("review", "full", {}), end: review }).row.parts.map((p) => p.state);
+  const states = (row: ItemRow) => row.parts.map((p) => `${p.n}:${p.state}`);
   const approved = rowOf(1, { state: "working", goal: "merge", fullReview: true, started: by, approved: by, acceptedHead: "h1" });
-  assert.deepEqual(reviewed(approved), ["planned", "planned", "listed"], "the recommended fix is planned with the blocker; the rest is a follow-up");
-  assert.deepEqual(reviewed({ ...approved, goal: "review", approved: null }), ["listed", "listed", "listed"], "goal review asks the recommendation instead");
+  const reviewed = applyIntent(approved, ended, { facts: null, task: task("review", "full", {}), end: review }).row;
+  assert.deepEqual(states(reviewed), ["1:planned", "2:listed", "4:planned"], "the recommended fix is planned with the blocker; the rest is a follow-up");
+  const asked = applyIntent({ ...approved, goal: "review", approved: null }, ended, { facts: null, task: task("review", "full", {}), end: review }).row;
+  assert.deepEqual(states(asked), ["1:listed", "2:listed", "4:listed"], "goal review asks the recommendation instead");
 
-  const parts = applyIntent(approved, ended, { facts: null, task: task("review", "full", {}), end: review }).row.parts;
-  const fns = { applyCommands, retryRule: () => ({ type: "failed-twice" as const, tries: 2, why: "it failed" }) };
+  const twice = { applyCommands, retryRule: () => ({ type: "failed-twice" as const, tries: 2, why: "it failed" }) };
   const failed: RunEnd = { end: "outcome", outcome: "failed", why: "the gate refused" };
-  const fix = (scope: number[]) => applyIntent({ ...approved, parts }, ended, { facts: null, task: task("fix", null, { parts: scope }), end: failed, fns });
-  const alone = fix([2]);
-  assert.equal(alone.row.parts[1]?.state, "listed", "a failed fix of a recommended part lists it again");
-  assert.equal(alone.asks.length, 0, "and asks nobody: the merge goes on");
-  const mixed = fix([1, 2]);
-  assert.deepEqual(mixed.row.parts.map((p) => p.state), ["planned", "listed", "listed"]);
+  const cannot: RunEnd = { ...failed, cannot: { rule: "protected-file", detail: ".github/workflows/ci.yml" } };
+  const fix = (scope: number[], end: RunEnd) => applyIntent(reviewed, ended, { facts: null, task: task("fix", null, { parts: scope }), end, fns: twice });
+  for (const [why, end] of [["failed twice", failed], ["needs a protected file", cannot], ["made no progress twice", { end: "outcome", outcome: "nothing-to-do", result: { summary: "nothing" } }]] as const) {
+    const alone = fix([4], end);
+    assert.equal(alone.row.parts[2]?.state, "listed", `a recommended part whose fix ${why} is listed again`);
+    assert.equal(alone.asks.length, 0, `and its fix ${why} asks nobody: the merge goes on`);
+  }
+  const own = fix([4], { ...failed, own: true });
+  assert.equal(own.row.parts[2]?.state, "planned", "AutoCraft's own failure keeps it planned for new code");
+  const mixed = fix([1, 4], failed);
+  assert.deepEqual(states(mixed.row), ["1:planned", "2:listed", "4:listed"]);
   assert.equal(mixed.asks[0]?.kind, "failed-twice", "a blocker that failed twice still asks");
+  assert.equal(fix([1, 4], cannot).asks.length, 0, "a blocker beside it is tried alone first before the protected file is asked about");
 });

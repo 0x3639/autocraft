@@ -10,7 +10,7 @@ import { commandsOf } from "../../commands/request.ts";
 import { t } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
-import { reviewPrompt } from "../review/prompts.ts";
+import { firstNewPart, reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
 import { lintReview, stripReview } from "../review/lint.ts";
 import { classifyPostMerge } from "../review/classify.ts";
@@ -41,14 +41,15 @@ export function classOf(v: unknown): FindingClass | null | "unknown" | undefined
 }
 
 /**
- * The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. A class makes a finding
+ * The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. With `first`, the first
+ * new part number the prompt gave, each keeps the number its place in the report's list gives it (`n`). A class makes a finding
  * blocking and null makes it not. A class word that names none keeps the finding blocking with no class, so the post-merge
  * classifier or a person reads it; with no class at all, `blocking: true` keeps it blocking with no class.
  */
-export function findingsOf(v: unknown): Finding[] {
+export function findingsOf(v: unknown, first?: number): Finding[] {
   if (!Array.isArray(v)) return [];
   const out: Finding[] = [];
-  for (const x of v) {
+  for (const [i, x] of v.entries()) {
     if (out.length >= FINDINGS_MAX) break;
     const o = x as Record<string, unknown> | null;
     if (!o || typeof o !== "object") continue;
@@ -60,7 +61,7 @@ export function findingsOf(v: unknown): Finding[] {
     const cls = read === "unknown" ? undefined : read;
     const blocking = read === "unknown" || (read === undefined ? o.blocking === true : read !== null);
     const why = cls ? text(o.why, WHY_CHARS) : "";
-    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }) });
+    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }) });
   }
   return out;
 }
@@ -194,7 +195,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, 4000) : "";
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
-  const findings = scope === "issue" ? [] : findingsOf(raw.findings);
+  const findings = scope === "issue" ? [] : findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
   const result: TaskResult = { summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }) };

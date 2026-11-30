@@ -2,6 +2,7 @@
 // and the simulated 1,000-item day. Both are seeded, so a failing seed replays exactly.
 import type { ItemKey, WaitKind } from "../../src/item/contract.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
+import type { Command } from "../../src/commands/contract.ts";
 import type { Scenario, SimWorld } from "./contract.ts";
 import { sim, SIM_CHECK, SIM_MENTION } from "./world.ts";
 
@@ -102,7 +103,10 @@ function randomEnd(r: Rng, task: TaskKind): SessionReport | InfraLayer {
     if (x < 0.45) return { outcome: "replied", summary: "Looks right.", findings: [], accepted: true, recommendation: { text: "Merge it.", commands: [{ word: "merge", fullReview: false }] } };
     // A delta review that does not accept the author's new commits asks the maintainer (question kind author-work).
     if (x < 0.55) return { outcome: "replied", summary: "The new commits add work nobody asked for.", findings: [], accepted: false };
-    if (x < 0.8) return { outcome: "replied", summary: "Findings.", findings: [{ title: "A finding", detail: "Detail.", blocking: r.chance(0.5), file: "src/lib.rs", line: 3 }], accepted: r.chance(0.8) };
+    if (x < 0.7) return { outcome: "replied", summary: "Findings.", findings: [{ title: "A finding", detail: "Detail.", blocking: r.chance(0.5), file: "src/lib.rs", line: 3 }], accepted: r.chance(0.8) };
+    // A small finding the recommendation fixes before the merge, written as the model writes it: on an approved item it is
+    // planned as a recommended part, and its failed fix lists it again.
+    if (x < 0.8) return { outcome: "replied", summary: "A small fix.", findings: [{ title: "A misplaced doc comment", detail: "Detail.", blocking: false, file: "src/lib.rs", line: 5 }], accepted: true, recommendation: { text: "Fix 1, then merge.", commands: "fix 1, then merge" as unknown as Command[] } };
     if (x < 0.9) return { outcome: "needs-decision", summary: "Scope.", question: { kind: "decision", text: "Keep the second change?", recommendation: [{ word: "drop", part: 2 }], options: [] } };
     return { outcome: "failed", summary: "The review failed." };
   }

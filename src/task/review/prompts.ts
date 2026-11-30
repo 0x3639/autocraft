@@ -51,6 +51,9 @@ function headsLine(scope: ReviewScope, from: string, to: string): string | null 
   return null;
 }
 
+/** The number the prompt gives a review's first new finding: after every part the item has had. */
+export const firstNewPart = (parts: readonly Part[]): number => parts.reduce((m, p) => Math.max(m, p.n), 0) + 1;
+
 /** The turn's message for a review task of `scope`: its catalogue prompt, then the item, the inputs and, for a delta review, the delta's note. */
 export function reviewPrompt(scope: ReviewScope, input: SessionInput, context: string | null): string {
   const task = input.task;
@@ -59,7 +62,7 @@ export function reviewPrompt(scope: ReviewScope, input: SessionInput, context: s
   // The discussion is already fitted to its budget, maintainers' words first (src/task/review/discussion.ts).
   const comments = item.comments.map(entryText).join("\n");
   const standing = standingLines(input.standing);
-  const next = input.parts.reduce((m, p) => Math.max(m, p.n), 0) + 1;
+  const next = firstNewPart(input.parts);
   const parts = input.parts.filter((p) => p.state !== "dropped");
   const files = [
     ...(input.diff !== null ? [`- ${PR_DIFF_PATH}: the ${scope === "post-merge" ? "merged change" : `pull request's diff at ${to}`}`] : []),

@@ -115,7 +115,8 @@ export type FindingClass = (typeof FINDING_CLASSES)[number];
  * src/task/review/classify.ts) and on every non-blocking one. `unread`: a blocking post-merge finding with no class that Jev
  * and Haiku could not read (an outage, no Task Runner took the call), as opposed to one both read and could not class.
  */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true };
+/** `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list. */
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; n?: number };
 export type FollowUp = { title: string; body: string };
 
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
