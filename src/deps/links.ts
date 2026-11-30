@@ -7,13 +7,12 @@ import type { Db } from "../db/index.ts";
 import { addCommandLink, failPrDeps, ignoreLink, loadLinks, loadPrDeps, loadRepoDeps, prsOnOwnBranch, prsWithCommit, replaceLinks, savePrDeps, type LinkSource } from "../data/deps/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
-import { loadLatestMainHeads } from "../data/mirror/mainci.ts";
-import { loadItems } from "../data/mirror/index.ts";
+import { loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
 import type { ItemKey } from "../item/contract.ts";
 import type { Task } from "../task/contract.ts";
 import { parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
 import { gh } from "../task/review/diff.ts";
-import { depsReadDue, DEPS_READ_TIMEOUT_MS, readsDeps, slugOf as slug } from "./policy.ts";
+import { depsReadDue, DEPS_READ_TIMEOUT_MS, readsDeps, slugsOf } from "./policy.ts";
 import { DEP_FILES, readDeps, trackedPins, type DepPin, type DepRead } from "./reader.ts";
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -63,6 +62,7 @@ export type PinLink = { on: ItemKey; pin: string };
  */
 export async function pinnedPrs(db: Db, self: string, byUpstream: ReadonlyMap<string, DepPin[]>, kept: readonly PinLink[] = [], mainHead: (repo: string) => string | null = () => null): Promise<PinLink[]> {
   const out = new Map<string, PinLink>();
+  const slugs = await slugsOf(byUpstream.keys());
   for (const [upstream, pins] of byUpstream) {
     if (upstream === self) continue;
     for (const p of pins) {
@@ -72,10 +72,10 @@ export async function pinnedPrs(db: Db, self: string, byUpstream: ReadonlyMap<st
         pin = (p.commit ?? p.ref ?? "").toLowerCase();
         if (!SHA.test(pin) || pin === mainHead(upstream)?.toLowerCase()) continue;
         found = await prsWithCommit(db, upstream, pin);
-      } else if (p.how === "branch" && p.ref && p.commit && slug(upstream)) {
+      } else if (p.how === "branch" && p.ref && p.commit && slugs.has(upstream)) {
         pin = p.ref;
         const locked = p.commit.toLowerCase();
-        found = (await prsOnOwnBranch(db, upstream, p.ref, slug(upstream)!)).filter((x) => x.headOid?.toLowerCase() === locked);
+        found = (await prsOnOwnBranch(db, upstream, p.ref, slugs.get(upstream)!)).filter((x) => x.headOid?.toLowerCase() === locked);
       }
       const keep = found.find((x) => kept.some((k) => k.on.repo === upstream && k.on.number === x.number && k.pin === pin));
       const pick = keep ?? found.find((x) => x.state === "OPEN");
@@ -129,9 +129,10 @@ export async function refreshItemLinks(db: Db, item: ItemKey, o: Partial<LinkDep
   const [stored, deps, had] = await db.together(() => Promise.all([loadPrDeps(db, [item]), loadRepoDeps(db, { repos: [item.repo] }), loadLinks(db, [item])]));
   const at = d.now();
   let read = stored.get(keyOf(item));
-  const reads = readsDeps(item.repo, deps.length > 0);
+  const own = await slugsOf([item.repo]);
+  const reads = readsDeps(item.repo, deps.length > 0, own);
   if (reads && depsReadDue(read, head, Date.parse(at))) {
-    const files = await d.files(slug(item.repo)!, head).catch(() => null);
+    const files = await d.files(own.get(item.repo)!, head).catch(() => null);
     if (files) {
       const r: DepRead = readDeps(files);
       await savePrDeps(db, item, { head, ecosystems: r.ecosystems, pins: r.pins, readAt: at });
@@ -146,7 +147,8 @@ export async function refreshItemLinks(db: Db, item: ItemKey, o: Partial<LinkDep
   const tracked = current.length || NEEDS.test(body) ? [...(await loadTrackedRepos(db)).keys()] : [];
   const was = had.from.get(keyOf(item)) ?? [];
   const kept = was.flatMap((l) => (l.source === "manifest" && l.pin ? [{ on: l.on, pin: l.pin }] : []));
-  const byUpstream = trackedPins(current, tracked, slug);
+  const slugs = current.length ? await slugsOf(tracked) : new Map<string, string>();
+  const byUpstream = trackedPins(current, tracked, (n) => slugs.get(n) ?? null);
   const mains = byUpstream.size ? await loadLatestMainHeads(db, [...byUpstream.keys()]) : new Map();
   const pinned = await pinnedPrs(db, item.repo, byUpstream, kept, (r) => mains.get(r)?.head_sha ?? null);
   // Only PRs: an issue or an unknown item it names is not something a merge can wait on. A text link a person dropped stays out.

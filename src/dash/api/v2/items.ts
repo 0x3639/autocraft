@@ -14,7 +14,7 @@ import type { Db } from "../../../db/index.ts";
 import { factsOf, headOf, questionShape, reader, refOf, stateFields, veilFacts, veilRowFacts, veiled, stateFor } from "./common.ts";
 import type { ItemsResponse, ItemsRow } from "./shapes.ts";
 import { relationsOf, type Relation } from "../../../deps/relations.ts";
-import { isHiddenRepo } from "../../../data/control/hidden.ts";
+import { isHiddenRepo } from "../../../data/control/index.ts";
 
 const PAGE = 50;
 const NO_ROW_FACTS: RowFactsData = { priority: null, size: null, ci: null, comments: 0, reactions: 0, discord: 0, linked: null, labels: [], team: false, asksYou: false, waitsForRunner: false, duplicate: false };

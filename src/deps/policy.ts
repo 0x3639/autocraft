@@ -1,13 +1,20 @@
 // When a PR head's dependency manifests are read and how long a PR waits for them: one rule for the reader (src/deps/links.ts)
 // and the facts (src/item/facts.ts). Pure.
 import type { PrDeps } from "../data/deps/index.ts";
-import { knownOwner } from "../owners.ts";
+import { ensureOwner } from "../owners.ts";
 
-/** The `owner/name` of a tracked repo, or null when its owner is not known. */
-export const slugOf = (name: string): string | null => { const o = knownOwner(name); return o ? `${o}/${name}` : null; };
+/** The `owner/name` of each repo whose owner is known (read again on a miss, as ensureOwner does), by name. */
+export async function slugsOf(names: Iterable<string>): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (const name of new Set(names)) {
+    const o = await ensureOwner(name);
+    if (o) out.set(name, `${o}/${name}`);
+  }
+  return out;
+}
 
 /** Whether a PR's head manifests are read: its repo's default branch depends on a tracked repo, and its owner is known. */
-export const readsDeps = (repo: string, dependsOnTracked: boolean): boolean => dependsOnTracked && slugOf(repo) !== null;
+export const readsDeps = (repo: string, dependsOnTracked: boolean, slugs: ReadonlyMap<string, string>): boolean => dependsOnTracked && slugs.has(repo);
 
 /** Failed reads of one head after which the PR stops waiting for them: CI built the pins it holds. */
 export const DEPS_GIVE_UP_FAILS = 3;

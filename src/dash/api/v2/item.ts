@@ -14,7 +14,7 @@ import { needVisible } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { mayRunRepo } from "../../repo-access.ts";
 import { relationsOf } from "../../../deps/relations.ts";
-import { isHiddenRepo } from "../../../data/control/hidden.ts";
+import { isHiddenRepo } from "../../../data/control/index.ts";
 import { factsOf, headOf, historyFor, questionShape, reader, refOf, stateFields, veilFacts, veiled, stateFor } from "./common.ts";
 import type { ItemQuestionShape, ItemResponse, ItemRunShape, ItemTaskShape } from "./shapes.ts";
 

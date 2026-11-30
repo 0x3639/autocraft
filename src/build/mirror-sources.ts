@@ -16,9 +16,8 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadPinnedTargets, saveRepoDeps } from "../data/deps/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
-import { depsBackoffMs } from "../deps/policy.ts";
+import { depsBackoffMs, slugsOf } from "../deps/policy.ts";
 import { DEP_FILES, readDeps, trackedPins } from "../deps/reader.ts";
-import { knownOwner } from "../owners.ts";
 import { envVar } from "../env.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import type { Head } from "../mainci/index.ts";
@@ -28,7 +27,6 @@ import { MIRROR_ALLOWLIST_CONFIGMAP, MIRROR_ALLOWLIST_DATA_KEY, MIRROR_DERIVED_C
 import type { ConfigMapApi } from "./kube-api.ts";
 
 export { MIRROR_DERIVED_CONFIGMAP };
-const slugOrNull = (name: string): string | null => { const o = knownOwner(name); return o ? `${o}/${name}` : null; };
 /** The runner compares the list with the ConfigMap at most this often. */
 export const WRITE_EVERY_MS = 60_000;
 /** Cargo.lock blobs per query: they can be several hundred KB each. */
@@ -148,7 +146,8 @@ export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[
       return { repo: h.repo, sources: { sha: h.sha, repos: keep, note: null, deps: true } };
     });
     // The tracked repos each default branch depends on, and how (src/deps). A repo that could not be read keeps its last map.
-    const deps = read.flatMap(({ h, files }) => (files ? [{ repo: h.repo, sha: h.sha, deps: trackedPins(readDeps(files).pins, tracked, slugOrNull) }] : []));
+    const slugs = await slugsOf(tracked);
+    const deps = read.flatMap(({ h, files }) => (files ? [{ repo: h.repo, sha: h.sha, deps: trackedPins(readDeps(files).pins, tracked, (n) => slugs.get(n) ?? null) }] : []));
     await saveMirrorSources(db, save);
     await saveRepoDeps(db, deps, at);
   }
@@ -184,8 +183,10 @@ export const PULLS_PER_REPO = 50;
  * At most PULLS_PER_REPO per repo, the newest.
  */
 export async function derivedPulls(db: Db, served: ReadonlySet<string>): Promise<string[]> {
-  const targets = (await loadPinnedTargets(db)).flatMap((t) => {
-    const slug = slugOrNull(t.repo)?.toLowerCase();
+  const pinned = await loadPinnedTargets(db);
+  const slugs = await slugsOf(pinned.map((t) => t.repo));
+  const targets = pinned.flatMap((t) => {
+    const slug = slugs.get(t.repo)?.toLowerCase();
     return slug && served.has(slug) ? [{ ...t, slug }] : [];
   });
   const forks = targets.filter((t) => t.headRepo !== null && t.headRepo.toLowerCase() !== t.slug);

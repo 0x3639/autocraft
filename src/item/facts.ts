@@ -44,7 +44,7 @@ import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { findWaitCycle, loadLinks, loadPrDeps, loadRepoDeps, type ItemLink } from "../data/deps/index.ts";
-import { depsReadDue, depsReadState, readsDeps } from "../deps/policy.ts";
+import { depsReadDue, depsReadState, readsDeps, slugsOf } from "../deps/policy.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
 import { loadRouteView, ownRunner, runnerRoute } from "../runner/core-route.ts";
@@ -1009,6 +1009,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
+  const depSlugs = depRepos.size ? await slugsOf(depRepos) : new Map<string, string>();
   const present = uniq.filter((k) => rows.has(keyOf(k)) && tracked.has(k.repo));
   if (!present.length) return out;
   const rowOf = (k: ItemKey): ItemRow => rows.get(keyOf(k))!;
@@ -1048,7 +1049,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadItemReads(db, prKeys),
     prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
     dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
-    loadPrDeps(db, prKeys.filter((k) => readsDeps(k.repo, depRepos.has(k.repo)))),
+    loadPrDeps(db, prKeys.filter((k) => readsDeps(k.repo, depRepos.has(k.repo), depSlugs))),
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
   ]));
 
@@ -1164,7 +1165,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       const ran = tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.instruction === text && x.state === "done");
       return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
     });
-    const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo));
+    const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
     const cycle = row.goal === "merge" && waitsOn.some((l) => l.state === "open") ? await findWaitCycle(db, k) : null;
