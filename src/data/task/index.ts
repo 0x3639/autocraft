@@ -144,7 +144,8 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
  * AutoCraft's own faults (layer `harness`) and the newest run of a running task, whose end the reducer is applying now.
  * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as layer `harness`) counts under the code it
  * failed on: once new code released the own faults (`releasedAt`, src/runner/core-health.ts releaseFaults) after it
- * ended, it no longer counts, so the step is tried again under the new code. A null head counts the tasks at every head:
+ * ended, it no longer counts, so the step is tried again under the new code, unless the newest counted try of its key was
+ * the work's failure. A null head counts the tasks at every head:
  * an issue's tries are per issue, while its tasks start at the default branch's head of the time.
  */
 export async function triesAt(db: Db, item: ItemKey, head: string | null, since: string | null, releasedAt: string | null = null): Promise<Partial<Record<TriesKey, Tries>>> {
@@ -172,6 +173,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const running = new Set<number>();
   // The `tries` of each counted task that runs may still take off `work`: a failed run whose end the reducer never applied raised none.
   const triesLeft = new Map<number, number>();
+  const stalledTasks = new Set<number>();
   for (const t of taskRows) {
     const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id) }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
@@ -183,13 +185,18 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
     const result = parse<TaskResult | null>(t.result as string | null, null);
     const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], result);
-    if (stalled) e.work += 1;
+    if (stalled) { e.work += 1; stalledTasks.add(Number(t.id)); }
     if (t.state === "done" && result?.forkWorkflows?.length) e.forkWorkflows = true;
     if (t.state === "done") e.nothingToDo = stalled && t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
   }
   const newest = new Map<number, number>();
   for (const r of runRows) newest.set(Number(r.task_id), Number(r.id));
+  // Per key: own faults from before the release, and whether the newest counted try was an own fault. Only then are they
+  // released: a question whose last failure was the work's stays.
+  const releasable = new Map<TriesKey, number>();
+  const lastTry = new Map<TriesKey, { at: string; own: boolean }>();
+  const tried = (key: TriesKey, at: string, own: boolean) => { if (at >= (lastTry.get(key)?.at ?? "")) lastTry.set(key, { at, own }); };
   for (const r of runRows) {
     if (r.ended_at === null) continue;
     const taskId = Number(r.task_id);
@@ -197,20 +204,24 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     if (!e) continue;
     const ended = r.ended_at as string;
     const applying = running.has(taskId) && newest.get(taskId) === Number(r.id);
+    const key = keyOfTask.get(taskId)!;
     if (r.end_kind === "infra" && r.layer !== "harness" && (since === null || ended >= since) && !applying) e.infra += 1;
-    // Each failed run raised its task's `tries` by one, so an own fault released by new code comes off `work` again.
+    // Each failed run raised its task's `tries` by one, so a released own fault can come off `work` again.
     const left = triesLeft.get(taskId) ?? 0;
-    if (r.outcome === "failed" && r.layer === "harness" && left > 0 && !applying) {
+    if (r.outcome === "failed" && left > 0 && !applying) {
       triesLeft.set(taskId, left - 1);
-      if (releasedAt !== null && ended < releasedAt) e.work -= 1;
-      else e.own = (e.own ?? 0) + 1;
-    }
+      const own = r.layer === "harness";
+      tried(key, ended, own);
+      if (own && releasedAt !== null && ended < releasedAt) releasable.set(key, (releasable.get(key) ?? 0) + 1);
+      else if (own) e.own = (e.own ?? 0) + 1;
+    } else if (r.end_kind === "outcome" && stalledTasks.has(taskId) && newest.get(taskId) === Number(r.id)) tried(key, ended, false);
     if (e.lastEndedAt === undefined || ended >= e.lastEndedAt) {
       e.lastEndedAt = ended;
       if (r.end_kind === "infra") e.lastLayer = r.layer as InfraLayer;
       else delete e.lastLayer;
     }
   }
+  for (const [key, n] of releasable) if (lastTry.get(key)?.own) out[key]!.work -= n;
   return out;
 }
 

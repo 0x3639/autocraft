@@ -14,6 +14,7 @@ import { ownerOf } from "../../owners.ts";
 import type { GateInput, GateRecord, KindModule, RunEnd, SessionReport, Task, TaskResult, TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
 import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
+import { superseded } from "../session.ts";
 
 /** AutoCraft's clone with the PR head and the default branch head in it. */
 export type MergeSide = { git: Git; head: string; defaultBranch: string; defaultHead: string };
@@ -124,7 +125,12 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   await (deps.recordGate ?? addGateRecord)(db, run.id, { at: now(), turn: 0, result: g });
   if (g.pass) return { end: "outcome", outcome: "pushed", result: { summary: `${title}.` }, pushedHead: g.head };
   if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
-  return ownFailed(`the gate refused the merge at ${g.step}: ${g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ")}`);
+  // A moved head or GitHub's refusal of the push ends the try as a session's push does.
+  if (g.step === "lease" || g.step === "push") return superseded(g);
+  const why = `the gate refused the merge at ${g.step}: ${g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ")}`;
+  // The merge adds nothing beyond its two parents, so a mechanical or dependency refusal judged what they already hold: the
+  // gate's own fault. A lint refusal is the merged tree failing its checks.
+  return g.step === "mechanical" || g.step === "dependencies" ? ownFailed(why) : failed(why);
 }
 
 const failed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", why, result: { summary: why } });

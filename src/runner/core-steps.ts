@@ -22,7 +22,7 @@ import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
 import { HarnessFault } from "../task/session.ts";
-import { codeVersion, loadCoreHealth, recordFault, releaseFaults, storeLayerHealth } from "./core-health.ts";
+import { codeVersion, loadCoreHealth, recordFault, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
@@ -132,7 +132,7 @@ async function layersToProbe(db: Db, nowMs: number): Promise<InfraLayer[]> {
 
 /** Whether an item step has work: a wait comes due after the last one's mark, new code to release faults, a health check or a stored event due. */
 export async function itemWork(db: Db, now: string): Promise<boolean> {
-  if ((await loadCoreHealth(db)).releasedFor !== codeVersion()) return true;
+  if (!(await released(db, codeVersion()))) return true;
   if ((await layersToProbe(db, Date.parse(now))).length) return true;
   if (await inboxDue(db, now)) return true;
   const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
