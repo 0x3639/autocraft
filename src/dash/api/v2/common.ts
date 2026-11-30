@@ -37,5 +37,5 @@ export async function reader(db: Db, req: Req): Promise<Reader> {
 }
 
 /** History lines a reader without internals does not see: a lost task and a failed effect carry raw infrastructure error text. */
-export const historyFor = (history: View["history"], staff: boolean): View["history"] =>
+export const historyFor = <T extends Pick<View["history"][number], "kind">>(history: T[], staff: boolean): T[] =>
   staff ? history : history.filter((h) => h.kind !== "run-lost" && h.kind !== "effect-failed");

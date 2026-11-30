@@ -707,7 +707,8 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
   return startSpec(f, { item: f.item, kind, scope, pushes: pushesOf(kind, scope), instruction: null, trigger, requestedBy: null, headAtStart: head }, why);
 }
 
-const KIND_WORDS: Record<TaskKind, string> = {
+/** A task kind in words, for history lines and questions. */
+export const KIND_WORDS: Record<TaskKind, string> = {
   review: "Review", fix: "Fix", "ci-fix": "CI fix", conflict: "Conflict fix", update: "Update from the default branch", implement: "Implementation", do: "The requested change",
 };
 
