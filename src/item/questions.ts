@@ -6,7 +6,7 @@ import { t } from "../i18n/index.ts";
 import { AUTO_RULE, type Ask, type By, type Facts, type ItemKey, type Question } from "./contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { loadConversationsOfItem, loadMessages } from "../data/chat/index.ts";
-import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, noteParticipants, openQuestionsFor, withdrawQuestion } from "../data/item/index.ts";
+import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, noteParticipants, openQuestionsFor, withdrawQuestion, withWriteAccess } from "../data/item/index.ts";
 import { causeHolds } from "./next.ts";
 
 /** Opens the item's one question (inside the reducer's transaction). */
@@ -72,6 +72,8 @@ export async function inboxOf(db: Db, item: ItemKey, also: readonly string[] = [
   for (const list of messages.values()) for (const m of list) if (m.kind === "said") add(m.author);
   // A note makes its writer and the people it names participants when they have write access: a note can name anyone.
   for (const login of await noteParticipants(db, item)) add(login);
-  for (const login of also) add(login);
+  // People the question names beside the item's own (a needed-by question's dependants' starters and approvers) see it only
+  // when they may answer it: write access to this repo.
+  for (const login of await withWriteAccess(db, item.repo, also)) add(login);
   return [...out.values()];
 }

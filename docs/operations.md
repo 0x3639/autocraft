@@ -833,6 +833,8 @@ Layout: `<root>/{repo.git,releases,app,data,cache,config}` (`app` is a symlink t
 
 Redeploy the older commit with its bare repo's hook. A release migrates the schema it expects, but leaves tables and triggers that newer code added. On Postgres a release does not migrate a database that a newer release migrated (the `schema_generation` setting is above its own, from src/db/pg-generation.ts): it logs that and serves on the newer schema, so old processes left running during a rollout never migrate back. To have an older release migrate, delete the `schema_generation` and `schema_stamp` settings before it starts.
 
+A person's `ignore <pull request>` is kept on the item's row (`item_state.ignored`); releases before that kept it as an `item_links` row, which the upgrade moves once. An ignore that an older release records while a newer one already runs (old and new pods side by side during a rollout, or after a rollback and a new upgrade) is not moved: the PR waits on that link again, and the ignore must be sent again.
+
 ## Running in a container
 
 To move a running systemd install to a container, follow [migration.md](migration.md). For one host, `deploy/compose/compose.yaml` runs the dashboard, the runner and the periodic container with Docker Compose (see "VPS with Docker Compose" there).

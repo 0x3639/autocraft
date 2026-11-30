@@ -347,11 +347,31 @@ export async function openPrsWithGoal(db: Db): Promise<{ item: Key; head: string
   return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, head: r.head_oid as string, goal: r.goal as string }));
 }
 
-/** The open PRs of tracked repos whose text names a pull request (`#` or a pull link), with their text. 1 statement. */
+/**
+ * The open PRs of tracked repos whose text names a pull request (`#` or a pull link) beside a word that may say it depends on
+ * it (`depend`, `needs`, `requires`, `blocked`, `built`, any case), with their text: the PRs whose text links the caller reads
+ * (src/deps/text.ts). 1 statement.
+ */
 export async function openPrsNaming(db: Db): Promise<{ item: Key; body: string }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("items as i").innerJoin("tracked_repos as t", "t.name", "i.repo")
     .select(["i.repo", "i.number", "i.body"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN")
-    .where((eb) => eb.or([eb("i.body", "like", "%#%"), eb("i.body", "like", "%/pull/%")])), { label: "deps.openPrsNaming" });
+    .where((eb) => eb.or([eb("i.body", "like", "%#%"), eb("i.body", "like", "%/pull/%")]))
+    .where((eb) => eb.or(["%depend%", "%needs%", "%requires%", "%blocked%", "%built%"].map((w) => eb(eb.fn("lower", ["i.body"]), "like", w)))), { label: "deps.openPrsNaming" });
   return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, body: r.body ?? "" }));
+}
+
+/**
+ * Of `keys`, the PRs whose files at their current head include a file named one of `names` (at any depth): only the manifest
+ * names are read, not the PRs' file lists. 1 statement.
+ */
+export async function prsTouching(db: Db, keys: readonly Key[], names: readonly string[]): Promise<Set<string>> {
+  if (!keys.length || !names.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("pr_files as f")
+    .innerJoin("items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
+    .select(["f.repo", "f.number"]).distinct()
+    .where(kx.refIn(db, "f", keys.map((k) => [k.repo, k.number] as const)))
+    .where((eb) => eb.or(names.flatMap((n) => [eb("f.path", "=", n), eb("f.path", "like", `%/${n}`)]))), { label: "deps.prsTouching" });
+  return new Set(rows.map((r) => refOf(r.repo, Number(r.number))));
 }

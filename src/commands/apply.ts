@@ -38,8 +38,8 @@ export type ApplyContext = {
   author?: string | null;
   /** Where a reply to the request goes on its surface (Request.replyTo of a Discord, agent or dashboard request): kept in the task's trigger. */
   replyRef?: string;
-  /** The items the item waits on (LinkFacts.waitsOn): what an `ignore` names. */
-  linked?: readonly ItemKey[];
+  /** The links the item waits on (LinkFacts.waitsOn), with the head a pin was read at: what an `ignore` names. */
+  linked?: readonly Linked[];
   /** The tracked repos: an autorepin's target is read against them (TaskTrigger.upstream). Without them it names no upstream. */
   tracked?: readonly string[];
 };
@@ -75,10 +75,13 @@ export function expandAnswer(commands: readonly Command[], q: Question | null): 
 
 const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
 
-/** The item among `linked` that a pull request as written names, or null. */
-function linkedNamed(linked: readonly ItemKey[], target: string): ItemKey | null {
+/** A link the item waits on: the other item, and the head a pin was read at (null: a text link). */
+export type Linked = { item: ItemKey; head: string | null };
+
+/** The links among `linked` to the pull request a target as written names. */
+function linkedNamed(linked: readonly Linked[], target: string): Linked[] {
   const ref = parsePrRef(target);
-  return ref ? linked.find((k) => k.repo.toLowerCase() === ref.name.toLowerCase() && k.number === ref.number) ?? null : null;
+  return ref ? linked.filter((l) => l.item.repo.toLowerCase() === ref.name.toLowerCase() && l.item.number === ref.number) : [];
 }
 
 /** An autorepin target's upstream in a tracked repo and its `via` branch, for the task's trigger; none for `off` or another repo. */
@@ -100,7 +103,7 @@ function partNamed(row: ItemRow, part: number | string): Part[] {
  * Whether the commands may be applied to this item at all (a merge on an issue, implement on a PR, ignore on a pull request the
  * item does not wait on). `linked`: the items the item waits on (LinkFacts.waitsOn). Pure.
  */
-export function applicable(row: ItemRow, commands: Command[], linked: readonly ItemKey[] = []): { ok: true } | { ok: false; line: string } {
+export function applicable(row: ItemRow, commands: Command[], linked: readonly Linked[] = []): { ok: true } | { ok: false; line: string } {
   const no = (line: string): { ok: false; line: string } => ({ ok: false, line });
   const ref = refText(row);
   if (row.state === "merged" || row.state === "closed") {
@@ -121,7 +124,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly I
         break;
       case "ignore": {
         if (row.kind === "issue") return no(t("{ref} is an issue; ignore is for pull requests.", { ref }));
-        if (!linkedNamed(linked, c.target)) {
+        if (!linkedNamed(linked, c.target).length) {
           return no(t("{ref} does not wait on {target}: ignore names a pull request of a tracked repository that it waits on.", { ref, target: c.target }));
         }
         break;
@@ -327,8 +330,10 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         break;
       }
       case "ignore": {
-        const on = linkedNamed(o.linked ?? [], c.target);
-        if (on && !r.ignored.some((x) => x.item.repo === on.repo && x.item.number === on.number && x.head === o.head)) r.ignored = [...r.ignored, { item: on, head: o.head }];
+        // The ignore names the head the link was read at, so it holds for that link whatever the PR's head is now.
+        for (const l of linkedNamed(o.linked ?? [], c.target)) {
+          if (!r.ignored.some((x) => x.item.repo === l.item.repo && x.item.number === l.item.number && x.head === l.head)) r.ignored = [...r.ignored, { item: l.item, head: l.head }];
+        }
         lines.push(t("Goes on without waiting for {target}.", { target: c.target }));
         break;
       }

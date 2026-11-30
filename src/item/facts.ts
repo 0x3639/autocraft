@@ -1174,7 +1174,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       const st = upstreams.get(keyOf(l.on))?.state;
       // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
       const ran = tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(l.on) && x.state === "done");
-      return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
+      return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, head: l.source === "manifest" ? l.head : null, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
     });
     // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
     const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests((files.get(key) ?? []).map((f) => f.path));

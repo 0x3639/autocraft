@@ -503,8 +503,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   if (f.kind === "pr" && c.head && f.github.head !== c.head && !f.review.headAccepted) return false;
   switch (c.kind) {
     case "recommendation": {
-      // Until someone starts the PR, or nothing waits on it any more.
-      if (c.neededBy) return !f.row.goal && f.kind === "pr" && !f.github.draft && (f.links?.neededBy.length ?? 0) > 0;
+      // Until someone starts the PR, or the PRs that wait on it change: none left ends it, another set asks again with its
+      // names and people.
+      if (c.neededBy) return !f.row.goal && f.kind === "pr" && !f.github.draft && sameSet(c.neededBy, (f.links?.neededBy ?? []).map(itemId));
       if (!f.row.goal) return false;
       if (c.pr !== undefined) return f.kind === "issue" && f.implementationPr?.number === c.pr && f.implementationPr.state === "closed";
       // A newer review replaces the recommendation it asked.
@@ -542,6 +543,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       }
   }
 }
+
+const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
 
 /** How a question or wait on `f` names another item: by name, unless its repo is hidden from `f`'s viewers (LinkFacts.hidden). */
 function otherName(f: Facts, k: ItemKey): string {

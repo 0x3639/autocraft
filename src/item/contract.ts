@@ -662,7 +662,8 @@ export type LinkFacts = {
   waitsOn: WaitLink[]; neededBy: ItemKey[]; neededByPeople: string[]; depsUnread: boolean; depsGaveUp?: { head: string; fails: number };
   cycle?: { chain: ItemKey[]; asks: boolean }; hidden?: string[];
 };
-export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; atHead: boolean; repinRan: boolean };
+/** `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. */
+export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean };
 
 /**
  * The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). `on: "github"`:

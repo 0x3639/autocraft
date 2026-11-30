@@ -211,7 +211,7 @@ test("a note goes only to the people who may read the item, and the reply names 
 
 test("ignore drops a link to a pull request the item waits on, and is refused for one it does not", async () => {
   const a = world(rowOf(), null);
-  a.store.facts = async () => ({ ...factsOf(a.now().row, null), links: { waitsOn: [{ item: { repo: "lib", number: 212 }, source: "body", state: "open", pin: null, atHead: true, repinRan: false }], neededBy: [], neededByPeople: [], depsUnread: false } }) as Facts;
+  a.store.facts = async () => ({ ...factsOf(a.now().row, null), links: { waitsOn: [{ item: { repo: "lib", number: 212 }, source: "body", state: "open", pin: null, head: null, atHead: true, repinRan: false }], neededBy: [], neededByPeople: [], depsUnread: false } }) as Facts;
   const r = await send("ignore lib#212", a);
   assert.equal(r.kind, "applied");
   const e = a.events[0]!;

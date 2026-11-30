@@ -15,7 +15,7 @@ import type { TaskSpec } from "../../task/contract.ts";
 export { ciMedianMsOf } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
-export { addNotes, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, type NoteRow } from "./notes.ts";
+export { addNotes, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
   if (text === null || text === undefined) return fallback;

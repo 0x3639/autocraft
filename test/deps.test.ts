@@ -177,6 +177,12 @@ test("a pin's link moves off a closed PR to one holding the same commit, ignore 
   assert.ok(linkIgnored([{ item: { repo: "lib", number: 15 }, head: H }], link), "ignore drops the pin's link while it was read at the head the person saw");
   assert.ok(!linkIgnored([{ item: { repo: "lib", number: 15 }, head: "9".repeat(40) }], link), "a pin read at another head waits again");
   assert.ok(linkIgnored([{ item: { repo: "lib", number: 15 }, head: "9".repeat(40) }], { ...link, source: "body", head: null }), "a text link stays ignored for good");
+  // The PR moved on to a head whose read has not come (or gave up): the ignore names the head the pin was read at.
+  const { applyCommands } = await import("../src/commands/apply.ts");
+  const row5 = (await loadItemRow(db, app5))!;
+  const said = applyCommands(row5, [{ word: "ignore", target: "lib#15" }], { login: "mira", at: "t", via: "github" },
+    { question: null, head: "9".repeat(40), live: { pushing: null, readOnly: [] }, linked: [{ item: { repo: "lib", number: 15 }, head: H }] });
+  assert.ok(linkIgnored(said.row.ignored, link), "an ignore said at a newer head drops the pin read at the older one");
 
   const tool3 = { repo: "tool", number: 3 };
   for (let n = 1; n <= DEPS_GIVE_UP_FAILS; n++) {

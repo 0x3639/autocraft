@@ -202,6 +202,9 @@ test("a PR text the mirror sees saying it depends on another tracked repo's PR l
     await reloadRepoOwners(db);
     await q.run(q.k.insertInto("main.items").values({ repo: "lib", number: 7, kind: "pr", state: "OPEN", title: "PR 7", author: "someone", head_oid: "c".repeat(40), head_ref: "b7", head_repo: `${TEST_OWNER}/lib`, base_ref: "main", created_at: START, updated_at: START }));
     await ensureItemRow(db, { repo: "lib", number: 7 }, "pr", START);
+    // The dependant's starter has write access to the upstream repo, so the question reaches their inbox.
+    await q.run(q.k.insertInto("main.access").values({ login: "maint", role: "maintainer" }).onConflict((oc) => oc.column("login").doNothing()));
+    await q.run(q.k.insertInto("main.repo_permissions").values({ login: "maint", repo: "lib", permission: "write", checked_at: START }));
 
     const { emitMirrorChanges, mirrorBefore } = await import("../src/mirror-events.ts");
     await db.write(async () => {
@@ -215,7 +218,7 @@ test("a PR text the mirror sees saying it depends on another tracked repo's PR l
     assert.equal(lib7?.state, "asking", "the links-changed event reached the PR it depends on");
     const asked = (await q.all(q.k.selectFrom("main.questions").select(["kind", "inbox"]).where("repo", "=", "lib").where("number", "=", 7)))[0];
     assert.equal(asked?.kind, "recommendation");
-    assert.deepEqual(JSON.parse(asked!.inbox), ["maint"], "in the inbox of the dependant's starter");
+    assert.deepEqual(JSON.parse(asked!.inbox), ["maint"], "in the inbox of the dependant's starter, who may answer it");
   } finally {
     await t.close();
   }

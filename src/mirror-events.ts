@@ -54,8 +54,8 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
   const [pushes, core] = await Promise.all([prs.length ? loadMadePushes(db, prs) : Promise.resolve(new Map()), loadItemRows(db, keys)]);
   const events: ItemEvent[] = [];
   // The dependency links to find again (src/deps/links.ts): PRs whose text changed or that opened, heads an open PR may pin,
-  // and PRs closed without a merge.
-  const relinked: ItemKey[] = [], heads: { repo: string; oid: string }[] = [], unmerged: ItemKey[] = [];
+  // PRs closed without a merge, and the PRs whose text names a PR seen for the first time.
+  const relinked: ItemKey[] = [], heads: { repo: string; oid: string }[] = [], unmerged: ItemKey[] = [], firstSeen: ItemKey[] = [];
   for (const item of keys) {
     const id = itemId(item);
     const now = after.items.get(id);
@@ -64,6 +64,7 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
     if (now.kind === "pr" && now.state === "OPEN" && (!was || was.state !== "OPEN" || was.body !== now.body) && (namesDependency(now.body) || namesDependency(was?.body ?? null))) relinked.push(item);
     if (now.kind === "pr" && now.head && was?.head !== now.head) heads.push({ repo: item.repo, oid: now.head });
     if (now.kind === "pr" && now.state === "CLOSED" && was && was.state !== "CLOSED") unmerged.push(item);
+    if (now.kind === "pr" && !was) firstSeen.push(item);
     const add = (e: ItemEvent) => events.push(e);
     // An item seen for the first time opens only while it is open: a repo's history (first tracked, a backfill) makes no rows.
     if (!was && now.state === "OPEN") add({ item, at, kind: "opened", itemKind: now.kind === "pr" ? "pr" : "issue" });
@@ -94,9 +95,10 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
     if (known && now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });
   }
   if (events.length) await emit(db, ...events);
-  if (relinked.length || heads.length || unmerged.length) {
+  if (relinked.length || heads.length || unmerged.length || firstSeen.length) {
     const links = await import("./deps/links.ts");
     await links.relink(db, relinked, at, `mirror:${at}`);
+    await links.relinkNamers(db, firstSeen, at);
     await links.relinkPinners(db, heads, at);
     await links.relinkDependants(db, unmerged, at);
   }

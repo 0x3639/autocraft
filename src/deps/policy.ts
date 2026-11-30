@@ -22,9 +22,10 @@ export async function slugsOf(names: Iterable<string>): Promise<Map<string, stri
 export const readsDeps = (repo: string, dependsOnTracked: boolean, slugs: ReadonlyMap<string, string>, changesManifests = false): boolean =>
   (dependsOnTracked || changesManifests) && slugs.has(repo);
 
-const MANIFEST_NAMES = new Set(DEP_FILES.map((p) => p.split("/").pop()!));
-/** Whether a PR's changed files include a dependency manifest (a Cargo.toml or Cargo.lock anywhere in the tree). */
-export const touchesManifests = (paths: readonly string[]): boolean => paths.some((p) => MANIFEST_NAMES.has(p.split("/").pop()!));
+/** The file names of the dependency manifests (a Cargo.toml or Cargo.lock anywhere in the tree). */
+export const MANIFEST_NAMES: readonly string[] = [...new Set(DEP_FILES.map((p) => p.split("/").pop()!))];
+/** Whether a PR's changed files include a dependency manifest. */
+export const touchesManifests = (paths: readonly string[]): boolean => paths.some((p) => MANIFEST_NAMES.includes(p.split("/").pop()!));
 
 /**
  * The wait before the next read after `count` failed reads in a row: the infra retry series (INFRA_BACKOFF_MS), then its last
