@@ -1855,13 +1855,17 @@ function writeStatus(id, s) {
   renameSync(`${statusFile(id)}.tmp`, statusFile(id));
 }
 
-/** Secrets never appear in printed or submitted text. @param {string} s */
-function redact(s) {
-  let out = s;
+/** The secrets that never appear in printed or submitted text. @returns {string[]} */
+function secretKeys() {
   const cfg = loadConfig();
   const creds = loadCredentials();
-  for (const k of [cfg.agentToken, creds.credential, creds.pending?.credential, cfg.claudeToken, ...secretsInUse]) if (k && k.length >= 8) out = out.split(k).join("[redacted]");
-  return out;
+  return /** @type {string[]} */ ([cfg.agentToken, creds.credential, creds.pending?.credential, cfg.claudeToken, ...secretsInUse].filter((k) => typeof k === "string" && k.length >= 8));
+}
+/** `s` with every key replaced. @param {string} s @param {string[]} keys */
+const redactWith = (s, keys) => keys.reduce((out, k) => (out.includes(k) ? out.split(k).join("[redacted]") : out), s);
+/** Secrets never appear in printed or submitted text. @param {string} s */
+function redact(s) {
+  return redactWith(s, secretKeys());
 }
 /** @type {Set<string>} */
 const secretsInUse = new Set();
@@ -3397,12 +3401,12 @@ export function transcriptOf(ev) {
   return undefined;
 }
 
-/** How often a batch of live events goes, and the most a batch holds (src/remote/protocol.ts LIVE_FLUSH_S, LIVE_BATCH_EVENTS, LIVE_BATCH_MAX, LIVE_STRING_MAX). */
+/** How often a batch of live events goes, and the most a batch holds, LIVE_BATCH_MAX in UTF-8 bytes (src/remote/protocol.ts LIVE_FLUSH_S, LIVE_BATCH_EVENTS, LIVE_BATCH_MAX, LIVE_STRING_MAX). */
 const LIVE_FLUSH_MS = scaled(2000);
 const LIVE_BATCH_EVENTS = 50;
 const LIVE_BATCH_MAX = 512 * 1024;
 const LIVE_STRING_MAX = 16_000;
-/** Characters of live events one call sends at most; later events are only counted. */
+/** Bytes (UTF-8) of live events one call sends at most; later events are only counted. */
 const LIVE_CALL_MAX = 8 * 1024 * 1024;
 /** Harness events the live view never shows: partial-message deltas and rate-limit notices. */
 const LIVE_SKIP = /^\{\s*"type"\s*:\s*"(?:stream_event|rate_limit_event)"/;
@@ -3437,13 +3441,16 @@ export function liveLine(line) {
 function liveSender(lease) {
   /** @type {string[]} */
   let batch = [];
+  // `chars` and `total`: UTF-8 bytes of the waiting batch and of everything sent.
   let chars = 0, omitted = 0, total = 0, busy = false, ended = false, closed = false, gone = false;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer;
+  // The secrets to redact, read again at most every flush interval (reading them reads the config files).
+  let keys = secretKeys(), keysAt = Date.now();
   const flush = () => {
     clearTimeout(timer); timer = undefined;
     if (busy || gone || (!batch.length && !omitted)) return;
-    const lines = redact(batch.join("\n")).split("\n"), left = omitted;
+    const lines = batch, left = omitted;
     batch = []; chars = 0; omitted = 0; busy = true;
     void api(lease.server, ROUTES.live, lease.secret, { events: lines, ...(left > 0 && { omitted: left }) }, { timeoutMs: 10_000 })
       .catch((e) => { if (e instanceof Gone) gone = true; else omitted += left + lines.length; })
@@ -3459,9 +3466,12 @@ function liveSender(lease) {
     /** @param {string} line a transcript line, `{"at","event"}` */
     add(line) {
       if (gone || ended) return;
-      const l = liveLine(line);
-      if (l === null || total + l.length > LIVE_CALL_MAX || chars + l.length > LIVE_BATCH_MAX) { omitted++; return; }
-      batch.push(l); chars += l.length; total += l.length;
+      if (Date.now() - keysAt > LIVE_FLUSH_MS) { keys = secretKeys(); keysAt = Date.now(); }
+      // Redacted whole before long strings are cut, so no part of a secret is left at a cut.
+      const l = liveLine(redactWith(line, keys));
+      const size = l === null ? 0 : Buffer.byteLength(l, "utf8");
+      if (l === null || total + size > LIVE_CALL_MAX || chars + size > LIVE_BATCH_MAX) { omitted++; return; }
+      batch.push(l); chars += size; total += size;
       if (batch.length >= LIVE_BATCH_EVENTS && !busy) flush();
       else if (!timer) { timer = setTimeout(flush, LIVE_FLUSH_MS); timer.unref?.(); }
     },

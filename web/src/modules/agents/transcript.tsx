@@ -2,10 +2,11 @@
 // results, thinking and events folded to a line each. A run's
 // page (`/agents/<run>/transcript`) shows its newest stored transcript, or, until one is stored, the events its Task Runner
 // sent while the call ran, following them as they come.
+import { useEffect, useRef, useState } from "react";
 import { DownloadSimpleIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
-import type { AgentRunTranscript, RunTranscriptView, TranscriptView } from "../../api/types";
+import type { AgentRunTranscript, RunTranscriptView, TranscriptEntry, TranscriptView } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { num } from "../../lib/format";
 import { Badge } from "../../ui/atoms/Badge";
@@ -54,9 +55,13 @@ function TranscriptBody({ v }: { v: TranscriptView }) {
   );
 }
 
-/** The live events of a run that has no stored transcript yet. The status line announces only the entry count, politely. */
-function LiveBody({ v }: { v: RunTranscriptView & { live: NonNullable<RunTranscriptView["live"]> } }) {
-  const x = v.live;
+/** Live entries as the page holds them: read from the start, then added to from the cursor. */
+type Live = { entries: TranscriptEntry[]; events: number; earlier: number; cursor: number };
+/** The most entries the page keeps; older ones count as earlier. */
+const LIVE_KEEP = 4000;
+
+/** The live events of a run with no stored transcript. The status line announces only the event count, politely. */
+function LiveBody({ v, live }: { v: RunTranscriptView; live: Live }) {
   return (
     <>
       <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
@@ -65,15 +70,15 @@ function LiveBody({ v }: { v: RunTranscriptView & { live: NonNullable<RunTranscr
         </span>
         <Badge tone={v.running ? "accent" : "neutral"}>{v.running ? t("Running") : t("Ended")}</Badge>
         <span className="num text-ink/65" role="status" aria-live="polite">
-          {num(x.events)} {t("events")}
+          {num(live.events)} {t("events")}
         </span>
       </div>
-      {x.earlier > 0 && (
+      {live.earlier > 0 && (
         <p className="mt-2 text-sm text-ink/60">
-          {num(x.earlier)} {t("earlier entries not shown")}
+          {num(live.earlier)} {t("earlier entries not shown")}
         </p>
       )}
-      <TranscriptThread entries={x.entries} base={x.earlier} live={v.running} />
+      <TranscriptThread entries={live.entries} base={live.earlier} live={v.running} />
     </>
   );
 }
@@ -84,24 +89,50 @@ function StoredTranscript({ runId, id }: { runId: number; id: number }) {
   return q.data ? <TranscriptBody v={q.data} /> : <p className="mt-3 text-sm text-ink/50">{t("Loading.")}</p>;
 }
 
+/**
+ * A run's transcript. Live events are read once from the start, then only what came after the cursor, and added to what the
+ * page holds. The read follows its topic while the run runs or while a stored transcript may still come.
+ */
 export function RunTranscriptPage({ params }: ViewProps) {
   const runId = Number(params.id);
-  const q = useQuery<RunTranscriptView>(`run-transcript:${runId}`, (a) => a.agents.runTranscript(runId));
+  const cursor = useRef(0);
+  const [live, setLive] = useState<Live | null>(null);
+  const [follow, setFollow] = useState(true);
+  const q = useQuery<RunTranscriptView>(`run-transcript:${runId}`, (a) => a.agents.runTranscript(runId, cursor.current), { enabled: follow });
   const v = q.data;
+  const { refetch } = q;
+  useEffect(() => {
+    if (!v) return;
+    setFollow(!v.transcript && (v.running || v.storeOn));
+    const got = v.live;
+    if (!got) return;
+    if (got.from === 0) setLive({ entries: got.entries, events: got.events, earlier: got.earlier, cursor: got.cursor });
+    else if (got.from === cursor.current) {
+      setLive((l) => {
+        if (!l) return l;
+        const all = [...l.entries, ...got.entries], drop = Math.max(0, all.length - LIVE_KEEP);
+        return { entries: drop ? all.slice(drop) : all, events: l.events + got.events, earlier: l.earlier + drop, cursor: got.cursor };
+      });
+    } else return;
+    cursor.current = got.cursor;
+    if (got.more) refetch();
+  }, [v, refetch]);
   return (
     <HostFrame.Provider value={{ title: t("Transcript"), back: { to: "/agents", label: t("Agents") } }}>
       <Page title={t("Transcript")}>
         {q.error && <ErrorLine error={q.error.message} className="mt-3" />}
         {!v && !q.error && <p className="mt-3 text-sm text-ink/50">{t("Loading.")}</p>}
         {v?.transcript && <StoredTranscript runId={runId} id={v.transcript.id} />}
-        {v && !v.transcript && v.live && <LiveBody v={{ ...v, live: v.live }} />}
-        {v && !v.transcript && !v.live && (
+        {v && !v.transcript && live && <LiveBody v={v} live={live} />}
+        {v && !v.transcript && !live && (
           <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
             <span className="num font-medium">
               {t("Run")} {v.runId}
             </span>
             <Badge tone={v.running ? "accent" : "neutral"}>{v.running ? t("Running") : t("Ended")}</Badge>
-            <span className="text-ink/65">{v.running ? t("No events yet.") : t("This run has no transcript.")}</span>
+            <span className="text-ink/65">
+              {!v.running ? t("This run has no transcript.") : v.sendsLive === false ? t("This Task Runner does not send live events.") : t("No events yet.")}
+            </span>
           </div>
         )}
       </Page>

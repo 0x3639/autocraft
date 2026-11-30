@@ -62,13 +62,13 @@ export function createAgentsMock(): Pick<Api, "agents" | "transcriptStore"> {
         const v: TranscriptView = { runId, transcript: t, entries: TRANSCRIPT_ENTRIES(startedAt(runId)), omitted: 0 };
         return wait(v);
       },
-      runTranscript(runId) {
+      runTranscript(runId, after = 0) {
         const stored = transcriptsOf(runId).at(-1) ?? null;
         const running = runId >= 5100;
-        const entries = TRANSCRIPT_ENTRIES(NOW - 3 * MIN).slice(0, -3);
+        const entries = after ? [] : TRANSCRIPT_ENTRIES(NOW - 3 * MIN).slice(0, -3);
         const v: RunTranscriptView = {
-          runId, running, progress: running ? "Running cargo test -p png" : null, transcript: stored,
-          live: stored || !running ? null : { entries, events: entries.length + 3, earlier: 0 },
+          runId, running, progress: running ? "Running cargo test -p png" : null, sendsLive: running ? true : null, storeOn: true, transcript: stored,
+          live: stored || !running ? null : { from: after, cursor: 7, more: false, entries, events: after ? 0 : entries.length + 3, earlier: 0 },
         };
         return wait(v);
       },

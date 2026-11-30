@@ -16,8 +16,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   // An item's log also lists AutoCraft's GitHub writes (audit rows), the mirror's comments and its timeline events (trace). While a try
   // of the item runs, the item page also follows `remote-calls` for its progress line (ItemBody).
   ["v2:events:", ["core", "items", "github", "trace"]],
-  // A run's transcript: its live events until the stored transcript replaces them, and the run's state. A stored transcript never changes.
-  ["run-transcript:", ["live-transcripts", "agents"]],
+  // A run's transcript: its live events, the stored transcript that replaces them and the run's end. A stored transcript never changes.
+  ["run-transcript:", ["live-transcripts"]],
   ["transcript-", []],
   ["health", ["jobs", "envs", "sync", "settings", "repos", "mainci", "limits", "access", "core"]],
   ["progress", ["items", "core", "repos", "mainci"]],

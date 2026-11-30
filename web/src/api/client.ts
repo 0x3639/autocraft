@@ -251,8 +251,8 @@ export interface Api {
   agents: {
     /** One full transcript of a run; operators and maintainers only. */
     transcript(runId: number, id: number): Promise<TranscriptView>;
-    /** A run's newest stored transcript, or its live events while none is stored; operators and maintainers only. */
-    runTranscript(runId: number): Promise<RunTranscriptView>;
+    /** A run's newest stored transcript, or its live events after batch `after` while none is stored; operators and maintainers only. */
+    runTranscript(runId: number, after?: number): Promise<RunTranscriptView>;
   };
   /** Operator only: where model-call transcripts are stored. `test` without input checks the active store. */
   transcriptStore: {

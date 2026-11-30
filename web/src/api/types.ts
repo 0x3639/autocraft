@@ -903,14 +903,18 @@ export type TranscriptEntry = {
 export type TranscriptView = { runId: number; transcript: AgentRunTranscript; entries: TranscriptEntry[]; omitted: number };
 /**
  * A run's transcript page: the newest stored transcript (its entries read with `agents.transcript`), or, until one is stored,
- * the live events the Task Runner sent while the call ran: the latest entries, `earlier` counting those before them.
+ * the live events the Task Runner sent while the call ran. Read from batch `from` (0: the start, the latest entries with
+ * `earlier` counting those before them; else only what came after it); `cursor` is the next read's `after`, and `more` says
+ * that read has more at once.
  */
 export type RunTranscriptView = {
   runId: number;
   running: boolean;
   progress: string | null;   // running: the Task Runner's latest progress line
+  sendsLive: boolean | null; // whether the run's Task Runner sends live events; null when unknown
+  storeOn: boolean;          // the instance stores transcripts: an ended run's stored transcript may still come; without a store the live events are the transcript
   transcript: AgentRunTranscript | null;
-  live: { entries: TranscriptEntry[]; events: number; earlier: number } | null;
+  live: { from: number; cursor: number; more: boolean; entries: TranscriptEntry[]; events: number; earlier: number } | null;
 };
 /** Where transcripts are stored; `active` null: transcripts are off. `source`: the admin setting or the environment. */
 export type TranscriptStoreStatus = {

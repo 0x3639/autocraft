@@ -675,7 +675,7 @@ export async function bundleOf(db: Db, secret: string | undefined): Promise<Task
   // A claim always records its harness.
   if (!l || l.harness === null) return null;
   const cut = l.lease.leaseTimeoutMs === null ? {} : { timeoutSeconds: Math.floor(l.lease.leaseTimeoutMs / 1000) };
-  return { ...forHarness(JSON.parse(l.bundle) as Omit<TaskBundle, "callId">, l.harness as HarnessId, l.lease.root ?? "", l.harnessVersion), ...cut, callId: l.lease.id, ...(await transcriptsOn(db) && { transcriptAfter: true, liveEvents: true }) };
+  return { ...forHarness(JSON.parse(l.bundle) as Omit<TaskBundle, "callId">, l.harness as HarnessId, l.lease.root ?? "", l.harnessVersion), ...cut, callId: l.lease.id, liveEvents: true, ...(await transcriptsOn(db) && { transcriptAfter: true }) };
 }
 
 /** A plain one-line progress text from the helper: control characters removed, scrubbed, cut. */
@@ -694,6 +694,15 @@ export async function heartbeat(db: Db, secret: string | undefined, raw: unknown
     root = l.root;
   }
   return (await runners.heartbeatLease(db, secret, { progress: progressLine(text === null ? null : unrooted(text, root)), phase: h?.phase ?? null }, nowMs)) !== null;
+}
+
+/** The first helper that sends live events (TaskBundle.liveEvents). */
+export const LIVE_HELPER = "1.5.6";
+
+/** Whether the Task Runner holding an agent run's lease sends live events; null when it is not known. */
+export async function sendsLiveEvents(db: Db, runId: number): Promise<boolean | null> {
+  const v = await runners.loadRunHelperVersion(db, runId);
+  return v === null ? null : !olderVersion(v, LIVE_HELPER);
 }
 
 /** Takes a batch of a running call's events for its live transcript (src/transcripts/live.ts); false when the lease is gone (the route answers 410). */

@@ -64,7 +64,7 @@ export const TOPICS: string[] = [
 ];
 
 /** Topics that read tables other topics already watch: their triggers have names of their own. */
-const OWN_NAMES = new Set(["steps", "trace", "limits", "build-features", "rank-inputs", "remote-queue", "remote-room", "plan-inputs", "job-ends", "task-ends", "auto-stops", "statement-sources"]);
+const OWN_NAMES = new Set(["steps", "trace", "limits", "build-features", "rank-inputs", "remote-queue", "remote-room", "plan-inputs", "job-ends", "task-ends", "auto-stops", "statement-sources", "live-transcripts"]);
 
 /** Topics whose counter moves also send a notification on the channel of the same name (Postgres), for `Db.listen`. */
 export const NOTIFY_TOPICS = ["settings", "prompts"];

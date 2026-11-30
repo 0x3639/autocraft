@@ -146,3 +146,11 @@ export async function countQueuedInteractive(db: Db): Promise<number> {
   const r = await q.get(q.k.selectFrom("remote_calls").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued").where("prompt_id", "like", "interactive.%"));
   return Number(r?.n ?? 0);
 }
+
+/** The version of the Task Runner that holds the live lease of an agent run, as it last reported it; null when unknown or not leased: 1 statement (the leased calls only). */
+export async function loadRunHelperVersion(db: Db, runId: number): Promise<string | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls as c").innerJoin("main.remote_helpers as h", "h.token_id", "c.token_id").select("h.helper_version")
+    .where("c.state", "=", literal("leased")).where("c.run_id", "=", runId));
+  return r?.helper_version ?? null;
+}

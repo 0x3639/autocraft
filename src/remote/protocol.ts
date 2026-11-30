@@ -270,7 +270,7 @@ export type TaskBundle = {
   keepSession: boolean;
   /** The server stores the call's full session, set only on an instance with a transcript store: whatever the outcome, once the submit is accepted the helper sends it to ROUTES.transcript (helpers from 1.5.2). */
   transcriptAfter?: boolean;
-  /** The server shows the session while it runs, set only with `transcriptAfter`: the helper sends the harness's events to ROUTES.live in batches as they come (helpers from 1.5.6). */
+  /** The server shows the session while it runs: the helper sends the harness's events to ROUTES.live in batches as they come (helpers from 1.5.6). Without `transcriptAfter` they are the call's transcript. */
   liveEvents?: boolean;
   /** A follow-up turn: resume this helper's session of the parent call instead of starting one. The helper resumes with the session id it recorded; the hints never carry `--resume`. */
   resume?: { parentCallId: number };
