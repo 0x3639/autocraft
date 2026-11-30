@@ -62,11 +62,12 @@ export async function recordRepo(db: Db, repo: string, data: RepoReleases, now: 
       delta: c ? (baseline ? 0 : prev === undefined ? count : count - prev) : 0,
     };
   });
+  // The app is named after its newest full release: a nightly's name ("photocraft Nightly v0.23.1-nightly...") does not name the app.
   const counted = live.filter((r) => r.assets.some((a) => classifyAsset(a.name)));
-  const newest = [...counted].sort((a, b) => Date.parse(b.published_at ?? b.created_at ?? "") - Date.parse(a.published_at ?? a.created_at ?? ""))[0];
+  const newest = counted.filter((r) => !r.prerelease).sort((a, b) => Date.parse(b.published_at ?? b.created_at ?? "") - Date.parse(a.published_at ?? a.created_at ?? ""))[0];
   await mirror.saveReleaseReadings(db, [{
     repo, assets, gone: mine.filter((id) => !latest.has(id)),
-    app: newest ? { name: appNameOf(newest.name, repo), stars: data.stars } : null,
+    app: counted.length ? { name: newest ? appNameOf(newest.name, repo) : repo, stars: data.stars } : null,
   }], at);
 }
 

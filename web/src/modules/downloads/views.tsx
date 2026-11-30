@@ -73,8 +73,9 @@ function Tiles({ r }: { r: DownloadsReport }) {
   const sub = since ? `Since ${shortWhen(r.historyFrom!)}` : RANGE_NAME[r.range];
   const per = t.issuesPer1k === null ? "–" : t.issuesPer1k >= 10 ? t.issuesPer1k.toFixed(1) : t.issuesPer1k.toFixed(2);
   return (
-    <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+    <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-7">
       <Stat label="Downloads" value={compact(t.downloads)} sub={sub} />
+      <Stat label="Nightly downloads" value={compact(t.nightlyDownloads)} sub={sub} />
       <Stat label="Issues per 1K downloads" value={per} sub={sub} />
       <Stat label="Issues opened" value={compact(t.issuesOpened)} sub={RANGE_NAME[r.range]} />
       <Stat label="Issues closed" value={compact(t.issuesClosed)} sub={RANGE_NAME[r.range]} />
@@ -84,25 +85,28 @@ function Tiles({ r }: { r: DownloadsReport }) {
   );
 }
 
+const TAB_TITLE = { downloads: "Downloads by app", nightly: "Nightly downloads by app", stars: "Stars by app" } as const;
+
 function ByApp({ r }: { r: DownloadsReport }) {
-  const [tab, setTab] = useState<"downloads" | "stars">("downloads");
+  const [tab, setTab] = useState<"downloads" | "nightly" | "stars">("downloads");
   const phone = useIsPhone();
   const rows = r.byApp
-    .map((a) => ({ key: a.repo, label: a.name, value: tab === "downloads" ? a.downloads : a.stars }))
+    .map((a) => ({ key: a.repo, label: a.name, value: a[tab] }))
+    .filter((a) => tab !== "nightly" || a.value > 0)
     .sort((a, b) => b.value - a.value);
   return (
     <Block
-      title={tab === "downloads" ? "Downloads by app" : "Stars by app"}
+      title={TAB_TITLE[tab]}
       aside={
         <Segmented
           label="Measure"
           value={tab}
           onChange={setTab}
-          options={[{ value: "downloads", label: "Downloads" }, { value: "stars", label: "Stars" }]}
+          options={[{ value: "downloads", label: "Downloads" }, { value: "nightly", label: "Nightly" }, { value: "stars", label: "Stars" }]}
         />
       }
     >
-      {rows.length ? <BarList bars={rows} axis dense={phone} ariaLabel={`${tab} by app`} labelClass="w-32 max-md:w-24" valueClass="w-36 max-md:w-28" /> : <p className="text-sm text-ink/55">Nothing recorded yet.</p>}
+      {rows.length ? <BarList bars={rows} axis dense={phone} ariaLabel={TAB_TITLE[tab]} labelClass="w-32 max-md:w-24" valueClass="w-36 max-md:w-28" /> : <p className="text-sm text-ink/55">Nothing recorded yet.</p>}
     </Block>
   );
 }

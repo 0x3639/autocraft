@@ -1362,15 +1362,16 @@ export interface DownloadsReport {
   /** First recorded poll; ranges starting earlier only count from here. Null before the first poll. */
   historyFrom: string | null;
   apps: { repo: string; name: string }[];
-  totals: { downloads: number; issuesOpened: number; issuesClosed: number; prsMerged: number; stars: number; issuesPer1k: number | null };
+  /** `downloads` counts full releases; `nightlyDownloads` counts pre-releases (nightly builds), which every other figure leaves out. */
+  totals: { downloads: number; nightlyDownloads: number; issuesOpened: number; issuesClosed: number; prsMerged: number; stars: number; issuesPer1k: number | null };
   /** `stars` is gained in the range, or the total for "all". */
-  byApp: { repo: string; name: string; downloads: number; stars: number }[];
+  byApp: { repo: string; name: string; downloads: number; nightly: number; stars: number }[];
   platforms: DownloadsBar[];
   processors: DownloadsBar[];
   formats: DownloadsBar[];
   /** Top 7 releases ("<App> v<x>") and "Other versions". */
   versions: DownloadsBar[];
-  /** Newest 50. */
+  /** Newest 50 full releases. */
   releases: { repo: string; app: string; tag: string; publishedAt: string; latest: boolean; downloads: number; issues: number; per1k: number | null }[];
 }
 

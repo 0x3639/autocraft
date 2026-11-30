@@ -12,11 +12,12 @@ export interface DownloadsReport {
   /** First recorded poll; ranges starting earlier only count from here. Null before the first poll. */
   historyFrom: string | null;
   apps: { repo: string; name: string }[];
-  totals: { downloads: number; issuesOpened: number; issuesClosed: number; prsMerged: number; stars: number; issuesPer1k: number | null };
-  byApp: { repo: string; name: string; downloads: number; stars: number }[];   // stars = gained in range, or total for "all"
+  /** `downloads` counts full releases only; `nightlyDownloads` counts GitHub pre-releases (nightly builds, release candidates), which every other figure leaves out. */
+  totals: { downloads: number; nightlyDownloads: number; issuesOpened: number; issuesClosed: number; prsMerged: number; stars: number; issuesPer1k: number | null };
+  byApp: { repo: string; name: string; downloads: number; nightly: number; stars: number }[];   // stars = gained in range, or total for "all"
   platforms: DownloadsBar[]; processors: DownloadsBar[]; formats: DownloadsBar[];
   versions: DownloadsBar[];   // top 7 releases "<App> v<x>" + "Other versions"
-  releases: { repo: string; app: string; tag: string; publishedAt: string; latest: boolean; downloads: number; issues: number; per1k: number | null }[];  // newest 50
+  releases: { repo: string; app: string; tag: string; publishedAt: string; latest: boolean; downloads: number; issues: number; per1k: number | null }[];  // newest 50 full releases
 }
 
 const iso = (ms: number): string => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z");
@@ -55,8 +56,11 @@ export async function downloadsReport(db: Db, repos: string[], range: DownloadsR
   const firstSeen = assets.reduce<string | null>((t, a) => (t === null || a.first_seen < t ? a.first_seen : t), null);
   const historyFrom = firstSeen ? iso(Date.parse(firstSeen)) : null;
 
-  // Downloads per counted asset in range: the running count for "all", the recorded increases otherwise.
-  const perAsset = assets.filter((a) => a.format !== null && (from !== null || a.gone_at === null)).map((a) => ({ ...a, n: from === null ? a.downloads : a.delta }));
+  // Downloads per counted asset in range: the running count for "all", the recorded increases otherwise. Pre-release files (nightly
+  // builds) are fetched mostly by updaters and automation, so they are summed apart and stay out of every other figure.
+  const counted = assets.filter((a) => a.format !== null && (from !== null || a.gone_at === null)).map((a) => ({ ...a, n: from === null ? a.downloads : a.delta }));
+  const perAsset = counted.filter((a) => !a.prerelease);
+  const nightlyOf = (repo: string | null): number => counted.reduce((s, a) => s + (a.prerelease && (repo === null || a.repo === repo) ? a.n : 0), 0);
 
   const sum = (key: (r: (typeof perAsset)[number]) => string | null): { key: string | null; n: number }[] => {
     const m = new Map<string | null, number>();
@@ -77,20 +81,19 @@ export async function downloadsReport(db: Db, repos: string[], range: DownloadsR
   };
 
   const byApp = appRows.filter((a) => inScope.has(a.repo)).map((a) => ({
-    repo: a.repo, name: a.name, downloads: perAsset.filter((r) => r.repo === a.repo).reduce((s, r) => s + r.n, 0), stars: starsOf(a.repo),
+    repo: a.repo, name: a.name, downloads: perAsset.filter((r) => r.repo === a.repo).reduce((s, r) => s + r.n, 0), nightly: nightlyOf(a.repo), stars: starsOf(a.repo),
   })).sort((a, b) => b.downloads - a.downloads || a.name.localeCompare(b.name));
 
-  // Releases with counted files, newest first.
-  const relMap = new Map<string, { repo: string; tag: string; release_id: number; published: string | null; pre: number; live: number }>();
+  // Full releases with counted files, newest first.
+  const relMap = new Map<string, { repo: string; tag: string; release_id: number; published: string | null; live: number }>();
   for (const a of assets) {
-    if (a.format === null) continue;
+    if (a.format === null || a.prerelease) continue;
     const k = `${a.repo}\0${a.release_id}`;
     const r = relMap.get(k);
-    if (!r) relMap.set(k, { repo: a.repo, tag: a.tag, release_id: a.release_id, published: a.published_at, pre: a.prerelease, live: a.gone_at === null ? 1 : 0 });
+    if (!r) relMap.set(k, { repo: a.repo, tag: a.tag, release_id: a.release_id, published: a.published_at, live: a.gone_at === null ? 1 : 0 });
     else {
       if (a.tag > r.tag) r.tag = a.tag;
       if (a.published_at !== null && (r.published === null || a.published_at > r.published)) r.published = a.published_at;
-      r.pre = Math.max(r.pre, a.prerelease);
       if (a.gone_at === null) r.live = 1;
     }
   }
@@ -110,7 +113,7 @@ export async function downloadsReport(db: Db, repos: string[], range: DownloadsR
 
   // Issues opened while a release was the newest one of its repo, within the range: one count per release window.
   const newest = new Map<string, string>();
-  for (const r of rel) if (!r.pre && !newest.has(r.repo)) newest.set(r.repo, r.tag);
+  for (const r of rel) if (!newest.has(r.repo)) newest.set(r.repo, r.tag);
   const byRepo = new Map<string, typeof rel>();
   for (const r of rel) (byRepo.get(r.repo) ?? byRepo.set(r.repo, []).get(r.repo)!).push(r);
   const shown = rel.slice(0, 50);
@@ -144,7 +147,7 @@ export async function downloadsReport(db: Db, repos: string[], range: DownloadsR
   return {
     range, from, to, historyFrom,
     apps: appRows.map((a) => ({ repo: a.repo, name: a.name })),
-    totals: { downloads, issuesOpened, issuesClosed, prsMerged, stars: byApp.reduce((s, a) => s + a.stars, 0), issuesPer1k: downloads > 0 ? (issuesOpened / downloads) * 1000 : null },
+    totals: { downloads, nightlyDownloads: nightlyOf(null), issuesOpened, issuesClosed, prsMerged, stars: byApp.reduce((s, a) => s + a.stars, 0), issuesPer1k: downloads > 0 ? (issuesOpened / downloads) * 1000 : null },
     byApp,
     platforms: bars(sum((r) => r.platform), PLATFORM_LABELS),
     processors: bars(sum((r) => r.processor), PROCESSOR_LABELS),

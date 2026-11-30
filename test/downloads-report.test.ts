@@ -117,3 +117,24 @@ test("a poll with no new counts does not move the settings topic the planner lis
   assert.equal(after.settings, before.settings);
   assert.equal(after.steps, before.steps);
 });
+
+test("nightly pre-releases are counted apart from releases and do not rename the app", async () => {
+  const { db, poll, set } = await setup();
+  const stable = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 500)]);
+  const nightly: GhRelease = { id: 2, tag_name: "v1.0.1-nightly.20261101.1", name: "photocraft Nightly v1.0.1-nightly.20261101.1", draft: false, prerelease: true,
+    published_at: "2026-11-01T09:00:00Z", assets: [asset(21, "photocraft-1.0.1-nightly.20261101.1-linux-x86_64.deb", 90), asset(22, "NIGHTLY.json", 3000)] };
+  set({ stars: 1, releases: [nightly, stable] });
+  await poll(T0);
+  nightly.assets[0]!.download_count = 130;
+  stable.assets[0]!.download_count = 504;
+  await poll(T0 + H);
+  for (const range of ["all", "today"] as const) {
+    const r = await dl(db, range, T0 + H);
+    const [rel, pre] = range === "all" ? [504, 130] : [4, 40];
+    assert.deepEqual([r.totals.downloads, r.totals.nightlyDownloads], [rel, pre], range);
+    assert.deepEqual(r.byApp.map((a) => [a.name, a.downloads, a.nightly]), [["PhotoCraft", rel, pre]], range);
+    assert.equal(r.platforms.reduce((s, b) => s + b.count, 0), rel, range);
+    assert.deepEqual(r.versions.map((b) => b.label), ["PhotoCraft v1.0.0"], range);
+    assert.deepEqual(r.releases.map((x) => [x.tag, x.latest]), [["v1.0.0", true]], range);
+  }
+});
