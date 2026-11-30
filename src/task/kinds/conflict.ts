@@ -116,7 +116,8 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     },
   };
   const gd = deps.gate ?? gateDeps;
-  const gateOf = async (d: Db, input: GateInput): Promise<GateResult> => {
+  const gateOf = async (d: Db, session: GateInput): Promise<GateResult> => {
+    const input: GateInput = { ...session, parents: [s.defaultHead] };
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
       const held = await lease(d, input);

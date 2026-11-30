@@ -257,6 +257,11 @@ export type GateInput = {
   /** The head the task started from (the lease) and the commit the session made on it. */
   base: string;
   commit: string;
+  /**
+   * A merge commit's parents besides `base` (the default branch head of an update or conflict merge). The gate's comparisons
+   * of the base with the commit flag only what differs from every parent, so what a parent already has passes.
+   */
+  parents?: string[];
   /** The changed files with their diff, read from the pod by the harness. */
   /**
    * `mode`: set only when the change gives the file a mode other than it had (git's `new mode`, or `new file mode` of an

@@ -228,11 +228,28 @@ export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]
 
 /** What the mechanical and dependency steps read from AutoCraft's clone. */
 export type ChangeContext = {
-  /** The build scripts Cargo runs at the base and at the commit; null when that side could not be read. */
-  scripts: { base: BuildScripts; commit: BuildScripts };
-  /** Each changed Cargo.toml at the base and at the commit (null: no such file); "unreadable" when the clone could not give it. */
-  manifests: Map<string, { before: string | null; after: string | null } | "unreadable">;
+  /** The build scripts Cargo runs at the base, at each of the input's other parents, and at the commit; null when that side could not be read. */
+  scripts: { base: BuildScripts; parents: BuildScripts[]; commit: BuildScripts };
+  /**
+   * Each changed Cargo.toml at the base and at the commit (null: no such file); "unreadable" when the clone could not give it.
+   * `parents`: the file at each of the input's other parents, null when that parent has none, "unreadable" when the clone could not give it.
+   */
+  manifests: Map<string, Manifest | "unreadable">;
 };
+
+type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
+
+/**
+ * What a manifest check finds between the base and the commit, less what it does not also find between each other parent and
+ * the commit: a merge is judged only on what it adds beyond every parent. A parent whose file could not be read or does not
+ * parse excuses nothing.
+ */
+function onEverySide<T>(m: Manifest, find: (before: string | null) => T[] | null, key: (x: T) => string = String): T[] | null {
+  const own = find(m.before);
+  if (own === null) return null;
+  const others = m.parents.map((p) => (p === "unreadable" ? null : find(p)?.map(key) ?? null));
+  return own.filter((x) => others.every((o) => o === null || o.includes(key(x))));
+}
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
 
@@ -246,7 +263,10 @@ async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
 }
 
 export async function changeContext(tree: TreeReader, input: GateInput): Promise<ChangeContext> {
-  const scripts = { base: await scriptsAt(tree, input.base), commit: await scriptsAt(tree, input.commit) };
+  const parents = input.parents ?? [];
+  const scripts = {
+    base: await scriptsAt(tree, input.base), parents: await Promise.all(parents.map((p) => scriptsAt(tree, p))), commit: await scriptsAt(tree, input.commit),
+  };
   const manifests: ChangeContext["manifests"] = new Map();
   const read = async (sha: string, path: string): Promise<string | undefined> => {
     const r = await tree.file(sha, path);
@@ -256,7 +276,13 @@ export async function changeContext(tree: TreeReader, input: GateInput): Promise
     if (!MANIFEST.test(f.path) && !(f.from && MANIFEST.test(f.from))) continue;
     const before = f.status === "added" || (f.from !== undefined && !MANIFEST.test(f.from)) ? null : await read(input.base, f.from ?? f.path);
     const after = f.status === "deleted" || !MANIFEST.test(f.path) ? null : await read(input.commit, f.path);
-    manifests.set(f.path, before === undefined || after === undefined ? "unreadable" : { before, after });
+    const at = MANIFEST.test(f.path) ? f.path : f.from!;
+    const others = await Promise.all(parents.map(async (p): Promise<Manifest["parents"][number]> => {
+      const content = await read(p, at);
+      if (content !== undefined) return content;
+      return (await tree.git(["cat-file", "-e", `${p}:${at}`])).code === 0 ? "unreadable" : null;
+    }));
+    manifests.set(f.path, before === undefined || after === undefined ? "unreadable" : { before, after, parents: others });
   }
   return { scripts, manifests };
 }
@@ -305,26 +331,31 @@ const modeChanged = (f: GateInput["diff"][number]): boolean => f.status !== "del
 const fileName = (p: string): string => p.split("/").pop() ?? p;
 
 /**
- * Step 2: protected paths (the trust paths, licence and ownership files, the build scripts at the base and at the commit),
- * build-time and source settings of a manifest, symlinks, binaries, modes, silenced lints, deleted, ignored or configured-out
- * tests, giveaway wording. Pure over what the clone gave.
+ * Step 2: protected paths (the trust paths, licence and ownership files, the build scripts at the base, at a merge's other
+ * parents and at the commit), build-time and source settings of a manifest, symlinks, binaries, modes, silenced lints, deleted,
+ * ignored or configured-out tests, giveaway wording. A merge's build scripts and manifest settings count only where the commit
+ * differs from every parent. Pure over what the clone gave.
  */
 export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] {
   const out: GateProblem[] = [];
   const add = (code: GateProblemCode, detail: string, at: { path?: string; line?: number } = {}) => out.push(problem("mechanical", code, detail, at));
   const asks = asked(input.task.instruction);
-  const { base: scriptsBase, commit: scriptsCommit } = ctx.scripts;
+  const { base: scriptsBase, parents: scriptsParents, commit: scriptsCommit } = ctx.scripts;
   const before = new Map<string, number>(), after = new Map<string, number>(), modsBefore = new Map<string, number>(), modsAfter = new Map<string, number>();
   const count = (m: Map<string, number>, names: string[]) => { for (const n of names) m.set(n, (m.get(n) ?? 0) + 1); };
-  for (const [sha, s] of [[input.base, scriptsBase], [input.commit, scriptsCommit]] as const)
+  const parents = input.parents ?? [];
+  const sides: [string, BuildScripts][] = [[input.base, scriptsBase], ...parents.map((p, i): [string, BuildScripts] => [p, scriptsParents[i] ?? null]), [input.commit, scriptsCommit]];
+  for (const [sha, s] of sides)
     if (s === null) add("protected-path", `the build scripts at ${short(sha)} could not be read to check the change`);
   const touched = new Set(input.diff.flatMap((f) => [f.from, f.path].filter((x): x is string => !!x)));
-  if (scriptsBase && scriptsCommit)
-    for (const p of new Set([...scriptsBase, ...scriptsCommit]))
-      if (scriptsBase.has(p) !== scriptsCommit.has(p) && !touched.has(p)) add("protected-path", `${p} ${scriptsCommit.has(p) ? "becomes" : "stops being"} a build script`, { path: p });
+  // A path counts only when its status at the commit differs from its status at the base and at every other parent.
+  const from = sides.slice(0, -1).map(([, s]) => s);
+  if (scriptsCommit && from.every((s) => s !== null))
+    for (const p of new Set(sides.flatMap(([, s]) => [...(s ?? [])])))
+      if (from.every((s) => s!.has(p) !== scriptsCommit.has(p)) && !touched.has(p)) add("protected-path", `${p} ${scriptsCommit.has(p) ? "becomes" : "stops being"} a build script`, { path: p });
   for (const f of input.diff) {
     for (const p of new Set([f.from, f.path].filter((x): x is string => !!x)))
-      if (trustPath(p, scriptsBase) || trustPath(p, scriptsCommit) || isLicenceOrOwnership(p)) add("protected-path", `${p} is a protected file`, { path: p });
+      if (sides.some(([, s]) => trustPath(p, s)) || isLicenceOrOwnership(p)) add("protected-path", `${p} is a protected file`, { path: p });
     if (f.symlink) add("symlink", `${f.path} is a symbolic link`, { path: f.path });
     if (f.binary) add("binary", `${f.path} is a binary file`, { path: f.path });
     if (modeChanged(f)) add("mode-change", `${f.path} gets file mode ${f.mode}`, { path: f.path });
@@ -338,10 +369,10 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     if (m === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
     else if (m) {
       const dir = f.path.slice(0, -"Cargo.toml".length).replace(/\/$/, "");
-      const risks = riskChanges(m.before, m.after, dir);
+      const risks = onEverySide(m, (b) => riskChanges(b, m.after, dir));
       if (risks === null) add("protected-path", `${f.path} does not parse as a Cargo manifest`, { path: f.path });
       else for (const r of risks) add("protected-path", `${f.path} ${r.slice(0, 200)}: a build-time or source setting`, { path: f.path });
-      for (const lint of lintsAllowed(m.before, m.after) ?? [])
+      for (const lint of onEverySide(m, (b) => lintsAllowed(b, m.after)) ?? [])
         if (!asks.allow([lint])) add("allow-attribute", `${f.path} sets lint ${lint} to allow`, { path: f.path, ...lineAt(f.patch, lint.split("::").pop()!) });
     }
     if (!f.path.endsWith(".rs") && !f.from?.endsWith(".rs")) continue;
@@ -394,14 +425,16 @@ const DEPENDENCY_KINDS: readonly TaskKind[] = ["do", "implement"];
 
 /**
  * Step 3: a changed dependency only for do and implement, and only with an allowed licence. Read from both sides of each
- * manifest; one the mechanical step could not read or parse is refused there. The licence lookup runs whenever the kind may
- * change dependencies, so one refusal names a disallowed licence beside the problems of the other steps.
+ * manifest, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
+ * there. The licence lookup runs whenever the kind may change dependencies, so one refusal names a disallowed licence beside
+ * the problems of the other steps.
  */
 export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
   const changes = input.diff.flatMap((f) => {
     const m = ctx.manifests.get(f.path);
     if (!m || m === "unreadable") return [];
-    return (dependencyChanges(m.before, m.after) ?? []).map((d) => ({ ...d, path: f.path, ...lineAt(f.patch, d.name) }));
+    const changed = onEverySide(m, (b) => dependencyChanges(b, m.after), (d) => `${d.name}\0${d.crate}\0${d.kept}`);
+    return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lineAt(f.patch, d.name) }));
   });
   if (!changes.length) return [];
   const kind = input.task.kind;

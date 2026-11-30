@@ -146,6 +146,32 @@ test("an exception holds only for the lint, test, file or module the instruction
   await refused("do", "add the x crate", [{ path: "Cargo.toml", status: "modified", patch: "@@ -5,1 +5,2 @@\n serde = \"1\"\n+x = { path = \"../../x\" }" }], { "Cargo.toml": `${MANIFEST}x = { path = "../../x" }\n` }, ["protected-path Cargo.toml"]);
 });
 
+test("a merge of the default branch is judged only on what it adds beyond both parents", async () => {
+  const MAIN = "d".repeat(40);
+  const crate = (name: string) => ({ [`crates/${name}/Cargo.toml`]: `[package]\nname = "${name}"\n`, [`crates/${name}/build.rs`]: "fn main() {}" });
+  const head = { "Cargo.toml": MANIFEST, "src/lib.rs": "" }, main = { ...head, ...crate("fonts"), "Cargo.toml": `${MANIFEST}regex = "1"\n` };
+  const merged = (extra: Record<string, string>): TreeReader => {
+    const at: Record<string, Record<string, string>> = { [BASE]: head, [MAIN]: main, [PUSHED]: { ...main, ...extra } };
+    return {
+      git: async (args) => ({ code: 0, stdout: Object.keys(at[args[3]!] ?? {}).join("\n") }),
+      file: async (sha, path) => (at[sha]?.[path] !== undefined ? { ok: true, content: at[sha]![path]! } : { ok: false }),
+    };
+  };
+  const found = async (kind: TaskKind, extra: Record<string, string>, diff: GateInput["diff"], parents: string[] = [MAIN]) => {
+    const i: GateInput = { ...input(taskOf(kind), diff), parents };
+    const ctx = await changeContext(merged(extra), i);
+    return codes([...mechanical(i, ctx), ...await dependencies(i, deps([]), ctx, {} as Db)]);
+  };
+  // A build script and a dependency only the default branch has pass; judged against the PR head alone they are refused.
+  assert.deepEqual(await found("update", {}, []), []);
+  assert.ok((await found("update", {}, [], [])).includes("protected-path crates/fonts/build.rs"));
+  const resolved = [{ path: "Cargo.toml", status: "modified" as const, patch: "@@ -5,1 +5,2 @@\n serde = \"1\"\n+regex = \"1\"" }];
+  assert.deepEqual(await found("conflict", {}, resolved), []);
+  // A build script or a dependency neither parent has is still refused.
+  assert.ok((await found("update", crate("gen"), [])).includes("protected-path crates/gen/build.rs"));
+  assert.ok((await found("conflict", { "Cargo.toml": `${main["Cargo.toml"]}x = "1"\n` }, resolved)).includes("dependency-kind Cargo.toml"));
+});
+
 test("a cancelled task, a held item or a goal nobody set gets no push", async () => {
   const calls: string[] = [];
   const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];

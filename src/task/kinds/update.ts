@@ -72,14 +72,15 @@ export const mergeTitle = (side: MergeSide): string => `Merge ${side.defaultBran
 
 /**
  * Pushes the clean merge `tree` as a commit with parents head and default head. Through the gate: lease, mechanical and
- * dependencies on an empty diff (the merge adds nothing of ours), lint, and the push; the push check needs no model.
+ * dependencies on an empty diff (the merge adds nothing of ours), judged against both parents, lint, and the push; the push
+ * check needs no model.
  */
 export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: MergeSide, tree: string, deps: MergeDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
   const who = await (deps.identity ?? defaultIdentity)(db, task.item.repo);
   const title = mergeTitle(side);
   const commit = await side.git.commitMerge(tree, [side.head, side.defaultHead], `${title}\n`, who);
-  const input: GateInput = { task, repo: task.item.repo, base: side.head, commit, diff: [], scopeSentence: "" };
+  const input: GateInput = { task, repo: task.item.repo, base: side.head, parents: [side.defaultHead], commit, diff: [], scopeSentence: "" };
   const g = await gate(db, input, { ...(deps.gate ?? gateDeps), pushCheck: async () => [] });
   await (deps.recordGate ?? addGateRecord)(db, run.id, { at: now(), turn: 0, result: g });
   if (g.pass) return { end: "outcome", outcome: "pushed", result: { summary: `${title}.` }, pushedHead: g.head };
