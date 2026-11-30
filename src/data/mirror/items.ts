@@ -202,3 +202,12 @@ export async function loadRevertPrs(db: Db, repos: readonly string[]): Promise<{
     .where(kx.inList(db, "repo", [...repos])).where("kind", "=", "pr").where("state", "=", "MERGED").where("title", "like", "Revert%"));
   return rows.map((r) => ({ repo: r.repo, number: Number(r.number), title: r.title ?? "", body: r.body ?? "" }));
 }
+
+/** Which of `titles` an open issue of `repo` has, exactly. 1 statement. */
+export async function openIssueTitles(db: Db, repo: string, titles: readonly string[]): Promise<Set<string>> {
+  if (!titles.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.items").select("title").where("repo", "=", repo).where("kind", "=", "issue").where("state", "=", "OPEN")
+    .where(kx.inList(db, "title", [...new Set(titles)])), { label: "mirror.openIssueTitles" });
+  return new Set(rows.map((r) => r.title ?? ""));
+}

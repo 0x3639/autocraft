@@ -125,3 +125,31 @@ test("a comment effect sent again after its lease ran out finds the comment its 
   assert.deepEqual(posts, [], "nothing was posted a second time");
   await tdb.close();
 });
+
+test("the same follow-ups from several tries are filed once, and filing again files nothing", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  const r = await ensureItemRow(db, ITEM, "pr", AT);
+  assert.ok(await writeItemRow(db, { ...r, state: "merged" }, r.version));
+  const tryWith = async (n: number): Promise<void> => {
+    const t = await insertTask(db, { item: ITEM, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
+    await moveTask(db, t.id, ["queued"], { state: "done", at: AT, outcome: "pushed", result: { summary: "s", followUps: [
+      { title: n === 2 ? "Unused test file: fixture.rs is reached by no module." : "Unused test file fixture.rs is reached by no module", body: `Seen in try ${n}.` },
+      { title: "The unreached-file check can compare against a stale base", body: `Try ${n} saw it.` },
+    ] } });
+  };
+  for (const n of [1, 2, 3]) await tryWith(n);
+  const sent: string[] = [];
+  let number = 100;
+  const send = async (_db: Db, row: EffectRow) => { sent.push(row.effect.kind === "open-issue" ? row.effect.body : ""); return { ok: true as const, result: { number: ++number, url: "u" } }; };
+  await enqueue(db, await followUpEffects(db, ITEM, AT), AT);
+  await runOutbox(db, AT, { send });
+  assert.equal(sent.length, 2, "two findings, two issues");
+  assert.ok(sent.every((b) => b.includes("3")), "the latest try's text is filed");
+  await tryWith(4);
+  await enqueue(db, await followUpEffects(db, ITEM, AT), AT);
+  await runOutbox(db, AT, { send });
+  assert.equal(sent.length, 2, "a finding already filed for the item is not filed again");
+  await tdb.close();
+});

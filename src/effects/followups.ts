@@ -9,6 +9,7 @@ import { emit } from "../item/events.ts";
 import { AUTO_RULE, itemId, type ItemKey, type ItemRow } from "../item/contract.ts";
 import { pipelineLogin } from "../github/pipeline-account.ts";
 import { loadQuiet } from "../data/security/index.ts";
+import { openIssueTitles } from "../data/mirror/index.ts";
 import { issueBody, issueTitle, refusal } from "./followup-template.ts";
 import type { FindingClass, TaskResult } from "../task/contract.ts";
 import type { Effect } from "./contract.ts";
@@ -19,21 +20,59 @@ const quiet = async (db: Db, item: ItemKey): Promise<boolean> => (await loadQuie
 /** The classes whose follow-up AutoCraft implements by itself while merges go on; a security or data-loss finding pauses the repo's merges instead (src/item/merge-breaker.ts). */
 export const FIXED_BY_AUTOCRAFT: ReadonlySet<FindingClass> = new Set(["regression", "off-purpose"]);
 
+/** Words that change no finding's meaning; negations stay. */
+const FILLER = new Set(["a", "an", "the", "is", "are", "was", "be", "it", "its", "of", "by", "in", "on", "to", "for", "and", "from", "with", "at", "this", "that"]);
+
+/**
+ * One finding's identity within an item: its title in lower case, punctuation and filler words dropped. Several tries of one
+ * step each report the same finding, worded alike; they are filed once.
+ */
+export function findingKey(title: string): string {
+  const words = title.normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
+  const kept = words.filter((w) => !FILLER.has(w));
+  return (kept.length ? kept : words).join(" ");
+}
+
+type IssueEffect = Extract<Effect, { kind: "open-issue" }>;
+
+/**
+ * Drops the follow-ups already filed: one whose finding an earlier issue effect of the item has (other than its own key, which
+ * the outbox drops anyway; a failed write filed nothing), or whose title an open issue of the repo has. A regression is
+ * dropped only for a regression's issue, so its automatic fix still starts.
+ */
+async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[]): Promise<IssueEffect[]> {
+  if (!effects.length) return effects;
+  const filed = new Map<string, { key: string | null; regression: boolean }[]>();
+  for (const r of await effectsOf(db, item)) {
+    if (r.effect.kind !== "open-issue" || r.state === "failed") continue;
+    const k = findingKey(r.effect.title);
+    (filed.get(k) ?? filed.set(k, []).get(k)!).push({ key: r.effect.key, regression: r.effect.regression === true });
+  }
+  const open = await openIssueTitles(db, item.repo, effects.filter((e) => !e.regression).map((e) => e.title));
+  return effects.filter((e) => {
+    if (!e.regression && open.has(e.title)) return false;
+    return !(filed.get(findingKey(e.title)) ?? []).some((f) => f.key !== e.key && (f.regression || !e.regression));
+  });
+}
+
 /**
  * The follow-up issues to file for an item that merged: its listed parts (not yet filed) and its tasks' follow-ups. Each
- * effect has a key from the part or the task, so asking again adds nothing. Text that names the product or the pipeline's
+ * effect has a key from the part or the task, so asking again adds nothing. A finding several tasks reported is filed once,
+ * with the latest task's text; one a listed part has is filed as the part. Text that names the product or the pipeline's
  * account is not filed (the same refusal as the post-merge filing).
  */
 export async function followUpEffects(db: Db, item: ItemKey, at: string): Promise<Effect[]> {
   const row = await loadItemRow(db, item);
   if (!row || await quiet(db, item)) return [];
   const login = await pipelineLogin(db);
-  const out: Effect[] = [];
-  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, part?: number, regression?: boolean): void => {
+  const byFinding = new Map<string, IssueEffect>();
+  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, part?: number): void => {
     const t = issueTitle(title);
     const body = issueBody({ number: item.number, body: bodyText, file, line });
     if (!t || refusal([title, bodyText, t, body], login)) return;
-    out.push({ item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }), ...(regression ? { regression: true } : {}) });
+    const k = findingKey(t);
+    if (byFinding.get(k)?.part !== undefined) return;
+    byFinding.set(k, { item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }) });
   };
   // Listed parts are filed only for items a person approved (design 2.1); a goal review's PR merged by hand files none.
   if (row.approved) {
@@ -47,28 +86,32 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string): Promis
     (t.result?.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:task:${t.id}:${i}`, f.title, f.body, null, null));
   }
   void at;
-  return out;
+  return await notFiled(db, item, [...byFinding.values()]);
 }
 
 /**
  * The issues a post-merge review's result files (design 4.5): every finding and its follow-ups. They are not parts of the
  * merged row. A regression or off-purpose finding is marked `regression`, so its issue is implemented at once (onRegression);
  * a security, data-loss or unclassed blocking finding is filed only: it pauses the repo's merges until its issue is fixed
- * (src/item/merge-breaker.ts). Keys come from the task, so a second run-ended event adds nothing. A quiet PR files none.
+ * (src/item/merge-breaker.ts). Keys come from the task, so a second run-ended event adds nothing. A finding the result
+ * repeats, or one already filed for the item, is not filed again. A quiet PR files none.
  */
 export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, result: TaskResult): Promise<Effect[]> {
   if (await quiet(db, item)) return [];
   const login = await pipelineLogin(db);
-  const out: Effect[] = [];
+  const byFinding = new Map<string, IssueEffect>();
   const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, regression: boolean): void => {
     const t = issueTitle(title);
     const body = issueBody({ number: item.number, body: bodyText, file, line });
     if (!t || refusal([title, bodyText, t, body], login)) return;
-    out.push({ item, as: null, key, kind: "open-issue", title: t, body, ...(regression ? { regression: true } : {}) });
+    const k = findingKey(t);
+    const seen = byFinding.get(k);
+    if (seen && (seen.regression || !regression)) return;
+    byFinding.set(k, { item, as: null, key, kind: "open-issue", title: t, body, ...(regression ? { regression: true } : {}) });
   };
   (result.findings ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:finding:${i}`, f.title, f.detail, f.file ?? null, f.line ?? null, f.blocking && f.class !== undefined && FIXED_BY_AUTOCRAFT.has(f.class)));
   (result.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:followup:${i}`, f.title, f.body, null, null, false));
-  return out;
+  return await notFiled(db, item, [...byFinding.values()]);
 }
 
 /**
