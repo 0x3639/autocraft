@@ -1,6 +1,7 @@
 // The item pane: one component for the item beside the Items list (split) and for the item's full page. The header never
 // scrolls: the item's ref as the heading, the GitHub button, Full page or Show list, Close in a split, the state line and one
-// line of facts (hidden on phones, where a back link leads to the list). The body below it scrolls inside the pane.
+// line of facts (hidden on phones, where a back link leads to the list). The body below it: the chat beside the GitHub and Events
+// dock from 760 px of pane width, tabs under that.
 import type { KeyboardEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeftIcon, ArrowsOutSimpleIcon, SidebarSimpleIcon, XIcon } from "@phosphor-icons/react";
@@ -12,8 +13,10 @@ import { GithubLinkButton } from "../../../ui/atoms/GithubButton";
 import { cn } from "../../../ui/cn";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { githubItemUrl, itemPath } from "../../../lib/links";
-import { useIsPhone } from "../../../shell/useMedia";
-import { ItemBody } from "./ItemBody";
+import { usePref } from "../../../shell/layoutStorage";
+import { useUser } from "../../../shell/UserContext";
+import { useIsPhone, useWidth } from "../../../shell/useMedia";
+import { ItemBody, type DockSide } from "./ItemBody";
 import { StateLine } from "./StateLine";
 
 export type ItemPaneProps = {
@@ -28,12 +31,20 @@ export type ItemPaneProps = {
   onClose?: () => void;
 };
 
+/** From this pane width the chat and the GitHub and Events dock sit side by side; under it they are tabs. */
+const SIDE_BY_SIDE = 760;
+
 const linkButton = "inline-flex h-11 items-center gap-1.5 rounded border border-line-strong bg-raised px-2.5 text-sm text-ink/80 hover:bg-ink/[0.06] hover:text-ink max-md:h-11 max-md:px-3";
 
 export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPaneProps) {
   const { repo, number } = item;
   const phone = useIsPhone();
   const nav = useNavigate();
+  const { login } = useUser();
+  const [bodyRef, width] = useWidth<HTMLDivElement>();
+  const narrow = phone || width < SIDE_BY_SIDE;
+  const [dockView, setDockView] = usePref<DockSide>(login, "item:dock:view", "github");
+  const [dockOpen, setDockOpen] = usePref<boolean>(login, "item:dock:open", true);
   const { data, error, refetch } = useQuery(`v2:item:${repo}#${number}`, (a) => a.v2.item(repo, number));
   // A previous item's read is never shown for this one.
   const d = data && data.item.repo === repo && data.item.number === number ? data : null;
@@ -59,6 +70,11 @@ export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPanePr
             <ItemRef repo={repo} number={number} kind={d?.kind} state={state} draft={d?.draft} title={d?.title} github={false} href={fullHref} />
           </Heading>
           <div className="flex shrink-0 items-center gap-1.5">
+            {d && width > 0 && !narrow && !dockOpen && (
+              <button type="button" id="item-dock-reopen" onClick={() => setDockOpen(true)} className={linkButton}>
+                <SidebarSimpleIcon aria-hidden className="-scale-x-100" /><span className="max-xl:sr-only">{t("GitHub and Events")}</span>
+              </button>
+            )}
             {url && <GithubLinkButton href={url} />}
             {!phone && mode === "split" && <Link to={fullHref} className={linkButton} aria-label={t("Full page")} title={t("Full page (o)")}><ArrowsOutSimpleIcon aria-hidden /><span className="max-xl:sr-only">{t("Full page")}</span></Link>}
             {!phone && mode === "full" && <Link to={listHref} className={linkButton}><SidebarSimpleIcon aria-hidden />{t("Show list")}</Link>}
@@ -75,8 +91,8 @@ export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPanePr
           </p>
         )}
       </header>
-      <div className="min-h-0 flex-1">
-        {d ? <ItemBody d={d} wide={mode === "full" && !phone} onChange={refetch} /> : error ? (
+      <div ref={bodyRef} className="min-h-0 flex-1">
+        {d ? (width > 0 && <ItemBody d={d} me={login} narrow={narrow} dockView={dockView} onDockView={setDockView} dockOpen={dockOpen} onDockOpen={setDockOpen} onChange={refetch} />) : error ? (
           <div role="alert" className="flex flex-wrap items-center gap-3 p-4 text-sm">
             <span className="text-ink/80">{t("{item} is not tracked by AutoCraft, or you cannot see it.", { item: `${repo}#${number}` })}</span>
             <Button onClick={() => refetch()}>{t("Retry")}</Button>

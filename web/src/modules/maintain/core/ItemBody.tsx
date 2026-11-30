@@ -1,82 +1,97 @@
-// The item pane's body: AutoCraft · GitHub tabs, each panel scrolling inside the pane. The AutoCraft tab holds the open question
-// with its answer box, the parts, the chat box that sends a request, the history and the tasks; the GitHub tab the item's text
-// and conversation. `tab=github` in the URL opens the GitHub tab.
+// The item pane's body: the chat with AutoCraft beside a dock with the GitHub and Events tabs when the pane is wide enough, or
+// Chat · GitHub · Events as tabs when it is not (phones too). Every region scrolls itself. `tab=github|events` opens a tab (the
+// dock's view when wide) and `event=<id>` opens Events at that entry. The dock's view, width and whether it is open are kept per
+// viewer; the narrow tab is only in the URL.
+import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { t } from "../../../../../src/i18n/index.ts";
-import type { ItemResponse } from "../../../api/v2";
-import { TimeAgo } from "../../../ui/atoms/TimeAgo";
-import { cn } from "../../../ui/cn";
-import { Tabs } from "../../../ui/molecules/Tabs";
+import { useApi, usePagedQuery } from "../../../api/client";
+import type { ItemResponse, RequestResult } from "../../../api/v2";
+import { SideDock } from "../../../ui/organisms/SideDock";
+import { Composer, type ComposerTalk } from "./Composer";
 import { GithubTab } from "./GithubTab";
-import { QuestionBox } from "./QuestionBox";
-import { RequestBox } from "./RequestBox";
+import { ItemChat, type Sent } from "./ItemChat";
+import { ItemEvents } from "./ItemEvents";
+import { entriesOf } from "./logParts";
+import { resultLine } from "./RequestBox";
 
-type Tab = "autocraft" | "github";
+export type DockSide = "github" | "events";
 
-export function ItemBody({ d, wide, onChange }: { d: ItemResponse; /** Full page on desktop: the text keeps a readable width. */ wide: boolean; onChange: () => void }) {
-  const [params, setParams] = useSearchParams();
-  const tab: Tab = params.get("tab") === "github" ? "github" : "autocraft";
-  const setTab = (v: Tab) => {
-    const n = new URLSearchParams(params);
-    v === "github" ? n.set("tab", v) : n.delete("tab");
-    setParams(n, { replace: true });
-  };
+export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDockOpen, talk, onChange }: {
+  d: ItemResponse;
+  me: string;
+  /** Tabs instead of the chat beside the dock. */
+  narrow: boolean;
+  dockView: DockSide;
+  onDockView: (v: DockSide) => void;
+  dockOpen: boolean;
+  onDockOpen: (open: boolean) => void;
+  talk?: ComposerTalk;
+  onChange: () => void;
+}) {
+  const api = useApi();
   const { repo, number } = d.item;
-  const inner = cn("flex flex-col gap-4 px-4 py-4", wide && "mx-auto max-w-3xl lg:px-6");
+  const [params, setParams] = useSearchParams();
+  const urlTab = params.get("tab");
+  const tab: "main" | DockSide = urlTab === "github" || urlTab === "events" ? urlTab : "main";
+  const focus = params.get("event");
+  const log = usePagedQuery(`v2:events:${repo}#${number}`, (a, before) => a.v2.events(repo, number, before), (p) => p.older);
+  const entries = entriesOf(log.pages);
+  const cost = log.pages?.[0]?.cost ?? 0;
+  const [draft, setDraft] = useState("");
+  const [sent, setSent] = useState<Sent[]>([]);
+
+  // A tab named in the URL is the dock's view on a wide pane.
+  useEffect(() => {
+    if (tab === "main") return;
+    if (dockView !== tab) onDockView(tab);
+    if (!dockOpen) onDockOpen(true);
+  }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A sent message leaves once the log holds it.
+  useEffect(() => {
+    setSent((xs) => xs.filter((s) => s.state !== "sent" || !entries.some((e) => e.kind === "said" && e.actor === me && e.text.trim() === s.text && Date.parse(e.at) >= Date.parse(s.at) - 300_000)));
+  }, [entries.length, me]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const select = (v: "main" | DockSide, event?: string) => {
+    const n = new URLSearchParams(params);
+    v === "main" ? n.delete("tab") : n.set("tab", v);
+    event ? n.set("event", event) : n.delete("event");
+    setParams(n, { replace: true });
+    if (v !== "main") { onDockView(v); onDockOpen(true); }
+  };
+
+  const send = async (text: string): Promise<boolean> => {
+    const id = `sent-${Date.now()}`;
+    const at = new Date().toISOString();
+    setSent((xs) => [...xs, { id, text, at, state: "sending" }]);
+    try {
+      const r = await api.v2.request({ items: [d.item], text, ...(d.head ? { head: d.head } : {}), ...(d.question ? { questionId: d.question.id } : {}) });
+      setSent((xs) => xs.map((s) => (s.id === id ? { ...s, state: "sent", reply: resultLine(r.result), ok: applied(r.result) } : s)));
+      onChange();
+      log.refetch();
+      return true;
+    } catch (err) {
+      setSent((xs) => xs.map((s) => (s.id === id ? { ...s, state: "failed", reply: (err as Error).message } : s)));
+      return false;
+    }
+  };
+
+  const chat = (
+    <ItemChat d={d} entries={entries} sent={sent} me={me} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore}
+      onShow={(v, event) => select(v, event)} onDismiss={(id) => setSent((xs) => xs.filter((s) => s.id !== id))} visible={!narrow || tab === "main"}
+      composer={d.canAct ? <Composer draft={draft} onDraft={setDraft} question={d.question} talk={talk} onSend={send} /> : null} />
+  );
+  const github = <div className="h-full overflow-y-auto"><div className="px-4 py-3"><GithubTab repo={repo} number={number} /></div></div>;
+  const events = <ItemEvents entries={entries} cost={cost} focus={focus} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore} />;
+
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <Tabs idBase="item" label={t("Item")} value={tab} onChange={setTab} className={cn("shrink-0 px-4 pt-2", wide && "lg:px-6")}
-        options={[{ value: "autocraft", label: t("AutoCraft") }, { value: "github", label: t("GitHub") }]} />
-      {tab === "github" ? (
-        <div id="item-panel-github" role="tabpanel" aria-labelledby="item-tab-github" tabIndex={0} className="min-h-0 flex-1 overflow-y-auto">
-          <div className={inner}><GithubTab repo={repo} number={number} /></div>
-        </div>
-      ) : (
-        <div id="item-panel-autocraft" role="tabpanel" aria-labelledby="item-tab-autocraft" tabIndex={0} className="min-h-0 flex-1 overflow-y-auto">
-          <div className={inner}>
-            {d.question && <QuestionBox item={d.item} q={d.question} canAct={d.canAct} head={d.head} onDone={onChange} />}
-            {d.parts.length > 0 && (
-              <section aria-labelledby="parts-h">
-                <h2 id="parts-h" className="mb-1 text-sm font-semibold">{t("Parts")}</h2>
-                <ol className="list-decimal pl-5 text-sm">
-                  {d.parts.map((p) => <li key={p.n}>{p.title}{p.blocking ? ` (${t("blocks the merge")})` : ""} <span className="text-ink/50">({p.state})</span></li>)}
-                </ol>
-              </section>
-            )}
-            {d.canAct && (
-              <section aria-labelledby="chat-h">
-                <h2 id="chat-h" className="mb-1 text-sm font-semibold">{t("Tell AutoCraft")}</h2>
-                <RequestBox items={[d.item]} head={d.head} onDone={onChange} />
-              </section>
-            )}
-            <section aria-labelledby="hist-h">
-              <h2 id="hist-h" className="mb-1 text-sm font-semibold">{t("History")}</h2>
-              {d.history.length === 0 ? <p className="text-sm text-ink/60">{t("Nothing yet.")}</p> : (
-                <ol className="flex flex-col gap-1 text-sm">
-                  {d.history.map((h, i) => <li key={i} className="flex gap-2"><TimeAgo iso={h.at} className="w-24 shrink-0 text-ink/50" /><span className="min-w-0 break-words">{h.line}</span></li>)}
-                </ol>
-              )}
-            </section>
-            {d.tasks.length > 0 && (
-              <section aria-labelledby="tasks-h">
-                <h2 id="tasks-h" className="mb-1 text-sm font-semibold">{t("Tasks")}</h2>
-                <ul className="flex flex-col gap-1 text-sm">
-                  {d.tasks.map((k) => (
-                    <li key={k.id}>
-                      {k.kind}{k.scope ? ` (${k.scope})` : ""}: {k.state}{k.outcome ? `, ${k.outcome}` : ""}{k.runs.length > 1 ? `, ${k.runs.length} tries` : ""}
-                      {k.conflicts.length > 0 && (
-                        <ul aria-label={t("Goes against what maintainers said")} className="ml-4 list-disc">
-                          {k.conflicts.map((c, i) => <li key={i} className="break-words">{c.reason}<span className="block text-ink/70">{t("Goes against: {statement}", { statement: c.statement })}</span></li>)}
-                        </ul>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
+    <SideDock id="item-dock" login={me} main={chat} mainLabel={t("Chat")} narrow={narrow}
+      tab={tab} onTab={(v) => select(v)} view={dockView} onView={(v) => select(v)} open={dockOpen} onOpen={onDockOpen}
+      views={[
+        { value: "github", label: t("GitHub"), content: github, defaultSize: 46 },
+        { value: "events", label: t("Events"), content: events, defaultSize: 46 },
+      ]} />
   );
 }
+
+const applied = (r: RequestResult) => r.kind === "applied" && r.items.every((i) => i.ok);

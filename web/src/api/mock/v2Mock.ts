@@ -79,9 +79,9 @@ const detail = (r: ItemsRow): ItemResponse => ({
 });
 
 const at = (hhmm: string, day = 29) => `2026-11-${day}T${hhmm}:00Z`;
-const run = (o: { id: number; runner: string; model: string; turns: number; minutes: number; cost: number; outcome: "replied" | "needs-decision" | "pushed"; from: string }) => ({
-  id: o.id, try: 1, runner: o.runner, claimedAt: at(o.from), endedAt: new Date(Date.parse(at(o.from)) + o.minutes * 60_000).toISOString(), end: "outcome" as const,
-  outcome: o.outcome, layer: null, turns: o.turns, cost: o.cost, model: o.model, durationMs: o.minutes * 60_000, error: null, agentRun: null,
+const run = (o: { id: number; runner: string; model: string; turns: number; minutes: number; cost: number; outcome: "replied" | "needs-decision" | "pushed"; from: string; try?: number; error?: string; agentRun?: number }) => ({
+  id: o.id, try: o.try ?? 1, runner: o.runner, claimedAt: at(o.from), endedAt: new Date(Date.parse(at(o.from)) + o.minutes * 60_000).toISOString(), end: o.error ? "infra" as const : "outcome" as const,
+  outcome: o.error ? null : o.outcome, layer: null, turns: o.turns, cost: o.cost, model: o.model, durationMs: o.minutes * 60_000, error: o.error ?? null, agentRun: o.agentRun ?? null,
 });
 const evTask = (id: number, kind: "review" | "fix" | "do", scope: string | null, by: string, outcome: "replied" | "needs-decision", summary: string) => ({
   id, kind, scope, state: "done" as const, outcome, requestedBy: by, requestedVia: "github" as const, endedAt: null, summary, reply: null,
@@ -94,11 +94,17 @@ const LOG: ItemEntry[] = [
   { id: "t6", at: at("08:15"), group: "autocraft", actor: "mira", line: "Review (full): replied", cost: 0.42, kind: "task", task: evTask(6, "review", "full", "mira", "replied", "One blocking problem: the reader drops the trailing byte."), runs: [run({ id: 61, runner: "mira", model: "opus", turns: 31, minutes: 18, cost: 0.42, outcome: "replied", from: "08:15" })] },
   { id: "w7", at: at("08:33"), group: "autocraft", actor: null, line: "Posted review as mira", cost: null, kind: "write", action: "review-post", identity: "person", as: "mira", state: "done", url: null, error: null },
   { id: "w8", at: at("08:33"), group: "bookkeeping", actor: null, line: "Edited comment as the app", cost: null, kind: "write", action: "pr-status-comment-edit", identity: "app", as: null, state: "done", url: null, error: null },
-  { id: "t9", at: at("08:34"), group: "autocraft", actor: null, line: "Fix: needs a decision", cost: 0.11, kind: "task", task: evTask(9, "fix", null, "mira", "needs-decision", "The fix goes against a maintainer statement."), runs: [run({ id: 91, runner: "mira", model: "sonnet", turns: 12, minutes: 7, cost: 0.11, outcome: "needs-decision", from: "08:34" })] },
+  { id: "w8b", at: at("08:33"), group: "github", actor: null, line: "CI passed on 3f2a1c0", cost: null, kind: "event", event: "checks-changed", via: null },
+  { id: "e8c", at: at("08:34"), group: "bookkeeping", actor: null, line: "Labels synced: bug, png", cost: null, kind: "event", event: "labels-synced" as never, via: null },
+  { id: "t9", at: at("08:34"), group: "autocraft", actor: null, line: "Fix: needs a decision", cost: 0.14, kind: "task", task: evTask(9, "fix", null, "mira", "needs-decision", "The fix goes against a maintainer statement."), runs: [
+    run({ id: 90, runner: "mira", model: "sonnet", turns: 2, minutes: 1, cost: 0.03, outcome: "needs-decision", from: "08:34", error: "The workspace pod was evicted before the first build.", agentRun: 4410 }),
+    run({ id: 91, runner: "mira", model: "sonnet", turns: 12, minutes: 7, cost: 0.11, outcome: "needs-decision", from: "08:35", try: 2, agentRun: 4411 })] },
   { id: "q7", at: at("08:41"), group: "autocraft", actor: null, line: `Asked: ${question.text}`, cost: null, kind: "question", question: { ...question, state: "open", askedAt: at("08:41"), answeredBy: null, answerText: null, withdrawnWhy: null } },
   { id: "e12", at: at("09:05"), group: "people", actor: "david", line: "Asked AutoCraft. david's Task Runner reads it.", cost: null, kind: "said", via: "discord", text: "is the streaming rule still right for chunks under 64 KiB? those are tiny", reply: "Asked AutoCraft. david's Task Runner reads it.", answers: null },
-  { id: "t13", at: at("09:05"), group: "autocraft", actor: "david", line: "The requested change (read-only): replied", cost: 0.04, kind: "task", task: { ...evTask(13, "do", "read-only", "david", "replied", "Answered david."), requestedVia: "discord" }, runs: [run({ id: 131, runner: "david", model: "sonnet", turns: 4, minutes: 1, cost: 0.04, outcome: "replied", from: "09:05" })] },
+  { id: "t13", at: at("09:05"), group: "autocraft", actor: "david", line: "The requested change (read-only): replied", cost: 0.04, kind: "task", task: { ...evTask(13, "do", "read-only", "david", "replied", "Answered david."), requestedVia: "discord", endedAt: at("09:06"), reply: "Yes. The rule is about the reader's memory, not the chunk size: a 64 KiB chunk read whole is small, but the reader must also handle **4 GiB** chunks the same way. Reading the trailing byte from the window keeps both cases streaming." }, runs: [run({ id: 131, runner: "david", model: "sonnet", turns: 4, minutes: 1, cost: 0.04, outcome: "replied", from: "09:05" })] },
   { id: "cH5", at: at("09:20"), group: "github", actor: "lee", line: "lee commented", cost: null, kind: "github", what: "comment", review: null, url: null },
+  { id: "e14", at: at("09:31"), group: "people", actor: "lee", line: "Asked AutoCraft.", cost: null, kind: "said", via: "dashboard", text: "@david the window is 4 KiB, so the trailing byte is always in it", reply: "I read this as unclear and ran nothing.", answers: null },
+  { id: "t15", at: at("09:40"), group: "autocraft", actor: "mira", line: "Review (delta): running", cost: null, kind: "task", task: { ...evTask(15, "review", "delta", "mira", "replied", ""), state: "running" as never, outcome: null as never, summary: null }, runs: [{ ...run({ id: 151, runner: "mira", model: "opus", turns: 3, minutes: 0, cost: 0, outcome: "replied", from: "09:40" }), endedAt: null, end: null, outcome: null, durationMs: null }] },
 ];
 
 export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
@@ -124,17 +130,22 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return wait({ item: { repo, number }, url: r?.url ?? null, author: r?.author ?? null, body: GH_BODY, ci: r?.ci === "green" ? "3 checks passed" : null,
           comments: Array.from({ length: Math.min(r?.comments ?? 0, 6) }, (_, i) => ({ id: `c${i}`, kind: "comment", author: i % 2 ? "mira" : r?.author ?? "lee", at: `2026-11-29T0${i}:10:00Z`, reviewState: null, body: GH_COMMENTS[i % GH_COMMENTS.length]! })) });
       },
-      events: (repo, number) => {
-        const entries = repo === "photocraft" && number === 12031 ? LOG : LOG.slice(0, 2);
-        return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: null, cost: entries.reduce((s, e) => s + (e.cost ?? 0), 0) });
+      events: (repo, number, before) => {
+        // One page of the newest entries, then the rest, so the earlier-entries button shows.
+        const all = repo === "photocraft" && number === 12031 ? LOG : LOG.slice(0, 2);
+        const cut = Math.max(0, all.length - 9);
+        const entries = before ? all.slice(0, cut) : all.slice(cut);
+        return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: !before && cut > 0 ? "older" : null, cost: all.reduce((s, e) => s + (e.cost ?? 0), 0) });
       },
       stats: () => wait({ now: new Date().toISOString(), days: 7, kinds: [{ kind: "review", done: 12, pushed: 0, replied: 11, nothing: 1, needsDecision: 0, failed: 0, cancelled: 0, infraFailures: 1 }], queued: 1, running: 1, cost: 4.2 }),
       request: (b) => {
         const text = b.text.trim();
+        // Mock: a message containing "fail" shows the failed send.
+        if (/fail/i.test(text)) return new Promise((_, no) => setTimeout(() => no(new Error("the server did not answer in time")), 900));
         const result: RequestResult = /^(yes|approve|lgtm|go)\b/i.test(text)
           ? { kind: "refused", code: "not-applicable", line: "Mock: a clear yes would run the recommended commands." }
           : { kind: "ambiguous", reading: { kind: "ambiguous" } as never, line: `I did not run anything. I read "${text}" as unclear; say review, fix-up, implement, merge, hold or backlog.` };
-        return wait({ result, item: null });
+        return wait({ result, item: null }, 900);
       },
     },
   };

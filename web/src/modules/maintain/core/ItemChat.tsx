@@ -1,0 +1,243 @@
+// The item's chat with AutoCraft, built from the item's log: people's messages with the surface they used and AutoCraft's
+// confirmation under each, AutoCraft's own lines and replies, one work row per task (it opens Events on that task), GitHub
+// activity folded into one line per stretch (it opens the GitHub tab), and the open question last. Bookkeeping stays in Events.
+// The log opens at the bottom and follows new entries while the reader is there; scrolled up, a New messages button shows.
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowDownIcon, CaretRightIcon, CircleNotchIcon, GearSixIcon, GithubLogoIcon, WarningCircleIcon } from "@phosphor-icons/react";
+import { t } from "../../../../../src/i18n/index.ts";
+import type { ItemEntry, ItemResponse, Part } from "../../../api/v2";
+import { clock, span } from "../../../lib/format";
+import { Badge } from "../../../ui/atoms/Badge";
+import { Button } from "../../../ui/atoms/Button";
+import { Logo } from "../../../ui/atoms/Logo";
+import { cn } from "../../../ui/cn";
+import { Markdown } from "../../../ui/molecules/Markdown";
+import { money, viaWords, withDays } from "./logParts";
+
+/** A message sent from this box that the log does not hold yet. */
+export type Sent = { id: string; text: string; at: string; state: "sending" | "sent" | "failed"; reply?: string; ok?: boolean };
+
+type Said = Extract<ItemEntry, { kind: "said" }>;
+type TaskEntry = Extract<ItemEntry, { kind: "task" }>;
+type Row =
+  | { k: "said"; id: string; at: string; e: Said }
+  | { k: "work"; id: string; at: string; e: TaskEntry }
+  | { k: "reply"; id: string; at: string; text: string }
+  | { k: "line"; id: string; at: string; e: ItemEntry }
+  | { k: "github"; id: string; at: string; list: ItemEntry[] }
+  | { k: "sent"; id: string; at: string; s: Sent };
+
+const onGithub = (e: ItemEntry) => e.group === "github" || (e.kind === "write" && e.group !== "bookkeeping");
+
+/** The chat rows of the log: bookkeeping and questions leave it (the open question is drawn last), GitHub stretches fold. */
+export function chatRows(entries: ItemEntry[]): Row[] {
+  const out: Row[] = [];
+  for (const e of entries) {
+    if (e.group === "bookkeeping" || e.kind === "question") continue;
+    if (onGithub(e)) {
+      const last = out[out.length - 1];
+      if (last?.k === "github") last.list.push(e);
+      else out.push({ k: "github", id: e.id, at: e.at, list: [e] });
+      continue;
+    }
+    if (e.kind === "said") out.push({ k: "said", id: e.id, at: e.at, e });
+    else if (e.kind === "task") {
+      out.push({ k: "work", id: e.id, at: e.at, e });
+      if (e.task.reply) out.push({ k: "reply", id: `${e.id}-reply`, at: e.task.endedAt ?? e.at, text: e.task.reply });
+    } else out.push({ k: "line", id: e.id, at: e.at, e });
+  }
+  return out;
+}
+
+export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder, onShow, onDismiss, visible, composer }: {
+  d: ItemResponse;
+  entries: ItemEntry[];
+  sent: Sent[];
+  me: string;
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  onOlder: () => void;
+  /** Opens the GitHub tab, or Events at one entry. */
+  onShow: (v: "github" | "events", event?: string) => void;
+  onDismiss: (id: string) => void;
+  /** False while another tab covers the chat. */
+  visible: boolean;
+  composer: ReactNode;
+}) {
+  const rows: Row[] = [...chatRows(entries), ...sent.map((s) => ({ k: "sent" as const, id: s.id, at: s.at, s }))];
+  const log = useRef<HTMLOListElement>(null);
+  const stuck = useRef(true);
+  const olderFrom = useRef<number | null>(null);
+  const [fresh, setFresh] = useState(false);
+  const lastId = rows.length ? `${rows[rows.length - 1]!.id}:${sent.map((s) => s.state).join()}` : "";
+  const firstId = rows[0]?.id ?? "";
+  const toBottom = () => { const el = log.current; if (el) el.scrollTop = el.scrollHeight; stuck.current = true; setFresh(false); };
+
+  const mineLast = rows[rows.length - 1]?.k === "sent";
+  useLayoutEffect(() => {
+    // The reader's own message always brings the log to the bottom.
+    if (stuck.current || mineLast) toBottom();
+    else if (lastId) setFresh(true);
+  }, [lastId]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Older entries arrived above: keep what the reader looked at where it was.
+  useLayoutEffect(() => {
+    const el = log.current;
+    if (el && olderFrom.current !== null) el.scrollTop += el.scrollHeight - olderFrom.current;
+    olderFrom.current = null;
+  }, [firstId]);
+  useLayoutEffect(() => { if (visible && stuck.current) toBottom(); }, [visible]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const onScroll = () => {
+    const el = log.current;
+    if (!el || el.clientHeight === 0) return;
+    stuck.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    if (stuck.current) setFresh(false);
+  };
+  const older = () => { olderFrom.current = log.current?.scrollHeight ?? null; onOlder(); };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="relative min-h-0 flex-1">
+      <ol ref={log} role="log" aria-label={t("Chat")} onScroll={onScroll} tabIndex={0} className="relative flex h-full flex-col gap-3 overflow-y-auto px-4 py-3 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60">
+        {hasOlder && (
+          <li className="flex justify-center"><Button onClick={older} loading={loadingOlder}>{t("Show earlier messages")}</Button></li>
+        )}
+        {rows.length === 0 && !d.question && <li className="text-sm text-ink/60">{t("Nothing yet.")}</li>}
+        {withDays(rows, (r) => <ChatRow key={r.id} r={r} me={me} onShow={onShow} onDismiss={onDismiss} />)}
+        {d.question && (
+          <li>
+            <section aria-label={t("AutoCraft asks")} className="rounded-xl border border-line-strong bg-raised p-3">
+              <p className="mb-1 flex items-center gap-2 text-xs font-medium text-ink/70"><Logo size={14} />{t("AutoCraft asks")}</p>
+              <p className="whitespace-pre-wrap break-words text-sm">{d.question.text}</p>
+              {d.parts.length > 0 && <Parts parts={d.parts} />}
+              <p className="mt-2 text-sm text-ink/80"><span className="font-medium">{t("A yes runs")}:</span> {d.question.yesLine}</p>
+              {d.question.options.length > 0 && (
+                <ul className="mt-2 list-disc pl-5 text-sm text-ink/70">{d.question.options.map((o) => <li key={o.label}>{o.label}</li>)}</ul>
+              )}
+            </section>
+          </li>
+        )}
+      </ol>
+      {fresh && (
+        <button type="button" onClick={toBottom} className="absolute bottom-3 left-1/2 z-10 inline-flex min-h-9 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-strong bg-raised px-3 text-sm shadow-md hover:bg-ink/[0.06] max-md:min-h-11"
+>
+          <ArrowDownIcon aria-hidden />{t("New messages")}
+        </button>
+      )}
+      </div>
+      {composer}
+    </div>
+  );
+}
+
+function Parts({ parts }: { parts: Part[] }) {
+  return (
+    <ol className="mt-2 flex flex-col gap-1 text-sm">
+      {parts.map((p) => (
+        <li key={p.n} className="flex gap-2">
+          <span className="num w-4 shrink-0 text-ink/60">{p.n}.</span>
+          <span className="min-w-0 break-words">{p.title}{p.blocking && <Badge tone="bad" className="ml-1.5 align-middle">{t("blocks the merge")}</Badge>}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function Meta({ children, end }: { children: ReactNode; end?: boolean }) {
+  return <p className={cn("mb-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-ink/65", end && "justify-end")}>{children}</p>;
+}
+
+function Bubble({ text, dim, failed }: { text: string; dim?: boolean; failed?: boolean }) {
+  return <p className={cn("max-w-[85%] whitespace-pre-wrap break-words rounded-bubble bg-bubble px-3.5 py-2 text-sm", dim && "opacity-70", failed && "border border-bad/60")}>{text}</p>;
+}
+
+function Confirmation({ text, warn }: { text: string; warn?: boolean }) {
+  return (
+    <p className={cn("mt-1 flex max-w-[85%] items-start gap-1.5 whitespace-pre-line text-xs", warn ? "text-warn" : "text-ink/75")}>
+      <Logo size={12} className="mt-0.5 shrink-0" /><span className="min-w-0 break-words">{text}</span>
+    </p>
+  );
+}
+
+function ChatRow({ r, me, onShow, onDismiss }: { r: Row; me: string; onShow: (v: "github" | "events", event?: string) => void; onDismiss: (id: string) => void }) {
+  switch (r.k) {
+    case "said": {
+      const mine = r.e.actor === me;
+      return (
+        <li className={cn("flex flex-col", mine ? "items-end" : "items-start")}>
+          <Meta end={mine}><span className="font-medium text-ink/85">{r.e.actor ?? t("Someone")}</span>{viaWords(r.e.via) && <span>{viaWords(r.e.via)}</span>}<span>{clock(r.at)}</span></Meta>
+          <Bubble text={r.e.text} />
+          {r.e.reply && <Confirmation text={r.e.reply} />}
+        </li>
+      );
+    }
+    case "sent": {
+      const s = r.s;
+      return (
+        <li className="flex flex-col items-end">
+          <Meta end><span className="font-medium text-ink/85">{me}</span><span>{viaWords("dashboard")}</span><span>{clock(s.at)}</span></Meta>
+          <Bubble text={s.text} dim={s.state === "sending"} failed={s.state === "failed"} />
+          {s.state === "sending" && <p className="mt-1 flex items-center gap-1.5 text-xs text-ink/65"><CircleNotchIcon aria-hidden className="animate-spin" />{t("Sending")}</p>}
+          {s.state === "sent" && s.reply && <Confirmation text={s.reply} warn={!s.ok} />}
+          {s.state === "failed" && (
+            <p className="mt-1 flex flex-wrap items-center justify-end gap-x-2 text-xs text-bad">
+              <WarningCircleIcon aria-hidden />{t("Not sent: {reason}", { reason: s.reply ?? "" })}
+              <button type="button" onClick={() => onDismiss(s.id)} className="text-accent-ink underline max-md:min-h-11">{t("Dismiss")}</button>
+            </p>
+          )}
+        </li>
+      );
+    }
+    case "work": {
+      const { e } = r;
+      const run = e.runs[e.runs.length - 1];
+      const running = e.task.state === "running" || e.task.state === "queued";
+      const facts = [
+        run?.model,
+        run?.runner ? t("{who}'s Task Runner", { who: run.runner }) : null,
+        run?.durationMs ? span(run.durationMs) : null,
+      ].filter(Boolean).join(" · ");
+      return (
+        <li>
+          <button type="button" onClick={() => onShow("events", e.id)}
+            className="relative flex w-full items-center gap-2.5 rounded-lg border border-line px-3 py-2 text-left text-sm hover:bg-ink/[0.04] max-md:min-h-11">
+            {running ? <CircleNotchIcon aria-hidden className="shrink-0 animate-spin text-accent-ink" /> : <GearSixIcon aria-hidden className="shrink-0 text-accent-ink" />}
+            <span className="min-w-0 flex-1 break-words"><span className="font-medium">{e.line}</span>{facts && <span className="text-ink/65"> · {facts}</span>}</span>
+            {e.cost !== null && e.cost > 0 && <span className="num shrink-0 text-xs text-ink/65">{money(e.cost)}</span>}
+            <span className="shrink-0 text-xs text-ink/55">{clock(r.at)}</span>
+            <CaretRightIcon aria-hidden className="shrink-0 text-ink/55" />
+            <span className="sr-only">{t("Open in Events")}</span>
+          </button>
+        </li>
+      );
+    }
+    case "reply":
+      return (
+        <li className="flex flex-col items-start">
+          <Meta><Logo size={13} /><span className="font-medium text-accent-ink">AutoCraft</span><span>{clock(r.at)}</span></Meta>
+          <div className="max-w-[92%] rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm"><Markdown source={r.text} /></div>
+        </li>
+      );
+    case "line":
+      return (
+        <li className="flex items-start gap-2 text-sm">
+          {r.e.group === "people" ? <span className="mt-0.5 w-3.5 shrink-0" /> : <Logo size={13} className="mt-1 shrink-0" />}
+          <span className="min-w-0 flex-1 break-words text-ink/80">{r.e.actor && r.e.group === "people" && <span className="font-medium">{r.e.actor} </span>}{r.e.line}</span>
+          <span className="shrink-0 text-xs text-ink/55">{clock(r.at)}</span>
+        </li>
+      );
+    case "github": {
+      const n = r.list.length;
+      const words = r.list.slice(0, 3).map((e) => e.line).join(", ") + (n > 3 ? ", …" : "");
+      return (
+        <li>
+          <button type="button" onClick={() => onShow("github")} className="flex w-full items-center gap-2 rounded px-1 py-1 text-left text-xs text-ink/70 hover:text-ink max-md:min-h-11">
+            <GithubLogoIcon aria-hidden className="shrink-0" />
+            <span className="min-w-0 flex-1 break-words">{n === 1 ? words : `${t("{n} updates on GitHub", { n })}: ${words}`}</span>
+            <span className="shrink-0">{clock(r.list[n - 1]!.at)}</span>
+          </button>
+        </li>
+      );
+    }
+  }
+}
