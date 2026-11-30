@@ -51,9 +51,16 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
   });
 }
 
-/** The change as one patch on the task's base, as AutoCraft's clone has it: what the build task applies before its steps. */
+/**
+ * The commit a build task checks out before it applies the change: the task's base, or for a merge (update, conflict, a ci-fix
+ * seeded at a merge) its default-branch parent. That parent is on GitHub, where the pod fetches from, and the patch from it is
+ * the PR's own change plus the session's, not every default-branch change since the PR branched.
+ */
+const podBaseOf = (input: GateInput): string => input.parents?.[0] ?? input.base;
+
+/** The change as one patch on the pod's base (podBaseOf), as AutoCraft's clone has it: what the build task applies before its steps. */
 async function patchOf(tree: TreeReader, input: GateInput): Promise<string> {
-  const r = await tree.git(["diff", "--no-renames", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", input.base, input.commit]);
+  const r = await tree.git(["diff", "--no-renames", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", podBaseOf(input), input.commit]);
   if (r.code !== 0) throw new Error(`the change ${input.commit.slice(0, 8)} could not be read from AutoCraft's clone`);
   return r.stdout;
 }
@@ -67,7 +74,7 @@ async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tr
   const patch = await patchOf(tree, input);
   try {
     return await createTask(db, {
-      step, repo: input.repo, number: input.task.item.number, headSha: input.base, baseSha: main, requires: { os: "linux", toolchains: ["rust-stable"] },
+      step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: ["rust-stable"] },
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
     });
   } catch (e) {

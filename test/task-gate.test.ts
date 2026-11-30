@@ -13,8 +13,8 @@ import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { createTask } from "../src/build/tasks.ts";
-import { cancelTasks, failQueuedTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, LINT_STEP } from "../src/task/build-check.ts";
+import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
+import { awaitBuildTask, LINT_STEP, lintOnPod } from "../src/task/build-check.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
 import type { Exec } from "../src/github/git.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
@@ -219,6 +219,35 @@ test("the push goes to the PR's branch with the lease on the task's head, and a 
   const ended = await pushPrHead(db, input(task, clean), at(BASE));
   assert.ok(!ended.ok && /cancelled/.test(ended.detail), JSON.stringify(ended));
   assert.equal(pushes.length, 1);
+});
+
+test("a merge's lint task checks out the default-branch parent and gets the change from it, not from the PR head", { timeout: 10_000 }, async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
+  await reloadRepoOwners(db);
+  const MAIN = "d".repeat(40);
+  const tree: TreeReader = {
+    git: async (args) => ({
+      code: 0,
+      stdout: args[0] === "ls-remote" ? `${MAIN}\tHEAD\n` : args[0] === "diff" ? `diff --git a/src/lib.rs b/src/lib.rs\n# ${args.slice(-2).join("..")}\n` : "",
+    }),
+    file: async () => ({ ok: false }),
+  };
+  const rs = { path: "src/lib.rs", status: "modified" as const, patch: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b" };
+  const sent = async (i: GateInput) => {
+    const linted = lintOnPod(db, i, tree).catch(() => []);
+    let id: number | undefined;
+    for (let n = 0; n < 1000 && id === undefined; n++) {
+      await new Promise((r) => setImmediate(r));
+      id = (await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null }).id ?? undefined;
+    }
+    const t = (await loadTasks(db, [id!], { patch: true })).get(id!)!;
+    await cancelTasks(db, { ids: [id!] }, "mira");
+    await linted;
+    return { head: t.headSha, patch: t.patch };
+  };
+  assert.deepEqual(await sent({ ...input(taskOf("ci-fix"), [rs]), parents: [MAIN] }), { head: MAIN, patch: `diff --git a/src/lib.rs b/src/lib.rs\n# ${MAIN}..${PUSHED}\n` });
+  assert.deepEqual(await sent(input(taskOf("fix"), [rs])), { head: BASE, patch: `diff --git a/src/lib.rs b/src/lib.rs\n# ${BASE}..${PUSHED}\n` });
 });
 
 test("the gate's wait for its build task ends when any write ends the task, with no timer", { timeout: 10_000 }, async () => {
