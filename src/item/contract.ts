@@ -54,8 +54,9 @@ export type Parked = { kind: ParkedKind; by: string; at: string };
 
 /**
  * A numbered finding or change. `planned`: to be made before the item goes on (a blocking finding of an approved item, a
- * person's `fix <n>`, or a yes to a recommendation that names it). `listed`: found, not planned; on an approved item it is
- * filed as a follow-up issue at the merge and never holds it. `dropped`: a person dropped it. `fixed`: a push made it.
+ * finding the full review of an approved item recommends fixing, a person's `fix <n>`, or a yes to a recommendation that names
+ * it). `listed`: found, not planned; on an approved item it is filed as a follow-up issue at the merge and never holds it.
+ * `dropped`: a person dropped it. `fixed`: a push made it.
  */
 export type PartState = "planned" | "listed" | "dropped" | "fixed";
 export type Part = {
@@ -80,6 +81,11 @@ export type Part = {
   fixedAt?: string;
   /** The follow-up issue filed for it. */
   filedAs?: number;
+  /**
+   * Planned only because the full review of an item approved for merge recommended fixing it (it does not block): a fix of it
+   * that will not be tried again at the head lists it again, as a follow-up, and the merge goes on.
+   */
+  recommended?: true;
 };
 
 // ---- waits (5.1) ----------------------------------------------------------------------------------------------------------

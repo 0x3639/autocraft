@@ -1,5 +1,6 @@
 // Task kind `review` (design 3.3): five scopes on a read-only session. Findings come back as parts (the reducer numbers them:
-// blocking ones of an item approved for merge are planned, the rest listed and filed as follow-ups at the merge); a delta
+// on an item approved for merge the blocking ones and those the full review's recommendation names for fixing are planned, the
+// rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
 import { REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
@@ -135,7 +136,7 @@ function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
   if (scope === "issue") return t("Issue review.");
   if (scope === "delta" && r.accepted === false) return t("The commits after {from} need a maintainer's decision.", { from: short(task.trigger.from) || t("the reviewed head") });
   if ((r.findings ?? []).some((f) => f.blocking)) return t("Blocking problems found:");
-  return r.findings?.length ? t("Nothing found that blocks the merge. Follow-ups:") : t("No blocking problems found.");
+  return r.findings?.length ? t("Nothing found that blocks the merge. Other findings:") : t("No blocking problems found.");
 }
 
 function closingLine(scope: ReviewScope, r: TaskResult, clean: (s: string, max?: number) => string): string {
@@ -170,7 +171,7 @@ export function reviewPost(task: Task, r: TaskResult): string {
   const findings = r.findings ?? [];
   const blocking = findings.filter((f) => f.blocking), later = findings.filter((f) => !f.blocking);
   const both = blocking.length > 0 && later.length > 0;
-  const lists = [...(both ? [t("Blocking:")] : []), ...blocking.map(line), ...(both ? ["", t("Follow-ups, which do not hold the merge:")] : []), ...later.map(line)];
+  const lists = [...(both ? [t("Blocking:")] : []), ...blocking.map(line), ...(both ? ["", t("Not blocking:")] : []), ...later.map(line)];
   const kept: string[] = [];
   let used = head.length + summary.length + foot.length + rec.length + 120;
   for (const l of lists) {

@@ -203,8 +203,8 @@ Every model step is a task on one primitive, the item session: a model session o
 
 | Kind | Started by | Purpose | Pushes |
 |---|---|---|---|
-| `review` | a command, or the item's state | Full review: find what blocks a merge (a regression, a security problem, data loss, a PR that does not do what it says), settle doubts by building and testing, list the rest as follow-ups. Delta, final, post-merge and issue forms judge new commits, the final code of a PR approved without a full review, the merged commit, and an issue. | no |
-| `fix` | planned parts | Make the planned parts and nothing else. | yes |
+| `review` | a command, or the item's state | Full review: find what blocks a merge (a regression, a security problem, data loss, a PR that does not do what it says), settle doubts by building and testing, and list what else should change; its recommendation names the findings to fix before the merge (small ones within the PR's purpose) and leaves the rest as follow-ups. Delta, final, post-merge and issue forms judge new commits, the final code of a PR approved without a full review, the merged commit, and an issue. | no |
+| `fix` | planned parts | Make the planned parts and nothing else, in one session. | yes |
 | `ci-fix` | red CI with new failures | Read the failing logs, find the cause, fix it; change a test only when the test is wrong. | yes |
 | `conflict` | a conflict git cannot merge cleanly | Resolve the merge with the default branch without changing the PR's own change. | yes |
 | `update` | a conflict, or a task that needs the current base | No model: the harness merges the default branch. | yes |
@@ -248,7 +248,7 @@ An item merges when all of these hold:
 1. The goal is merge, approved by a maintainer with write access (or by the automatic rule), and the approver still has write access.
 2. The head is accepted: reached from the approved head by AutoCraft's own pushes or by accepted author commits.
 3. No task is live, no question is open, the item is not parked.
-4. No blocking part is unfixed. Blocking means a regression or a broken build or test, a security problem, data loss, or a PR that does not do what it says. Everything else is filed as a follow-up issue at the merge and never holds it.
+4. No planned part is unfixed. Blocking means a regression or a broken build or test, a security problem, data loss, or a PR that does not do what it says. On an item approved for merge, the blocking parts are planned, and so are the parts the full review's recommendation names for fixing (`fix <n…>`, or every part for `fix-up`): AutoCraft fixes them before the merge, and once that fix passes its checks, green CI merges it with no further review. A fix of such non-blocking parts that fails twice at a head asks nobody: they are listed again and the merge goes on. Every listed part is filed as a follow-up issue at the merge and never holds it.
 5. CI at the head is green, or red with no new failures, and fresh.
 6. GitHub says it can be merged.
 
@@ -368,7 +368,7 @@ One function opens every question. An item has at most one open question, with o
 | `recommendation` | A goal `review` is done, or an issue review is done: "Fix 1 and 2, then merge?" |
 | `decision` | A task names a decision about scope, policy or architecture. |
 | `author-work` | A delta review judges new commits unrelated or malicious. |
-| `failed-twice` | A task failed twice at one head. |
+| `failed-twice` | A task failed twice at one head. A fix of only non-blocking parts that the review recommended asks nothing: the parts are listed again as follow-ups. |
 | `cannot` | Only a person can do it: a required human review, a protected file the fix needs, the approver lost access, the base is not the default branch, a PR the item waits on closed without a merge, or items a person started wait on a PR nobody started. |
 
 Every question has a cause that is re-checked. When the cause goes (the reviewer approved, the conflict vanished, a new head arrived) the question is withdrawn with a line in the item's history and the item goes on. A question about an item approved for merge never asks "merge?" again. No push and no merge happens while a question is open.

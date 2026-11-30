@@ -239,6 +239,8 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
           if (!named.includes(p.n)) continue;
           if (p.state === "fixed") { done.push(p.n); continue; }
           p.state = "planned";
+          // A person's fix is theirs: its failure asks them, even for a part the review's recommendation planned.
+          delete p.recommended;
           delete p.droppedBy;
           delete p.droppedAt;
           planned.push(p.n);

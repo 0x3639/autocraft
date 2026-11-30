@@ -10,6 +10,7 @@ import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { applyCommands } from "../src/commands/apply.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadRun, moveTask, runsOf, tasksOf, triesAt } from "../src/data/task/index.ts";
@@ -441,4 +442,34 @@ test("a run's end and a review move only what they prove", () => {
   const review = (state: string): ItemEvent => ({ item: key(1), at: at(1), key: `review:${state}`, kind: "review-submitted", reviewer: "zoe", state });
   assert.equal(applyIntent(refused, review("COMMENTED"), { facts: null }).row.mergeRefused?.reason, "review required");
   assert.equal(applyIntent(refused, review("APPROVED"), { facts: null }).row.mergeRefused, null);
+});
+
+test("an approved item's full review plans the findings its recommendation fixes, and a failed fix of those lists them again", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const task = (kind: Task["kind"], scope: Task["scope"], trigger: Task["trigger"]): Task => ({
+    id: 7, item: key(1), kind, scope, pushes: kind !== "review", instruction: null, trigger, requestedBy: null, headAtStart: "h1",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 7, runId: 1 };
+  const finding = (title: string, blocking: boolean) => ({ title, detail: "", blocking, file: "src/lib.rs", line: 3 });
+  const review: RunEnd = { end: "outcome", outcome: "replied", result: {
+    summary: "two small things and one regression",
+    findings: [finding("Breaks the empty list", true), finding("Doc comment on the wrong item", false), finding("Rework the parser", false)],
+    recommendation: { text: "Fix 1 and 2, then merge.", commands: [{ word: "fix", parts: [1, 2] }, { word: "merge", fullReview: false }] },
+  } };
+  const reviewed = (row: ItemRow) => applyIntent(row, ended, { facts: null, task: task("review", "full", {}), end: review }).row.parts.map((p) => p.state);
+  const approved = rowOf(1, { state: "working", goal: "merge", fullReview: true, started: by, approved: by, acceptedHead: "h1" });
+  assert.deepEqual(reviewed(approved), ["planned", "planned", "listed"], "the recommended fix is planned with the blocker; the rest is a follow-up");
+  assert.deepEqual(reviewed({ ...approved, goal: "review", approved: null }), ["listed", "listed", "listed"], "goal review asks the recommendation instead");
+
+  const parts = applyIntent(approved, ended, { facts: null, task: task("review", "full", {}), end: review }).row.parts;
+  const fns = { applyCommands, retryRule: () => ({ type: "failed-twice" as const, tries: 2, why: "it failed" }) };
+  const failed: RunEnd = { end: "outcome", outcome: "failed", why: "the gate refused" };
+  const fix = (scope: number[]) => applyIntent({ ...approved, parts }, ended, { facts: null, task: task("fix", null, { parts: scope }), end: failed, fns });
+  const alone = fix([2]);
+  assert.equal(alone.row.parts[1]?.state, "listed", "a failed fix of a recommended part lists it again");
+  assert.equal(alone.asks.length, 0, "and asks nobody: the merge goes on");
+  const mixed = fix([1, 2]);
+  assert.deepEqual(mixed.row.parts.map((p) => p.state), ["planned", "listed", "listed"]);
+  assert.equal(mixed.asks[0]?.kind, "failed-twice", "a blocker that failed twice still asks");
 });
