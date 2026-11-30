@@ -212,7 +212,7 @@ export async function guardLabels(db: Db, ref: Ref, by: By, run: string): Promis
 
 /**
  * The item core's grants for an effect its reducer queued (src/effects/writers.ts): the core is on (setting core_v2) and the
- * item has an item core row. Work a person started or approved passes in a repo that is off; the automatic rule's work needs
+ * item has an item core row. Work a person started, approved or commanded (a write made as a person) passes in a repo that is off; the automatic rule's work needs
  * the repo's switch and the global switch on, read now. Made as `as` (a close or a merge-related write made as the person),
  * else the app.
  */
@@ -221,7 +221,8 @@ export async function guardCoreEffect(db: Db, ref: Ref, as: string | null): Prom
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
   const row = ref.number === 0 ? null : await loadItemRow(db, ref);
   if (ref.number !== 0 && !row) return { refused: `${name}: not an item the item core holds` };
-  const person = [row?.started?.login, row?.approved?.login].some((l) => !!l && l !== AUTO_RULE);
+  // A write made as a person (`as`: the approver, or whoever gave the command, e.g. a close) is that person's work too.
+  const person = [row?.started?.login, row?.approved?.login, as].some((l) => !!l && l !== AUTO_RULE);
   if (!person) {
     const gate = await repoGate(db, ref.repo);
     if (!gate.pipelineOn) return { refused: `${name}: the pipeline is off` };
