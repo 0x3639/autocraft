@@ -2,14 +2,14 @@
 // their helpers may hold on the interactive lane together (claimCall with `interactiveLane`). Only calls on the interactive
 // lane (remote_calls.lane) use these slots, and they use no other slot. No row means the role's default.
 import type { Db } from "../db/index.ts";
-import { INTERACTIVE_SLOTS_MAX, loadUserSettings, saveUserSettings } from "../data/runners/index.ts";
+import { INTERACTIVE_SLOTS_MAX, laneOf, loadUserSettings, saveUserSettings } from "../data/runners/index.ts";
 
 export { INTERACTIVE_SLOTS_MAX };
 export const INTERACTIVE_SLOTS_KEY = "interactive_slots";
 /** The first helper version that runs the interactive lane; older ones are offered interactive calls in their ordinary claims. */
 export const INTERACTIVE_HELPER = "1.4.0";
 /** Whether a call runs on the interactive lane. */
-export const interactive = (r: { lane: string | null }): boolean => r.lane === "interactive";
+export const interactive = (r: { lane: string | null; prompt_id: string }): boolean => laneOf(r) === "interactive";
 
 /** The slots of a stored value (undefined: no row): the role's default, 1 for an operator and 0 for others. */
 export function interactiveSlotsOf(value: string | undefined, role: string): number {

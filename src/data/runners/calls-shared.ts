@@ -33,6 +33,22 @@ export const INTERACTIVE_PROMPTS: readonly string[] = ["discord.", "interactive.
  */
 export type CallLane = "interactive";
 export const laneOfPrompt = (promptId: string): CallLane | null => (INTERACTIVE_PROMPTS.some((p) => promptId.startsWith(p)) ? "interactive" : null);
+/**
+ * A call's lane as read: the lane column, or, for a call a release before the column queued, its prompt's (laneOfPrompt). Drop
+ * the prompt fallback here and in onInteractiveLane after the next deploy after 2026-12-07.
+ */
+export const laneOf = (r: { lane: string | null; prompt_id: string }): CallLane | null => (r.lane === "interactive" ? "interactive" : laneOfPrompt(r.prompt_id));
+/** laneOf in SQL, over the call's lane and prompt id columns; never NULL, so its negation holds for a call with no lane. */
+export function onInteractiveLane(eb: Eb, lane: string, promptId: string): Expression<SqlBool> {
+  const w = eb as any;
+  return w.or([w.and([w(lane, "is not", null), w(lane, "=", literal("interactive"))]), ...INTERACTIVE_PROMPTS.map((p) => w(promptId, "like", `${p}%`))]);
+}
+/**
+ * The prompt id of another person's question to an item's session, beside its lane: a release before the lane column reads the
+ * interactive lane from it, so a rollback still runs the question there. Use the task's own prompt id after the next deploy after
+ * 2026-12-07.
+ */
+export const ASK_PROMPT = "interactive.ask";
 /** Prompt ids of the item core's task turns, which run on the interactive lane only as another person's question. */
 export const TASK_PROMPT_LIKE = "task.%";
 /**

@@ -4,7 +4,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { indexedBy, inList, literal } from "../../db/kx.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { loadRunningCounts } from "../inference/index.ts";
-import { cachedQueue, keepParsed, parsedOf, queueSignature, storeQueue, type Parsed } from "./calls-shared.ts";
+import { cachedQueue, keepParsed, laneOf, parsedOf, queueSignature, storeQueue, type Parsed } from "./calls-shared.ts";
 import { loadItemAuthors } from "../mirror/authors.ts";
 import { judges } from "./calls-shared.ts";
 import type { QueuedCall, QueueSnapshot, Tier } from "./types.ts";
@@ -50,7 +50,7 @@ export async function loadQueueFor(db: Db, now: number, signature?: string): Pro
     return {
       id, promptId: r.prompt_id, promptVersion: r.prompt_version, tier: r.tier as Tier, step: r.step, parentId: r.parent_id, stickyLogin: r.sticky_login, seenAt: Number(r.seen_at),
       timeoutMs: Number(r.timeout_ms), refs: p.refs, repos: p.repos, authors: p.authors, releasedBy: r.released_by?.toLowerCase() ?? null, releasedAt: r.released_at, releaseWaitMs: r.release_wait_ms == null ? null : Number(r.release_wait_ms),
-      forLogin: r.for_login?.toLowerCase() ?? null, boundSlot: Number(r.bound_slot) === 1, lane: r.lane === "interactive" ? "interactive" : null, refusedToken: r.refused_token == null ? null : Number(r.refused_token), pickedBy: r.picked_by?.toLowerCase() ?? null, pickedAt: r.picked_at, pickUntil: r.pick_until,
+      forLogin: r.for_login?.toLowerCase() ?? null, boundSlot: Number(r.bound_slot) === 1, lane: laneOf(r), refusedToken: r.refused_token == null ? null : Number(r.refused_token), pickedBy: r.picked_by?.toLowerCase() ?? null, pickedAt: r.picked_at, pickUntil: r.pick_until,
       askedModel: r.asked_model, queuedMs: Number(r.queued_ms), queuedSince: r.queued_since, error: r.error, level: Number(r.level), jobId: r.job_id, since: Number(r.since),
       cls: Number(r.cls), repo: r.repo,
     };
