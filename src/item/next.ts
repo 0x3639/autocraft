@@ -118,6 +118,9 @@ function liveTask(f: Facts, task: Task, claimed: boolean): Next {
 
 // ---- a pull request (2.7) ------------------------------------------------------------------------------------------------
 
+/** The trigger of the automatic autorepin next() starts: a `do` that routes as a fix-up (design 7.1). */
+export const AUTOREPIN_TRIGGER: TaskTrigger = { preset: "autorepin", routeAs: "fix" };
+
 /** Design 2.7: the first check that applies decides. */
 export function nextPr(f: PrFacts): Next {
   const gh = f.github;
@@ -590,7 +593,7 @@ function linkNext(f: PrFacts): Next | null {
   if (repin) {
     const spec: TaskSpec = {
       item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: autoRepinText(repin.item),
-      trigger: { preset: "autorepin" }, requestedBy: null, headAtStart: f.github.head,
+      trigger: AUTOREPIN_TRIGGER, requestedBy: null, headAtStart: f.github.head,
     };
     return startSpec(f, spec, `${itemId(repin.item)} merged: repin to its merge commit`);
   }

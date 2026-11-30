@@ -169,6 +169,7 @@ export async function openDb(): Promise<Db> {
     await (await import("./landing-records.ts")).copyLandingRecords(db).catch((e: Error) => console.error(`landing records not copied: ${e.message}`));
     await (await import("./run-faults.ts")).moveRunFaults(db).catch((e: Error) => console.error(`run faults not moved: ${e.message}`));
     await (await import("./call-lanes.ts")).markCallLanes(db).catch((e: Error) => console.error(`call lanes not marked: ${e.message}`));
+    await (await import("./route-as.ts")).markAutorepinRoutes(db).catch((e: Error) => console.error(`autorepin routes not marked: ${e.message}`));
     return { db, close };
   });
   return (await proc).db;

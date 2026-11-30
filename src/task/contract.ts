@@ -66,6 +66,11 @@ export type TaskTrigger = {
   /** A preset of `do` (autorepin). */
   preset?: "autorepin";
   /**
+   * A task next() started that runs on the runners opted in to this kind's tasks (My tasks), as if it were one: the automatic
+   * autorepin, a `do`, runs as a fix-up (src/runner/core-route.ts). Without it a `do` runs only on its requester's runner.
+   */
+  routeAs?: Exclude<TaskKind, "do">;
+  /**
    * `conflict` of a PR whose landing is on AutoCraft's side (PrFacts.landing): its push target is AutoCraft's own branch
    * (`pushTarget`), and a merge batch merges the PR's head with the resolved tree. Nothing is pushed to the PR's branch.
    */
