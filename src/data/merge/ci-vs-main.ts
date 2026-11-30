@@ -16,8 +16,12 @@ export type CheckFailures = {
   /** The run of its name a comparison reads (the `pull_request` one, else the newest) passed, though another run of the name failed. */
   passed?: true;
 };
-/** A check's workflow run: its attempt and when GitHub made it, which fixes the default-branch head its merge commit holds. */
-export type CheckRun = { attempt: number; createdAt: string };
+/**
+ * A check's workflow run: its attempt and when GitHub made it, which bound the default-branch head its merge commit holds; `base`,
+ * the base commit GitHub names for the PR on the run (its `pull_requests[].base.sha`), which is that head. Reads stored before
+ * it was recorded have none.
+ */
+export type CheckRun = { attempt: number; createdAt: string; base?: string };
 /** The failures of a red default-branch head, per failed check (`keys`); unread while a log could not be read, gone when GitHub no longer serves one. */
 export type MainFailures = { repo: string; headSha: string; state: "read" | "unread" | "gone"; keys: Record<string, CheckFailures>; reason: string | null; readAt: string };
 

@@ -38,8 +38,12 @@ export const BEHIND_REBUILDS = 3;
  * direct merges and branch updates no longer wait for it. Only that note starts an active batch's summary with BEHIND_REBUILT.
  */
 export const batchOutrun = (summary: string | null | undefined): boolean => !!summary?.startsWith(BEHIND_REBUILT);
-/** CI lets a head merge only once it passed, also where a person approved the merge and in a repo that has no CI. */
-export const ciAllows = (ci: string | null | undefined): boolean => ci === "success";
+/**
+ * CI lets a head merge only once it passed, also where a person approved the merge. A failing check excused as no new failures
+ * reads as passed (src/merge/ci-state.ts ciAt). Only in a repo with no CI (`noCi`, src/merge/no-ci.ts) does a head with no check
+ * merge: next() reads AutoCraft's build and test as its check there (design Q5), or the repo's checks are all optional.
+ */
+export const ciAllows = (ci: string | null | undefined, o: { noCi?: boolean } = {}): boolean => ci === "success" || (ci === "none" && o.noCi === true);
 
 /**
  * How long a branch AutoCraft updated from the default branch may go with no CI reported at its new head before the repo's update line

@@ -358,7 +358,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           row.mergeStarted = null;
           row.mergeRefused = {
             head: m.head, at: event.at, reason: m.reason, canClear: m.canClear, missingToken: !!m.missingToken,
-            ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.stale ? { stale: true } : {}),
+            ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.stale ? { stale: true } : {}), ...(m.main !== undefined ? { main: m.main } : {}),
           };
           break;
         case "left-batch": case "failed-alone":

@@ -9,7 +9,8 @@ import { BEHIND_REFUSAL, ciAllows, STALE_CI_REFUSAL, UP_TO_DATE_REFUSAL } from "
 import { DRAFT_REFUSAL } from "./safe-merge.ts";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ciAt, type CiState } from "./ci-state.ts";
+import { ciAt, mainMark, type CiState } from "./ci-state.ts";
+import { repoHasNoCi } from "./no-ci.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
 import { guardRepo, liveOf } from "../github/guard.ts";
 import { claimForWork } from "../github/claim.ts";
@@ -29,7 +30,7 @@ import { addAudit } from "../data/control/index.ts";
 import { listMerges, loadRunApprovals, recordAttempts } from "../data/merge/index.ts";
 import { freeMergeRoom, holdMergeRoom } from "./day-limit.ts";
 import { SOON_RETRY_MIN, TRANSIENT_BACKOFF_MIN, UNCLEAR_BACKOFF_MIN } from "./retry.ts";
-import { loadChecks } from "../data/mirror/index.ts";
+import { loadChecks, loadLatestMainHeads } from "../data/mirror/index.ts";
 import type { AttemptInput } from "../data/merge/types.ts";
 import type { FailingTest } from "../item/contract.ts";
 import type { Db } from "../db/index.ts";
@@ -207,7 +208,7 @@ export const methodOf = (info: PrInfo): "squash" | "merge" => (info.authors > 1 
  */
 export async function ciNow(db: Db, repo: string, ch: PrChecks, base?: string, targets?: readonly FailingTest[] | null): Promise<{ ci: CiState; unread: boolean }> {
   const [allowed, runs] = await db.together(() => Promise.all([allowedFailures(db, repo, { number: ch.number, head: ch.head_oid, base, targets }, ch.checks), loadRunApprovals(db, [{ repo, number: ch.number }])]));
-  const ci = ciAt(ch, ch.head_oid, { optional: [...allowed.optional, ...allowed.excused], approvedRuns: runs.get(`${repo}#${ch.number}@${ch.head_oid}`)?.approved.length ?? 0 });
+  const ci = ciAt(ch, ch.head_oid, { optional: allowed.optional, excused: allowed.excused, approvedRuns: runs.get(`${repo}#${ch.number}@${ch.head_oid}`)?.approved.length ?? 0 });
   return { ci, unread: ci === "failure" && allowed.unread };
 }
 
@@ -250,12 +251,14 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
   /**
    * How a refusal ends. `canClear`: the reason can go away by itself, on the event that changes it; otherwise only a person can satisfy
    * it. `retryMin`: no event on the item would clear it, so the merge is tried again after that many minutes. `stale`: the PR's CI does
-   * not hold on the default branch as it is, so it goes to the next batch at once.
+   * not hold on the default branch as it is, so it goes to the next batch at once. `main`: a CI refusal, judged against the default
+   * branch as mainMark() reads it; it holds while that reads the same (src/item/facts.ts) and the item waits for the branch's CI event.
    */
-  type Ends = { canClear?: boolean; missingToken?: boolean; retryMin?: number; stale?: boolean };
+  type Ends = { canClear?: boolean; missingToken?: boolean; retryMin?: number; stale?: boolean; main?: string };
   const eventOf = (e: MergePick, reason: string, o: Ends): MergeEvent => ({
     kind: "refused", item: key(e), head: e.head, reason, canClear: o.canClear ?? true, ...(o.missingToken ? { missingToken: true } : {}),
     ...(o.retryMin !== undefined ? { retryAt: new Date(d.now().getTime() + o.retryMin * 60_000).toISOString() } : {}), ...(o.stale ? { stale: true as const } : {}),
+    ...(o.main !== undefined ? { main: o.main } : {}),
   });
   const refuse = async (e: MergePick, method: string | null, reason: string, o: Ends = {}) => {
     // A refusal for `action_required` also marks the head for a read of its workflow runs.
@@ -330,8 +333,12 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     const own = await source.atMerge?.(e);
     if (own) { await refuse(e, null, own); continue; }
     if (unread) { await notNow(e, "a failing check's log is not read yet", { retryMin: SOON_RETRY_MIN }); continue; }
-    if (!ciAllows(ci) || ch.mergeable !== "MERGEABLE") {
-      await refuse(e, null, `not ready at merge time: CI ${ci}, mergeable ${(ch.mergeable ?? "unknown").toLowerCase()}`);
+    const ciOk = ciAllows(ci, { noCi: ci === "none" && (await repoHasNoCi(db, repo)) });
+    if (!ciOk || ch.mergeable !== "MERGEABLE") {
+      // The PR's checks were just stored, so their next change sends an event that clears the refusal. Whether failing checks are
+      // excused also turns on the default branch: a CI refusal holds only while its head and state are the ones read here.
+      const main = ciOk ? undefined : mainMark((await loadLatestMainHeads(db, [repo])).get(repo));
+      await refuse(e, null, `not ready at merge time: CI ${ci}, mergeable ${(ch.mergeable ?? "unknown").toLowerCase()}`, main === undefined ? {} : { main });
       continue;
     }
     const info = await prInfo(d.querier, repo, e.number);

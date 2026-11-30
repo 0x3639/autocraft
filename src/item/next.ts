@@ -251,8 +251,12 @@ export function nextPr(f: PrFacts): Next {
     return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
   }
   // 20. A refusal with a time (GitHub or the network failed, or the reason says nothing yet) is tried again then; any other
-  // waits for the event that clears it.
+  // waits for the event that clears it. A CI refusal ends on the PR's next checks or on the default branch's CI event.
   if (refused && !refused.missingToken) {
+    if (refused.main !== undefined && refused.retryAt === undefined) {
+      const ref = refs.main(f.item.repo);
+      return wait({ kind: "ci", ref, since: since(f, "ci", ref), detail: { head, running: ci.running, total: ci.total, refused: refused.reason } }, [], `The merge found CI not ready: ${refused.reason}`);
+    }
     if (refused.retryAt === undefined) return githubWait(f, { what: "refused", subject: "merge", reason: refused.reason }, `GitHub refused the merge: ${refused.reason}`);
     if (f.now < refused.retryAt) {
       const ref = refs.item(f.item);

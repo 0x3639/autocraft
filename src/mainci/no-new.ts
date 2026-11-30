@@ -126,6 +126,16 @@ async function setAt(db: Db, repo: string, sha: string, now: number): Promise<Se
 /** Reads a PR head's failed checks (src/task/ci-logs.ts readFailure with the comparison's cap). */
 export type HeadRead = (db: Db, repo: string, head: string) => Promise<Reading>;
 
+type RunJson = { event?: string; run_attempt?: number; created_at?: string; pull_requests?: { head?: { sha?: string }; base?: { sha?: string } }[] };
+const SHA = /^[0-9a-f]{40}$/;
+
+/** The base commit a run names for the PRs at `head`, when they all name the same one (a fork's run often names none). */
+function baseOfRun(run: RunJson, head: string): { base?: string } {
+  const bases = new Set((run.pull_requests ?? []).filter((p) => p.head?.sha === head).map((p) => p.base?.sha ?? ""));
+  const [base] = bases;
+  return bases.size === 1 && base !== undefined && SHA.test(base) ? { base } : {};
+}
+
 /**
  * The workflow run of each failed check, which fixes the default-branch head its CI tested: a `pull_request` run tests the PR
  * merged with the default branch as it was when GitHub made the run, and a rerun keeps that merge commit. Any other event tests
@@ -137,8 +147,8 @@ async function withRuns(gh: Gh, repo: string, r: Reading): Promise<Reading> {
   for (const c of r.failure.checks) {
     if (c.runId === null) continue;
     if (!runs.has(c.runId)) {
-      const run = JSON.parse(await gh(["api", `repos/${slugOf(repo)}/actions/runs/${c.runId}`])) as { event?: string; run_attempt?: number; created_at?: string };
-      runs.set(c.runId, run.event === "pull_request" && typeof run.created_at === "string" ? { attempt: typeof run.run_attempt === "number" ? run.run_attempt : 1, createdAt: run.created_at } : null);
+      const run = JSON.parse(await gh(["api", `repos/${slugOf(repo)}/actions/runs/${c.runId}`])) as RunJson;
+      runs.set(c.runId, run.event === "pull_request" && typeof run.created_at === "string" ? { attempt: typeof run.run_attempt === "number" ? run.run_attempt : 1, createdAt: run.created_at, ...baseOfRun(run, r.failure.head) } : null);
     }
     c.run = runs.get(c.runId)!;
   }
@@ -244,11 +254,13 @@ export async function knownHeadRead(db: Db, repo: string, head: string): Promise
 }
 
 /**
- * The default-branch heads a `pull_request` run made at `createdAt` may have merged the PR with: the newest head AutoCraft saw by
- * then, and any later-seen head whose commit time is not after it (pushed before the run, seen after). None when no head was seen by then.
+ * The default-branch heads a `pull_request` run may have merged the PR with: the base the run names, when AutoCraft saw that head;
+ * else the newest head AutoCraft saw by the run's creation, and any later-seen head whose commit time is not after it (pushed before
+ * the run, seen after). None when no head was seen by then.
  */
-function basesOfRun(heads: readonly { head_sha: string; first_seen_at: string; committed_at: string | null }[], createdAt: string): string[] {
-  const t = Date.parse(createdAt);
+function basesOfRun(heads: readonly { head_sha: string; first_seen_at: string; committed_at: string | null }[], run: CheckRun): string[] {
+  if (run.base !== undefined && heads.some((h) => h.head_sha === run.base)) return [run.base];
+  const t = Date.parse(run.createdAt);
   let seen: { head_sha: string; first_seen_at: string } | null = null;
   for (const h of heads) if (Date.parse(h.first_seen_at) <= t && (!seen || h.first_seen_at > seen.first_seen_at)) seen = h;
   if (!seen) return [];
@@ -313,7 +325,7 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   let unread = false, outside = false;
   for (const { f, run, name } of failing) {
     if (name) {
-      const shas = [...new Set([...(run ? basesOfRun(heads, run.createdAt) : []), at.base, current?.head_sha].filter((s): s is string => !!s))];
+      const shas = [...new Set([...(run ? basesOfRun(heads, run) : []), at.base, current?.head_sha].filter((s): s is string => !!s))];
       let any = false;
       for (const sha of shas) if ((await namesOf(sha)).has(name)) any = true;
       if (!any) outside = true;
@@ -326,7 +338,7 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
     };
     if (run) {
       // In the set of every head the run's merge commit may hold.
-      const bases = basesOfRun(heads, run.createdAt);
+      const bases = basesOfRun(heads, run);
       if (!bases.length) { outside = true; continue; }
       let all = true;
       for (const sha of bases) if (!has(await setOf(sha))) all = false;

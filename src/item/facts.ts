@@ -29,6 +29,7 @@ import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
+import { mainMark } from "../merge/ci-state.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
@@ -1225,7 +1226,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const perm = as === null ? undefined : perms.get(permKey(as, k.repo));
     const inFlight = row.mergeStarted && row.mergeStarted.head === head && (await mergeCallLive(db, row.mergeStarted)) ? { head, since: row.mergeStarted.at } : null;
     // A missing-token refusal stops counting once the approver has a token again (they signed in since).
-    const r = row.mergeRefused && row.mergeRefused.head === head && !(row.mergeRefused.missingToken && tokenOk) ? row.mergeRefused : null;
+    // A CI refusal stops counting once the default branch's head or state moved from the one it was judged against.
+    const r = row.mergeRefused && row.mergeRefused.head === head && !(row.mergeRefused.missingToken && tokenOk)
+      && (row.mergeRefused.main === undefined || row.mergeRefused.main === mainMark(latestMain.get(k.repo))) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
@@ -1236,7 +1239,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       behind: car?.pr_number != null ? { repo: k.repo, number: car.pr_number } : null,
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
-      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}) } : null,
+      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}), ...(r.main !== undefined ? { main: r.main } : {}) } : null,
       mergeableStuck: stuck.has(key),
       // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
