@@ -165,69 +165,23 @@ export function nextPr(f: PrFacts): Next {
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
   // 13. A failed clean merge at this head means git cannot merge cleanly. A fork's branch whose merge brings in workflow
-  // changes cannot take it from AutoCraft at all: its author updates the branch.
-  if (f.merge.mergeable === "conflicting") {
-    if (f.tries.update?.forkWorkflows || f.tries.conflict?.forkWorkflows) return forkConflictRoute(f);
+  // changes cannot take it from AutoCraft at all: the conflict is resolved on AutoCraft's side, and a merge batch merges the
+  // head with the resolved tree (`forkResolved`); only when that fails is the author asked.
+  const resolved = forkResolved(f);
+  if (f.merge.mergeable === "conflicting" && !resolved) {
+    if (f.tries.update?.forkWorkflows || f.tries.conflict?.forkWorkflows || f.tries.conflict?.resolution) return forkConflict(f);
     if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
   const ci = f.ci;
-  // 14
-  if (ci.forkRunsAwaiting) {
-    if (ci.forkApprovalRefused) return githubWait(f, { what: "refused", subject: "fork-runs", reason: ci.forkApprovalRefused.reason }, "GitHub refused the fork-run approval at this head");
-    if (ci.touchesWorkflows) return githubWait(f, { what: "refused", subject: "fork-runs", reason: "Commits change workflow files: a person approves the fork runs on GitHub" }, "Fork runs wait; commits touch .github/");
-    const approve: Effect = { item: f.item, as: runsAs(f.row), key: `approve-runs:${itemId(f.item)}:${head}`, kind: "approve-runs", head };
-    return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
-  }
-  // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
-  if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
-  if (ci.build?.state === "none") return requestBuild(f, ci.build);
-  if (ci.state === "pending" || ci.state === "unreported") {
-    if (ci.total === 0 && !ci.build) return unreported(f);
-    return wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`);
-  }
-  // GitHub marks CI red when one job fails, while others still run: it serves no log of a run in progress and refuses to rerun it,
-  // so the comparison, a rerun and a CI fix wait until every check at the head ended (the checks' results end the wait).
-  if (ci.state === "red" && ci.running > 0) return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} failed in ${ci.failingChecks.join(", ") || "a check"}; ${ci.running} of ${ci.total} checks still run`);
   // A fork's branch whose merge brings in workflow changes cannot take the default branch (its update pushed nothing, or its
   // ci-fix of its own CI could only work on its head): its own CI tested a stale default branch, so a merge batch tests the PR
-  // on the current one instead (19). Its own red CI starts no CI fix; a failure in the batch does (18a).
-  const forkStale = f.tries.update?.forkWorkflows === true || f.tries["ci-fix"]?.forkWorkflows === true;
-  if (ci.state === "red") {
-    // 16. A red-main PR's targets count as red: it exists to fix them.
-    const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
-    const batchDecides = forkStale && !ci.onDefault && !targetsFail;
-    if (!(ci.noNewFailures === true && !targetsFail) && !batchDecides) {
-      // 17
-      // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one.
-      if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {
-        const reruns = ci.rerunsAtHead + 1;
-        const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
-        return wait(ciWait(f, reruns), [rerun], "CI failed transiently: rerun the failed jobs");
-      }
-      // Failed tests nothing in the log ties to the PR's changes look flaky: the failed jobs are rerun once before a CI fix.
-      if (ci.flakyTests?.length && ci.rerunsAtHead === 0 && ci.failingRunIds.length > 0) {
-        const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:1`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
-        const shown = ci.flakyTests.slice(0, 3).join(", ") + (ci.flakyTests.length > 3 ? ", …" : "");
-        return wait(ciWait(f, 1), [rerun], `The failing tests (${shown}) are outside the PR's changes: rerun the failed jobs once`);
-      }
-      // Whether the failures are new is unknown while a log is unread (design 4.3).
-      if (ci.noNewFailures === "unknown" && !targetsFail) return githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet");
-      // The failures came in with the default branch, which is green again: merging it clears them (once per head; an
-      // update that finds the branch already holding it leaves them to ci-fix).
-      if (ci.fromDefault && workTries(f.tries.update) === 0) {
-        return start(f, "update", null, {}, `CI is red with failures of the default branch at ${short(ci.fromDefault)}, which is green again`);
-      }
-      // The failures are the default branch's, which is still red: no CI fix of this PR clears them (its red-main PR does).
-      if (ci.onDefault) return wait(mainWait(f, ci.onDefault), [], `CI is red with failures of the default branch, red at ${short(ci.onDefault.sha)}`);
-      // 18
-      return start(f, "ci-fix", null, {
-        failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id),
-        ...(ci.fromDefault ? { fromDefault: ci.fromDefault } : {}), ...(f.redMain ? { redMain: true as const } : {}),
-        ...(ci.build?.state === "failed" && ci.build.taskId !== null ? { buildTask: ci.build.taskId } : {}),
-      }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
-    }
-  }
+  // on the current one instead (19). Its own red CI starts no CI fix; a failure in the batch does (18a). A PR whose conflict was
+  // resolved on AutoCraft's side has no CI of its own that says anything (GitHub runs none on a conflicting PR): only the
+  // batch's does.
+  const forkStale = resolved || f.tries.update?.forkWorkflows === true || f.tries["ci-fix"]?.forkWorkflows === true;
+  const own = resolved ? null : ownCi(f, forkStale);
+  if (own) return own;
   // 18a. The PR's own CI passes, but it failed alone in a batch on the default branch at this head: the batch's failures are
   // its to fix. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's yes on its failed-twice
   // question, sets the batch aside (reduce.ts); and after a ci-fix, the default branch moving past the batch's base (facts).
@@ -269,7 +223,8 @@ export function nextPr(f: PrFacts): Next {
   const staleNow = !!refused?.stale;
   if (ci.fresh === "unknown" && !batch && !staleNow && !forkStale) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
   if (ci.fresh === false || batch || staleNow || forkStale) {
-    const why = batch ? `In batch ${batch.id}` : staleNow ? `The merge was refused (${refused!.reason}): the next batch`
+    const why = batch ? `In batch ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next batch merges the head with it"
+      : staleNow ? `The merge was refused (${refused!.reason}): the next batch`
       : forkStale ? "The fork's branch cannot take the default branch (it brings in workflow changes): the next batch" : "CI is green and stale: the next batch";
     return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
   }
@@ -302,6 +257,65 @@ export function nextPr(f: PrFacts): Next {
   }
   // 23
   return { type: "merge", mode: "direct", head, hold: mergeHold(f, "direct"), why: "CI is green and fresh" };
+}
+
+/** Checks 14–18: the PR's own CI at its head. `forkStale`: a merge batch tests the PR instead (19), so its own red CI gets no fix. */
+function ownCi(f: PrFacts, forkStale: boolean): Next | null {
+  const ci = f.ci;
+  const head = f.github.head;
+  // 14
+  if (ci.forkRunsAwaiting) {
+    if (ci.forkApprovalRefused) return githubWait(f, { what: "refused", subject: "fork-runs", reason: ci.forkApprovalRefused.reason }, "GitHub refused the fork-run approval at this head");
+    if (ci.touchesWorkflows) return githubWait(f, { what: "refused", subject: "fork-runs", reason: "Commits change workflow files: a person approves the fork runs on GitHub" }, "Fork runs wait; commits touch .github/");
+    const approve: Effect = { item: f.item, as: runsAs(f.row), key: `approve-runs:${itemId(f.item)}:${head}`, kind: "approve-runs", head };
+    return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
+  }
+  // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
+  if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
+  if (ci.build?.state === "none") return requestBuild(f, ci.build);
+  if (ci.state === "pending" || ci.state === "unreported") {
+    if (ci.total === 0 && !ci.build) return unreported(f);
+    return wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`);
+  }
+  // GitHub marks CI red when one job fails, while others still run: it serves no log of a run in progress and refuses to rerun it,
+  // so the comparison, a rerun and a CI fix wait until every check at the head ended (the checks' results end the wait).
+  if (ci.state === "red" && ci.running > 0) return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} failed in ${ci.failingChecks.join(", ") || "a check"}; ${ci.running} of ${ci.total} checks still run`);
+  if (ci.state === "red") {
+    // 16. A red-main PR's targets count as red: it exists to fix them.
+    const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
+    const batchDecides = forkStale && !ci.onDefault && !targetsFail;
+    if (!(ci.noNewFailures === true && !targetsFail) && !batchDecides) {
+      // 17
+      // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one.
+      if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {
+        const reruns = ci.rerunsAtHead + 1;
+        const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
+        return wait(ciWait(f, reruns), [rerun], "CI failed transiently: rerun the failed jobs");
+      }
+      // Failed tests nothing in the log ties to the PR's changes look flaky: the failed jobs are rerun once before a CI fix.
+      if (ci.flakyTests?.length && ci.rerunsAtHead === 0 && ci.failingRunIds.length > 0) {
+        const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:1`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
+        const shown = ci.flakyTests.slice(0, 3).join(", ") + (ci.flakyTests.length > 3 ? ", …" : "");
+        return wait(ciWait(f, 1), [rerun], `The failing tests (${shown}) are outside the PR's changes: rerun the failed jobs once`);
+      }
+      // Whether the failures are new is unknown while a log is unread (design 4.3).
+      if (ci.noNewFailures === "unknown" && !targetsFail) return githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet");
+      // The failures came in with the default branch, which is green again: merging it clears them (once per head; an
+      // update that finds the branch already holding it leaves them to ci-fix).
+      if (ci.fromDefault && workTries(f.tries.update) === 0) {
+        return start(f, "update", null, {}, `CI is red with failures of the default branch at ${short(ci.fromDefault)}, which is green again`);
+      }
+      // The failures are the default branch's, which is still red: no CI fix of this PR clears them (its red-main PR does).
+      if (ci.onDefault) return wait(mainWait(f, ci.onDefault), [], `CI is red with failures of the default branch, red at ${short(ci.onDefault.sha)}`);
+      // 18
+      return start(f, "ci-fix", null, {
+        failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id),
+        ...(ci.fromDefault ? { fromDefault: ci.fromDefault } : {}), ...(f.redMain ? { redMain: true as const } : {}),
+        ...(ci.build?.state === "failed" && ci.build.taskId !== null ? { buildTask: ci.build.taskId } : {}),
+      }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
+    }
+  }
+  return null;
 }
 
 // ---- an issue (2.8) ------------------------------------------------------------------------------------------------------
@@ -552,20 +566,48 @@ function authorRoute(f: PrFacts): Next | null {
 }
 
 /**
- * A fork's branch that conflicts with the default branch, whose merge brings in CI workflow changes (an update or conflict task
- * found it at this head): GitHub lets no app push those to a fork, so AutoCraft asks the author to update the branch and waits
- * for their push, at which the work goes on. A bot author, or an author who replied without pushing, makes it a question for
- * the maintainers, who can resolve the conflict on GitHub.
+ * The conflict resolution a merge batch takes for this head, or false: the newest conflict task at the head that left the merge
+ * of the default branch to a batch (resolved on AutoCraft's side, or clean then), unless a batch found it no longer merging with
+ * the default branch since (`MergeFacts.refused.conflict`).
+ */
+function forkResolved(f: PrFacts): boolean {
+  const r = f.tries.conflict?.resolution;
+  if (!r) return false;
+  const refused = f.merge.refused;
+  return !(refused?.conflict && refused.at >= r.at);
+}
+
+/**
+ * Check 13 for a fork's branch that conflicts with the default branch and cannot take its merge from AutoCraft (the merge brings
+ * in CI workflow changes, which GitHub lets no app push to a fork): a conflict task resolves it on AutoCraft's side, and a merge
+ * batch merges the head with the resolved tree (19), which lands the PR's own commits unchanged. Two failed tries at the head
+ * ask the author (`forkConflictRoute`).
+ */
+function forkConflict(f: PrFacts): Next {
+  if (workTries(f.tries.conflict) >= WORK_TRIES_MAX) return forkConflictRoute(f);
+  const stale = f.tries.conflict?.resolution && f.merge.refused?.conflict;
+  const why = stale ? `The conflict's resolution no longer merges with the default branch at ${short(f.merge.refused!.conflict!)}: it is resolved again`
+    : "The fork's branch conflicts with the default branch and cannot take its workflow changes: the conflict is resolved for a merge batch";
+  return start(f, "conflict", null, { batchResolve: true }, why);
+}
+
+/**
+ * A fork's branch that conflicts with the default branch, whose merge brings in CI workflow changes, and whose conflict AutoCraft
+ * failed to resolve twice at this head: AutoCraft asks the author to update the branch and waits for their push, at which the
+ * work goes on. A bot author, or an author who replied without pushing since this ask, makes it a question for the maintainers,
+ * who can resolve the conflict on GitHub.
  */
 function forkConflictRoute(f: PrFacts): Next {
   const branch = f.github.defaultBranch;
-  const text = `This pull request comes from a fork, and its branch conflicts with ${branch}, which has changed CI workflow files (.github/workflows) since. GitHub lets no app push workflow changes to a fork, so AutoCraft cannot merge ${branch} into this branch.`;
+  const text = `This pull request comes from a fork, and its branch conflicts with ${branch}, which has changed CI workflow files (.github/workflows) since. GitHub lets no app push workflow changes to a fork, and AutoCraft could not resolve the conflict on its own side.`;
   const author = f.github.author;
   if (author && !isBotLogin(author)) {
     const ref = refs.login(author);
-    const at = since(f, "author", ref);
+    const asked = `Please merge ${branch} into your branch (or rebase it on ${branch}), resolve the conflicts and push.`;
+    // Only this ask's own wait counts: an earlier author wait (a review's ask) says nothing of whether they saw this one.
+    const w = f.row.wait;
+    const at = w && w.kind === "author" && w.ref === ref && w.detail.asked === asked ? w.since : f.now;
     if (!(f.github.authorActiveAt && f.github.authorActiveAt > at)) {
-      const asked = `Please merge ${branch} into your branch (or rebase it on ${branch}), resolve the conflicts and push.`;
       const effect: Effect = {
         item: f.item, as: null, key: `ask-author:${itemId(f.item)}:fork-conflict:${f.github.head}`, kind: "ask-author", author,
         body: `${text}\n\n${asked} AutoCraft goes on after your next push.`,

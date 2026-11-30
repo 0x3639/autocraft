@@ -127,8 +127,13 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
  */
 export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
   // A nothing-to-do that marked parts fixed (a fix that found them made) moved the item on, and so did a ci-fix of a fork's own
-  // CI that found nothing on a branch that cannot take the default branch: the PR goes to a merge batch (next() 16).
-  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !(task.kind === "ci-fix" && result?.forkWorkflows?.length);
+  // CI that found nothing on a branch that cannot take the default branch: the PR goes to a merge batch (next() 16). So did a
+  // conflict task that left the merge to a batch: it resolved the conflict on AutoCraft's side, or found it cannot reach the
+  // branch, and next() starts that resolution (next() 13).
+  if (outcome === "nothing-to-do") {
+    if (task.kind === "conflict" && (result?.resolution || result?.forkWorkflows?.length)) return false;
+    return !result?.fixedParts?.length && !(task.kind === "ci-fix" && result?.forkWorkflows?.length);
+  }
   if (outcome !== "replied") return false;
   if (task.pushes) return true;
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
@@ -160,7 +165,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     ]));
   };
   const tasks = scoped(q.k.selectFrom("tasks as t")
-    .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.tries", "t.head_at_start", "t.created_at"])
+    .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
@@ -187,6 +192,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], result);
     if (stalled) { e.work += 1; stalledTasks.add(Number(t.id)); }
     if (t.state === "done" && result?.forkWorkflows?.length) e.forkWorkflows = true;
+    if (t.state === "done" && result?.resolution) e.resolution = { commit: result.resolution.commit, at: (t.ended_at as string | null) ?? (t.created_at as string) };
     if (t.state === "done") e.nothingToDo = stalled && t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
   }
@@ -223,6 +229,21 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   }
   for (const [key, n] of releasable) if (lastTry.get(key)?.own) out[key]!.work -= n;
   return out;
+}
+
+/**
+ * The newest conflict resolution AutoCraft made on its own side for a PR at `head` (`TaskResult.resolution`), for the merge
+ * batch to take: the resolved merge commit, or null when the default branch merged cleanly then. Null when there is none.
+ */
+export async function resolutionAt(db: Db, item: ItemKey, head: string): Promise<{ commit: string | null } | null> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(["result"]).where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("kind", "=", "conflict").where("state", "=", "done").where("outcome", "=", "nothing-to-do").where("head_at_start", "=", head).orderBy("id", "desc"));
+  for (const r of rows) {
+    const res = parse<TaskResult | null>(r.result as string | null, null)?.resolution;
+    if (res) return { commit: res.commit };
+  }
+  return null;
 }
 
 // ---- task_runs

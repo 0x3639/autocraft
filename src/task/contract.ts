@@ -64,6 +64,12 @@ export type TaskTrigger = {
   redMain?: true;
   /** A preset of `do` (autorepin). */
   preset?: "autorepin";
+  /**
+   * `conflict` of a PR whose branch cannot take the default branch from AutoCraft (a fork the merge would give CI workflow
+   * changes): the resolved merge stays on AutoCraft's side, and a merge batch merges the PR's head with the resolved tree.
+   * Nothing is pushed to the PR's branch. Its failed-twice end asks the author instead of the maintainers (next() 13).
+   */
+  batchResolve?: true;
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
 };
@@ -137,11 +143,17 @@ export type TaskResult = {
   notThePrs?: boolean;
   /**
    * `update`, `conflict` (nothing-to-do): the PR's branch is on a fork, and merging the default branch into it brings in these CI
-   * workflow files, which GitHub lets no app push to a fork. Nothing was pushed: the PR merges through a batch, or its author
-   * updates the branch. `ci-fix` of the PR's own CI (no failed batch): the same merge kept the session's change to the head, so
+   * workflow files, which GitHub lets no app push to a fork. Nothing was pushed: the PR merges through a batch, and a conflict
+   * is resolved for that batch on AutoCraft's side (`resolution`). `ci-fix` of the PR's own CI (no failed batch): the same merge kept the session's change to the head, so
    * the PR's own CI tested a default branch the branch cannot take; the PR merges through a batch, whose failure is its to fix.
    */
   forkWorkflows?: string[];
+  /**
+   * `conflict` with `batchResolve` (nothing-to-do): the merge of the default branch at `base` that a merge batch takes for the
+   * PR's head. `commit`: the resolved merge commit (parents head and `base`), kept in AutoCraft's clone; null when the default
+   * branch merged cleanly, so the batch merges the head as it is.
+   */
+  resolution?: { commit: string | null; base: string };
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
   /** Outcome `failed` on a decision that could not be read: the question as the model reported it, so the history shows what it asked. */

@@ -143,6 +143,8 @@ export type BatchParams = {
 export type BatchSummary = {
   runId: string; repo: string; started: string[]; published: string[]; merged: number[]; failed: number[]; split: string[]; superseded: string[]; waiting: string[];
   alone: { number: number; batch: number; failing: FailingTest[] }[]; landing: number[];
+  /** PRs whose conflict resolution (`MergeSource.resolution`) no longer merges with the default branch at `main`: they need a new one. */
+  unresolved: { number: number; head: string; main: string }[];
 };
 
 /**
@@ -315,7 +317,7 @@ export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (l
 
 /** An empty summary of a run that did nothing. */
 export const noBatchRun = (repo: string, runId: string): BatchSummary =>
-  ({ runId, repo, started: [], published: [], merged: [], failed: [], split: [], superseded: [], waiting: [], alone: [], landing: [] });
+  ({ runId, repo, started: [], published: [], merged: [], failed: [], split: [], superseded: [], waiting: [], alone: [], landing: [], unresolved: [] });
 
 /**
  * One pass of the repo's merge train: advances every active car (publish, CI, land, split, trace, rebuild) and starts new cars of the PRs
@@ -456,14 +458,31 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       const approvers = await approversGone([{ number: c.number, as: g.as }]);
       if (approvers.gone.length) { log(`  ${refOf(c.number)}: left out: ${approvers.gone[0]!.why}`); continue; }
       if (approvers.unsure) { log(`  ${refOf(c.number)}: left out: GitHub could not confirm the write permission of who approved it`); continue; }
-      const tree = await git.mergeTree(cur, sha);
-      let next: string;
-      if (tree) next = await git.mergeCommit(tree, [cur, sha], `Merge pull request #${c.number}`, { name: author.name, email: author.email });
-      else {
+      let tree = await git.mergeTree(cur, sha);
+      // A PR whose branch cannot take the default branch has its conflict resolved on AutoCraft's side: merged with that
+      // resolution, the batch's merge commit gets the resolved tree and keeps the PR's head as its parent.
+      const resolved = tree ? null : await source.resolution?.(c.number, c.head) ?? null;
+      if (resolved) {
+        const via = resolved.commit ?? sha;
+        // A commit the cache lost (AutoCraft's clone was replaced) is made again.
+        const kept = resolved.commit === null || await git.hasCommit(resolved.commit);
+        tree = kept ? await git.mergeTree(cur, via) : null;
+        if (!tree) {
+          // Only a conflict with the default branch itself needs a new resolution; one with the members before it waits for the next car.
+          const main = place.below ? await git.fetchMain(ownerOf(repo), repo, branch) : base;
+          if (!kept || !await git.mergeTree(main, via)) {
+            log(`  ${refOf(c.number)}: its conflict resolution does not merge with ${branch} at ${short(main)}; it is resolved again`);
+            if (!s.unresolved.some((u) => u.number === c.number)) s.unresolved.push({ number: c.number, head: c.head, main });
+            continue;
+          }
+        }
+      }
+      if (!tree) {
         // A pull request that conflicts with the members before it waits for the next car; once they land, its conflict with the default branch is the conflict task's.
         log(`  ${refOf(c.number)}: conflicts with the batch so far; waits for the next one`);
         continue;
       }
+      const next = await git.mergeCommit(tree, [cur, sha], `Merge pull request #${c.number}`, { name: author.name, email: author.email });
       if (mainNow && !await git.mergeTree(mainNow, next)) { log(`  ${refOf(c.number)}: conflicts with ${branch} at ${short(mainNow)} on top of the car below; waits for a later car`); continue; }
       cur = next;
       chain.push({ cand: c, commit: cur, extra: !cands.includes(c) });

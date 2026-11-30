@@ -144,7 +144,7 @@ describe("next() on a pull request", () => {
     assert.ok(merged.type === "done" && merged.state === "merged");
   });
 
-  test("a fork's branch that cannot take the default branch's workflow changes merges through a batch, or asks its author when it conflicts", () => {
+  test("a fork's branch that cannot take the default branch's workflow changes merges through a batch; a conflict is resolved for it, and only a failed resolution asks the author", () => {
     const covered = { ...pr().review, finalCovered: true };
     const fork = { ...pr().github, fork: true };
     const skipped = { head: "aaa1111", since: null, work: 1, infra: 0, nothingToDo: true, forkWorkflows: true };
@@ -155,13 +155,33 @@ describe("next() on a pull request", () => {
     const batched = decide(pr({ row: approved(), review: covered, github: fork, ci: red, tries: { update: skipped } }));
     assert.ok(batched.type === "merge" && batched.mode === "batch", "no second update and no CI fix of the default branch's failures");
 
-    // Conflicting: no conflict session; the author is asked once per head and the item waits for their push.
+    // Conflicting: the conflict is resolved on AutoCraft's side for a batch, and nobody is asked.
     const conflicting = { ...pr().merge, mergeable: "conflicting" as const };
-    const asked = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: skipped } }));
+    const resolve = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: skipped } }));
+    assert.ok(resolve.type === "start-task" && resolve.task.kind === "conflict" && resolve.task.trigger.batchResolve === true);
+    // Resolved: the batch merges the head with it, whatever the PR's own CI says (GitHub runs none on a conflicting PR).
+    const resolution = { head: "aaa1111", since: null, work: 0, infra: 0, resolution: { commit: "eee5555", at: "2026-11-29T09:30:00.000Z" } };
+    const none = { ...pr().ci, state: "unreported" as const, total: 0 };
+    const queued = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, ci: none, tries: { update: skipped, conflict: resolution } }));
+    assert.ok(queued.type === "merge" && queued.mode === "batch");
+    // A batch found the resolution no longer merging with the default branch: it is made again.
+    const stale = { ...conflicting, refused: { reason: "its conflict resolution does not merge", canClear: true, at: "2026-11-29T09:40:00.000Z", missingToken: false, stale: true, conflict: "fff6666" } };
+    const again = decide(pr({ row: approved(), review: covered, github: fork, merge: stale, ci: none, tries: { update: skipped, conflict: resolution } }));
+    assert.ok(again.type === "start-task" && again.task.kind === "conflict" && again.task.trigger.batchResolve === true);
+
+    // Two failed resolutions at the head: the author is asked once per head and the item waits for their push.
+    const failed = { head: "aaa1111", since: null, work: 2, infra: 0 };
+    const asked = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: skipped, conflict: failed } }));
     assert.ok(asked.type === "wait" && asked.wait.kind === "author");
     assert.ok(asked.effects.some((e) => e.kind === "ask-author" && /fork/.test(e.body)));
-    const replied = decide(pr({ row: approved({ wait: asked.wait }), review: covered, github: { ...fork, authorActiveAt: "2026-11-29T10:05:00.000Z" }, merge: conflicting, tries: { update: skipped }, now: "2026-11-29T10:10:00.000Z" }));
+    const later = { github: { ...fork, authorActiveAt: "2026-11-29T10:05:00.000Z" }, now: "2026-11-29T10:10:00.000Z" };
+    const replied = decide(pr({ row: approved({ wait: asked.wait }), review: covered, ...later, merge: conflicting, tries: { update: skipped, conflict: failed } }));
     assert.ok(replied.type === "ask" && replied.ask.kind === "cannot", "an author who replied without pushing leaves it to the maintainers");
+    // An earlier author wait the author answered (a review's ask) does not stand for this one: the author is asked.
+    assert.ok(asked.type === "wait" && asked.wait.kind === "author");
+    const review = { ...asked.wait, detail: { what: "push" as const, asked: "Please add the missing tests." } };
+    const fresh = decide(pr({ row: approved({ wait: review }), review: covered, ...later, merge: conflicting, tries: { update: skipped, conflict: failed } }));
+    assert.ok(fresh.type === "wait" && fresh.effects.some((e) => e.kind === "ask-author"));
   });
 
   test("a fork's branch that cannot take the default branch leaves its own red CI to a batch, whose failure gets the CI fix", () => {

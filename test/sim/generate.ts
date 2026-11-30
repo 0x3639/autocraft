@@ -183,9 +183,10 @@ export type History = { seed: number; withIssue: boolean; moves: Move[]; scenari
 
 /**
  * A random history of one PR (and, a third of the time, an issue beside it): `moves` moves a minute apart, `wait` moves
- * spacing them further. The property test runs each through the core and checks every state it passes through.
+ * spacing them further. `fork`: the PR's branch is on a fork (otherwise a fifth of the time); `conflicting`: it conflicts with the default branch from the
+ * start; `approved`: a maintainer approves it for merge as it opens. The property test runs each through the core and checks every state it passes through.
  */
-export function randomHistory(seed: number, o: { moves?: number } = {}): History {
+export function randomHistory(seed: number, o: { moves?: number; fork?: boolean; conflicting?: boolean; approved?: boolean } = {}): History {
   const r = rng(seed);
   const withIssue = r.chance(1 / 3);
   const n = o.moves ?? r.int(5, 40);
@@ -194,7 +195,9 @@ export function randomHistory(seed: number, o: { moves?: number } = {}): History
   const items: ItemKey[] = [];
   const steps: Scenario["steps"] = [{ atMs: 0, act: async (w) => {
     await w.runners.connect(HISTORY_MAINTAINERS[0], { slots: 2 });
-    items.push(await w.github.openPr({ repo: HISTORY_REPO, author: AUTHOR, fork: r.chance(0.2) }));
+    items.push(await w.github.openPr({ repo: HISTORY_REPO, author: AUTHOR, fork: o.fork ?? r.chance(0.2) }));
+    if (o.conflicting) await w.github.mergeable(items[0]!, "conflicting");
+    if (o.approved) await applyMove(w, items, { kind: "command", item: 0, by: HISTORY_MAINTAINERS[0], text: "merge" });
     if (withIssue) items.push(await w.github.openIssue({ repo: HISTORY_REPO, author: AUTHOR }));
   } }];
   let at = MIN;

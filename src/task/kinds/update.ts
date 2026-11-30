@@ -64,8 +64,8 @@ export async function workflowsBetween(git: Git, from: string, to: string): Prom
 /**
  * The end of an update or conflict task whose merge cannot reach the branch: the head is on a fork and the merge of the default
  * branch (`tree`, clean or with markers) changes workflow files there, which GitHub lets no app push to a fork. Nothing is pushed
- * and no model runs; next() sends the PR to a merge batch, which tests it on the default branch, or, when it conflicts, asks
- * its author to update the branch. Null when the push is possible.
+ * and no model runs; next() sends the PR to a merge batch, which tests it on the default branch, and, when it conflicts,
+ * first has the conflict resolved for that batch (a conflict task with `batchResolve`). Null when the push is possible.
  */
 export async function forkWorkflowsEnd(db: Db, task: Task, side: MergeSide, tree: string, fork: ForkRead = forkHead): Promise<RunEnd | null> {
   const files = await workflowsBetween(side.git, side.head, tree);

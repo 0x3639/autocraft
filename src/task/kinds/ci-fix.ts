@@ -11,6 +11,7 @@ import type { Db } from "../../db/index.ts";
 import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type Task, type TaskRun } from "../contract.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
+import { resolutionAt } from "../../data/task/index.ts";
 import { slugOf } from "../../owners.ts";
 import { logsFirst, runTask, type SessionDeps } from "../session.ts";
 import { gate, gateDeps } from "../gate.ts";
@@ -67,7 +68,8 @@ export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fi
  * names (GitHub's base of a failing pull_request run, or the commit a merge batch the PR failed alone in was built on) when
  * the fetched default branch holds it, else with the default branch head. Null when the head is the tree CI tested (no
  * failing pull_request run, AutoCraft's build and test in a repo with no CI, the head already holds that commit) or the merge
- * does not apply cleanly (next() check 13 sends a conflict to `update` and `conflict`).
+ * does not apply cleanly (next() check 13 sends a conflict to `update` and `conflict`). A head whose conflict was resolved on
+ * AutoCraft's side for a batch (`resolutionAt`) is merged with that resolution instead.
  */
 export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">): Promise<{ commit: string; branch: string; sha: string; batch?: number; git: Git; head: string } | null> {
   const head = task.headAtStart;
@@ -88,12 +90,21 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   const at = named && named !== side.defaultHead && (await side.git.git(["merge-base", "--is-ancestor", named, side.defaultHead])).code === 0 ? named : side.defaultHead;
   const s = { ...side, defaultHead: at };
   const m = await mergeDefault(s);
-  if (m.state !== "clean") return null;
+  let tree = m.state === "clean" ? m.tree : null;
+  // A head whose conflict AutoCraft resolved on its own side was tested in the batch merged with that resolution.
+  if (m.state === "conflict") {
+    const resolved = (await resolutionAt(db, task.item, head))?.commit;
+    if (resolved && (await s.git.git(["cat-file", "-e", `${resolved}^{commit}`])).code === 0) {
+      const r = await s.git.mergeTreeOf(resolved, at);
+      if (r.clean) tree = r.tree;
+    }
+  }
+  if (tree === null) return null;
   const who = await (deps.identity ?? defaultIdentity)(db, task.item.repo);
   // Dated at its later parent, so the same merge is the same commit at every try: a try a restart cut off makes again, in a
   // clone that may never have held it, the seed its workspace holds (the commit was never pushed, so it cannot be fetched).
   const times = (await s.git.must(["show", "-s", "--format=%ct", s.head, at])).trim().split("\n").map(Number);
-  const commit = await s.git.commitMerge(m.tree, [s.head, at], `${mergeTitle(s)}\n`, who, `${Math.max(...times)} +0000`);
+  const commit = await s.git.commitMerge(tree, [s.head, at], `${mergeTitle(s)}\n`, who, `${Math.max(...times)} +0000`);
   await s.git.must(["update-ref", ciFixSeedRef(task.item.number), commit]);
   return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), git: s.git, head: s.head };
 }

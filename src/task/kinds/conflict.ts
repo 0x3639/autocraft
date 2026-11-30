@@ -11,7 +11,7 @@ import {
   SCOPE_SENTENCES,
   type GateInput, type GateProblem, type GateResult, type KindModule, type RunEnd, type SessionInput, type Task, type TaskRun,
 } from "../contract.ts";
-import { changeContext, gate, gateDeps, lease, mechanical } from "../gate.ts";
+import { changeContext, gate, gateDeps, lease, mechanical, type GateDeps } from "../gate.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
@@ -31,6 +31,11 @@ const short = (sha: string): string => sha.slice(0, 8);
 
 /** The ref that keeps an item's conflict seed in AutoCraft's clone, so the workspace can be seeded from it. */
 export const conflictSeedRef = (number: number): string => `refs/item-session/conflict/${number}`;
+/**
+ * The ref that keeps an item's conflict resolution for a merge batch in AutoCraft's clone, which the batch builds in: the merge
+ * commit stays there, and the batch merges the PR's head with its tree.
+ */
+export const resolvedRef = (number: number): string => `refs/item-session/resolved/${number}`;
 
 /** What the conflict prompt names beyond the session's inputs. */
 export type ConflictContext = { number: number; defaultBranch: string; head: string; defaultHead: string; files: string[] };
@@ -82,18 +87,30 @@ export async function markersLeft(side: MergeSide, commit: string, files: string
 /**
  * Runs one try of a conflict task. The harness merges the default branch: when it is already in the branch the task has
  * nothing to do; when the merge would give a fork's branch workflow changes, which cannot be pushed there, neither
- * (`forkWorkflowsEnd`: next() asks the author); when the merge is clean now (the default branch moved on), it is pushed as
- * the update kind pushes it, with no model. Otherwise the item session resolves the markers in a workspace seeded at the
- * merge commit, and its change is pushed as the merge commit through the gate, after the marker and own-diff checks.
+ * (`forkWorkflowsEnd`: next() starts the resolution for a batch); when the merge is clean now (the default branch moved on),
+ * it is pushed as the update kind pushes it, with no model. Otherwise the item session resolves the markers in a workspace
+ * seeded at the merge commit, and its change is pushed as the merge commit through the gate, after the marker and own-diff
+ * checks.
+ *
+ * With `trigger.batchResolve` nothing reaches the PR's branch: the resolved merge commit passes the same gate and is kept in
+ * AutoCraft's clone (`resolvedRef`), and the task ends with it as `TaskResult.resolution`, which a merge batch takes for the
+ * head (src/merge/batch.ts). A merge that is clean then ends so with no commit and no model.
  */
 export async function runConflict(db: Db, task: Task, run: TaskRun, deps: ConflictDeps): Promise<RunEnd> {
   let side: MergeSide, seed: string, files: string[], before: string;
+  const forBatch = task.trigger.batchResolve === true;
   try {
     side = await (deps.source ?? mergeSource)(db, task);
     const m = await mergeDefault(side);
     if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` }, task.item.repo);
-    const blocked = await forkWorkflowsEnd(db, task, side, m.tree, deps.fork);
-    if (blocked) return blocked;
+    if (forBatch && m.state === "clean") {
+      const summary = `${side.defaultBranch} at ${short(side.defaultHead)} merges cleanly: the merge batch merges the head as it is.`;
+      return { end: "outcome", outcome: "nothing-to-do", result: { summary, resolution: { commit: null, base: side.defaultHead } } };
+    }
+    if (!forBatch) {
+      const blocked = await forkWorkflowsEnd(db, task, side, m.tree, deps.fork);
+      if (blocked) return blocked;
+    }
     if (m.state === "clean") return await pushCleanMerge(db, task, run, side, m.tree, deps);
     files = m.files;
     seed = (await side.git.must(["commit-tree", m.tree, "-p", side.head, "-p", side.defaultHead, "-F", "-"], { input: `Conflicts of ${mergeTitle(side)}\n`, env: SEED_ENV })).trim();
@@ -119,6 +136,12 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     },
   };
   const gd = deps.gate ?? gateDeps;
+  // A resolution for a batch is kept, not pushed: the gate's last step passes it on.
+  const push: Partial<GateDeps> = forBatch ? { push: async (input) => ({ ok: true, head: input.commit }) } : {};
+  // The gate's own seams when the caller gave them (the task step does), so the steps this kind drops are dropped; a session's
+  // gate alone is a test's whole gate.
+  const judge = async (d: Db, input: GateInput, over: Partial<GateDeps>): Promise<GateResult> =>
+    deps.gate || !deps.session.gate ? await gate(d, input, { ...gd, ...push, ...over }) : await deps.session.gate(d, input);
   const gateOf = async (d: Db, input: GateInput): Promise<GateResult> => {
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
@@ -127,16 +150,22 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
       return { pass: false, step: held.length ? "lease" : "mechanical", problems: [...held, ...mechanical(input, ctx), ...markers] };
     }
     const after = await s.git.diffText(s.defaultHead, input.commit);
-    if (sameOwnDiff(before, after)) {
-      return deps.session.gate ? await deps.session.gate(d, input) : await gate(d, input, { ...gd, pushCheck: async () => [] });
-    }
+    if (sameOwnDiff(before, after)) return await judge(d, input, { pushCheck: async () => [] });
     const delta = changedHunks(before, after, files);
     const shown = delta.length > OWN_DELTA_CAP ? `${delta.slice(0, OWN_DELTA_CAP)}\n(cut at ${OWN_DELTA_CAP} characters)\n` : delta;
     const judged: GateInput = {
       ...input,
       scopeSentence: `${input.scopeSentence}\n\nHow the pull request's own change differs after the merge (its diff against the merge base before, against ${s.defaultBranch} after):\n${shown}`,
     };
-    return deps.session.gate ? await deps.session.gate(d, judged) : await gate(d, judged, gd);
+    return await judge(d, judged, {});
   };
-  return await runTask(db, task, run, kind, { ...deps.session, workspace, gate: gateOf });
+  const end = await runTask(db, task, run, kind, { ...deps.session, workspace, gate: gateOf });
+  if (!forBatch || end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
+  try {
+    await s.git.must(["update-ref", resolvedRef(task.item.number), end.pushedHead]);
+  } catch (e) {
+    return harnessError(e);
+  }
+  const summary = `${end.result.summary}\n\nThe resolved merge of ${s.defaultBranch} (${short(s.defaultHead)}) is kept on AutoCraft's side: the merge batch merges the head with it, and nothing was pushed to the branch.`;
+  return { end: "outcome", outcome: "nothing-to-do", result: { ...end.result, summary, resolution: { commit: end.pushedHead, base: s.defaultHead } } };
 }

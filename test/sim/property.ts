@@ -25,7 +25,8 @@ export type Finding = {
   seed: number;
   /**
    * I1–I7, I10, "exit" (a state no generator move ends), "wait-exit" (a wait kind or ref no generator move can end), "reducer" (an
-   * event not applied), "run", and the failure classes G1, G4, G9-G12 (check.ts `classFindings`).
+   * event not applied), "run", "fork-conflict" (a fork's author asked to resolve a conflict AutoCraft had not failed to resolve
+   * twice), and the failure classes G1, G4, G9-G12 (check.ts `classFindings`).
    */
   check: string;
   item?: string;
@@ -137,7 +138,10 @@ CREATE TRIGGER IF NOT EXISTS prop_log_upd AFTER UPDATE ON item_state BEGIN
 /** Runs history `seed` and returns what it found. */
 export async function runHistory(seed: number): Promise<HistoryResult> {
   const t0 = Date.now();
-  const h = randomHistory(seed);
+  // Every other history makes fork branches ones that cannot take the default branch's workflow changes, and half of those
+  // open the PR from a fork, conflicting with the default branch and approved for merge, so its conflict is resolved for a batch.
+  const forkWorkflows = seed % 2 === 0;
+  const h = randomHistory(seed, forkWorkflows && seed % 4 === 0 ? { fork: true, conflicting: true, approved: true } : {});
   const findings: Finding[] = [];
   const notes: string[] = [];
   const seen = new Set<string>();
@@ -157,7 +161,7 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
     raw.exec(TRIGGER_SQL);
     const rdb = raw;
     const world = simWorld(db, START);
-    const real = await coreSimDeps(world, { realMerge: true, forkWorkflows: true });
+    const real = await coreSimDeps(world, { realMerge: true, forkWorkflows });
     const s = sim(world);
     const now = () => s.clock.now();
     const add = (f: Omit<Finding, "seed" | "at" | "lastMoves" | "lastLines">): void => {
@@ -355,6 +359,17 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
     }
     for (const e of errors) if (e.startsWith("core:")) add({ check: "reducer", detail: e.slice(0, 400) });
     for (const [what, n] of real?.unknown ?? []) notes.push(`the merge mechanics called ${what} ${n} times, which the simulator does not answer`);
+    // A fork's conflict is resolved on AutoCraft's side and merges through a batch: its author is asked only once two resolutions
+    // failed at a head. A resolved one that merged is noted as seen.
+    for (const it of s.state.items.values()) {
+      if (!it.fork) continue;
+      const { repo, number } = it.key;
+      const asked = (rdb.prepare("SELECT count(*) AS n FROM comments WHERE repo = ? AND number = ? AND body LIKE '%comes from a fork%'").get(repo, number) as { n: number }).n;
+      const failed = (rdb.prepare("SELECT coalesce(max(t), 0) AS n FROM (SELECT sum(tries) AS t FROM tasks WHERE repo = ? AND number = ? AND kind = 'conflict' GROUP BY head_at_start)").get(repo, number) as { n: number }).n;
+      if (asked && failed < 2) add({ check: "fork-conflict", item: itemId(it.key), detail: `its author was asked to resolve a conflict after ${failed} failed resolutions at a head` });
+      const resolved = (rdb.prepare("SELECT count(*) AS n FROM tasks WHERE repo = ? AND number = ? AND kind = 'conflict' AND result LIKE '%\"resolution\"%'").get(repo, number) as { n: number }).n;
+      if (resolved) seen.add(it.state === "merged" ? "fork-conflict-merged" : "fork-conflict-resolved");
+    }
     // The failure classes staging found (G1, G4, G9-G12).
     for (const c of await classFindings(s.state)) add({ check: c.check, item: itemId(c.item), detail: c.detail });
     if (report) {

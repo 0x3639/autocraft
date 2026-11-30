@@ -369,7 +369,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           row.mergeRefused = {
             head: m.head, at: event.at, reason: m.reason, canClear: m.canClear, missingToken: !!m.missingToken,
             ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.stale ? { stale: true } : {}), ...(m.main !== undefined ? { main: m.main } : {}),
-            ...(m.required?.length ? { required: m.required } : {}),
+            ...(m.required?.length ? { required: m.required } : {}), ...(m.conflict ? { conflict: m.conflict } : {}),
           };
           break;
         case "left-batch": case "failed-alone":
@@ -554,7 +554,12 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
-      it.asks.push(failedTwiceAsk(task, task.id, d.why, end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work));
+      {
+        const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
+        // A conflict AutoCraft could not resolve on its own side goes to the PR's author, who can update the branch (next() 13),
+        // unless AutoCraft's own fault failed it.
+        if (own || !(task.kind === "conflict" && task.trigger.batchResolve)) it.asks.push(failedTwiceAsk(task, task.id, d.why, own));
+      }
       break;
   }
 }

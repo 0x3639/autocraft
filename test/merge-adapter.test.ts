@@ -252,3 +252,32 @@ test("in a repo with no CI a batch PR without checks lands only once AutoCraft's
   await runQueue(w.db, "app", JOB, deps);
   assert.ok(merged().includes(car.pr_number), "it lands once that build passed");
 });
+
+test("a fork PR whose conflict AutoCraft resolved on its own side joins a batch with the resolved tree and its head as parent; a resolution that no longer merges with the default branch goes back to be made again", async () => {
+  const w = await setup([5, 6]);
+  const MAIN = "a".repeat(40), r5 = "e".repeat(40), r6 = "f".repeat(40);
+  for (const [n, commit] of [[5, r5], [6, r6]] as const) {
+    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, result, created_at, ended_at)
+      VALUES ('app', ?, 'conflict', 1, '{"batchResolve":true}', ?, 'done', 'nothing-to-do', ?, ?, ?)`).run(n, `sha${n}`, JSON.stringify({ summary: "resolved", resolution: { commit, base: MAIN } }), T0, T0);
+  }
+  const base = w.gh.batchDeps();
+  const made: string[][] = [];
+  const exec: typeof base.exec = async (cmd, args, opts) => {
+    const a = [...args];
+    while (a[0] === "-c") a.splice(0, 2);
+    // Both heads conflict with the default branch; #5's resolution merges with it, #6's no longer does (the branch moved on).
+    if (cmd === "git" && a[0] === "merge-tree" && ["sha5", "sha6", r6].includes(a.at(-1)!)) return { code: 1, stdout: "", stderr: "" };
+    if (cmd === "git" && a[0] === "commit-tree") made.push(a);
+    return await base.exec(cmd, args, opts);
+  };
+  const events: MergeEvent[] = [];
+  await runQueue(w.db, "app", JOB, { merge: w.gh.mergeDeps(), batch: { ...base, exec }, log: () => {}, apply: async (e) => { events.push(e); } });
+
+  assert.deepEqual(of(events, "joined-batch").map((e) => e.item.number), [5]);
+  const merge = made.find((a) => a.includes("sha5"))!;
+  assert.equal(merge[1], `tree-${r5}`, "the merge commit takes the resolved tree");
+  assert.deepEqual(merge.flatMap((x, i) => (x === "-p" ? [merge[i + 1]] : [])), [MAIN, "sha5"], "and keeps the PR's head as its parent, so the PR's own commits land");
+  const back = of(events, "refused").filter((e) => e.item.number === 6);
+  assert.equal(back.length, 1);
+  assert.equal(back[0]!.conflict, MAIN, "the core is told the resolution does not merge with the default branch there");
+});

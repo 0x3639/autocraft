@@ -55,14 +55,18 @@ export function realMerge(state: SimState, gh: SimGithub, freshness: FreshnessRe
   const contentOf = (repo: string, sha: string): Set<ItemId> => {
     const c = content.get(sha);
     if (c) return c;
+    const resolved = state.resolutions.get(sha);
+    if (resolved) return new Set([resolved.item]);
     const it = itemAt(repo, sha);
     return it ? new Set([itemId(it.key)]) : new Set();
   };
-  const conflicts = (a: Set<ItemId>, b: Set<ItemId>): boolean => {
+  /** `b` merged into `a` conflicts; a resolution (`by`) settles its PR's conflicts with what the default branch held then. */
+  const conflicts = (a: Set<ItemId>, b: Set<ItemId>, by?: { item: ItemId; against: Set<ItemId> }): boolean => {
     for (const y of b) {
       if (a.has(y)) continue;
-      if (state.items.get(y)?.mergeable === "conflicting") return true;
-      for (const x of a) if (x !== y && state.textual.has(x < y ? `${x}|${y}` : `${y}|${x}`)) return true;
+      const settled = by?.item === y ? by.against : null;
+      if (!settled && state.items.get(y)?.mergeable === "conflicting") return true;
+      for (const x of a) if (x !== y && !settled?.has(x) && state.textual.has(x < y ? `${x}|${y}` : `${y}|${x}`)) return true;
     }
     return false;
   };
@@ -95,7 +99,7 @@ export function realMerge(state: SimState, gh: SimGithub, freshness: FreshnessRe
       case "merge-tree": {
         const [x, y] = a.slice(-2) as [string, string];
         const cx = contentOf(repo, x), cy = contentOf(repo, y);
-        if (conflicts(cx, cy)) return { code: 1, stdout: "", stderr: "" };
+        if (conflicts(cx, cy, state.resolutions.get(y))) return { code: 1, stdout: "", stderr: "" };
         const tree = `t${state.seq++}`.padEnd(40, "0");
         trees.set(tree, new Set([...cx, ...cy]));
         return ok(`${tree}\n`);

@@ -135,6 +135,11 @@ export type SimState = {
   semantic: Set<string>;
   /** Pairs of PRs that touch the same lines: once one lands the other turns conflicting (G1). */
   textual: Set<string>;
+  /**
+   * Conflict resolutions AutoCraft keeps on its own side for a batch, by commit: the PR they resolve, and what the default branch
+   * held then, whose conflicts with the PR they settle.
+   */
+  resolutions: Map<string, { item: ItemId; against: Set<ItemId> }>;
   classEvents: ClassEvent[];
 };
 
@@ -177,7 +182,7 @@ export function simWorld(db: Db, start: string, o: SimOptions = {}): Sim {
   const state: SimState = {
     db, q: queryDb(db), clock: simClock(start), core: o.core ?? realCore,
     repos: new Map(), items: new Map(), writes: [], outsideI8: [], commanded: new Map(), seq: 0, emitted: 0,
-    semantic: new Set(), textual: new Set(), classEvents: [],
+    semantic: new Set(), textual: new Set(), resolutions: new Map(), classEvents: [],
   };
   const pods = fakePods(state);
   const runners = fakeRunners(state, pods);

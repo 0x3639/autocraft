@@ -46,6 +46,11 @@ export class BatchGit extends Git {
     return (await this.must(["rev-parse", `${sha}^{tree}`])).trim();
   }
 
+  /** Whether commit `sha` is in the cache. */
+  async hasCommit(sha: string): Promise<boolean> {
+    return (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
+  }
+
   /** Whether tree `sha` is in the cache. */
   async hasTree(sha: string): Promise<boolean> {
     return (await this.git(["cat-file", "-e", `${sha}^{tree}`])).code === 0;

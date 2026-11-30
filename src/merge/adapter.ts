@@ -8,6 +8,7 @@ import { guardQueuedBatch, guardQueuedMerge } from "../github/guard.ts";
 import { sizeOf } from "../core/rules.ts";
 import type { Identity } from "../github/identity.ts";
 import { loadJobs } from "../data/jobs/index.ts";
+import { resolutionAt } from "../data/task/index.ts";
 import { mergeQueueRows } from "../data/item/index.ts";
 import { compareQueueRank } from "./rank.ts";
 import { getBatch, loadBatchRun, loadBatches } from "../data/merge/index.ts";
@@ -57,9 +58,10 @@ export type MergeEvent =
    * merge is tried again then (wait backoff), for a refusal no event on the item would clear; `stale`: the PR's CI does not hold on
    * the default branch as it is (behind a branch that must be up to date, or CI ran on an older one), so it goes to the next batch.
    * `main`: the PR's CI did not let it merge, judged against the default branch as src/merge/ci-state.ts mainMark read it. `required`:
-   * with `main`, the checks GitHub's branch protection requires that fail only where the default branch fails.
+   * with `main`, the checks GitHub's branch protection requires that fail only where the default branch fails. `conflict`: the PR's
+   * conflict resolution does not merge with the default branch at that head, so the core makes a new one.
    */
-  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[] }
+  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[]; conflict?: string }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-batch"; item: ItemKey; batch: number; ref: string }
   /** Waiting behind the car ahead in the train. */
@@ -169,8 +171,10 @@ export function queueSource(db: Db, queue: MergeQueue, active: readonly BatchVie
     outside: async () => [],
     // A batch never changes a member's lines (design 4.2, bisect without a model): a PR that conflicts with the members before it waits
     // for the next car, and once they land its conflict with the default branch starts a `conflict` task through the gate (2.7 check 13).
+    // A PR whose branch cannot take that merge brings the gated resolution with it (`resolution`).
     notFixable: async () => "conflicts with the members before it: resolved by a conflict task once they land, not in the batch",
     redMain: (number) => at.get(number)?.redMain ?? null,
+    resolution: (number, head) => resolutionAt(db, { repo, number }, head),
     grant: (ref, live) => guardQueuedMerge(db, { repo, number: ref.number }, ref.head, live),
     batchGrant: (batch, members, live) => guardQueuedBatch(db, { repo, number: batch.number, head: batch.head }, members, live),
   };
@@ -275,6 +279,10 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   for (const b of after.filter((x) => train.landing.includes(x.id))) {
     const reason = `the batch PR did not merge: ${why(b)}`;
     for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !PERSON_REFUSAL.test(reason) });
+  }
+  // PRs whose conflict resolution no longer merges with the default branch: the core resolves the conflict again.
+  for (const u of train.unresolved) {
+    await apply({ kind: "refused", item: key(u.number), head: u.head, reason: `its conflict resolution does not merge with the default branch at ${u.main.slice(0, 8)}`, canClear: true, stale: true, conflict: u.main });
   }
   // Members now in a car they were not in before: joined, and behind the car ahead while that one is in flight.
   for (const [number, m] of now) {

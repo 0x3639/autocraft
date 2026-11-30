@@ -13,6 +13,7 @@ import { KINDS } from "../src/task/kinds/index.ts";
 import { mergedSeed, type CiFixDeps } from "../src/task/kinds/ci-fix.ts";
 import { harnessError } from "../src/task/kinds/update.ts";
 import { runTask } from "../src/task/session.ts";
+import { gate } from "../src/task/gate.ts";
 import type { Git } from "../src/github/git.ts";
 import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
@@ -64,16 +65,25 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
     },
   };
   // With `forkWorkflows`, a fork PR's merge of the default branch always brings in workflow changes: its update and conflict
-  // tasks push nothing (forkWorkflowsEnd), and the PR goes on through a batch or its author.
+  // tasks push nothing (forkWorkflowsEnd), and the PR goes on through a batch. A conflict resolved for the batch
+  // (`batchResolve`, runConflict) runs its session and gate, keeps the resolved commit instead of pushing it, and settles the
+  // PR's conflicts with what the default branch holds now.
   for (const kind of forkWorkflows ? (["update", "conflict"] as const) : []) {
     const base = kinds[kind];
     kinds[kind] = {
       ...base,
       run: async (db, task, run, deps) => {
-        if (world.state.items.get(itemId(task.item))?.fork) {
+        const it = world.state.items.get(itemId(task.item));
+        if (!it?.fork) return await runTask(db, task, run, base, deps.session);
+        if (!task.trigger.batchResolve) {
           return { end: "outcome", outcome: "nothing-to-do", result: { summary: "The fork's branch cannot take the workflow changes.", forkWorkflows: [".github/workflows/ci.yml"] } };
         }
-        return await runTask(db, task, run, base, deps.session);
+        const repo = world.state.repos.get(task.item.repo)!;
+        const keep = { ...deps.gate, push: async (input: { commit: string }) => ({ ok: true as const, head: input.commit }) };
+        const end = await runTask(db, task, run, base, { ...deps.session, gate: (d, input) => gate(d, input, keep) });
+        if (end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
+        world.state.resolutions.set(end.pushedHead, { item: itemId(task.item), against: new Set(repo.landed.keys()) });
+        return { end: "outcome", outcome: "nothing-to-do", result: { ...end.result, resolution: { commit: end.pushedHead, base: repo.mainHead } } };
       },
     };
   }
@@ -97,7 +107,8 @@ function simMergeSeams(world: Sim): Omit<CiFixDeps, "session"> {
       const git = {
         git: async (args: string[]) => (args[0] === "merge-base" && args[1] === "--is-ancestor" && args[2] !== args[3] ? { code: 1, stdout: "", stderr: "" } : ok()),
         must: async (args: string[]) => (args[0] === "merge-base" ? r.mainHead : ""),
-        mergeTreeOf: async () => ({ clean: it.mergeable !== "conflicting", tree: sha(state, `${itemId(it.key)}:merge-tree`), conflicted: [] }),
+        // A conflict resolution AutoCraft keeps for a batch merges cleanly.
+        mergeTreeOf: async (a: string) => ({ clean: it.mergeable !== "conflicting" || state.resolutions.has(a), tree: sha(state, `${itemId(it.key)}:merge-tree`), conflicted: [] }),
         commitMerge: async () => sha(state, `${itemId(it.key)}:ci-fix-seed`),
       } as unknown as Git;
       return { git, head: task.headAtStart, defaultBranch: r.defaultBranch, defaultHead: r.mainHead };
