@@ -30,8 +30,11 @@ export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix"
 /** An action as a grant names it: its kind, and the bucket where the kind has several. */
 export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; source?: string };
 
-/** The kinds of GitHub write of a repo grant. */
-export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status";
+/**
+ * The kinds of GitHub write of a repo grant. `close-own`: closing one of AutoCraft's own pull requests (a batch's that ended),
+ * which is cleanup, so no switch holds it; src/github/write.ts lets such a grant make only that close.
+ */
+export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status" | "close-own";
 
 /** A repo's switch, the global switch and the repo's Fix red main approval. */
 export type RepoGate = { on: boolean; pipelineOn: boolean; mainFix: boolean };
@@ -72,9 +75,10 @@ const make = <K extends ActionKind>(ref: Ref, a: Want<K>, head: string, as: Iden
 /**
  * Why a repo-level write of kind `need` is refused, or null: the pipeline's own writes need the global switch, and those of a kind
  * (automatic work) the repo's switch. A write a person asked for, one with no kind, a security fix's and Fix red main's in a repo that
- * has its approval need no repo switch.
+ * has its approval need no repo switch. Closing AutoCraft's own pull request (`close-own`) needs neither.
  */
 export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): string | null {
+  if (need === "close-own") return null;
   if (by === "pipeline" && !a.pipelineOn) return "The pipeline is off";
   if (by !== "pipeline" || need === null || (need === "main-fix" && a.mainFix) || a.on) return null;
   return need === "main-fix" ? `Fix red main is not approved for ${repo}` : repoOffText(repo);

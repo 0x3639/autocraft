@@ -130,3 +130,15 @@ export async function hasFreshRunners(db: Db, logins: string[], now: number): Pr
     .where(kx.inList(db, "t.login", logins, "citext")));
   return new Set(rows.map((r) => r.login.toLowerCase()));
 }
+
+/**
+ * The logins of live credentials whose last status went stale in (`from`, `to`]: reported in (`from` − STATUS_FRESH_MS,
+ * `to` − STATUS_FRESH_MS]. No report marks that moment, so the runner maintenance reads it (src/remote/core-events.ts).
+ */
+export async function runnersGoneStale(db: Db, from: number, to: number): Promise<string[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.remote_helpers as h", "h.token_id", "t.id").select("t.login").distinct()
+    .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(to).toISOString())
+    .where("h.reported_at", ">", Math.max(0, from - STATUS_FRESH_MS)).where("h.reported_at", "<=", to - STATUS_FRESH_MS));
+  return rows.map((r) => r.login);
+}

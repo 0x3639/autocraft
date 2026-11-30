@@ -73,7 +73,7 @@ export const RERUN_WAIT_MS = BATCH_RERUN_WAIT_MS;
 /** How long after its PR opened a batch is still rebuilt once to take PRs that became eligible since: its CI has not got far. */
 export const TOPUP_WINDOW_MS = 15 * 60_000;
 /** How far back the merge run looks for ended batches whose PR stayed open (a close that failed) to close it again. */
-const SWEEP_MS = 24 * 3600_000;
+const SWEEP_MS = 7 * 24 * 3600_000;
 /** Batches in flight per repo at most; a split or a trace starts no more. */
 const MAX_ACTIVE = 8;
 const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
@@ -359,21 +359,21 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
   const branch = await branchOf(db, repo);
   /**
    * The batch's repo-level writes (its branch, its PR, the reruns) need every member's merge to be permitted (the source's verdicts):
-   * with no repo approval a batch holds only PRs people approved one by one. `members` null: a write
-   * that only ends the batch (closing its PR), which needs the pipeline alone.
+   * with no repo approval a batch holds only PRs people approved one by one.
    */
-  const grant = async (members: { number: number; head_oid: string }[] | null): Promise<GuardedRepo | null> => {
-    const verdicts = members ? await source.verdicts(members.map((m) => ({ number: m.number, head: m.head_oid }))) : null;
-    const refused = verdicts && [...verdicts].find(([, v]) => !v.ok);
+  const grant = async (members: { number: number; head_oid: string }[]): Promise<GuardedRepo | null> => {
+    const verdicts = await source.verdicts(members.map((m) => ({ number: m.number, head: m.head_oid })));
+    const refused = [...verdicts].find(([, v]) => !v.ok);
     if (refused && !refused[1].ok) { log(`  ${refOf(refused[0])}: ${refused[1].why}`); return null; }
-    const g = await guardRepo(db, repo, members ? "merge" : null, by, undefined, { members: verdicts ? [...verdicts.values()] : [] });
+    const g = await guardRepo(db, repo, "merge", by, undefined, { members: [...verdicts.values()] });
     if ("refused" in g) { log(`  ${g.refused}`); return null; }
     return g;
   };
+  // Closing the batch's own PR is cleanup: it passes whatever the switches say (close-own).
   const closePr = async (b: BatchView, why: string) => {
     if (b.pr_number === null) return;
-    const g = await grant(null);
-    if (!g) return;
+    const g = await guardRepo(db, repo, "close-own", by);
+    if ("refused" in g) { log(`  ${g.refused}`); return; }
     const r = await ghClosePr(w, g, d.exec, { repo, number: b.pr_number }, { by: "fixed" }, why, { run: runId, batch: b.branch });
     if (r.code !== 0) log(`  ${b.branch}: could not close the batch PR: ${oneLine(r.stderr)}`);
   };
@@ -1348,7 +1348,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
   }
 
   /**
-   * Closes the PR of each batch of the repo that ended in the last day while its PR stayed open: a close that failed, here or in a
+   * Closes the PR of each batch of the repo that ended in the last week while its PR stayed open: a close that failed, here or in a
    * control, is tried again; a batch a person closed is left alone, so a PR they reopen stays open. Only PRs the stored checks do not already show closed or merged are read; closing is the same guarded write.
    */
   async function sweepEnded(): Promise<void> {

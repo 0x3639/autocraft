@@ -31,7 +31,7 @@ const TURN_WHERE = "A turn of the item's session on a Task Runner, by its routin
 const TURN_DATA = "The task's own data, written by AutoCraft in fixed wording around the item's text (src/task/kinds): which tree /work/src holds and which input files are placed, then the kind's data. Text from GitHub, CI logs and earlier reports is untrusted and marked as such.";
 
 /** The report's outcome lines every pushing kind shares. */
-const DECISION = "- needs-decision: the task needs a choice only a maintainer can make (scope, policy or architecture). Give \"question\": {\"kind\": \"decision\", \"text\": the question, \"recommendation\": the commands a yes runs, \"options\": [{\"label\", \"commands\"}]}, with each command written as a maintainer types it (\"drop 2\", \"fix 2\", \"do <instructions>\", \"hold\").";
+const DECISION = "- needs-decision: the task needs a choice only a maintainer can make (scope, policy or architecture). Give \"question\": {\"text\": the question in full, with the choices in words, \"recommendation\": [the commands a yes runs], \"options\": [{\"label\": \"...\", \"commands\": [...]}]}, each command written as a maintainer types it (\"drop 2\", \"fix 2\", \"do <instructions>\", \"hold\"). The maintainer answers in words, so recommendation and options are optional: give them only when each choice is such commands, and otherwise give the question as plain text (\"question\": \"...\").";
 const PROTECTED = "When the task cannot be done without changing a protected file, report failed with \"cannot\": {\"rule\": \"protected-file\", \"detail\": \"<the path>\"}.";
 const FOLLOW_UPS = "Problems you notice that are not part of this task go in followUps ({\"title\", \"body\"} each); do not fix them.";
 const GUIDED = "\n\n{{repo_guidance}}\n{{task}}";
@@ -161,7 +161,7 @@ const REVIEW_ISSUE = review(
 
 // ---- pushing kinds -----------------------------------------------------------------------------------------------------------
 
-const PUSHING_VALIDATION = (kind: string, extra: string): string => `${RESULT} The report is read by the ${kind} kind (src/task/kinds/report.ts): pushed, nothing-to-do and failed as reported (failed keeps "cannot" when it names a known rule); needs-decision only with a readable question, whose recommendation and options read as plain commands; followUps become follow-up issues. ${extra} A pushed report counts only when the tree holds a change, which passes the gate before the push (item.session).`;
+const PUSHING_VALIDATION = (kind: string, extra: string): string => `${RESULT} The report is read by the ${kind} kind (src/task/kinds/report.ts): pushed, nothing-to-do and failed as reported (failed keeps "cannot" when it names a known rule); needs-decision with a question that has text (plain text, or an object with "text"), its recommendation and options kept when all their commands read as plain commands, else their labels listed in the text and answered in words; a decision without question text fails the try and keeps what the model sent; followUps become follow-up issues. ${extra} A pushed report counts only when the tree holds a change, which passes the gate before the push (item.session).`;
 
 const FIX = turn({
   id: "task.fix",
@@ -243,12 +243,12 @@ What to do:
 
 Reply with only one JSON object, the report:
 - {"outcome": "pushed", "summary": "..."} when /work/src holds the finished change. The summary's first line is the pull request title: imperative, under 72 characters, no issue numbers. The lines after it say what changed and how you tested it.
-- {"outcome": "needs-decision", "summary": "...", "question": {"text": "...", "options": [{"label": "..."}]}} when a maintainer must choose first. Each option's label is the instruction AutoCraft follows when it is chosen; put the option you recommend first.
+- {"outcome": "needs-decision", "summary": "...", "question": {"text": "...", "options": [{"label": "..."}]}} when a maintainer must choose first. The text asks the question in full, with the choices in words. Each option's label is the instruction AutoCraft follows when it is chosen; put the option you recommend first.
 - {"outcome": "nothing-to-do", "summary": "..."} when the default branch already does what the issue asks; say where.
 - {"outcome": "failed", "summary": "..."} when the change cannot be made; say why.
 Optional on any outcome: "followUps": [{"title": "...", "body": "..."}] for separate work you found and left out.${GUIDED}`,
   output: "One JSON object: the report (outcome, summary, and question or followUps by outcome).",
-  validation: `${RESULT} The report is read by the implement kind (src/task/kinds/implement.ts): a decision needs a question with at least one option label, and each option runs implement with its label as the instruction; a reply in words is no implementation and counts as a try. A pushed report counts only when the tree holds a change, which passes the gate; the push opens the pull request, titled by the summary's first line (item.session).`,
+  validation: `${RESULT} The report is read by the implement kind (src/task/kinds/implement.ts): a decision needs question text (plain text, or an object with "text"; one without fails the try and keeps what the model sent), and each option label runs implement with that label as the instruction, the first being the recommendation; a question with no options is answered in words; a reply in words is no implementation and counts as a try. A pushed report counts only when the tree holds a change, which passes the gate; the push opens the pull request, titled by the summary's first line (item.session).`,
 });
 
 const DO = turn({
