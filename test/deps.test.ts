@@ -1,12 +1,16 @@
 // The Cargo dependency reader: a root Cargo.toml and Cargo.lock become pins on GitHub repos, with how each is pinned and the
 // commit the lockfile resolved, across dependency tables, [workspace.dependencies], crate tables and [patch].
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { readDeps, trackedPins, type DepPin } from "../src/deps/reader.ts";
 import type { Task } from "../src/task/contract.ts";
 import { implementPrompt } from "../src/task/kinds/implement.ts";
 import { upstreamNote } from "../src/task/kinds/prompt-text.ts";
-import { parseUpstreamLog, UPSTREAM_DIR, upstreamSpec, type UpstreamClones } from "../src/task/upstreams.ts";
+import { parseUpstreamLog, UPSTREAM_DIR, upstreamScript, upstreamSpec, type UpstreamClones } from "../src/task/upstreams.ts";
+import { SCRATCH } from "./scratch.ts";
 
 const MANIFEST = `
 [workspace]
@@ -212,7 +216,7 @@ test("an implementation's message names each upstream's clone, pin and history, 
     ],
   };
   const note = upstreamNote(clones)!;
-  assert.ok(note.includes(`git -C ${UPSTREAM_DIR}/lib log ${PIN}..origin/main`), "the history since a pin the clone holds");
+  assert.ok(note.includes(`git -C ${UPSTREAM_DIR}/lib log --name-status ${PIN}..origin/main`), "the history since a pin the clone holds");
   assert.ok(note.includes(`Pinned commits not in the clone: ${GONE}`), "a pin the pod could not fetch is named");
   assert.ok(note.includes("acme/secret") && note.includes("Not cloned"), "an upstream that is not cloned is named with why");
 
@@ -223,4 +227,37 @@ test("an implementation's message names each upstream's clone, pin and history, 
   assert.ok(!withUp.includes("https://github.com/acme/secret"), "no repin steps for an upstream with no clone");
   assert.ok(!withUp.includes("https://github.com/acme/broken"), "no repin steps for an upstream whose clone failed");
   assert.ok(!implementPrompt(input).includes("rebuild Cargo.lock"), "a repo without upstreams gets no repin steps");
+});
+
+test("an upstream clone holds the head's and the pin's files and the commits between without theirs, and reads them offline", () => {
+  const dir = mkdtempSync(join(SCRATCH, "upstreams-"));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+  const git = (cwd: string, ...args: string[]) => spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env, timeout: 30_000 });
+  const work = join(dir, "work"), bare = join(dir, "lib.git"), root = join(dir, "deps");
+  git(dir, "init", "-q", "-b", "main", work);
+  const commits: string[] = [];
+  for (const [i, text] of ["old", "middle", "new"].entries()) {
+    writeFileSync(join(work, "lib.rs"), `${text}\n`);
+    git(work, "add", "lib.rs");
+    spawnSync("git", ["-C", work, "commit", "-q", "-m", text], { env: { ...env, GIT_COMMITTER_DATE: `${1_700_000_000 + i * 1000} +0000` } });
+    commits.push(git(work, "rev-parse", "HEAD").stdout.trim());
+  }
+  const [pin, middle, head] = commits as [string, string, string];
+  git(dir, "clone", "-q", "--bare", work, bare);
+  // As the crate mirror serves it (src/cratemirror/git.ts).
+  for (const [k, v] of [["uploadpack.allowReachableSHA1InWant", "true"], ["uploadpack.allowFilter", "true"]]) git(bare, "config", k, v);
+  try {
+    const r = spawnSync("/bin/sh", ["-c", upstreamScript(root, join(dir, "stage")), "upstreams", "lib", `file://${bare}`, "main", pin], { encoding: "utf8", env, timeout: 60_000 });
+    const spec = upstreamSpec("lib", "acme/lib", "main", [{ repo: "acme/lib", how: "rev", ref: pin, commit: pin, crates: ["lib"], patch: false }])!;
+    assert.deepEqual(parseUpstreamLog(r.stdout, [spec]).get("lib"), { head, missing: [] }, r.stderr);
+    const clone = join(root, "lib");
+    assert.equal(readFileSync(join(clone, "lib.rs"), "utf8"), "new\n", "checked out at the head");
+    assert.deepEqual(git(clone, "log", "--format=%H", `${pin}..origin/main`).stdout.trim().split("\n"), [head, middle], "the history since the pin");
+    assert.ok(git(clone, "log", "--name-status", `${pin}..origin/main`).stdout.includes("lib.rs"), "the paths each commit changed");
+    assert.ok(git(clone, "diff", pin, "origin/main").stdout.includes("+new"), "the pin's files against the head's");
+    assert.notEqual(git(clone, "cat-file", "-e", `${middle}:lib.rs`).status, 0, "a commit between holds no files");
+    assert.notEqual(git(clone, "show", middle).status, 0, "a command needing them fails without a remote to reach");
+  } finally {
+    spawnSync("chmod", ["-R", "u+w", dir]);
+  }
 });

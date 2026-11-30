@@ -129,7 +129,7 @@ function upstreamLine(u: Upstream): string {
   const clone = u.skipped ? `Not cloned: ${u.skipped}.`
     : !u.head ? "Its clone could not be made."
     : `Clone at ${u.dir}, checked out at its default branch ${u.branch} (${head}) at ${u.head}.`
-      + (since ? ` The history since the pin: \`git -C ${u.dir} log ${since}..${head}\`.` : "")
+      + (since ? ` The history since the pin: \`git -C ${u.dir} log --name-status ${since}..${head}\`; the change since the pin to a path: \`git -C ${u.dir} diff ${since} ${head} -- <path>\`.` : "")
       + (u.missing.length ? ` Pinned commits not in the clone: ${u.missing.join(", ")}.` : "");
   return `- ${u.slug}, pinned by ${u.pins.map(pinText).join("; ") || "no pin read"}. ${clone}`;
 }
@@ -141,7 +141,7 @@ function upstreamLine(u: Upstream): string {
 export function upstreamNote(u: UpstreamClones | undefined): string | null {
   if (!u?.upstreams.length) return null;
   return [
-    "Upstream repositories: tracked repositories this repository's default branch depends on, with read-only clones for reading their code and history. The clones have no remote you can reach, and nothing in them is part of your change. Their issues and pull requests are in the item tools."
+    "Upstream repositories: tracked repositories this repository's default branch depends on, with read-only clones for reading their code and history. A clone holds the files of its head and of the pinned commits; the commits between them have their messages and changed paths but not their files, so `git show`, `git log -p`, `--stat`, `-S` and `blame` on them fail. The clones have no remote you can reach, and nothing in them is part of your change. Their issues and pull requests are in the item tools."
       + (u.problem ? ` The clones could not be made: ${u.problem}.` : ""),
     ...u.upstreams.map(upstreamLine),
   ].join("\n");
