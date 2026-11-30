@@ -6,11 +6,11 @@ import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import { FORK_WORKFLOWS_REASON } from "../core/rules.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
+import { resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands } from "../commands/apply.ts";
@@ -196,8 +196,13 @@ export type Intent = {
   /** `all`: every live task except a post-merge review; else these task ids. */
   cancel: "all" | number[];
   moves: TaskMove[];
-  /** Questions a task's end opens (needs-decision, failed-twice, cannot); the first is asked. */
+  /** Questions a task's end opens (needs-decision, cannot); the first is asked. */
   asks: Ask[];
+  /**
+   * A task's second failed try, as its failed-twice question (design 3.5); `own`: every try failed for AutoCraft's own fault. The
+   * retry rule only records it; the reducer asks it after next() (step 3), except where next() routes the failure itself.
+   */
+  failedTwice?: { ask: Ask; own: boolean };
   effects: Effect[];
   /** The history line, when the event has one of its own (a command's confirmation). */
   line: string | null;
@@ -542,11 +547,9 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
  * task finds only a protected file (design 5.2); its detail is the path, or the gate's reason when no path was named.
  */
 function cannotText(c: CannotBlock): string {
-  if (c.rule === "cannot-push") {
-    // The fork refusal names its own way out: edits by maintainers do not let an app push workflow changes.
-    if (c.detail.startsWith(FORK_WORKFLOWS_REASON)) return `AutoCraft cannot push to this pull request's branch: ${c.detail}. AutoCraft goes on at the new head.`;
-    return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
-  }
+  // A workflow change on a fork names its own way out: edits by maintainers do not let an app push it.
+  if (c.rule === "fork-workflows") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. AutoCraft goes on at the new head.`;
+  if (c.rule === "cannot-push") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
   if (c.rule !== "protected-file") return c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
   return `${what}. CI workflows, build scripts, toolchain files, agent instructions, licence and ownership files are protected: only a person may change them. Change the file on GitHub yourself, or answer with instructions that avoid it.`;
@@ -596,9 +599,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
           const left = listRecommended(it.row, task);
           if (left.listed && !left.others) break;
         }
-        // A conflict AutoCraft could not resolve on its own side goes to the PR's author, who can update the branch (next() 13),
-        // unless AutoCraft's own fault failed it.
-        if (own || !(task.kind === "conflict" && task.trigger.batchResolve)) it.asks.push(failedTwiceAsk(task, task.id, d.why, own));
+        it.failedTwice = { ask: failedTwiceAsk(task, task.id, d.why, own), own };
       }
       break;
   }
@@ -853,6 +854,12 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       const r = d.retryRule(triesOf(facts0, task), { end: "trigger-holds" }, at);
       if (r.type === "failed-twice") n = { type: "ask", ask: failedTwiceAsk(task, task.id, r.why), why: "no progress twice while its trigger holds" };
     }
+    // A task's second failed try asks failed-twice, in the try's own words. A conflict resolved for a merge batch is the exception:
+    // next() routes it to the PR's author or the maintainers (check 13), unless AutoCraft's own fault failed it.
+    const routed = task?.kind === "conflict" && task.trigger.batchResolve === true && !it.failedTwice?.own;
+    if (it.failedTwice && !routed && it.merged === null && !(n.type === "done" && ["merged", "closed", "parked"].includes(n.state))) {
+      n = { type: "ask", ask: it.failedTwice.ask, why: "two tries failed at this head" };
+    }
 
     // 4. The result's writes.
     let row2: ItemRow = { ...row1, version };
@@ -932,7 +939,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     // The branches that held the PR's conflict resolutions for a batch are AutoCraft's own: they go once the PR ended.
     if ((entering("merged") || entering("closed")) && facts.kind === "pr") {
-      for (const b of await taskData.resolutionBranches(db, item)) {
+      for (const b of await resolutionBranches(db, item)) {
         effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
       }
     }

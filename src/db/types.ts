@@ -1641,6 +1641,16 @@ export interface Jobs {
   effects: number | null;
 }
 
+export interface LandingRefusals {
+  repo: string;
+  number: number;
+  head: string;
+  why: string;
+  detail: string;
+  task_id: number | null;
+  at: string;
+}
+
 export interface LaneNext {
   lane: string;
   total: number;
@@ -2572,6 +2582,19 @@ export interface Repos {
   reconciled_at: string | null;
 }
 
+export interface Resolutions {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  head: string;
+  base: string;
+  commit_sha: string | null;
+  remote: string | null;
+  branch: string | null;
+  task_id: number | null;
+  at: string;
+}
+
 export interface ReviewBlockers {
   b_repo: string;
   b_number: number;
@@ -3285,6 +3308,7 @@ export interface DB {
   job_items: JobItems;
   job_log_chunks: JobLogChunks;
   jobs: Jobs;
+  landing_refusals: LandingRefusals;
   lane_next: LaneNext;
   lane_state: LaneState;
   leader_leases: LeaderLeases;
@@ -3360,6 +3384,7 @@ export interface DB {
   reporter_states: ReporterStates;
   reporter_tokens: ReporterTokens;
   repos: Repos;
+  resolutions: Resolutions;
   review_blockers: ReviewBlockers;
   review_followups: ReviewFollowups;
   review_gates: ReviewGates;
@@ -3529,6 +3554,7 @@ export interface DB {
   "main.job_items": JobItems;
   "main.job_log_chunks": JobLogChunks;
   "main.jobs": Jobs;
+  "main.landing_refusals": LandingRefusals;
   "main.lane_next": LaneNext;
   "main.lane_state": LaneState;
   "main.leader_leases": LeaderLeases;
@@ -3604,6 +3630,7 @@ export interface DB {
   "main.reporter_states": ReporterStates;
   "main.reporter_tokens": ReporterTokens;
   "main.repos": Repos;
+  "main.resolutions": Resolutions;
   "main.review_blockers": ReviewBlockers;
   "main.review_followups": ReviewFollowups;
   "main.review_gates": ReviewGates;
@@ -3777,6 +3804,7 @@ export const COLUMNS = {
   job_items: ["id", "job_id", "repo", "number", "outcome", "at", "ref"],
   job_log_chunks: ["job_id", "seq", "start", "next_start", "chunk", "at"],
   jobs: ["id", "step", "params", "requested_by", "requested_at", "state", "started_at", "ended_at", "progress", "summary", "error", "usage", "log_path", "pid", "cancel_requested_at", "cancel_requested_by", "repo", "items", "acted", "resumes", "crash_resumes", "lease_skips", "lease_skip_keys", "db_statements", "db_round_trips", "db_ms", "effects"],
+  landing_refusals: ["repo", "number", "head", "why", "detail", "task_id", "at"],
   lane_next: ["lane", "total", "items", "at"],
   lane_state: ["kind", "step", "repo", "value", "job_id", "at"],
   leader_leases: ["role", "holder", "epoch", "expires_ms"],
@@ -3852,6 +3880,7 @@ export const COLUMNS = {
   reporter_states: ["state_hash", "reporter", "expires_at", "verifier"],
   reporter_tokens: ["reporter", "github_id", "login", "token_enc", "version", "updated_at", "status"],
   repos: ["name", "owner", "visibility", "default_branch", "open_prs", "open_issues", "synced_at", "high_water", "reconciled_at"],
+  resolutions: ["id", "repo", "number", "head", "base", "commit_sha", "remote", "branch", "task_id", "at"],
   review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],
   review_followups: ["repo", "number", "head_oid", "issue_number", "url", "state", "at", "note"],
   review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures"],

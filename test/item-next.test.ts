@@ -31,6 +31,7 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     tries: {}, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: "aaa1111", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     ci: { head: "aaa1111", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
     review: { headAccepted: true, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null, recommendation: null },
@@ -147,53 +148,53 @@ describe("next() on a pull request", () => {
   test("a fork's branch that cannot take the default branch's workflow changes merges through a batch; a conflict is resolved for it, and only a failed resolution asks the author", () => {
     const covered = { ...pr().review, finalCovered: true };
     const fork = { ...pr().github, fork: true };
-    const skipped = { head: "aaa1111", since: null, work: 1, infra: 0, nothingToDo: true, forkWorkflows: true };
+    const skipped = { to: "own-side" as const, why: "fork-workflows" as const, resolution: null };
     // CI red with failures the default branch brought in and fixed since: the update pushed nothing, so a batch tests the PR on it.
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1" }], failingChecks: ["test"], noNewFailures: false, fromDefault: "ccc3333" };
     const updated = decide(pr({ row: approved(), review: covered, github: fork, ci: red }));
     assert.ok(updated.type === "start-task" && updated.task.kind === "update");
-    const batched = decide(pr({ row: approved(), review: covered, github: fork, ci: red, tries: { update: skipped } }));
+    const batched = decide(pr({ row: approved(), review: covered, github: fork, ci: red, landing: skipped }));
     assert.ok(batched.type === "merge" && batched.mode === "batch", "no second update and no CI fix of the default branch's failures");
 
     // Conflicting: the conflict is resolved on AutoCraft's side for a batch, and nobody is asked.
     const conflicting = { ...pr().merge, mergeable: "conflicting" as const };
-    const resolve = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: skipped } }));
+    const resolve = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, landing: skipped }));
     assert.ok(resolve.type === "start-task" && resolve.task.kind === "conflict" && resolve.task.trigger.batchResolve === true);
     // The same for a branch GitHub refused AutoCraft's push on for good (a fork with edits by maintainers off).
-    const denied = { head: "aaa1111", since: null, work: 1, infra: 0, nothingToDo: true, pushDenied: true };
-    const viaDenied = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: denied } }));
+    const denied = { to: "own-side" as const, why: "edits-off" as const, resolution: null };
+    const viaDenied = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, landing: denied }));
     assert.ok(viaDenied.type === "start-task" && viaDenied.task.kind === "conflict" && viaDenied.task.trigger.batchResolve === true);
-    const cleanDenied = decide(pr({ row: approved(), review: covered, github: fork, ci: { ...pr().ci, fresh: true }, tries: { update: denied } }));
+    const cleanDenied = decide(pr({ row: approved(), review: covered, github: fork, ci: { ...pr().ci, fresh: true }, landing: denied }));
     assert.ok(cleanDenied.type === "merge" && cleanDenied.mode === "batch", "a clean merge the branch refused goes to a batch");
     // Resolved: the batch merges the head with it, whatever the PR's own CI says (GitHub runs none on a conflicting PR).
-    const resolution = { head: "aaa1111", since: null, work: 0, infra: 0, resolution: { commit: "eee5555", at: "2026-11-29T09:30:00.000Z" } };
+    const resolution = { ...skipped, resolution: { commit: "eee5555", base: "ccc3333", at: "2026-11-29T09:30:00.000Z" } };
     const none = { ...pr().ci, state: "unreported" as const, total: 0 };
-    const queued = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, ci: none, tries: { update: skipped, conflict: resolution } }));
+    const queued = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, ci: none, landing: resolution }));
     assert.ok(queued.type === "merge" && queued.mode === "batch");
     // A batch found the resolution no longer merging with the default branch: it is made again.
     const stale = { ...conflicting, refused: { reason: "its conflict resolution does not merge", canClear: true, at: "2026-11-29T09:40:00.000Z", missingToken: false, stale: true, conflict: { main: "fff6666", commit: "eee5555" } } };
-    const again = decide(pr({ row: approved(), review: covered, github: fork, merge: stale, ci: none, tries: { update: skipped, conflict: resolution } }));
+    const again = decide(pr({ row: approved(), review: covered, github: fork, merge: stale, ci: none, landing: resolution }));
     assert.ok(again.type === "start-task" && again.task.kind === "conflict" && again.task.trigger.batchResolve === true);
     // A refusal of an older resolution, whenever it arrives, leaves the newer one to the batch.
     const older = { ...stale, refused: { ...stale.refused, conflict: { main: "fff6666", commit: "ddd4444" } } };
-    const kept = decide(pr({ row: approved(), review: covered, github: fork, merge: older, ci: none, tries: { update: skipped, conflict: resolution } }));
+    const kept = decide(pr({ row: approved(), review: covered, github: fork, merge: older, ci: none, landing: resolution }));
     assert.ok(kept.type === "merge" && kept.mode === "batch");
 
     // Two failed resolutions at the head: the author is asked once per head and the item waits for their push.
     const failed = { head: "aaa1111", since: null, work: 2, infra: 0 };
-    const asked = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: skipped, conflict: failed } }));
+    const asked = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, landing: skipped, tries: { conflict: failed } }));
     assert.ok(asked.type === "wait" && asked.wait.kind === "author");
     assert.ok(asked.effects.some((e) => e.kind === "ask-author" && /fork/.test(e.body)));
     // A branch in the repo itself is the maintainers' to settle, not the author's.
-    const own = decide(pr({ row: approved(), review: covered, github: { ...fork, fork: false }, merge: conflicting, tries: { update: denied, conflict: failed } }));
+    const own = decide(pr({ row: approved(), review: covered, github: { ...fork, fork: false }, merge: conflicting, landing: { ...denied, why: null }, tries: { conflict: failed } }));
     assert.ok(own.type === "ask" && own.ask.kind === "cannot" && !/fork/.test(own.ask.text));
     const later = { github: { ...fork, authorActiveAt: "2026-11-29T10:05:00.000Z" }, now: "2026-11-29T10:10:00.000Z" };
-    const replied = decide(pr({ row: approved({ wait: asked.wait }), review: covered, ...later, merge: conflicting, tries: { update: skipped, conflict: failed } }));
+    const replied = decide(pr({ row: approved({ wait: asked.wait }), review: covered, ...later, merge: conflicting, landing: skipped, tries: { conflict: failed } }));
     assert.ok(replied.type === "ask" && replied.ask.kind === "cannot", "an author who replied without pushing leaves it to the maintainers");
     // An earlier author wait the author answered (a review's ask) does not stand for this one: the author is asked.
     assert.ok(asked.type === "wait" && asked.wait.kind === "author");
     const review = { ...asked.wait, detail: { what: "push" as const, asked: "Please add the missing tests." } };
-    const fresh = decide(pr({ row: approved({ wait: review }), review: covered, ...later, merge: conflicting, tries: { update: skipped, conflict: failed } }));
+    const fresh = decide(pr({ row: approved({ wait: review }), review: covered, ...later, merge: conflicting, landing: skipped, tries: { conflict: failed } }));
     assert.ok(fresh.type === "wait" && fresh.effects.some((e) => e.kind === "ask-author"));
   });
 
@@ -204,17 +205,14 @@ describe("next() on a pull request", () => {
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "lint", check: "lint" }], failingChecks: ["lint"], noNewFailures: false };
     const plain = decide(pr({ row: approved(), review: covered, github: fork, ci: red }));
     assert.ok(plain.type === "start-task" && plain.task.kind === "ci-fix", "no sign of the fork route yet: the own CI gets its fix");
-    // Its update pushed nothing, or a fix of its own CI found nothing it could put on the head: no batch tested the head yet.
-    const viaUpdate = { update: { head: "aaa1111", since: null, work: 1, infra: 0, nothingToDo: true, forkWorkflows: true } };
-    const viaFix = { "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, forkWorkflows: true } };
-    for (const tries of [viaUpdate, viaFix]) {
-      const n = decide(pr({ row: approved(), review: covered, github: fork, ci: red, tries }));
-      assert.ok(n.type === "merge" && n.mode === "batch", "the batch on the current default branch decides");
-    }
-    assert.equal(endsWithoutProgress({ kind: "ci-fix", scope: null, pushes: true }, "nothing-to-do", { summary: "", forkWorkflows: [".github/workflows/ci.yml"] }), false, "that fix is no failed try");
+    // Its update or a fix of its own CI recorded that the branch cannot take the default branch: no batch tested the head yet.
+    const viaFix = { to: "own-side" as const, why: "fork-workflows" as const, resolution: null };
+    const n = decide(pr({ row: approved(), review: covered, github: fork, ci: red, landing: viaFix }));
+    assert.ok(n.type === "merge" && n.mode === "batch", "the batch on the current default branch decides");
+    assert.equal(endsWithoutProgress({ kind: "ci-fix", scope: null, pushes: true }, "nothing-to-do", { summary: "", landing: { why: "fork-workflows", detail: ".github/workflows/ci.yml" } }), false, "that fix is no failed try");
     // The batch's run of this head failed with the PR alone: that failure is the PR's own, and gets the CI fix.
     const alone = { ...pr().merge, failedAlone: { batch: 8, commit: "ddd4444", summary: null, failing: [{ id: "lint", check: "lint" }] } };
-    const fixed = decide(pr({ row: approved(), review: covered, github: fork, ci: { ...red, fresh: false }, merge: alone, tries: viaFix }));
+    const fixed = decide(pr({ row: approved(), review: covered, github: fork, ci: { ...red, fresh: false }, merge: alone, landing: viaFix }));
     assert.ok(fixed.type === "start-task" && fixed.task.kind === "ci-fix" && fixed.task.trigger.failedBatch?.id === 8);
   });
 

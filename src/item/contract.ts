@@ -243,13 +243,17 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * review automatically, so a person reviews it) come from a task's end (`FailedEnd.cannot`, src/task/contract.ts); the other
  * three from the merge facts.
  */
-/** `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a workflow file). */
+/**
+ * `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a protected
+ * branch, the app's missing workflows permission). `fork-workflows`: the push changes CI workflow files on the author's fork, which
+ * GitHub lets no app push, whatever its permissions.
+ */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
 /**
  * `upstream-closed`: a PR waits on another PR (LinkFacts.waitsOn) that was closed without a merge. `needed-by`: items with a goal
  * wait on this PR, which nobody started. `dependency-cycle`: the PR waits on an item that, along a chain of waits, waits on it.
  */
-export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "ci-silent" | "upstream-closed" | "needed-by" | "dependency-cycle";
+export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "upstream-closed" | "needed-by" | "dependency-cycle";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
@@ -314,7 +318,7 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
 /**
  * `main`: a refusal for the PR's CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `required`: the
  * checks GitHub requires that failed only where the default branch fails, so GitHub blocked the merge. `conflict`: a batch found
- * the PR's conflict resolution `commit` (`Tries.resolution`; null for a head that merged cleanly then) no longer merging with the
+ * the PR's conflict resolution `commit` (`Landing.resolution`; null for a head that merged cleanly then) no longer merging with the
  * default branch at `main`.
  */
 export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict };
@@ -377,16 +381,12 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
 
 /**
  * The retry counts of one task kind at one head since `ItemRow.triesSince` (design 3.5); a `do` task counts on its own
- * (`triesKey`). `lastTaskId`: the newest counted task of the key. `forkWorkflows`: a counted task of the key found the head on a
- * fork that cannot take the default branch, which brings in CI workflow changes (`TaskResult.forkWorkflows`). `own`: how many of
- * the `work` tries failed for AutoCraft's own fault (`FailedEnd.own`) under the code running now; such tries from before the
- * last release by new code are not in `work`. `resolution`: the newest conflict task at the head that left the merge of the default
- * branch to a batch (`TaskResult.resolution`), and when it ended, counted or not: a reset of the tries keeps it. `pushDenied`: GitHub refused a counted
- * task's push of the merge to the PR's branch for good (`TaskResult.pushDenied`).
+ * (`triesKey`). `lastTaskId`: the newest counted task of the key. `own`: how many of the `work` tries failed for AutoCraft's own
+ * fault (`FailedEnd.own`) under the code running now; such tries from before the last release by new code are not in `work`.
  */
 export type Tries = {
   head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean;
-  lastTaskId?: number; forkWorkflows?: boolean; pushDenied?: boolean; resolution?: { commit: string | null; at: string };
+  lastTaskId?: number;
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
 export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
@@ -589,6 +589,14 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
   return login === AUTO_RULE ? null : login;
 }
 
+/** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
+export function personOf(row: Pick<ItemRow, "approved" | "started">): string | null {
+  return [row.approved?.login, row.started?.login].find((l): l is string => !!l && l !== AUTO_RULE) ?? null;
+}
+
+/** Whether a person (not the automatic merge rule) started or approved the item. */
+export const startedByPerson = (row: Pick<ItemRow, "approved" | "started">): boolean => personOf(row) !== null;
+
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };
 
@@ -671,9 +679,27 @@ export type PrFacts = FactsBase & {
    * yet (read outside the reducer's transaction, `prefetchSensitive`). Absent for any other PR.
    */
   sensitive?: string[] | "unread";
+  /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
+  landing: Landing;
   ci: CiFacts;
   review: ReviewFacts;
   merge: MergeFacts;
+};
+
+/**
+ * Where AutoCraft's merge of the default branch into a PR lands. `branch`: on the PR's branch, through `update` or `conflict`.
+ * `own-side`: the branch cannot take it from AutoCraft, so a merge batch merges the PR's head with the default branch, and a
+ * conflict is resolved on AutoCraft's side for that batch. `why`: the merge brings CI workflow changes to a branch on the author's
+ * fork, which GitHub lets no app push (`fork-workflows`, while AutoCraft writes as the GitHub App); GitHub refused AutoCraft's push
+ * to a fork that allows no edits by maintainers (`edits-off`, until the mirror says it allows them or the tries are reset after the
+ * refusal); null when only a resolution keeps it there. Read from the mirror (head repository, maintainer edits), the GitHub
+ * identity and the refusal recorded at the head (src/data/landing, why `push-denied` there). `resolution`: the newest conflict
+ * resolution made for a batch at the head, kept whatever the tries count since.
+ */
+export type Landing = {
+  to: "branch" | "own-side";
+  why: "fork-workflows" | "edits-off" | null;
+  resolution: { commit: string | null; base: string; remote?: string; branch?: string; at: string } | null;
 };
 
 export type IssueFacts = FactsBase & {

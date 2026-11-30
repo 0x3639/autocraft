@@ -251,7 +251,7 @@ function cannotWhy(rule: string | null): string {
     case "too-large": return t("Too large to review automatically: a person reviews it");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
-    case "cannot-push": return t("AutoCraft cannot push to the PR's branch");
+    case "cannot-push": case "fork-workflows": return t("AutoCraft cannot push to the PR's branch");
     case "ci-silent": return t("No check ran at this head");
     case "upstream-closed": return t("A pull request it depends on was closed without merging");
     case "needed-by": return t("Started work waits on this pull request, which nobody started");

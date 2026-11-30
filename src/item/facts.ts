@@ -7,7 +7,7 @@ import { stuckHeads } from "../merge/mergeable.ts";
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, BUILD_CHECK_NAME, autoRepinText, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
+  type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
@@ -49,7 +49,10 @@ import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
 import { loadRouteView, ownRunner, runnerRoute } from "../runner/core-route.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { knownOwner, ownerOf } from "../owners.ts";
+import { ownerOf } from "../owners.ts";
+import { isFork } from "../github/pushable.ts";
+import { githubIdentity } from "../github/identity.ts";
+import { loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
 // ---- seams ------------------------------------------------------------------------------------------------------------------
@@ -951,12 +954,6 @@ const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) 
 const repinTextsOf = (specs: readonly (Task | TaskSpec)[]): string[] =>
   specs.flatMap((s) => (s.kind === "do" && s.trigger.preset === "autorepin" && s.instruction !== null && (!("state" in s) || s.state === "queued" || s.state === "running") ? [s.instruction] : []));
 const prState = (s: string | null | undefined): "open" | "merged" | "closed" => (s === "OPEN" ? "open" : s === "MERGED" ? "merged" : "closed");
-/** A head from another repository; an unknown owner counts as a fork, the stricter reading for fork runs. */
-const isFork = (repo: string, headRepo: string | null): boolean => {
-  if (!headRepo) return false;
-  const owner = knownOwner(repo);
-  return owner === null || headRepo.toLowerCase() !== `${owner}/${repo}`.toLowerCase();
-};
 
 /**
  * The red-main PRs among `prs`, by `<repo>#<n>`, with the default-branch head each was cut from. A PR is one only when AutoCraft
@@ -972,7 +969,7 @@ export function redMainPrs(prs: { item: ItemKey; headRef: string | null; headRep
     const head = p.headRef ? redMainHead(p.headRef) : null;
     if (!head || !p.headRepo) continue;
     const headOwner = p.headRepo.split("/")[0]!.toLowerCase();
-    const own = !isFork(p.item.repo, p.headRepo) || (!!pipelineLogin && headOwner === pipelineLogin.toLowerCase());
+    const own = !isFork({ repo: p.item.repo, head_repo: p.headRepo }) || (!!pipelineLogin && headOwner === pipelineLogin.toLowerCase());
     if (own) out.set(keyOf(p.item), head);
   }
   return out;
@@ -1071,13 +1068,15 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
   // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
   const releasedAt = (await loadCoreHealth(db)).releasedAt ?? null;
-  const [commentStats, batchRows, mainFails, tries, outside, pool] = await db.together(() => Promise.all([
+  const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity] = await db.together(() => Promise.all([
     Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...redHeads].map(async ([key, sha]) => [key, await loadMainFailures(db, key.slice(0, key.lastIndexOf("#")), sha)] as const)).then((xs) => new Map(xs)),
     Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince, releasedAt)] as const)).then((xs) => new Map(xs)),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     workspacePool(db, envs),
+    loadLanding(db, prKeys.flatMap((k) => { const head = headOfItem(k); return head ? [{ ...k, head }] : []; })),
+    prKeys.length ? githubIdentity(db) : Promise.resolve(null),
   ]));
   // A batch that failed with this PR alone at its head; a person's close or requested changes is a refusal, not a CI failure.
   const aloneOf = new Map(prKeys.flatMap((k) => {
@@ -1324,9 +1323,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       ...base, kind: "pr",
       github: {
         state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, author,
-        authorActiveAt: maxIso(pushedAt, commented), fork: isFork(k.repo, it.head_repo),
+        authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
       },
+      landing: landingOf(landings.get(key), {
+        fork: isFork({ repo: k.repo, head_repo: it.head_repo }), editsOff: !(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), app: identity === "app", triesSince: row.triesSince,
+      }),
       redMain,
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? { sensitive: sensitiveCache.get(sensitiveKey(k, head)) ?? "unread" } : {}),
@@ -1337,6 +1339,22 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     out.set(key, facts);
   }
   return out;
+}
+
+/**
+ * Where AutoCraft's merge of the default branch lands for a PR (PrFacts.landing): on AutoCraft's side while a refusal of that merge
+ * recorded at the head still holds, or once a conflict resolution was made there for a batch. A workflow refusal holds on a fork
+ * while AutoCraft writes as the GitHub App, which GitHub lets push no workflow change to a fork. A refused push holds on a fork
+ * that allows no edits by maintainers (`edits-off`), until the mirror says it allows them or the tries were reset after it.
+ */
+export function landingOf(stored: { refusal: LandingRefusal | null; resolution: Resolution | null } | undefined, b: { fork: boolean; editsOff: boolean; app: boolean; triesSince: string | null }): Landing {
+  const r = stored?.refusal ?? null;
+  const why = !r || !b.fork ? null
+    : r.why === "fork-workflows" ? (b.app ? "fork-workflows" : null)
+    : b.editsOff && !(b.triesSince !== null && b.triesSince > r.at) ? "edits-off" : null;
+  const resolution = stored?.resolution ?? null;
+  if (!why && !resolution) return { to: "branch", why: null, resolution: null };
+  return { to: "own-side", why, resolution };
 }
 
 /**
