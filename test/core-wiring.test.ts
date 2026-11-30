@@ -230,7 +230,7 @@ test("a Discord-sent reply effect reaches the Discord writer through installEffe
   try {
     const { db, item } = await startedPr(t);
     const sent: { channel: string; body: any }[] = [];
-    installEffectWriters(coreWriters({ discord: () => ({ createMessage: async (channel: string, body: any) => { sent.push({ channel, body }); return { id: "1" } as never; } }) }));
+    installEffectWriters(coreWriters({ discord: () => ({ createMessage: async (channel: string, body: any) => { sent.push({ channel, body }); return { id: "1" } as never; }, startThread: async () => ({ id: "2" }) }), discordKeys: () => null }));
     await enqueue(db, [{ item, as: null, key: "reply:d1", kind: "reply", via: "discord", ref: replyRef({ guildId: "11", channelId: "22", messageId: "33" }), body: "Answer." }], START);
     await effectsStep(db, START, { querier: null });
     assert.equal(sent.length, 1);

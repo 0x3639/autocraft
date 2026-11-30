@@ -1,7 +1,7 @@
 // The item chat's composer: one box for commands, answers, questions and notes, the same text as on every other surface. A status
 // row says when no Task Runner can read free text or when runners are busy; under the box a live line says what a plain command
-// runs (read by the parser the server runs), that a note to @login runs nothing, or that free text needs a Task Runner. Plain
-// commands and notes go out without one.
+// runs (read by the parser the server runs), that a note to @login runs nothing, or that free text only runs when it reads clearly
+// without a Task Runner. Every message goes out: free text is read on the server, which replies with what ran.
 import { useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { PaperPlaneRightIcon } from "@phosphor-icons/react";
@@ -44,18 +44,18 @@ export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
   const to = noteRecipients(draft, slug);
   const plain = to.length ? null : plainReading(draft, question, { slug, repo });
   const free = !!draft.trim() && plain === null && !to.length;
-  const blocked = free && talk.state === "none";
+  const unaided = free && talk.state === "none";
   const status = !draft.trim() ? ""
     : to.length ? t("A note to {people}. It runs nothing.", { people: to.map((x) => `@${x}`).join(", ") })
     : plain !== null ? t("Runs: {cmd}", { cmd: plain })
-    : blocked ? t("Needs a Task Runner to read. Commands such as merge or hold run without one.")
+    : unaided ? t("With no Task Runner free, only a message that reads clearly without one runs. Commands such as merge or hold always run.")
     : talk.state === "busy" ? (talk.ahead ? t("Read when a Task Runner frees up ({n} calls ahead).", { n: talk.ahead }) : t("Read when a Task Runner frees up."))
     : "";
   const label = question ? t("Answer: yes, or say what to do instead") : t("Message AutoCraft");
 
   const send = async () => {
     const body = draft.trim();
-    if (!body || busy || blocked) return;
+    if (!body || busy) return;
     setBusy(true);
     onDraft("");
     const ok = await onSend(body);
@@ -84,9 +84,9 @@ export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
         <Textarea ref={box} id={id} rows={2} value={draft} onChange={(e) => onDraft(e.target.value)} placeholder={label}
           onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void send(); } }}
           className="min-w-0 flex-1 resize-none" />
-        <Button type="submit" variant="primary" icon={PaperPlaneRightIcon} loading={busy} disabled={!draft.trim() || blocked} className="max-md:h-11">{t("Send")}</Button>
+        <Button type="submit" variant="primary" icon={PaperPlaneRightIcon} loading={busy} disabled={!draft.trim()} className="max-md:h-11">{t("Send")}</Button>
       </div>
-      <p role="status" aria-live="polite" className={cn("mt-1 min-h-4 text-xs", blocked ? "text-warn" : "text-ink/65")}>{status}</p>
+      <p role="status" aria-live="polite" className={cn("mt-1 min-h-4 text-xs", unaided ? "text-warn" : "text-ink/65")}>{status}</p>
     </form>
   );
 }

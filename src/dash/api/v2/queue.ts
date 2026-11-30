@@ -1,7 +1,7 @@
 // The merge queue on the new core: each repo's merge order from queueOf() with the item's view. GET /api/v2/queue?repo=
 import { loadCards } from "../../../data/views/core-items.ts";
 import { loadItemRows } from "../../../data/item/index.ts";
-import { itemId } from "../../../item/contract.ts";
+import { itemId, WEIGHT_DEFAULT } from "../../../item/contract.ts";
 import { views } from "../../../item/view.ts";
 import { queueOf } from "../../../merge/adapter.ts";
 import type { Req } from "../../types.ts";
@@ -28,9 +28,12 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
       const row = rows.get(itemId(e.item));
       const quiet = veiled(r, e.item);
       const { title, author, url, githubState, draft, createdAt, updatedAt, line, label, delayed } = veilEntry(r, v, cards.get(refOf(e.item)));
+      // A veiled entry keeps only its place and freshness: who approved it, its weight, head, merge mode and batch stay blank.
       entries.push({
-        title, author, url, githubState, draft, createdAt, updatedAt, item: e.item, place: i + 1, approver: e.approver, weight: e.rank.weight, head: e.head, mode: row?.mergeQueued?.mode ?? null,
-        fresh: e.fresh, batch: v.queue?.batch ?? null, redMain: e.rank.redMain, line, label, delayed,
+        title, author, url, githubState, draft, createdAt, updatedAt, item: e.item, place: i + 1, fresh: e.fresh, line, label, delayed,
+        ...(quiet
+          ? { approver: null, weight: WEIGHT_DEFAULT, head: "", mode: null, batch: null, redMain: false }
+          : { approver: e.approver, weight: e.rank.weight, head: e.head, mode: row?.mergeQueued?.mode ?? null, batch: v.queue?.batch ?? null, redMain: e.rank.redMain }),
         refused: r.staff && !quiet ? row?.mergeRefused?.reason ?? null : null,
       });
     });

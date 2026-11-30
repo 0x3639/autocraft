@@ -505,6 +505,18 @@ export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Pro
   return !!(await q.get(q.k.selectFrom("item_events").select("id").where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey)));
 }
 
+/**
+ * What a person's command or answer under `eventKey` on the item came to: its history line (null when it has none) and whether
+ * it ran commands (an answer read as nothing did not); null when the item has no event under the key.
+ */
+export async function saidEventOf(db: Db, item: ItemKey, eventKey: string): Promise<{ line: string | null; ran: boolean } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_events").select(["kind", "data", "line"]).where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey));
+  if (!r) return null;
+  const data = parse<{ commands?: unknown } | null>(r.data, null);
+  return { line: r.line, ran: r.kind === "command" || (r.kind === "answer" && Array.isArray(data?.commands)) };
+}
+
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */
 export async function eventLines(db: Db, item: ItemKey, o?: { limit?: number; before?: number }): Promise<EventLine[]> {
   const q = queryDb(db);
