@@ -530,6 +530,11 @@ test("a fix-up and a review and implement sent before the review carry on from i
   assert.deepEqual(fixed.parts.filter((p) => p.state === "planned").map((p) => p.n), [1, 3]);
   assert.ok(fixed.parts.every((p) => !p.recommended), "the fixes are the person's: a failure asks them");
   assert.deepEqual([fixed.goal, fixed.approved, fixed.afterReview], ["review", null, null]);
+  // With a merge approval only what blocks or what the recommendation fixes is planned; the rest are follow-ups.
+  const merging = applyCommands(rowOf(1), [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], by, { question: null, head: "h1", live }).row;
+  const recFix: RunEnd = { ...review, result: { ...review.result!, recommendation: { text: "Fix 1, then merge.", commands: [{ word: "fix", parts: [1] }, { word: "merge", fullReview: false }] } } };
+  const approvedFix = applyIntent({ ...merging, state: "working" }, ended, { facts: null, task: reviewTask("full"), end: recFix }).row;
+  assert.deepEqual(approvedFix.parts.filter((p) => p.state === "planned").map((p) => p.n), [1]);
   const plain = applyCommands(rowOf(1), [{ word: "review" }], by, { question: null, head: "h1", live }).row;
   assert.ok(applyIntent({ ...plain, state: "working" }, ended, { facts: null, task: reviewTask("full"), end: review }).row.parts.every((p) => p.state === "listed"), "a review alone plans nothing");
 

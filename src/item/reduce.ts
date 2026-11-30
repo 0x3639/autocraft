@@ -648,8 +648,9 @@ function fixedBy(task: Task, result: TaskResult): Set<number> {
  */
 function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): void {
   const approved = row.goal === "merge" && row.approved !== null;
-  // A person's fix-up sent before anything was listed: the full review's findings are theirs to fix, approved or not.
-  const fixUp = row.kind === "pr" && row.afterReview === "fix-up" && task.kind === "review" && task.scope === "full";
+  // A person's fix-up sent before anything was listed, with no merge approval: the full review's findings are theirs to fix. An
+  // approved item plans only the blocking and recommended ones; the rest are follow-ups (owner, 11-26).
+  const fixUp = !approved && row.kind === "pr" && row.afterReview === "fix-up" && task.kind === "review" && task.scope === "full";
   const fixes = approved && rec ? rec.commands.flatMap((c) => (c.word === "fix" ? [c.parts] : [])) : [];
   const named = new Set(fixes.flatMap((p) => p ?? []));
   const recommends = (n: number) => fixes.includes(null) || named.has(n);

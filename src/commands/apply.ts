@@ -281,9 +281,9 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         if (planned.length) lines.push(t("Planned: part {parts}.", { parts: listOf(planned) }));
         if (done.length) lines.push(t("Part {parts} is fixed already.", { parts: listOf(done) }));
         if (c.parts === null && !planned.length && !done.length) {
-          lines.push(!fixUpBlind ? t("Nothing is listed to fix yet: a full review finds what to fix first.")
+          const approved = r.approved !== null || list.some((x) => x.word === "merge");
+          lines.push(!fixUpBlind || approved ? t("Nothing is listed to fix yet: a full review finds what to fix first.")
             : !unstarted ? t("Nothing is listed to fix yet: a full review finds what to fix, and AutoCraft fixes it.")
-            : list.some((x) => x.word === "merge") ? t("Fix-up started by {login}: a full review finds what to fix, and AutoCraft fixes it.", who)
             : t("Fix-up started by {login}: a full review finds what to fix, AutoCraft fixes it, and it comes back with one recommendation.", who));
         }
         break;
@@ -392,8 +392,9 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         break;
     }
   }
-  // Set after the loop: a merge in the same message ("fix-up and merge") starts its goal after the fix-up.
-  if (fixUpBlind && r.goal !== null) r.afterReview = "fix-up";
+  // Set after the loop: a merge in the same message ("fix-up and merge") starts its goal after the fix-up. An item approved for
+  // merge plans the review's blocking and recommended findings anyway (reduce.ts addFindings), and the rest are follow-ups.
+  if (fixUpBlind && r.goal !== null && r.approved === null) r.afterReview = "fix-up";
   // A hold, backlog, close or release ends every pushing request of this message too; a question asked beside it still runs.
   const kept = all ? tasks.filter((x) => !x.pushes) : tasks;
   return {

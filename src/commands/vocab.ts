@@ -40,7 +40,7 @@ export const COMMANDS: readonly CommandDef[] = [
   {
     word: "fix-up", usage: "fix-up", aliases: ["fixup", "fix up"], entry: "fixup",
     short: tk("Start at Fix-up: fix what the review found."),
-    does: tk("Plans every finding nobody dropped and fixes them. With nothing found yet, a full review runs first and AutoCraft fixes what it finds, apart from code that belongs upstream. With merge, it then merges on green CI; without merge, it comes back with one recommendation and merges only after a merge approval. fix alone means the same."),
+    does: tk("With findings listed, plans every one nobody dropped and fixes them. With nothing found yet, a full review runs first. Without a merge approval, AutoCraft fixes what it finds, apart from code that belongs upstream, and comes back with one recommendation. With merge, it makes the blocking and recommended fixes, the other findings become follow-ups, and it merges on green CI. fix alone means the same."),
     back: tk("When the work is done, with one recommendation. If the merge is approved: only at a blocker."),
     example: "fix-up and merge",
   },
