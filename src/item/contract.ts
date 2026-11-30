@@ -694,9 +694,11 @@ export type PrFacts = FactsBase & {
    * A red-main PR's branch, change and default branch; absent for any other PR (a red-main PR without it reads as `unread`).
    * `change`: whether the head differs from the default branch it merges into (GitHub's changed files, additions and
    * deletions of the head); `unread` while the mirror has none. `main`: the default branch's newest head and whether it counts
-   * as red; null with no head stored. A red-main PR with no change merges nothing: it is closed once the default branch is green.
+   * as red, and while it is red its settled red head `at` and the failing `checks` there that are not optional; null with no head
+   * stored. `targetsAt`: the default-branch head whose stored failures are `redMain`. A red-main PR with no change merges
+   * nothing: it is closed once the default branch is green; while the default branch is red its CI fix starts from those failures.
    */
-  redMainChange?: { branch: string; change: "none" | "some" | "unread"; main: { sha: string; red: boolean } | null };
+  redMainChange?: { branch: string; change: "none" | "some" | "unread"; main: { sha: string; red: boolean; at?: string; checks?: string[] } | null; targetsAt?: string };
   /**
    * The sensitive-content reasons of the current head (src/core/sensitive.ts: README, brand files, CI and build configuration,
    * third-party links), loaded only for a goal-merge PR the automatic rule alone approved: the rule's intake checks the head it

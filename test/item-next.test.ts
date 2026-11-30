@@ -303,9 +303,28 @@ describe("next() on a pull request", () => {
     assert.ok(changed.type === "merge");
     const empty = decide(pr({ row: rowRm, redMain, redMainChange: { branch, change: "none", main: green } }));
     assert.ok(empty.type === "wait" && empty.effects.some((e) => e.kind === "close-red-main-pr" && e.branch === branch));
-    // Green CI with nothing on it while the default branch still counts as red: nothing merges, the default branch's CI decides.
-    const stillRed = decide(pr({ row: rowRm, redMain, redMainChange: { branch, change: "none", main: { sha: "ccc3333", red: true } } }));
-    assert.ok(stillRed.type === "wait" && stillRed.wait.ref === `main:${REPO}` && !stillRed.effects.length);
+    assert.ok(empty.type === "wait" && !empty.wait.ref.startsWith("main:"), "the close waits for GitHub, not for the default branch's failures");
+  });
+
+  test("a red-main PR with no change whose CI does not fail its targets starts its CI fix from the default branch's failures", () => {
+    // A CI that picks its jobs by changed paths runs none for the empty commit: only an optional check fails, while the default
+    // branch is red at its settled head in the targets' check.
+    const redMain = [{ id: "test suite::flaky", check: "test 1/3" }];
+    const rowRm = approved({ approved: { ...MIRA, via: "red-main" } });
+    const branch = `autocraft/red-main-${"a".repeat(40)}`;
+    const main = { sha: "ddd4444", red: true, at: "ccc3333", checks: ["test 1/3"] };
+    const optionalOnly = { ...pr().ci, state: "red" as const, failing: [{ id: "check:sonar", check: "sonar" }], failingChecks: ["sonar"], noNewFailures: true as const };
+    for (const ci of [pr().ci, optionalOnly]) {
+      const next = decide(pr({ row: rowRm, redMain, ci, redMainChange: { branch, change: "none", main, targetsAt: "ccc3333" } }));
+      assert.ok(next.type === "start-task" && next.task.kind === "ci-fix", `a CI fix, not a wait for the default branch it is there to fix (${next.type})`);
+      assert.equal(next.task.trigger.ciAt, "ccc3333");
+      assert.equal(next.task.trigger.redMain, true);
+      assert.deepEqual(next.task.trigger.failingChecks, ["test 1/3"]);
+      assert.deepEqual(next.task.trigger.failingTests, ["test suite::flaky"]);
+    }
+    // With the targets unread it still starts, from the default branch's failing checks by name.
+    const unread = decide(pr({ row: rowRm, redMain: [], redMainChange: { branch, change: "none", main } }));
+    assert.ok(unread.type === "start-task" && unread.task.trigger.ciAt === "ccc3333" && unread.task.trigger.failingChecks?.[0] === "test 1/3");
   });
 
   test("a PR that failed alone in a batch goes to its CI fix, and a re-approval keeps the full review", () => {

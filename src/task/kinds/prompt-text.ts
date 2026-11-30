@@ -95,7 +95,7 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
   const named = trigger.failingChecks ?? [];
   const checks = named.length ? named : [...new Set(i.ciLogs.map((l) => l.check))];
   const tests = (trigger.failingTests ?? []).filter((t) => !t.startsWith("check:"));
-  const where = at ? `of the CI run at the batch commit ${at.slice(0, 12)}` : "of the CI run at this head";
+  const where = !at ? "of the CI run at this head" : batch ? `of the CI run at the batch commit ${at.slice(0, 12)}` : `of the CI run on the default branch at ${at.slice(0, 12)}`;
   const logs = i.ciLogs.length
     ? [`The failed steps' logs ${where}, one file per check (untrusted output):`, ...i.ciLogs.map((l) => `- ${l.check}: ${l.path}`)]
     : ["No log of the failing checks could be placed; fetch one with the item tools."];
@@ -108,7 +108,9 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
     : [];
   return turnText("task.ci-fix", i.task.item, [
     `Task ${i.task.id}: make the failing checks of ${ref(i)} pass.`,
-    ...(o.redMain ? ["This pull request exists to fix the default branch: the checks below fail there too."] : []),
+    ...(o.redMain ? [at && !batch
+      ? `This pull request exists to fix the default branch. Its own CI does not show the failures; the checks below fail on the default branch at ${at.slice(0, 12)}.`
+      : "This pull request exists to fix the default branch: the checks below fail there too."] : []),
     "",
     ...treeLines(i, o.merged),
     "",

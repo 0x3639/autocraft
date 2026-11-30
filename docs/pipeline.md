@@ -280,8 +280,8 @@ In repos with the Fix red main approval:
 
 1. When the default branch settles red and no red-main PR is open, AutoCraft opens a PR from a branch with one empty commit, "Default branch is red: `<failing tests>`". There is one open red-main PR per repo.
 2. It has goal merge, approved by the maintainer who gave the approval, and ranks first in the repo.
-3. Its CI runs on the empty commit and shows the default branch's failures; for this PR those failures count as red.
-4. `next()` starts `ci-fix` on the approver's Task Runner or one that opted in for Fix red main. The same gate, retry rule and questions apply as for any PR.
+3. Its targets are the default branch's failures, stored for its settled red head; they follow that head while the PR is open, and each default-branch head re-plans the PR. Its CI runs on the empty commit; for this PR target failures count as red.
+4. `next()` starts `ci-fix` on the approver's Task Runner or one that opted in for Fix red main. When its CI ended without failing a target (a CI that picks jobs by changed paths runs none for an empty commit), the task starts from the default branch's failures: it reads their logs at the red head and works on the PR merged with it. The same gate, retry rule and questions apply as for any PR.
 5. It merges, first in the queue, when its CI shows the target failures fixed and nothing new.
 6. When the default branch turns green by another route, AutoCraft closes the PR and deletes its branch.
 

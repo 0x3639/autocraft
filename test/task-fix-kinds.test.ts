@@ -88,7 +88,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
     enqueue: async (_db, effects) => effects.map(() => 0),
     followUpEffects: async () => [],
     postMergeReviewDue: async () => false,
-    onMainCi: async () => {},
+    onMainCi: async () => null,
     emit: async () => {},
   };
   return { s, deps, add, spec };
@@ -233,6 +233,16 @@ test("ci-fix: a PR that failed alone in a merge batch is seeded at its head merg
     });
     assert.equal(seed?.commit, MERGED, "the batch's failure is reproduced on a merge, not at the bare head");
     assert.deepEqual(parents, [[HEAD, BASE]], "the head is merged with the commit the batch was built on");
+
+    // A red-main PR whose own CI does not show the failures: seeded at its head merged with the red default-branch head they were read at.
+    parents.length = 0;
+    const redMain: Task = { ...task, trigger: { failingChecks: ["gate / test"], failingTests: ["decode_empty"], ciAt: BASE, redMain: true } };
+    await mergedSeed(db, redMain, {
+      source: async () => ({ git, head: HEAD, defaultBranch: "main", defaultHead: MAIN }),
+      tested: async () => { throw new Error("a default-branch failure reads no pull_request run"); },
+      identity: async () => ({ name: "AutoCraft", email: "autocraft@example.invalid" }),
+    });
+    assert.deepEqual(parents, [[HEAD, BASE]], "the head is merged with the red default-branch head");
   } finally {
     await t.close();
   }

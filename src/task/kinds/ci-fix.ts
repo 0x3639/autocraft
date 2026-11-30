@@ -79,9 +79,10 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   let named: string | null;
   const batch = task.trigger.ciAt !== undefined ? task.trigger.failedBatch?.id : undefined;
   if (task.trigger.ciAt !== undefined) {
-    // A batch is built on the default branch, or on the cars ahead of it in the train, whose bottom stands on `root_sha`.
+    // A batch is built on the default branch, or on the cars ahead of it in the train, whose bottom stands on `root_sha`. With no
+    // batch, `ciAt` is the default-branch head whose failures the task fixes (a red-main PR whose own CI does not show them).
     const b = batch !== undefined ? (await loadBatches(db, [batch])).get(batch) : undefined;
-    named = b ? b.root_sha ?? b.base_sha : null;
+    named = batch === undefined ? task.trigger.ciAt : b ? b.root_sha ?? b.base_sha : null;
   } else {
     const tested = await (deps.tested ?? readTested)(task.item.repo, task.item.number, head);
     if (!tested.merge) return null;

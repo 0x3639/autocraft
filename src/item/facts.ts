@@ -19,7 +19,7 @@ import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, lo
 import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
-import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type RunApproval } from "../data/merge/index.ts";
+import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
@@ -39,7 +39,7 @@ import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
 import type { Reading } from "../task/ci-logs.ts";
-import { mainNow, redMainHead, redMainIntentKey, redMainState, type RedMainState } from "./red-main.ts";
+import { mainNow, redMainHead, redMainIntentKey, redMainState, type MainNow, type RedMainState } from "./red-main.ts";
 import { AUTOREPIN_TRIGGER, implementedCloseKey } from "./next.ts";
 import type { RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
@@ -670,7 +670,12 @@ async function fromDefault(db: Db, reads: RepoReads, item: ItemKey, head: string
     const settled = settledOf(now) ? now : rows.filter((h) => h.head_sha !== current && settledOf(h) !== null).sort(newestFirst)[0];
     if (!settled || settledOf(settled) !== "red" || !(await holds(settled.head_sha))) return {};
     const red = await reads.red(repo);
-    return { onDefault: { sha: settled.head_sha, checks: [...new Set(failing.flatMap((f) => (f.check ? [f.check] : [])))], ...(red.pr || red.opening ? { redMainPr: true as const } : {}) } };
+    // Failures read from a log with no check named are the default branch's failing checks there.
+    const named = [...new Set(failing.flatMap((f) => (f.check ? [f.check] : [])))];
+    const checks = named.length ? named : checkNamesOf(settled.failing);
+    // A wait for the default branch names the checks it waits on; with none to name the failure is the PR's to fix.
+    if (!checks.length) return {};
+    return { onDefault: { sha: settled.head_sha, checks, ...(red.pr || red.opening ? { redMainPr: true as const } : {}) } };
   }
   const red = rows.filter((h) => h.head_sha !== current && settledOf(h) === "red").sort(newestFirst).slice(0, FROM_DEFAULT_HEADS);
   const matched: string[] = [];
@@ -989,11 +994,27 @@ export function redMainPrs(prs: { item: ItemKey; headRef: string | null; headRep
   return out;
 }
 
+/** The names in a stored default-branch head's `failing` list; none when it is malformed. */
+function checkNamesOf(failing: string | null | undefined): string[] {
+  try { return [...new Set((JSON.parse(failing ?? "[]") as { name?: string }[]).map((f) => f.name ?? "").filter(Boolean))]; } catch { return []; }
+}
+
 /** Whether a PR's head differs from its base, by GitHub's counts of the head; `unread` while the mirror has none. */
 function changeOf(it: { changed_files: number | null; additions: number | null; deletions: number | null }): "none" | "some" | "unread" {
   const counts = [it.changed_files, it.additions, it.deletions];
   if (counts.some((n) => n !== null && Number(n) > 0)) return "some";
   return counts.every((n) => n !== null) ? "none" : "unread";
+}
+
+/**
+ * A red-main PR's RedMainChange. `targetsAt`: the default-branch head whose stored failures are the targets. `checks`: while the
+ * default branch is red, its failing checks that are not optional: the targets' checks, else the names failing at its red head.
+ */
+function redMainChangeOf(it: { head_ref: string | null; changed_files: number | null; additions: number | null; deletions: number | null }, now: MainNow | null, fails: MainFailures | null, optional: string[]): NonNullable<PrFacts["redMainChange"]> {
+  const targetChecks = fails ? [...new Set(failuresOf(fails.keys).flatMap((t) => (t.check ? [t.check] : [])))] : [];
+  const main = !now ? null : !now.red || !now.at ? { sha: now.sha, red: now.red }
+    : { sha: now.sha, red: true, at: now.at, checks: targetChecks.length && fails?.headSha === now.at ? targetChecks : (now.failing ?? []).filter((c) => !optional.includes(c)) };
+  return { branch: it.head_ref ?? "", change: changeOf(it), main, ...(fails ? { targetsAt: fails.headSha } : {}) };
 }
 
 /** The row carries the red-main intent: only src/item/red-main.ts gives a command with via `red-main`, and the reducer keeps the targets it found. */
@@ -1084,10 +1105,23 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
   // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
   const releasedAt = (await loadCoreHealth(db)).releasedAt ?? null;
+  // A red-main PR's targets follow the default branch: while it is red, the failures stored for its settled red head; else
+  // (or while that head's are unread) those of the head the branch was cut from.
+  const mainNows = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, await mainNow(db, r, nowMs)] as const))));
+  const targetHeads = new Map<string, string[]>([...redHeads].map(([key, cut]) => {
+    const now = mainNows.get(key.slice(0, key.lastIndexOf("#")));
+    return [key, now?.red && now.at && now.at !== cut ? [now.at, cut] : [cut]];
+  }));
   const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity] = await db.together(() => Promise.all([
     Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
-    Promise.all([...redHeads].map(async ([key, sha]) => [key, await loadMainFailures(db, key.slice(0, key.lastIndexOf("#")), sha)] as const)).then((xs) => new Map(xs)),
+    Promise.all([...targetHeads].map(async ([key, shas]) => {
+      for (const sha of shas) {
+        const f = await loadMainFailures(db, key.slice(0, key.lastIndexOf("#")), sha);
+        if (f?.state === "read") return [key, f] as const;
+      }
+      return [key, null] as const;
+    })).then((xs) => new Map(xs)),
     Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince, releasedAt)] as const)).then((xs) => new Map(xs)),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     workspacePool(db, envs),
@@ -1140,7 +1174,6 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     return h && !(m?.head_oid === h && (m.mergeable === "MERGEABLE" || m.mergeable === "CONFLICTING")) ? [[keyOf(k), h] as const] : [];
   }));
   const stuck = await stuckHeads(db, unknownHeads);
-  const mainNows = new Map<string, ReturnType<typeof mainNow>>();
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
   // While a repo's merges are paused, the merges that end the pause (endsMergeBreaker) read their texts and the pause's causes.
@@ -1266,8 +1299,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
     }), rerunInFlight);
     const fails = mainFails.get(key);
-    const redMain = isRedMain ? (fails?.state === "read" ? failuresOf(fails.keys) : []) : null;
-    const redMainChange = isRedMain ? { branch: it.head_ref ?? "", change: changeOf(it), main: await (mainNows.get(k.repo) ?? mainNows.set(k.repo, mainNow(db, k.repo, nowMs)).get(k.repo)!) } : undefined;
+    const redMain = isRedMain ? (fails ? failuresOf(fails.keys) : []) : null;
+    const redMainChange = isRedMain ? redMainChangeOf(it, mainNows.get(k.repo) ?? null, fails ?? null, optionalOf(k.repo)) : undefined;
     const fork = forkRuns(approval, head);
     const readAt = reads.get(key) ?? null;
     const accepted = acceptedBy(edges, row.acceptedHead, head, readAt);

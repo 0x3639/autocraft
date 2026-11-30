@@ -133,11 +133,12 @@ export async function reduce(db: Db, event: Event, o?: { after?: string; deps?: 
 }
 
 async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string): Promise<Reduced[]> {
-  if (event.kind === "main-ci") await db.write(() => d.onMainCi(db, event.repo, event.head, event.red, event.failing, event.at));
+  const redMainPr = event.kind === "main-ci" ? await db.write(() => d.onMainCi(db, event.repo, event.head, event.red, event.failing, event.at)) : null;
   const items = event.kind === "time-due" ? await d.waitsDue(db, event.at, { after }) : event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
   // A question's cause can read the default branch: a failed-alone batch is set aside once the branch moves past its base, and
   // failures can be the default branch's. Questions carry no re-check key, so each default-branch head re-runs the repo's.
   if (event.kind === "main-ci") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
+  if (redMainPr) items.push(redMainPr);
   // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any
   // layer, so every infra wait is re-checked (queuedHold tries again at once), and a failed-twice question whose tries were
   // own faults loses its cause, so the step is tried again under the new code.
