@@ -53,7 +53,7 @@ export async function inbox(db: Db, login: string): Promise<Question[]> {
   return await openQuestionsFor(db, login);
 }
 
-/** Who a new question goes to: the starter, the approver and the item's chat participants (notes' writers and recipients too). */
+/** Who a new question goes to: the starter, the approver, the item's chat participants, and notes' writers and recipients who maintain the repo. */
 export async function inboxOf(db: Db, item: ItemKey): Promise<string[]> {
   const out = new Map<string, string>();
   const add = (login: string | null | undefined): void => {
@@ -67,7 +67,7 @@ export async function inboxOf(db: Db, item: ItemKey): Promise<string[]> {
   const convs = await loadConversationsOfItem(db, item.repo, item.number);
   const messages = await loadMessages(db, convs.map((c) => c.id));
   for (const list of messages.values()) for (const m of list) if (m.kind === "said") add(m.author);
-  // A note makes its writer and the people it names participants.
+  // A note makes its writer and the people it names participants when they have write access: a note can name anyone.
   for (const login of await noteParticipants(db, item)) add(login);
   return [...out.values()];
 }

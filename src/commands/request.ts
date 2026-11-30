@@ -17,7 +17,7 @@ import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { canActMany, permKey, PERM_READ_TTL } from "../data/access/index.ts";
 import { loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
-import { addNotes, questionsOf, loadQuestion } from "../data/item/index.ts";
+import { addNotes, noteAudience, questionsOf, loadQuestion } from "../data/item/index.ts";
 import { countQueuedInteractive } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { actRefusal } from "../github/identity.ts";
@@ -56,6 +56,8 @@ export type RequestStore = {
   ownRunner(db: Db, login: string, repo: string, form: "push" | "read-only", quiet: boolean): Promise<RunnerFacts>;
   /** Whether a model can read the sender's message on the repo now (core-route.ts talkOf). */
   talk(db: Db, login: string, repo: string, quiet: boolean): Promise<Talk>;
+  /** Which of the people a note names it may reach on the repo (notes.ts noteAudience), and who it may not. */
+  audience(db: Db, repo: string, logins: readonly string[], quiet: boolean): Promise<{ to: string[]; refused: string[] }>;
   /** Stores a note's rows, one per person it names. */
   note(db: Db, n: { item: ItemKey; from: string; to: readonly string[]; text: string; at: string }): Promise<void>;
 };
@@ -101,6 +103,7 @@ const STORE: RequestStore = {
     const [v, ahead] = await Promise.all([loadRouteView(db, Date.now()), countQueuedInteractive(db)]);
     return talkOf(v, login, repo, { quiet, ahead });
   },
+  audience: noteAudience,
   note: addNotes,
 };
 
@@ -383,8 +386,8 @@ async function readLater(db: Db, req: Request, s: RequestStore, o: RequestOption
   for (const x of targets) await s.reduce(db, { item: x.key, at, key: `reply:${key}`, kind: "reply", to: key, text: lines.get(itemId(x.key)) || t("Nothing runs.") });
 }
 
-/** A note on one item: stored for the people it names (their inbox and a notice), shown in the item's history, never run. */
-async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, to: string[], by: By): Promise<RequestResult> {
+/** A note on one item: stored for the people it names who may read the item (their inbox and a notice), shown in the item's history, never run. */
+async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, named: string[], by: By): Promise<RequestResult> {
   const items = req.on ? [req.on] : req.items;
   if (items.length !== 1) return refused("not-applicable", t("A note to a person is written on one item."));
   const tracked = await s.tracked(db);
@@ -394,9 +397,15 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
   const no = await s.refusal(db, by.login, repo, o.canWrite);
   if (no) return refused(no.code, no.line);
   if (!await s.facts(db, item, by.at)) return refused("not-found", t("AutoCraft has no record of {ref}.", { ref: refOf(item) }));
+  // A note reaches only people who may read the item: never a login outside AutoCraft or the repo, nor a viewer on a quiet item.
+  const audience = await s.audience(db, repo, named, (await s.quiet(db, [item])).size > 0);
+  const people = (logins: readonly string[]): string => logins.map((x) => `@${x}`).join(", ");
+  const cannot = audience.refused.length ? t("{people} cannot read {ref}, so it does not go to them.", { people: people(audience.refused), ref: refOf(item) }) : "";
+  const to = audience.to;
+  if (!to.length) return refused("not-applicable", `${cannot} ${t("Nothing is sent.")}`);
   await s.note(db, { item, from: by.login, to, text: req.text, at: by.at });
   await s.reduce(db, { item, at: by.at, key: req.replyTo ? `request:${req.via}:${req.replyTo}` : `note:${randomUUID()}`, kind: "note", by, text: req.text, to });
-  return { kind: "noted", to, line: t("Sent to {people}. AutoCraft runs nothing for a note.", { people: to.map((x) => `@${x}`).join(", ") }) };
+  return { kind: "noted", to, line: [t("Sent to {people}. AutoCraft runs nothing for a note.", { people: people(to) }), cannot].filter(Boolean).join(" ") };
 }
 
 /** Applies a reading to the targets, as request() does; `results` holds the items refused before the reading. */

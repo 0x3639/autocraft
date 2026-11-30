@@ -4,6 +4,9 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
+import { isWrite, loadPermissions, permKey } from "../access/permissions.ts";
+import { loadAccess } from "../access/roles.ts";
+import { loadVisibilityInputs } from "../views/visibility.ts";
 
 export type NoteRow = { id: number; item: ItemKey; from: string; to: string; text: string; at: string; readAt: string | null };
 
@@ -38,11 +41,36 @@ export async function markNotesRead(db: Db, item: ItemKey, login: string, at: st
   return r.changes;
 }
 
-/** Everyone who wrote a note on the item or was named in one. */
+/**
+ * Whom a note on an item of `repo` may reach: AutoCraft users who can see the repo (operators, a public repo, or a cached read
+ * permission or better), and only operators and maintainers when the item is quiet. `to` holds each login as AutoCraft knows it.
+ */
+export async function noteAudience(db: Db, repo: string, logins: readonly string[], quiet: boolean): Promise<{ to: string[]; refused: string[] }> {
+  const [users, perms, inputs] = await Promise.all([loadAccess(db, logins), loadPermissions(db, logins.map((login) => ({ login, repo }))), loadVisibilityInputs(db)]);
+  const isPublic = inputs.repos.get(repo)?.visibility?.toLowerCase() === "public";
+  const to: string[] = [];
+  const refused: string[] = [];
+  for (const login of logins) {
+    const user = users.get(login.toLowerCase());
+    const perm = perms.get(permKey(login, repo))?.permission;
+    const sees = !!user && (user.role === "operator" || isPublic || (!!perm && perm !== "none"));
+    if (sees && (!quiet || user.role !== "viewer")) to.push(user.login);
+    else refused.push(login);
+  }
+  return { to, refused };
+}
+
+/** The writers and recipients of the item's notes who are operators or maintainers with a cached write permission on its repo. */
 export async function noteParticipants(db: Db, item: ItemKey): Promise<string[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_notes").select(["from_login", "to_login"]).where("repo", "=", item.repo).where("number", "=", item.number));
-  return rows.flatMap((r) => [r.from_login, r.to_login]);
+  const logins = [...new Set(rows.flatMap((r) => [r.from_login, r.to_login]).map((l) => l.toLowerCase()))];
+  if (!logins.length) return [];
+  const [users, perms] = await Promise.all([loadAccess(db, logins), loadPermissions(db, logins.map((login) => ({ login, repo: item.repo })))]);
+  return logins.flatMap((l) => {
+    const user = users.get(l);
+    return user && user.role !== "viewer" && isWrite(perms.get(permKey(l, item.repo))?.permission) ? [user.login] : [];
+  });
 }
 
 /**

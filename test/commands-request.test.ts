@@ -52,6 +52,7 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
     view: async () => ({}) as View,
     ownRunner: async () => ({ first: "mira", ready: true }),
     talk: async () => ({ state: "own", changes: true }),
+    audience: async (_db, _repo, logins) => ({ to: [...logins], refused: [] }),
     note: async (_db, n) => { notes.push([...n.to]); },
   };
   return { store, events, notes, now: () => state };
@@ -188,4 +189,22 @@ test("with no Task Runner that can read, plain commands run and free text is ref
   assert.equal(n.now().row.goal, null);
   // A message to the app is no note.
   assert.equal((await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "@autocraftbot merge", via: "dashboard" }, { ...opts(n), slug: "autocraftbot" })).kind, "applied");
+});
+
+test("a note goes only to the people who may read the item, and the reply names the others", async () => {
+  const w = world(rowOf(), null);
+  w.store.audience = async (_db, _repo, logins) => ({ to: logins.filter((l) => l !== "stranger"), refused: logins.filter((l) => l === "stranger") });
+  const note = (text: string) => request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text, via: "dashboard" }, { store: w.store, readers: false, now: () => AT });
+
+  const r = await note("@lee @stranger the export is fixed");
+  assert.equal(r.kind, "noted");
+  assert.deepEqual(w.notes, [["lee"]]);
+  assert.ok(r.kind === "noted" && r.line.includes("@stranger"));
+  const e = w.events[0]!;
+  assert.deepEqual(e.kind === "note" && e.to, ["lee"]);
+
+  const alone = await note("@stranger look at this");
+  assert.equal(alone.kind, "refused");
+  assert.ok(alone.kind === "refused" && alone.line.includes("@stranger"));
+  assert.equal(w.events.length, 1);
 });
