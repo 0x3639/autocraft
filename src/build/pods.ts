@@ -390,7 +390,7 @@ export function mirrorParts(s: KubeSettings, appImage: string, tmpVolume: string
     mount: { name: "mirror-ca", mountPath: "/etc/craft-mirror", readOnly: true },
     env: MIRROR_ENV,
     wait: s.crateMirror
-      ? [container(MIRROR_WAIT_CONTAINER, appImage, appResources(s), { args: ["worker", "pod", "mirror-wait"], env: envList({ HOME: "/tmp", AUTOCRAFT_MIRROR_ADDR: s.crateMirror }), volumeMounts: [{ name: tmpVolume, mountPath: "/tmp" }] })]
+      ? [container(MIRROR_WAIT_CONTAINER, appImage, waitResources(s), { args: ["worker", "pod", "mirror-wait"], env: envList({ HOME: "/tmp", AUTOCRAFT_MIRROR_ADDR: s.crateMirror }), volumeMounts: [{ name: tmpVolume, mountPath: "/tmp" }] })]
       : [],
     spec: s.crateMirror ? { hostAliases: [{ ip: s.crateMirror, hostnames: MIRROR_HOSTS }] } : {},
   };
@@ -417,6 +417,14 @@ const APP_CPU_LIMIT = "4";
 const APP_MEMORY_LIMIT = "8Gi";
 
 type Resources = { requests: Record<string, string>; limits: Record<string, string> };
+
+/** The mirror wait only polls an address; a small request lets it start on a node whose CPU its workspace already holds. */
+function waitResources(s: KubeSettings): Resources {
+  return {
+    requests: { cpu: "50m", memory: "64Mi", "ephemeral-storage": s.ephemeralRequest },
+    limits: { cpu: APP_CPU_LIMIT, memory: APP_MEMORY_LIMIT, "ephemeral-storage": s.ephemeralLimit },
+  };
+}
 
 function appResources(s: KubeSettings): Resources {
   return {

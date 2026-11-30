@@ -256,8 +256,10 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
         command: c.command,
         workingDir: "/work",
         env: Object.entries(env).map(([name, value]) => ({ name, value })),
+        // A fetch pod must run on its workspace's node (the volume is node-local), where the workspace pod already holds most CPU;
+        // fetching is network-bound, so a small CPU request lets it schedule there and the limit still allows bursts.
         resources: {
-          requests: { cpu: "500m", memory: "1Gi", "ephemeral-storage": "256Mi" },
+          requests: { cpu: "50m", memory: "1Gi", "ephemeral-storage": "256Mi" },
           limits: { cpu: "2", memory: "4Gi", "ephemeral-storage": "2Gi" },
         },
         securityContext: SECURITY,
