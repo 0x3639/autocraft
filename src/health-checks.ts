@@ -20,7 +20,7 @@ import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
 import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
-import { ciMedianMsOf } from "./data/item/ci-duration.ts";
+import { ciMedianMsOf } from "./data/item/index.ts";
 import type { Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 

@@ -4,7 +4,6 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { sql } from "../../db/sql.ts";
 
 export type CiReadRow = {
   repo: string; number: number;
@@ -26,7 +25,7 @@ export async function ciReadRows(db: Db): Promise<CiReadRow[]> {
       .leftJoin("main.pr_checks as c", (j) => j.onRef("c.repo", "=", "s.repo").onRef("c.number", "=", "s.number"))
       .select(["s.repo", "s.number", "s.wait_kind", "s.wait_ref", "i.head_oid", "i.ci_state", "c.head_oid as checks_head", "c.overall", "c.mergeable", "c.fetched_at"])
       // Whether the stored row lists a check, without reading the list: NULL for a PR with no row. 1/0 on SQLite, a boolean on Postgres.
-      .select(sql<boolean | number | null>`c.checks <> '[]'`.as("any_checks"))
+      .select((eb) => eb("c.checks", "<>", kx.literal("[]")).as("any_checks"))
       .where("s.kind", "=", kx.literal("pr")).where(kx.literalIn("s.state", CI_STATES)).where("s.goal", "is not", null)
       .where("i.kind", "=", "pr").where("i.state", "=", "OPEN")
       .orderBy("s.repo").orderBy("s.number"),
