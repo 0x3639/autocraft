@@ -141,11 +141,14 @@ export async function loadItemRows(db: Db, items: ItemKey[]): Promise<Map<string
   return out;
 }
 
-/** Takes the row's lock for the rest of the write transaction (Postgres: SELECT … FOR UPDATE; SQLite: the writer lock). */
+/**
+ * Takes the row's lock for the rest of the write transaction (Postgres: SELECT … FOR UPDATE; SQLite: the writer lock). In a
+ * read snapshot (a re-check's read-only run, src/item/reduce.ts) it reads the row as the snapshot holds it.
+ */
 export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null> {
   const q = queryDb(db);
   const sel = q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
-  const r = await q.get(db.dialect === "postgres" ? sel.forUpdate() : sel);
+  const r = await q.get(db.dialect === "postgres" && !db.inTransaction("read") ? sel.forUpdate() : sel);
   return r ? itemRowOf(r as StateDbRow) : null;
 }
 

@@ -607,10 +607,25 @@ function viaOf(event: ItemEvent | null): Via | null {
 
 // ---- the transaction ------------------------------------------------------------------------------------------------------
 
+/** Thrown by a write seam in a re-check's read-only run (`dryDeps`): the step writes, so it runs again under the write lock. */
+const WOULD_WRITE = new Error("core: the re-check writes");
+
+/** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
+const WRITES = ["ensureItemRow", "writeItemRow", "insertEventLine", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
+  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseFailedBatch", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
+
+function dryDeps(d: ReduceDeps): ReduceDeps {
+  const refuse = () => Promise.reject(WOULD_WRITE);
+  return { ...d, ...Object.fromEntries(WRITES.map((k) => [k, refuse])) } as ReduceDeps;
+}
+
 /**
  * One reducer step for one item: lock the row, load its facts, apply the event (none for a re-check), call next(), and
  * write the state, the event line and the effects, all in one write transaction (I2, I9). A state change sends
  * `item-moved` for the items that wait on this one, after the commit.
+ *
+ * A re-check (no event) first runs on a read snapshot, without the write lock: most re-checks (the sweep, re-check keys, due
+ * waits) change nothing, and those end there. One that would write runs again in the write transaction, on facts read there.
  */
 async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
   // Freshness reads git: before the transaction here, or, inside a caller's transaction (the migration), by that caller.
@@ -625,13 +640,14 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     ...(pins?.size ? { pins } : {}), freshRead: tried, freshMissed: (w: FreshWant) => { missed.push(w); },
     headRead, readLater: (k: string, read: () => Promise<unknown>) => { if (!later.has(k)) later.set(k, read); },
   };
-  return await db.write(async () => {
-    // After the commit, outside the transaction: what the facts missed is read, and once it lands the item is reduced again.
-    db.afterCommit(async () => {
-      const fresh = missed.length > 0 && (await d.fetchFreshness(missed, tried));
-      for (const read of later.values()) await read().catch(() => undefined);
-      if ((fresh || later.size > 0) && again) await step(db, item, at, null, "checks-changed", d, undefined, false);
-    });
+  // After the commit, outside the transaction: what the facts missed is read, and once it lands the item is reduced again.
+  const after = async () => {
+    const fresh = missed.length > 0 && (await d.fetchFreshness(missed, tried));
+    for (const read of later.values()) await read().catch(() => undefined);
+    if ((fresh || later.size > 0) && again) await step(db, item, at, null, "checks-changed", d, undefined, false);
+  };
+  // The step's body, in its transaction: the write transaction, or a re-check's read snapshot with `dryDeps`.
+  const apply = async (d: ReduceDeps): Promise<Reduced> => {
     const key = event ? eventKeyOf(event) : null;
     let row = await d.lockItemRow(db, item);
     let created = false;
@@ -828,6 +844,20 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
+  };
+  if (event === null && !db.inTransaction()) {
+    // Any failure of the read-only run (a write seam, or a write a loader makes) leaves the answer to the locked run.
+    const dry = await db.read(() => apply(dryDeps(d))).catch(() => null);
+    if (dry) {
+      await after();
+      return dry;
+    }
+    missed.length = 0;
+    later.clear();
+  }
+  return await db.write(async () => {
+    db.afterCommit(after);
+    return await apply(d);
   });
 }
 

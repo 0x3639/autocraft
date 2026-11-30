@@ -128,7 +128,7 @@ export function jsonEachFindings<A extends string>(d: D, e: Ex, alias: A): { fro
 }
 
 /**
- * `e IN (values)` with the list bound as one JSON parameter, so the statement text is the same for any length and an
+ * `e IN (values)` with the list bound as one JSON parameter, so the statement text changes only with `listLimit` and an
  * empty list matches nothing (Kysely's `in` with an empty array is a syntax error on Postgres). `type` is the elements'
  * type on Postgres; compare a citext column with "citext" to keep SQLite's NOCASE match. `not` gives NOT IN.
  */
@@ -137,7 +137,16 @@ export function inList(d: D, e: Ex, values: readonly Param[], type: ElemType = "
   const list = JSON.stringify(values);
   if (!pgOf(d)) return sql`${x(e)} ${op} (SELECT value FROM json_each(${list}))`;
   const v = sql.raw(type === "text" ? "value" : `value::${type}`);
-  return sql`${x(e)} ${op} (SELECT ${v} FROM json_array_elements_text((${list})::json) AS value)`;
+  return sql`${x(e)} ${op} (SELECT ${v} FROM json_array_elements_text((${list})::json) AS value${listLimit(values.length)})`;
+}
+
+/**
+ * The LIMIT of a JSON list's row set on Postgres: its length, rounded up to a power of two so few statement texts result.
+ * Postgres estimates any JSON array at 100 elements, and with that estimate a lookup of a few keys in a table of some
+ * thousand rows reads the whole table; the limit tells the planner the real size, and it looks the keys up in the index.
+ */
+function listLimit(n: number): RawBuilder<unknown> {
+  return sql.raw(` LIMIT ${2 ** Math.ceil(Math.log2(Math.max(1, n)))}`);
 }
 
 // ---- JSON row sets ----------------------------------------------------------------------------------------------
@@ -171,7 +180,7 @@ type ValuesRow<C extends Record<string, ElemType>> = { [K in keyof C]: ElemTs<C[
 
 /**
  * A table expression named `alias` over `rows`, bound as one JSON parameter, with the columns `cols` (name to type; the
- * type is the Postgres cast, as in `jsonEach`). The statement text is the same for any number of rows. Row values are
+ * type is the Postgres cast, as in `jsonEach`). The statement text changes only with `listLimit`. Row values are
  * text, numbers or null; a missing key is NULL. Generalizes `refPairs` and `tupleIn`.
  */
 export function valuesTable<C extends Record<string, ElemType>, A extends string>(d: D, rows: readonly Record<string, Param>[], cols: C, alias: A): AliasedRawBuilder<ValuesRow<C>, A> {
@@ -182,7 +191,7 @@ export function valuesTable<C extends Record<string, ElemType>, A extends string
     return pg && type !== "text" ? sql`(${get})::${sql.raw(type)} AS ${sql.id(name)}` : sql`${get} AS ${sql.id(name)}`;
   }));
   return pg
-    ? sql<ValuesRow<C>>`(SELECT ${proj} FROM json_array_elements((${list})::json) AS value)`.as(alias)
+    ? sql<ValuesRow<C>>`(SELECT ${proj} FROM json_array_elements((${list})::json) AS value${listLimit(rows.length)})`.as(alias)
     : sql<ValuesRow<C>>`(SELECT ${proj} FROM json_each(${list}))`.as(alias);
 }
 
@@ -250,8 +259,8 @@ function pairsOf(refs: Iterable<string> | readonly (readonly [string, number])[]
  * parameter. Join items to it (`innerJoin(refPairs(db, refs, "rp"), (j) => j.onRef("rp.repo", "=", "i.repo").onRef(...))`).
  */
 export function refPairs<A extends string>(d: D, refs: Iterable<string> | readonly (readonly [string, number])[], alias: A): AliasedRawBuilder<{ repo: string; number: number }, A> {
-  const list = JSON.stringify(pairsOf(refs));
-  if (pgOf(d)) return sql<{ repo: string; number: number }>`(SELECT value ->> 0 AS repo, (value ->> 1)::bigint AS number FROM json_array_elements((${list})::json) AS value)`.as(alias);
+  const pairs = pairsOf(refs), list = JSON.stringify(pairs);
+  if (pgOf(d)) return sql<{ repo: string; number: number }>`(SELECT value ->> 0 AS repo, (value ->> 1)::bigint AS number FROM json_array_elements((${list})::json) AS value${listLimit(pairs.length)})`.as(alias);
   return sql<{ repo: string; number: number }>`(SELECT value ->> 0 AS repo, value ->> 1 AS number FROM json_each(${list}))`.as(alias);
 }
 
@@ -260,9 +269,9 @@ export function refPairs<A extends string>(d: D, refs: Iterable<string> | readon
  * through the (repo, number) keys instead of testing every row.
  */
 export function refIn(d: D, t: string, refs: Iterable<string> | readonly (readonly [string, number])[]): RawBuilder<SqlBool> {
-  const list = JSON.stringify(pairsOf(refs));
+  const pairs = pairsOf(refs), list = JSON.stringify(pairs);
   const cols = sql`(${sql.ref(`${t}.repo`)}, ${sql.ref(`${t}.number`)})`;
-  if (pgOf(d)) return sql`${cols} IN (SELECT value ->> 0, (value ->> 1)::bigint FROM json_array_elements((${list})::json) AS value)`;
+  if (pgOf(d)) return sql`${cols} IN (SELECT value ->> 0, (value ->> 1)::bigint FROM json_array_elements((${list})::json) AS value${listLimit(pairs.length)})`;
   return sql`${cols} IN (SELECT value ->> 0, value ->> 1 FROM json_each(${list}))`;
 }
 
@@ -279,7 +288,7 @@ export function tupleIn(d: D, cols: readonly Ex[], rows: readonly (readonly Para
     const t = types[i] ?? "text";
     return sql.raw(pg && t !== "text" ? `(value ->> ${i})::${t}` : `value ->> ${i}`);
   });
-  if (pg) return sql`${left} IN (SELECT ${sql.join(elems)} FROM json_array_elements((${list})::json) AS value)`;
+  if (pg) return sql`${left} IN (SELECT ${sql.join(elems)} FROM json_array_elements((${list})::json) AS value${listLimit(rows.length)})`;
   return sql`${left} IN (SELECT ${sql.join(elems)} FROM json_each(${list}))`;
 }
 
