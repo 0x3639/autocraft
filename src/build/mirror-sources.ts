@@ -13,6 +13,9 @@ import type { Db } from "../db/index.ts";
 import { normalizeRepo } from "../cratemirror/git.ts";
 import { loadMirrorSources, saveMirrorSources } from "../data/build/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
+import { loadOpenLinkTargets, saveRepoDeps } from "../data/deps/index.ts";
+import { DEP_FILES, readDeps, trackedPins } from "../deps/reader.ts";
+import { knownOwner } from "../owners.ts";
 import { envVar } from "../env.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import type { Head } from "../mainci/index.ts";
@@ -22,6 +25,7 @@ import { MIRROR_ALLOWLIST_CONFIGMAP, MIRROR_ALLOWLIST_DATA_KEY, MIRROR_DERIVED_C
 import type { ConfigMapApi } from "./kube-api.ts";
 
 export { MIRROR_DERIVED_CONFIGMAP };
+const slugOrNull = (name: string): string | null => { const o = knownOwner(name); return o ? `${o}/${name}` : null; };
 /** The runner compares the list with the ConfigMap at most this often. */
 export const WRITE_EVERY_MS = 60_000;
 /** Cargo.lock blobs per query: they can be several hundred KB each. */
@@ -46,11 +50,16 @@ export const visibilityField = (repo: string): Field => {
   return { vars: { o: owner, n: name }, decl: "$o: String!, $n: String!", body: "repository(owner: $o, name: $n) { visibility }" };
 };
 
-/** The Cargo.lock blob of a repo at a commit. */
+const BLOB = "__typename ... on Blob { text isTruncated }";
+/** The dependency manifests read with Cargo.lock (src/deps/reader.ts), each under the alias `f<j>`. */
+const OTHER_FILES = DEP_FILES.filter((p) => p !== "Cargo.lock");
+const fileVar = (j: number): string => `x${String.fromCharCode(97 + j)}`;
+
+/** The Cargo.lock blob of a repo at a commit (`object`), with the other dependency manifests (`f<j>`). */
 export const lockField = (owner: string, name: string, sha: string): Field => ({
-  vars: { o: owner, n: name, e: `${sha}:Cargo.lock` },
-  decl: "$o: String!, $n: String!, $e: String!",
-  body: "repository(owner: $o, name: $n) { object(expression: $e) { __typename ... on Blob { text isTruncated } } }",
+  vars: { o: owner, n: name, e: `${sha}:Cargo.lock`, ...Object.fromEntries(OTHER_FILES.map((p, j) => [fileVar(j), `${sha}:${p}`])) },
+  decl: `$o: String!, $n: String!, $e: String!${OTHER_FILES.map((_, j) => `, $${fileVar(j)}: String!`).join("")}`,
+  body: `repository(owner: $o, name: $n) { object(expression: $e) { ${BLOB} }${OTHER_FILES.map((_, j) => ` f${j}: object(expression: $${fileVar(j)}) { ${BLOB} }`).join("")} }`,
 });
 
 type LockObject = { __typename?: string; text?: string | null; isTruncated?: boolean } | null | undefined;
@@ -65,6 +74,17 @@ function lockSources(a: Answer): { repos: string[] } | { note: string } {
   if (obj.isTruncated) return { note: "the Cargo.lock is too large to read" };
   if (typeof obj.text !== "string") return { note: "the Cargo.lock is not text" };
   return { repos: cargoLockGitRepos(obj.text) };
+}
+
+/** The dependency manifests an answer holds, by path; null when the repository could not be read. */
+function depFiles(a: Answer): Map<string, string> | null {
+  if ("error" in a || !a.node) return null;
+  const node = a.node;
+  const out = new Map<string, string>();
+  const put = (path: string, o: LockObject): void => { if (o?.__typename === "Blob" && typeof o.text === "string" && !o.isTruncated) out.set(path, o.text); };
+  put("Cargo.lock", node.object as LockObject);
+  OTHER_FILES.forEach((p, j) => put(p, node[`f${j}`] as LockObject));
+  return out;
 }
 
 /**
@@ -98,28 +118,34 @@ export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[
   if (!heads.length) return 0;
   const [stored, rows] = await db.together(() => Promise.all([loadMirrorSources(db, heads.map((h) => h.repo)), loadRepos(db, { names: heads.map((h) => h.repo), all: true })]));
   // A repo without a `repos` row has no owner to read its lockfile from.
-  const due = heads.filter((h) => stored.get(h.repo)?.sha !== h.sha && rows.has(h.repo));
+  // A head whose dependencies were never read under this code is read once more.
+  const due = heads.filter((h) => (stored.get(h.repo)?.sha !== h.sha || stored.get(h.repo)?.deps === undefined) && rows.has(h.repo));
+  const tracked = due.length ? [...(await loadTrackedRepos(db)).keys()] : [];
+  const at = new Date().toISOString();
   for (let i = 0; i < due.length; i += LOCKS_PER_QUERY) {
     const chunk = due.slice(i, i + LOCKS_PER_QUERY);
     const answers = await perAlias(client, chunk.map((h) => lockField(rows.get(h.repo)!.owner, h.repo, h.sha)));
-    const read = chunk.map((h, j) => ({ h, was: stored.get(h.repo), got: lockSources(answers[j]!) }));
+    const read = chunk.map((h, j) => ({ h, was: stored.get(h.repo), got: lockSources(answers[j]!), files: depFiles(answers[j]!) }));
     // A source already stored was public when it was first named; only new ones are checked.
     const fresh = [...new Set(read.flatMap(({ was, got }) => ("repos" in got ? got.repos.filter((r) => !was?.repos.includes(r)) : [])))];
     const open = await publicRepos(db, client, fresh);
-    const save = read.map(({ h, was, got }) => {
+    const save = read.map(({ h, was, got, files }) => {
       const at = `${h.repo}@${h.sha.slice(0, 8)}`;
       if ("note" in got) {
         if (got.note !== was?.note) log(`crate mirror: ${at}: ${got.note}`);
-        return { repo: h.repo, sources: { sha: h.sha, repos: was?.repos ?? [], note: got.note } };
+        return { repo: h.repo, sources: { sha: h.sha, repos: was?.repos ?? [], note: got.note, deps: files !== null } };
       }
       const keep = got.repos.filter((r) => was?.repos.includes(r) || open.has(r));
       const added = keep.filter((r) => !was?.repos.includes(r));
       const closed = got.repos.filter((r) => !keep.includes(r));
       if (added.length) log(`crate mirror: ${at} names git source${added.length === 1 ? "" : "s"} ${added.join(", ")}`);
       if (closed.length) log(`crate mirror: ${at} names git source${closed.length === 1 ? "" : "s"} the mirror cannot fetch (not public): ${closed.join(", ")}`);
-      return { repo: h.repo, sources: { sha: h.sha, repos: keep, note: null } };
+      return { repo: h.repo, sources: { sha: h.sha, repos: keep, note: null, deps: true } };
     });
+    // The tracked repos each default branch depends on, and how (src/deps). A repo that could not be read keeps its last map.
+    const deps = read.flatMap(({ h, files }) => (files ? [{ repo: h.repo, sha: h.sha, deps: trackedPins(readDeps(files).pins, tracked, slugOrNull) }] : []));
     await saveMirrorSources(db, save);
+    await saveRepoDeps(db, deps, at);
   }
   return due.length;
 }
@@ -143,9 +169,22 @@ export async function derivedAllowlist(db: Db, listed: Iterable<string>): Promis
   return [...out].sort();
 }
 
-/** The ConfigMap text of a derived list, read back by parseAllowlist and the mirror's readAllowlist. */
-export const derivedText = (repos: string[]): string =>
-  `# Written by AutoCraft: the git sources named by the default-branch Cargo.lock of the tracked repos.\n${repos.map((r) => `${r}\n`).join("")}`;
+/**
+ * The open PRs items wait on (src/deps/links.ts) whose repo the mirror serves (`served`: `owner/repo`, lower case), as
+ * `owner/repo/pull/N`, sorted: a PR that pins a commit of one builds only when the mirror holds its head.
+ */
+export async function derivedPulls(db: Db, served: ReadonlySet<string>): Promise<string[]> {
+  const out: string[] = [];
+  for (const t of await loadOpenLinkTargets(db)) {
+    const slug = slugOrNull(t.repo)?.toLowerCase();
+    if (slug && served.has(slug)) out.push(`${slug}/pull/${t.number}`);
+  }
+  return out.sort();
+}
+
+/** The ConfigMap text of a derived list, read back by parseAllowlist and the mirror's readAllowlist; `pulls` add no repo. */
+export const derivedText = (repos: string[], pulls: string[] = []): string =>
+  `# Written by AutoCraft: the git sources named by the default-branch Cargo.lock of the tracked repos, and the open pull requests\n# that pull requests of tracked repos pin.\n${[...repos, ...pulls].map((r) => `${r}\n`).join("")}`;
 
 /** The runner's half: writes MIRROR_DERIVED_CONFIGMAP when the derived list differs from what it holds. */
 export class MirrorAllowlistWriter {
@@ -176,7 +215,7 @@ export class MirrorAllowlistWriter {
       const cm = await this.api.getConfigMap(ns, MIRROR_DERIVED_CONFIGMAP);
       if (!cm) return this.warn(`ConfigMap ${MIRROR_DERIVED_CONFIGMAP} is missing in ${ns}, so the mirror serves only its hand-kept git allowlist`);
       const was = cm.data?.[MIRROR_ALLOWLIST_DATA_KEY];
-      const next = derivedText(repos);
+      const next = derivedText(repos, await derivedPulls(db, new Set([...repos, ...parseAllowlist(listed ?? "")])));
       if (next !== was) {
         await this.api.patchConfigMap(ns, MIRROR_DERIVED_CONFIGMAP, { data: { [MIRROR_ALLOWLIST_DATA_KEY]: next } });
         const before = new Set(parseAllowlist(was ?? ""));

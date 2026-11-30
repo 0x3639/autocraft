@@ -1,0 +1,125 @@
+// The Cargo dependency reader: a root Cargo.toml and Cargo.lock become pins on GitHub repos, with how each is pinned and the
+// commit the lockfile resolved, across dependency tables, [workspace.dependencies], crate tables and [patch].
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readDeps, trackedPins } from "../src/deps/reader.ts";
+
+const MANIFEST = `
+[workspace]
+members = ["crates/*"]
+
+[workspace.dependencies]
+lib-core = { git = "https://github.com/Acme/lib", rev = "1111111111111111111111111111111111111111" } # pinned
+serde = "1"
+
+[dependencies]
+lib-ui = { git = "https://github.com/acme/lib.git", branch = "feature/ui", features = ["a"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+probe = { git = "https://github.com/other/probe", tag = "v2" }
+
+[dependencies.lib-io]
+git = "https://github.com/acme/lib"
+rev = "1111111111111111111111111111111111111111"
+
+[patch."https://github.com/acme/lib"]
+lib-core = { git = "https://github.com/acme/lib", branch = "fix" }
+
+[patch.crates-io.zlib]
+git = "https://gitlab.com/acme/zlib"
+`;
+
+const LOCK = `
+[[package]]
+name = "lib-core"
+version = "0.1.0"
+source = "git+https://github.com/acme/lib?branch=fix#2222222222222222222222222222222222222222"
+
+[[package]]
+name = "lib-io"
+version = "0.1.0"
+source = "git+https://github.com/acme/lib?rev=1111111111111111111111111111111111111111#1111111111111111111111111111111111111111"
+
+[[package]]
+name = "lib-ui"
+version = "0.1.0"
+source = "git+https://github.com/acme/lib?branch=feature%2Fui#3333333333333333333333333333333333333333"
+
+[[package]]
+name = "member-only"
+version = "0.1.0"
+source = "git+https://github.com/acme/tools#4444444444444444444444444444444444444444"
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+`;
+
+test("a Cargo manifest and lockfile become pins per repo, with how each is pinned and its locked commit", () => {
+  const r = readDeps(new Map([["Cargo.toml", MANIFEST], ["Cargo.lock", LOCK]]));
+  assert.deepEqual(r.ecosystems, ["cargo"]);
+  const on = (repo: string, how: string, ref: string | null) => r.pins.find((p) => p.repo === repo && p.how === how && p.ref === ref);
+
+  const rev = on("acme/lib", "rev", "1111111111111111111111111111111111111111");
+  assert.ok(rev, "a workspace dependency and a crate table that pin one rev are one pin");
+  assert.deepEqual(rev.crates, ["lib-core", "lib-io"]);
+  assert.equal(rev.commit, "1111111111111111111111111111111111111111");
+
+  const patch = on("acme/lib", "branch", "fix");
+  assert.ok(patch?.patch, "a [patch] entry is a pin of its own, marked as a patch");
+  assert.equal(patch.commit, "2222222222222222222222222222222222222222", "the lockfile's commit of the patched source");
+
+  assert.equal(on("acme/lib", "branch", "feature/ui")?.commit, "3333333333333333333333333333333333333333", "a branch pin carries the commit the lockfile resolved");
+  assert.ok(on("other/probe", "tag", "v2"), "a target-specific dev dependency counts");
+  assert.equal(on("acme/tools", "default", null)?.commit, "4444444444444444444444444444444444444444", "a git package only a member's manifest names comes from the lockfile");
+  assert.ok(!r.pins.some((p) => p.repo.includes("zlib") || p.repo.includes("crates.io")), "only GitHub git sources count");
+
+  const tracked = trackedPins(r.pins, ["lib", "app"], (n) => `acme/${n}`);
+  assert.deepEqual([...tracked.keys()], ["lib"], "only pins on tracked repos are kept, by tracked name");
+  assert.equal(tracked.get("lib")!.length, 3);
+
+  assert.deepEqual(readDeps(new Map([["package.json", "{}"]])), { ecosystems: [], pins: [] }, "a repo without Cargo files has no pins");
+});
+
+test("a PR that pins a commit or branch of an open upstream PR, or says it depends on one, waits on it on both sides", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { refreshItemLinks, bodyRefs } = await import("../src/deps/links.ts");
+  const { loadLinks, loadPrDeps } = await import("../src/data/deps/index.ts");
+  const db = await connectDb(":memory:");
+  const UP = "b".repeat(40), OLD = "c".repeat(40);
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '2026-11-30T00:00:00Z');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
+      ('app', 5, 'pr', 'OPEN', '${"a".repeat(40)}', 'use-lib', 'acme/app', 'Bumps the lib.'),
+      ('app', 6, 'pr', 'OPEN', '${"d".repeat(40)}', 'other', 'acme/app', 'Needs acme/lib#13 and lib#14 first.'),
+      ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', ''),
+      ('lib', 13, 'pr', 'OPEN', '${"e".repeat(40)}', 'fix', 'acme/lib', ''),
+      ('lib', 20, 'pr', 'OPEN', '${"f".repeat(40)}', 'later', 'acme/lib', '');
+    INSERT INTO pr_commits (repo, number, oid, committed_at) VALUES ('lib', 20, '${OLD}', '2026-11-29T00:00:00Z');`);
+  const manifest = (rev: string) => `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\nlib-ui = { git = "https://github.com/acme/lib", branch = "fix" }\n`;
+  let reads = 0;
+  const files = (text: string) => async () => { reads++; return new Map([["Cargo.toml", text]]); };
+  const now = () => "2026-11-30T10:00:00Z";
+
+  const changed = await refreshItemLinks(db, { repo: "app", number: 5 }, { files: files(manifest(UP)), now });
+  assert.deepEqual(changed.map((k) => `${k.repo}#${k.number}`).sort(), ["lib#12", "lib#13"], "a rev at an open PR's head and a branch of an open PR in the repo itself");
+  await refreshItemLinks(db, { repo: "app", number: 5 }, { files: files(manifest(UP)), now });
+  assert.equal(reads, 1, "a head's manifests are read once");
+  assert.equal((await loadPrDeps(db, [{ repo: "app", number: 5 }])).get("app#5")?.head, "a".repeat(40));
+
+  // The head moves to one that pins an older commit of another open PR: the links follow the new head.
+  await db.script(`UPDATE items SET head_oid = '${"9".repeat(40)}' WHERE repo = 'app' AND number = 5`);
+  await refreshItemLinks(db, { repo: "app", number: 5 }, { files: files(`[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }\n`), now });
+  const after = await loadLinks(db, [{ repo: "app", number: 5 }, { repo: "lib", number: 20 }, { repo: "lib", number: 12 }]);
+  assert.deepEqual(after.from.get("app#5")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}:${l.pin}`), [`lib#20:manifest:${OLD}`]);
+  assert.equal(after.to.get("lib#20")?.length, 1, "the upstream PR sees what waits on it");
+  assert.equal(after.to.get("lib#12"), undefined, "a link the new head no longer has is gone");
+
+  assert.deepEqual(bodyRefs("Needs acme/lib#13 and lib#14 first.\nFixes #3", "app", ["app", "lib"]).map((k) => k.number), [13, 14]);
+  await refreshItemLinks(db, { repo: "app", number: 6 }, { files: async () => null, now });
+  const body = (await loadLinks(db, [{ repo: "app", number: 6 }])).from.get("app#6")?.map((l) => `${l.on.number}:${l.source}`).sort();
+  assert.deepEqual(body, ["13:body", "14:body"], "the text's references count without a manifest read");
+  assert.equal((await loadPrDeps(db, [{ repo: "app", number: 6 }])).size, 0, "a failed read stores nothing, so the next step reads again");
+});

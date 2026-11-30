@@ -13,6 +13,8 @@ import { visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { factsOf, headOf, questionShape, reader, refOf, stateFields, veilFacts, veiled, stateFor } from "./common.ts";
 import type { ItemsResponse, ItemsRow } from "./shapes.ts";
+import { relationsOf, type Relation } from "../../../deps/relations.ts";
+import { isHiddenRepo } from "../../../data/control/hidden.ts";
 
 const PAGE = 50;
 /** Qualifiers that say nothing a veiled row hides. */
@@ -90,7 +92,10 @@ export async function list(db: Db, req: Req): Promise<ItemsResponse> {
     query, reader: who, ...search,
   });
   const presetQueries = PRESETS.map((p) => ({ id: p.id, query: forReader(parseItemQuery(p.query), r.staff) }));
-  const [vs, cards, counts, presets] = await Promise.all([views(db, page.items), loadCards(db, page.items), loadLabelCounts(db, all), countCorePresets(db, all, who, presetQueries)]);
+  const [vs, cards, counts, presets, relations] = await Promise.all([
+    views(db, page.items), loadCards(db, page.items), loadLabelCounts(db, all), countCorePresets(db, all, who, presetQueries), relationsOf(db, page.items, (o) => !isHiddenRepo(r.hidden, o)),
+  ]);
+  const openOf = (rs: Relation[] | undefined): Relation[] => (rs ?? []).filter((x) => x.state === "open");
   const probes = query.terms.some((t) => !VEIL_SAFE.includes(t.key));
   const rows: ItemsRow[] = [];
   for (const item of page.items) {
@@ -103,6 +108,7 @@ export async function list(db: Db, req: Req): Promise<ItemsResponse> {
     rows.push({
       item, kind: v.kind, ...(quiet ? veilFacts(factsOf(cards.get(refOf(item)))) : factsOf(cards.get(refOf(item)))), ...stateFor(state, r, quiet),
       question: v.question && !quiet ? questionShape(v.question) : null, head: headOf(cards.get(refOf(item)), quiet),
+      waitsOn: openOf(relations.get(refOf(item))?.waitsOn), neededBy: openOf(relations.get(refOf(item))?.neededBy),
     });
   }
   return { rows, counts, presets, unknown, repos: all, next: page.next };

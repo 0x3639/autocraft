@@ -347,6 +347,30 @@ describe("next() on a pull request", () => {
     assert.deepEqual(lost.ask.recommendation, [{ word: "merge", fullReview: true }]);
   });
 
+  test("a PR pinned to an open upstream PR waits on it, is repinned once it merges, and asks when it closes; the upstream asks its own maintainers", () => {
+    const up = { repo: "acme/lib", number: 12 };
+    const link = (state: "open" | "merged" | "closed", repinRan = false) => ({ links: { waitsOn: [{ item: up, source: "manifest" as const, state, pin: "b".repeat(40), repinRan }], neededBy: [], depsUnread: false } });
+    const open = decide(pr({ row: approved(), ...link("open") }));
+    assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "acme/lib#12" && open.wait.detail.why === "upstream-pr", "it waits on the open upstream PR");
+    const merged = decide(pr({ row: approved(), ...link("merged") }));
+    assert.ok(merged.type === "start-task" && merged.task.kind === "do" && merged.task.trigger.preset === "autorepin" && merged.task.pushes, "the merge starts an autorepin");
+    assert.equal(merged.task.instruction, "acme/lib#12");
+    assert.equal(merged.task.requestedBy, null, "nobody typed it");
+    const checked = { review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null } };
+    assert.equal(decide(pr({ row: approved(), ...checked, ...link("merged", true) })).type, "merge", "after the autorepin at this head the normal flow goes on");
+    const closed = decide(pr({ row: approved(), ...link("closed") }));
+    assert.ok(closed.type === "ask" && closed.ask.cause.kind === "cannot" && closed.ask.cause.rule === "upstream-closed", "a closed upstream asks the PR's maintainers");
+    const unread = decide(pr({ row: approved(), ...checked, links: { waitsOn: [], neededBy: [], depsUnread: true } }));
+    assert.ok(unread.type === "wait" && unread.wait.kind === "github" && unread.wait.detail.what === "deps", "unread pins hold the merge");
+
+    // The upstream PR nobody started: its own maintainers are asked, listing what waits on it; once started, it is not.
+    const dependant = { repo: REPO, number: 7 };
+    const upstream = (r: ItemRow) => decide(pr({ item: up, row: row({ ...r, item: up }), links: { waitsOn: [], neededBy: [dependant], depsUnread: false } }));
+    const asked = upstream(row());
+    assert.ok(asked.type === "ask" && asked.ask.cause.kind === "cannot" && asked.ask.cause.rule === "needed-by" && asked.ask.text.includes("acme/widget#7"));
+    assert.notEqual(upstream(approved()).type, "ask");
+  });
+
   test("an autorepin waits while its pin is not ready, and the surge breaker pauses only outside authors' automatic work", () => {
     const text = "craft-libs#12 via next";
     const repin = task("do", { requestedBy: MIRA, instruction: text, trigger: { preset: "autorepin" }, scope: "push" });

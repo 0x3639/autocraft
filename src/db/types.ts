@@ -1284,6 +1284,18 @@ export interface ItemEvents {
   line: string;
 }
 
+export interface ItemLinks {
+  repo: string;
+  number: number;
+  on_repo: string;
+  on_number: number;
+  source: string;
+  head: string | null;
+  pin: string | null;
+  task_id: number | null;
+  at: string;
+}
+
 export interface ItemPlans {
   repo: string;
   number: number;
@@ -2155,6 +2167,16 @@ export interface PrCommits {
   message: string | null;
 }
 
+export interface PrDeps {
+  repo: string;
+  number: number;
+  head: string;
+  ecosystems: string;
+  pins: string;
+  note: string | null;
+  read_at: string;
+}
+
 export interface PrFiles {
   repo: string;
   number: number;
@@ -2464,6 +2486,14 @@ export interface RemotePassages {
   passage_id: number;
   page: string;
   at: number;
+}
+
+export interface RepoDeps {
+  repo: string;
+  upstream: string;
+  sha: string;
+  pins: string;
+  read_at: string;
 }
 
 export interface RepoPermissions {
@@ -3200,6 +3230,7 @@ export interface DB {
   item_embeddings: ItemEmbeddings;
   item_event_inbox: ItemEventInbox;
   item_events: ItemEvents;
+  item_links: ItemLinks;
   item_plans: ItemPlans;
   item_plans_rev: ItemPlansRev;
   item_priority: ItemPriority;
@@ -3266,6 +3297,7 @@ export interface DB {
   pr_builds: PrBuilds;
   pr_checks: PrChecks;
   pr_commits: PrCommits;
+  pr_deps: PrDeps;
   pr_files: PrFiles;
   pr_head_failures: PrHeadFailures;
   pr_status_comments: PrStatusComments;
@@ -3287,6 +3319,7 @@ export interface DB {
   remote_liveness: RemoteLiveness;
   remote_no_taker: RemoteNoTaker;
   remote_passages: RemotePassages;
+  repo_deps: RepoDeps;
   repo_permissions: RepoPermissions;
   repo_step_approvals: RepoStepApprovals;
   reporter_states: ReporterStates;
@@ -3439,6 +3472,7 @@ export interface DB {
   "main.item_embeddings": ItemEmbeddings;
   "main.item_event_inbox": ItemEventInbox;
   "main.item_events": ItemEvents;
+  "main.item_links": ItemLinks;
   "main.item_plans": ItemPlans;
   "main.item_plans_rev": ItemPlansRev;
   "main.item_priority": ItemPriority;
@@ -3505,6 +3539,7 @@ export interface DB {
   "main.pr_builds": PrBuilds;
   "main.pr_checks": PrChecks;
   "main.pr_commits": PrCommits;
+  "main.pr_deps": PrDeps;
   "main.pr_files": PrFiles;
   "main.pr_head_failures": PrHeadFailures;
   "main.pr_status_comments": PrStatusComments;
@@ -3526,6 +3561,7 @@ export interface DB {
   "main.remote_liveness": RemoteLiveness;
   "main.remote_no_taker": RemoteNoTaker;
   "main.remote_passages": RemotePassages;
+  "main.repo_deps": RepoDeps;
   "main.repo_permissions": RepoPermissions;
   "main.repo_step_approvals": RepoStepApprovals;
   "main.reporter_states": ReporterStates;
@@ -3682,6 +3718,7 @@ export const COLUMNS = {
   item_embeddings: ["repo", "number", "model", "hash", "vec", "at"],
   item_event_inbox: ["id", "event", "tries", "next_at", "created_at", "failed_at", "error"],
   item_events: ["id", "repo", "number", "at", "kind", "event_key", "actor", "via", "data", "state_before", "state_after", "line"],
+  item_links: ["repo", "number", "on_repo", "on_number", "source", "head", "pin", "task_id", "at"],
   item_plans: ["repo", "number", "kind", "head", "state", "item_state", "actions", "wait", "reasons", "note", "view", "planned_at"],
   item_plans_rev: ["id", "rev"],
   item_priority: ["repo", "number", "text_hash", "impact", "jev_impact", "jev_p", "haiku_impact", "score", "model", "reason", "at"],
@@ -3748,6 +3785,7 @@ export const COLUMNS = {
   pr_builds: ["repo", "number", "head_sha", "base_sha", "scope", "task_id", "retried", "state", "summary", "ci_overall", "disagree", "created_at", "finished_at"],
   pr_checks: ["repo", "number", "head_oid", "state", "is_draft", "overall", "checks", "mergeable", "maintainer_can_modify", "fetched_at", "merge_state"],
   pr_commits: ["repo", "number", "oid", "committed_at", "author", "first_seen_at", "co_authors", "message"],
+  pr_deps: ["repo", "number", "head", "ecosystems", "pins", "note", "read_at"],
   pr_files: ["repo", "number", "head", "path", "additions", "deletions", "change_type"],
   pr_head_failures: ["repo", "head_sha", "state", "keys", "reason", "read_at"],
   pr_status_comments: ["repo", "number", "comment_id", "author", "line", "steps", "final", "failures", "retry_at", "updated_at", "pinged", "ping_failures"],
@@ -3769,6 +3807,7 @@ export const COLUMNS = {
   remote_liveness: ["id", "alive_at", "since"],
   remote_no_taker: ["repo", "since"],
   remote_passages: ["id", "call_id", "run_id", "user_login", "repo", "passage_id", "page", "at"],
+  repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],
   repo_step_approvals: ["repo", "step", "by", "at"],
   reporter_states: ["state_hash", "reporter", "expires_at", "verifier"],

@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, redMainCloseKey, refs, runsAs, triesKey,
+  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, redMainCloseKey, refs, runsAs, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type Question, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -57,7 +57,11 @@ function common(f: Facts): Next | null {
   if (!f.row.goal) {
     // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
     const chat = queuedChat(f);
-    return chat ? liveTask(f, chat, false) : { type: "done", state: "idle", why: "No goal" };
+    if (chat) return liveTask(f, chat, false);
+    // Items a person started wait on this PR, which nobody started: its own maintainers are asked, not the dependants'.
+    const needed = f.kind === "pr" ? f.links?.neededBy ?? [] : [];
+    if (f.kind === "pr" && needed.length) return { type: "ask", ask: neededByAsk(f, needed), why: `${needed.map(itemId).join(", ")} wait on it; nobody started it` };
+    return { type: "done", state: "idle", why: "No goal" };
   }
   const asked = f.row.authorAsk;
   if (asked && !(f.github.authorActiveAt && f.github.authorActiveAt > asked.at)) {
@@ -135,6 +139,9 @@ export function nextPr(f: PrFacts): Next {
     const ref = refs.login(gh.author);
     return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "ready" } }, [], "Draft: waits until marked ready");
   }
+  // A PR that needs another item first (a pin on an open PR of a tracked repo, or its text): it waits, then is repinned.
+  const linked = linkNext(f);
+  if (linked) return linked;
   // A PR AutoCraft cannot merge gets no model call: goal merge asks for the base before any review (a delta review of later
   // commits too) or fix.
   if (goal === "merge" && gh.base !== gh.defaultBranch) {
@@ -217,6 +224,8 @@ export function nextPr(f: PrFacts): Next {
   }
   const paused = f.paused.merge;
   if (paused) return wait(pausedWait(f, paused), [], `Merging is paused by ${paused.ref}`);
+  // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
+  if (f.links?.depsUnread) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");
   // 19. A merge refused because the PR is behind a default branch that must be up to date, or because its CI ran on an older
   // default branch, goes to the next batch at once: the live read outran the mirror's default-branch head the freshness rule reads.
   const batch = f.merge.batch;
@@ -517,8 +526,60 @@ export function causeHolds(question: Question, facts: Facts): boolean {
           && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
+        // Until a push changes what the head waits on, or the item it waited on is reopened.
+        case "upstream-closed": return (f.links?.waitsOn ?? []).some((l) => l.state === "closed" && itemId(l.item) === c.detail);
+        // Until someone starts the PR, or nothing waits on it any more.
+        case "needed-by": return !f.row.goal && (f.links?.neededBy.length ?? 0) > 0;
       }
   }
+}
+
+/**
+ * The relations a PR waits on (LinkFacts.waitsOn), first match: an item closed without a merge asks the PR's maintainers (only
+ * a person can say what replaces it); an open one is waited on until it merges or closes; a merged PR the head pins a commit or
+ * branch of is repinned to its merge commit by an autorepin, once per head (design 7.1), after which the normal flow goes on.
+ * An item the mirror does not have holds nothing. Null when nothing applies.
+ */
+function linkNext(f: PrFacts): Next | null {
+  const links = f.links?.waitsOn ?? [];
+  const closed = links.find((l) => l.state === "closed");
+  if (closed) {
+    const ref = itemId(closed.item);
+    const text = closed.source === "manifest"
+      ? `This PR pins ${ref}, which was closed without merging. Repin it to a merged commit, or say how to go on.`
+      : `This PR says it depends on ${ref}, which was closed without merging. Say how to go on.`;
+    const ask = cannotAsk(f, "upstream-closed", text, [{ word: "ask-author" }], ref);
+    return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Hold", commands: [{ word: "hold" }] }, { label: "Close", commands: [{ word: "close" }] }] }, why: `${ref} was closed without merging` };
+  }
+  const open = links.find((l) => l.state === "open");
+  if (open) {
+    const ref = itemId(open.item);
+    const how = open.source === "manifest" ? `the head pins ${open.pin && /^[0-9a-f]{40}$/.test(open.pin) ? short(open.pin) : open.pin ?? "it"}` : "its text depends on it";
+    return wait({ kind: "item", ref, since: since(f, "item", ref), detail: { item: open.item, why: "upstream-pr" } }, [], `${ref} is open: ${how}`);
+  }
+  const repin = links.find((l) => l.state === "merged" && l.source === "manifest" && !l.repinRan);
+  if (repin) {
+    const spec: TaskSpec = {
+      item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: autoRepinText(repin.item),
+      trigger: { preset: "autorepin" }, requestedBy: null, headAtStart: f.github.head,
+    };
+    return startSpec(f, spec, `${itemId(repin.item)} merged: repin to its merge commit`);
+  }
+  return null;
+}
+
+/** The question on a PR nobody started that items a person started wait on (LinkFacts.neededBy). */
+function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
+  const list = needed.map(itemId).join(", ");
+  const text = `${list} ${needed.length === 1 ? "waits" : "wait"} on this PR, and nobody has started it. Review and merge it?`;
+  const reviewMerge: Command[] = [{ word: "merge", fullReview: true }];
+  return {
+    ...cannotAsk(f, "needed-by", text, reviewMerge, list),
+    options: [
+      { label: "Review and merge", commands: reviewMerge }, { label: "Merge", commands: [{ word: "merge", fullReview: false }] },
+      { label: "Review", commands: [{ word: "review" }] }, { label: "Hold", commands: [{ word: "hold" }] },
+    ],
+  };
 }
 
 /** Whether what starts a task of this kind still holds: a failed-twice question is gone once it does not. */

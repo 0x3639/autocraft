@@ -170,7 +170,8 @@ export async function saveEndpointStatus(db: Db, status: EndpointStatus): Promis
 }
 
 /** The git sources a repo's default-branch Cargo.lock names, as read at `sha`; `note` says why `repos` were kept from an older read. */
-export type MirrorSources = { sha: string; repos: string[]; note: string | null };
+/** `deps`: whether the dependency map (src/deps) was read at `sha` (false: the read failed); absent before it was read at all. */
+export type MirrorSources = { sha: string; repos: string[]; note: string | null; deps?: boolean };
 
 /** The stored git sources of `repos`; a repo without a valid row is absent. 1 statement. */
 export async function loadMirrorSources(db: Db, repos: string[]): Promise<Map<string, MirrorSources>> {
@@ -178,7 +179,7 @@ export async function loadMirrorSources(db: Db, repos: string[]): Promise<Map<st
   const byKey = new Map(repos.map((r) => [mirrorSourcesKey(r), r]));
   for (const [key, v] of await values(db, [...byKey.keys()])) {
     const s = parse<MirrorSources>(v);
-    if (s && typeof s.sha === "string" && Array.isArray(s.repos) && s.repos.every((r) => typeof r === "string")) out.set(byKey.get(key)!, { sha: s.sha, repos: s.repos, note: typeof s.note === "string" ? s.note : null });
+    if (s && typeof s.sha === "string" && Array.isArray(s.repos) && s.repos.every((r) => typeof r === "string")) out.set(byKey.get(key)!, { sha: s.sha, repos: s.repos, note: typeof s.note === "string" ? s.note : null, ...(typeof s.deps === "boolean" ? { deps: s.deps } : {}) });
   }
   return out;
 }

@@ -6,8 +6,8 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { stuckHeads } from "../merge/mergeable.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
+  AUTO_RULE, BUILD_CHECK_NAME, autoRepinText, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  type LinkFacts, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
@@ -43,6 +43,7 @@ import { mainNow, redMainHead, redMainIntentKey, redMainState } from "./red-main
 import { implementedCloseKey } from "./next.ts";
 import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
+import { loadLinks, loadPrDeps, loadRepoDeps, type ItemLink } from "../data/deps/index.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
 import { loadRouteView, ownRunner, runnerRoute } from "../runner/core-route.ts";
@@ -1000,10 +1001,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const repoNames = [...new Set(uniq.map((k) => k.repo))];
 
   // Wave 1: the rows and what every item reads.
-  const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg] = await db.together(() => Promise.all([
+  const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
     liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login"]),
+    loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
+  const depRepos = new Set(repoDeps.map((d) => d.repo));
   const present = uniq.filter((k) => rows.has(keyOf(k)) && tracked.has(k.repo));
   if (!present.length) return out;
   const rowOf = (k: ItemKey): ItemRow => rows.get(keyOf(k))!;
@@ -1015,13 +1018,19 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const repinTexts = new Map(present.map((k) => [keyOf(k), repinTextsOf([...(live.get(keyOf(k)) ?? []), ...rowOf(k).requests])]));
   const allTracked = [...repinTexts.values()].some((x) => x.length) ? [...(await loadTrackedRepos(db)).keys()] : [];
   const upstreamOf = (text: string): ItemKey | null => { const r = repinTarget(text); return r && r !== "off" ? trackedDep(allTracked, r.ref) : null; };
-  const upKeys = [...new Map([...repinTexts.values()].flat().flatMap((x) => { const u = upstreamOf(x); return u ? [[keyOf(u), u] as const] : []; })).values()];
+  // What the items wait on (found links) and the items that wait on them, read with the autorepins' upstreams.
+  const foundOf = (k: ItemKey): ItemLink[] => (links.from.get(keyOf(k)) ?? []).filter((l) => l.source !== "command");
+  const dependentKeys = [...new Map(present.flatMap((k) => (links.to.get(keyOf(k)) ?? []).map((l) => [keyOf(l.item), l.item] as const))).values()];
+  const upKeys = [...new Map([
+    ...[...repinTexts.values()].flat().flatMap((x) => { const u = upstreamOf(x); return u ? [[keyOf(u), u] as const] : []; }),
+    ...present.flatMap((k) => foundOf(k).map((l) => [keyOf(l.on), l.on] as const)),
+  ]).values()];
   const mergeLimit = limits.get("merge")?.perDay ?? null;
   const limitSince = maxIso(dayStartOf(now), limits.get("merge")?.resetAt) ?? dayStartOf(now);
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, tokens, snapshot, envs, merged, own, reads] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, tokens, snapshot, envs, merged, own, reads, dependents, prDeps] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys), loadFailedBatches(db, prKeys),
     loadPermissions(db, permPairs), loadUserTokenStatus(db, [...new Set(permPairs.map((p) => p.login))]),
@@ -1033,6 +1042,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       return { k, question, tasks, effects };
     })),
     loadItemReads(db, prKeys),
+    dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
+    loadPrDeps(db, prKeys.filter((k) => depRepos.has(k.repo))),
   ]));
 
   // Wave 3: comments by each item's author (one read per author), the batches and the car below, a red-main PR's targets, tries.
@@ -1157,8 +1168,25 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       const u = upstreamOf(text);
       if (u) repins[text] = { item: u, ...repinWaits(deps, text, upstreams.get(keyOf(u))?.state, row.wait, u) };
     }
+    const itemHead = headOfItem(k);
+    const neededBy = new Map<string, ItemKey>();
+    for (const l of links.to.get(key) ?? []) {
+      const r = dependents.get(keyOf(l.item)), w = r?.wait;
+      if (r?.goal && w?.kind === "item" && w.detail.why === "upstream-pr" && w.detail.item && keyOf(w.detail.item) === key) neededBy.set(keyOf(l.item), l.item);
+    }
+    const linkFacts: LinkFacts = {
+      waitsOn: foundOf(k).map((l) => {
+        const st = upstreams.get(keyOf(l.on))?.state, text = autoRepinText(l.on);
+        const ran = tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.instruction === text && x.headAtStart === itemHead && x.state === "done");
+        return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, repinRan: ran };
+      }),
+      neededBy: [...neededBy.values()],
+      depsUnread: itemHead !== null && depRepos.has(k.repo) && prDeps.get(key)?.head !== itemHead,
+    };
+    // The head's manifests are read outside the transaction (src/deps/links.ts), and the item is reduced again.
+    if (linkFacts.depsUnread && deferred) deps.readLater!(`deps:${key}@${itemHead}`, () => import("../deps/links.ts").then((m) => m.refreshItemLinks(db, k)));
     const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key), readyAt: pool.readyAt.get(k.repo) });
-    const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, ...(releasedAt !== null && { released: releasedAt }), repins, paced: pacedOf(effects) };
+    const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, ...(releasedAt !== null && { released: releasedAt }), repins, links: linkFacts, paced: pacedOf(effects) };
 
     if (row.kind === "issue") {
       const it = issues.get(key);

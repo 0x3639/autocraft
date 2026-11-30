@@ -27,7 +27,13 @@ export type ItemsQuery = {
   cursor?: string; limit?: number;
 };
 
-export type ItemsRow = ItemFacts & StateFields & { item: ItemKey; kind: ItemKind; question: QuestionShape | null; /** The mirror head of a pull request, to send back as `head` of a request; null for an issue. */ head: string | null };
+/** An item-to-item relation (src/deps/relations.ts): the other item, how it was found (`manifest`: the PR head pins it; `body`: the text says it depends on it; `command`: a person's autorepin), its state and the pin that names it. */
+export type RelationShape = { item: ItemKey; source: "manifest" | "body" | "command"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null };
+export type ItemsRow = ItemFacts & StateFields & {
+  item: ItemKey; kind: ItemKind; question: QuestionShape | null; /** The mirror head of a pull request, to send back as `head` of a request; null for an issue. */ head: string | null;
+  /** The open items it waits on, and the open items that wait on it. */
+  waitsOn?: RelationShape[]; neededBy?: RelationShape[];
+};
 export type ItemsResponse = {
   rows: ItemsRow[];
   /** The count of tracked items per label. */
@@ -82,6 +88,9 @@ export type ItemResponse = ItemFacts & StateFields & {
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
+  /** What the item waits on, and what waits on it ("waits on X", "needed by Y"), in repos the reader sees. */
+  waitsOn: RelationShape[];
+  neededBy: RelationShape[];
 };
 
 // ---- Home --------------------------------------------------------------------------------------------------------------------------

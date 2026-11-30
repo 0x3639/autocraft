@@ -3642,3 +3642,45 @@ CREATE TABLE IF NOT EXISTS effects (
 CREATE INDEX IF NOT EXISTS effects_due ON effects(next_at) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS effects_item ON effects(repo, number, id);
 CREATE UNIQUE INDEX IF NOT EXISTS effects_key ON effects(effect_key) WHERE effect_key IS NOT NULL;
+
+-- Dependencies between tracked repos (src/deps): the pins a repo's default branch holds on each tracked repo it depends on,
+-- read from its manifests when the default branch moves. pins: JSON DepPin[] (src/deps/reader.ts). sha: the commit read.
+CREATE TABLE IF NOT EXISTS repo_deps (
+  repo TEXT NOT NULL,
+  upstream TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  pins TEXT NOT NULL,
+  read_at TEXT NOT NULL,
+  PRIMARY KEY (repo, upstream)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS repo_deps_upstream ON repo_deps(upstream);
+
+-- The manifests of an open PR's head, read when the head moves: ecosystems JSON string[], pins JSON DepPin[] (every GitHub
+-- repo, tracked or not); note: why the head could not be read (pins then empty).
+CREATE TABLE IF NOT EXISTS pr_deps (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  ecosystems TEXT NOT NULL,
+  pins TEXT NOT NULL,
+  note TEXT,
+  read_at TEXT NOT NULL,
+  PRIMARY KEY (repo, number)
+) WITHOUT ROWID;
+
+-- Item-to-item relations: the item (repo, number) waits on (on_repo, on_number) until that one merges or closes.
+-- source: manifest (the PR head pins a commit or branch of the other PR; head and pin say which) | body (the PR's text says it
+-- depends on the other) | command (an autorepin a person asked for; task_id is its task, the relation holds while it is live).
+CREATE TABLE IF NOT EXISTS item_links (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  on_repo TEXT NOT NULL,
+  on_number INTEGER NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('manifest', 'body', 'command')),
+  head TEXT,
+  pin TEXT,
+  task_id INTEGER,
+  at TEXT NOT NULL,
+  PRIMARY KEY (repo, number, on_repo, on_number, source)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS item_links_on ON item_links(on_repo, on_number);

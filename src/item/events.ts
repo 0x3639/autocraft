@@ -154,6 +154,7 @@ function what(event: ItemEvent): string {
     case "answer": return `${event.by.login} answered: ${event.text}`;
     case "auto-eligible": return "Started by the automatic merge rule";
     case "permissions-granted": return `GitHub permissions on ${event.owner} changed; the refused push is tried again`;
+    case "dependents-changed": return `${event.from.repo}#${event.from.number} started or stopped waiting on this item`;
     case "run-claimed": return event.runner ? `Task ${event.taskId} claimed by ${event.runner}'s Task Runner` : `Task ${event.taskId} started`;
     case "run-ended": return `Task ${event.taskId} ended`;
     case "run-lost": return `Task ${event.taskId} lost (${event.layer}): ${event.error}`;

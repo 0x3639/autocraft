@@ -10,6 +10,8 @@ import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { mayRunRepo } from "../../repo-access.ts";
+import { relationsOf } from "../../../deps/relations.ts";
+import { isHiddenRepo } from "../../../data/control/hidden.ts";
 import { factsOf, headOf, historyFor, questionShape, reader, refOf, stateFields, veilFacts, veiled, stateFor } from "./common.ts";
 import type { ItemQuestionShape, ItemResponse, ItemRunShape, ItemTaskShape } from "./shapes.ts";
 
@@ -40,7 +42,10 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   const r = await reader(db, req);
   const quiet = veiled(r, item);
   const staff = r.staff && !quiet;
-  const [cards, tasks, questions, canAct] = await Promise.all([loadCards(db, [item]), tasksOf(db, item, { limit: TASKS }), questionsOf(db, item), mayRunRepo(req.user, repo)]);
+  const [cards, tasks, questions, canAct, relations] = await Promise.all([
+    loadCards(db, [item]), tasksOf(db, item, { limit: TASKS }), questionsOf(db, item), mayRunRepo(req.user, repo), relationsOf(db, [item], (o) => !isHiddenRepo(r.hidden, o)),
+  ]);
+  const rel = relations.get(refOf(item)) ?? { waitsOn: [], neededBy: [] };
   const runs = await Promise.all(tasks.map((t) => runsOf(db, t.id)));
   const taskShapes: ItemTaskShape[] = tasks.map((t, i) => ({
     id: t.id, kind: t.kind, scope: t.scope, pushes: t.pushes, state: t.state, outcome: t.outcome, requestedBy: t.requestedBy?.login ?? null, createdAt: t.createdAt,
@@ -59,6 +64,6 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
     question: v.question && !quiet ? questionShape(v.question) : null, head: headOf(cards.get(refOf(item)), quiet),
     parts: quiet ? [] : v.parts, link: v.link, tasks: quiet ? [] : taskShapes,
     questions: quiet ? [] : questions.map(questionOf),
-    history: quiet ? [] : historyFor(v.history, r.staff), canAct,
+    history: quiet ? [] : historyFor(v.history, r.staff), canAct, waitsOn: rel.waitsOn, neededBy: rel.neededBy,
   };
 }

@@ -343,6 +343,17 @@ An item waits only for one of the ten kinds in the table under Waits in Architec
 
 Nothing else stops an approved item. Red CI, a conflict, a stale branch, a batch failure, non-blocking findings, an offline Task Runner, a configuration fault and a daily cap are never reasons to ask a person.
 
+### Items that need other items
+
+Apps depend on other tracked repos through Rust git dependencies pinned by rev. AutoCraft keeps a dependency map: for each tracked repo, the tracked repos its default branch depends on and how each is pinned (rev, branch or tag, with the commit Cargo.lock resolved), read from the root Cargo.toml (dependencies of every kind, `[workspace.dependencies]`, `[patch]`) and Cargo.lock whenever the default branch moves. Readers are per ecosystem; Cargo is the one today.
+
+An item can wait on another item of any tracked repo. The item page shows both sides: "waits on X" and "needed by Y". The wait ends when the other item merges or closes. AutoCraft records the relation itself, without a command, for a PR that:
+
+- pins a tracked repo to a commit of one of its open PRs, or to that PR's branch (the PR head's manifests are read once per head, in repos whose default branch depends on a tracked repo), or
+- says in its text that it depends on, needs or requires a PR of another tracked repo (`depends on shared-lib#12`, or the PR's link).
+
+Such a PR behaves as if a maintainer had sent `autorepin`. While the upstream PR is open, the PR waits on it. When it merges, AutoCraft repins to its merge commit (an autorepin, once per head) and the normal flow goes on. When it closes without a merge, the PR's maintainers are asked how to go on. If nobody started the upstream PR, its own maintainers are asked on it, with the list of PRs that wait on it; the dependants' maintainers are not asked. A PR whose head pins are not read yet does not merge until they are. The crate mirror fetches the heads of the open PRs that items wait on, in repos it serves, so a build can fetch a pinned commit of an upstream PR.
+
 ### Questions
 
 One function opens every question. An item has at most one open question, with one recommendation and what a yes runs.
@@ -353,7 +364,7 @@ One function opens every question. An item has at most one open question, with o
 | `decision` | A task names a decision about scope, policy or architecture. |
 | `author-work` | A delta review judges new commits unrelated or malicious. |
 | `failed-twice` | A task failed twice at one head. |
-| `cannot` | Only a person can do it: a required human review, a protected file the fix needs, the approver lost access, the base is not the default branch. |
+| `cannot` | Only a person can do it: a required human review, a protected file the fix needs, the approver lost access, the base is not the default branch, a PR the item waits on closed without a merge, or items a person started wait on a PR nobody started. |
 
 Every question has a cause that is re-checked. When the cause goes (the reviewer approved, the conflict vanished, a new head arrived) the question is withdrawn with a line in the item's history and the item goes on. A question about an item approved for merge never asks "merge?" again. No push and no merge happens while a question is open.
 
@@ -418,7 +429,7 @@ AutoCraft stops for a person only at a hard blocker or at the end of work they a
 - **A decision** a task names: scope, policy or architecture.
 - **Author work** nobody approved: new commits a delta review judged unrelated or malicious.
 - **A step that failed twice** at one head.
-- **What only a person can do**: a required human review, a protected file the fix needs, an approver who lost access, a base that is not the default branch.
+- **What only a person can do**: a required human review, a protected file the fix needs, an approver who lost access, a base that is not the default branch, a PR the item waits on that closed without a merge, a PR nobody started that started items wait on.
 - **A close that could not be made** (Home lists it for those who act on the repo).
 
 Contributors shows who is on the whitelist for the automatic merge rule and why. The pipeline's own account counts as whitelisted for the PRs an implementation opened from issues while the head is its own work; a commit someone else pushed to the branch gets a delta review. An operator's deny still wins.
@@ -558,7 +569,7 @@ An item waits only for one of the ten kinds below, and its state line names the 
 | Sweep | The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices | 10 min | Health check `core` |
 | Runner stale check | A Task Runner that stops reporting sends nothing: each minute the runner maintenance finds the runners whose last status went stale since its last pass and re-checks the items waiting on their login | 1 min | The item's `runner` wait (offline since …) |
 | Infra re-check | A task waiting on an unhealthy layer is checked again after each period at the layer's health check | 1 h | The item's `infra` wait |
-| Upstream poll | An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period | 5 min | The item's `github` wait (upstream) |
+| Upstream poll | An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period. The same poll reads a PR head's dependency manifests that could not be read before its merge | 5 min | The item's `github` wait (upstream, deps) |
 | CI report bound | No check reported at a PR's head: at twice the repo's median CI time (at least 30 minutes) after the head was seen the item step restarts the head's workflow runs once, and at the same bound after the restart (or with no run to restart) it asks the approver `cannot` (CI never started); a yes restarts the runs once more | 30 min | The item's `ci` wait; then its `cannot` question (ci-silent) |
 | Merge retry | A merge refused for a reason no event on the item clears is tried again after a period: GitHub's state not computed yet, a failed read or no room in the day's limit (the first), a refusal that says nothing yet (the second series, growing at each one in a row; past it the item waits `github` on the refusal), a failure of GitHub or the network (the third series, growing at each one in a row) | 1 min, 10 min, 30 min, 1 h, 2 min, 10 min, 30 min, 1 h | The item's `backoff` wait |
 | GitHub limit retry | A write GitHub's write budget held back is sent again when the budget frees (the time GitHub's pacing names); one its rate limit refused, after each period. Neither counts as a failed try; the item waits `github` on the limit until a held write goes through | 1 min | The item's `github` wait (rate limit or budget) |

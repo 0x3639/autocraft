@@ -153,7 +153,15 @@ export async function startMirror(cfg: MirrorConfig, deps: MirrorDeps = {}): Pro
   const slots = new Slots(cfg.upstreamSlots ?? 64, queue);
   const index = new IndexCache({ dir: join(cfg.dataDir, "index"), capBytes: cfg.indexCapBytes, upstream: deps.indexUpstream, ttlMs: deps.indexTtlMs, maxBytes: deps.indexMaxBytes, fetch: deps.fetch, log, now: deps.now, slots });
   const crates = new CrateStore({ dir: join(cfg.dataDir, "crates"), capBytes: cfg.crateCapBytes, indexUpstream: deps.indexUpstream, staticUpstream: deps.staticUpstream, maxBytes: deps.crateMaxBytes, minFreeBytes: deps.minFreeBytes, fetch: deps.fetch, log, slots });
-  const git = new GitMirrors({ dir: join(cfg.dataDir, "git"), upstream: deps.gitUpstream, allowlist: () => readAllowlist(cfg.gitAllowlistFile, cfg.gitRepos, log, cfg.gitDerivedFile), slots: new Slots(GIT_SLOTS, queue), log });
+  // The pull requests of the derived list, kept from its last good read.
+  let pulls = new Map<string, Set<number>>();
+  const allowlist = (): Set<string> | undefined => {
+    const p = new Map<string, Set<number>>();
+    const r = readAllowlist(cfg.gitAllowlistFile, cfg.gitRepos, log, cfg.gitDerivedFile, p);
+    if (r) pulls = p;
+    return r;
+  };
+  const git = new GitMirrors({ dir: join(cfg.dataDir, "git"), upstream: deps.gitUpstream, allowlist, pulls: () => pulls, slots: new Slots(GIT_SLOTS, queue), log });
 
   async function handle(req: Req, res: Res): Promise<void> {
     const started = Date.now();

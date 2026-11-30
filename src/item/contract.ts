@@ -145,9 +145,10 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
- * and `reason` the last reading; the registered poll re-reads it.
+ * and `reason` the last reading; the registered poll re-reads it. `what: "deps"`: the head's dependency manifests (src/deps)
+ * are not read yet; the same poll reads them.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line" }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
@@ -234,7 +235,8 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /** `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a workflow file). */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
-export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "ci-silent";
+/** `upstream-closed`: a PR waits on another PR (LinkFacts.waitsOn) that was closed without a merge. `needed-by`: items with a goal wait on this PR, which nobody started. */
+export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "ci-silent" | "upstream-closed" | "needed-by";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
@@ -599,7 +601,20 @@ type FactsBase = {
    * written); none for a target that names no tracked repository.
    */
   repins: Record<string, RepinFacts>;
+  /** The item's relations to other items (src/deps/links.ts); absent reads as none. */
+  links?: LinkFacts;
 };
+
+/**
+ * What an item waits on and what waits on it. `waitsOn`: the relations found without a command (a PR head that pins a commit
+ * or branch of another tracked repo's open PR, or a text that says it depends on one), each with the other item's state as
+ * the mirror has it (`unknown`: the mirror does not have it). A person's autorepin is held by its own task (`repins`).
+ * `repinRan`: an automatic autorepin of that PR ended at the current head. `neededBy`: the items with a goal that wait on this
+ * one (their wait is `item`, `upstream-pr`). `depsUnread`: the PR head's manifests are not read yet in a repo whose default
+ * branch depends on a tracked repo, so a pin on an open PR may still be unknown.
+ */
+export type LinkFacts = { waitsOn: WaitLink[]; neededBy: ItemKey[]; depsUnread: boolean };
+export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; repinRan: boolean };
 
 /**
  * The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). `on: "github"`:
@@ -694,6 +709,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | CommandEvent
   | AnswerEvent
   | { kind: "auto-eligible" }
+  /** An item started or stopped waiting on this one (`from`): a question for its dependants may be due or gone. */
+  | { kind: "dependents-changed"; from: ItemKey }
   /** The app's permissions on the owner's repositories changed, and the item's failed-twice question came from a push GitHub refused for them: the tries reset. */
   | { kind: "permissions-granted"; owner: string }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
@@ -780,3 +797,6 @@ export type View = {
   link: ItemKey | null;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
 };
+
+/** The instruction of an autorepin AutoCraft starts for a found link (LinkFacts): the upstream as `name#n`. */
+export const autoRepinText = (on: ItemKey): string => `${on.repo}#${on.number}`;

@@ -27,13 +27,20 @@ export function normalizeRepo(entry: string): string | undefined {
 /**
  * Repos from a list file (one per line, `#` comments), the derived list file AutoCraft writes in the same form
  * (src/build/mirror-sources.ts) and an inline list (comma or whitespace separated); undefined when a file cannot be read.
- * A derived file that does not exist counts as empty: its ConfigMap is optional.
+ * A derived file that does not exist counts as empty: its ConfigMap is optional. The derived file may also name pull requests
+ * as `owner/repo/pull/N`: their heads are fetched into a listed repo's mirror (`pulls`), and they add no repo.
  */
-export function readAllowlist(file: string | undefined, inline: string | undefined, log: Log, derived?: string): Set<string> | undefined {
+export function readAllowlist(file: string | undefined, inline: string | undefined, log: Log, derived?: string, pulls?: Map<string, Set<number>>): Set<string> | undefined {
   const out = new Set<string>();
   const add = (text: string, from: string): void => {
     for (const raw of text.split(/[\s,]+/)) {
       if (!raw) continue;
+      const pull = PULL.exec(raw);
+      if (pull) {
+        const repo = normalizeRepo(pull[1]!);
+        if (repo && from === "derived" && pulls) (pulls.get(repo) ?? pulls.set(repo, new Set()).get(repo)!).add(Number(pull[2]));
+        continue;
+      }
       const r = normalizeRepo(raw);
       if (r) out.add(r);
       else log("git-allowlist-skip", { from, entry: raw.slice(0, 120) });
@@ -53,6 +60,9 @@ export function readAllowlist(file: string | undefined, inline: string | undefin
   return out;
 }
 
+/** A pull request entry of the derived list: `owner/repo/pull/N`. */
+const PULL = /^([^/\s]+\/[^/\s]+)\/pull\/([1-9]\d{0,8})$/;
+
 /** A git smart-HTTP route: repo ("owner/repo", lower case) and which endpoint. */
 export function gitRoute(path: string): { repo: string; endpoint: "info/refs" | "git-upload-pack" } | undefined {
   const m = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/(info\/refs|git-upload-pack)$/.exec(path);
@@ -67,6 +77,8 @@ export type GitOpts = {
   dir: string;
   /** Undefined when the list cannot be read: the previous one stays in force. */
   allowlist: () => Set<string> | undefined;
+  /** The pull requests whose heads a repo's mirror holds as `refs/pull/N/head`, by repo; read at each fetch. */
+  pulls?: () => ReadonlyMap<string, ReadonlySet<number>>;
   /** Bounds git processes serving clients at once. */
   slots: Slots;
   log: Log;
@@ -85,6 +97,7 @@ export type GitAnswer =
 export class GitMirrors {
   #dir: string;
   #allowlist: () => Set<string> | undefined;
+  #pulls: () => ReadonlyMap<string, ReadonlySet<number>>;
   #slots: Slots;
   #allowed = new Set<string>();
   #log: Log;
@@ -101,6 +114,7 @@ export class GitMirrors {
   constructor(o: GitOpts) {
     this.#dir = o.dir;
     this.#allowlist = o.allowlist;
+    this.#pulls = o.pulls ?? (() => new Map());
     this.#slots = o.slots;
     this.#log = o.log;
     this.#upstream = o.upstream ?? GITHUB;
@@ -215,6 +229,7 @@ export class GitMirrors {
       await this.#git(["-C", dir, "fetch", "--quiet", "--prune", "origin"]);
       const head = /^ref: (refs\/heads\/[A-Za-z0-9._/-]+)\tHEAD$/m.exec((await this.#git(["-C", dir, "ls-remote", "--symref", "origin", "HEAD"])).toString());
       if (head) await this.#git(["-C", dir, "symbolic-ref", "HEAD", head[1]!]);
+      await this.#fetchPulls(repo, dir);
       if (fresh) renameSync(dir, dest);
       this.#lastFetch.set(repo, Date.now());
       this.#log("git-fetch", { repo, ms: Date.now() - started, created: fresh || undefined });
@@ -226,6 +241,24 @@ export class GitMirrors {
         rmSync(dir, { recursive: true, force: true });
         throw e;
       }
+    }
+  }
+
+  /**
+   * The heads of the listed pull requests of `repo` (a build pins a commit of an open one), as `refs/pull/N/head`; refs of pull
+   * requests no longer listed are deleted. A failure is logged and leaves the branches fetched.
+   */
+  async #fetchPulls(repo: string, dir: string): Promise<void> {
+    const want = [...(this.#pulls().get(repo) ?? [])].sort((a, b) => a - b);
+    try {
+      if (want.length) await this.#git(["-C", dir, "fetch", "--quiet", "origin", ...want.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`)]);
+      const have = (await this.#git(["-C", dir, "for-each-ref", "--format=%(refname)", "refs/pull/"])).toString().split("\n").filter(Boolean);
+      for (const ref of have) {
+        const n = Number(/^refs\/pull\/(\d+)\/head$/.exec(ref)?.[1]);
+        if (!want.includes(n)) await this.#git(["-C", dir, "update-ref", "-d", ref]);
+      }
+    } catch (e) {
+      this.#log("upstream-error", { host: "github.com", repo, error: `pull request heads: ${(e as Error).message}` });
     }
   }
 

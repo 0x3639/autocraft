@@ -354,7 +354,8 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
     }
     const upstream = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "github"));
     for (const r of upstream) {
-      if (parse<{ what?: string }>(r.wait_detail as string | null, {}).what !== "upstream") continue;
+      const what = parse<{ what?: string }>(r.wait_detail as string | null, {}).what;
+      if (what !== "upstream" && what !== "deps") continue;
       const since = Date.parse(r.wait_since as string);
       // The start counts as a mark, so the first reading comes at the next call after the wait began.
       const marks = (t: number): number => (t < since ? 0 : Math.floor((t - since) / UPSTREAM_POLL_MS) + 1);

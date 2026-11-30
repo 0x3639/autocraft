@@ -86,6 +86,8 @@ export type ReduceDeps = {
   prefetchSensitive: typeof prefetchSensitive;
   /** An open PR's failed head logs and unseen workflow diffs from GitHub and git into the loader's caches, before the transaction. */
   prefetchReads: typeof prefetchReads;
+  /** An open PR's found links (its head's dependency manifests, its text), before the transaction (src/deps/links.ts). */
+  prefetchLinks: (db: Db, item: ItemKey) => Promise<unknown>;
 };
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
@@ -97,13 +99,21 @@ export const REDUCE_DEPS: ReduceDeps = {
   lockItemRow: itemData.lockItemRow, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
   itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
   insertEventLine: itemData.insertEventLine,
-  insertTask: taskData.insertTask, loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
+  // A person's autorepin also records the relation it holds (src/deps/links.ts).
+  insertTask: async (db, spec, at) => {
+    const task = await taskData.insertTask(db, spec, at);
+    if (task.kind === "do" && task.trigger.preset === "autorepin" && task.requestedBy) await (await import("../deps/links.ts")).linkAutorepin(db, task, at);
+    return task;
+  },
+  loadTask: taskData.loadTask, loadRun: taskData.loadRun, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
   loadFacts, headAccepted, droppedPushes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive, prefetchReads,
+  // Through a dynamic import: the links module reaches the GitHub reader, which this module's importers sit beside.
+  prefetchLinks: async (db, item) => await (await import("../deps/links.ts")).refreshItemLinks(db, item),
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
   stopTasks: (db, ids, at) => stopTasks(db, ids, at),
   endItemSessions: (db, item, at, why) => endItemSessions(db, item, at, why),
@@ -672,6 +682,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
   if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible" });
   // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
   const headRead = await d.prefetchReads(db, item);
+  if (!db.inTransaction()) await d.prefetchLinks(db, item).catch(() => undefined);
   const missed: FreshWant[] = [];
   const later = new Map<string, () => Promise<unknown>>();
   const factsDeps = {
@@ -891,6 +902,11 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       if (id === null && key !== null && !refused) throw new Error(`core: event ${key} on ${itemId(item)} was applied by another step`);
     }
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
+    // An item that starts or stops waiting on another one tells it: a question for its dependants may be due or gone.
+    if (!sameWait(original.wait, wait)) {
+      const ons = new Map([original.wait, wait].flatMap((w) => (w?.kind === "item" && w.detail.why === "upstream-pr" && w.detail.item ? [[itemId(w.detail.item), w.detail.item] as const] : [])));
+      if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `dependents:${itemId(item)}:${at}`, kind: "dependents-changed", from: item })));
+    }
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
   };
   if ((event === null || READ_FIRST.includes(event.kind)) && !db.inTransaction()) {

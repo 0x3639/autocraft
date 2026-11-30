@@ -23,11 +23,12 @@ export const VIA_MAX_MS = 7 * 86_400_000;
 
 /** The pin: the commit to set, a wait on the upstream pull request, or why nothing is repinned. */
 export type RepinPin =
-  | { state: "ready"; dep: ItemKey; commit: string; what: string }
+  /** `branch`: the upstream pull request's own branch in its repo; a source pinned to it is the pull request, so it is repinned too. */
+  | { state: "ready"; dep: ItemKey; commit: string; what: string; branch?: string }
   | { state: "wait"; on: ItemKey; why: string }
   | { state: "ended"; why: string };
 
-export type MergeRead = { defaultBranch: string | null; state: string; base: string; mergedAt: string | null; mergeCommit: string | null } | null;
+export type MergeRead = { defaultBranch: string | null; state: string; base: string; mergedAt: string | null; mergeCommit: string | null; /** The head branch, when it lives in the repo itself. */ headRef?: string | null } | null;
 /** GitHub and git, so tests can replace them. */
 export type RepinDeps = {
   /** The tracked repositories by name. */
@@ -45,10 +46,10 @@ const refText = (dep: ItemKey): string => `${slugOf(dep.repo)}#${dep.number}`;
 const MERGE_QUERY = `query($owner: String!, $name: String!, $n: Int!) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
-    pullRequest(number: $n) { state baseRefName mergedAt mergeCommit { oid } }
+    pullRequest(number: $n) { state baseRefName headRefName isCrossRepository mergedAt mergeCommit { oid } }
   }
 }`;
-type MergeJson = { data?: { repository?: { defaultBranchRef?: { name: string } | null; pullRequest?: { state: string; baseRefName: string; mergedAt?: string | null; mergeCommit?: { oid: string } | null } | null } | null } };
+type MergeJson = { data?: { repository?: { defaultBranchRef?: { name: string } | null; pullRequest?: { state: string; baseRefName: string; headRefName?: string; isCrossRepository?: boolean; mergedAt?: string | null; mergeCommit?: { oid: string } | null } | null } | null } };
 
 /**
  * The oldest commit of `tip`'s first-parent history that holds `sha` (an ancestor of `tip`): `sha` itself when that history
@@ -82,7 +83,10 @@ export const repinDeps: RepinDeps = {
     const pr = (JSON.parse(r.out) as MergeJson).data?.repository;
     const p = pr?.pullRequest;
     if (!p) return null;
-    return { defaultBranch: pr?.defaultBranchRef?.name ?? null, state: p.state, base: p.baseRefName, mergedAt: p.mergedAt ?? null, mergeCommit: p.mergeCommit?.oid ?? null };
+    return {
+      defaultBranch: pr?.defaultBranchRef?.name ?? null, state: p.state, base: p.baseRefName, mergedAt: p.mergedAt ?? null, mergeCommit: p.mergeCommit?.oid ?? null,
+      headRef: p.isCrossRepository === false ? p.headRefName ?? null : null,
+    };
   },
   async onBranch(dep, branch, sha) {
     const git = new Git(exec, fixupDir(), dep.repo);
@@ -133,7 +137,8 @@ export async function repinPin(db: Db, target: RepinTarget, deps: RepinDeps = re
   if (m.base === main && !(await deps.onBranch(dep, main, sha)).on) {
     return { state: "ended", why: t("The merge commit of {ref} is no longer on the default branch {main}.", { ref, main }) };
   }
-  if (!via) return { state: "ready", dep, commit: sha, what: t("the merge commit of {ref}", { ref }) };
+  const branch = m.headRef && m.headRef !== main && m.headRef !== via ? { branch: m.headRef } : {};
+  if (!via) return { state: "ready", dep, commit: sha, what: t("the merge commit of {ref}", { ref }), ...branch };
   const b = await deps.onBranch(dep, via, sha);
   if (!b.on) {
     if (m.base === via) return { state: "ended", why: t("The merge commit of {ref} is no longer on {via}.", { ref, via }) };
@@ -144,7 +149,7 @@ export async function repinPin(db: Db, target: RepinTarget, deps: RepinDeps = re
     return { state: "wait", on: dep, why: t("{ref} is merged but not on {via} yet.", { ref, via }) };
   }
   return {
-    state: "ready", dep, commit: b.first,
+    state: "ready", dep, commit: b.first, ...branch,
     what: b.first === sha ? t("the merge commit of {ref}, on {via}", { ref, via }) : t("the first {via} commit that holds {ref}", { ref, via }),
   };
 }
@@ -155,8 +160,10 @@ export function autorepinInstruction(pin: Extract<RepinPin, { state: "ready" }>)
   return [
     `Autorepin: ${AUTOREPIN_INSTRUCTION}`,
     `The commit to pin to is ${pin.commit} (${pin.what}).`,
-    `In every Cargo.toml, set the \`rev\` of each git dependency on https://github.com/${dep} (dependencies of every kind, [workspace.dependencies], [patch]) to ${pin.commit}. Leave sources on ${dep} without a \`rev\` (a branch, a tag) as they are.`,
+    `In every Cargo.toml, set the \`rev\` of each git dependency on https://github.com/${dep} (dependencies of every kind, [workspace.dependencies], [patch]) to ${pin.commit}.`
+      + (pin.branch ? ` A source on ${dep} with \`branch = "${pin.branch}"\` (that pull request's branch) gets \`rev = "${pin.commit}"\` in place of the branch.` : "")
+      + ` Leave other sources on ${dep} without a \`rev\` (a branch, a tag) as they are.`,
     "Then rebuild Cargo.lock in the pod so it matches: fetch the dependencies, update only the repinned packages, and build to check the workspace still compiles. Cargo.lock may change only those packages and what the new commit brings with them.",
-    "Change nothing else. If the pull request pins nothing on that repository with a `rev`, change nothing and report failed, saying so.",
+    `Change nothing else. If the pull request pins nothing on that repository with a \`rev\`${pin.branch ? " or that branch" : ""}, change nothing and report failed, saying so.`,
   ].join("\n");
 }

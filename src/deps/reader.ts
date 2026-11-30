@@ -1,0 +1,58 @@
+// Dependency readers: what a repository's manifests say it depends on in other GitHub repositories. One reader per ecosystem
+// (src/deps/cargo.ts); a reader names the files it reads at a commit and turns their text into pins. Pure.
+import { cargoReader } from "./cargo.ts";
+
+/**
+ * One pin on a GitHub repository (`repo`: `owner/name`, lower case). `how`: what the manifest pins by (`default`: the
+ * repository's default branch); `ref`: the rev, branch or tag as written (null for `default`); `commit`: the commit the
+ * lockfile resolved it to, when it has one. `crates`: the dependency names that use the pin. `patch`: a [patch] entry
+ * (it replaces a source for the whole build).
+ */
+export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; ref: string | null; commit: string | null; crates: string[]; patch: boolean };
+
+export type DepReader = {
+  ecosystem: string;
+  /** Paths from the repository root, read at one commit. */
+  files: readonly string[];
+  /** The pins the files name; null when none of the reader's files exist (the repository is not of this ecosystem). */
+  read(files: ReadonlyMap<string, string>): DepPin[] | null;
+};
+
+export const READERS: readonly DepReader[] = [cargoReader];
+
+/** Every path a reader reads. */
+export const DEP_FILES: readonly string[] = [...new Set(READERS.flatMap((r) => r.files))];
+
+/** What a commit's manifests say: the ecosystems found and their pins, sorted by repository. */
+export type DepRead = { ecosystems: string[]; pins: DepPin[] };
+
+export function readDeps(files: ReadonlyMap<string, string>): DepRead {
+  const ecosystems: string[] = [];
+  const pins: DepPin[] = [];
+  for (const r of READERS) {
+    const got = r.read(files);
+    if (got === null) continue;
+    ecosystems.push(r.ecosystem);
+    pins.push(...got);
+  }
+  pins.sort((a, b) => a.repo.localeCompare(b.repo) || a.how.localeCompare(b.how) || (a.ref ?? "").localeCompare(b.ref ?? ""));
+  return { ecosystems, pins };
+}
+
+/**
+ * The pins on tracked repositories, by tracked name. `slugOf`: a tracked name's `owner/name`, or null when its owner is not
+ * known.
+ */
+export function trackedPins(pins: readonly DepPin[], tracked: readonly string[], slugOf: (name: string) => string | null): Map<string, DepPin[]> {
+  const byRepo = new Map<string, string>();
+  for (const name of tracked) {
+    const s = slugOf(name);
+    if (s) byRepo.set(s.toLowerCase(), name);
+  }
+  const out = new Map<string, DepPin[]>();
+  for (const p of pins) {
+    const name = byRepo.get(p.repo);
+    if (name) (out.get(name) ?? out.set(name, []).get(name)!).push(p);
+  }
+  return out;
+}
