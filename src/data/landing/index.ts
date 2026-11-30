@@ -28,12 +28,12 @@ export async function recordRefusal(db: Db, item: HeadKey, r: { why: RefusalWhy;
     .onConflict((oc) => oc.columns(["repo", "number", "head"]).doUpdateSet(kx.excluded(["why", "detail", "task_id", "at"])))));
 }
 
-/** Records a conflict resolution AutoCraft made for a merge batch. 1 statement. */
+/** Records a conflict resolution AutoCraft made for a merge batch; a try of the same task again replaces it. 1 statement. */
 export async function addResolution(db: Db, item: HeadKey, r: Omit<Resolution, "at"> & { taskId: number | null; at: string }): Promise<void> {
   const q = queryDb(db);
   await db.write(() => q.run(q.k.insertInto("main.resolutions").values({
     repo: item.repo, number: item.number, head: item.head, base: r.base, commit_sha: r.commit, remote: r.remote ?? null, branch: r.branch ?? null, task_id: r.taskId, at: r.at,
-  })));
+  }).onConflict((oc) => oc.column("task_id").doUpdateSet(kx.excluded(["base", "commit_sha", "remote", "branch", "at"])))));
 }
 
 /** The refusal and the newest resolution at each item's head, by `<repo>#<n>`; items with neither are absent. 2 statements. */

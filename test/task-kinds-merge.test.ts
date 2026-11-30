@@ -78,7 +78,8 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
   const db = await t.open({ app: true });
   try {
     const r = await repo(root);
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(r.clean);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
     await leased(db, "update", r.clean);
     const checked: GateInput[] = [], pushed: GateInput[] = [];
     const deps = { gate: gateSeams(checked, pushed, r.git), recordGate: async () => {}, identity: async () => who };
@@ -130,7 +131,8 @@ test("on a fork's branch, an update or conflict whose merge brings in workflow c
     const clean = await commit({ "a.txt": "one\n", "b.txt": "y\n", [ci]: "v1\n" }, [base]);
     const conflicting = await commit({ "a.txt": "uno\n", "b.txt": "y\n", [ci]: "v1\n" }, [base]);
     const side = (head: string): MergeSide => ({ git, head, defaultBranch: "main", defaultHead: main });
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(clean);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(clean);
     await leased(db, "update", clean);
     const checked: GateInput[] = [], pushed: GateInput[] = [];
     const deps = { gate: gateSeams(checked, pushed, git), recordGate: async () => {}, identity: async () => who };
@@ -169,7 +171,8 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     const base = await commit({ "a.txt": "one\n", "b.txt": "x\n", [ci]: "v1\n" }, []);
     const main = await commit({ "a.txt": "ONE\n", "b.txt": "x\n", [ci]: "v2\n" }, [base]);
     const head = await commit({ "a.txt": "one\n", "b.txt": "y\n", [ci]: "v1\n" }, [base]);
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(head);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(head);
     // The session's edit of the merged tree: first b.txt, which the head has as the merge does; then a.txt, which the merge changed.
     const edits: Record<string, string>[] = [{ "b.txt": "z\n" }, { "a.txt": "ONE!\n" }];
     const seeds: Seed[] = [], gated: GateInput[] = [];
@@ -226,7 +229,8 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
   const db = await t.open({ app: true });
   try {
     const r = await repo(root);
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(r.conflicting);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
     await leased(db, "conflict", r.conflicting);
     const seeds: Seed[] = [];
     const resolutions = ["<<<<<<< ours\nuno\n=======\nONE\n>>>>>>> theirs\ntwo\nthree\n", "uno\ntwo\nthree\n"];
@@ -284,7 +288,8 @@ test("a conflict resolved for a batch passes the same gate and goes to AutoCraft
   const db = await t.open({ app: true });
   try {
     const r = await repo(root);
-    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(r.conflicting);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
     await leased(db, "conflict", r.conflicting);
     const workspace: WorkspaceDeps = {
       async workspaceFor(_db, s, seed) { return { id: "1", repo: s.item.repo, head: seed.ref! }; },

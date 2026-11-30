@@ -1326,7 +1326,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
       },
-      landing: landingOf(landings.get(key), isFork({ repo: k.repo, head_repo: it.head_repo }), !(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), identity === "app"),
+      landing: landingOf(landings.get(key), {
+        fork: isFork({ repo: k.repo, head_repo: it.head_repo }), editsOff: !(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), app: identity === "app", triesSince: row.triesSince,
+      }),
       redMain,
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? { sensitive: sensitiveCache.get(sensitiveKey(k, head)) ?? "unread" } : {}),
@@ -1340,16 +1342,18 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 }
 
 /**
- * Where AutoCraft's merge of the default branch lands for a PR (PrFacts.landing): on AutoCraft's side once a refusal of that merge
- * was recorded at the head on a fork's branch, or a conflict resolution was made there for a batch. A workflow refusal holds only
- * while AutoCraft writes as the GitHub App, which GitHub lets push no workflow change to a fork. A push GitHub denied is `edits-off`
- * while the fork allows no edits by maintainers.
+ * Where AutoCraft's merge of the default branch lands for a PR (PrFacts.landing): on AutoCraft's side while a refusal of that merge
+ * recorded at the head still holds, or once a conflict resolution was made there for a batch. A workflow refusal holds on a fork
+ * while AutoCraft writes as the GitHub App, which GitHub lets push no workflow change to a fork. A refused push holds on a fork
+ * that allows no edits by maintainers (`edits-off`), until the mirror says it allows them or the tries were reset after it.
  */
-export function landingOf(stored: { refusal: LandingRefusal | null; resolution: Resolution | null } | undefined, fork: boolean, editsOff: boolean, app: boolean): Landing {
-  const refusal = stored?.refusal && fork && (stored.refusal.why !== "fork-workflows" || app) ? stored.refusal.why : null;
+export function landingOf(stored: { refusal: LandingRefusal | null; resolution: Resolution | null } | undefined, b: { fork: boolean; editsOff: boolean; app: boolean; triesSince: string | null }): Landing {
+  const r = stored?.refusal ?? null;
+  const why = !r || !b.fork ? null
+    : r.why === "fork-workflows" ? (b.app ? "fork-workflows" : null)
+    : b.editsOff && !(b.triesSince !== null && b.triesSince > r.at) ? "edits-off" : null;
   const resolution = stored?.resolution ?? null;
-  if (!refusal && !resolution) return { to: "branch", why: null, resolution: null };
-  const why = refusal === "fork-workflows" ? "fork-workflows" : refusal === "push-denied" ? (fork && editsOff ? "edits-off" : "push-denied") : null;
+  if (!why && !resolution) return { to: "branch", why: null, resolution: null };
   return { to: "own-side", why, resolution };
 }
 

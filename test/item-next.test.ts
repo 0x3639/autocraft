@@ -186,7 +186,7 @@ describe("next() on a pull request", () => {
     assert.ok(asked.type === "wait" && asked.wait.kind === "author");
     assert.ok(asked.effects.some((e) => e.kind === "ask-author" && /fork/.test(e.body)));
     // A branch in the repo itself is the maintainers' to settle, not the author's.
-    const own = decide(pr({ row: approved(), review: covered, github: { ...fork, fork: false }, merge: conflicting, landing: { ...denied, why: "push-denied" }, tries: { conflict: failed } }));
+    const own = decide(pr({ row: approved(), review: covered, github: { ...fork, fork: false }, merge: conflicting, landing: { ...denied, why: null }, tries: { conflict: failed } }));
     assert.ok(own.type === "ask" && own.ask.kind === "cannot" && !/fork/.test(own.ask.text));
     const later = { github: { ...fork, authorActiveAt: "2026-11-29T10:05:00.000Z" }, now: "2026-11-29T10:10:00.000Z" };
     const replied = decide(pr({ row: approved({ wait: asked.wait }), review: covered, ...later, merge: conflicting, landing: skipped, tries: { conflict: failed } }));

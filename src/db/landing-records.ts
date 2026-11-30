@@ -1,56 +1,62 @@
-// Once, at the release where a PR's landing is its own record: the conflict resolutions and the branch refusals that finished
-// update, conflict and ci-fix tasks kept in their results (`resolution`, `forkWorkflows`, `pushDenied`) are copied into
-// `resolutions` and `landing_refusals`, so a PR already on its way through a merge batch keeps its resolution and its landing.
-// Runs on SQLite with backfill() (src/db.ts) and on Postgres inside migratePg (src/db/pg-triggers.ts); the LANDING_RECORDS_DONE
-// marker makes a second run change nothing.
-import type { DatabaseSync } from "node:sqlite";
-import type { PgClient } from "./pg-triggers.ts";
+// The conflict resolutions and branch refusals that update, conflict and ci-fix tasks of an older release kept in their results
+// (`resolution`, `forkWorkflows`, `pushDenied`) are copied into `resolutions` and `landing_refusals`, so a PR already on its way
+// through a merge batch keeps its resolution and its landing. It runs at every open (src/db/open.ts) from the last mark on, so the
+// rows an older pod writes during a rollout are caught too; each row is keyed by its task, so a second copy changes nothing.
+import type { Db } from "./index.ts";
+import { queryDb } from "./query-db.ts";
 
-/** Part of the Postgres stamp, so a database migrated before this code reaches the migration; the marker decides whether it runs. */
-export const LANDING_RECORDS_VERSION = 1;
-export const LANDING_RECORDS_DONE = "landing_records_done";
+/** settings key: every task with an id up to it had ended when the records were last copied. */
+export const LANDING_RECORDS_MARK = "landing_records_through";
 
-type Row = { id: number | string; repo: string; number: number | string; head_at_start: string; result: string; ended_at: string | null; created_at: string };
-type Old = { summary?: string; forkWorkflows?: string[]; pushDenied?: string; resolution?: { commit: string | null; base: string; remote?: string; branch?: string } };
+type Old = { summary?: string; forkWorkflows?: string[]; pushDenied?: string; resolution?: { commit: string | null; base?: string; remote?: string; branch?: string } };
 
-const SELECT = `SELECT id, repo, number, head_at_start, result, ended_at, created_at FROM tasks
-  WHERE kind IN ('update', 'conflict', 'ci-fix') AND state = 'done' AND head_at_start IS NOT NULL AND result IS NOT NULL
-    AND (result LIKE '%"resolution"%' OR result LIKE '%"forkWorkflows"%' OR result LIKE '%"pushDenied"%') ORDER BY id`;
+const parse = (text: string | null): Old | null => {
+  try { return text ? JSON.parse(text) as Old : null; } catch { return null; }
+};
 
-type Records = { refusals: unknown[][]; resolutions: unknown[][] };
-
-/** The rows to write, oldest task first: a later refusal at the same head replaces an earlier one. */
-function recordsOf(rows: readonly Row[]): Records {
-  const out: Records = { refusals: [], resolutions: [] };
-  for (const r of rows) {
-    let res: Old;
-    try { res = JSON.parse(r.result) as Old; } catch { continue; }
-    const at = r.ended_at ?? r.created_at, id = Number(r.id), n = Number(r.number);
-    if (res.resolution?.base) out.resolutions.push([r.repo, n, r.head_at_start, res.resolution.base, res.resolution.commit ?? null, res.resolution.remote ?? null, res.resolution.branch ?? null, id, at]);
-    if (res.forkWorkflows?.length) out.refusals.push([r.repo, n, r.head_at_start, "fork-workflows", res.summary ?? res.forkWorkflows.join(", "), id, at]);
-    else if (res.pushDenied) out.refusals.push([r.repo, n, r.head_at_start, "push-denied", res.pushDenied, id, at]);
-  }
-  return out;
-}
-
-export function landingRecordsSqlite(db: DatabaseSync): void {
-  if (db.prepare("SELECT 1 FROM main.settings WHERE key = ?").get(LANDING_RECORDS_DONE)) return;
-  const { refusals, resolutions } = recordsOf(db.prepare(SELECT.replace("FROM tasks", "FROM main.tasks")).all() as Row[]);
-  const refusal = db.prepare(`INSERT INTO main.landing_refusals (repo, number, head, why, detail, task_id, at) VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT (repo, number, head) DO UPDATE SET why = excluded.why, detail = excluded.detail, task_id = excluded.task_id, at = excluded.at`);
-  const resolution = db.prepare("INSERT INTO main.resolutions (repo, number, head, base, commit_sha, remote, branch, task_id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
-  for (const r of refusals) refusal.run(...(r as never[]));
-  for (const r of resolutions) resolution.run(...(r as never[]));
-  db.prepare("INSERT INTO main.settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO NOTHING").run(LANDING_RECORDS_DONE);
-}
-
-export async function landingRecordsPg(client: PgClient): Promise<void> {
-  if ((await client.query("SELECT 1 FROM settings WHERE key = $1", [LANDING_RECORDS_DONE])).rows.length) return;
-  const { refusals, resolutions } = recordsOf((await client.query(SELECT)).rows as Row[]);
-  for (const r of refusals) {
-    await client.query(`INSERT INTO landing_refusals (repo, number, head, why, detail, task_id, at) VALUES ($1, $2, $3, $4, $5, $6, $7)
-      ON CONFLICT (repo, number, head) DO UPDATE SET why = excluded.why, detail = excluded.detail, task_id = excluded.task_id, at = excluded.at`, r);
-  }
-  for (const r of resolutions) await client.query("INSERT INTO resolutions (repo, number, head, base, commit_sha, remote, branch, task_id, at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)", r);
-  await client.query("INSERT INTO settings (key, value) VALUES ($1, '1') ON CONFLICT (key) DO NOTHING", [LANDING_RECORDS_DONE]);
+/**
+ * Copies the records of finished tasks past the mark, oldest first, and moves the mark up to the oldest live task (or the newest
+ * task). A resolution is keyed by its task; a refusal at a head is replaced only by one of a later task. Returns how many tasks it
+ * read records from.
+ */
+export async function copyLandingRecords(db: Db): Promise<number> {
+  const q = queryDb(db);
+  const mark = Number((await q.get(q.k.selectFrom("settings").select("value").where("key", "=", LANDING_RECORDS_MARK)))?.value ?? 0) || 0;
+  const [rows, live, newest] = await Promise.all([
+    q.all(q.k.selectFrom("tasks").select(["id", "repo", "number", "head_at_start", "result", "ended_at", "created_at"])
+      .where("id", ">", mark).where("kind", "in", ["update", "conflict", "ci-fix"]).where("state", "=", "done").where("head_at_start", "is not", null)
+      .where((eb) => eb.or([eb("result", "like", '%"resolution"%'), eb("result", "like", '%"forkWorkflows"%'), eb("result", "like", '%"pushDenied"%')]))
+      .orderBy("id")),
+    q.get(q.k.selectFrom("tasks").select((eb) => eb.fn.min("id").as("id")).where("id", ">", mark).where("state", "in", ["queued", "running"])),
+    q.get(q.k.selectFrom("tasks").select((eb) => eb.fn.max("id").as("id"))),
+  ]);
+  const through = live?.id != null ? Number(live.id) - 1 : Number(newest?.id ?? mark);
+  if (!rows.length && through <= mark) return 0;
+  let read = 0;
+  await db.write(async () => {
+    for (const r of rows) {
+      const res = parse(r.result as string | null);
+      if (!res) continue;
+      const at = (r.ended_at as string | null) ?? (r.created_at as string), taskId = Number(r.id);
+      const item = { repo: r.repo as string, number: Number(r.number), head: r.head_at_start as string };
+      if (res.resolution?.base) {
+        await q.run(q.k.insertInto("main.resolutions").values({
+          ...item, base: res.resolution.base, commit_sha: res.resolution.commit ?? null, remote: res.resolution.remote ?? null, branch: res.resolution.branch ?? null, task_id: taskId, at,
+        }).onConflict((oc) => oc.column("task_id").doNothing()));
+      }
+      const refusal = res.forkWorkflows?.length ? { why: "fork-workflows", detail: res.summary ?? res.forkWorkflows.join(", ") }
+        : res.pushDenied ? { why: "push-denied", detail: res.pushDenied } : null;
+      if (refusal) {
+        await q.run(q.k.insertInto("main.landing_refusals").values({ ...item, ...refusal, task_id: taskId, at })
+          .onConflict((oc) => oc.columns(["repo", "number", "head"]).doUpdateSet({ why: refusal.why, detail: refusal.detail, task_id: taskId, at })
+            .where((eb) => eb.or([eb("main.landing_refusals.task_id", "is", null), eb("main.landing_refusals.task_id", "<", taskId)]))));
+      }
+      read++;
+    }
+    if (through > mark) {
+      await q.run(q.k.insertInto("main.settings").values({ key: LANDING_RECORDS_MARK, value: String(through) })
+        .onConflict((oc) => oc.column("key").doUpdateSet({ value: String(through) })));
+    }
+  });
+  return read;
 }

@@ -3657,7 +3657,8 @@ CREATE TABLE IF NOT EXISTS landing_refusals (
 -- The conflict resolutions AutoCraft made on its own side for a merge batch (design 4.2): for PR (repo, number) at head, the
 -- merge of the default branch at base. commit_sha: the resolved merge commit (parents head and base), on AutoCraft's branch
 -- `branch` of `remote` (owner/name) and kept in AutoCraft's clone; null when the default branch merged cleanly, so the batch
--- merges the head as it is. task_id: the conflict task that made it. The newest row at a head is the one a batch takes.
+-- merges the head as it is. task_id: the conflict task that made it, one row per task. The newest row at a head is the one a
+-- batch takes.
 CREATE TABLE IF NOT EXISTS resolutions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
@@ -3671,6 +3672,7 @@ CREATE TABLE IF NOT EXISTS resolutions (
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS resolutions_item ON resolutions(repo, number, head);
+CREATE UNIQUE INDEX IF NOT EXISTS resolutions_task ON resolutions(task_id);
 
 -- The outbox (design 3.6): writes that are not pushes, sent through src/github/write.ts by the effects worker.
 -- state: pending | done | failed. by_login: the person it runs as; NULL for the app.

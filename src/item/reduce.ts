@@ -199,10 +199,10 @@ export type Intent = {
   /** Questions a task's end opens (needs-decision, cannot); the first is asked. */
   asks: Ask[];
   /**
-   * A task's second failed try, as its failed-twice question (design 3.5). The retry rule only records it: next() decides what
-   * follows, and the question is asked unless next() decided otherwise (reducer step 3).
+   * A task's second failed try, as its failed-twice question (design 3.5); `own`: every try failed for AutoCraft's own fault. The
+   * retry rule only records it; the reducer asks it after next() (step 3), except where next() routes the failure itself.
    */
-  failedTwice?: Ask;
+  failedTwice?: { ask: Ask; own: boolean };
   effects: Effect[];
   /** The history line, when the event has one of its own (a command's confirmation). */
   line: string | null;
@@ -599,7 +599,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, 
           const left = listRecommended(it.row, task);
           if (left.listed && !left.others) break;
         }
-        it.failedTwice = failedTwiceAsk(task, task.id, d.why, own);
+        it.failedTwice = { ask: failedTwiceAsk(task, task.id, d.why, own), own };
       }
       break;
   }
@@ -854,11 +854,11 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       const r = d.retryRule(triesOf(facts0, task), { end: "trigger-holds" }, at);
       if (r.type === "failed-twice") n = { type: "ask", ask: failedTwiceAsk(task, task.id, r.why), why: "no progress twice while its trigger holds" };
     }
-    // A task's second failed try: next() decides what follows. Its own question, or the PR's author asked (a conflict AutoCraft could
-    // not resolve on its own side), stands; otherwise the try's failed-twice question is asked, in the try's own words.
-    if (it.failedTwice && it.merged === null && !(n.type === "done" && ["merged", "closed", "parked"].includes(n.state))
-      && !(n.type === "ask" && n.ask.kind !== "failed-twice") && !(n.type === "wait" && n.wait.kind === "author")) {
-      n = { type: "ask", ask: it.failedTwice, why: "two tries failed at this head" };
+    // A task's second failed try asks failed-twice, in the try's own words. A conflict resolved for a merge batch is the exception:
+    // next() routes it to the PR's author or the maintainers (check 13), unless AutoCraft's own fault failed it.
+    const routed = task?.kind === "conflict" && task.trigger.batchResolve === true && !it.failedTwice?.own;
+    if (it.failedTwice && !routed && it.merged === null && !(n.type === "done" && ["merged", "closed", "parked"].includes(n.state))) {
+      n = { type: "ask", ask: it.failedTwice.ask, why: "two tries failed at this head" };
     }
 
     // 4. The result's writes.

@@ -21,7 +21,6 @@ import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
-import { landingRecordsSqlite } from "./db/landing-records.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
@@ -623,7 +622,6 @@ function backfill(db: DatabaseSync): void {
   switchOffUnapprovedSqlite(db);
   runsRecheckSqlite(db);
   ownersExplicitSqlite(db);
-  landingRecordsSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);

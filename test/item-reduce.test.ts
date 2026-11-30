@@ -254,6 +254,28 @@ test("a goal set on an idle row is stored, and the automatic rule needs an opted
   }
 });
 
+test("a person's push request that fails twice asks, even when the review's recommendation is due next", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const runs = new Map<number, TaskRun>();
+    const deps = realDeps({ optedIn: true, runs });
+    const by = { login: "mira", at: T0, via: "github" as const };
+    await reduceItem(db, { item: key(1), at: T0, key: "comment:r1", kind: "command", by, commands: [{ word: "review" }], text: "review" }, deps);
+    const review = (await tasksOf(db, key(1))).find((t) => t.kind === "review")!;
+    const request = await insertTask(db, { item: key(1), kind: "do", scope: "push", pushes: true, instruction: "rename the flag", trigger: {}, requestedBy: by, headAtStart: "h1" }, at(1));
+    await moveTask(db, review.id, ["queued", "running"], { state: "done", at: at(1), outcome: "replied", result: { summary: "fine", recommendation: { text: "Merge it.", commands: [{ word: "merge", fullReview: false }] } } });
+    const fail = async (runId: number, min: number) => {
+      runs.set(runId, { id: runId, taskId: request.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(min), endedAt: at(min), end: { end: "outcome", outcome: "failed", why: "the gate refused" }, gate: [], turns: 1, cost: 0, transcript: null });
+      return await reduceItem(db, { item: key(1), at: at(min), kind: "run-ended", taskId: request.id, runId }, deps);
+    };
+    await fail(911, 2);
+    assert.equal((await fail(912, 3)).after, "asking");
+    assert.equal((await openQuestion(db, key(1)))?.kind, "failed-twice", "the request's failure is asked, not dropped for the recommendation");
+  } finally {
+    await db.close();
+  }
+});
+
 test("two failed tries at one head ask once, and nothing more starts", async () => {
   const db = await connectDb(":memory:");
   try {
@@ -480,6 +502,6 @@ test("an approved item's full review plans the findings its recommendation fixes
   assert.equal(own.row.parts[2]?.state, "planned", "AutoCraft's own failure keeps it planned for new code");
   const mixed = fix([1, 4], failed);
   assert.deepEqual(states(mixed.row), ["1:planned", "2:listed", "4:listed"]);
-  assert.equal(mixed.failedTwice?.kind, "failed-twice", "a blocker that failed twice still asks");
+  assert.equal(mixed.failedTwice?.ask.kind, "failed-twice", "a blocker that failed twice still asks");
   assert.equal(fix([1, 4], cannot).asks.length, 0, "a blocker beside it is tried alone first before the protected file is asked about");
 });

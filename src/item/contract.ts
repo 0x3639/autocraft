@@ -690,14 +690,15 @@ export type PrFacts = FactsBase & {
  * Where AutoCraft's merge of the default branch into a PR lands. `branch`: on the PR's branch, through `update` or `conflict`.
  * `own-side`: the branch cannot take it from AutoCraft, so a merge batch merges the PR's head with the default branch, and a
  * conflict is resolved on AutoCraft's side for that batch. `why`: the merge brings CI workflow changes to a branch on the author's
- * fork, which GitHub lets no app push (`fork-workflows`, while AutoCraft writes as the GitHub App); the fork allows no edits by
- * maintainers (`edits-off`); GitHub refused AutoCraft's push to the fork's branch for good otherwise (`push-denied`). Read from the
- * mirror (head repository, maintainer edits), the GitHub identity and the refusal recorded at the head (src/data/landing).
- * `resolution`: the newest conflict resolution made for a batch at the head, kept whatever the tries count since.
+ * fork, which GitHub lets no app push (`fork-workflows`, while AutoCraft writes as the GitHub App); GitHub refused AutoCraft's push
+ * to a fork that allows no edits by maintainers (`edits-off`, until the mirror says it allows them or the tries are reset after the
+ * refusal); null when only a resolution keeps it there. Read from the mirror (head repository, maintainer edits), the GitHub
+ * identity and the refusal recorded at the head (src/data/landing, why `push-denied` there). `resolution`: the newest conflict
+ * resolution made for a batch at the head, kept whatever the tries count since.
  */
 export type Landing = {
   to: "branch" | "own-side";
-  why: "fork-workflows" | "push-denied" | "edits-off" | null;
+  why: "fork-workflows" | "edits-off" | null;
   resolution: { commit: string | null; base: string; remote?: string; branch?: string; at: string } | null;
 };
 

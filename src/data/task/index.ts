@@ -128,8 +128,14 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
  * that the branch cannot take the default branch's merge (`landing`: the PR goes to a merge batch), or kept the head as it is
  * for a batch (`resolution`).
  */
+/** The landing an older release kept in a task's result (`forkWorkflows`, `pushDenied`), which its tries still read as progress. */
+const legacyLanding = (result: TaskResult | null): boolean => {
+  const old = result as { forkWorkflows?: string[]; pushDenied?: string } | null;
+  return !!old?.forkWorkflows?.length || !!old?.pushDenied;
+};
+
 export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.landing && !result?.resolution;
+  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.landing && !result?.resolution && !legacyLanding(result);
   if (outcome !== "replied") return false;
   if (task.pushes) return true;
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
