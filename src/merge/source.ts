@@ -67,11 +67,11 @@ export type MergeSource = {
   redMain?(number: number): readonly FailingTest[] | null;
   /**
    * The conflict resolution AutoCraft made on its own side for PR `number` at `head`, for a PR whose branch cannot take the default
-   * branch's merge: the resolved merge commit of the default branch into the head and the repository (owner/name) whose branch holds
-   * it, which the batch fetches when its cache lacks the commit, or null when
+   * branch's merge: the resolved merge commit of the default branch into the head and the repository (owner/name) and branch that
+   * hold it, which the batch fetches when its cache lacks the commit, or null when
    * the default branch merged cleanly then. Null when there is none. Absent: the source has none.
    */
-  resolution?(number: number, head: string): Promise<{ commit: string | null; remote?: string } | null>;
+  resolution?(number: number, head: string): Promise<{ commit: string | null; remote?: string; branch?: string } | null>;
   /** A refusal of the source's own, read right before the merge call (after the live read), or null. */
   atMerge?(pick: MergePick): Promise<string | null>;
   /** Told how the approver's sign-in stands for a merge made as them: a source that shows it records it. */

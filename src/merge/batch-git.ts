@@ -51,6 +51,24 @@ export class BatchGit extends Git {
     return (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
   }
 
+  /**
+   * Whether commit `sha` is in the cache, fetched from `branch` of `remote` (owner/name) when it is not: `kept`; `gone` when GitHub
+   * shows it is no longer there (the fetch finds no such object or repository, or the branch is gone or holds another commit);
+   * `unknown` when the fetch failed for any other reason (the network, GitHub), which says nothing about the commit.
+   */
+  async keptCommit(sha: string, remote?: string, branch?: string): Promise<"kept" | "gone" | "unknown"> {
+    if (await this.hasCommit(sha)) return "kept";
+    if (!remote || !/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(remote)) return "gone";
+    const url = `https://github.com/${remote}.git`;
+    const f = await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", url, sha]);
+    if (await this.hasCommit(sha)) return "kept";
+    if (GONE.test(f.stderr)) return "gone";
+    if (!branch || branch.startsWith("-")) return "unknown";
+    const ls = await this.git(["ls-remote", url, `refs/heads/${branch}`]);
+    if (ls.code !== 0) return GONE.test(ls.stderr) ? "gone" : "unknown";
+    return ls.stdout.trim().split(/\s/)[0] === sha ? "unknown" : "gone";
+  }
+
   /** Whether tree `sha` is in the cache. */
   async hasTree(sha: string): Promise<boolean> {
     return (await this.git(["cat-file", "-e", `${sha}^{tree}`])).code === 0;
@@ -62,3 +80,6 @@ export class BatchGit extends Git {
     return (await this.must(["commit-tree", tree, ...parents.flatMap((p) => ["-p", p]), "-F", "-"], { input: message, env })).trim();
   }
 }
+
+/** git's words for an object or repository the server does not have. */
+const GONE = /not our ref|not found|couldn't find remote ref|unadvertised object/i;

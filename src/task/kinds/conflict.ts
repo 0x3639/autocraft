@@ -15,7 +15,7 @@ import { changeContext, gate, gateDeps, lease, mechanical, pushResolution, type 
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
-import { defaultIdentity, forkWorkflowsEnd, harnessError, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, reportEnd, type MergeDeps, type MergeSide } from "./update.ts";
+import { defaultIdentity, forkWorkflowsEnd, harnessError, headOnFork, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, reportEnd, type MergeDeps, type MergeSide } from "./update.ts";
 
 const SCOPE = SCOPE_SENTENCES.conflict!;
 /** The most of the PR's changed hunks the push check is shown beside the scope sentence. */
@@ -99,8 +99,9 @@ export async function markersLeft(side: MergeSide, commit: string, files: string
  * With `trigger.batchResolve` nothing reaches the PR's branch: the resolved merge commit passes the same gate and is pushed to
  * AutoCraft's own branch beside the batch branches (`pushResolution`) and kept in AutoCraft's clone (`resolvedRef`), and the task
  * ends with it as `TaskResult.resolution`, which a merge batch takes for the head (src/merge/batch.ts). A merge that is clean
- * then ends so with no commit and no model. A resolution GitHub refuses on the PR's branch for good (`push-denied`: a fork
- * that allows no edits by maintainers) goes the same way, so the session's work is not made again.
+ * then ends so with no commit and no model. A resolution GitHub refuses on a fork's branch for good (`push-denied`: edits by
+ * maintainers off) goes the same way, so the session's work is not made again. GitHub refusing the push to AutoCraft's own
+ * branch for good fails the try, so two of them ask a person instead of running the session again.
  */
 export async function runConflict(db: Db, task: Task, run: TaskRun, deps: ConflictDeps): Promise<RunEnd> {
   let side: MergeSide, seed: string, files: string[], before: string;
@@ -145,23 +146,29 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   const keep = deps.resolutionPush ?? pushResolution;
   /** Where the resolution went, once it was pushed to AutoCraft's own branch; `denied`: why the PR's branch refused it. */
   let kept: { remote: string; branch: string; denied?: string } | null = null;
+  /** Why GitHub refused the resolution on AutoCraft's own branch for good: the try fails, and two such tries ask a person. */
+  let ownDenied: string | null = null;
   const keepResolution = async (d: Db, input: GateInput): Promise<{ ok: true; head: string } | { ok: false; detail: string }> => {
     const r = await keep(d, input);
-    if (!r.ok) return r;
+    if (!r.ok) {
+      if (r.denied) ownDenied = r.detail;
+      return { ok: false, detail: r.detail };
+    }
     kept = { remote: r.remote, branch: r.branch };
     return { ok: true, head: r.head };
   };
   // A resolution for a batch goes to AutoCraft's own branch: the gate's last step pushes it there.
   const push: Partial<GateDeps> = forBatch ? { push: async (input, d) => await keepResolution(d, input) } : {};
+  let fork: Promise<boolean> | null = null;
   // The gate's own seams when the caller gave them (the task step does), so the steps this kind drops are dropped; a session's
   // gate alone is a test's whole gate.
   const judge = async (d: Db, input: GateInput, over: Partial<GateDeps>): Promise<GateResult> => {
     const g = deps.gate || !deps.session.gate ? await gate(d, input, { ...gd, ...push, ...over }) : await deps.session.gate(d, input);
-    // The PR's branch refuses the push for good: the gated resolution is the batch's instead.
+    // A fork's branch refuses the push for good: the gated resolution is the batch's instead.
     const denied = !forBatch && !g.pass && g.step === "push" ? g.problems.filter((p) => p.code === "push-denied").map((p) => p.detail).join("; ") : "";
-    if (!denied) return g;
+    if (!denied || !await (fork ??= headOnFork(db, task))) return g;
     const r = await keepResolution(d, input);
-    if (!r.ok) return g;
+    if (!r.ok) return { pass: false, step: "push", problems: [{ step: "push", code: "push-refused", detail: r.detail }] };
     kept = { ...kept!, denied };
     return { pass: true, head: r.head, steps: [{ step: "push", ok: true }] };
   };
@@ -183,6 +190,11 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     return await judge(d, judged, {});
   };
   const end = await runTask(db, task, run, kind, { ...deps.session, workspace, gate: gateOf });
+  const refusedOwn = ownDenied as string | null;
+  if (refusedOwn !== null && !(end.end === "outcome" && end.outcome === "pushed")) {
+    const why = `GitHub refused the resolution on AutoCraft's own branch: ${refusedOwn}`;
+    return { end: "outcome", outcome: "failed", why, result: { summary: why } };
+  }
   const at = kept as { remote: string; branch: string; denied?: string } | null;
   if (!at || end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
   try {

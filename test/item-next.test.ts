@@ -171,15 +171,22 @@ describe("next() on a pull request", () => {
     const queued = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, ci: none, tries: { update: skipped, conflict: resolution } }));
     assert.ok(queued.type === "merge" && queued.mode === "batch");
     // A batch found the resolution no longer merging with the default branch: it is made again.
-    const stale = { ...conflicting, refused: { reason: "its conflict resolution does not merge", canClear: true, at: "2026-11-29T09:40:00.000Z", missingToken: false, stale: true, conflict: "fff6666" } };
+    const stale = { ...conflicting, refused: { reason: "its conflict resolution does not merge", canClear: true, at: "2026-11-29T09:40:00.000Z", missingToken: false, stale: true, conflict: { main: "fff6666", commit: "eee5555" } } };
     const again = decide(pr({ row: approved(), review: covered, github: fork, merge: stale, ci: none, tries: { update: skipped, conflict: resolution } }));
     assert.ok(again.type === "start-task" && again.task.kind === "conflict" && again.task.trigger.batchResolve === true);
+    // A refusal of an older resolution, whenever it arrives, leaves the newer one to the batch.
+    const older = { ...stale, refused: { ...stale.refused, conflict: { main: "fff6666", commit: "ddd4444" } } };
+    const kept = decide(pr({ row: approved(), review: covered, github: fork, merge: older, ci: none, tries: { update: skipped, conflict: resolution } }));
+    assert.ok(kept.type === "merge" && kept.mode === "batch");
 
     // Two failed resolutions at the head: the author is asked once per head and the item waits for their push.
     const failed = { head: "aaa1111", since: null, work: 2, infra: 0 };
     const asked = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: skipped, conflict: failed } }));
     assert.ok(asked.type === "wait" && asked.wait.kind === "author");
     assert.ok(asked.effects.some((e) => e.kind === "ask-author" && /fork/.test(e.body)));
+    // A branch in the repo itself is the maintainers' to settle, not the author's.
+    const own = decide(pr({ row: approved(), review: covered, github: { ...fork, fork: false }, merge: conflicting, tries: { update: denied, conflict: failed } }));
+    assert.ok(own.type === "ask" && own.ask.kind === "cannot" && !/fork/.test(own.ask.text));
     const later = { github: { ...fork, authorActiveAt: "2026-11-29T10:05:00.000Z" }, now: "2026-11-29T10:10:00.000Z" };
     const replied = decide(pr({ row: approved({ wait: asked.wait }), review: covered, ...later, merge: conflicting, tries: { update: skipped, conflict: failed } }));
     assert.ok(replied.type === "ask" && replied.ask.kind === "cannot", "an author who replied without pushing leaves it to the maintainers");

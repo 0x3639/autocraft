@@ -193,7 +193,6 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     if (stalled) { e.work += 1; stalledTasks.add(Number(t.id)); }
     if (t.state === "done" && result?.forkWorkflows?.length) e.forkWorkflows = true;
     if (t.state === "done" && result?.pushDenied) e.pushDenied = true;
-    if (t.state === "done" && result?.resolution) e.resolution = { commit: result.resolution.commit, at: (t.ended_at as string | null) ?? (t.created_at as string) };
     if (t.state === "done") e.nothingToDo = stalled && t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
   }
@@ -229,21 +228,30 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     }
   }
   for (const [key, n] of releasable) if (lastTry.get(key)?.own) out[key]!.work -= n;
+  // The resolution is the batch's whatever the tries count since (resolutionAt): a reset of the tries keeps it.
+  const res = head === null ? null : await resolutionRow(db, item, head);
+  if (res) (out.conflict ??= { head, since, work: 0, infra: 0 }).resolution = { commit: res.commit, at: res.at };
   return out;
 }
 
 /**
  * The newest conflict resolution AutoCraft made on its own side for a PR at `head` (`TaskResult.resolution`), for the merge
- * batch to take: the resolved merge commit and the repository its branch is in, or a null commit when the default branch merged
+ * batch to take: the resolved merge commit and the repository and branch that hold it, or a null commit when the default branch merged
  * cleanly then. Null when there is none.
  */
-export async function resolutionAt(db: Db, item: ItemKey, head: string): Promise<{ commit: string | null; remote?: string } | null> {
+export async function resolutionAt(db: Db, item: ItemKey, head: string): Promise<{ commit: string | null; remote?: string; branch?: string } | null> {
+  const r = await resolutionRow(db, item, head);
+  return r ? { commit: r.commit, ...(r.remote ? { remote: r.remote } : {}), ...(r.branch ? { branch: r.branch } : {}) } : null;
+}
+
+/** The newest conflict resolution at `head` (resolutionAt) with when its task ended. */
+async function resolutionRow(db: Db, item: ItemKey, head: string): Promise<NonNullable<TaskResult["resolution"]> & { at: string } | null> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("tasks").select(["result"]).where("repo", "=", item.repo).where("number", "=", item.number)
+  const rows = await q.all(q.k.selectFrom("tasks").select(["result", "ended_at", "created_at"]).where("repo", "=", item.repo).where("number", "=", item.number)
     .where("kind", "=", "conflict").where("state", "=", "done").where("outcome", "=", "nothing-to-do").where("head_at_start", "=", head).orderBy("id", "desc"));
   for (const r of rows) {
     const res = parse<TaskResult | null>(r.result as string | null, null)?.resolution;
-    if (res) return { commit: res.commit, ...(res.remote ? { remote: res.remote } : {}) };
+    if (res) return { ...res, at: (r.ended_at as string | null) ?? (r.created_at as string) };
   }
   return null;
 }

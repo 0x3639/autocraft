@@ -3,7 +3,7 @@
 // src/merge reads the core's state any other way.
 import type { Db } from "../db/index.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
-import { runsAs, type FailingTest, type ItemKey, type MergeStarted } from "../item/contract.ts";
+import { runsAs, type FailingTest, type ItemKey, type MergeStarted, type ResolutionConflict } from "../item/contract.ts";
 import { guardQueuedBatch, guardQueuedMerge } from "../github/guard.ts";
 import { sizeOf } from "../core/rules.ts";
 import type { Identity } from "../github/identity.ts";
@@ -59,9 +59,9 @@ export type MergeEvent =
    * the default branch as it is (behind a branch that must be up to date, or CI ran on an older one), so it goes to the next batch.
    * `main`: the PR's CI did not let it merge, judged against the default branch as src/merge/ci-state.ts mainMark read it. `required`:
    * with `main`, the checks GitHub's branch protection requires that fail only where the default branch fails. `conflict`: the PR's
-   * conflict resolution does not merge with the default branch at that head, so the core makes a new one.
+   * conflict resolution `commit` does not merge with the default branch at `main`, so the core makes a new one.
    */
-  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[]; conflict?: string }
+  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[]; conflict?: ResolutionConflict }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-batch"; item: ItemKey; batch: number; ref: string }
   /** Waiting behind the car ahead in the train. */
@@ -282,7 +282,7 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   }
   // PRs whose conflict resolution no longer merges with the default branch: the core resolves the conflict again.
   for (const u of train.unresolved) {
-    await apply({ kind: "refused", item: key(u.number), head: u.head, reason: `its conflict resolution does not merge with the default branch at ${u.main.slice(0, 8)}`, canClear: true, stale: true, conflict: u.main });
+    await apply({ kind: "refused", item: key(u.number), head: u.head, reason: `its conflict resolution does not merge with the default branch at ${u.main.slice(0, 8)}`, canClear: true, stale: true, conflict: { main: u.main, commit: u.commit } });
   }
   // Members now in a car they were not in before: joined, and behind the car ahead while that one is in flight.
   for (const [number, m] of now) {

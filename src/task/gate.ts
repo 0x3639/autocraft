@@ -22,7 +22,7 @@ import { guardRepo, guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from ".
 import { pushBranch, pushOwnBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
-import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure } from "../github/push-error.ts";
+import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure, transientError } from "../github/push-error.ts";
 import { Client } from "../mirror.ts";
 import { openImplementationPr } from "./kinds/implement.ts";
 
@@ -80,35 +80,47 @@ const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().
 /** AutoCraft's own branch for a PR's conflict resolution, beside the batch branches; each new resolution of the PR replaces it. */
 export const resolutionBranch = (number: number): string => `autocraft/resolved-${number}`;
 
-/** Where a resolution went: AutoCraft's own branch and its repository (owner/name). */
-export type ResolutionPush = { ok: true; head: string; remote: string; branch: string } | { ok: false; detail: string };
+/**
+ * Where a resolution went: AutoCraft's own branch and its repository (owner/name), or why not. `denied`: GitHub refuses the push
+ * to AutoCraft's own branch for good (a missing permission, a ruleset on autocraft/* branches), so another try fails the same way.
+ */
+export type ResolutionPush = { ok: true; head: string; remote: string; branch: string } | { ok: false; detail: string; denied?: true };
 
 /**
  * The push of a conflict resolution a merge batch takes (a conflict task whose merge the PR's branch cannot take): under the
  * task's grant (guardTaskPush: the running task at its head, the PR open there), the resolved merge commit goes to AutoCraft's own
  * branch where the batch branches go (the base repository on the app identity, else the pipeline account's fork), never to the
- * PR's branch. The PR is approved for merge (next() resolves only then), so the push is a merge-approved repo write. A GitHub
- * failure that passes is infra on the github layer.
+ * PR's branch. It is a repo write for the PR's merge, which needs neither switch when a person started or approved the PR. A
+ * GitHub failure that passes is infra on the github layer; a refusal that stays is `denied`.
  */
 export async function pushResolution(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<ResolutionPush> {
   const { repo, number } = input.task.item;
   const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
   if ("refused" in g) return { ok: false, detail: g.refused };
-  const rg = await guardRepo(db, repo, "merge", "pipeline", undefined, { members: [{ ok: true }] });
+  const row = await loadItemRow(db, { repo, number });
+  const person = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
+  const rg = await guardRepo(db, repo, "merge", "pipeline", undefined, { members: [{ ok: person(row?.started?.login) || person(row?.approved?.login) }] });
   if ("refused" in rg) return { ok: false, detail: rg.refused };
   const w: Writer = { db, login: "core" };
   const branch = resolutionBranch(number);
+  const refused = (stderr: string): ResolutionPush => {
+    const f = pushFailure(stderr, `GitHub refused the push of ${branch}`);
+    if (f.kind === "retry" || f.kind === "superseded") throw new InfraError("github", oneLine(`the push of ${branch} failed: ${f.reason}`));
+    return { ok: false, denied: true, detail: oneLine(f.kind === "failed" ? `the push of ${branch} failed: ${stderr}` : f.reason) };
+  };
   let remote: string;
   try {
     remote = await forkOf(w, rg, d.exec, (await pipelineActor(db, repo, d.exec)).login, repo, { task: input.task.id });
   } catch (e) {
-    throw new InfraError("github", oneLine((e as Error).message), { cause: e });
+    const msg = String((e as Error).message ?? e);
+    // A fork GitHub has not shown yet, or a failure that passes, is tried again; a refusal that stays is the try's.
+    if (/not visible yet/.test(msg) || transientError(e)) throw new InfraError("github", oneLine(msg), { cause: e });
+    return refused(msg);
   }
   const git = new Git(d.exec, d.root, repo);
   await git.init();
   const r = await pushOwnBranch(w, rg, git, "resolution-push", { repo, number, remote, branch, sha: input.commit }, { task: input.task.id, head: input.base });
-  if (r.code !== 0) throw new InfraError("github", oneLine(`the push of ${branch} failed: ${r.stderr}`));
-  return { ok: true, head: input.commit, remote, branch };
+  return r.code === 0 ? { ok: true, head: input.commit, remote, branch } : refused(r.stderr);
 }
 
 /**

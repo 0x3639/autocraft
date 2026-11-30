@@ -571,14 +571,15 @@ const cannotTake = (t: Tries | undefined): boolean => t?.forkWorkflows === true 
 
 /**
  * The conflict resolution a merge batch takes for this head, or false: the newest conflict task at the head that left the merge
- * of the default branch to a batch (resolved on AutoCraft's side, or clean then), unless a batch found it no longer merging with
- * the default branch since (`MergeFacts.refused.conflict`).
+ * of the default branch to a batch (resolved on AutoCraft's side, or clean then), unless a batch found that same resolution no
+ * longer merging with the default branch (`MergeFacts.refused.conflict`). A head that merged cleanly then has no commit to tell
+ * one from the next, so a refusal after it counts.
  */
 function forkResolved(f: PrFacts): boolean {
   const r = f.tries.conflict?.resolution;
   if (!r) return false;
-  const refused = f.merge.refused;
-  return !(refused?.conflict && refused.at >= r.at);
+  const judged = f.merge.refused?.conflict;
+  return !(judged && judged.commit === r.commit && (r.commit !== null || f.merge.refused!.at >= r.at));
 }
 
 /**
@@ -591,24 +592,24 @@ function forkResolved(f: PrFacts): boolean {
 function forkConflict(f: PrFacts): Next {
   if (workTries(f.tries.conflict) >= WORK_TRIES_MAX) return forkConflictRoute(f);
   const stale = f.tries.conflict?.resolution && f.merge.refused?.conflict;
-  const why = stale ? `The conflict's resolution no longer merges with the default branch at ${short(f.merge.refused!.conflict!)}: it is resolved again`
+  const why = stale ? `The conflict's resolution no longer merges with the default branch at ${short(f.merge.refused!.conflict!.main)}: it is resolved again`
     : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge batch";
   return start(f, "conflict", null, { batchResolve: true }, why);
 }
 
 /**
- * A fork's branch that conflicts with the default branch, whose merge brings in CI workflow changes, and whose conflict AutoCraft
- * failed to resolve twice at this head: AutoCraft asks the author to update the branch and waits for their push, at which the
- * work goes on. A bot author, or an author who replied without pushing since this ask, makes it a question for the maintainers,
- * who can resolve the conflict on GitHub.
+ * A branch that conflicts with the default branch and cannot take its merge from AutoCraft, whose conflict AutoCraft failed to
+ * resolve twice at this head. A fork's author is asked to update the branch and AutoCraft waits for their push, at which the work
+ * goes on. A bot author, an author who replied without pushing since this ask, or a branch in the repo itself (one GitHub refuses
+ * AutoCraft's pushes on, such as a protected branch) makes it a question for the maintainers, who can resolve the conflict on GitHub.
  */
 function forkConflictRoute(f: PrFacts): Next {
   const branch = f.github.defaultBranch;
   const workflows = f.tries.update?.forkWorkflows || f.tries.conflict?.forkWorkflows;
   const why = workflows ? `, which has changed CI workflow files (.github/workflows) since. GitHub lets no app push workflow changes to a fork`
     : `. GitHub refuses AutoCraft's pushes to this branch`;
-  const text = `This pull request comes from a fork, and its branch conflicts with ${branch}${why}, and AutoCraft could not resolve the conflict on its own side.`;
-  const author = f.github.author;
+  const text = `${f.github.fork ? "This pull request comes from a fork, and its branch" : "This pull request's branch"} conflicts with ${branch}${why}, and AutoCraft could not resolve the conflict on its own side.`;
+  const author = f.github.fork ? f.github.author : null;
   if (author && !isBotLogin(author)) {
     const ref = refs.login(author);
     const asked = `Please merge ${branch} into your branch (or rebase it on ${branch}), resolve the conflicts and push.`;
@@ -620,12 +621,13 @@ function forkConflictRoute(f: PrFacts): Next {
         item: f.item, as: null, key: `ask-author:${itemId(f.item)}:fork-conflict:${f.github.head}`, kind: "ask-author", author,
         body: `${text}\n\n${asked} AutoCraft goes on after your next push.`,
       };
-      return wait({ kind: "author", ref, since: at, detail: { what: "push", asked } }, [effect], "The fork's branch conflicts and cannot take workflow changes: its author was asked to update it");
+      return wait({ kind: "author", ref, since: at, detail: { what: "push", asked } }, [effect], "The fork's branch conflicts and cannot take the default branch's merge: its author was asked to update it");
     }
   }
+  const who = f.github.fork ? "The author can update the branch, or a maintainer resolves the conflict on GitHub" : "A maintainer resolves the conflict on GitHub, or lets AutoCraft push to the branch";
   return {
-    type: "ask", ask: cannotAsk(f, "cannot-push", `${text} The author can update the branch, or a maintainer resolves the conflict on GitHub; AutoCraft goes on at the new head.`, [], "fork-workflows"),
-    why: "The fork's branch conflicts and cannot take workflow changes",
+    type: "ask", ask: cannotAsk(f, "cannot-push", `${text} ${who}; AutoCraft goes on at the new head.`, [], workflows ? "fork-workflows" : "push-denied"),
+    why: "The branch conflicts and cannot take the default branch's merge from AutoCraft",
   };
 }
 

@@ -54,7 +54,7 @@ import type { BatchCand, MemberInfo, MergeSource } from "./source.ts";
 import { envVar } from "../env.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { leaseItem } from "../runner/leases.ts";
-import { ownerOf, slugOf, splitSlug } from "../owners.ts";
+import { ownerOf, slugOf } from "../owners.ts";
 import { addAudit } from "../data/control/index.ts";
 import { loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTrains, MAX_TRAIN_DEPTH, openBatch, recordLanded as saveLanded, saveTrainDepth, saveTrainNote, updateBatches } from "../data/merge/index.ts";
 import type { BatchRow } from "../data/merge/types.ts";
@@ -144,7 +144,7 @@ export type BatchSummary = {
   runId: string; repo: string; started: string[]; published: string[]; merged: number[]; failed: number[]; split: string[]; superseded: string[]; waiting: string[];
   alone: { number: number; batch: number; failing: FailingTest[] }[]; landing: number[];
   /** PRs whose conflict resolution (`MergeSource.resolution`) no longer merges with the default branch at `main`: they need a new one. */
-  unresolved: { number: number; head: string; main: string }[];
+  unresolved: { number: number; head: string; main: string; commit: string | null }[];
 };
 
 /**
@@ -464,17 +464,20 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       const resolved = tree ? null : await source.resolution?.(c.number, c.head) ?? null;
       if (resolved) {
         const via = resolved.commit ?? sha;
-        // A commit the cache lost (AutoCraft's clone is new after a deploy) is fetched from AutoCraft's branch that holds it; one gone
-        // from there (a newer resolution replaced it) is made again.
-        const remote = resolved.remote ? splitSlug(resolved.remote) : null;
-        const kept = resolved.commit === null || await git.hasCommit(resolved.commit) || (!!remote?.owner && await git.fetchCommit(remote.owner, remote.name, resolved.commit));
-        tree = kept ? await git.mergeTree(cur, via) : null;
+        // A commit the cache lost (AutoCraft's clone is new after a deploy) is fetched from AutoCraft's branch that holds it. Only one
+        // GitHub shows gone from there (a newer resolution replaced it) is made again; a fetch that failed for another reason
+        // leaves the PR out of this pass.
+        const held = resolved.commit === null ? "kept" : await git.keptCommit(resolved.commit, resolved.remote, resolved.branch);
+        if (held === "unknown") { log(`  ${refOf(c.number)}: its conflict resolution ${short(resolved.commit!)} could not be fetched; left out this time`); continue; }
+        tree = held === "kept" ? await git.mergeTree(cur, via) : null;
         if (!tree) {
-          // Only a conflict with the default branch itself needs a new resolution; one with the members before it waits for the next car.
+          // Only a conflict with the default branch itself needs a new resolution; a head that merges cleanly with it, or a
+          // resolution that does, conflicts only with the members or the car before it and waits for the next car.
           const main = place.below ? await git.fetchMain(ownerOf(repo), repo, branch) : base;
-          if (!kept || !await git.mergeTree(main, via)) {
-            log(`  ${refOf(c.number)}: its conflict resolution does not merge with ${branch} at ${short(main)}; it is resolved again`);
-            if (!s.unresolved.some((u) => u.number === c.number)) s.unresolved.push({ number: c.number, head: c.head, main });
+          const clean = (main !== cur && await git.mergeTree(main, sha)) || (held === "kept" && await git.mergeTree(main, via));
+          if (!clean) {
+            log(`  ${refOf(c.number)}: its conflict resolution ${held === "gone" ? "is gone from AutoCraft's branch" : `does not merge with ${branch} at ${short(main)}`}; it is resolved again`);
+            if (!s.unresolved.some((u) => u.number === c.number)) s.unresolved.push({ number: c.number, head: c.head, main, commit: resolved.commit });
             continue;
           }
         }

@@ -299,9 +299,12 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
 /**
  * `main`: a refusal for the PR's CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `required`: the
  * checks GitHub requires that failed only where the default branch fails, so GitHub blocked the merge. `conflict`: a batch found
- * the PR's conflict resolution (`Tries.resolution`) no longer merging with the default branch at that head.
+ * the PR's conflict resolution `commit` (`Tries.resolution`; null for a head that merged cleanly then) no longer merging with the
+ * default branch at `main`.
  */
-export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: string };
+export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict };
+/** A conflict resolution a batch judged: its commit (null: the head as it was) and the default branch head it no longer merges with. */
+export type ResolutionConflict = { main: string; commit: string | null };
 
 export type ItemRow = {
   item: ItemKey;
@@ -362,8 +365,8 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
  * (`triesKey`). `lastTaskId`: the newest counted task of the key. `forkWorkflows`: a counted task of the key found the head on a
  * fork that cannot take the default branch, which brings in CI workflow changes (`TaskResult.forkWorkflows`). `own`: how many of
  * the `work` tries failed for AutoCraft's own fault (`FailedEnd.own`) under the code running now; such tries from before the
- * last release by new code are not in `work`. `resolution`: the newest counted conflict task that left the merge of the default
- * branch to a batch (`TaskResult.resolution`), and when it ended. `pushDenied`: GitHub refused a counted
+ * last release by new code are not in `work`. `resolution`: the newest conflict task at the head that left the merge of the default
+ * branch to a batch (`TaskResult.resolution`), and when it ended, counted or not: a reset of the tries keeps it. `pushDenied`: GitHub refused a counted
  * task's push of the merge to the PR's branch for good (`TaskResult.pushDenied`).
  */
 export type Tries = {
@@ -535,7 +538,7 @@ export type MergeFacts = {
    * A CI refusal (`main`) counts only while the default branch reads as it did then: the PR's checks changing clears it (reduce.ts),
    * and so does the branch's next head or state, which its `main-ci` event re-checks.
    */
-  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: string } | null;
+  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict } | null;
   /**
    * GitHub kept reporting the mergeable state as unknown at this head, and the REST read that asks it to compute the state
    * answered nothing either (src/item/ci-poll.ts): the branch is updated once, then the PR waits `github` for the state. Absent: false.

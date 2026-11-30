@@ -279,5 +279,34 @@ test("a fork PR whose conflict AutoCraft resolved on its own side joins a batch 
   assert.deepEqual(merge.flatMap((x, i) => (x === "-p" ? [merge[i + 1]] : [])), [MAIN, "sha5"], "and keeps the PR's head as its parent, so the PR's own commits land");
   const back = of(events, "refused").filter((e) => e.item.number === 6);
   assert.equal(back.length, 1);
-  assert.equal(back[0]!.conflict, MAIN, "the core is told the resolution does not merge with the default branch there");
+  assert.deepEqual(back[0]!.conflict, { main: MAIN, commit: r6 }, "the core is told the resolution does not merge with the default branch there");
+});
+
+test("a resolution the batch cannot fetch for a passing reason leaves the PR out of this pass; only one GitHub shows gone is made again", async () => {
+  const w = await setup([5, 6]);
+  const MAIN = "a".repeat(40), r5 = "e".repeat(40), r6 = "f".repeat(40);
+  for (const [n, commit] of [[5, r5], [6, r6]] as const) {
+    const resolution = { commit, base: MAIN, remote: "storytold/app", branch: `autocraft/resolved-${n}` };
+    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, result, created_at, ended_at)
+      VALUES ('app', ?, 'conflict', 1, '{"batchResolve":true}', ?, 'done', 'nothing-to-do', ?, ?, ?)`).run(n, `sha${n}`, JSON.stringify({ summary: "resolved", resolution }), T0, T0);
+  }
+  const base = w.gh.batchDeps();
+  const exec: typeof base.exec = async (cmd, args, opts) => {
+    const a = [...args];
+    while (a[0] === "-c") a.splice(0, 2);
+    if (cmd === "git" && a[0] === "merge-tree" && ["sha5", "sha6"].includes(a.at(-1)!)) return { code: 1, stdout: "", stderr: "" };
+    // Neither resolution is in the cache (a new clone after a deploy).
+    if (cmd === "git" && a[0] === "cat-file" && [r5, r6].some((r) => a.some((x) => x.startsWith(r)))) return { code: 1, stdout: "", stderr: "" };
+    // #5's fetch fails on the network while its branch still holds it; #6's is no longer on GitHub.
+    if (cmd === "git" && a[0] === "fetch" && a.at(-1) === r5) return { code: 128, stdout: "", stderr: "fatal: unable to access: Could not resolve host: github.com" };
+    if (cmd === "git" && a[0] === "fetch" && a.at(-1) === r6) return { code: 128, stdout: "", stderr: `fatal: remote error: upload-pack: not our ref ${r6}` };
+    if (cmd === "git" && a[0] === "ls-remote") return { code: 0, stdout: `${r5}\trefs/heads/autocraft/resolved-5\n`, stderr: "" };
+    return await base.exec(cmd, args, opts);
+  };
+  const events: MergeEvent[] = [];
+  await runQueue(w.db, "app", JOB, { merge: w.gh.mergeDeps(), batch: { ...base, exec }, log: () => {}, apply: async (e) => { events.push(e); } });
+
+  assert.equal(of(events, "joined-batch").length, 0);
+  assert.deepEqual(of(events, "refused").map((e) => e.item.number), [6], "a fetch that failed on the network makes nothing again");
+  assert.deepEqual(of(events, "refused")[0]!.conflict, { main: MAIN, commit: r6 }, "the core is told which resolution is gone");
 });
