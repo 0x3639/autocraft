@@ -109,7 +109,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     enqueue: async (_db, effects) => { s.effects.push(...effects); return effects.map(() => 0); },
     followUpEffects: async () => [],
     postMergeReviewDue: async () => false,
-    onMainCi: async () => {},
+    onMainCi: async () => null,
     emit: async () => {},
     prefetchFreshness: async () => [],
     prefetchSensitive: async () => {},

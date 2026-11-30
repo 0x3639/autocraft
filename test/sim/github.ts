@@ -179,7 +179,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
   const moveHead = async (it: ItemSim, head: string, by: string | null): Promise<void> => {
     it.head = head;
     it.heads.push({ sha: head, by, at: now() });
-    await q.run(q.k.updateTable("main.items").set({ head_oid: head, updated_at: now() }).where("repo", "=", it.key.repo).where("number", "=", it.key.number));
+    // A red-main PR opens with its empty commit (its CI shows nothing: newItem gives it no failures); a push gives it a change.
+    await q.run(q.k.updateTable("main.items").set({ head_oid: head, updated_at: now(), ...(it.redMain ? { additions: 1, changed_files: 1 } : {}) }).where("repo", "=", it.key.repo).where("number", "=", it.key.number));
     await q.run(q.k.insertInto("main.pr_commits").values({ repo: it.key.repo, number: it.key.number, oid: head, committed_at: now(), author: by ?? SIM_APP, first_seen_at: now() }).onConflict((oc) => oc.doNothing()));
     await send(state, { item: it.key, at: now(), key: `head:${head}`, kind: "head-moved", head, own: by === null, pusher: by });
     await ciStarts(it, head);
@@ -269,7 +270,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     await q.run(q.k.insertInto("main.items").values({
       repo: key.repo, number: key.number, kind: o.kind, state: "OPEN", title: o.title ?? `${o.kind === "pr" ? "Change" : "Issue"} ${key.number}`, body: o.body ?? "",
       author: o.author, author_type: o.author === SIM_APP ? "Bot" : "User", created_at: now(), updated_at: now(), is_draft: it.draft ? 1 : 0, labels: "[]", assignees: "[]", detail_level: "full",
-      ...(o.kind === "pr" ? { head_ref: it.branch, head_oid: head, head_repo: it.fork ? `${o.author}/${key.repo}` : `${SIM_OWNER}/${key.repo}`, base_ref: r.defaultBranch, maintainer_can_modify: it.fork ? 0 : 1, mergeable: "MERGEABLE", additions: 10, deletions: 2, changed_files: 1 } : {}),
+      ...(o.kind === "pr" ? { head_ref: it.branch, head_oid: head, head_repo: it.fork ? `${o.author}/${key.repo}` : `${SIM_OWNER}/${key.repo}`, base_ref: r.defaultBranch, maintainer_can_modify: it.fork ? 0 : 1, mergeable: "MERGEABLE", ...(o.redMain ? { additions: 0, deletions: 0, changed_files: 0 } : { additions: 10, deletions: 2, changed_files: 1 }) } : {}),
     }));
     if (head) await q.run(q.k.insertInto("main.pr_commits").values({ repo: key.repo, number: key.number, oid: head, committed_at: now(), author: o.author, first_seen_at: now() }));
     await send(state, { item: key, at: now(), key: "opened", kind: "opened", itemKind: o.kind });

@@ -5,7 +5,8 @@
 // history ends, each open item gets the generator's moves that should end its state (the exit probe): a state none of them
 // ends is a state with no exit. Run as a script, it runs a shard of seeds and prints one JSON line per history.
 import { DatabaseSync } from "node:sqlite";
-import { STATES, WAIT_KINDS, itemId, type ItemKey, type WaitKind } from "../../src/item/contract.ts";
+import { STATES, WAIT_KINDS, itemId, type ItemKey, type Wait, type WaitKind } from "../../src/item/contract.ts";
+import { mainWaitViolation } from "../../src/item/sweep.ts";
 import { testDatabase } from "../test-db.ts";
 import { coreSimDeps } from "../core-sim.ts";
 import { applyMove, ENDS, HISTORY_MAINTAINERS, HISTORY_REPO, MOVE_KINDS, randomHistory, type Move, type MoveKind } from "./generate.ts";
@@ -72,9 +73,9 @@ const REF_FORMS: Record<WaitKind, RegExp> = {
 type Row = {
   repo: string; number: number; kind: string; state: string; goal: string | null; wait_kind: string | null; wait_ref: string | null;
   wait_since: string | null; wait_until: string | null; wait_detail: string | null; parked_kind: string | null; parked_by: string | null;
-  parked_at: string | null; merge_started_head: string | null; updated_at: string;
+  parked_at: string | null; merge_started_head: string | null; red_main: string | null; updated_at: string;
 };
-const ROW_COLS = ["repo", "number", "kind", "state", "goal", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "merge_started_head", "updated_at"] as const;
+const ROW_COLS = ["repo", "number", "kind", "state", "goal", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "merge_started_head", "red_main", "updated_at"] as const;
 
 /** The checks on one committed row: the state set, I3 (the wait's kind and ref form), I5 (parked, idle's goal) and I7. */
 export function rowViolations(r: Row): { invariant: string; detail: string }[] {
@@ -85,7 +86,10 @@ export function rowViolations(r: Row): { invariant: string; detail: string }[] {
   const waitOk = kind !== null && (WAIT_KINDS as readonly string[]).includes(kind) && r.wait_ref !== null && REF_FORMS[kind].test(r.wait_ref) && r.wait_since !== null;
   if ((r.state === "waiting") !== waitOk) v("I3", r.state === "waiting" ? `waiting on ${kind ?? "nothing"} ${r.wait_ref ?? ""}`.trim() : `${r.state} with wait ${kind}`);
   if (r.wait_detail !== null) {
-    try { JSON.parse(r.wait_detail); } catch { v("I3", `wait detail is not JSON: ${r.wait_detail}`); }
+    let detail: unknown = null;
+    try { detail = JSON.parse(r.wait_detail); } catch { v("I3", `wait detail is not JSON: ${r.wait_detail}`); }
+    const main = kind && detail ? mainWaitViolation({ kind, ref: r.wait_ref ?? "", since: r.wait_since ?? "", detail } as Wait, r.red_main !== null) : null;
+    if (main) v("I3", main);
   }
   const parked = r.parked_kind !== null && r.parked_by !== null && r.parked_at !== null;
   if ((r.state === "parked") !== parked) v("I5", `${r.state} with parked ${r.parked_kind ?? "none"}`);
