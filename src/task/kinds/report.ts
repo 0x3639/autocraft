@@ -28,12 +28,16 @@ function commandsOfOne(v: unknown, repo: string): Command[] {
   }
 }
 
-/** The commands of a list the session wrote; an entry that is not a command makes the whole list unreadable (null). */
+/**
+ * The commands of a list the session wrote, or of one command written alone; an entry that is not a command makes the whole
+ * list unreadable (null).
+ */
 export function commandsFrom(v: unknown, repo: string): Command[] | null {
   if (v === undefined || v === null) return [];
-  if (!Array.isArray(v)) return null;
+  const list = Array.isArray(v) ? v : str(v) || typeof v === "object" ? [v] : null;
+  if (!list) return null;
   const out: Command[] = [];
-  for (const x of v) {
+  for (const x of list) {
     const c = commandsOfOne(x, repo);
     if (!c.length) return null;
     out.push(...c);
@@ -41,24 +45,53 @@ export function commandsFrom(v: unknown, repo: string): Command[] | null {
   return out;
 }
 
+type Question = NonNullable<TaskResult["question"]>;
+
 /**
- * The report's question, checked: its text, and commands that read as commands. Maintainers answer in words (owner, 11-24),
- * so options are optional: a question given as plain text is a decision with none. Null when it is missing or unreadable.
+ * The report's question, checked. Maintainers answer in words (owner, 11-24), so a question is read whenever it has text: given
+ * as plain text it is a decision with no options; given with a recommendation and options whose commands all read as commands,
+ * they are kept, so a later yes runs what they say; when any of them does not read, the question keeps its text and lists the
+ * options' labels in it, and the maintainer answers in words. Null only when the question has no text.
  */
-export function questionOf(r: SessionReport, repo: string): NonNullable<TaskResult["question"]> | null {
+export function questionOf(r: SessionReport, repo: string): Question | null {
   const raw: unknown = r.question;
   if (str(raw)) return { kind: "decision", text: raw.trim(), recommendation: [], options: [] };
   const q = raw as Record<string, unknown> | undefined;
-  if (!q || typeof q !== "object" || !str(q.text)) return null;
+  if (!q || typeof q !== "object") return null;
+  const text = str(q.text) ? q.text.trim() : str(q.question) ? q.question.trim() : null;
+  if (!text) return null;
+  const kind = q.kind === "author-work" ? "author-work" : "decision";
   const recommendation = commandsFrom(q.recommendation, repo);
-  if (recommendation === null) return null;
-  const options: { label: string; commands: Command[] }[] = [];
-  for (const o of Array.isArray(q.options) ? q.options as Record<string, unknown>[] : []) {
-    const commands = o && typeof o === "object" && str(o.label) ? commandsFrom(o.commands, repo) : null;
-    if (commands === null) return null;
-    options.push({ label: (o.label as string).trim(), commands });
+  let readable = recommendation !== null;
+  const labels: string[] = [];
+  const options: Question["options"] = [];
+  for (const o of Array.isArray(q.options) ? q.options as unknown[] : []) {
+    const option = o && typeof o === "object" ? o as Record<string, unknown> : null;
+    const label = str(o) ? o.trim() : option && str(option.label) ? option.label.trim() : null;
+    if (!label) { readable = false; continue; }
+    labels.push(label);
+    const commands = option ? commandsFrom(option.commands, repo) : null;
+    if (commands === null) readable = false;
+    else options.push({ label, commands });
   }
-  return { kind: q.kind === "author-work" ? "author-work" : "decision", text: q.text.trim(), recommendation, options };
+  if (readable) return { kind, text, recommendation: recommendation ?? [], options };
+  return { kind, text: labels.length ? `${text}\n\n${labels.map((l) => `- ${l}`).join("\n")}` : text, recommendation: [], options: [] };
+}
+
+/** How much of an unread question's text the failed end's reason quotes. */
+const ASKED_CHARS = 300;
+
+/**
+ * The failed end of a decision whose question cannot be read (it has no text). The question as the model sent it goes on the
+ * result, so the stored run and the next try's note show what it asked.
+ */
+export function unreadQuestionEnd(r: SessionReport, result: TaskResult): FailedEnd {
+  const raw = r.question as { text?: unknown } | undefined;
+  const asked = (typeof raw?.text === "string" && raw.text.trim() ? raw.text : r.summary).replace(/\s+/g, " ").trim().slice(0, ASKED_CHARS);
+  return {
+    end: "outcome", outcome: "failed", why: `the session asked for a decision without a readable question; it asked: ${asked}`,
+    result: { ...result, unreadQuestion: r.question ?? null },
+  };
 }
 
 export function followUpsOf(r: SessionReport): FollowUp[] | undefined {
@@ -85,7 +118,7 @@ export function pushingEnd(r: SessionReport, repo: string, pushed: Omit<TaskResu
     case "nothing-to-do": return { end: "outcome", outcome: "nothing-to-do", result: { ...base, ...quiet } };
     case "needs-decision": {
       const question = questionOf(r, repo);
-      if (!question) return { end: "outcome", outcome: "failed", why: `the session asked for a decision without a readable question: ${r.summary.trim()}`, result: base };
+      if (!question) return unreadQuestionEnd(r, base);
       return { end: "outcome", outcome: "needs-decision", result: { ...base, question } };
     }
     case "failed": return failedOf(r);

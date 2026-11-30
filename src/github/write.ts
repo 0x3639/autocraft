@@ -49,8 +49,10 @@ const refOf = (repo: string, number: number): string => `${repo}#${number}`;
 type AnyGrant = Guarded | Grant | GuardedFiling;
 
 /** A grant covers writes to its own repo (and, for a PR or item grant, its own number); a write elsewhere is a bug. */
-function covers(g: AnyGrant, repo: string, number?: number): void {
+function covers(g: AnyGrant, repo: string, number?: number, o: { closeOwn?: true } = {}): void {
   if (g.repo !== repo || (number !== undefined && "number" in g && g.number !== number)) throw new Error(`the guard covers ${g.repo}${"number" in g ? `#${g.number}` : ""}, not ${repo}${number === undefined ? "" : `#${number}`}`);
+  // A close-own grant passes every switch, so it makes no other write.
+  if (g.scope === "repo" && g.need === "close-own" && !o.closeOwn) throw new Error("a grant to close AutoCraft's own pull request allows no other write");
 }
 
 /** A push to the pipeline's own branch and a new PR are made only under the grants of the steps that open the pipeline's own PRs. */
@@ -604,7 +606,7 @@ export async function ghOpenPr(w: Writer, g: Grant, exec: Exec, action: string, 
 }
 
 export async function ghClosePr(w: Writer, g: Grant, exec: Exec, o: { repo: string; number: number }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
-  covers(g, o.repo, o.number);
+  covers(g, o.repo, o.number, { closeOwn: true });
   exec = await laneExec(w, g, exec, "close");
   const comment = posted(note, text);
   return viaGh(w, idOf(w, g, "close"), exec, "batch-pr-close", refOf(o.repo, o.number), { ...details, text: comment },

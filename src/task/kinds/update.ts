@@ -12,7 +12,7 @@ import { pipelineAccount } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
 import type { GateInput, GateRecord, KindModule, RunEnd, SessionReport, Task, TaskResult, TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
-import { failedOf, followUpsOf, questionOf } from "./report.ts";
+import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
 
 /** AutoCraft's clone with the PR head and the default branch head in it. */
 export type MergeSide = { git: Git; head: string; defaultBranch: string; defaultHead: string };
@@ -91,7 +91,7 @@ const failed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", wh
 
 /**
  * The end of a session's report for a kind whose result is only its summary, reply, follow-ups or question. The report is the
- * model's JSON: a decision's question must read as commands (`questionOf`), or the try fails naming why.
+ * model's JSON: a decision is read through `questionOf`, and one with no question text fails the try with what it sent.
  */
 export function reportEnd(r: SessionReport, repo: string): RunEnd {
   if (r.outcome === "failed") return failedOf(r);
@@ -99,7 +99,7 @@ export function reportEnd(r: SessionReport, repo: string): RunEnd {
   const result: TaskResult = { summary: r.summary, ...(r.reply && { reply: r.reply }), ...(followUps && { followUps }) };
   if (r.outcome !== "needs-decision") return { end: "outcome", outcome: r.outcome, result };
   const question = questionOf(r, repo);
-  if (!question) return failed(`the session asked for a decision without a readable question: ${r.summary.trim()}`);
+  if (!question) return unreadQuestionEnd(r, result);
   return { end: "outcome", outcome: "needs-decision", result: { ...result, question } };
 }
 

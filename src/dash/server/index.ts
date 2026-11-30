@@ -45,6 +45,7 @@ import { loadToken, pruneTokens, type McpCaller } from "../mcp/tokens.ts";
 import { sha256hex } from "./crypto.ts";
 import * as remote from "../../remote/calls.ts";
 import { sweepTakers } from "../../remote/takers.ts";
+import { staleRunnersChanged } from "../../remote/core-events.ts";
 import { withdrawGoneCalls } from "../../data/runners/index.ts";
 import { ClaimWaits, heldMsOf } from "../../remote/claim-wait.ts";
 import { scaled, TIME_SCALE } from "../../remote/time-scale.ts";
@@ -303,6 +304,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const mcpExpensive = new TokenBucket(share(20), shareRate(0.5));
   const callbackUrl = `${config.baseUrl ?? ""}/auth/callback`;
   let lastPrune = 0;
+  // The previous maintenance pass, for the runners whose status went stale in between; the first pass looks back two periods.
+  let staleChecked = Date.now() - scaled(120_000);
 
   // The client address for the per-address limits. Each of the `trustProxy` proxies in front of the server appends the
   // address it was reached from to X-Forwarded-For, so the client is that many entries from the end; entries further left
@@ -317,11 +320,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
 
   // Ended remote calls, finished check relays and the status of deleted tokens, once a minute; a busy database skips a round.
   // The same pass withdraws queued calls no Task Runner has been able to take for a while and marks repos without one (takers.ts).
-  // A task no runner takes is a runner wait, shown in the item's state line (src/item/view.ts).
+  // A task no runner takes is a runner wait, shown in the item's state line (src/item/view.ts); a runner whose status goes
+  // stale re-checks the items waiting on it, so that line says it is offline.
   const maintain = exclusive(async () => {
     try {
       await remote.pruneRemote(rdb);
       await sweepTakers(rdb, Date.now());
+      const now = Date.now();
+      await staleRunnersChanged(rdb, staleChecked, now);
+      staleChecked = now;
       // The live hub refreshes it only while a page is open.
       await refreshReadIdentity(rdb);
     } catch (e) {

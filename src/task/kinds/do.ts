@@ -5,7 +5,7 @@
 import type { Db } from "../../db/index.ts";
 import type { KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
 import { t } from "../../i18n/index.ts";
-import { questionOf } from "./report.ts";
+import { questionOf, unreadQuestionEnd } from "./report.ts";
 import { turnText } from "./prompt-text.ts";
 import { AUTOREPIN_INSTRUCTION, autorepinInstruction, repinDeps, repinPin, repinTarget, type RepinDeps } from "./autorepin.ts";
 
@@ -71,9 +71,6 @@ function prompt(input: SessionInput): string {
   return turnText("task.do", task.item, out.join("\n"));
 }
 
-/** How much of an unread question's text the failed end's reason quotes. */
-const ASKED_CHARS = 300;
-
 const failed = (why: string): RunEnd => ({ end: "outcome", outcome: "failed", why });
 
 function end(task: Task, r: SessionReport): RunEnd {
@@ -87,20 +84,9 @@ function end(task: Task, r: SessionReport): RunEnd {
       return { end: "outcome", outcome: "replied", result: { ...base, reply: base.reply ?? r.summary } };
     case "nothing-to-do":
       return { end: "outcome", outcome: "nothing-to-do", result: base };
-    case "needs-decision":
-    {
-      // The report is the model's JSON: the question's commands must read as commands, so a later yes runs what it says.
-      // Its options are optional: the maintainer answers in words.
+    case "needs-decision": {
       const question = questionOf(r, task.item.repo);
-      if (!question) {
-        // The model's report goes on the failed end: the run's history and try 2's note show what it asked.
-        const raw = r.question as { text?: unknown } | undefined;
-        const asked = (typeof raw?.text === "string" && raw.text.trim() ? raw.text : r.summary).replace(/\s+/g, " ").trim().slice(0, ASKED_CHARS);
-        return {
-          end: "outcome", outcome: "failed", why: `the session asked for a decision without a readable question; it asked: ${asked}`,
-          result: { ...base, unreadQuestion: r.question ?? null },
-        };
-      }
+      if (!question) return unreadQuestionEnd(r, base);
       return { end: "outcome", outcome: "needs-decision", result: { ...base, question } };
     }
     case "failed":

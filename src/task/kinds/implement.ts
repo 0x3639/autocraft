@@ -20,6 +20,7 @@ import { Client, ONE_QUERY, writeItemNode, type Querier } from "../../mirror.ts"
 import { ownerOf, slugOf } from "../../owners.ts";
 import { reduceItem, type ReduceDeps } from "../../item/reduce.ts";
 import { turnText } from "./prompt-text.ts";
+import { unreadQuestionEnd } from "./report.ts";
 import { lease } from "../gate.ts";
 
 // ---- the kind --------------------------------------------------------------------------------------------------------------
@@ -50,14 +51,17 @@ const optionCommands = (label: string): Command[] => [{ word: "implement", thenM
 /** The run's end from an implement session's report. The PR it opened reaches the result from the gate's push (`openedPr`). */
 export function implementEnd(_task: Task, report: SessionReport): RunEnd {
   const base: TaskResult = { summary: report.summary, ...(report.followUps?.length ? { followUps: report.followUps } : {}) };
-  const q = report.question;
+  const q: unknown = report.question;
   if (report.outcome === "needs-decision" || (report.outcome === "replied" && q)) {
-    const labels = (q?.options ?? []).map((o) => (typeof o?.label === "string" ? o.label.trim() : "")).filter((l) => l.length > 0);
-    if (!q || typeof q.text !== "string" || !q.text.trim() || !labels.length) {
-      return { end: "outcome", outcome: "failed", why: "the session asked for a decision but named no question with options", result: base };
-    }
+    // A question given as plain text, or with no options, is answered in words (owner, 11-24).
+    const o = q && typeof q === "object" ? q as { text?: unknown; options?: unknown } : null;
+    const text = typeof q === "string" ? q.trim() : typeof o?.text === "string" ? o.text.trim() : "";
+    if (!text) return unreadQuestionEnd(report, base);
+    const labels = (Array.isArray(o?.options) ? o.options as unknown[] : [])
+      .map((x) => (typeof x === "string" ? x : x && typeof x === "object" && typeof (x as { label?: unknown }).label === "string" ? (x as { label: string }).label : "").trim())
+      .filter((l) => l.length > 0);
     const options = labels.map((label) => ({ label, commands: optionCommands(label) }));
-    return { end: "outcome", outcome: "needs-decision", result: { ...base, question: { kind: "decision", text: q.text.trim(), recommendation: options[0]!.commands, options } } };
+    return { end: "outcome", outcome: "needs-decision", result: { ...base, question: { kind: "decision", text, recommendation: options[0]?.commands ?? [], options } } };
   }
   switch (report.outcome) {
     case "pushed": return { end: "outcome", outcome: "pushed", result: base };
