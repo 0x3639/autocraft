@@ -4,7 +4,7 @@
 import type { EffectOutcome, EffectRow } from "../../src/effects/contract.ts";
 import type { EffectSender } from "../../src/effects/outbox.ts";
 import { AUTO_RULE, itemId, refs, type FailingTest, type ItemId, type ItemKey } from "../../src/item/contract.ts";
-import type { MergeAdapter, MergeEvent, MergePass, MergeQueue } from "../../src/merge/adapter.ts";
+import { queueOf, type MergeAdapter, type MergeEvent, type MergePass } from "../../src/merge/adapter.ts";
 import type { GateDeps } from "../../src/task/gate.ts";
 import { writeRedMainOpen, type RedMainGithub } from "../../src/item/red-main-pr.ts";
 import type { Surface } from "../../src/item/contract.ts";
@@ -421,10 +421,10 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
   };
 
   const mergeAdapter: MergeAdapter = {
-    async run(_db, queue: MergeQueue): Promise<MergePass> {
+    async run(db, repo): Promise<MergePass> {
+      const queue = await queueOf(db, repo);
       const events: MergeEvent[] = [];
       const moved: MergePass["batches"] = [];
-      const repo = queue.repo;
       const inQueue = new Map(queue.entries.map((e) => [itemId(e.item), e]));
       let batch = batches.get(repo);
       if (batch && clock.ms() >= batch.ciDoneAt) {

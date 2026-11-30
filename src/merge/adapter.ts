@@ -8,7 +8,7 @@ import { guardQueuedBatch, guardQueuedMerge } from "../github/guard.ts";
 import { sizeOf } from "../core/rules.ts";
 import type { Identity } from "../github/identity.ts";
 import { loadJobs } from "../data/jobs/index.ts";
-import { allMergeQueueRows, mergeQueueRows } from "../data/item/index.ts";
+import { mergeQueueRows } from "../data/item/index.ts";
 import { compareQueueRank } from "./rank.ts";
 import { getBatch, loadBatchRun, loadBatches } from "../data/merge/index.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, type BatchView } from "../data/merge/types.ts";
@@ -77,11 +77,12 @@ export type ApplyMergeEvent = (e: MergeEvent) => Promise<void>;
 
 export interface MergeAdapter {
   /**
-   * Hands the repo's current queue to the merge mechanics, in the runner job `job`; returns what they did in this pass. With `apply`
-   * each event is applied through it as it happens, and awaited before the mechanics go on (a merge call's `merge-started` before the
-   * call), and `events` comes back empty; without it the events come back in `events`.
+   * Hands the repo's queue to the merge mechanics, in the runner job `job`; returns what they did in this pass. The queue is read under
+   * the repo's lease, so every entry (head, mode, approver, rank, red main) is the one next() last wrote. With `apply` each event is
+   * applied through it as it happens, and awaited before the mechanics go on (a merge call's `merge-started` before the call), and
+   * `events` comes back empty; without it the events come back in `events`.
    */
-  run(db: Db, queue: MergeQueue, job: MergeJob, apply?: ApplyMergeEvent): Promise<MergePass>;
+  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent): Promise<MergePass>;
 }
 
 /**
@@ -92,7 +93,7 @@ export type PassDeps = { merge?: MergeDeps; batch?: BatchDeps; log?: (line: stri
 
 /** The adapter over src/merge: the queue's fresh PRs merge directly, the stale ones go to the repo's train. */
 export const mergeAdapter: MergeAdapter = {
-  run: (db, queue, job, apply) => runQueue(db, queue, job, apply ? { apply } : {}),
+  run: (db, repo, job, apply) => runQueue(db, repo, job, apply ? { apply } : {}),
 };
 
 const refOf = (repo: string, n: number) => `${repo}#${n}`;
@@ -195,8 +196,7 @@ const MAX_ROUNDS = 20;
  * Only one pass runs per repo (a lease, and a lock in this process). A pass that finds the repo's pass running returns at once: the
  * running pass reads the queue again once it is done and runs another round for any row queued meanwhile, so no request is lost.
  */
-export async function runQueue(db: Db, queue: MergeQueue, job: MergeJob, deps: PassDeps = {}): Promise<MergePass> {
-  const { repo } = queue;
+export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDeps = {}): Promise<MergePass> {
   const log = deps.log ?? console.log;
   // Until the cut-over the planner merges; the item core's queue acts only once it is switched on.
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) { log(`merge ${repo}: the item core is off; its queue is not merged`); return { events: [], batches: [] }; }
@@ -207,23 +207,18 @@ export async function runQueue(db: Db, queue: MergeQueue, job: MergeJob, deps: P
   if (passing.has(repo)) { busy(); return { events, batches }; }
   passing.add(repo);
   try {
-    let given: MergeQueue | null = queue;
     for (let round = 1; ; round++) {
       if (!await take(db, queueLease(repo), job.id, "merge")) { busy(); break; }
       let seen: Set<string>;
       try {
-        // The rows read under the lease: what this round covers, so a row queued after it is a new round's.
+        // The rows read under the lease are the whole queue of this round: next() may have changed a row's mode, approver or rank at
+        // the same head since any earlier read, and a row queued after this read is a new round's.
         const rows = await mergeQueueRows(db, repo);
-        // A queue read before the pass keeps only the entries still queued at the same head: a row may have left the queue since.
-        const queued = new Set(rows.map((r) => `${r.item.number}@${r.mergeQueued!.head}`));
-        const q = given ? { repo, entries: given.entries.filter((e) => queued.has(`${e.item.number}@${e.head}`)) } : rankQueue(repo, rows);
-        const covered = new Map(q.entries.map((e) => [e.item.number, e.head]));
-        seen = new Set(rows.filter((r) => covered.get(r.item.number) === r.mergeQueued!.head).map(markOf));
-        batches.push(...await onePass(db, q, job, apply, deps, log));
+        seen = new Set(rows.map(markOf));
+        batches.push(...await onePass(db, rankQueue(repo, rows), job, apply, deps, log));
       } finally {
         await release(db, queueLease(repo), job.id);
       }
-      given = null;
       if (!(await mergeQueueRows(db, repo)).some((r) => !seen.has(markOf(r)))) break;
       if (round >= MAX_ROUNDS) { log(`merge ${repo}: the queue still changed after ${round} rounds; the rest waits for the next pass`); break; }
     }
@@ -321,11 +316,6 @@ export async function mergeCallLive(db: Db, started: MergeStarted): Promise<bool
  */
 export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
   return rankQueue(repo, await mergeQueueRows(db, repo));
-}
-
-/** Every repo's queue that has entries, ranked as `queueOf` says, from one read of the queued rows. */
-export async function queuesOf(db: Db): Promise<Map<string, MergeQueue>> {
-  return new Map([...await allMergeQueueRows(db)].map(([repo, rows]) => [repo, rankQueue(repo, rows)]));
 }
 
 /** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says. */

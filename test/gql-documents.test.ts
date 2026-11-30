@@ -14,7 +14,9 @@ import { addLabelsMutation } from "../src/github/write.ts";
 import { liveQuery } from "../src/dupes/compare.ts";
 import { FORMAL_REVIEWS } from "../src/merge/changes-requested.ts";
 import { authorIdsQuery } from "../src/author-ids.ts";
-import { aliasedQuery, lockField, visibilityField } from "../src/build/mirror-sources.ts";
+import { lockField, visibilityField } from "../src/build/mirror-sources.ts";
+import { aliasedQuery } from "../src/github/aliased.ts";
+import { checksField } from "../src/item/ci-poll.ts";
 
 const SRC = new URL("../src", import.meta.url).pathname;
 
@@ -92,7 +94,10 @@ const BUILT: Record<string, string[]> = {
   "github/write.ts": [addLabelsMutation(3)],
   "dupes/compare.ts": [liveQuery([1, 2])],
   "author-ids.ts": [authorIdsQuery(1), authorIdsQuery(3)],
-  "build/mirror-sources.ts": [aliasedQuery([visibilityField("a/b"), visibilityField("c/d")]).query, aliasedQuery([lockField("a", "b", "0123abcd"), lockField("a", "c", "4567ef01")]).query],
+  "github/aliased.ts": [
+    aliasedQuery([visibilityField("a/b"), visibilityField("c/d")]).query, aliasedQuery([lockField("a", "b", "0123abcd"), lockField("a", "c", "4567ef01")]).query,
+    aliasedQuery([checksField("app", [1, 2], "a"), checksField("lib", [3], "a")]).query,
+  ],
 };
 
 // Documents the scan finds but cannot reconstruct and no builder covers.

@@ -120,16 +120,10 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
   return rows.map((r) => itemRowOf(r as StateDbRow));
 }
 
-/** Every repo's rows in the merge queue (merge_head set, index item_state_queue), by repo, unordered. */
-export async function allMergeQueueRows(db: Db): Promise<Map<string, ItemRow[]>> {
+/** The repos with rows in the merge queue (merge_head set, index item_state_queue). */
+export async function mergeQueueRepos(db: Db): Promise<string[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("merge_head", "is not", null));
-  const out = new Map<string, ItemRow[]>();
-  for (const r of rows) {
-    const row = itemRowOf(r as StateDbRow);
-    (out.get(row.item.repo) ?? out.set(row.item.repo, []).get(row.item.repo)!).push(row);
-  }
-  return out;
+  return (await q.all(q.k.selectFrom("item_state").select("repo").distinct().where("merge_head", "is not", null))).map((r) => r.repo as string);
 }
 
 /** The issue whose implementation PR is `pr` (the item_state row with that pr_number), or null. */

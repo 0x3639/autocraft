@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { runQueue } from "../src/merge/adapter.ts";
-import type { MergeEvent, MergeQueue } from "../src/merge/adapter.ts";
+import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
+import { effectsStep } from "../src/runner/core-steps.ts";
 import { AUTO_RULE, type FailingTest } from "../src/item/contract.ts";
 import { installFactsDeps, loadFacts } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
@@ -17,17 +18,19 @@ afterEach(() => { current?.close(); installFactsDeps({}); });
 /**
  * Tracked repo "app" with open green PRs, each queued by next() at its head and holding the facts that keep it there: it targets
  * the default branch, its head is accepted and a final review read it. A pass's own checks reading reaches the reducer, which runs
- * next() again. `fresh`: the PRs whose CI the freshness rule finds fresh, the others stale. The item core is on unless `on` is false.
+ * next() again. `fresh`: the PRs whose CI the freshness rule finds fresh, the others stale; `direct`: those next() queued to merge
+ * directly (the fresh ones unless given), the others for the next batch. The item core is on unless `on` is false.
  */
-async function setup(numbers: number[], o: { on?: boolean; fresh?: number[] } = {}) {
+async function setup(numbers: number[], o: { on?: boolean; fresh?: number[]; direct?: number[] } = {}) {
   const w = (current = await (await world()).repo());
   const fresh = new Set(o.fresh ?? []);
+  const direct = new Set(o.direct ?? fresh);
   installFactsDeps({ freshness: async (_repo, n) => (fresh.has(n) ? { fresh: true } : { fresh: false, why: "main moved" }), sensitive: async () => [] });
   for (const n of numbers) {
     await w.pr(n);
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
     await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
-      VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, ?, 'ci', 'queue:app', ?, ?, ?, ?, ?)`).run(n, AUTO_RULE, T0, `sha${n}`, T0, `sha${n}`, fresh.has(n) ? "direct" : "batch", T0, T0);
+      VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, ?, 'ci', 'queue:app', ?, ?, ?, ?, ?)`).run(n, AUTO_RULE, T0, `sha${n}`, T0, `sha${n}`, direct.has(n) ? "direct" : "batch", T0, T0);
     await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
       VALUES ('app', ?, 'review', 'final', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, `sha${n}`, T0, T0);
   }
@@ -35,12 +38,6 @@ async function setup(numbers: number[], o: { on?: boolean; fresh?: number[] } = 
   return w;
 }
 
-const queueOf = (fresh: number[], stale: number[], redMain: FailingTest[] | null = null): MergeQueue => ({
-  repo: "app",
-  entries: [...fresh.map((n) => [n, true] as const), ...stale.map((n) => [n, false] as const)].map(([n, isFresh], i) => ({
-    item: { repo: "app", number: n }, head: `sha${n}`, approver: null, rank: { redMain: redMain !== null, weight: 5, startedAt: `2026-01-01T00:0${i}:00Z` }, fresh: isFresh, redMain,
-  })),
-});
 const JOB = { id: 1, resumes: 0 };
 
 const of = <K extends MergeEvent["kind"]>(events: MergeEvent[], kind: K) => events.filter((e): e is Extract<MergeEvent, { kind: K }> => e.kind === kind);
@@ -50,7 +47,7 @@ test("fresh merges directly, two stale PRs share one batch", async () => {
   // Each event as it is applied, with the merge writes made by then.
   const applied: { e: MergeEvent; merges: number }[] = [];
   const apply = async (e: MergeEvent) => { applied.push({ e, merges: w.gh.writesOf("merge").length }); };
-  const pass = await runQueue(w.db, queueOf([1], [2, 3]), JOB, { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {}, apply });
+  const pass = await runQueue(w.db, "app", JOB, { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {}, apply });
   assert.deepEqual(pass.events, [], "with apply every event goes through it");
   const events = applied.map((a) => a.e);
 
@@ -65,9 +62,23 @@ test("fresh merges directly, two stale PRs share one batch", async () => {
   assert.ok(pass.batches.some((b) => b.batch === joined[0]!.batch && b.change === "formed"));
 });
 
+test("a PR next() moved to the next batch after the effects job read the queue is batched, not merged on its earlier mode", async () => {
+  const w = await setup([4], { fresh: [4] });
+  const merge: MergeAdapter = {
+    run: async (db, repo, job, apply) => {
+      // Between the effects job's read of the repos and the pass's lease, next() queues the PR again at the same head, now stale.
+      await w.db.prepare("UPDATE item_state SET merge_mode = 'batch' WHERE repo = 'app' AND number = 4").run();
+      return await runQueue(db, repo, job, { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {}, ...(apply ? { apply } : {}) });
+    },
+  };
+  await effectsStep(w.db, T1, { querier: null, send: async () => ({ ok: true, result: null }), merge });
+  assert.ok(!w.gh.writesOf("merge").some((m) => m.number === 4), "the PR is not merged directly");
+  assert.equal(w.gh.writesOf("pr").length, 1, "a batch PR is opened for it");
+});
+
 test("with the item core off nothing merges", async () => {
   const w = await setup([1, 2], { on: false, fresh: [1] });
-  const pass = await runQueue(w.db, queueOf([1], [2]), JOB, { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {} });
+  const pass = await runQueue(w.db, "app", JOB, { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {} });
   assert.deepEqual(w.gh.writes, [], "nothing reaches GitHub");
   assert.deepEqual(pass, { events: [], batches: [] });
 });
@@ -79,8 +90,12 @@ const openCar = async (w: World) => (await w.rows("SELECT pr_number, commit_sha,
 test("a red-main PR's car whose CI fails only its targets fails, though main fails them too", async () => {
   for (const redMain of [[{ id: "parser::empty", check: CHECK }], null]) {
     const w = await setup([5]);
+    // The row as next() writes it for a red-main PR, before each pass: the facts here do not make #5 one, so a reducer run between
+    // the passes writes it back as an ordinary PR.
+    const asNext = () => w.db.prepare("UPDATE item_state SET red_main = ? WHERE repo = 'app' AND number = 5").run(redMain && JSON.stringify(redMain));
     const deps = { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {} };
-    await runQueue(w.db, queueOf([], [5], redMain), JOB, deps);
+    await asNext();
+    await runQueue(w.db, "app", JOB, deps);
     const car = await openCar(w);
     // The car's CI fails the check that fails on the default branch at its base, and the comparison found nothing new.
     w.gh.live(car.pr_number, { ci: "failure" });
@@ -90,7 +105,8 @@ test("a red-main PR's car whose CI fails only its targets fails, though main fai
     const keys = JSON.stringify({ [CHECK]: { steps: [{ step: "test", keys: ["test parser::empty"], targets: [], crash: false }], tests: ["parser::empty"], summary: null, bad: null, runId: null } });
     for (const [table, sha] of [["main_ci_failures", car.base_sha], ["pr_head_failures", car.commit_sha]] as const)
       await w.db.prepare(`INSERT INTO ${table} (repo, head_sha, state, keys, reason, read_at) VALUES ('app', ?, 'read', ?, NULL, ?)`).run(sha, keys, T1);
-    const pass = await runQueue(w.db, queueOf([], [5], redMain), JOB, deps);
+    await asNext();
+    const pass = await runQueue(w.db, "app", JOB, deps);
     const failed = of(pass.events, "failed-alone");
     if (redMain) {
       assert.ok(!w.gh.writesOf("merge").some((m) => m.number === car.pr_number), "the red-main car does not merge while its targets fail");
@@ -104,10 +120,10 @@ test("a red-main PR's car whose CI fails only its targets fails, though main fai
 test("a batch whose PR a person closed holds its members instead of rebuilding them", async () => {
   const w = await setup([2, 3]);
   const deps = { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {} };
-  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   const car = await openCar(w);
   w.gh.live(car.pr_number, { state: "CLOSED" });
-  const pass = await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  const pass = await runQueue(w.db, "app", JOB, deps);
 
   assert.equal(w.gh.writesOf("pr").length, 1, "no new batch PR is opened for the same members");
   assert.deepEqual(of(pass.events, "joined-batch"), []);
@@ -163,15 +179,15 @@ test(`split halves never land a combination CI did not run: the half the other h
   const w = await setup([2, 3]);
   const m = movingMain(w, paths);
   const deps = { merge: w.gh.mergeDeps(), batch: m.deps, log: () => {} };
-  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   await redCar(w, await openCar(w));
-  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   const halves = (await batchRows(w)).filter((b) => b.state === "open");
   assert.deepEqual(halves.map((b) => b.members), ["2", "3"], "the red car is split in two halves");
   assert.ok(halves.every((b) => b.base_sha === m.MAIN && b.side === 1), "both built beside the train on the failed car's base");
 
   for (const h of halves) w.gh.live(h.pr_number!, { ci: "success" });
-  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   const merged = () => w.gh.writesOf("merge").map((x) => x.number);
   assert.ok(merged().includes(halves[0]!.pr_number!), "the first half lands");
   assert.ok(!merged().includes(halves[1]!.pr_number!), "the second half's CI ran on the old head: it does not land");
@@ -181,16 +197,18 @@ test(`split halves never land a combination CI did not run: the half the other h
   assert.equal(rebuilt[0]!.base_sha, m.MOVED, "it is rebuilt on the head the first half made, so its CI runs again there");
 
   w.gh.live(rebuilt[0]!.pr_number!, { ci: "success" });
-  await runQueue(w.db, queueOf([], [3]), JOB, deps);
+  // The first half's member merged: the reducer took it out of the queue.
+  await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 2").run();
+  await runQueue(w.db, "app", JOB, deps);
   assert.ok(merged().includes(rebuilt[0]!.pr_number!), "the rebuilt half lands on its fresh CI");
 });
 
 test("a PR that failed alone in a batch goes to its CI fix: no new batch takes it in the same pass", async () => {
   const w = await setup([5]);
   const deps = { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps({ cars: { ci: "pending" } }), log: () => {} };
-  await runQueue(w.db, queueOf([], [5]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   await redCar(w, await openCar(w));
-  const pass = await runQueue(w.db, queueOf([], [5]), JOB, deps);
+  const pass = await runQueue(w.db, "app", JOB, deps);
   assert.deepEqual(of(pass.events, "failed-alone").map((e) => e.item.number), [5]);
   assert.deepEqual(of(pass.events, "joined-batch"), [], "the queue's row at the same head is not batched again");
   assert.equal(w.gh.writesOf("pr").length, 1, "no second one-PR batch is opened");
@@ -198,11 +216,11 @@ test("a PR that failed alone in a batch goes to its CI fix: no new batch takes i
 });
 
 test("a PR whose batch failed with it alone never merges directly on its own older CI, also once that batch is set aside", async () => {
-  const w = await setup([7], { fresh: [7] });
+  const w = await setup([7], { fresh: [7], direct: [] });
   const deps = { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps({ cars: { ci: "pending" } }), log: () => {} };
-  await runQueue(w.db, queueOf([], [7]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   await redCar(w, await openCar(w));
-  await runQueue(w.db, queueOf([], [7]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   const failed = (await w.rows("SELECT id FROM merge_batches WHERE state = 'failed'"))[0] as { id: number };
   const item = { repo: "app", number: 7 };
   // Its CI fix found nothing of the PR's to fix: the core sets the failed batch aside, so the queue tests the PR again.
@@ -220,9 +238,9 @@ test("in a repo with no CI a batch PR without checks lands only once AutoCraft's
   // No PR of the repo ever reported a check.
   for (const n of [2, 3]) w.gh.live(n, { ci: "none" });
   await w.db.prepare("UPDATE pr_checks SET overall = 'none', checks = '[]' WHERE repo = 'app'").run();
-  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   const car = await openCar(w);
-  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   const merged = () => w.gh.writesOf("merge").map((m) => m.number);
   assert.ok(!merged().includes(car.pr_number), "its members' own builds never ran on the combined tree: it does not land");
   const { task_id } = (await w.rows("SELECT task_id FROM merge_batches WHERE state = 'open'"))[0] as { task_id: number };
@@ -231,6 +249,6 @@ test("in a repo with no CI a batch PR without checks lands only once AutoCraft's
 
   const results = (JSON.parse(task.plan) as { name: string }[]).map((st) => ({ step: st.name, exitCode: 0, timedOut: false, durationMs: 1 }));
   await w.db.prepare("UPDATE build_tasks SET state = 'done', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), T1, task_id);
-  await runQueue(w.db, queueOf([], [2, 3]), JOB, deps);
+  await runQueue(w.db, "app", JOB, deps);
   assert.ok(merged().includes(car.pr_number), "it lands once that build passed");
 });

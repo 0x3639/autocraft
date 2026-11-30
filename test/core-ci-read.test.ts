@@ -15,21 +15,23 @@ import { saveUserSettings } from "../src/data/runners/user-settings.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { CORE_TIMERS } from "../src/stages/registry.ts";
 import { CI_READ_MS } from "../src/runner/core-schedule.ts";
-import { ciReadIsDue } from "../src/item/ci-poll.ts";
+import { ciReadIsDue, readPlan } from "../src/item/ci-poll.ts";
+import { CHECKS_PER_QUERY } from "../src/github/pr-checks.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const HEAD = "sha1";
 
-/** GitHub answering a checks query for PR #1 at HEAD with two green check runs. */
+/** GitHub answering a checks query for PR #1 of the query's first repo at HEAD with two green check runs. */
 function greenQuerier(): Querier & { asked: number } {
   const run = (name: string) => ({ __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SUCCESS", checkSuite: null });
   const q = {
     spent: 0, remaining: 5000, asked: 0,
     async query(text: string) {
       q.asked++;
-      assert.match(text, /pr1: pullRequest\(number: 1\)/);
+      assert.match(text, /a0: repository\([^)]*\) \{\s*pr1: pullRequest\(number: 1\)/);
       return {
         rateLimit: { cost: 1, remaining: 5000, resetAt: new Date(Date.now() + 3_600_000).toISOString() },
-        repository: { pr1: {
+        a0: { pr1: {
           number: 1, state: "OPEN", isDraft: false, headRefOid: HEAD, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false,
           commits: { nodes: [{ commit: { oid: HEAD, checkSuites: { nodes: [] }, statusCheckRollup: { contexts: { nodes: [run("build"), run("test")] } } } }] },
         } },
@@ -94,4 +96,18 @@ test("a PR whose checks all ran skipped is not read again while GitHub's rollup 
   const row = { repo: "app", number: 1, waitKind: "access", waitRef: null, head: HEAD, ciState: "SUCCESS", checksHead: HEAD, overall: "none", mergeable: "MERGEABLE", fetchedAt, anyChecks: true };
   assert.equal(ciReadIsDue(row, later), false, "skipped-only checks match a SUCCESS rollup");
   assert.equal(ciReadIsDue({ ...row, anyChecks: false }, later), true, "no stored checks against a SUCCESS rollup is a change");
+});
+
+test("one CI read packs several repos' due PRs into queries of at most the per-query limit; a repo with no known owner fails alone", async () => {
+  const w = await world();
+  await putRepos(w.db, { name: "lib", visibility: "public", default_branch: "main" });
+  const prs = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ number: from + i }));
+  const due = new Map([["app", prs(1, CHECKS_PER_QUERY + 10)], ["lib", prs(1, 5)], ["gone-repo", prs(1, 3)]]);
+  const { queries, failed } = readPlan(due);
+  assert.deepEqual([...failed.keys()], ["gone-repo"]);
+  assert.ok(queries.every((q) => q.reduce((n, p) => n + p.numbers.length, 0) <= CHECKS_PER_QUERY), "no query is over the limit");
+  assert.ok(queries.some((q) => new Set(q.map((p) => p.repo)).size > 1), "a query reads more than one repo");
+  const read = queries.flat().map((p) => p.numbers.map((n) => `${p.repo}#${n}`)).flat().sort();
+  assert.deepEqual(read, ["app", "lib"].flatMap((r) => due.get(r)!.map((x) => `${r}#${x.number}`)).sort(), "every due PR of the readable repos once");
+  w.close();
 });

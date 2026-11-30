@@ -16,7 +16,8 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { envVar } from "../env.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import type { Head } from "../mainci/index.ts";
-import { Transient, type Querier } from "../mirror.ts";
+import type { Querier } from "../mirror.ts";
+import { perAlias, type Answer, type Field } from "../github/aliased.ts";
 import { MIRROR_ALLOWLIST_CONFIGMAP, MIRROR_ALLOWLIST_DATA_KEY, MIRROR_DERIVED_CONFIGMAP, parseAllowlist } from "./caches.ts";
 import type { ConfigMapApi } from "./kube-api.ts";
 
@@ -39,9 +40,6 @@ export function cargoLockGitRepos(text: string): string[] {
 /** Repositories per visibility query. */
 const REPOS_PER_QUERY = 30;
 
-/** One aliased field: its variables (renamed per alias), their declarations and the field, both naming the variables `$<name>`. */
-export type Field = { vars: Record<string, string>; decl: string; body: string };
-
 /** The visibility of `owner/repo`. */
 export const visibilityField = (repo: string): Field => {
   const [owner, name] = repo.split("/") as [string, string];
@@ -54,51 +52,6 @@ export const lockField = (owner: string, name: string, sha: string): Field => ({
   decl: "$o: String!, $n: String!, $e: String!",
   body: "repository(owner: $o, name: $n) { object(expression: $e) { __typename ... on Blob { text isTruncated } } }",
 });
-
-/** The query that asks each field under its own alias `a<j>`, with its variables renamed to match. */
-export function aliasedQuery(fs: Field[]): { query: string; vars: Record<string, string> } {
-  const vars: Record<string, string> = {};
-  const decl: string[] = [], parts: string[] = [];
-  fs.forEach((f, j) => {
-    const rename = (t: string) => t.replace(/\$([a-z]+)\b/g, (_m, v: string) => `$${v}${j}`);
-    for (const [k, v] of Object.entries(f.vars)) vars[`${k}${j}`] = v;
-    decl.push(rename(f.decl));
-    parts.push(`a${j}: ${rename(f.body)}`);
-  });
-  return { query: `query(${decl.join(", ")}) {\n  rateLimit { cost remaining resetAt }\n  ${parts.join("\n  ")}\n}`, vars };
-}
-type Answer = { node: Record<string, unknown> | null } | { error: string };
-
-const message = (e: unknown): string => String((e as Error)?.message ?? e).slice(0, 200);
-
-/**
- * Asks each field under its own alias in one query. GitHub fails the whole query when one alias cannot be read (a repo that
- * is gone or that AutoCraft may not read), so then each field is asked alone and one that still fails answers its error.
- * Rate limits and other transient failures are thrown.
- */
-async function perAlias(client: Querier, fields: Field[]): Promise<Answer[]> {
-  const ask = async (fs: Field[]): Promise<Answer[]> => {
-    const { query, vars } = aliasedQuery(fs);
-    const data = await client.query(query, vars) as Record<string, Record<string, unknown> | null | undefined>;
-    return fs.map((_, j) => ({ node: data[`a${j}`] ?? null }));
-  };
-  try {
-    return await ask(fields);
-  } catch (e) {
-    if (e instanceof Transient) throw e;
-    if (fields.length === 1) return [{ error: message(e) }];
-  }
-  const out: Answer[] = [];
-  for (const f of fields) {
-    try {
-      out.push(...await ask([f]));
-    } catch (e) {
-      if (e instanceof Transient) throw e;
-      out.push({ error: message(e) });
-    }
-  }
-  return out;
-}
 
 type LockObject = { __typename?: string; text?: string | null; isTruncated?: boolean } | null | undefined;
 
