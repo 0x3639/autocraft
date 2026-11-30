@@ -205,6 +205,12 @@ export function randomHistory(seed: number, o: { moves?: number; fork?: boolean;
     items.push(await w.github.openPr({ repo: HISTORY_REPO, author: AUTHOR, fork: o.fork ?? r.chance(0.2) }));
     if (o.conflicting) await w.github.mergeable(items[0]!, "conflicting");
     if (o.approved) await applyMove(w, items, { kind: "command", item: 0, by: HISTORY_MAINTAINERS[0], text: "merge" });
+    // A fifth of the other histories start with a review whose session works past the cap: it is stopped there and goes on
+    // from its workspace (design 3.5). Chosen by the seed, so the random moves stay the same.
+    else if (seed % 5 === 1) {
+      w.runners.script(items[0]!, "review", [{ minutes: 200 }]);
+      await applyMove(w, items, { kind: "command", item: 0, by: HISTORY_MAINTAINERS[0], text: "review and merge" });
+    }
     if (withIssue) items.push(await w.github.openIssue({ repo: HISTORY_REPO, author: AUTHOR }));
   } }];
   let at = MIN;

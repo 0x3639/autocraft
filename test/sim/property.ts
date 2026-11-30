@@ -379,11 +379,12 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
       const went = new Map<number, number>();
       for (let i = 1; i < runs.length; i++) {
         const prev = runs[i - 1]!, run = runs[i]!;
+        if (prev.end_kind === "infra" && prev.layer === STOPPED_LAYER) seen.add("progress-stop");
         if (prev.task_id !== run.task_id || prev.end_kind !== "infra" || prev.layer !== STOPPED_LAYER || prev.workspace_id === null || run.workspace_id === null) continue;
         const id = `${run.repo}#${run.number}`;
         if (run.workspace_id === prev.workspace_id) {
           went.set(run.task_id, (went.get(run.task_id) ?? 0) + 1);
-          if (run.outcome === "pushed") seen.add("stop-continued-pushed");
+          if (run.end_kind === "outcome") seen.add("stop-continued-ended");
         } else if (!s.pods.released(prev.workspace_id) && went.get(run.task_id) === undefined) {
           add({ check: "stop-continue", item: id, detail: `run ${run.id} after the progress stop of run ${prev.id} started in a new workspace while ${prev.workspace_id} still held the tree` });
         }
