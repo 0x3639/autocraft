@@ -61,7 +61,8 @@ export async function sendCommandV2(db: Db, user: User, o: { item: ItemKey; text
     via: "agent",
     ...(o.question !== undefined ? { questionId: o.question } : {}),
   };
-  const result: RequestResult = await request(db, req, { canWrite: (repo) => user.canWrite(repo) });
+  // A tool call has no channel for a later answer: the agent waits for the reading. Its sender waits for the outcome.
+  const result: RequestResult = await request(db, req, { canWrite: (repo) => user.canWrite(repo), refuseWithoutRunner: true });
   if (result.kind !== "applied") return result.line;
   return result.items.map((r) => (r.ok && r.view.line && !r.line.includes(r.view.line) ? `${r.line}\n${r.view.line}` : r.line)).join("\n");
 }

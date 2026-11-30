@@ -3,7 +3,7 @@
 import {
   AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, redMainCloseKey, refs, runsAs, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
-  type PausedWait, type PrFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
+  type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
   HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
@@ -453,16 +453,26 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   // slots, which ownRunners counts); any other then to the approver's or
   // starter's, then to opted-in runners (src/runner/core-route.ts pickRunner). The wait names the runner tried first that can
   // take it now, else the person's own.
-  const own = task.requestedBy && task.requestedBy.login !== AUTO_RULE ? task.requestedBy.login : undefined;
-  const mine = own ? f.ownRunners[own] : undefined;
-  const fallback = own && task.kind === "do" ? undefined : f.runner[task.kind];
-  const route = own && (mine?.ready || !fallback?.ready) ? mine : fallback;
-  const first = route === mine && own ? own : route?.first ?? null;
+  const { own, route, first } = taskRoute(task, f);
   const ref = first ? refs.login(first) : refs.repo(f.item.repo);
   return {
     kind: "runner", ref, since: since(f, "runner", ref),
     detail: { task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in" },
   };
+}
+
+/**
+ * The runner route a task waits on (the `runner` wait of queuedHold): a person's task goes to their own runner first, a `do`
+ * task only there (or, for their question, another user's Interactive slots, which ownRunner counts); any other then to the
+ * item's route. `first` is the login tried first that can take it now, else the person's own. request() refuses a `do` by it
+ * on a surface whose sender waits for the outcome. Pure.
+ */
+export function taskRoute(task: Pick<Task, "kind" | "requestedBy">, f: Pick<Facts, "ownRunners" | "runner">): { own: string | undefined; route: RunnerFacts | undefined; first: string | null } {
+  const own = task.requestedBy && task.requestedBy.login !== AUTO_RULE ? task.requestedBy.login : undefined;
+  const mine = own ? f.ownRunners[own] : undefined;
+  const fallback = own && task.kind === "do" ? undefined : f.runner[task.kind];
+  const route = own && (mine?.ready || !fallback?.ready) ? mine : fallback;
+  return { own, route, first: route === mine && own ? own : route?.first ?? null };
 }
 
 function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined {

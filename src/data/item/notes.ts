@@ -3,7 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import type { ItemKey } from "../../item/contract.ts";
+import type { ItemEvent, ItemKey } from "../../item/contract.ts";
 import { isWrite, loadPermissions, permKey } from "../access/permissions.ts";
 import { loadAccess } from "../access/roles.ts";
 import { loadVisibilityInputs } from "../views/visibility.ts";
@@ -97,6 +97,20 @@ export async function unrepliedMessages(db: Db, o: { since: string; before: stri
     out.push({ item: { repo: r.repo, number: Number(r.number) }, key: r.event_key!, ran });
   }
   return out;
+}
+
+/** The `message` event stored under `key` on the item, as it was sent; null when there is none. */
+export async function loadMessage(db: Db, item: ItemKey, key: string): Promise<Extract<ItemEvent, { kind: "message" }> | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_events").select(["data"])
+    .where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", key).where("kind", "=", "message"));
+  if (!r) return null;
+  try {
+    const e = (typeof r.data === "string" ? JSON.parse(r.data) : r.data) as Extract<ItemEvent, { kind: "message" }> | null;
+    return e && e.kind === "message" && typeof e.text === "string" && e.by ? { ...e, item, key } : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The text field of an event's data, or null. */

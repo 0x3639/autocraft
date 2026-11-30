@@ -67,7 +67,8 @@ export async function discordRequest(db: Db, o: {
     text: o.text,
     via: "discord",
     replyTo: replyRef({ guildId: o.guildId ?? "", channelId: o.channelId ?? "", messageId: o.messageId }),
-  }, { canWrite: access.canWrite, ...(o.read ? { readers: o.read } : {}) });
+  // Discord takes a late reply (the `reply` effect posts it to the channel), and its sender waits for the outcome.
+  }, { canWrite: access.canWrite, replyLater: true, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
   return shownOf(result);
 }
 

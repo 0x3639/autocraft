@@ -711,10 +711,17 @@ export type Next =
 /** What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw. */
 export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null };
 export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null };
-/** A message a model reads after the request returned (src/commands/request.ts): it waits for its `reply`, which its key names. */
-export type MessageEvent = { kind: "message"; by: By; text: string };
-/** AutoCraft's reply to a `message`: what the reading ran or why nothing ran. `to` is the message's event key. */
-export type ReplyEvent = { kind: "reply"; to: string; text: string };
+/**
+ * A message a model reads after the request returned (src/commands/request.ts): its `read` job, keyed by the message's event
+ * key, reads it and answers with a `reply`. The first item's event holds what the reading needs: every item the message was
+ * sent for (`items`, when more than one), where a surface takes the reply (`replyTo`), the question and the head the sender saw.
+ */
+export type MessageEvent = { kind: "message"; by: By; text: string; items?: ItemKey[]; replyTo?: string; questionId?: number; head?: string };
+/**
+ * AutoCraft's reply to a `message`: what the reading ran or why nothing ran. `to` is the message's event key. `replyTo`: the
+ * surface's reply target (a Discord message), which gets the reply too.
+ */
+export type ReplyEvent = { kind: "reply"; to: string; text: string; replyTo?: { via: Via; ref: string } };
 /** A message from one person to others (`@login …`): shown and sent to them, never run. */
 export type NoteEvent = { kind: "note"; by: By; text: string; to: string[] };
 
