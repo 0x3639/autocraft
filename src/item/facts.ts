@@ -650,7 +650,8 @@ async function fromDefault(db: Db, heads: Map<string, Promise<MainHeadSummary[]>
   if (!["green", "optional"].includes(settledOf(now) ?? "")) {
     const settled = settledOf(now) ? now : rows.filter((h) => h.head_sha !== current && settledOf(h) !== null).sort(newestFirst)[0];
     if (!settled || settledOf(settled) !== "red" || !(await holds(settled.head_sha))) return {};
-    return { onDefault: { sha: settled.head_sha, checks: [...new Set(failing.flatMap((f) => (f.check ? [f.check] : [])))] } };
+    const red = await redMainState(db, repo);
+    return { onDefault: { sha: settled.head_sha, checks: [...new Set(failing.flatMap((f) => (f.check ? [f.check] : [])))], ...(red.pr || red.opening ? { redMainPr: true as const } : {}) } };
   }
   const red = rows.filter((h) => h.head_sha !== current && settledOf(h) === "red").sort(newestFirst).slice(0, FROM_DEFAULT_HEADS);
   const matched: string[] = [];

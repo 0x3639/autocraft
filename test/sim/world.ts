@@ -25,7 +25,7 @@ export const simRunId = (head: string): number => Number.parseInt(head.slice(0, 
 export const DEFAULT_CI_MS = 10 * 60_000;
 
 /** A CI reading as the checks store hands it to the core (src/mirror-events.ts `emitChecks`). */
-export type ChecksRow = { repo: string; number: number; head_oid: string; overall: string; checks: string };
+export type ChecksRow = { repo: string; number: number; head_oid: string; overall: string; checks: string; read_at: string };
 
 /**
  * The core's entry points the fakes call: events (the mirror's, the runners', the pods'), a person's request, and the CI

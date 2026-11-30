@@ -195,7 +195,33 @@ test("a check with a push and a pull_request run is read from the pull_request r
   assert.deepEqual(await excusedChecks(db, "app", { head: "p2", base: null }, ["check"], null, now, read("success")), ["check"]);
 });
 
-test("a failure that names nothing waits while the default branch fails the same check, updates once it is green, and a PR-only one is ci-fix", async () => {
+test("two workflows with a same-named check are each compared: a new failure in one is not excused by the other passing", async () => {
+  const { excusedChecks, COMPARE_CAP } = await import("../src/mainci/no-new.ts");
+  const { readFailure } = await import("../src/task/ci-logs.ts");
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values(mainRow(main, "red", at)));
+  const greeting: CheckFailures = { steps: [{ step: "test", keys: ["test greeting"], targets: [], crash: false }], tests: ["greeting"], summary: null, bad: null, runId: 1 };
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { build: greeting }, reason: null, readAt: at });
+  const later = "2026-11-29T00:05:00.000Z";
+  const fakeGh = async (args: string[]): Promise<string> => {
+    const a = args.join(" ");
+    if (a.includes("/check-runs")) {
+      return JSON.stringify({ check_runs: [
+        { id: 1, name: "build", status: "completed", conclusion: "failure", details_url: "https://github.com/o/app/actions/runs/20/job/1", started_at: at },
+        { id: 2, name: "build", status: "completed", conclusion: "success", details_url: "https://github.com/o/app/actions/runs/21/job/2", started_at: later },
+      ] });
+    }
+    if (a.includes("actions/runs/20")) return JSON.stringify({ event: "pull_request", created_at: at, workflow_id: 100, path: ".github/workflows/ci.yml" });
+    if (a.includes("actions/runs/21")) return JSON.stringify({ event: "pull_request", created_at: later, workflow_id: 200, path: ".github/workflows/docs.yml" });
+    if (a.startsWith("run view 20")) return panics("other").split("\n").map((l) => `build\tRun ./check.sh\t${l}`).join("\n");
+    throw new Error(`unexpected gh ${a}`);
+  };
+  const read = async (_db: unknown, repo: string, head: string) => await readFailure(fakeGh, repo, head, [], { cap: COMPARE_CAP });
+  assert.deepEqual(await excusedChecks(db, "app", { head: "p3", base: null }, ["build"], null, Date.parse(later) + 1000, read), []);
+});
+
+test("a failure that names nothing waits while the default branch fails the same check (bounded with no red-main PR), updates once it is green, and a PR-only one is ci-fix", async () => {
   const { world, CHECK } = await import("./world-db.ts");
   const { loadFacts } = await import("../src/item/facts.ts");
   const { next } = await import("../src/item/next.ts");
@@ -228,6 +254,9 @@ test("a failure that names nothing waits while the default branch fails the same
   const waits = await plan(5, t2);
   assert.ok(waits.type === "wait" && waits.wait.kind === "ci" && waits.wait.ref === "main:app", `the default branch's failure gets no CI fix: ${waits.why}`);
   assert.match(waitLine(waits.wait), /to pass on the default branch; ends when it is green there/);
+  // No red-main PR carries the delay (the repo has no Fix red main approval): the wait keeps its Delayed bound.
+  const { delayedAfter } = await import("../src/item/contract.ts");
+  assert.notEqual(delayedAfter(waits.wait), null);
   const own = await plan(6, t2);
   assert.ok(own.type === "start-task" && own.task.kind === "ci-fix", `a check red only on the PR is the PR's to fix: ${own.why}`);
 

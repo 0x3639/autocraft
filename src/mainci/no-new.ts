@@ -42,8 +42,31 @@ function checkFailures(c: FailedCheck): CheckFailures {
   return { steps, tests, summary, bad, runId: c.runId, signals: logSignals(c.steps.map((s) => s.tail).join("\n")), ...(c.run !== undefined && { run: c.run }), ...(c.passed && { passed: true as const }) };
 }
 
+/**
+ * A head's failed checks by name. Two workflows can each have a check of one name (an Actions check is named after its job); their
+ * failures are kept together under it, and it counts as passed only when every one of them did. Runs that differ fold to the
+ * strictest: none (a run that tested the branch alone) over the earliest `pull_request` run.
+ */
 export function headFailures(f: CiFailure): HeadFailures {
-  return Object.fromEntries(f.checks.map((c) => [c.name, checkFailures(c)]));
+  const out: HeadFailures = {};
+  for (const c of f.checks) {
+    const next = checkFailures(c), prev = out[c.name];
+    if (!prev || prev.passed) { if (!prev || !next.passed) out[c.name] = next; continue; }
+    if (next.passed) continue;
+    const signals = prev.signals && next.signals
+      ? { infra: prev.signals.infra && next.signals.infra, build: prev.signals.build || next.signals.build, places: [...new Set([...prev.signals.places, ...next.signals.places])] }
+      : prev.signals ?? next.signals;
+    const run = prev.run === undefined || next.run === undefined ? prev.run ?? next.run
+      : prev.run === null || next.run === null ? null
+      : prev.run.createdAt <= next.run.createdAt ? prev.run : next.run;
+    out[c.name] = {
+      steps: [...prev.steps, ...next.steps], tests: [...new Set([...prev.tests, ...next.tests])],
+      summary: prev.summary || next.summary ? [...new Set([...(prev.summary ?? []), ...(next.summary ?? [])])] : null,
+      bad: prev.bad ?? next.bad, runId: prev.runId ?? next.runId,
+      ...(signals && { signals }), ...(run !== undefined && { run }),
+    };
+  }
+  return out;
 }
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);

@@ -126,9 +126,10 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * `reportBy`: while no check has reported at the head, when its report bound ends (`ciReportBoundMs`); the CI report timer
  * (waitsDue) re-plans the item then. `restart`: the head's workflow runs were cancelled and rerun once because none reported.
  * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5). `main` (ref `main:<repo>`): the
- * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` event re-checks it.
+ * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` event re-checks it. `redMainPr`:
+ * the repo's red-main PR is open or opening.
  */
-export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[] } }>;
+export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[]; redMainPr?: true } }>;
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
@@ -181,10 +182,12 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
  * One wait's bound before the row reads Delayed: the kind's, except where design 5.1 sets none by detail: a reviewer's
  * requested changes (github) and a switch or breaker (paused; only a limit's `until` bounds it). An autorepin's upstream
  * (github) has none either: another repository's merges and branches set its pace, and the task itself ends it after 7 days.
- * Nor has a wait for the default branch (ci `main`): its red-main PR and health check carry that delay.
+ * Nor has a wait for the default branch (ci `main`) while the repo's red-main PR is open or opening: that PR and its health
+ * check carry the delay. Without one (the repo has no Fix red main approval) nothing of AutoCraft's ends the wait, so it keeps
+ * the kind's bound.
  */
 export function delayedAfter(wait: Wait): WaitBound {
-  if (wait.kind === "ci" && wait.detail.main) return null;
+  if (wait.kind === "ci" && wait.detail.main?.redMainPr) return null;
   if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream")) return null;
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
@@ -421,9 +424,10 @@ export type CiFacts = {
   /**
    * The failures are the default branch's, which is still red (design 4.3): its red head `sha` fails every one, a check whose log
    * names no test or location by its name. `checks` are the PR's failing checks. The item waits for the default branch (next.ts
-   * mainWait) instead of a CI fix; once it is green, `fromDefault` takes over. Absent otherwise.
+   * mainWait) instead of a CI fix; once it is green, `fromDefault` takes over. `redMainPr`: the repo's red-main PR is open or
+   * opening (src/item/red-main.ts redMainState), which carries the default branch's delay. Absent otherwise.
    */
-  onDefault?: { sha: string; checks: string[] };
+  onDefault?: { sha: string; checks: string[]; redMainPr?: true };
   /** Fresh by src/merge/fresh.ts; `unknown` while it cannot be read. */
   fresh: boolean | "unknown";
   /** Fork runs wait for approval at this head. */

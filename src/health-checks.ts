@@ -20,6 +20,7 @@ import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
 import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
+import { ciMedianMsOf } from "./data/item/ci-duration.ts";
 import type { Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 
@@ -265,12 +266,17 @@ const countsText = (keys: string[]): string => {
 /**
  * The item core (design 2.6, 10.6): the last sweep's corrections (each a missed event, by the wait kind the item had) and broken
  * invariants, the waits past their kind's bound (Delayed) by kind, and the items waiting on an unhealthy layer of AutoCraft by
- * layer. A broken invariant, or no sweep for three of its periods while the core is on, fails; the others warn.
+ * layer. A broken invariant, or no sweep for three of its periods while the core is on, fails; the others warn. Of the CI waits
+ * only those on a default branch with no red-main PR are bounded here (by the repo's CI median): no event of AutoCraft's ends them.
  */
-async function coreCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+async function coreCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   const { on, sweep, waits } = f.core;
   const now = new Date(nowMs).toISOString();
-  const delayedKinds = waits.filter((w) => w.kind !== "infra" && delayed(waitOf(w), now, null)).map((w) => w.kind);
+  const onMain = (w: Wait): boolean => w.kind === "ci" && !!w.detail.main && !w.detail.main.redMainPr;
+  const mainRepos = [...new Set(waits.filter((w) => onMain(waitOf(w))).map((w) => w.repo))];
+  const medians = new Map(await db.together(() => Promise.all(mainRepos.map(async (r) => [r, await ciMedianMsOf(db, r)] as const))));
+  const late = (w: CoreWait): boolean => { const x = waitOf(w); return delayed(x, now, onMain(x) ? medians.get(w.repo) ?? null : null); };
+  const delayedKinds = waits.filter((w) => w.kind !== "infra" && late(w)).map((w) => w.kind);
   const infraLayers = waits.filter((w) => w.kind === "infra").map((w) => w.ref ?? "unknown");
   const corrected = sweep?.corrected ?? [], broken = sweep?.violations ?? [];
   const stale = on && (!sweep || nowMs - Date.parse(sweep.at) > 3 * SWEEP_EVERY_MS);
@@ -283,7 +289,7 @@ async function coreCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   ].filter((x): x is string => x !== null);
   const count = broken.length + corrected.length + delayedKinds.length + infraLayers.length;
   if (!parts.length) return [ok("core", "/items", { count: 0, of: waits.length })];
-  const oldest = waits.find((w) => w.kind === "infra" || delayed(waitOf(w), now, null));
+  const oldest = waits.find((w) => w.kind === "infra" || late(w));
   return [{
     id: "core", state: broken.length || stale ? "fail" : "warn", count, of: waits.length, since: oldest?.since ?? sweep?.at ?? null,
     to: oldest ? itemPath(oldest.repo, oldest.number) : "/items",
