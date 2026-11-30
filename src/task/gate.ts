@@ -18,8 +18,10 @@ import { buildTestOnPod, licencesOnPod, lintOnPod } from "./build-check.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
-import { guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
-import { pushBranch, type Writer } from "../github/write.ts";
+import { guardRepo, guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
+import { pushBranch, pushOwnBranch, type Writer } from "../github/write.ts";
+import { forkOf } from "../github/fork.ts";
+import { pipelineActor } from "../github/pipeline-account.ts";
 import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure } from "../github/push-error.ts";
 import { Client } from "../mirror.ts";
 import { openImplementationPr } from "./kinds/implement.ts";
@@ -74,6 +76,40 @@ export const gateDeps: GateDeps = {
 export type PushDeps = { exec: Exec; root: string; live: Live };
 const realPushDeps = (db: Db): PushDeps => ({ exec, root: fixupDir(), live: liveOf(db, new Client(100)) });
 const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().slice(0, max);
+
+/** AutoCraft's own branch for a PR's conflict resolution, beside the batch branches; each new resolution of the PR replaces it. */
+export const resolutionBranch = (number: number): string => `autocraft/resolved-${number}`;
+
+/** Where a resolution went: AutoCraft's own branch and its repository (owner/name). */
+export type ResolutionPush = { ok: true; head: string; remote: string; branch: string } | { ok: false; detail: string };
+
+/**
+ * The push of a conflict resolution a merge batch takes (a conflict task whose merge the PR's branch cannot take): under the
+ * task's grant (guardTaskPush: the running task at its head, the PR open there), the resolved merge commit goes to AutoCraft's own
+ * branch where the batch branches go (the base repository on the app identity, else the pipeline account's fork), never to the
+ * PR's branch. The PR is approved for merge (next() resolves only then), so the push is a merge-approved repo write. A GitHub
+ * failure that passes is infra on the github layer.
+ */
+export async function pushResolution(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<ResolutionPush> {
+  const { repo, number } = input.task.item;
+  const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  if ("refused" in g) return { ok: false, detail: g.refused };
+  const rg = await guardRepo(db, repo, "merge", "pipeline", undefined, { members: [{ ok: true }] });
+  if ("refused" in rg) return { ok: false, detail: rg.refused };
+  const w: Writer = { db, login: "core" };
+  const branch = resolutionBranch(number);
+  let remote: string;
+  try {
+    remote = await forkOf(w, rg, d.exec, (await pipelineActor(db, repo, d.exec)).login, repo, { task: input.task.id });
+  } catch (e) {
+    throw new InfraError("github", oneLine((e as Error).message), { cause: e });
+  }
+  const git = new Git(d.exec, d.root, repo);
+  await git.init();
+  const r = await pushOwnBranch(w, rg, git, "resolution-push", { repo, number, remote, branch, sha: input.commit }, { task: input.task.id, head: input.base });
+  if (r.code !== 0) throw new InfraError("github", oneLine(`the push of ${branch} failed: ${r.stderr}`));
+  return { ok: true, head: input.commit, remote, branch };
+}
 
 /**
  * The push of a task's commit to its PR's branch (design 3.2 step 6), under the item core's grant (guardTaskPush, which reads the

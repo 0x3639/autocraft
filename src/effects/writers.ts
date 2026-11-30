@@ -174,7 +174,7 @@ async function close(db: Db, d: WriterDeps, e: Of<"close">, row: EffectRow): Pro
 async function deleteBranch(db: Db, d: WriterDeps, e: Of<"delete-branch">, row: EffectRow): Promise<unknown> {
   const g = await grants(db, e);
   const pr = (await loadItems(db, [e.item], "pr")).get(itemId(e.item));
-  const remote = pr?.head_repo && /^[^/]+\/[^/]+$/.test(pr.head_repo) ? pr.head_repo : slugOf(e.item.repo);
+  const remote = e.remote ?? (pr?.head_repo && /^[^/]+\/[^/]+$/.test(pr.head_repo) ? pr.head_repo : slugOf(e.item.repo));
   const r = await ghDeleteOwnBranch({ db, login: ACTOR }, g.repo, d.exec, { repo: e.item.repo, remote, branch: e.branch }, { effect: row.id });
   if (r.code !== 0) throw failed(`${e.item.repo}: the branch ${e.branch} was not deleted`, r);
   return { deleted: r.stdout === "gone" ? "gone already" : e.branch };

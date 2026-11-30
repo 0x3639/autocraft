@@ -113,7 +113,7 @@ export const mergeTitle = (side: MergeSide): string => `Merge ${side.defaultBran
 /**
  * Pushes the clean merge `tree` as a commit with parents head and default head. Through the gate: lease, mechanical and
  * dependencies on an empty diff (the merge adds nothing of ours), judged against both parents, lint, and the push; the push
- * check needs no model.
+ * check needs no model. A push GitHub refuses for good ends with `pushDenied`: next() sends the PR to a batch.
  */
 export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: MergeSide, tree: string, deps: MergeDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
@@ -125,6 +125,10 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   await (deps.recordGate ?? addGateRecord)(db, run.id, { at: now(), turn: 0, result: g });
   if (g.pass) return { end: "outcome", outcome: "pushed", result: { summary: `${title}.` }, pushedHead: g.head };
   if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
+  // The branch refuses the push for good (a fork that allows no edits by maintainers): the PR merges through a batch instead,
+  // which merges the default branch on AutoCraft's side.
+  const denied = g.step === "push" ? g.problems.filter((p) => p.code === "push-denied").map((p) => p.detail).join("; ") : "";
+  if (denied) return { end: "outcome", outcome: "nothing-to-do", result: { summary: `Nothing was pushed: GitHub refused the merge on the pull request's branch (${denied}); the merge batch merges the default branch instead.`, pushDenied: denied } };
   // A moved head or GitHub's refusal of the push ends the try as a session's push does.
   if (g.step === "lease" || g.step === "push") return superseded(g);
   const why = `the gate refused the merge at ${g.step}: ${g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ")}`;

@@ -11,7 +11,7 @@ import {
   SCOPE_SENTENCES,
   type GateInput, type GateProblem, type GateResult, type KindModule, type RunEnd, type SessionInput, type Task, type TaskRun,
 } from "../contract.ts";
-import { changeContext, gate, gateDeps, lease, mechanical, type GateDeps } from "../gate.ts";
+import { changeContext, gate, gateDeps, lease, mechanical, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
@@ -68,7 +68,11 @@ export const conflictKind: KindModule = {
 };
 
 /** What a conflict task needs: the item session's seams, and the harness merge's (gate seams, source, identity). */
-export type ConflictDeps = MergeDeps & { session: SessionDeps };
+export type ConflictDeps = MergeDeps & {
+  session: SessionDeps;
+  /** The push of a resolution to AutoCraft's own branch (`pushResolution`). */
+  resolutionPush?: (db: Db, input: GateInput) => Promise<ResolutionPush>;
+};
 
 /** Conflict markers in the merge's conflicted files that the resolved commit still has (more than the head's own file has). */
 export async function markersLeft(side: MergeSide, commit: string, files: string[]): Promise<GateProblem[]> {
@@ -92,9 +96,11 @@ export async function markersLeft(side: MergeSide, commit: string, files: string
  * seeded at the merge commit, and its change is pushed as the merge commit through the gate, after the marker and own-diff
  * checks.
  *
- * With `trigger.batchResolve` nothing reaches the PR's branch: the resolved merge commit passes the same gate and is kept in
- * AutoCraft's clone (`resolvedRef`), and the task ends with it as `TaskResult.resolution`, which a merge batch takes for the
- * head (src/merge/batch.ts). A merge that is clean then ends so with no commit and no model.
+ * With `trigger.batchResolve` nothing reaches the PR's branch: the resolved merge commit passes the same gate and is pushed to
+ * AutoCraft's own branch beside the batch branches (`pushResolution`) and kept in AutoCraft's clone (`resolvedRef`), and the task
+ * ends with it as `TaskResult.resolution`, which a merge batch takes for the head (src/merge/batch.ts). A merge that is clean
+ * then ends so with no commit and no model. A resolution GitHub refuses on the PR's branch for good (`push-denied`: a fork
+ * that allows no edits by maintainers) goes the same way, so the session's work is not made again.
  */
 export async function runConflict(db: Db, task: Task, run: TaskRun, deps: ConflictDeps): Promise<RunEnd> {
   let side: MergeSide, seed: string, files: string[], before: string;
@@ -136,12 +142,29 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     },
   };
   const gd = deps.gate ?? gateDeps;
-  // A resolution for a batch is kept, not pushed: the gate's last step passes it on.
-  const push: Partial<GateDeps> = forBatch ? { push: async (input) => ({ ok: true, head: input.commit }) } : {};
+  const keep = deps.resolutionPush ?? pushResolution;
+  /** Where the resolution went, once it was pushed to AutoCraft's own branch; `denied`: why the PR's branch refused it. */
+  let kept: { remote: string; branch: string; denied?: string } | null = null;
+  const keepResolution = async (d: Db, input: GateInput): Promise<{ ok: true; head: string } | { ok: false; detail: string }> => {
+    const r = await keep(d, input);
+    if (!r.ok) return r;
+    kept = { remote: r.remote, branch: r.branch };
+    return { ok: true, head: r.head };
+  };
+  // A resolution for a batch goes to AutoCraft's own branch: the gate's last step pushes it there.
+  const push: Partial<GateDeps> = forBatch ? { push: async (input, d) => await keepResolution(d, input) } : {};
   // The gate's own seams when the caller gave them (the task step does), so the steps this kind drops are dropped; a session's
   // gate alone is a test's whole gate.
-  const judge = async (d: Db, input: GateInput, over: Partial<GateDeps>): Promise<GateResult> =>
-    deps.gate || !deps.session.gate ? await gate(d, input, { ...gd, ...push, ...over }) : await deps.session.gate(d, input);
+  const judge = async (d: Db, input: GateInput, over: Partial<GateDeps>): Promise<GateResult> => {
+    const g = deps.gate || !deps.session.gate ? await gate(d, input, { ...gd, ...push, ...over }) : await deps.session.gate(d, input);
+    // The PR's branch refuses the push for good: the gated resolution is the batch's instead.
+    const denied = !forBatch && !g.pass && g.step === "push" ? g.problems.filter((p) => p.code === "push-denied").map((p) => p.detail).join("; ") : "";
+    if (!denied) return g;
+    const r = await keepResolution(d, input);
+    if (!r.ok) return g;
+    kept = { ...kept!, denied };
+    return { pass: true, head: r.head, steps: [{ step: "push", ok: true }] };
+  };
   const gateOf = async (d: Db, input: GateInput): Promise<GateResult> => {
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
@@ -160,12 +183,15 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     return await judge(d, judged, {});
   };
   const end = await runTask(db, task, run, kind, { ...deps.session, workspace, gate: gateOf });
-  if (!forBatch || end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
+  const at = kept as { remote: string; branch: string; denied?: string } | null;
+  if (!at || end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
   try {
     await s.git.must(["update-ref", resolvedRef(task.item.number), end.pushedHead]);
   } catch (e) {
     return harnessError(e);
   }
-  const summary = `${end.result.summary}\n\nThe resolved merge of ${s.defaultBranch} (${short(s.defaultHead)}) is kept on AutoCraft's side: the merge batch merges the head with it, and nothing was pushed to the branch.`;
-  return { end: "outcome", outcome: "nothing-to-do", result: { ...end.result, summary, resolution: { commit: end.pushedHead, base: s.defaultHead } } };
+  const why = at.denied ? `GitHub refused it on the pull request's branch (${at.denied}), so the` : "The";
+  const summary = `${end.result.summary}\n\n${why} resolved merge of ${s.defaultBranch} (${short(s.defaultHead)}) is on AutoCraft's branch ${at.branch}: the merge batch merges the head with it, and nothing was pushed to the pull request's branch.`;
+  const resolution = { commit: end.pushedHead, base: s.defaultHead, remote: at.remote, branch: at.branch };
+  return { end: "outcome", outcome: "nothing-to-do", result: { ...end.result, summary, resolution, ...(at.denied ? { pushDenied: at.denied } : {}) } };
 }

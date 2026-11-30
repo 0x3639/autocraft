@@ -846,6 +846,12 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       // A follow-up issue closing as fixed, or a revert merging, may end a pause of the repo's merges.
       await d.liftMergeBreakers(db, [item.repo]);
     }
+    // The branches that held the PR's conflict resolutions for a batch are AutoCraft's own: they go once the PR ended.
+    if ((entering("merged") || entering("closed")) && facts.kind === "pr") {
+      for (const b of await taskData.resolutionBranches(db, item)) {
+        effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
+      }
+    }
     if (entering("merged")) {
       effects.push(...(await d.followUpEffects(db, item, at)));
       const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);

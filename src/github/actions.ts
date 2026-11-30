@@ -20,6 +20,7 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "review-edit": "Edited review",
   "fixup-push": "Pushed",
   "conflict-push": "Pushed",
+  "resolution-push": "Pushed",
   "conflict-comment": "Commented",
   "conflict-comment-edit": "Edited comment",
   "pr-status-comment": "Commented",

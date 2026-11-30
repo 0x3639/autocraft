@@ -96,7 +96,7 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
 
     // GitHub denies the push: only a person can clear it. A lint failure of the merged tree is a work failure.
     const denied = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, push: async () => ({ ok: false, detail: "no permission", denied: true }) }, source: async () => r.side(r.clean) });
-    assert.ok(denied.end === "outcome" && denied.outcome === "failed" && denied.cannot?.rule === "cannot-push" && !denied.own);
+    assert.ok(denied.end === "outcome" && denied.outcome === "nothing-to-do" && denied.result.pushDenied, "a push the branch refuses for good leaves the merge to a batch");
     const lint = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => [{ step: "lint", code: "clippy", detail: "unused import" }] }, source: async () => r.side(r.clean) });
     assert.ok(lint.end === "outcome" && lint.outcome === "failed" && !lint.own && !lint.cannot);
   } finally {
@@ -268,7 +268,7 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
   }
 });
 
-test("a conflict resolved for a batch passes the same gate and is kept on AutoCraft's side; nothing reaches the PR's branch", async () => {
+test("a conflict resolved for a batch passes the same gate and goes to AutoCraft's own branch, as does one the PR's branch refuses; nothing reaches the PR's branch", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
   const db = await t.open({ app: true });
@@ -294,10 +294,14 @@ test("a conflict resolved for a batch passes the same gate and is kept on AutoCr
       },
     };
     const checked: GateInput[] = [], pushed: GateInput[] = [];
+    const kept: GateInput[] = [];
+    const resolutionPush = async (_db: unknown, i: GateInput) => { kept.push(i); return { ok: true as const, head: i.commit, remote: "acme/demo", branch: "autocraft/resolved-7" }; };
     const forBatch = (head: string): Task => ({ ...task("conflict", head), trigger: { batchResolve: true } });
-    const end = await runConflict(db, forBatch(r.conflicting), run, { session, gate: gateSeams(checked, pushed, r.git), identity: async () => who, source: async () => r.side(r.conflicting) });
+    const end = await runConflict(db, forBatch(r.conflicting), run, { session, gate: gateSeams(checked, pushed, r.git), resolutionPush, identity: async () => who, source: async () => r.side(r.conflicting) });
 
     assert.equal(pushed.length, 0, "nothing is pushed to the PR's branch");
+    assert.equal(kept.length, 1, "the resolution is pushed to AutoCraft's own branch");
+    assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do" && end.result.resolution?.remote === "acme/demo" && end.result.resolution.branch === "autocraft/resolved-7");
     assert.equal(checked.length, 1, "the resolution passed the push check");
     assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do" && end.result.resolution);
     const sha = end.result.resolution.commit!;
@@ -307,8 +311,15 @@ test("a conflict resolved for a batch passes the same gate and is kept on AutoCr
     assert.equal(await r.git.must(["cat-file", "blob", `${sha}:a.txt`]), "uno\ntwo\nthree\n");
     assert.equal(endsWithoutProgress({ kind: "conflict", scope: null, pushes: true }, "nothing-to-do", end.result), false, "it is no failed try");
 
-    const clean = await runConflict(db, forBatch(r.clean), run, { session, gate: gateSeams(checked, pushed, r.git), identity: async () => who, source: async () => r.side(r.clean) });
+    const clean = await runConflict(db, forBatch(r.clean), run, { session, gate: gateSeams(checked, pushed, r.git), resolutionPush, identity: async () => who, source: async () => r.side(r.clean) });
     assert.ok(clean.end === "outcome" && clean.outcome === "nothing-to-do" && clean.result.resolution?.commit === null, "a clean merge leaves the head as it is to the batch");
+
+    // A plain conflict task whose push GitHub refuses for good (a fork with edits by maintainers off) keeps its gated resolution
+    // for the batch instead of asking.
+    const deny: GateDeps = { ...gateSeams(checked, pushed, r.git), push: async () => ({ ok: false, denied: true, detail: "the fork does not allow edits by maintainers" }) };
+    const refused = await runConflict(db, task("conflict", r.conflicting), run, { session, gate: deny, resolutionPush, identity: async () => who, source: async () => r.side(r.conflicting) });
+    assert.ok(refused.end === "outcome" && refused.outcome === "nothing-to-do" && refused.result.pushDenied && refused.result.resolution?.commit);
+    assert.equal(kept.length, 2);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

@@ -164,12 +164,13 @@ export function nextPr(f: PrFacts): Next {
   if (planned.length) return start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
-  // 13. A failed clean merge at this head means git cannot merge cleanly. A fork's branch whose merge brings in workflow
-  // changes cannot take it from AutoCraft at all: the conflict is resolved on AutoCraft's side, and a merge batch merges the
-  // head with the resolved tree (`forkResolved`); only when that fails is the author asked.
+  // 13. A failed clean merge at this head means git cannot merge cleanly. A branch that cannot take the merge from AutoCraft at
+  // all (a fork whose merge brings in workflow changes, or one GitHub refused the push on for good) has the conflict resolved on
+  // AutoCraft's side, and a merge batch merges the head with the resolved tree (`forkResolved`); only when that fails is the
+  // author asked.
   const resolved = forkResolved(f);
   if (f.merge.mergeable === "conflicting" && !resolved) {
-    if (f.tries.update?.forkWorkflows || f.tries.conflict?.forkWorkflows || f.tries.conflict?.resolution) return forkConflict(f);
+    if (cannotTake(f.tries.update) || cannotTake(f.tries.conflict) || f.tries.conflict?.resolution) return forkConflict(f);
     if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
@@ -179,7 +180,7 @@ export function nextPr(f: PrFacts): Next {
   // on the current one instead (19). Its own red CI starts no CI fix; a failure in the batch does (18a). A PR whose conflict was
   // resolved on AutoCraft's side has no CI of its own that says anything (GitHub runs none on a conflicting PR): only the
   // batch's does.
-  const forkStale = resolved || f.tries.update?.forkWorkflows === true || f.tries["ci-fix"]?.forkWorkflows === true;
+  const forkStale = resolved || cannotTake(f.tries.update) || f.tries["ci-fix"]?.forkWorkflows === true;
   const own = resolved ? null : ownCi(f, forkStale);
   if (own) return own;
   // 18a. The PR's own CI passes, but it failed alone in a batch on the default branch at this head: the batch's failures are
@@ -225,7 +226,7 @@ export function nextPr(f: PrFacts): Next {
   if (ci.fresh === false || batch || staleNow || forkStale) {
     const why = batch ? `In batch ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next batch merges the head with it"
       : staleNow ? `The merge was refused (${refused!.reason}): the next batch`
-      : forkStale ? "The fork's branch cannot take the default branch (it brings in workflow changes): the next batch" : "CI is green and stale: the next batch";
+      : forkStale ? "The branch cannot take the default branch's merge from AutoCraft: the next batch" : "CI is green and stale: the next batch";
     return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
   }
   // 20. A refusal with a time (GitHub or the network failed, or the reason says nothing yet) is tried again then; any other
@@ -565,6 +566,9 @@ function authorRoute(f: PrFacts): Next | null {
   return wait({ kind: "author", ref, since: at, detail: { what: "push", asked: words } }, [effect], "The review found the PR incomplete: its author was asked");
 }
 
+/** A task of the key found the PR's branch unable to take the default branch's merge from AutoCraft. */
+const cannotTake = (t: Tries | undefined): boolean => t?.forkWorkflows === true || t?.pushDenied === true;
+
 /**
  * The conflict resolution a merge batch takes for this head, or false: the newest conflict task at the head that left the merge
  * of the default branch to a batch (resolved on AutoCraft's side, or clean then), unless a batch found it no longer merging with
@@ -578,8 +582,9 @@ function forkResolved(f: PrFacts): boolean {
 }
 
 /**
- * Check 13 for a fork's branch that conflicts with the default branch and cannot take its merge from AutoCraft (the merge brings
- * in CI workflow changes, which GitHub lets no app push to a fork): a conflict task resolves it on AutoCraft's side, and a merge
+ * Check 13 for a branch that conflicts with the default branch and cannot take its merge from AutoCraft (a fork whose merge
+ * brings in CI workflow changes, which GitHub lets no app push there, or a branch GitHub refused the push on for good): a
+ * conflict task resolves it on AutoCraft's side, and a merge
  * batch merges the head with the resolved tree (19), which lands the PR's own commits unchanged. Two failed tries at the head
  * ask the author (`forkConflictRoute`).
  */
@@ -587,7 +592,7 @@ function forkConflict(f: PrFacts): Next {
   if (workTries(f.tries.conflict) >= WORK_TRIES_MAX) return forkConflictRoute(f);
   const stale = f.tries.conflict?.resolution && f.merge.refused?.conflict;
   const why = stale ? `The conflict's resolution no longer merges with the default branch at ${short(f.merge.refused!.conflict!)}: it is resolved again`
-    : "The fork's branch conflicts with the default branch and cannot take its workflow changes: the conflict is resolved for a merge batch";
+    : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge batch";
   return start(f, "conflict", null, { batchResolve: true }, why);
 }
 
@@ -599,7 +604,10 @@ function forkConflict(f: PrFacts): Next {
  */
 function forkConflictRoute(f: PrFacts): Next {
   const branch = f.github.defaultBranch;
-  const text = `This pull request comes from a fork, and its branch conflicts with ${branch}, which has changed CI workflow files (.github/workflows) since. GitHub lets no app push workflow changes to a fork, and AutoCraft could not resolve the conflict on its own side.`;
+  const workflows = f.tries.update?.forkWorkflows || f.tries.conflict?.forkWorkflows;
+  const why = workflows ? `, which has changed CI workflow files (.github/workflows) since. GitHub lets no app push workflow changes to a fork`
+    : `. GitHub refuses AutoCraft's pushes to this branch`;
+  const text = `This pull request comes from a fork, and its branch conflicts with ${branch}${why}, and AutoCraft could not resolve the conflict on its own side.`;
   const author = f.github.author;
   if (author && !isBotLogin(author)) {
     const ref = refs.login(author);

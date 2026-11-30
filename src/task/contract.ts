@@ -149,11 +149,17 @@ export type TaskResult = {
    */
   forkWorkflows?: string[];
   /**
-   * `conflict` with `batchResolve` (nothing-to-do): the merge of the default branch at `base` that a merge batch takes for the
-   * PR's head. `commit`: the resolved merge commit (parents head and `base`), kept in AutoCraft's clone; null when the default
-   * branch merged cleanly, so the batch merges the head as it is.
+   * `conflict` (nothing-to-do): the merge of the default branch at `base` that a merge batch takes for the PR's head. `commit`:
+   * the resolved merge commit (parents head and `base`), pushed to AutoCraft's own branch `branch` of `remote` (owner/name; the
+   * base repository on the app identity) and kept in AutoCraft's clone; null when the default branch merged cleanly, so the
+   * batch merges the head as it is.
    */
-  resolution?: { commit: string | null; base: string };
+  resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
+  /**
+   * `update`, `conflict` (nothing-to-do): GitHub refused the push of the merge to the PR's branch for good (a fork that allows
+   * no edits by maintainers, a protected branch); why. The PR merges through a batch, which takes a conflict's resolution.
+   */
+  pushDenied?: string;
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
   /** Outcome `failed` on a decision that could not be read: the question as the model reported it, so the history shows what it asked. */

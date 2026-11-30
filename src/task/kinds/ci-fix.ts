@@ -12,7 +12,7 @@ import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type Tas
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
 import { resolutionAt } from "../../data/task/index.ts";
-import { slugOf } from "../../owners.ts";
+import { slugOf, splitSlug } from "../../owners.ts";
 import { logsFirst, runTask, type SessionDeps } from "../session.ts";
 import { gate, gateDeps } from "../gate.ts";
 import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "../workspace.ts";
@@ -93,8 +93,10 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   let tree = m.state === "clean" ? m.tree : null;
   // A head whose conflict AutoCraft resolved on its own side was tested in the batch merged with that resolution.
   if (m.state === "conflict") {
-    const resolved = (await resolutionAt(db, task.item, head))?.commit;
-    if (resolved && (await s.git.git(["cat-file", "-e", `${resolved}^{commit}`])).code === 0) {
+    const r0 = await resolutionAt(db, task.item, head);
+    const resolved = r0?.commit;
+    const remote = r0?.remote ? splitSlug(r0.remote) : null;
+    if (resolved && ((await s.git.git(["cat-file", "-e", `${resolved}^{commit}`])).code === 0 || (remote?.owner && await s.git.fetchCommit(remote.owner, remote.name, resolved)))) {
       const r = await s.git.mergeTreeOf(resolved, at);
       if (r.clean) tree = r.tree;
     }

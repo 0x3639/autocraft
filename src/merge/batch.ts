@@ -54,7 +54,7 @@ import type { BatchCand, MemberInfo, MergeSource } from "./source.ts";
 import { envVar } from "../env.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { leaseItem } from "../runner/leases.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ownerOf, slugOf, splitSlug } from "../owners.ts";
 import { addAudit } from "../data/control/index.ts";
 import { loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTrains, MAX_TRAIN_DEPTH, openBatch, recordLanded as saveLanded, saveTrainDepth, saveTrainNote, updateBatches } from "../data/merge/index.ts";
 import type { BatchRow } from "../data/merge/types.ts";
@@ -464,8 +464,10 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       const resolved = tree ? null : await source.resolution?.(c.number, c.head) ?? null;
       if (resolved) {
         const via = resolved.commit ?? sha;
-        // A commit the cache lost (AutoCraft's clone was replaced) is made again.
-        const kept = resolved.commit === null || await git.hasCommit(resolved.commit);
+        // A commit the cache lost (AutoCraft's clone is new after a deploy) is fetched from AutoCraft's branch that holds it; one gone
+        // from there (a newer resolution replaced it) is made again.
+        const remote = resolved.remote ? splitSlug(resolved.remote) : null;
+        const kept = resolved.commit === null || await git.hasCommit(resolved.commit) || (!!remote?.owner && await git.fetchCommit(remote.owner, remote.name, resolved.commit));
         tree = kept ? await git.mergeTree(cur, via) : null;
         if (!tree) {
           // Only a conflict with the default branch itself needs a new resolution; one with the members before it waits for the next car.

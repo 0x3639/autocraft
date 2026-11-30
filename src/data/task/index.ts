@@ -131,7 +131,7 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
   // conflict task that left the merge to a batch: it resolved the conflict on AutoCraft's side, or found it cannot reach the
   // branch, and next() starts that resolution (next() 13).
   if (outcome === "nothing-to-do") {
-    if (task.kind === "conflict" && (result?.resolution || result?.forkWorkflows?.length)) return false;
+    if (task.kind === "conflict" && (result?.resolution || result?.forkWorkflows?.length || result?.pushDenied)) return false;
     return !result?.fixedParts?.length && !(task.kind === "ci-fix" && result?.forkWorkflows?.length);
   }
   if (outcome !== "replied") return false;
@@ -192,6 +192,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], result);
     if (stalled) { e.work += 1; stalledTasks.add(Number(t.id)); }
     if (t.state === "done" && result?.forkWorkflows?.length) e.forkWorkflows = true;
+    if (t.state === "done" && result?.pushDenied) e.pushDenied = true;
     if (t.state === "done" && result?.resolution) e.resolution = { commit: result.resolution.commit, at: (t.ended_at as string | null) ?? (t.created_at as string) };
     if (t.state === "done") e.nothingToDo = stalled && t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
@@ -233,17 +234,31 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
 
 /**
  * The newest conflict resolution AutoCraft made on its own side for a PR at `head` (`TaskResult.resolution`), for the merge
- * batch to take: the resolved merge commit, or null when the default branch merged cleanly then. Null when there is none.
+ * batch to take: the resolved merge commit and the repository its branch is in, or a null commit when the default branch merged
+ * cleanly then. Null when there is none.
  */
-export async function resolutionAt(db: Db, item: ItemKey, head: string): Promise<{ commit: string | null } | null> {
+export async function resolutionAt(db: Db, item: ItemKey, head: string): Promise<{ commit: string | null; remote?: string } | null> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("tasks").select(["result"]).where("repo", "=", item.repo).where("number", "=", item.number)
     .where("kind", "=", "conflict").where("state", "=", "done").where("outcome", "=", "nothing-to-do").where("head_at_start", "=", head).orderBy("id", "desc"));
   for (const r of rows) {
     const res = parse<TaskResult | null>(r.result as string | null, null)?.resolution;
-    if (res) return { commit: res.commit };
+    if (res) return { commit: res.commit, ...(res.remote ? { remote: res.remote } : {}) };
   }
   return null;
+}
+
+/** The branches AutoCraft pushed an item's conflict resolutions to, each with its repository (owner/name), once each. */
+export async function resolutionBranches(db: Db, item: ItemKey): Promise<{ remote: string; branch: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(["result"]).where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("kind", "=", "conflict").where("state", "=", "done").where("outcome", "=", "nothing-to-do"));
+  const out = new Map<string, { remote: string; branch: string }>();
+  for (const r of rows) {
+    const res = parse<TaskResult | null>(r.result as string | null, null)?.resolution;
+    if (res?.remote && res.branch) out.set(`${res.remote}:${res.branch}`, { remote: res.remote, branch: res.branch });
+  }
+  return [...out.values()];
 }
 
 // ---- task_runs

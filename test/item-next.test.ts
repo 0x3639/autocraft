@@ -159,6 +159,12 @@ describe("next() on a pull request", () => {
     const conflicting = { ...pr().merge, mergeable: "conflicting" as const };
     const resolve = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: skipped } }));
     assert.ok(resolve.type === "start-task" && resolve.task.kind === "conflict" && resolve.task.trigger.batchResolve === true);
+    // The same for a branch GitHub refused AutoCraft's push on for good (a fork with edits by maintainers off).
+    const denied = { head: "aaa1111", since: null, work: 1, infra: 0, nothingToDo: true, pushDenied: true };
+    const viaDenied = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: denied } }));
+    assert.ok(viaDenied.type === "start-task" && viaDenied.task.kind === "conflict" && viaDenied.task.trigger.batchResolve === true);
+    const cleanDenied = decide(pr({ row: approved(), review: covered, github: fork, ci: { ...pr().ci, fresh: true }, tries: { update: denied } }));
+    assert.ok(cleanDenied.type === "merge" && cleanDenied.mode === "batch", "a clean merge the branch refused goes to a batch");
     // Resolved: the batch merges the head with it, whatever the PR's own CI says (GitHub runs none on a conflicting PR).
     const resolution = { head: "aaa1111", since: null, work: 0, infra: 0, resolution: { commit: "eee5555", at: "2026-11-29T09:30:00.000Z" } };
     const none = { ...pr().ci, state: "unreported" as const, total: 0 };

@@ -83,7 +83,8 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
         const end = await runTask(db, task, run, base, { ...deps.session, gate: (d, input) => gate(d, input, keep) });
         if (end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
         world.state.resolutions.set(end.pushedHead, { item: itemId(task.item), against: new Set(repo.landed.keys()) });
-        return { end: "outcome", outcome: "nothing-to-do", result: { ...end.result, resolution: { commit: end.pushedHead, base: repo.mainHead } } };
+        const resolution = { commit: end.pushedHead, base: repo.mainHead, remote: `sim/${task.item.repo}`, branch: `autocraft/resolved-${task.item.number}` };
+        return { end: "outcome", outcome: "nothing-to-do", result: { ...end.result, resolution } };
       },
     };
   }

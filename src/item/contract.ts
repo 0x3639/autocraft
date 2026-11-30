@@ -363,11 +363,12 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
  * fork that cannot take the default branch, which brings in CI workflow changes (`TaskResult.forkWorkflows`). `own`: how many of
  * the `work` tries failed for AutoCraft's own fault (`FailedEnd.own`) under the code running now; such tries from before the
  * last release by new code are not in `work`. `resolution`: the newest counted conflict task that left the merge of the default
- * branch to a batch (`TaskResult.resolution`), and when it ended.
+ * branch to a batch (`TaskResult.resolution`), and when it ended. `pushDenied`: GitHub refused a counted
+ * task's push of the merge to the PR's branch for good (`TaskResult.pushDenied`).
  */
 export type Tries = {
   head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastEndedAt?: string; nothingToDo?: boolean;
-  lastTaskId?: number; forkWorkflows?: boolean; resolution?: { commit: string | null; branch?: string; at: string };
+  lastTaskId?: number; forkWorkflows?: boolean; pushDenied?: boolean; resolution?: { commit: string | null; at: string };
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
 export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
