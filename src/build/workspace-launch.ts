@@ -42,7 +42,8 @@ import { COPY_MARK_FILE, type WarmTarget } from "./warm-mount.ts";
 import { warmBytes } from "./warm-queue.ts";
 import type { WarmStatus } from "./warm-status.ts";
 import { chooseWarm, LAYOUT_CI, sha256, warmOf, WARM_CHANGED_DIRS, WARM_CHANGED_FILES, WARM_MTIMES_SH, workspaceStorageBytes, type WorkspacePrepared, type WorkspaceWarm } from "./workspace-layout.ts";
-import { fetchPodKept, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
+import { fetchPodKept, MEMBER_OPT_MARK, MEMBER_OPT_SH, memberOptConfig, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
+import { SRC_ROOT } from "./workspace-tool-specs.ts";
 import { resolveGate, resolveI18nRev } from "../worker/gate.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
@@ -780,6 +781,7 @@ async function seed(c: Ctx, id: number): Promise<void> {
     const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline) : {};
     const applied = w.base_commit ? await applyCheckpoint(c, id) : false;
     const restored = !w.base_commit ? null : applied && w.checkpoint_at ? `checkpoint ${w.checkpoint_at}` : "empty";
+    await memberOptLevel(c, id);
     const at = new Date(c.now()).toISOString();
     if (await moveWorkspace(db, id, ["seeding"], "ready", { base_commit: commit, volume_fresh: 0, resume_tries: 0, ...(restored && { restored, restored_at: at }), ...ci }, c.now())) {
       c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}` : "ready"} (base ${commit.slice(0, 8)})`);
@@ -787,6 +789,24 @@ async function seed(c: Ctx, id: number): Promise<void> {
     }
   } catch (e) {
     await giveUp(c, w, `Seeding failed: ${errText(e)}`);
+  }
+}
+
+/**
+ * Has the session's own builds compile the repository's crates at opt-level 0 (memberOptConfig): reads the workspace
+ * members with `cargo metadata` in the pod and writes the config into its CARGO_HOME, which a kept volume keeps. A tree
+ * without a cargo workspace, or a CARGO_HOME config it did not write, is left as it is; nothing here fails the seed.
+ */
+async function memberOptLevel(c: Ctx, id: number): Promise<void> {
+  const { db } = c.d;
+  try {
+    const meta = await execInWorkspace(db, c.api, id, ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path", `${SRC_ROOT}/Cargo.toml`], { maxOut: 16 * 1024 ** 2, timeoutMs: 60_000 });
+    const config = meta.exitCode === 0 && !meta.truncated ? memberOptConfig(meta.stdout.toString("utf8")) : null;
+    if (!config) return;
+    const r = await execInWorkspace(db, c.api, id, ["sh", "-c", MEMBER_OPT_SH, "member-opt", MEMBER_OPT_MARK], { stdin: Buffer.from(config), maxOut: 4096, timeoutMs: 30_000 });
+    if (r.exitCode !== 0) c.d.log(`workspace launcher: workspace ${id}: its own crates keep the dev profile's opt-level (${r.exitCode === 3 ? "CARGO_HOME has a config of its own" : `the config was not written: exit ${r.exitCode}`})`);
+  } catch (e) {
+    c.d.log(`workspace launcher: workspace ${id}: its own crates keep the dev profile's opt-level: ${errText(e)}`);
   }
 }
 
