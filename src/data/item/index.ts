@@ -560,18 +560,6 @@ export async function finishEffect(db: Db, id: number, o: { state: "done" | "fai
   });
 }
 
-/** The effects of the items done at `since` or later. */
-export async function effectsDoneSince(db: Db, items: readonly ItemKey[], since: string): Promise<EffectRow[]> {
-  if (!items.length) return [];
-  const q = queryDb(db);
-  const out: EffectRow[] = [];
-  for (const chunk of kx.chunks([...items]))
-    for (const r of await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where(kx.refIn(db, "effects", chunk.map((i): [string, number] => [i.repo, i.number])))
-      .where("state", "=", "done").where("done_at", ">=", since)))
-      out.push(effectRowOf(r as EffectDbRow));
-  return out;
-}
-
 export async function effectsOf(db: Db, item: ItemKey): Promise<EffectRow[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));

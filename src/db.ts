@@ -539,6 +539,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["premerge_reviews", "doubts", "TEXT"],
   // When a history row's unsure no longer sticks to its head: set once for the unsure reviews of the old rules that were reviewed again.
   ["opus_review_history", "lifted_at", "TEXT"],
+  // When AutoCraft last had the failed runs of the stored head rerun (src/effects/outbox.ts): the first read after it ends the rerun in flight.
+  ["pr_checks", "rerun_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [
