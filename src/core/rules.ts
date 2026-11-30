@@ -87,6 +87,11 @@ export const DEFAULT_OPTIONAL_CHECKS: readonly string[] = ["sonarcloud / SonarCl
 export const WORKFLOWS_REFUSAL = /refusing to allow an? (GitHub App|OAuth App|Personal Access Token|integration)[^\n]*workflow/i;
 /** The reason recorded when GitHub refuses a push for changing CI workflow files (src/github/push-error.ts). */
 export const WORKFLOWS_REASON = "GitHub refused the push: it changes CI workflow files (.github/workflows), and AutoCraft's GitHub identity has no permission to write workflows. Grant the GitHub App the Workflows permission (read and write), or merge the base branch into the pull request on GitHub";
+/**
+ * The reason recorded when GitHub refuses a push to a branch on the author's fork for changing CI workflow files: no permission
+ * of AutoCraft's makes GitHub take it, so only the author or a person can.
+ */
+export const FORK_WORKFLOWS_REASON = "GitHub refused the push to the author's fork: it changes CI workflow files (.github/workflows), which GitHub lets no app push to a fork. The author updates the branch from the default branch, or a person pushes the change";
 /** Base branch names a conflict merge accepts. */
 export const BASE_NAME = /^[A-Za-z0-9._/-]+$/;
 

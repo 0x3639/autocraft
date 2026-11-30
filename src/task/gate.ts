@@ -20,7 +20,7 @@ import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
 import { guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
 import { pushBranch, type Writer } from "../github/write.ts";
-import { PUSH_DENIED, pushFailure } from "../github/push-error.ts";
+import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure } from "../github/push-error.ts";
 import { Client } from "../mirror.ts";
 import { openImplementationPr } from "./kinds/implement.ts";
 
@@ -100,7 +100,10 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   const f = pushFailure(r.stderr, PUSH_DENIED);
   if (f.kind === "retry" && f.infra) throw new InfraError("github", oneLine(f.reason));
   if (f.kind === "denied" || f.kind === "workflows") {
-    const noEdits = row.head_repo.toLowerCase() !== slugOf(repo).toLowerCase() && !row.maintainer_can_modify;
+    const fork = row.head_repo.toLowerCase() !== slugOf(repo).toLowerCase();
+    // No permission of the app's lets it push workflow changes to a fork.
+    if (f.kind === "workflows") return { ok: false, denied: true, detail: oneLine(fork ? FORK_WORKFLOWS_REASON : f.reason) };
+    const noEdits = fork && !row.maintainer_can_modify;
     return { ok: false, denied: true, detail: oneLine(`${f.reason}${noEdits ? ": the branch is on the author's fork, which does not allow edits by maintainers" : ""}`) };
   }
   return { ok: false, detail: oneLine(f.reason) };

@@ -143,6 +143,26 @@ describe("next() on a pull request", () => {
     assert.ok(merged.type === "done" && merged.state === "merged");
   });
 
+  test("a fork's branch that cannot take the default branch's workflow changes merges through a batch, or asks its author when it conflicts", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const fork = { ...pr().github, fork: true };
+    const skipped = { head: "aaa1111", since: null, work: 1, infra: 0, nothingToDo: true, forkWorkflows: true };
+    // CI red with failures the default branch brought in and fixed since: the update pushed nothing, so a batch tests the PR on it.
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1" }], failingChecks: ["test"], noNewFailures: false, fromDefault: "ccc3333" };
+    const updated = decide(pr({ row: approved(), review: covered, github: fork, ci: red }));
+    assert.ok(updated.type === "start-task" && updated.task.kind === "update");
+    const batched = decide(pr({ row: approved(), review: covered, github: fork, ci: red, tries: { update: skipped } }));
+    assert.ok(batched.type === "merge" && batched.mode === "batch", "no second update and no CI fix of the default branch's failures");
+
+    // Conflicting: no conflict session; the author is asked once per head and the item waits for their push.
+    const conflicting = { ...pr().merge, mergeable: "conflicting" as const };
+    const asked = decide(pr({ row: approved(), review: covered, github: fork, merge: conflicting, tries: { update: skipped } }));
+    assert.ok(asked.type === "wait" && asked.wait.kind === "author");
+    assert.ok(asked.effects.some((e) => e.kind === "ask-author" && /fork/.test(e.body)));
+    const replied = decide(pr({ row: approved({ wait: asked.wait }), review: covered, github: { ...fork, authorActiveAt: "2026-11-29T10:05:00.000Z" }, merge: conflicting, tries: { update: skipped }, now: "2026-11-29T10:10:00.000Z" }));
+    assert.ok(replied.type === "ask" && replied.ask.kind === "cannot", "an author who replied without pushing leaves it to the maintainers");
+  });
+
   test("author commits, conflicts, fork runs, person-only rules and repeated failures", () => {
     const covered = { ...pr().review, finalCovered: true };
     const delta = decide(pr({ row: approved(), review: { ...covered, headAccepted: false } }));

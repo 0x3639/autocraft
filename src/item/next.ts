@@ -164,8 +164,10 @@ export function nextPr(f: PrFacts): Next {
   if (planned.length) return start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
-  // 13. A failed clean merge at this head means git cannot merge cleanly.
+  // 13. A failed clean merge at this head means git cannot merge cleanly. A fork's branch whose merge brings in workflow
+  // changes cannot take it from AutoCraft at all: its author updates the branch.
   if (f.merge.mergeable === "conflicting") {
+    if (f.tries.update?.forkWorkflows || f.tries.conflict?.forkWorkflows) return forkConflictRoute(f);
     if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
@@ -187,10 +189,14 @@ export function nextPr(f: PrFacts): Next {
   // GitHub marks CI red when one job fails, while others still run: it serves no log of a run in progress and refuses to rerun it,
   // so the comparison, a rerun and a CI fix wait until every check at the head ended (the checks' results end the wait).
   if (ci.state === "red" && ci.running > 0) return wait(ciWait(f, ci.rerunsAtHead || undefined), [], `CI at ${short(head)} failed in ${ci.failingChecks.join(", ") || "a check"}; ${ci.running} of ${ci.total} checks still run`);
+  // The update of a fork's branch whose merge brings in workflow changes pushed nothing: a merge batch tests the PR on the
+  // default branch instead (19), and with it the default branch's fix of the failures that came in with it.
+  const forkStale = f.tries.update?.forkWorkflows === true;
   if (ci.state === "red") {
     // 16. A red-main PR's targets count as red: it exists to fix them.
     const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
-    if (!(ci.noNewFailures === true && !targetsFail)) {
+    const mainFixes = forkStale && !!ci.fromDefault && !ci.onDefault && !targetsFail;
+    if (!(ci.noNewFailures === true && !targetsFail) && !mainFixes) {
       // 17
       // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one.
       if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {
@@ -260,9 +266,10 @@ export function nextPr(f: PrFacts): Next {
   const batch = f.merge.batch;
   const refused = f.merge.refused;
   const staleNow = !!refused?.stale;
-  if (ci.fresh === "unknown" && !batch && !staleNow) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
-  if (ci.fresh === false || batch || staleNow) {
-    const why = batch ? `In batch ${batch.id}` : staleNow ? `The merge was refused (${refused!.reason}): the next batch` : "CI is green and stale: the next batch";
+  if (ci.fresh === "unknown" && !batch && !staleNow && !forkStale) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
+  if (ci.fresh === false || batch || staleNow || forkStale) {
+    const why = batch ? `In batch ${batch.id}` : staleNow ? `The merge was refused (${refused!.reason}): the next batch`
+      : forkStale ? "The fork's branch cannot take the default branch (it brings in workflow changes): the next batch" : "CI is green and stale: the next batch";
     return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
   }
   // 20. A refusal with a time (GitHub or the network failed, or the reason says nothing yet) is tried again then; any other
@@ -538,6 +545,34 @@ function authorRoute(f: PrFacts): Next | null {
     body: `${words}\n\nAutoCraft reviews the pull request again after your next push.`,
   };
   return wait({ kind: "author", ref, since: at, detail: { what: "push", asked: words } }, [effect], "The review found the PR incomplete: its author was asked");
+}
+
+/**
+ * A fork's branch that conflicts with the default branch, whose merge brings in CI workflow changes (an update or conflict task
+ * found it at this head): GitHub lets no app push those to a fork, so AutoCraft asks the author to update the branch and waits
+ * for their push, at which the work goes on. A bot author, or an author who replied without pushing, makes it a question for
+ * the maintainers, who can resolve the conflict on GitHub.
+ */
+function forkConflictRoute(f: PrFacts): Next {
+  const branch = f.github.defaultBranch;
+  const text = `This pull request comes from a fork, and its branch conflicts with ${branch}, which has changed CI workflow files (.github/workflows) since. GitHub lets no app push workflow changes to a fork, so AutoCraft cannot merge ${branch} into this branch.`;
+  const author = f.github.author;
+  if (author && !isBotLogin(author)) {
+    const ref = refs.login(author);
+    const at = since(f, "author", ref);
+    if (!(f.github.authorActiveAt && f.github.authorActiveAt > at)) {
+      const asked = `Please merge ${branch} into your branch (or rebase it on ${branch}), resolve the conflicts and push.`;
+      const effect: Effect = {
+        item: f.item, as: null, key: `ask-author:${itemId(f.item)}:fork-conflict:${f.github.head}`, kind: "ask-author", author,
+        body: `${text}\n\n${asked} AutoCraft goes on after your next push.`,
+      };
+      return wait({ kind: "author", ref, since: at, detail: { what: "push", asked } }, [effect], "The fork's branch conflicts and cannot take workflow changes: its author was asked to update it");
+    }
+  }
+  return {
+    type: "ask", ask: cannotAsk(f, "cannot-push", `${text} The author can update the branch, or a maintainer resolves the conflict on GitHub; AutoCraft goes on at the new head.`, [], "fork-workflows"),
+    why: "The fork's branch conflicts and cannot take workflow changes",
+  };
 }
 
 function recommendationAsk(f: PrFacts): Ask {

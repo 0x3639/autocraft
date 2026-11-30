@@ -175,8 +175,10 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     if (!counted(t as { id: number; state: string; head_at_start: string | null; created_at: string })) continue;
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
-    const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], parse<TaskResult | null>(t.result as string | null, null));
+    const result = parse<TaskResult | null>(t.result as string | null, null);
+    const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], result);
     if (stalled) e.work += 1;
+    if (t.state === "done" && result?.forkWorkflows?.length) e.forkWorkflows = true;
     if (t.state === "done") e.nothingToDo = stalled && t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
   }

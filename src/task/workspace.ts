@@ -217,8 +217,11 @@ export async function placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput,
 }
 
 type DiffEntry = GateInput["diff"][number];
-/** The change read from the pod: the commit and its diff, or why the change cannot be taken (a work failure, the session is told). */
-export type ReadChange = { commit: string; diff: GateInput["diff"] } | { unusable: string };
+/**
+ * The change read from the pod: the commit and its diff, or why the change cannot be taken: `unusable`, which the session is
+ * told and can mend; `fails`, which no edit of the session mends, so the try fails with it.
+ */
+export type ReadChange = { commit: string; diff: GateInput["diff"] } | { unusable: string } | { fails: string };
 
 /**
  * The session's change, read from the pod by the harness (the session's claims about it count for nothing): the tree's diff

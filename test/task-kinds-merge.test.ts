@@ -13,6 +13,7 @@ import type { GateInput, SessionReport, Task, TaskRun } from "../src/task/contra
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { runConflict } from "../src/task/kinds/conflict.ts";
+import { runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import { reportEnd, runUpdate, type MergeSide } from "../src/task/kinds/update.ts";
 import type { Facts, ItemKey } from "../src/item/contract.ts";
@@ -92,6 +93,111 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     assert.equal(conflict.end === "outcome" && conflict.outcome, "failed");
     assert.match(conflict.end === "outcome" && conflict.outcome === "failed" ? conflict.why : "", /a\.txt/);
     assert.equal(pushed.length, 1, "a conflicting update pushes nothing");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("on a fork's branch, an update or conflict whose merge brings in workflow changes pushes nothing and runs no model", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const git = new Git(exec, root, "demo");
+    await git.init();
+    const commit = async (files: Record<string, string>, parents: string[]): Promise<string> => {
+      const tree = await git.withFiles(EMPTY_TREE, Object.entries(files).map(([path, content]) => ({ path, mode: "100644", content })), join(root, `index-${Math.random()}`));
+      return await git.commitMerge(tree, parents, "c\n", who);
+    };
+    const ci = ".github/workflows/ci.yml";
+    const base = await commit({ "a.txt": "one\n", "b.txt": "x\n", [ci]: "v1\n" }, []);
+    const main = await commit({ "a.txt": "ONE\n", "b.txt": "x\n", [ci]: "v2\n" }, [base]);
+    const clean = await commit({ "a.txt": "one\n", "b.txt": "y\n", [ci]: "v1\n" }, [base]);
+    const conflicting = await commit({ "a.txt": "uno\n", "b.txt": "y\n", [ci]: "v1\n" }, [base]);
+    const side = (head: string): MergeSide => ({ git, head, defaultBranch: "main", defaultHead: main });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(clean);
+    await leased(db, "update", clean);
+    const checked: GateInput[] = [], pushed: GateInput[] = [];
+    const deps = { gate: gateSeams(checked, pushed, git), recordGate: async () => {}, identity: async () => who };
+
+    const end = await runUpdate(db, task("update", clean), run, { ...deps, source: async () => side(clean), fork: async () => true });
+    assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do");
+    assert.deepEqual(end.result.forkWorkflows, [ci]);
+    assert.equal(pushed.length, 0);
+    const same = await runUpdate(db, task("update", clean), run, { ...deps, source: async () => side(clean), fork: async () => false });
+    assert.equal(same.end === "outcome" && same.outcome, "pushed", "a branch in the repo itself takes the merge");
+
+    const session = { turn: async () => { throw new Error("no model runs"); } } as unknown as SessionDeps;
+    const conflict = await runConflict(db, task("conflict", conflicting), run, { ...deps, session, source: async () => side(conflicting), fork: async () => true });
+    assert.ok(conflict.end === "outcome" && conflict.outcome === "nothing-to-do" && conflict.result.forkWorkflows?.length === 1);
+    assert.equal(pushed.length, 1);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow changes, pushes its change on the head alone", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const git = new Git(exec, root, "demo");
+    await git.init();
+    const commit = async (files: Record<string, string>, parents: string[]): Promise<string> => {
+      const tree = await git.withFiles(EMPTY_TREE, Object.entries(files).map(([path, content]) => ({ path, mode: "100644", content })), join(root, `index-${Math.random()}`));
+      return await git.commitMerge(tree, parents, "c\n", who);
+    };
+    const ci = ".github/workflows/ci.yml";
+    const base = await commit({ "a.txt": "one\n", "b.txt": "x\n", [ci]: "v1\n" }, []);
+    const main = await commit({ "a.txt": "ONE\n", "b.txt": "x\n", [ci]: "v2\n" }, [base]);
+    const head = await commit({ "a.txt": "one\n", "b.txt": "y\n", [ci]: "v1\n" }, [base]);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?)").run(head);
+    // The session's edit of the merged tree: first b.txt, which the head has as the merge does; then a.txt, which the merge changed.
+    const edits: Record<string, string>[] = [{ "b.txt": "z\n" }, { "a.txt": "ONE!\n" }];
+    const seeds: Seed[] = [], gated: GateInput[] = [];
+    const workspace: WorkspaceDeps = {
+      async workspaceFor(_db, s, seed) { seeds.push(seed); return { id: "1", repo: s.item.repo, head: seed.ref! }; },
+      async placeInputs() {},
+      async readChange(_db, _ws, seedRef) {
+        const files = Object.entries(edits.shift()!).map(([path, content]) => ({ path, mode: "100644", content }));
+        const tree = await git.withFiles(`${seedRef}^{tree}`, files, join(root, `index-${Math.random()}`));
+        return { commit: await git.commit(tree, seedRef, "fix\n", who), diff: [] };
+      },
+      async releaseWorkspace() {},
+    };
+    const session: SessionDeps = {
+      async turn() { return { callId: "1", report: { outcome: "pushed", summary: "Fix the test" } satisfies SessionReport, cost: 0 }; },
+      taskState: async () => "running",
+      workspace,
+      recordGate: async () => {},
+      gate: async (_d, input) => { gated.push(input); return { pass: true, head: input.commit, steps: [] }; },
+      inputs: {
+        item: async () => ({ title: "t", body: "", comments: [] }), parts: async () => [], question: async () => null,
+        prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [],
+      },
+    };
+    const fixTask: Task = { ...task("ci-fix", head), trigger: { failingChecks: ["test"], failingTests: ["t1"] } };
+    const deps = {
+      session, identity: async () => who, fork: async () => true,
+      tested: async () => ({ merge: true, base: null }), source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }),
+    };
+
+    const end = await runCiFix(db, fixTask, run, deps);
+    assert.equal(seeds[0]!.at, "merge-commit", "the session works on the tree CI tested");
+    assert.ok(end.end === "outcome" && end.outcome === "pushed");
+    const sha = gated[0]!.commit;
+    assert.equal(gated[0]!.base, head);
+    assert.equal(gated[0]!.parents, undefined, "the gate judges the commit against the head alone");
+    assert.deepEqual((await git.must(["rev-list", "--parents", "-n1", sha])).trim().split(" ").slice(1), [head]);
+    assert.equal(await git.must(["cat-file", "blob", `${sha}:b.txt`]), "z\n");
+    assert.equal(await git.must(["cat-file", "blob", `${sha}:${ci}`]), "v1\n", "none of the default branch's workflow changes is pushed");
+
+    const failed = await runCiFix(db, fixTask, run, deps);
+    assert.ok(failed.end === "outcome" && failed.outcome === "failed");
+    assert.match(failed.why, /does not apply cleanly.*a\.txt/);
+    assert.equal(gated.length, 1);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

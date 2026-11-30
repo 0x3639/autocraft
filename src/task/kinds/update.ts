@@ -4,11 +4,12 @@
 // the conflict kind, which pushes a clean merge the same way when the default branch moved on and now merges cleanly.
 import type { Db } from "../../db/index.ts";
 import { addGateRecord } from "../../data/task/index.ts";
-import { loadRepos } from "../../data/mirror/index.ts";
+import { loadItems, loadRepos, refKey } from "../../data/mirror/index.ts";
 import { InfraError, infraLayerOf } from "../../effects/infra.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
-import { commitIdentity } from "../../github/identity.ts";
+import { commitIdentity, githubIdentity } from "../../github/identity.ts";
 import { pipelineAccount } from "../../github/pipeline-account.ts";
+import { sameRepo } from "../../github/pushable.ts";
 import { ownerOf } from "../../owners.ts";
 import type { GateInput, GateRecord, KindModule, RunEnd, SessionReport, Task, TaskResult, TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
@@ -32,8 +33,46 @@ export type MergeDeps = {
   source?: MergeSource;
   /** The author and committer of a merge commit AutoCraft pushes. */
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
+  /** Whether the PR's head branch lives outside its repository (`forkHead`). */
+  fork?: ForkRead;
   now?: () => string;
 };
+
+/** Whether a task's push goes to a branch on the author's fork as the GitHub App, which may push no workflow change there. */
+export type ForkRead = (db: Db, task: Task) => Promise<boolean>;
+
+/**
+ * Under the app identity, the mirror's head repository of the PR is not the repo itself; an unknown one counts as a fork. The
+ * box account's token, which has the workflow scope, may push workflow changes to a fork that allows maintainer edits.
+ */
+export const forkHead: ForkRead = async (db, task) => {
+  if ((await githubIdentity(db)) !== "app") return false;
+  const { repo, number } = task.item;
+  const row = (await loadItems(db, [{ repo, number }], "pr")).get(refKey(repo, number));
+  return !sameRepo(row?.kind === "pr" ? row.head_repo : null, repo);
+};
+
+/** Where GitHub keeps a repository's CI workflows; only an identity with the workflows permission may push changes there. */
+const WORKFLOWS_DIR = ".github/workflows";
+
+/** The CI workflow files that differ between two commits or trees. */
+export async function workflowsBetween(git: Git, from: string, to: string): Promise<string[]> {
+  return (await git.must(["diff-tree", "-r", "--name-only", "--no-renames", "-z", from, to, "--", WORKFLOWS_DIR])).split("\0").filter(Boolean);
+}
+
+/**
+ * The end of an update or conflict task whose merge cannot reach the branch: the head is on a fork and the merge of the default
+ * branch (`tree`, clean or with markers) changes workflow files there, which GitHub lets no app push to a fork. Nothing is pushed
+ * and no model runs; next() sends the PR to a merge batch, which tests it on the default branch, or, when it conflicts, asks
+ * its author to update the branch. Null when the push is possible.
+ */
+export async function forkWorkflowsEnd(db: Db, task: Task, side: MergeSide, tree: string, fork: ForkRead = forkHead): Promise<RunEnd | null> {
+  const files = await workflowsBetween(side.git, side.head, tree);
+  if (!files.length || !await fork(db, task)) return null;
+  const shown = files.length > 3 ? `${files.slice(0, 3).join(", ")} and ${files.length - 3} more` : files.join(", ");
+  const summary = `Nothing was pushed: the branch is on the author's fork, and merging ${side.defaultBranch} (${short(side.defaultHead)}) into it brings in CI workflow changes (${shown}), which GitHub lets no app push to a fork.`;
+  return { end: "outcome", outcome: "nothing-to-do", result: { summary, forkWorkflows: files } };
+}
 
 const short = (sha: string): string => sha.slice(0, 8);
 
@@ -123,13 +162,16 @@ export const updateKind: KindModule = {
 
 /**
  * The harness merge of the default branch: a clean merge is pushed through the gate; a branch that already holds the default
- * branch head has nothing to do; a conflict fails the try, naming the files, so next() starts `conflict`. No model runs.
+ * branch head has nothing to do; a conflict fails the try, naming the files, so next() starts `conflict`; a fork's branch that
+ * the merge would give workflow changes takes nothing (`forkWorkflowsEnd`). No model runs.
  */
 export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDeps = {}): Promise<RunEnd> {
   try {
     const side = await (deps.source ?? mergeSource)(db, task);
     const m = await mergeDefault(side);
     if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` }, task.item.repo);
+    const blocked = await forkWorkflowsEnd(db, task, side, m.tree, deps.fork);
+    if (blocked) return blocked;
     if (m.state === "conflict") return failed(`${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}`);
     return await pushCleanMerge(db, task, run, side, m.tree, deps);
   } catch (e) {

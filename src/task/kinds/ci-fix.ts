@@ -4,17 +4,22 @@
 // The workspace holds the tree CI tested: a failing pull_request run tests the head merged with the default branch, and a merge
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
 // that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top; a failure
-// only in push runs, or in AutoCraft's build and test, keeps the bare head.
+// only in push runs, or in AutoCraft's build and test, keeps the bare head. When the PR's branch is on a fork and the merge
+// brings in CI workflow changes, which GitHub lets no app push to a fork, the push is the session's change alone, applied on
+// the PR's head (a merge batch is where the default branch meets the PR).
 import type { Db } from "../../db/index.ts";
-import { SCOPE_SENTENCES, type KindModule, type RunEnd, type Task, type TaskRun } from "../contract.ts";
+import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type Task, type TaskRun } from "../contract.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
 import { slugOf } from "../../owners.ts";
 import { runTask, type SessionDeps } from "../session.ts";
+import { gate, gateDeps } from "../gate.ts";
+import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "../workspace.ts";
+import type { Git } from "../../github/git.ts";
 import { gh } from "../review/diff.ts";
 import { ciFixText } from "./prompt-text.ts";
 import { pushingEnd } from "./report.ts";
-import { defaultIdentity, harnessError, mergeDefault, mergeSource, mergeTitle, type MergeSource } from "./update.ts";
+import { defaultIdentity, forkHead, harnessError, mergeDefault, mergeSource, mergeTitle, workflowsBetween, type ForkRead, type MergeSource } from "./update.ts";
 
 /** Whether the task fixes the default branch's failures on its red-main PR (the trigger's `redMain`, set by next() 18). */
 const onRedMain = (task: Task): boolean => task.trigger.redMain === true;
@@ -51,6 +56,7 @@ export type CiFixDeps = {
   tested?: TestedRead;
   source?: MergeSource;
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
+  fork?: ForkRead;
 };
 
 /** The ref that keeps an item's ci-fix seed in AutoCraft's clone while the workspace is seeded from it. */
@@ -63,7 +69,7 @@ export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fi
  * failing pull_request run, AutoCraft's build and test in a repo with no CI, the head already holds that commit) or the merge
  * does not apply cleanly (next() check 13 sends a conflict to `update` and `conflict`).
  */
-export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">): Promise<{ commit: string; branch: string; sha: string; batch?: number } | null> {
+export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">): Promise<{ commit: string; branch: string; sha: string; batch?: number; git: Git; head: string } | null> {
   const head = task.headAtStart;
   // AutoCraft's build and test (a repo with no CI) tested the bare head.
   if (!head || task.trigger.buildTask !== undefined) return null;
@@ -86,10 +92,58 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   const who = await (deps.identity ?? defaultIdentity)(db, task.item.repo);
   const commit = await s.git.commitMerge(m.tree, [s.head, at], `${mergeTitle(s)}\n`, who);
   await s.git.must(["update-ref", ciFixSeedRef(task.item.number), commit]);
-  return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}) };
+  return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), git: s.git, head: s.head };
 }
 
-/** One try of a ci-fix: the item session in a workspace seeded at the tree CI tested (`mergedSeed`), or at the head. */
+/**
+ * The session's change (`commit`, made on the merge `seed`) applied on the PR's `head` alone: a three-way merge with the seed as
+ * base, committed with the head as its only parent. A change that does not apply there, or makes no difference there, fails
+ * the try: no edit of the session's tree changes what the head holds.
+ */
+export async function changeOnHead(git: Git, seed: string, commit: string, head: string, message: string, who: { name: string; email: string }): Promise<ReadChange> {
+  const r = await git.git(["merge-tree", "--write-tree", "--name-only", "-z", `--merge-base=${seed}`, head, commit]);
+  if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${r.stderr.trim().split("\n").pop() ?? r.code}`);
+  const [tree = "", ...rest] = r.stdout.split("\0");
+  const where = `on the pull request's head ${head.slice(0, 8)}, which is on the author's fork: the merge with the default branch the session worked on brings in CI workflow changes, which GitHub lets no app push to a fork`;
+  if (r.code === 1) {
+    const files = rest.slice(0, rest.indexOf("")).filter(Boolean);
+    return { fails: `the change does not apply cleanly ${where}; it conflicts in ${files.join(", ") || "the merged files"}` };
+  }
+  if (tree.trim() === (await git.must(["rev-parse", `${head}^{tree}`])).trim()) return { fails: `the change makes no difference ${where}` };
+  const onHead = await git.commit(tree.trim(), head, message, who);
+  return { commit: onHead, diff: await commitDiff(git, head, onHead) };
+}
+
+/**
+ * The seams of a session whose change goes onto the PR's head (`changeOnHead`): the change read from the pod is applied there,
+ * and the gate judges that commit against the head alone, with no merge parent.
+ */
+function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDeps): SessionDeps {
+  const w: WorkspaceDeps = deps.session.workspace ?? workspaceDeps;
+  const identity = deps.identity ?? defaultIdentity;
+  const gateOf = deps.session.gate ?? ((d: Db, i: GateInput) => gate(d, i, gateDeps));
+  return {
+    ...deps.session,
+    workspace: {
+      ...w,
+      async readChange(d, ws, base, message) {
+        const change = await w.readChange(d, ws, base, message);
+        if (!change || !("commit" in change)) return change;
+        return await changeOnHead(m.git, base, change.commit, m.head, message, await identity(d, task.item.repo));
+      },
+    },
+    gate: async (d, input) => {
+      const own: GateInput = { ...input };
+      delete own.parents;
+      return await gateOf(d, own);
+    },
+  };
+}
+
+/**
+ * One try of a ci-fix: the item session in a workspace seeded at the tree CI tested (`mergedSeed`), or at the head. A fork's
+ * branch that the merge would give workflow changes gets the session's change alone, on its head (`onHeadSession`).
+ */
 export async function runCiFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Promise<RunEnd> {
   let merged: Awaited<ReturnType<typeof mergedSeed>>;
   try {
@@ -99,10 +153,16 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps
   }
   if (!merged) return await runTask(db, task, run, ciFixKind, deps.session);
   const m = merged;
+  let onHead: boolean;
+  try {
+    onHead = (await workflowsBetween(m.git, m.head, m.commit)).length > 0 && await (deps.fork ?? forkHead)(db, task);
+  } catch (e) {
+    return harnessError(e);
+  }
   const kind: KindModule = {
     ...ciFixKind,
     seed: () => ({ at: "merge-commit", ref: m.commit, parents: [m.sha] }),
     prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) } }),
   };
-  return await runTask(db, task, run, kind, deps.session);
+  return await runTask(db, task, run, kind, onHead ? onHeadSession(task, m, deps) : deps.session);
 }

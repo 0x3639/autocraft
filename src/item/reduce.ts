@@ -5,6 +5,7 @@ import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
 import { HARNESS_KINDS, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
+import { FORK_WORKFLOWS_REASON } from "../core/rules.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
@@ -498,7 +499,11 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
  * task finds only a protected file (design 5.2); its detail is the path, or the gate's reason when no path was named.
  */
 function cannotText(c: CannotBlock): string {
-  if (c.rule === "cannot-push") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
+  if (c.rule === "cannot-push") {
+    // The fork refusal names its own way out: edits by maintainers do not let an app push workflow changes.
+    if (c.detail.startsWith(FORK_WORKFLOWS_REASON)) return `AutoCraft cannot push to this pull request's branch: ${c.detail}. AutoCraft goes on at the new head.`;
+    return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
+  }
   if (c.rule !== "protected-file") return c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
   return `${what}. CI workflows, build scripts, toolchain files, agent instructions, licence and ownership files are protected: only a person may change them. Change the file on GitHub yourself, or answer with instructions that avoid it.`;

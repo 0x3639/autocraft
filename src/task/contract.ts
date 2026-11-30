@@ -135,6 +135,12 @@ export type TaskResult = {
   model?: string;
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
+  /**
+   * `update`, `conflict` (nothing-to-do): the PR's branch is on a fork, and merging the default branch into it brings in these CI
+   * workflow files, which GitHub lets no app push to a fork. Nothing was pushed: the PR merges through a batch, or its author
+   * updates the branch.
+   */
+  forkWorkflows?: string[];
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
   /** Outcome `failed` on a decision that could not be read: the question as the model reported it, so the history shows what it asked. */

@@ -605,6 +605,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       prompt = NO_CHANGE_MESSAGE;
       continue;
     }
+    if ("fails" in change) return failed(change.fails);
     if ("unusable" in change) {
       if (unusableAsks++ >= 1) return failed(`the change could not be taken from the tree: ${change.unusable}`);
       prompt = unusableMessage(change.unusable);

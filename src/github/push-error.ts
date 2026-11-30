@@ -3,9 +3,9 @@
 import { GithubError, Transient } from "../mirror.ts";
 import { KubeError, passingStatus } from "../build/kube-api.ts";
 import { WorkspaceInfraError } from "../build/workspaces.ts";
-import { WORKFLOWS_REASON, WORKFLOWS_REFUSAL, type InfraKind } from "../core/rules.ts";
+import { FORK_WORKFLOWS_REASON, WORKFLOWS_REASON, WORKFLOWS_REFUSAL, type InfraKind } from "../core/rules.ts";
 
-export { WORKFLOWS_REASON, WORKFLOWS_REFUSAL };
+export { FORK_WORKFLOWS_REASON, WORKFLOWS_REASON, WORKFLOWS_REFUSAL };
 
 /** What a push GitHub refused for the identity's permissions says (pushFailure `denied` from the gate, `workflows`). */
 export const PUSH_DENIED = "GitHub refused the push to the pull request's branch";

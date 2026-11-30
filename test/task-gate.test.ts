@@ -17,6 +17,7 @@ import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index
 import { awaitBuildTask, LINT_STEP, lintOnPod } from "../src/task/build-check.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
 import type { Exec } from "../src/github/git.ts";
+import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
@@ -214,6 +215,13 @@ test("the push goes to the PR's branch with the lease on the task's head, and a 
   assert.ok(pushes[0]!.includes(`--force-with-lease=refs/heads/feature:${BASE}`) && pushes[0]!.includes(`${PUSHED}:refs/heads/feature`), pushes[0]!.join(" "));
   const own = await raw.prepare("SELECT from_oid, to_oid, action FROM own_pushes WHERE repo = 'app' AND number = 7").all() as { from_oid: string; to_oid: string; action: string }[];
   assert.deepEqual(own, [{ from_oid: BASE, to_oid: PUSHED, action: "fixup-push" }]);
+
+  // GitHub refuses workflow changes on a fork's branch whatever the app's permissions: the reason names who can push them.
+  const refusing: Exec = async (_cmd, args) => args.includes("push")
+    ? { code: 1, stdout: "", stderr: "! [remote rejected] feature (refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission)" }
+    : { code: 0, stdout: "", stderr: "" };
+  const wf = await pushPrHead(db, input(task, clean), { ...at(BASE), exec: refusing });
+  assert.ok(!wf.ok && wf.denied && wf.detail === FORK_WORKFLOWS_REASON, JSON.stringify(wf));
 
   await moveTask(db, task.id, ["running"], { state: "cancelled", at: AT });
   const ended = await pushPrHead(db, input(task, clean), at(BASE));

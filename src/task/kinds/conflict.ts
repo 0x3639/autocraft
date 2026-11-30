@@ -15,7 +15,7 @@ import { changeContext, gate, gateDeps, lease, mechanical } from "../gate.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
-import { defaultIdentity, harnessError, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, reportEnd, type MergeDeps, type MergeSide } from "./update.ts";
+import { defaultIdentity, forkWorkflowsEnd, harnessError, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, reportEnd, type MergeDeps, type MergeSide } from "./update.ts";
 
 const SCOPE = SCOPE_SENTENCES.conflict!;
 /** The most of the PR's changed hunks the push check is shown beside the scope sentence. */
@@ -81,9 +81,10 @@ export async function markersLeft(side: MergeSide, commit: string, files: string
 
 /**
  * Runs one try of a conflict task. The harness merges the default branch: when it is already in the branch the task has
- * nothing to do; when the merge is clean now (the default branch moved on), it is pushed as the update kind pushes it, with no
- * model. Otherwise the item session resolves the markers in a workspace seeded at the merge commit, and its change is pushed
- * as the merge commit through the gate, after the marker and own-diff checks.
+ * nothing to do; when the merge would give a fork's branch workflow changes, which cannot be pushed there, neither
+ * (`forkWorkflowsEnd`: next() asks the author); when the merge is clean now (the default branch moved on), it is pushed as
+ * the update kind pushes it, with no model. Otherwise the item session resolves the markers in a workspace seeded at the
+ * merge commit, and its change is pushed as the merge commit through the gate, after the marker and own-diff checks.
  */
 export async function runConflict(db: Db, task: Task, run: TaskRun, deps: ConflictDeps): Promise<RunEnd> {
   let side: MergeSide, seed: string, files: string[], before: string;
@@ -91,6 +92,8 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     side = await (deps.source ?? mergeSource)(db, task);
     const m = await mergeDefault(side);
     if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` }, task.item.repo);
+    const blocked = await forkWorkflowsEnd(db, task, side, m.tree, deps.fork);
+    if (blocked) return blocked;
     if (m.state === "clean") return await pushCleanMerge(db, task, run, side, m.tree, deps);
     files = m.files;
     seed = (await side.git.must(["commit-tree", m.tree, "-p", side.head, "-p", side.defaultHead, "-F", "-"], { input: `Conflicts of ${mergeTitle(side)}\n`, env: SEED_ENV })).trim();
@@ -109,7 +112,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     // The session's change against the seed, made into the merge commit: the resolved tree with parents head and default head.
     async readChange(d, ws, base, message) {
       const change = await w.readChange(d, ws, base, message);
-      if (!change || "unusable" in change) return change;
+      if (!change || !("commit" in change)) return change;
       const tree = (await s.git.must(["rev-parse", `${change.commit}^{tree}`])).trim();
       const commit = await s.git.commitMerge(tree, [s.head, s.defaultHead], `${mergeTitle(s)}\n\n${message.trim()}\n`, await identity(d, task.item.repo));
       return { commit, diff: change.diff };

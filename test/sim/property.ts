@@ -157,7 +157,7 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
     raw.exec(TRIGGER_SQL);
     const rdb = raw;
     const world = simWorld(db, START);
-    const real = await coreSimDeps(world, { realMerge: true });
+    const real = await coreSimDeps(world, { realMerge: true, forkWorkflows: true });
     const s = sim(world);
     const now = () => s.clock.now();
     const add = (f: Omit<Finding, "seed" | "at" | "lastMoves" | "lastLines">): void => {

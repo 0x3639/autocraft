@@ -28,7 +28,7 @@ import type { FreshnessRead } from "../src/merge/fresh.ts";
  * approver), as the implement kind hands it over. What a kind adds beyond that (its prompt, its own reading of the pod) is
  * the kind's own and not what the wiring test checks.
  */
-function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>): Record<TaskKind, KindModule> {
+function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows: boolean): Record<TaskKind, KindModule> {
   const kinds = Object.fromEntries(TASK_KINDS.map((kind): [TaskKind, KindModule] => [kind, {
     kind,
     seed: kind === "ci-fix" ? KINDS["ci-fix"].seed : (task) => ({ at: task.headAtStart ? "head" : "default-head", ref: null }),
@@ -60,6 +60,20 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>): Record<TaskK
       return await runTask(db, task, run, m ? { ...ciFix, seed: () => ({ at: "merge-commit", ref: m.commit }) } : ciFix, deps.session);
     },
   };
+  // With `forkWorkflows`, a fork PR's merge of the default branch always brings in workflow changes: its update and conflict
+  // tasks push nothing (forkWorkflowsEnd), and the PR goes on through a batch or its author.
+  for (const kind of forkWorkflows ? (["update", "conflict"] as const) : []) {
+    const base = kinds[kind];
+    kinds[kind] = {
+      ...base,
+      run: async (db, task, run, deps) => {
+        if (world.state.items.get(itemId(task.item))?.fork) {
+          return { end: "outcome", outcome: "nothing-to-do", result: { summary: "The fork's branch cannot take the workflow changes.", forkWorkflows: [".github/workflows/ci.yml"] } };
+        }
+        return await runTask(db, task, run, base, deps.session);
+      },
+    };
+  }
   return kinds;
 }
 
@@ -129,8 +143,9 @@ export function worldFreshness(world: Sim): FreshnessRead {
 /**
  * `freshness` adds a rule to the world's own (the simulated day's stale CI); without both every head's CI is fresh. `realMerge`
  * runs the real merge mechanics (src/merge) over the simulated GitHub instead of the simulator's stand-in merge queue.
+ * `forkWorkflows` makes every fork PR's branch one that cannot take the default branch (its update and conflict push nothing).
  */
-export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; realMerge?: boolean } = {}): Promise<RealMerge | null> {
+export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; realMerge?: boolean; forkWorkflows?: boolean } = {}): Promise<RealMerge | null> {
   const { q, clock } = world.state;
   const opened = new Map<ItemId, number>();
   const push = world.deps.gate.push;
@@ -165,7 +180,7 @@ export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; re
       },
     },
     now: () => clock.now(),
-    kinds: standIns(world, opened),
+    kinds: standIns(world, opened, o.forkWorkflows === true),
   };
   // The simulated commits touch no workflow file: the own-diff reader the fork-run check uses needs no git. Nor does the
   // tested-tree containment: CI at a simulated head tested every default-branch head it is compared with.
