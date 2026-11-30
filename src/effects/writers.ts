@@ -192,8 +192,8 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
   if ("refused" in g) throw new Error(g.refused);
   const repo = g.repo;
   if (mayHaveSent(row)) {
-    // An earlier send may have filed it in the other repo the grant could name.
-    for (const r of new Set([repo, e.repo ?? repo, e.item.repo])) {
+    // An earlier send may have filed it, here or in the item's repo.
+    for (const r of new Set([repo, e.item.repo])) {
       const line = (await marked(d, { repo: r, number: e.item.number }, "issues?state=all", ".pull_request == null and ", row))[0];
       const [n, url] = line?.split(" ") ?? [];
       if (n && url && Number.isInteger(Number(n))) return { number: Number(n), url, repo: r };

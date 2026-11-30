@@ -548,6 +548,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
   ["remote_calls", "lane", "TEXT"],
+  // When AutoCraft last had the failed runs of the stored head rerun (src/effects/outbox.ts): the first read after it ends the rerun in flight.
+  ["pr_checks", "rerun_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [

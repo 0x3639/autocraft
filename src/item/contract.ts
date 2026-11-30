@@ -885,6 +885,8 @@ export type View = {
   label: ViewLabel;
   /** The one state sentence, translated: the task and who runs it, the wait and what ends it, the question's recommendation. */
   line: string;
+  /** The state sentence's first clause as a sentence, without the runner, counts in parentheses or what ends the wait (line.ts Said). */
+  headline: string;
   /** The wait is past its bound (WAIT_TABLE). */
   delayed: boolean;
   goal: Goal | null;
