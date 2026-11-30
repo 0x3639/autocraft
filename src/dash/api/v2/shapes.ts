@@ -27,7 +27,13 @@ export type ItemsQuery = {
   cursor?: string; limit?: number;
 };
 
-export type ItemsRow = ItemFacts & StateFields & { item: ItemKey; kind: ItemKind; question: QuestionShape | null; /** The mirror head of a pull request, to send back as `head` of a request; null for an issue. */ head: string | null };
+/** The facts a list row shows beside its title. `team` is true for an author on the repo's team; `asksYou` for an open question in the reader's inbox; `waitsForRunner` when the item's live work waits because no Task Runner can take it. A quiet row's `labels` and `linked` are empty. */
+export type RowFacts = {
+  priority: string | null; size: string | null; ci: "green" | "red" | "pending" | null; comments: number; reactions: number; discord: number;
+  linked: number | null; labels: string[]; team: boolean; asksYou: boolean; waitsForRunner: boolean; duplicate: boolean;
+};
+
+export type ItemsRow = ItemFacts & StateFields & RowFacts & { item: ItemKey; kind: ItemKind; question: QuestionShape | null; /** The mirror head of a pull request, to send back as `head` of a request; null for an issue. */ head: string | null };
 export type ItemsResponse = {
   rows: ItemsRow[];
   /** The count of tracked items per label. */

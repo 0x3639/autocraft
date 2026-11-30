@@ -11,7 +11,8 @@ const question: QuestionShape = {
   yesRuns: [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], yesLine: "Fix the parser, then merge it when CI is green.", options: [],
 };
 const base = { head: null, goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };
-const facts = (title: string, author: string) => ({ title, author, url: null, githubState: "open", draft: false, createdAt: "2026-11-28T10:00:00Z", updatedAt: "2026-11-29T01:00:00Z" });
+const rowFacts = { priority: null, size: null, ci: null, comments: 0, reactions: 0, discord: 0, linked: null, labels: [] as string[], team: false, asksYou: false, waitsForRunner: false, duplicate: false };
+const facts = (title: string, author: string) => ({ ...rowFacts, title, author, url: null, githubState: "open", draft: false, createdAt: "2026-11-28T10:00:00Z", updatedAt: "2026-11-29T01:00:00Z" });
 const rows: ItemsRow[] = [
   { item: { repo: "photocraft", number: 12031 }, kind: "pr", ...facts("Fix trailing byte in the PNG chunk reader", "mira"), ...base, state: "asking" as never, label: "Needs answer", line: "Needs an answer: fix the parser, then merge it when CI is green.", question, people: { ...base.people, startedBy: "mira" } },
   { item: { repo: "photocraft", number: 12040 }, kind: "pr", ...facts("Add a crop tool shortcut", "lee"), ...base, state: "working" as never, label: "Working", line: "mira's Task Runner is reviewing 3f2a1c0", question: null, task: { id: 3, kind: "review", scope: "full", runner: "mira", since: "2026-11-29T02:00:00Z" } },

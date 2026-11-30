@@ -251,3 +251,45 @@ export async function countCorePresets(db: Db, repos: readonly string[], r: Quer
   const row = (await queryDb(db).get(st)) as Record<string, unknown> | undefined;
   return Object.fromEntries(presets.map((p, n) => [p.id, Number(row?.[`p${n}`] ?? 0)]));
 }
+
+/** The facts a list row shows beside its title (src/dash/api/v2/shapes.ts RowFacts), before the reader's veil. */
+export type RowFactsData = {
+  priority: string | null; size: string | null; ci: "green" | "red" | "pending" | null; comments: number; reactions: number; discord: number;
+  linked: number | null; labels: string[]; team: boolean; asksYou: boolean; waitsForRunner: boolean; duplicate: boolean;
+};
+
+const CI_NAMES: [string, RowFactsData["ci"]][] = [["SUCCESS", "green"], ["FAILURE", "red"], ["ERROR", "red"], ["PENDING", "pending"], ["EXPECTED", "pending"]];
+
+function labelNames(text: unknown): string[] {
+  try {
+    const v = JSON.parse(String(text ?? "[]")) as unknown;
+    return Array.isArray(v) ? v.map((l) => (typeof l === "string" ? l : (l as { name?: unknown })?.name)).filter((n): n is string => typeof n === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The row facts of `items` as the reader sees them, in one statement for the whole page. */
+export async function loadRowFacts(db: Db, items: readonly { repo: string; number: number }[], r: QueryReader): Promise<Map<string, RowFactsData>> {
+  const out = new Map<string, RowFactsData>();
+  if (!items.length) return out;
+  const repos = [...new Set(items.map((i) => i.repo))];
+  const pairs = items.map((i) => [i.repo, i.number] as const);
+  const k = queryDb(db).k as any;
+  const st = k.selectFrom(coreFacts(db, repos, r, () => [kx.tupleIn(db, ["s.repo", "s.number"], pairs, ["text", "bigint"])]).as("x")).select((eb: any) => [
+    "x.repo", "x.number", "x.priority", "x.size", "x.ci_state", "x.comments", "x.reactions", "x.discord", "x.linked", "x.labels", "x.author", "x.outside", "x.state", "x.wait_kind",
+    eb.case().when(r.login ? asks(db, eb, r.login) : eb.lit(false)).then(1).else(0).end().as("asks_you"),
+    eb.case().when(isDuplicateClose(db, eb, "x.repo", "x.number")).then(1).else(0).end().as("dup"),
+  ]);
+  for (const row of (await queryDb(db).all(st)) as Record<string, unknown>[]) {
+    out.set(`${row.repo}#${row.number}`, {
+      priority: (row.priority as string | null) ?? null, size: (row.size as string | null) ?? null,
+      ci: CI_NAMES.find(([n]) => n === row.ci_state)?.[1] ?? null,
+      comments: Number(row.comments ?? 0), reactions: Number(row.reactions ?? 0), discord: Number(row.discord ?? 0),
+      linked: row.linked == null ? null : Number(row.linked), labels: labelNames(row.labels),
+      team: row.author != null && Number(row.outside) === 0, asksYou: Number(row.asks_you) === 1,
+      waitsForRunner: row.state === "waiting" && row.wait_kind === "runner", duplicate: Number(row.dup) === 1,
+    });
+  }
+  return out;
+}
