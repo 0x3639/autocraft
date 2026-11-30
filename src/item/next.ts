@@ -2,7 +2,7 @@
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
   AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, redMainCloseKey, refs, runsAs, triesKey,
-  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
+  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
@@ -58,7 +58,8 @@ function common(f: Facts): Next | null {
     // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
     const chat = queuedChat(f);
     if (chat) return liveTask(f, chat, false);
-    // Items a person started wait on this PR, which nobody started: its own maintainers are asked, not the dependants'. A
+    // PRs on their way to a merge wait on this PR, which nobody started: it recommends review and merge to the repo's
+    // maintainers, in the inbox of the dependants' starters and approvers (the one question an item with no goal asks, I5). A
     // draft is its author's to finish first.
     const needed = f.kind === "pr" && !f.github.draft ? f.links?.neededBy ?? [] : [];
     if (f.kind === "pr" && needed.length) return { type: "ask", ask: neededByAsk(f, needed), why: `${needed.map(itemId).join(", ")} wait on it; nobody started it` };
@@ -465,8 +466,8 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
 }
 
 function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined {
-  if (task.kind !== "do" || task.trigger.preset !== "autorepin" || task.instruction === null) return undefined;
-  return f.repins[task.instruction];
+  if (task.kind !== "do" || task.trigger.preset !== "autorepin" || !task.trigger.upstream) return undefined;
+  return f.repins[itemId(task.trigger.upstream)];
 }
 
 /**
@@ -501,6 +502,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   if (f.kind === "pr" && c.head && f.github.head !== c.head && !f.review.headAccepted) return false;
   switch (c.kind) {
     case "recommendation": {
+      // Until someone starts the PR, or the PRs that wait on it change: none left ends it, another set asks again with its
+      // names and people.
+      if (c.neededBy) return !f.row.goal && f.kind === "pr" && !f.github.draft && sameSet(c.neededBy, (f.links?.neededBy ?? []).map(itemId));
       if (!f.row.goal) return false;
       if (c.pr !== undefined) return f.kind === "issue" && f.implementationPr?.number === c.pr && f.implementationPr.state === "closed";
       // A newer review replaces the recommendation it asked.
@@ -508,7 +512,13 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       return latest === null || c.taskId === null || latest <= c.taskId;
     }
     case "decision":
-      return true;
+      switch (c.rule) {
+        // Until a push changes what the head waits on, an ignore drops it, or the item it waited on is reopened.
+        case "upstream-closed": return (f.links?.waitsOn ?? []).some((l) => l.state === "closed" && itemId(l.item) === c.detail);
+        // Until a link of the chain is gone (a push, an ignore, an item of it merged, closed or parked), or another PR of it asks.
+        case "dependency-cycle": return !!f.links?.cycle?.asks;
+        default: return true;
+      }
     case "author-work":
       return f.kind === "pr" && !f.review.headAccepted && f.github.head === c.head;
     case "failed-twice": {
@@ -531,15 +541,11 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
-        // Until a push changes what the head waits on, or the item it waited on is reopened.
-        case "upstream-closed": return (f.links?.waitsOn ?? []).some((l) => l.state === "closed" && itemId(l.item) === c.detail);
-        // Until someone starts the PR, or nothing waits on it any more.
-        case "needed-by": return !f.row.goal && !f.github.draft && (f.links?.neededBy.length ?? 0) > 0;
-        // Until a link of the chain is gone (a push, an ignore, an item of it merged or closed).
-        case "dependency-cycle": return !!f.links?.cycle;
       }
   }
 }
+
+const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
 
 /** How a question or wait on `f` names another item: by name, unless its repo is hidden from `f`'s viewers (LinkFacts.hidden). */
 function otherName(f: Facts, k: ItemKey): string {
@@ -548,11 +554,12 @@ function otherName(f: Facts, k: ItemKey): string {
 
 /**
  * The relations a PR on its way to a merge waits on (LinkFacts.waitsOn), first match: an item closed without a merge asks the
- * PR's maintainers (only a person can say what replaces it); a chain of waits that comes back to the PR asks them which link
- * to drop (the PR whose wait closes the cycle asks: LinkFacts.cycle); an open item is waited on until it
- * merges or closes; a merged PR the current head pins a commit or branch of is repinned to its merge commit by an autorepin
- * (design 7.1), once per upstream: after it, the head no longer pins that PR (the link goes at the next read), or the pin
- * stays as it is and the normal flow goes on. An item the mirror does not have holds nothing. Null when nothing applies.
+ * PR's maintainers for a decision (only a person can say what replaces it); a chain of waits that comes back to the PR asks
+ * them which link to drop, on the first PR of the chain by repo and number (LinkFacts.cycle.asks), while the others wait on
+ * their links; an open item is waited on until it merges or closes; a merged PR the current head pins a commit or branch of
+ * is repinned to its merge commit by an autorepin (design 7.1), once per upstream: after it, the head no longer pins that PR
+ * (the link goes at the next read), or the pin stays as it is and the normal flow goes on. An item the mirror does not have
+ * holds nothing. Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
   const links = f.links?.waitsOn ?? [];
@@ -562,22 +569,22 @@ function linkNext(f: PrFacts): Next | null {
     const text = closed.source === "manifest"
       ? `This PR pins ${ref}, which was closed without merging. Repin it to a merged commit, or say how to go on.`
       : `This PR says it depends on ${ref}, which was closed without merging. Say how to go on.`;
-    const ask = cannotAsk(f, "upstream-closed", text, [{ word: "ask-author" }], itemId(closed.item));
+    const ask = linkAsk(f, "upstream-closed", text, [{ word: "ask-author" }], itemId(closed.item));
     const goOn: QuestionOption[] = [{ label: closed.source === "body" ? "Go on without it" : "Go on with the pin as it is", commands: [{ word: "ignore", target: itemId(closed.item) }] }];
     return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, ...goOn, { label: "Hold", commands: [{ word: "hold" }] }, { label: "Close", commands: [{ word: "close" }] }] }, why: `${itemId(closed.item)} was closed without merging` };
   }
   const open = links.filter((l) => l.state === "open");
   const cycle = f.links?.cycle;
-  if (open.length && cycle) {
-    const chain = [...cycle, f.item].map((k) => (itemId(k) === itemId(f.item) ? "this PR" : otherName(f, k))).join(" → ");
+  if (open.length && cycle?.asks) {
+    const chain = [...cycle.chain, f.item].map((k) => (itemId(k) === itemId(f.item) ? "this PR" : otherName(f, k))).join(" → ");
     const text = `This PR and the PRs it depends on wait on each other: ${chain}. Drop one of these dependencies (repin, or edit the text), or say how to go on.`;
-    const drop = open.filter((l) => cycle.some((k) => itemId(k) === itemId(l.item)));
+    const drop = open.filter((l) => cycle.chain.some((k) => itemId(k) === itemId(l.item)));
     const goOn: QuestionOption[] = drop.map((l) => ({
       label: l.source === "body" ? `Go on without ${otherName(f, l.item)}` : `Go on with the pin on ${otherName(f, l.item)} as it is`,
       commands: [{ word: "ignore", target: itemId(l.item) }],
     }));
-    const ask = cannotAsk(f, "dependency-cycle", text, [{ word: "ask-author" }], cycle.map(itemId).join(" "));
-    return { type: "ask", ask: { ...ask, options: [...goOn, { label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Hold", commands: [{ word: "hold" }] }] }, why: `A cycle of waits: ${cycle.map(itemId).join(" → ")}` };
+    const ask = linkAsk(f, "dependency-cycle", text, [{ word: "ask-author" }], cycle.chain.map(itemId).join(" "));
+    return { type: "ask", ask: { ...ask, options: [...goOn, { label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Hold", commands: [{ word: "hold" }] }] }, why: `A cycle of waits: ${cycle.chain.map(itemId).join(" → ")}` };
   }
   const first = open[0];
   if (first) {
@@ -590,21 +597,31 @@ function linkNext(f: PrFacts): Next | null {
   if (repin) {
     const spec: TaskSpec = {
       item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: autoRepinText(repin.item),
-      trigger: { preset: "autorepin" }, requestedBy: null, headAtStart: f.github.head,
+      trigger: { preset: "autorepin", upstream: repin.item }, requestedBy: null, headAtStart: f.github.head,
     };
     return startSpec(f, spec, `${itemId(repin.item)} merged: repin to its merge commit`);
   }
   return null;
 }
 
-/** The question on a PR nobody started that items a person started wait on (LinkFacts.neededBy). */
+/** A decision about the PR's dependency links (design 5.2), re-checked by its rule. */
+function linkAsk(f: PrFacts, rule: LinkRule, text: string, recommendation: Command[], detail: string): Ask {
+  return { kind: "decision", text, recommendation, cause: { kind: "decision", head: f.github.head, taskId: null, rule, detail } };
+}
+
+/**
+ * The recommendation on a PR nobody started that PRs on their way to a merge wait on (LinkFacts.neededBy): review and merge
+ * it. It goes to the inbox of the dependants' starters and approvers, since the PR itself has none.
+ */
 function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
   const names = [...new Set(needed.map((k) => otherName(f, k)))];
   const list = names.join(", ");
   const text = `${list} ${needed.length === 1 ? "waits" : "wait"} on this PR, and nobody has started it. Review and merge it?`;
   const reviewMerge: Command[] = [{ word: "merge", fullReview: true }];
   return {
-    ...cannotAsk(f, "needed-by", text, reviewMerge, needed.map(itemId).join(", ")),
+    kind: "recommendation", text, recommendation: reviewMerge,
+    cause: { kind: "recommendation", head: f.github.head, taskId: null, neededBy: needed.map(itemId) },
+    inbox: f.links?.neededByPeople ?? [],
     options: [
       { label: "Review and merge", commands: reviewMerge }, { label: "Merge", commands: [{ word: "merge", fullReview: false }] },
       { label: "Review", commands: [{ word: "review" }] }, { label: "Hold", commands: [{ word: "hold" }] },

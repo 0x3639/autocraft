@@ -27,7 +27,7 @@ export type ItemsQuery = {
   cursor?: string; limit?: number;
 };
 
-/** An item-to-item relation (src/deps/relations.ts): the other item, how it was found (`manifest`: the PR head pins it; `body`: the text says it depends on it; `command`: a person's autorepin), its state and the pin that names it. */
+/** An item-to-item relation (src/deps/relations.ts): the other item, how it was found (`manifest`: the PR head pins it; `body`: the text says it depends on it; `command`: a person's live autorepin), its state and the pin that names it. */
 export type RelationShape = { item: ItemKey; source: "manifest" | "body" | "command"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null };
 /** The facts a list row shows beside its title. `team` is true for an author on the repo's team; `asksYou` for an open question in the reader's inbox; `waitsForRunner` when the item's live work waits because no Task Runner can take it. A quiet row's `labels` and `linked` are empty. */
 export type RowFacts = {

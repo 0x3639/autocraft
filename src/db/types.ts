@@ -1266,9 +1266,6 @@ export interface ItemEventInbox {
   next_at: string;
   created_at: string;
   failed_at: string | null;
-  linked_head: string | null;
-  linked_body: string | null;
-  linked_at: string | null;
   error: string | null;
 }
 
@@ -1295,7 +1292,6 @@ export interface ItemLinks {
   source: string;
   head: string | null;
   pin: string | null;
-  task_id: number | null;
   at: string;
 }
 
@@ -1464,6 +1460,7 @@ export interface ItemState {
   red_main: string | null;
   version: Generated<number>;
   updated_at: string;
+  ignored: Generated<string>;
 }
 
 export interface ItemStatus {
@@ -2215,9 +2212,6 @@ export interface PrDeps {
   fails: Generated<number>;
   failed_since: string | null;
   failed_at: string | null;
-  linked_head: string | null;
-  linked_body: string | null;
-  linked_at: string | null;
 }
 
 export interface PrFiles {
@@ -3780,9 +3774,9 @@ export const COLUMNS = {
   item_areas: ["repo", "number", "area", "source", "confidence", "list_version", "at"],
   item_changes: ["seq", "repo", "number"],
   item_embeddings: ["repo", "number", "model", "hash", "vec", "at"],
-  item_event_inbox: ["id", "event", "tries", "next_at", "created_at", "failed_at", "linked_head", "linked_body", "linked_at", "error"],
+  item_event_inbox: ["id", "event", "tries", "next_at", "created_at", "failed_at", "error"],
   item_events: ["id", "repo", "number", "at", "kind", "event_key", "actor", "via", "data", "state_before", "state_after", "line"],
-  item_links: ["repo", "number", "on_repo", "on_number", "source", "head", "pin", "task_id", "at"],
+  item_links: ["repo", "number", "on_repo", "on_number", "source", "head", "pin", "at"],
   item_notes: ["id", "repo", "number", "from_login", "to_login", "text", "at", "read_at"],
   item_plans: ["repo", "number", "kind", "head", "state", "item_state", "actions", "wait", "reasons", "note", "view", "planned_at"],
   item_plans_rev: ["id", "rev"],
@@ -3795,7 +3789,7 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -3852,7 +3846,7 @@ export const COLUMNS = {
   pr_builds: ["repo", "number", "head_sha", "base_sha", "scope", "task_id", "retried", "state", "summary", "ci_overall", "disagree", "created_at", "finished_at"],
   pr_checks: ["repo", "number", "head_oid", "state", "is_draft", "overall", "checks", "mergeable", "maintainer_can_modify", "fetched_at", "merge_state"],
   pr_commits: ["repo", "number", "oid", "committed_at", "author", "first_seen_at", "co_authors", "message", "seen_at"],
-  pr_deps: ["repo", "number", "head", "ecosystems", "pins", "note", "read_at", "fail_head", "fails", "failed_since", "failed_at", "linked_head", "linked_body", "linked_at"],
+  pr_deps: ["repo", "number", "head", "ecosystems", "pins", "note", "read_at", "fail_head", "fails", "failed_since", "failed_at"],
   pr_files: ["repo", "number", "head", "path", "additions", "deletions", "change_type"],
   pr_head_failures: ["repo", "head_sha", "state", "keys", "reason", "read_at"],
   pr_status_comments: ["repo", "number", "comment_id", "author", "line", "steps", "final", "failures", "retry_at", "updated_at", "pinged", "ping_failures"],

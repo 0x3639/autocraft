@@ -64,12 +64,17 @@ export async function noteAudience(db: Db, repo: string, logins: readonly string
 export async function noteParticipants(db: Db, item: ItemKey): Promise<string[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_notes").select(["from_login", "to_login"]).where("repo", "=", item.repo).where("number", "=", item.number));
-  const logins = [...new Set(rows.flatMap((r) => [r.from_login, r.to_login]).map((l) => l.toLowerCase()))];
-  if (!logins.length) return [];
-  const [users, perms] = await Promise.all([loadAccess(db, logins), loadPermissions(db, logins.map((login) => ({ login, repo: item.repo })))]);
-  return logins.flatMap((l) => {
+  return await withWriteAccess(db, item.repo, rows.flatMap((r) => [r.from_login, r.to_login]));
+}
+
+/** Of `logins`, those of dashboard users above viewer with write access to `repo` (as stored), by their own spelling. 2 statements. */
+export async function withWriteAccess(db: Db, repo: string, logins: readonly string[]): Promise<string[]> {
+  const lower = [...new Set(logins.map((l) => l.toLowerCase()))];
+  if (!lower.length) return [];
+  const [users, perms] = await Promise.all([loadAccess(db, lower), loadPermissions(db, lower.map((login) => ({ login, repo })))]);
+  return lower.flatMap((l) => {
     const user = users.get(l);
-    return user && user.role !== "viewer" && isWrite(perms.get(permKey(l, item.repo))?.permission) ? [user.login] : [];
+    return user && user.role !== "viewer" && isWrite(perms.get(permKey(l, repo))?.permission) ? [user.login] : [];
   });
 }
 

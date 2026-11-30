@@ -22,6 +22,7 @@ import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
+import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
@@ -539,6 +540,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["premerge_reviews", "doubts", "TEXT"],
   // When a history row's unsure no longer sticks to its head: set once for the unsure reviews of the old rules that were reviewed again.
   ["opus_review_history", "lifted_at", "TEXT"],
+  // JSON Ignored[]: a person's `ignore`s, the links the PR goes on without (src/item/contract.ts ItemRow.ignored).
+  ["item_state", "ignored", "TEXT NOT NULL DEFAULT '[]'"],
 ];
 
 const STATE_INDEXES = [
@@ -569,7 +572,14 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [.
 export const ADDED_INDEXES: string[] = [...BASE_INDEXES, ...STATE_INDEXES];
 
 // Columns removed after their first release.
-export const DROPPED_COLUMNS: [table: string, column: string][] = [["classifications", "topics"], ["classifications", "area"], ["mcp_tokens", "cooloff_until"]];
+export const DROPPED_COLUMNS: [table: string, column: string][] = [
+  ["classifications", "topics"], ["classifications", "area"], ["mcp_tokens", "cooloff_until"],
+  // Link refresh markers: links are found by the mirror, on its events (src/deps/links.ts).
+  ["pr_deps", "linked_head"], ["pr_deps", "linked_body"], ["pr_deps", "linked_at"],
+  ["item_event_inbox", "linked_head"], ["item_event_inbox", "linked_body"], ["item_event_inbox", "linked_at"],
+  // An autorepin's upstream is its task's trigger (TaskTrigger.upstream), not a link row.
+  ["item_links", "task_id"],
+];
 
 /** Appends the stored review rows that the history does not hold yet. */
 export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, number, head_oid, at, model, mode, verdict, sure, reason, risks, fixes, summary, why, public_review, claims, blocked_by, decision, doubts, trigger, job_id)
@@ -577,7 +587,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 31;
+const MIGRATION_VERSION = 32;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -622,6 +632,7 @@ function backfill(db: DatabaseSync): void {
   switchOffUnapprovedSqlite(db);
   runsRecheckSqlite(db);
   ownersExplicitSqlite(db);
+  linksOnRowsSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);

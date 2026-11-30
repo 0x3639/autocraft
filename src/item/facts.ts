@@ -6,7 +6,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { stuckHeads } from "../merge/mergeable.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, BUILD_CHECK_NAME, autoRepinText, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { HARNESS_KINDS, INFRA_LAYERS, TASK_KINDS, type InfraLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -41,10 +41,10 @@ import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
 import type { Reading } from "../task/ci-logs.ts";
 import { mainNow, redMainHead, redMainIntentKey, redMainState } from "./red-main.ts";
 import { implementedCloseKey } from "./next.ts";
-import { repinTarget, trackedDep, type RepinTarget } from "../task/kinds/repin-manifest.ts";
+import type { RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
-import { findWaitCycle, loadLinks, loadPrDeps, loadRepoDeps, type ItemLink } from "../data/deps/index.ts";
-import { depsReadDue, depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
+import { findCycle, linkIgnored, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, type ItemLink, type WaitEdge } from "../data/deps/index.ts";
+import { depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
 import { loadRouteView, ownRunner, runnerRoute } from "../runner/core-route.ts";
@@ -72,7 +72,7 @@ export type FactsDeps = {
   /** Which default-branch commits the tree CI tested at a PR head holds (git and GitHub; `fromDefault`). */
   tested: TestedHolds;
   /**
-   * Readings of autorepin pins GitHub gave outside the reducer's transaction (`readPins`), by instruction: why it still waits,
+   * Readings of autorepin pins GitHub gave outside the reducer's transaction (`readPins`), by upstream id: why it still waits,
    * or null once it can run. An autorepin with none keeps the reading its wait holds.
    */
   pins: ReadonlyMap<string, string | null>;
@@ -800,23 +800,23 @@ export function pausesOf(o: { row: ItemRow; repo: string; repoOn: boolean; pipel
  * `github` and the registered poll reads the pin outside the reducer's transaction (`readPins`). Until a reading exists, the
  * wait's own last reading stands. No GitHub read happens here.
  */
-function repinWaits(deps: FactsDeps, text: string, mirrored: string | null | undefined, wait: Wait | null, upstream: ItemKey): Omit<RepinFacts, "item"> {
+function repinWaits(deps: FactsDeps, r: RepinOf, mirrored: string | null | undefined, wait: Wait | null): Omit<RepinFacts, "item"> {
   if (mirrored === "OPEN") return { waits: "the upstream pull request is open" };
-  const target = repinTarget(text);
-  if (!target || target === "off" || (mirrored !== undefined && (mirrored !== "MERGED" || target.via === null))) return { waits: null };
-  const via = target.via === null ? {} : { via: target.via };
-  if (deps.pins.has(text)) {
-    const why = deps.pins.get(text) ?? null;
+  if (mirrored !== undefined && (mirrored !== "MERGED" || r.via === null)) return { waits: null };
+  const via = r.via === null ? {} : { via: r.via };
+  const key = itemId(r.upstream);
+  if (deps.pins.has(key)) {
+    const why = deps.pins.get(key) ?? null;
     return why === null ? { waits: null } : { waits: why, on: "github", ...via };
   }
-  const last = wait?.kind === "github" && wait.detail.what === "upstream" && wait.detail.item && itemId(wait.detail.item) === itemId(upstream) ? wait.detail.reason : undefined;
+  const last = wait?.kind === "github" && wait.detail.what === "upstream" && wait.detail.item && itemId(wait.detail.item) === key ? wait.detail.reason : undefined;
   return { waits: last ?? "not read from GitHub yet", on: "github", ...via };
 }
 
 /**
  * Reads the pins of an item's live autorepins from GitHub while it waits `github` on an upstream (the registered poll), outside
- * any transaction; the reducer passes them in as FactsDeps.pins. Empty for an item in any other wait. A failed read gives no
- * reading, so the wait's last one stands and the next poll reads again.
+ * any transaction; the reducer passes them in as FactsDeps.pins, by upstream id. Empty for an item in any other wait. A failed
+ * read gives no reading, so the wait's last one stands and the next poll reads again.
  */
 export async function readPins(db: Db, item: ItemKey, o?: { read?: (db: Db, target: RepinTarget) => Promise<RepinPin> }): Promise<Map<string, string | null>> {
   const out = new Map<string, string | null>();
@@ -824,11 +824,11 @@ export async function readPins(db: Db, item: ItemKey, o?: { read?: (db: Db, targ
   if (!row || row.wait?.kind !== "github" || row.wait.detail.what !== "upstream") return out;
   const read = o?.read ?? ((d: Db, t: RepinTarget) => repinPin(d, t));
   const live = (await liveTasksMany(db, [item])).get(keyOf(item)) ?? [];
-  for (const text of new Set(repinTextsOf([...live, ...row.requests]))) {
-    const target = repinTarget(text);
-    if (!target || target === "off") continue;
-    const pin = await read(db, target).catch(() => null);
-    if (pin) out.set(text, pin.state === "wait" ? pin.why : null);
+  for (const r of repinsOf([...live, ...row.requests])) {
+    const key = itemId(r.upstream);
+    if (out.has(key)) continue;
+    const pin = await read(db, { ref: { owner: null, name: r.upstream.repo, number: r.upstream.number }, via: r.via }).catch(() => null);
+    if (pin) out.set(key, pin.state === "wait" ? pin.why : null);
   }
   return out;
 }
@@ -950,9 +950,12 @@ const headOf = (repo: string, number: number, head: string): string => `${repo}#
 const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduce<string | null>((a, x) => (x && (a === null || x > a) ? x : a), null);
 const dayStartOf = (now: string): string => `${now.slice(0, 10)}T00:00:00.000Z`;
 const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) + 86_400_000).toISOString();
-/** The instructions of the autorepins among these tasks and specs. */
-const repinTextsOf = (specs: readonly (Task | TaskSpec)[]): string[] =>
-  specs.flatMap((s) => (s.kind === "do" && s.trigger.preset === "autorepin" && s.instruction !== null && (!("state" in s) || s.state === "queued" || s.state === "running") ? [s.instruction] : []));
+/** A live or requested autorepin's upstream pull request and the branch its merge must reach, as its task names them. */
+type RepinOf = { upstream: ItemKey; via: string | null };
+/** The upstreams of the autorepins among these tasks and specs (TaskTrigger.upstream). */
+const repinsOf = (specs: readonly (Task | TaskSpec)[]): RepinOf[] =>
+  specs.flatMap((s) => (s.kind === "do" && s.trigger.preset === "autorepin" && s.trigger.upstream && (!("state" in s) || s.state === "queued" || s.state === "running")
+    ? [{ upstream: s.trigger.upstream, via: s.trigger.via ?? null }] : []));
 const prState = (s: string | null | undefined): "open" | "merged" | "closed" => (s === "OPEN" ? "open" : s === "MERGED" ? "merged" : "closed");
 
 /**
@@ -1014,25 +1017,25 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const issueKeys = present.filter((k) => rowOf(k).kind === "issue");
   const implKeys = issueKeys.flatMap((k) => { const n = rowOf(k).prNumber; return n === null ? [] : [{ repo: k.repo, number: n }]; });
   const permPairs = present.flatMap((k) => { const as = runsAs(rowOf(k)); return as ? [{ login: as, repo: k.repo }] : []; });
-  // The upstream pull requests of live and requested autorepins (design 7.1), in any tracked repository.
-  const repinTexts = new Map(present.map((k) => [keyOf(k), repinTextsOf([...(live.get(keyOf(k)) ?? []), ...rowOf(k).requests])]));
-  const allTracked = [...repinTexts.values()].some((x) => x.length) ? [...(await loadTrackedRepos(db)).keys()] : [];
-  const upstreamOf = (text: string): ItemKey | null => { const r = repinTarget(text); return r && r !== "off" ? trackedDep(allTracked, r.ref) : null; };
-  // What the items wait on (found links) and the items that wait on them, read with the autorepins' upstreams.
-  const foundOf = (k: ItemKey): ItemLink[] => (links.from.get(keyOf(k)) ?? []).filter((l) => l.source !== "command");
-  const dependentKeys = [...new Map(present.flatMap((k) => (links.to.get(keyOf(k)) ?? []).map((l) => [keyOf(l.item), l.item] as const))).values()];
+  // The upstream pull requests of live and requested autorepins (design 7.1), as their tasks name them.
+  const repinOf = new Map(present.map((k) => [keyOf(k), repinsOf([...(live.get(keyOf(k)) ?? []), ...rowOf(k).requests])]));
+  // What the items wait on (found links, less what a person ignored) and the items that wait on them.
+  const foundOf = (k: ItemKey): ItemLink[] => (links.from.get(keyOf(k)) ?? []).filter((l) => l.source !== "command" && !linkIgnored(rowOf(k).ignored, l));
+  const dependentKeys = [...new Map(present.flatMap((k) => (links.to.get(keyOf(k)) ?? []).filter((l) => l.source !== "command").map((l) => [keyOf(l.item), l.item] as const))).values()];
   // The other repos the links name: an item of one that is not public is shown without its name.
   const linkRepos = [...new Set(present.flatMap((k) => [...(links.from.get(keyOf(k)) ?? []).map((l) => l.on.repo), ...(links.to.get(keyOf(k)) ?? []).map((l) => l.item.repo)]))];
   const upKeys = [...new Map([
-    ...[...repinTexts.values()].flat().flatMap((x) => { const u = upstreamOf(x); return u ? [[keyOf(u), u] as const] : []; }),
+    ...[...repinOf.values()].flat().map((r) => [keyOf(r.upstream), r.upstream] as const),
     ...present.flatMap((k) => foundOf(k).map((l) => [keyOf(l.on), l.on] as const)),
   ]).values()];
+  // A cycle of waits is followed only for a PR with goal merge that waits on a link; the wait graph is read once for all of them.
+  const cycleCandidates = present.some((k) => rowOf(k).kind === "pr" && rowOf(k).goal === "merge" && foundOf(k).length > 0);
   const mergeLimit = limits.get("merge")?.perDay ?? null;
   const limitSince = maxIso(dayStartOf(now), limits.get("merge")?.resetAt) ?? dayStartOf(now);
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, tokens, snapshot, envs, merged, own, reads, quiet, dependents, prDeps, linkRepoRows] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, tokens, snapshot, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys), loadFailedBatches(db, prKeys),
     loadPermissions(db, permPairs), loadUserTokenStatus(db, [...new Set(permPairs.map((p) => p.login))]),
@@ -1047,6 +1050,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
     dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
     loadPrDeps(db, prKeys),
+    cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
   ]));
 
@@ -1149,38 +1153,39 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     return (await readKnownBuildInto(deps.knownBuild, repo, head)) ?? "unread";
   };
 
-  /** An item's relations (LinkFacts); the cycle is followed only for a PR on its way to a merge that waits on an open one. */
-  const linkFactsOf = async (k: ItemKey, row: ItemRow, tasks: readonly Task[], itemHead: string | null): Promise<LinkFacts> => {
+  /**
+   * An item's relations (LinkFacts). What waits on it: the open dependants with goal merge, not parked, whose link to it they
+   * did not ignore. A cycle is followed in the wait graph for a PR with goal merge, and the first PR of the chain by repo and
+   * number asks; the others wait on their links.
+   */
+  const linkFactsOf = (k: ItemKey, row: ItemRow, tasks: readonly Task[], itemHead: string | null): LinkFacts => {
     const key = keyOf(k);
     const neededBy = new Map<string, ItemKey>();
+    const people = new Map<string, string>();
     for (const l of links.to.get(key) ?? []) {
-      if (l.source === "command" && !l.taskLive) continue;
-      const r = dependents.get(keyOf(l.item)), w = r?.wait;
-      if (r?.goal && w?.kind === "item" && w.detail.why === "upstream-pr") neededBy.set(keyOf(l.item), l.item);
+      if (l.source === "command") continue;
+      const r = dependents.get(keyOf(l.item));
+      if (!r || r.goal !== "merge" || r.parked || r.state === "merged" || r.state === "closed" || linkIgnored(r.ignored, l)) continue;
+      neededBy.set(keyOf(l.item), l.item);
+      for (const login of [r.started?.login, r.approved?.login]) if (login && login !== AUTO_RULE) people.set(login.toLowerCase(), login);
     }
     const waitsOn = foundOf(k).map((l): WaitLink => {
-      const st = upstreams.get(keyOf(l.on))?.state, text = autoRepinText(l.on);
+      const st = upstreams.get(keyOf(l.on))?.state;
       // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
-      const ran = tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.instruction === text && x.state === "done");
-      return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
+      const ran = tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(l.on) && x.state === "done");
+      return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, head: l.source === "manifest" ? l.head : null, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
     });
     // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
     const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests((files.get(key) ?? []).map((f) => f.path));
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
-    // The chain is followed only when the item's wait would change (it does not wait on its first open link yet), and so asked by
-    // the PR whose wait closes the cycle; an item asking about a cycle keeps following it, so the question holds while it does.
-    const firstOpen = waitsOn.find((l) => l.state === "open");
-    const w = row.wait;
-    const waitsThere = !!firstOpen && w?.kind === "item" && w.detail.why === "upstream-pr" && !!w.detail.item && keyOf(w.detail.item) === keyOf(firstOpen.item);
-    const cycle = row.goal === "merge" && firstOpen && !waitsThere ? await findWaitCycle(db, k) : null;
-    const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(cycle ?? [])];
+    const chain = row.kind === "pr" && row.goal === "merge" && waitsOn.length ? findCycle(waitGraph, k) : null;
+    const cycle = chain ? { chain, asks: chain.every((x) => x.repo > k.repo || (x.repo === k.repo && x.number >= k.number)) } : null;
+    const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? [])];
     const hidden = [...new Set(named.map((x) => x.repo).filter((r) => r !== k.repo && linkRepoRows.get(r)?.visibility?.toLowerCase() !== "public"))];
-    // The head's manifests are read outside the transaction (src/deps/links.ts), and the item is reduced again.
-    if (reads && row.goal && deferred && depsReadDue(stored, itemHead!, nowMs)) deps.readLater!(`deps:${key}@${itemHead}`, () => import("../deps/links.ts").then((m) => m.refreshItemLinks(db, k)));
     return {
-      waitsOn, neededBy: [...neededBy.values()],
+      waitsOn, neededBy: [...neededBy.values()], neededByPeople: [...people.values()],
       depsUnread: readState === "due" || readState === "backoff",
       ...(readState === "gave-up" && stored?.fail ? { depsGaveUp: { head: itemHead!, fails: stored.fail.count } } : {}),
       ...(cycle ? { cycle } : {}), ...(hidden.length ? { hidden } : {}),
@@ -1209,12 +1214,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};
-    for (const text of repinTexts.get(key) ?? []) {
-      const u = upstreamOf(text);
-      if (u) repins[text] = { item: u, ...repinWaits(deps, text, upstreams.get(keyOf(u))?.state, row.wait, u) };
-    }
+    for (const r of repinOf.get(key) ?? []) repins[itemId(r.upstream)] ??= { item: r.upstream, ...repinWaits(deps, r, upstreams.get(keyOf(r.upstream))?.state, row.wait) };
     const itemHead = headOfItem(k);
-    const linkFacts = await linkFactsOf(k, row, tasks, itemHead);
+    const linkFacts = linkFactsOf(k, row, tasks, itemHead);
     const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key), readyAt: pool.readyAt.get(k.repo) });
     const base = { item: k, row, now, question, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, ...(releasedAt !== null && { released: releasedAt }), repins, links: linkFacts, paced: pacedOf(effects) };
 

@@ -436,13 +436,17 @@ async function applyReading(db: Db, req: Request, s: RequestStore, targets: Targ
       const own = await s.ownRunner(db, login, key.repo, form, quiet.has(itemId(key)));
       if (!own.ready && !(form === "read-only" && own.why === "busy")) { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(form, own.why) }); continue; }
     }
-    const ok = applicable(row, reading.commands, (facts.links?.waitsOn ?? []).map((l) => l.item));
+    const linked = (facts.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
+    const ok = applicable(row, reading.commands, linked);
     if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const question = facts.question?.state === "open" ? facts.question : null;
     const head = facts.kind === "pr" ? facts.github.head : null;
     // The head the person saw is the one a start accepts; without the surface's, the head when the request arrived.
     const seen = facts.kind === "pr" ? req.head ?? head : null;
-    const applied = applyCommands(row, reading.commands, by, { question, head, seenHead: seen, live: facts.live, author: facts.github.author, ...(req.replyTo && req.via !== "github" ? { replyRef: req.replyTo } : {}) });
+    const applied = applyCommands(row, reading.commands, by, {
+      question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))],
+      ...(req.replyTo && req.via !== "github" ? { replyRef: req.replyTo } : {}),
+    });
     const base = { item: key, at: now, ...(eventKey ? { key: eventKey } : {}), ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands };
     await s.reduce(db, question && answersQuestion(reading.commands) ? { ...base, kind: "answer", questionId: question.id } : { ...base, kind: "command" });
     const v = await s.view(db, key);

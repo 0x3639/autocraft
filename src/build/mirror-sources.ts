@@ -79,7 +79,7 @@ function lockSources(a: Answer): { repos: string[] } | { note: string } {
 }
 
 /** The dependency manifests an answer holds, by path; null when the repository could not be read. */
-function depFiles(a: Answer): Map<string, string> | null {
+export function depFiles(a: Answer): Map<string, string> | null {
   if ("error" in a || !a.node) return null;
   const node = a.node;
   const out = new Map<string, string>();

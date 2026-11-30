@@ -69,7 +69,7 @@ Webhooks bring changes in seconds, and the org-wide poll becomes a backstop (bel
 
 `POST /webhooks/github` needs no session. It checks `X-Hub-Signature-256` (HMAC-SHA256 of the raw body, constant-time compare) before parsing and answers 401 for a wrong signature or when no secret is set, 413 over 1 MB. From a verified delivery it takes only the repository's full name and the item number (for completed check suites, the pull requests the event lists whose base repository is this one, or the open ones at its head commit), and only for tracked repos. It writes one row per item to `sync_requests`, so a burst of events collapses, and answers 202. Payload text is neither stored nor logged and never reaches a prompt.
 
-**The backstop poll** (`pollReason` in `src/mirror.ts`). The sync run still starts every minute, runs its chores (activity, default-branch CI, releases, the app sweep, security landing) on their own schedules, and polls GitHub only when a poll is due. Each verified delivery records that webhooks arrive (`sync_state.webhook_at`, at most every 30 seconds per process; the first record of a process also stores its start in `webhook_started_at`). A run polls when:
+**The backstop poll** (`pollReason` in `src/mirror.ts`). The sync run still starts every minute, runs its chores (activity, PR head dependency manifests, default-branch CI, releases, the app sweep, security landing) on their own schedules, and polls GitHub only when a poll is due. Each verified delivery records that webhooks arrive (`sync_state.webhook_at`, at most every 30 seconds per process; the first record of a process also stores its start in `webhook_started_at`). A run polls when:
 
 - webhooks are not set up (no app or no webhook secret), no delivery has arrived yet, or a tracked repo was never read in full;
 - the last poll started 15 minutes ago or more;
@@ -832,6 +832,8 @@ Layout: `<root>/{repo.git,releases,app,data,cache,config}` (`app` is a symlink t
 ### Rolling back to an older release
 
 Redeploy the older commit with its bare repo's hook. A release migrates the schema it expects, but leaves tables and triggers that newer code added. On Postgres a release does not migrate a database that a newer release migrated (the `schema_generation` setting is above its own, from src/db/pg-generation.ts): it logs that and serves on the newer schema, so old processes left running during a rollout never migrate back. To have an older release migrate, delete the `schema_generation` and `schema_stamp` settings before it starts.
+
+A person's `ignore <pull request>` is kept on the item's row (`item_state.ignored`); releases before that kept it as an `item_links` row, which the upgrade moves once. An ignore that an older release records while a newer one already runs (old and new pods side by side during a rollout, or after a rollback and a new upgrade) is not moved: the PR waits on that link again, and the ignore must be sent again.
 
 ## Running in a container
 

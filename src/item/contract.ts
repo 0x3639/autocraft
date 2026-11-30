@@ -249,18 +249,27 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * GitHub lets no app push, whatever its permissions.
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
+export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent";
+
 /**
- * `upstream-closed`: a PR waits on another PR (LinkFacts.waitsOn) that was closed without a merge. `needed-by`: items with a goal
- * wait on this PR, which nobody started. `dependency-cycle`: the PR waits on an item that, along a chain of waits, waits on it.
+ * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
+ * without a merge; `detail` names it. `dependency-cycle`: it and the PRs it waits on wait on each other (LinkFacts.cycle);
+ * `detail` names the chain.
  */
-export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "upstream-closed" | "needed-by" | "dependency-cycle";
+export type LinkRule = "upstream-closed" | "dependency-cycle";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
-  /** `taskId` null: carried over at the cut-over, or `pr` names the closed implementation PR (2.8 check 6). */
-  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number }
-  /** `taskId` null: carried over at the cut-over, or a later head of a rule-approved PR has sensitive content (2.7). */
-  | { kind: "decision"; head: string | null; taskId: number | null }
+  /**
+   * `taskId` null: carried over at the cut-over, `pr` names the closed implementation PR (2.8 check 6), or `neededBy` names the
+   * items with goal merge that wait on this PR, which nobody started (2.7 check 6).
+   */
+  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[] }
+  /**
+   * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
+   * names a decision about the PR's dependency links.
+   */
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
   /** `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. */
@@ -287,8 +296,11 @@ export type Question = {
   withdrawn?: { at: string; why: string };
 };
 
-/** What `next()` asks for; `ask()` (src/item/questions.ts) stores it. */
-export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause };
+/**
+ * What `next()` asks for; `ask()` (src/item/questions.ts) stores it. `inbox`: people beside the item's own starter, approver
+ * and conversation whose inbox shows it (a needed-by question: the dependants' starters and approvers).
+ */
+export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause; inbox?: string[] };
 
 // ---- the item row (2.1, 8.1) ----------------------------------------------------------------------------------------------
 
@@ -300,6 +312,12 @@ export type Recommendation = { text: string; commands: Command[] };
 
 /** A pending `ask author` (design 7.1): posted to the author; it holds wait `author` until their push or comment after `at`. */
 export type AuthorAsk = { by: By; at: string; text?: string };
+
+/**
+ * A person's `ignore <pull request>`: the PR goes on without its link to `item`, the text link for good and a pin while the
+ * head the pin was read at is `head` (the PR's head when the person said it).
+ */
+export type Ignored = { item: ItemKey; head: string | null };
 
 /** The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). */
 export type MergeQueued = { head: string; mode: "direct" | "batch"; at: string };
@@ -363,6 +381,8 @@ export type ItemRow = {
   prNumber: number | null;
   /** A red-main PR's targets, set by the reducer from `PrFacts.redMain`; null for any other item. `queueOf` reads it. */
   redMain: FailingTest[] | null;
+  /** A person's `ignore`s (design 7.1): the links to these items that the PR goes on without. */
+  ignored: Ignored[];
   version: number;
   updatedAt: string;
 };
@@ -625,8 +645,8 @@ type FactsBase = {
   /** When newly deployed code last released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it ends infra waits from before it. */
   released?: string;
   /**
-   * The upstream pull requests of the item's live and requested autorepins, keyed by the task's instruction (the target as
-   * written); none for a target that names no tracked repository.
+   * The upstream pull requests of the item's live and requested autorepins, keyed by the upstream's id (`TaskTrigger.upstream`);
+   * none for an autorepin whose target names no tracked repository.
    */
   repins: Record<string, RepinFacts>;
   /** The item's relations to other items (src/deps/links.ts); absent reads as none. */
@@ -634,20 +654,24 @@ type FactsBase = {
 };
 
 /**
- * What an item waits on and what waits on it. `waitsOn`: the relations found without a command (a PR head that pins a commit
- * or branch of another tracked repo's PR, or a text that says it depends on one), each with the other item's state as the
- * mirror has it (`unknown`: the mirror does not have it). A person's autorepin is held by its own task (`repins`).
- * `atHead`: a manifest link was read at the item's current head (a text link always is). `repinRan`: an automatic autorepin
- * of that PR ended on this item. `neededBy`: the items with a goal that wait on an item and have a link to this one.
- * `depsUnread`: the PR head's manifests are not read yet (src/deps/policy.ts readsDeps), so a pin on an open PR may still be
- * unknown; `depsGaveUp`: their reads failed past the bound (depsReadState), and the PR goes on without them. `cycle`: the chain
- * of waits from this item that comes back to it (findWaitCycle). `hidden`: the other repos named here whose items this item's
+ * What an item waits on and what waits on it. `waitsOn`: the relations the mirror found (a PR head that pins a commit or branch
+ * of another tracked repo's PR, or a text that says it depends on one), without those a person ignored, each with the other
+ * item's state as the mirror has it (`unknown`: the mirror does not have it). A person's autorepin is held by its own task
+ * (`repins`). `atHead`: a manifest link was read at the item's current head (a text link always is). `repinRan`: an automatic
+ * autorepin of that PR ended on this item. `neededBy`: the open items with goal merge, not parked, that have a link to this
+ * item they did not ignore; `neededByPeople`: their starters and approvers. `depsUnread`: the PR head's manifests are not read
+ * yet (src/deps/policy.ts readsDeps), so a pin on an open PR may still be unknown; `depsGaveUp`: their reads failed through
+ * the infra retry series (depsReadState), and the PR goes on without them. `cycle`: a chain of PRs with goal merge that wait
+ * on each other through this one (the chain from this item to the one that waits on it); `asks`: this item is the one the
+ * cycle asks on (the first of the chain by repo and number). `hidden`: the other repos named here whose items this item's
  * viewers may not see (not public, and not its own repo).
  */
 export type LinkFacts = {
-  waitsOn: WaitLink[]; neededBy: ItemKey[]; depsUnread: boolean; depsGaveUp?: { head: string; fails: number }; cycle?: ItemKey[]; hidden?: string[];
+  waitsOn: WaitLink[]; neededBy: ItemKey[]; neededByPeople: string[]; depsUnread: boolean; depsGaveUp?: { head: string; fails: number };
+  cycle?: { chain: ItemKey[]; asks: boolean }; hidden?: string[];
 };
-export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; atHead: boolean; repinRan: boolean };
+/** `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. */
+export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean };
 
 /**
  * The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). `on: "github"`:
@@ -769,8 +793,11 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | ReplyEvent
   | NoteEvent
   | { kind: "auto-eligible" }
-  /** An item started or stopped waiting on this one (`from`): a question for its dependants may be due or gone. */
-  | { kind: "dependents-changed"; from: ItemKey }
+  /**
+   * The dependency links of `from` (this item, or one linked to it) changed, or `from` started, stopped or parked work that
+   * waits on its links: what the item waits on, what waits on it and a cycle through it are read again.
+   */
+  | { kind: "links-changed"; from: ItemKey }
   /** The app's permissions on the owner's repositories changed, and the item's failed-twice question came from a push GitHub refused for them: the tries reset. */
   | { kind: "permissions-granted"; owner: string }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }

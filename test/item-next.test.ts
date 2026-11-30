@@ -19,7 +19,7 @@ function row(over: Partial<ItemRow> = {}): ItemRow {
   return {
     item: { repo: REPO, number: 7 }, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null,
     acceptedHead: "aaa1111", seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, version: 1, updatedAt: NOW, ...over,
+    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], version: 1, updatedAt: NOW, ...over,
   };
 }
 
@@ -345,9 +345,12 @@ describe("next() on a pull request", () => {
     assert.deepEqual(lost.ask.recommendation, [{ word: "merge", fullReview: true }]);
   });
 
-  test("a PR that depends on another PR, through the real link reads: waits, is repinned once, asks on a cycle, and goes on past failed reads", async () => {
+  test("a PR that depends on another PR, through the stored links: waits, is repinned once, asks on a cycle, and goes on past failed reads", async () => {
     const { connectDb } = await import("./helpers/raw-db.ts");
-    const { refreshItemLinks, ignoreTextLink } = await import("../src/deps/links.ts");
+    const { computeLinks } = await import("../src/deps/links.ts");
+    const { failPrDeps, savePrDeps } = await import("../src/data/deps/index.ts");
+    const { DEPS_GIVE_UP_FAILS } = await import("../src/deps/policy.ts");
+    const { readDeps } = await import("../src/deps/reader.ts");
     const { loadFacts } = await import("../src/item/facts.ts");
     const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
     const { insertTask, moveTask } = await import("../src/data/task/index.ts");
@@ -371,53 +374,59 @@ describe("next() on a pull request", () => {
       return item;
     };
     const app5 = await start("app", 5), app8 = await start("app", 8), lib30 = await start("lib", 30), app9 = await start("app", 9);
-    const pins = (rev: string) => async () => new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\n`]]);
-    const now = () => NOW;
+    // What the mirror stores for a read of the head, and the links it finds from it (src/deps/links.ts).
+    const readAt = async (item: { repo: string; number: number }, rev: string) => {
+      const { loadItems } = await import("../src/data/mirror/index.ts");
+      const head = (await loadItems(db, [item], "pr")).get(`${item.repo}#${item.number}`)!.head_oid!;
+      const r = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\n`]]));
+      await savePrDeps(db, item, { head, ecosystems: r.ecosystems, pins: r.pins, readAt: NOW });
+      await computeLinks(db, item, NOW);
+    };
     const checked = { review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null } };
     // The rest of the facts are this file's; the relations come from the stored links.
     const linksOf = async (item: { repo: string; number: number }, at = NOW) => (await loadFacts(db, item, at))!.links;
     const decideAt = async (item: { repo: string; number: number }, head = "aaa1111") => decide(pr({ item, row: approved({ item }), ...checked, github: { ...pr().github, head }, links: await linksOf(item) }));
 
-    await refreshItemLinks(db, app5, { files: pins(UP), now });
+    await readAt(app5, UP);
     const open = await decideAt(app5);
     assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "lib#12" && open.wait.detail.why === "upstream-pr", "it waits on the open upstream PR");
     assert.equal(decide(pr({ row: row({ goal: "review", started: MIRA }), links: await linksOf(app5) })).type, "start-task", "a review goal gets its review now");
 
     // The upstream merges: the link stays while the head pins it, and one autorepin starts.
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
-    await refreshItemLinks(db, app5, { files: pins(UP), now });
     const merged = await decideAt(app5);
     assert.ok(merged.type === "start-task" && merged.task.kind === "do" && merged.task.trigger.preset === "autorepin" && merged.task.requestedBy === null, "the merge starts an autorepin");
     const repin = await insertTask(db, { ...merged.task, item: app5 }, NOW);
     await moveTask(db, repin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
     // A repin that left the pin as it was is not tried again; one that moved it to the merge commit drops the link.
     await db.script(`UPDATE items SET head_oid = '${H2}' WHERE repo = 'app' AND number = 5`);
-    await refreshItemLinks(db, app5, { files: pins(UP), now });
+    await readAt(app5, UP);
     assert.equal((await decideAt(app5, H2.slice(0, 7))).type, "merge", "no second repin at the new head");
     await db.script(`UPDATE items SET head_oid = '${"1".repeat(40)}' WHERE repo = 'app' AND number = 5`);
-    await refreshItemLinks(db, app5, { files: pins(MAIN), now });
+    await readAt(app5, MAIN);
     assert.deepEqual((await linksOf(app5))?.waitsOn, [], "a pin on the default branch head names no PR");
 
-    // Two PRs whose texts depend on each other: both ask, and dropping one text link ends it.
-    await refreshItemLinks(db, app8, { files: async () => new Map(), now });
-    await refreshItemLinks(db, lib30, { files: async () => new Map(), now });
+    // Two PRs whose texts depend on each other: the first by repo and number asks, the other waits, and an ignore ends it.
+    await computeLinks(db, app8, NOW);
+    await computeLinks(db, lib30, NOW);
     const cycle = await decideAt(app8);
-    assert.ok(cycle.type === "ask" && cycle.ask.cause.kind === "cannot" && cycle.ask.cause.rule === "dependency-cycle", "a cycle asks");
+    assert.ok(cycle.type === "ask" && cycle.ask.kind === "decision" && cycle.ask.cause.kind === "decision" && cycle.ask.cause.rule === "dependency-cycle", "a cycle asks for a decision");
     assert.deepEqual(cycle.ask.options?.[0]?.commands, [{ word: "ignore", target: "lib#30" }]);
-    await ignoreTextLink(db, app8, "lib#30", NOW);
-    await refreshItemLinks(db, app8, { files: async () => new Map(), now });
+    const other = await decideAt(lib30);
+    assert.ok(other.type === "wait" && other.wait.ref === "app#8", "the other PR of the cycle waits on its link");
+    const r8 = (await loadItemRow(db, app8))!;
+    await writeItemRow(db, { ...r8, ignored: [{ item: lib30, head: "e".repeat(40) }] }, r8.version);
     assert.deepEqual((await linksOf(app8))?.waitsOn, [], "an ignored text link stays out");
-    assert.ok((await decideAt(lib30)).type === "wait", "the other side waits on an open PR without a cycle");
+    const after = await linksOf(lib30);
+    assert.ok(after?.cycle === undefined && (await decideAt(lib30)).type === "wait", "the other side waits on an open PR without a cycle");
 
-    // Failed manifest reads hold the merge, then let it go after the bound.
-    const later = (min: number) => () => new Date(Date.parse(NOW) + min * 60_000).toISOString();
-    await refreshItemLinks(db, app9, { files: async () => null, now: later(0) });
-    assert.equal((await linksOf(app9, later(0)()))?.depsUnread, true, "an unread head holds the merge");
-    await refreshItemLinks(db, app9, { files: async () => { throw new Error("must wait for the backoff"); }, now: later(0.5) });
-    await refreshItemLinks(db, app9, { files: async () => null, now: later(1) });
-    await refreshItemLinks(db, app9, { files: async () => null, now: later(3) });
-    const gaveUp = await linksOf(app9, later(3)());
-    assert.ok(!gaveUp?.depsUnread && gaveUp?.depsGaveUp?.fails === 3, "after three failed reads it goes on");
+    // Failed manifest reads hold the merge, then let it go once the retry series ran out.
+    for (let n = 1; n <= DEPS_GIVE_UP_FAILS; n++) {
+      assert.equal((await linksOf(app9))?.depsUnread, true, `an unread head holds the merge after ${n - 1} failed reads`);
+      await failPrDeps(db, app9, "9".repeat(40), "GitHub did not answer", NOW);
+    }
+    const gaveUp = await linksOf(app9);
+    assert.ok(!gaveUp?.depsUnread && gaveUp?.depsGaveUp?.fails === DEPS_GIVE_UP_FAILS, "past the retry series it goes on");
   });
 
   test("a dependency in the text counts only right after its words, outside comments, code and quotes", async () => {
@@ -427,23 +436,25 @@ describe("next() on a pull request", () => {
     assert.deepEqual(refs("<!-- depends on lib#1 -->\n> depends on lib#2\n```\ndepends on lib#3\n```\n`needs lib#4`\nThis depends heavily on lib#5.\nFixes #3"), []);
   });
 
-  test("the upstream PR nobody started asks its own maintainers, not as a draft, and hides a private dependant's name", () => {
+  test("the upstream PR nobody started recommends review and merge to the dependants' people, not as a draft, and hides a private dependant's name", () => {
     const up = { repo: "acme/lib", number: 12 };
     const dependant = { repo: REPO, number: 7 };
-    const upstream = (r: ItemRow, o: Partial<PrFacts> = {}) => decide(pr({ item: up, row: row({ ...r, item: up }), links: { waitsOn: [], neededBy: [dependant], depsUnread: false }, ...o }));
+    const links = { waitsOn: [], neededBy: [dependant], neededByPeople: ["mira"], depsUnread: false };
+    const upstream = (r: ItemRow, o: Partial<PrFacts> = {}) => decide(pr({ item: up, row: row({ ...r, item: up }), links, ...o }));
     const asked = upstream(row());
-    assert.ok(asked.type === "ask" && asked.ask.cause.kind === "cannot" && asked.ask.cause.rule === "needed-by" && asked.ask.text.includes("acme/widget#7"));
+    assert.ok(asked.type === "ask" && asked.ask.kind === "recommendation" && asked.ask.cause.kind === "recommendation" && !!asked.ask.cause.neededBy && asked.ask.text.includes("acme/widget#7"));
+    assert.deepEqual(asked.ask.inbox, ["mira"], "the question reaches the dependants' starters and approvers");
     assert.notEqual(upstream(approved()).type, "ask");
     assert.notEqual(upstream(row(), { github: { ...pr().github, draft: true } }).type, "ask", "a draft is not asked");
-    const hidden = decide(pr({ item: up, row: row({ item: up }), links: { waitsOn: [], neededBy: [dependant], depsUnread: false, hidden: [REPO] } }));
+    const hidden = decide(pr({ item: up, row: row({ item: up }), links: { ...links, hidden: [REPO] } }));
     assert.ok(hidden.type === "ask" && !hidden.ask.text.includes("widget"), "a private repo's PR is not named");
   });
 
   test("an autorepin waits while its pin is not ready, and the surge breaker pauses only outside authors' automatic work", () => {
-    const text = "craft-libs#12 via next";
-    const repin = task("do", { requestedBy: MIRA, instruction: text, trigger: { preset: "autorepin" }, scope: "push" });
-    const live = { pushing: { task: repin, claimed: false }, readOnly: [] };
     const upstream = { repo: "acme/craft-libs", number: 12 };
+    const text = "acme/craft-libs#12";
+    const repin = task("do", { requestedBy: MIRA, instruction: "craft-libs#12 via next", trigger: { preset: "autorepin", upstream, via: "next" }, scope: "push" });
+    const live = { pushing: { task: repin, claimed: false }, readOnly: [] };
     const open = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: "the upstream pull request is open" } } }));
     assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "acme/craft-libs#12");
     // Merged but not on its via branch: only GitHub can say when that ends, so the wait names the branch for the poll.

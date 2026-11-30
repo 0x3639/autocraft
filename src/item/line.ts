@@ -189,7 +189,7 @@ function waitText(wait: Wait): string {
         case "log": return t("Waiting for GitHub to provide the CI log; ends when it is readable.");
         case "changes-requested": return t("{reviewer} requested changes; ends when they approve or dismiss the review.", { reviewer: d.reviewer ?? t("A reviewer") });
         case "mirror": return t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives.");
-        case "deps": return t("Waiting to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads or an hour, when it goes on without them. GitHub is re-read every {minutes} minutes.", { n: DEPS_GIVE_UP_FAILS, minutes: UPSTREAM_POLL_MS / 60_000 });
+        case "deps": return t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS });
         case "upstream": {
           const other = d.item ? itemName(d.item) : refTail(wait.ref);
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
@@ -253,9 +253,6 @@ function cannotWhy(rule: string | null): string {
     case "base-not-default": return t("The PR's base is not the default branch");
     case "cannot-push": case "fork-workflows": return t("AutoCraft cannot push to the PR's branch");
     case "ci-silent": return t("No check ran at this head");
-    case "upstream-closed": return t("A pull request it depends on was closed without merging");
-    case "needed-by": return t("Started work waits on this pull request, which nobody started");
-    case "dependency-cycle": return t("It and the pull requests it depends on wait on each other");
     default: return t("Only a person can do the next step");
   }
 }
