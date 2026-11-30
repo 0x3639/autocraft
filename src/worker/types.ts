@@ -39,6 +39,8 @@ export type ClaimedTask = {
   requires: Requires;
   plan: TaskStep[];
   sourceUrl: string;
+  /** The owner of the task's repo and of craft-fonts and craft-i18n: a worker has no database to look them up. */
+  owners?: Record<string, string>;
   /** Unified diff (git format, at most 1 MiB) applied to the source before the first step. */
   patch?: string;
   /** Warm cargo target dir: "use" starts from a copy, "build" stores the target dir when all steps pass. */

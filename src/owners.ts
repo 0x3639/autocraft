@@ -52,6 +52,12 @@ let missedAt = 0;
 // late never puts back an older owner list.
 let loads = 0;
 
+/** For a process with no database (a build pod, a Task Runner): takes the owner of each repo from the server's task. */
+export function adoptOwners(owners: Record<string, string> | undefined): void {
+  const rows: OwnerRow[] = Object.entries(owners ?? {}).filter(([, o]) => OWNER.test(o)).map(([name, owner]) => ({ name, owner }));
+  loadOwners(() => ({ rows, home: null }));
+}
+
 /** Reads the owners with `read`; the most recently loaded reader also refreshes the cache later. */
 export function loadOwners(read: () => OwnerTable): void {
   source = read;

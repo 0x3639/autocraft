@@ -27,6 +27,7 @@ import { markBuildStart, readBuildStart, trimTarget } from "../warm/trim.ts";
 import { readToolchain, toolchainRefusal, type BuiltWith } from "../warm/toolchain.ts";
 import { checkServiceUrl } from "./config.ts";
 import { WorkerApi } from "./client.ts";
+import { adoptOwners } from "../owners.ts";
 import { gateInputs } from "./environment.ts";
 import { collectArtifacts, contentTypeOf } from "./executor.ts";
 import { resolveGate } from "./gate.ts";
@@ -81,6 +82,7 @@ async function sourcePhase(e: PodEnv): Promise<number> {
   } catch (err) {
     return fail(`source: the task file is missing (${(err as Error).message})`);
   }
+  adoptOwners(t.owners);
   const src = join(e.work, "src");
   for (const d of [src, join(e.work, "target"), join(e.work, "cache", "cargo"), join(e.work, "ext"), join(e.work, "scratch"), ...t.steps.map((_, i) => join(e.work, "out", String(i)))]) {
     mkdirSync(d, { recursive: true });
