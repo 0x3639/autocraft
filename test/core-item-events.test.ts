@@ -2,7 +2,9 @@
 // first, a person's command once (not again as their GitHub comment), cost per run and for the item, and no staff text for viewers.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { addNotes, noteAudience, noteParticipants, unreadNotes } from "../src/data/item/index.ts";
 import { itemEvents } from "../src/dash/api/v2/events.ts";
+import { itemResponse, notesRead } from "../src/dash/api/v2/item.ts";
 import type { ItemEntry } from "../src/dash/api/v2/shapes.ts";
 import type { Req } from "../src/dash/types.ts";
 import { T0, world, type World } from "./world-db.ts";
@@ -89,4 +91,23 @@ test("a dashboard message shows its reply under it once the reply comes, and a n
   assert.equal(message?.kind === "said" && message.reply, "A clippy warning fails the build.");
   assert.equal(message?.kind === "said" && message.waiting, false);
   assert.ok(!after.entries.some((e) => e.kind === "event" && e.event === "reply"), "the reply is the message's, not an entry of its own");
+});
+
+test("reading an item leaves its notes unread until the pane says they were seen, and a note reaches only people who may read the item", async () => {
+  const w = (current = await (await world()).repo());
+  await w.pr(1);
+  await w.acting("op");
+  await w.db.prepare("INSERT INTO access (login, role) VALUES ('vic', 'viewer')").run();
+  await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 1, 'pr', 'working', ?)").run(T0);
+  const item = { repo: "app", number: 1 };
+  assert.deepEqual(await noteAudience(w.db, "app", ["OP", "vic", "stranger"], false), { to: ["op", "vic"], refused: ["stranger"] });
+  assert.deepEqual(await noteAudience(w.db, "app", ["op", "vic"], true), { to: ["op"], refused: ["vic"] }, "a viewer may not read a quiet item");
+
+  await addNotes(w.db, { item, from: "vic", to: ["op"], text: "@op look", at: at(1) });
+  assert.deepEqual(await noteParticipants(w.db, item), ["op"], "only people with write access join the question inbox");
+  const op = as("op", "operator");
+  await itemResponse(w.db, op, item);
+  assert.equal((await unreadNotes(w.db, "op")).length, 1, "reading the item marks nothing");
+  assert.deepEqual(await notesRead(w.db, { ...op, method: "POST", params: { repo: "app", n: "1" } }), { read: 1 });
+  assert.equal((await unreadNotes(w.db, "op")).length, 0);
 });
