@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
-import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
+import { HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
@@ -460,7 +460,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
-  if (end.end === "infra" || end.outcome === "failed") {
+  if (end.end === "infra" || end.end === "stopped" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
@@ -560,12 +560,17 @@ function postReply(it: Intent, task: Task, result: TaskResult, body: string): vo
 }
 
 /** The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. */
-function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd, tries: Tries, at: string, fns: PureFns): void {
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd, tries: Tries, at: string, fns: PureFns): void {
   const d: RetryDecision = fns.retryRule(tries, end, at);
-  const work = end.end === "outcome";
+  // A progress stop that does not go on counts as a failed work try (the retry rule's `why` names it).
+  const work = end.end === "outcome" || end.end === "stopped";
   const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, sessionId: null, ...patch } });
-  const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: work ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
+  const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: end.end === "outcome" ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
   switch (d.type) {
+    case "continue":
+      // The same try goes on in the stopped run's session and workspace (src/task/session.ts continuation), so the session stays bound.
+      it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, notBefore: null } });
+      break;
     case "retry-now":
       // A harness kind's try gives the same answer again at the same head (a conflicting update conflicts again), so its
       // failure ends the task as a counted try and next() picks what follows: check 13 starts `conflict` (design 5.2).

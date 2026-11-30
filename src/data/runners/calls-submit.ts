@@ -62,6 +62,27 @@ export async function failLease(db: Db, lease: LiveLease, f: { error: string; sk
 }
 
 /**
+ * A run its helper stopped at a progress limit (Submit.limit): the call fails at once, with no retry of its own and no cool-off
+ * strike, since neither the runner nor the call's text failed; `stop` (JSON {limit, lastText}) tells its caller to go on from the
+ * workspace (src/task/session.ts). The attempt's run keeps the tokens and the failure text. False when the lease was not the one named.
+ */
+export async function stopLease(db: Db, lease: LiveLease, a: { error: string; stop: string; usage: Tokens | null; duration: number; output?: Uint8Array }, now: number): Promise<boolean> {
+  const q = queryDb(db);
+  const ok = await db.write(async () => {
+    const up = await q.run(q.k.updateTable("main.remote_calls").set({
+      state: "failed", error: a.error, stop: a.stop, ended_at: now, lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, progress: null,
+      usage: a.usage ? JSON.stringify(a.usage) : null, duration_ms: a.duration,
+    }).where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash));
+    if (Number(up.changes) !== 1) return false;
+    await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
+    if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: a.error, summary: "stopped at its limit", ...(a.output && { output: a.output }) }]);
+    return true;
+  });
+  if (ok) dropQueueCache(db);
+  return ok;
+}
+
+/**
  * The safety-filter case: the call goes back to the queue once without using an attempt (`to`, decided by the pure `refusalRetry`), or fails as refused when
  * `to` is null. Neither counts toward the login's cool-off. Update, tombstone and run finish in one transaction. False when the lease was not the one named.
  */

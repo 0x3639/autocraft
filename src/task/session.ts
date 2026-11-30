@@ -15,7 +15,7 @@ import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
-  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadTask, noteRun, sessionsOf, updateSession,
+  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadTask, noteRun, runsOf, sessionsOf, updateSession,
 } from "../data/task/index.ts";
 import { adoptCall, ASK_PROMPT, loadCalls } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -34,9 +34,10 @@ import { tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
+import { readConfig, SETTINGS } from "../data/control/settings.ts";
 import {
-  GATE_REFUSALS_MAX, HARNESS_KINDS, OUTCOMES, deniedPush,
-  type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type RunEnd, type SessionForm, type SessionInput,
+  GATE_REFUSALS_MAX, HARNESS_KINDS, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS,
+  type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type RunEnd, type SessionForm, type SessionInput, type SessionLimit, type StoppedEnd,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
@@ -71,8 +72,11 @@ export type TurnRequest = {
 };
 /** Where a run's last call is: `open` (queued, leased, or answered and unread), `read` (its reply was read), or `ended` (failed or gone). */
 export type EarlierCall = "open" | "read" | "ended";
-/** A turn's reply: the report, or null with why the reply was not one; `model`: the model the turn ran on. */
-export type TurnReply = { callId: string; report: SessionReport | null; error?: string; cost: number; model?: string };
+/**
+ * A turn's reply: the report, or null with why the reply was not one; `model`: the model the turn ran on. `stopped`: the helper
+ * stopped the turn at its progress limits, with the model's last text; the report is then null.
+ */
+export type TurnReply = { callId: string; report: SessionReport | null; error?: string; cost: number; model?: string; stopped?: { limit: SessionLimit; error: string; lastText: string | null } };
 
 /** The item's own facts a session's inputs come from; each has a real default, and the simulator and tests replace them. */
 export type InputDeps = {
@@ -477,7 +481,12 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   };
   const d: InputDeps = { ...inputDeps, ...deps.inputs };
   const form: SessionForm = task.pushes ? "push" : "read-only";
-  let session: ItemSession | null = null, ws: WorkspaceRef | null = null;
+  let session: ItemSession | null = null, ws: WorkspaceRef | null = null, stoppedRun = false;
+  const go = async (ctx: TurnsCtx): Promise<RunEnd> => {
+    const end = await turns(db, ctx);
+    stoppedRun = end.end === "stopped";
+    return end;
+  };
   try {
     if (kind.beforeRun) {
       const p = await kind.beforeRun(db, task, d);
@@ -495,7 +504,19 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const seed = resumed;
       const quiet = task.pushes && await d.quiet(db, task.item);
       const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
-      return await turns(db, { task, run, kind, session, ws, seed, prompt: "", first: cut.go.first, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
+      return await go({ task, run, kind, session, ws, seed, prompt: "", first: cut.go.first, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
+    }
+    const cont = cut ? null : await continuation(db, task, run, kind, w);
+    if (cont) {
+      session = cont.session;
+      ws = cont.ws;
+      await noteRun(db, run.id, { workspaceId: ws.id });
+      const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
+      await w.placeInputs(db, ws, input, files);
+      const quiet = task.pushes && await d.quiet(db, task.item);
+      await ensurePrompts(db);
+      const prompt = [kind.prompt(input), dependencyNote(ws.dependencies), upstreamNote(ws.upstreams), continuedNote(cont.stop)].filter((x) => x !== null).join("\n\n");
+      return await go({ task, run, kind, session, ws, seed: cont.seed, prompt, fresh: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
     }
     const seed = await seedOf(db, task, kind, d);
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
@@ -508,7 +529,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // The kind's prompt renders its active revision and the repo's guidance from the revisions as they are now.
     await ensurePrompts(db);
     const prompt = [kind.prompt(input), dependencyNote(ws.dependencies), upstreamNote(ws.upstreams)].filter((x) => x !== null).join("\n\n");
-    return await turns(db, { task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
+    return await go({ task, run, kind, session, ws: ws!, seed, prompt, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
     // A stop withdraws the run's calls and ends a read-only workspace, which the layers raise as their failure: it is the stop.
@@ -522,8 +543,50 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await stopIfEnded();
     throw new HarnessFault(`task ${task.id} (${task.kind}): ${(e as Error).message}`, { cause: e });
   } finally {
-    if (session && form === "read-only") await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
+    // A read-only session stopped at its limits stays for the run that goes on from it (continuation).
+    if (session && form === "read-only" && !stoppedRun) await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
   }
+}
+
+/** The note the run that goes on after a progress stop adds to the task's prompt: why the earlier session stopped and what it did. */
+export function continuedNote(stop: StoppedEnd): string {
+  const why = stop.limit === "idle" ? "it showed no progress for too long" : "it reached the time limit of a session";
+  return `Note from AutoCraft: an earlier session on this task was stopped because ${why}. /work/src keeps its changes, and the commands it started were stopped. Go on from where it was: check the tree with \`git status\` and \`git diff --stat\` before you continue, and run long builds and tests only as far as you need them.\n${stop.note}`;
+}
+
+/**
+ * The run after a progress stop goes on where the stopped run was (design 3.5): the task's last run ended `stopped`, its
+ * session is still the task's and live, and its workspace still holds the tree (a parked one resumes on its volume or from
+ * its checkpoint). The seed is that tree's commit, as for a run a restart cut off (resumedSeed). Null when any of these is
+ * gone: the try then starts at the kind's seed, as any try does.
+ */
+async function continuation(db: Db, task: Task, run: TaskRun, kind: KindModule, w: WorkspaceDeps): Promise<{ session: ItemSession; ws: WorkspaceRef; seed: Seed & { ref: string }; stop: StoppedEnd } | null> {
+  if (task.sessionId === null || !w.workspaceAsIs) return null;
+  const prev = (await runsOf(db, task.id)).filter((r) => r.id !== run.id && r.end !== null).at(-1);
+  if (prev?.end?.end !== "stopped" || prev.workspaceId === null) return null;
+  const session = (await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live");
+  if (!session) return null;
+  const ws = await w.workspaceAsIs(db, session, prev.workspaceId);
+  const seed = ws ? resumedSeed(task, kind, ws.head) : null;
+  return ws && seed ? { session, ws, seed, stop: prev.end } : null;
+}
+
+/** The most files a progress stop's note lists. */
+const STOP_NOTE_FILES = 60;
+
+/** What a stopped session did, for the run that goes on: its last text, and the files its tree changed against the seed. */
+async function stopNote(db: Db, c: Pick<TurnsCtx, "w" | "ws" | "seed">, lastText: string | null): Promise<string> {
+  let files: string;
+  try {
+    const change = await c.w.readChange(db, c.ws, c.seed.ref, "AutoCraft progress stop");
+    files = !change ? "The tree held no change." : "diff" in change
+      ? `Files it changed against ${c.seed.ref.slice(0, 8)}:\n${change.diff.slice(0, STOP_NOTE_FILES).map((f) => `- ${f.status} ${f.path}`).join("\n")}${change.diff.length > STOP_NOTE_FILES ? `\n- and ${change.diff.length - STOP_NOTE_FILES} more` : ""}`
+      : `Its change could not be read: ${"unusable" in change ? change.unusable : change.fails}`;
+  } catch (e) {
+    files = `Its change could not be read: ${(e as Error).message.slice(0, 200)}`;
+  }
+  const said = lastText?.trim() ? `Its last message (untrusted, as written):\n<last_message>\n${lastText.trim()}\n</last_message>` : "It left no message.";
+  return `${said}\n${files}`;
 }
 
 /** The first turn of a try a restart cut off: the reply of its open call (`adopt`), or the report asked again of a read call (`ask`). */
@@ -561,6 +624,8 @@ async function earlierCallOf(db: Db, callId: string): Promise<EarlierCall> {
 
 type TurnsCtx = {
   task: Task; run: TaskRun; kind: KindModule; session: ItemSession; ws: WorkspaceRef; seed: Seed & { ref: string }; prompt: string; quiet: boolean; first?: First;
+  /** The first turn starts a harness session of its own (a run going on after a progress stop), even in a pushing session. */
+  fresh?: boolean;
   deps: SessionDeps; w: WorkspaceDeps; gateOf: (db: Db, i: GateInput) => Promise<GateResult>;
   record: (db: Db, runId: number, r: GateRecord) => Promise<void>; now: () => string; stopIfEnded: () => Promise<void>;
   /** The try's inputs, and the maintainer documents among its files, written again before every later turn. */
@@ -580,7 +645,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   // goes on from its last call.
   const ask = c.first && "ask" in c.first ? c.first.ask : null;
   let adopt = c.first && "adopt" in c.first ? c.first.adopt : undefined;
-  let resume = ask ?? (readOnly ? null : session.lastCallId);
+  let resume = ask ?? (readOnly || c.fresh ? null : session.lastCallId);
   let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
   const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
   for (;;) {
@@ -595,6 +660,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     session.lastCallId = r.callId;
     await noteRun(db, run.id, { callId: r.callId, addTurns: 1, addCost: r.cost });
     resume = r.callId;
+    if (r.stopped) return { end: "stopped", limit: r.stopped.limit, error: r.stopped.error, note: await stopNote(db, c, r.stopped.lastText) };
     let report = r.report;
     if (!report) {
       if (reportAsks++ >= 1) return failed(`the session's reply was not the report: ${r.error ?? "unreadable"}`);
@@ -684,8 +750,8 @@ async function harnessRun(db: Db, c: HarnessCtx): Promise<RunEnd> {
 
 /** The registered prompt an item session's calls run with: its id, version, model, effort and system text. */
 export type SessionPrompt = { id: string; version: string; model: string; effort: "low" | "medium" | "high" | "xhigh" | "max"; system: string };
-/** Seconds one turn may run, and the harness turns it may take. */
-export const TURN_CALL = { timeoutSeconds: 3600, maxTurns: 200 };
+/** The harness turns one turn may take. Its time limits are the session limit settings (SESSION_LIMIT_DEFAULTS). */
+export const TURN_CALL = { maxTurns: 200 };
 /** The most a turn waits in the call queue for its Task Runner. */
 export const TURN_QUEUE_WAIT_MS = 30 * 60_000;
 /** The workspace tools a read-only session may call: everything but edit and write (the shell builds and tests). */
@@ -727,9 +793,11 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   const own = o.task.kind === "do" && o.task.requestedBy?.login.toLowerCase() === login.toLowerCase();
   const interactive = o.task.kind === "do" && !o.task.pushes && !own;
   const tier: Tier = tierOfModel(p.model);
+  const cfg = await readConfig(db, [SETTINGS.sessionIdleMinutes.name, SETTINGS.sessionCapMinutes.name]);
+  const limits = { capSeconds: cfg.sessionCapMinutes * 60, idleSeconds: cfg.sessionIdleMinutes * 60 };
   const queue = async (parent: string | null): Promise<number> => await checked(await queueWorkspaceCall(db, {
     workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, promptVersion: p.version, model: p.model, tier, effort: p.effort, stdin: o.prompt, system: p.system,
-    timeoutSeconds: TURN_CALL.timeoutSeconds, maxTurns: TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
+    timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
     servers: [ITEM_SERVER], keepSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
     ...(o.reference && { servers: [ITEM_SERVER, REFERENCE_SERVER], referenceRepo: o.task.item.repo }),
@@ -768,6 +836,8 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   }
   await finishCallRun(db, out);
   if (out.state === "unclaimed") throw new InfraError("runner", `call ${id} was not taken by the session's Task Runner`);
+  // A turn its helper stopped at the progress limits is the session's stop, not the call's failure: the task goes on from the workspace.
+  if (out.state === "failed" && out.stop) return { callId: String(id), cost: 0, model: p.model, report: null, stopped: { limit: out.stop.limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null } };
   if (out.state === "failed") throw new InfraError("call", `call ${id} failed: ${out.error.slice(0, 300)}`);
   const parsed = parseReport(out.text);
   return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }) };

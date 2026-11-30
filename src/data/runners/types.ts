@@ -40,6 +40,8 @@ export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: {
 export type PollRow = {
   id: number; state: CallState; reply: string | null; error: string | null; progress: string | null; runId: number | null; leasedAt: number | null; attempt: number;
   consumedAt: number | null; usage: string | null; turns: number | null; sessionId: string | null;
+  /** A failed call its helper stopped at a progress limit: JSON {limit, lastText} (remote_calls.stop). */
+  stop: string | null;
 };
 /** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats. */
 /** The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall. */

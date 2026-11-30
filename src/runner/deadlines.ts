@@ -2,7 +2,8 @@
 // prompt's time limit, times its attempts, plus a turn for each lint round, times the items of the job. The registry's `maxMin` (src/stages/registry.ts) is the floor from the history of finished jobs;
 // the deadline is the larger of the two, so a job is never stopped while the code would still let it work.
 import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
-import { TRY_TURNS_MAX, TURN_CALL, TURN_QUEUE_WAIT_MS } from "../task/session.ts";
+import { TRY_TURNS_MAX, TURN_QUEUE_WAIT_MS } from "../task/session.ts";
+import { SESSION_LIMIT_DEFAULTS } from "../task/contract.ts";
 import { stepMaxMin } from "../stages/registry.ts";
 
 /** How long a part of the runner's work fails before it counts as failing (the health check, and which failure it shows). */
@@ -62,11 +63,11 @@ const margin = (min: number): number => Math.ceil(min * 1.25) + 5;
 
 /**
  * The item core's task job (src/runner/core-steps.ts): one try of one task, at most TRY_TURNS_MAX turns, each waiting for
- * its Task Runner at most TURN_QUEUE_WAIT_MS and running at most its call's time limit.
+ * its Task Runner at most TURN_QUEUE_WAIT_MS and running at most a session's hard cap (the default; most turns end far sooner).
  */
 const CORE_BOUNDS: Record<string, () => { bound: number; longest: number }> = {
   task: () => {
-    const turn = TURN_CALL.timeoutSeconds / 60 + TURN_QUEUE_WAIT_MS / 60_000;
+    const turn = SESSION_LIMIT_DEFAULTS.capMinutes + TURN_QUEUE_WAIT_MS / 60_000;
     return { bound: TRY_TURNS_MAX * turn, longest: turn };
   },
 };

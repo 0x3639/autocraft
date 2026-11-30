@@ -24,6 +24,13 @@ test("three infra failures back off, the fourth is wait infra, and they are not 
   assert.ok(d.type === "backoff" && Date.parse(d.until) - Date.parse(T0) === 5 * 60_000);
 });
 
+test("a progress stop goes on once per head; the next stop at the head is a failed try", () => {
+  const stop = { end: "stopped" as const, limit: "cap" as const, error: "timed out", note: "" };
+  assert.equal(retryRule(resetTries("h1", null), stop, T0).type, "continue");
+  assert.equal(retryRule({ ...resetTries("h1", null), stops: 1 }, stop, T0).type, "retry-now");
+  assert.equal(retryRule({ ...resetTries("h1", null), stops: 1, work: 1 }, stop, T0).type, "failed-twice");
+});
+
 test("a second work failure at a head asks failed-twice; a new head starts over", () => {
   assert.equal(retryRule(resetTries("h1", null), failed, T0).type, "retry-now");
   assert.equal(retryRule({ ...resetTries("h1", null), work: 1 }, failed, T0).type, "failed-twice");
