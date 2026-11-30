@@ -106,8 +106,16 @@ test("core migrate maps every row of the 10.4 table through next(), once, and th
     assert.equal(await countOf(db, "item_state"), 0);
     await db.prepare("UPDATE jobs SET state = 'done'").run();
 
+    // A PR head read that marked a check bad for its several runs is read again; another head's read stays.
+    const headRead = (sha: string, bad: string | null) => db.prepare("INSERT INTO pr_head_failures (repo, head_sha, state, keys, reason, read_at) VALUES (?, ?, 'read', ?, NULL, ?)")
+      .run(APP, sha, JSON.stringify({ build: { steps: [], tests: [], summary: null, bad, runId: 1 } }), DAY_AGO);
+    await headRead("dup", "more than one check run carries its name");
+    await headRead("plain", null);
+
     const dry = await migrate(db, { dryRun: true, now: T });
     assert.deepEqual(dry.failed, []);
+    assert.equal(dry.rereadHeads, 1);
+    assert.equal(await countOf(db, "pr_head_failures"), 2);
     assert.equal(await countOf(db, "item_state"), 0);
     assert.equal(await countOf(db, "item_events"), 0);
     assert.equal(await countOf(db, "tasks"), 0);
@@ -119,6 +127,8 @@ test("core migrate maps every row of the 10.4 table through next(), once, and th
     assert.deepEqual(dry.rows, real.rows);
     assert.deepEqual(dry.byState, real.byState);
     assert.deepEqual(real.noLine, []);
+    assert.equal(real.rereadHeads, 1);
+    assert.deepEqual((await db.prepare("SELECT head_sha FROM pr_head_failures").all()).map((r) => (r as { head_sha: string }).head_sha), ["plain"]);
     assert.equal(((await db.prepare("SELECT state FROM fix_sessions").get()) as { state: string }).state, "ended");
 
     // Open items of tracked repos only, each with one row.

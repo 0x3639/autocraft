@@ -76,3 +76,27 @@ export function failureIds(keys: Record<string, CheckFailures>): Set<string> {
   }
   return out;
 }
+
+/**
+ * Reads made under the rule before a check's several runs at a head were compared from one of them: a check of several runs
+ * was marked bad with this reason, which made every comparison of its head fail. The cut-over (`core migrate`) drops these
+ * reads so the next comparison reads those heads again.
+ */
+const OLD_DUPLICATE_BAD = "more than one check run carries its name";
+
+/** The stored head reads (default branch and PR) with a check marked bad for several runs of its name: deleted unless `dryRun`; returns their count. */
+export async function dropDuplicateRunReads(db: Db, dryRun: boolean): Promise<number> {
+  const q = queryDb(db);
+  const pattern = `%${OLD_DUPLICATE_BAD}%`;
+  let n = 0;
+  for (const table of ["main_ci_failures", "pr_head_failures"] as const) {
+    if (dryRun) {
+      const r = (await q.all(q.k.selectFrom(table).select((eb) => eb.fn.countAll<number>().as("n")).where("keys", "like", pattern)))[0];
+      n += Number(r?.n ?? 0);
+    } else {
+      const rows = await db.write(() => q.all(q.k.deleteFrom(table).where("keys", "like", pattern).returning("repo")));
+      n += rows.length;
+    }
+  }
+  return n;
+}

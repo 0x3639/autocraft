@@ -22,6 +22,7 @@ import { endWorkspace } from "../build/workspaces.ts";
 import { loadTrackedRepos, loadTrips, readConfig, resumeTrips, SETTINGS } from "../data/control/index.ts";
 import { ensureItemRow, ensureItemRows, eventApplied, insertEventLine, loadItemRows, writeItemRow } from "../data/item/index.ts";
 import { insertTask, moveTask } from "../data/task/index.ts";
+import { dropDuplicateRunReads } from "../data/merge/index.ts";
 import type { Command } from "../commands/contract.ts";
 import { AUTO_RULE, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, itemId, type Ask, type AuthorAsk, type By, type Goal, type ItemKey, type ItemKind, type ItemRow, type Parked, type Part, type Reduced, type RunnerFacts, type State, type Surface, type Via } from "./contract.ts";
 import { loadRouteView, ruleTakesUp, runnerRoute } from "../runner/core-route.ts";
@@ -92,6 +93,8 @@ export type MigrationReport = {
   refused: string[];
   /** The old core's live breakers of its push stages and of the merge, with their reasons: retired by a real run, listed by a dry run. */
   breakers: { key: string; reason: string }[];
+  /** Stored head reads with a check marked bad for several runs of its name: deleted by a real run so they are read again, counted by a dry run. */
+  rereadHeads: number;
   /** Items whose migration failed, in a dry run; a real run stops at the first one instead. */
   failed: { item: ItemKey; error: string }[];
   dryRun: boolean;
@@ -360,7 +363,7 @@ const reviewStarted = (r: Reduced): boolean => r.next.type === "start-task" && r
 
 export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps: MigrateDeps = migrateDeps): Promise<MigrationReport> {
   const now = o.now;
-  const report: MigrationReport = { items: 0, byState: {}, rows: [], already: 0, existing: 0, noLine: [], notEligible: [], acceptedFromBase: [], fixSessions: [], refused: [], breakers: [], failed: [], dryRun: o.dryRun };
+  const report: MigrationReport = { items: 0, byState: {}, rows: [], already: 0, existing: 0, noLine: [], notEligible: [], acceptedFromBase: [], fixSessions: [], refused: [], breakers: [], rereadHeads: 0, failed: [], dryRun: o.dryRun };
   const count = (s: State, n = 1) => { report.byState[s] = (report.byState[s] ?? 0) + n; };
 
   // 1. Nothing of the old core may still be in flight, and the new core must not be running yet.
@@ -379,6 +382,9 @@ export async function migrate(db: Db, o: { dryRun: boolean; now: string }, deps:
   // live trips are retired; each is named in the report with its reason.
   const oldTrips = [...(await loadTrips(db)).values()].filter((t) => oldStageTrip(t.stage));
   report.breakers = o.dryRun ? oldTrips.map((t) => ({ key: t.stage, reason: t.reason })) : await resumeTrips(db, oldTrips.map((t) => t.stage), "migration");
+
+  // 2c. A check with several runs at a head is compared from one of them; reads that marked such a check bad are read again.
+  report.rereadHeads = await dropDuplicateRunReads(db, o.dryRun);
 
   // 3. Every item with intent.
   const old = await loadOldItems(db, RULE_STATUSES);
