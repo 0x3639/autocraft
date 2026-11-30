@@ -16,8 +16,9 @@ import { actRefusal } from "../github/identity.ts";
 import { ownedBy } from "../owners.ts";
 import { loadFacts } from "../item/facts.ts";
 import { reduceItem } from "../item/reduce.ts";
+import { loadRouteView, ownRunner } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
-import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type Part, type Question, type Reduced, type View } from "../item/contract.ts";
+import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type Part, type Question, type Reduced, type RunnerFacts, type RunnerWhy, type View } from "../item/contract.ts";
 import type { CommandPart, ItemRef, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands } from "./apply.ts";
 import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
@@ -39,6 +40,8 @@ export type RequestStore = {
   refusal(db: Db, login: string, repo: string, canWrite: ((repo: string) => Promise<boolean>) | undefined): Promise<{ code: RefusedCode; line: string } | null>;
   reduce(db: Db, event: ItemEvent): Promise<Reduced>;
   view(db: Db, item: ItemKey): Promise<View | null>;
+  /** Whether the sender's own Task Runner can take their `do` of this form on the repo now (core-route.ts ownRunner), and why not. */
+  ownRunner(db: Db, login: string, repo: string, form: "push" | "read-only"): Promise<RunnerFacts>;
 };
 
 export type RequestOptions = {
@@ -75,7 +78,24 @@ const STORE: RequestStore = {
   },
   reduce: reduceItem,
   view,
+  ownRunner: async (db, login, repo, form) => ownRunner(await loadRouteView(db, Date.now()), login, repo, "do", form),
 };
+
+/** Why a sender's `do` cannot run: it runs only on their own Task Runner (a conversation turn, design 7.2). */
+const NO_RUNNER_LINES: Partial<Record<RunnerWhy, () => string>> = {
+  offline: () => t("Nothing runs: questions and `do` requests run on your own Task Runner, and none of yours is connected. Connect a Task Runner to talk to the model."),
+  "quota-held": () => t("Nothing runs: questions and `do` requests run on your own Task Runner, and yours is at its usage limit."),
+  "login-refresh": () => t("Nothing runs: questions and `do` requests run on your own Task Runner, and yours is renewing its model login. Send it again in a few minutes."),
+  "no-model": () => t("Nothing runs: questions and `do` requests run on your own Task Runner, and yours offers no model they need."),
+};
+const noRunnerLine = (why: RunnerWhy | undefined): string =>
+  (why && NO_RUNNER_LINES[why]?.()) ?? t("Nothing runs: questions and `do` requests run on your own Task Runner, and yours is not ready.");
+
+/**
+ * Surfaces where the sender waits for the reply: a `do` their own Task Runner cannot take is refused at once. A GitHub comment's
+ * `do` waits on the item for their runner instead, and the CLI is the operator's.
+ */
+const LIVE_SURFACES: ReadonlySet<Request["via"]> = new Set(["dashboard", "discord", "agent"]);
 
 const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
 const sameItem = (a: ItemKey, b: ItemKey): boolean => a.repo === b.repo && a.number === b.number;
@@ -297,10 +317,15 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   }
 
   const note = reading.reader === "parser" ? "" : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
+  const asks = reading.commands.filter((c): c is Extract<Command, { word: "do" }> => c.word === "do");
   for (const { key, facts } of targets) {
     const row = facts.row;
     const no = await questionRefusal(db, s, req, facts, reading.commands);
     if (no) { results.push({ item: key, ok: false, ...no }); continue; }
+    if (asks.length && LIVE_SURFACES.has(req.via)) {
+      const own = await s.ownRunner(db, login, key.repo, asks.some((c) => c.form === "push") ? "push" : "read-only");
+      if (!own.ready) { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(own.why) }); continue; }
+    }
     const ok = applicable(row, reading.commands);
     if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const question = facts.question?.state === "open" ? facts.question : null;

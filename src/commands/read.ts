@@ -15,7 +15,9 @@ import { runModelStep, type ClaudeStep, type JevStep } from "../agents/step.ts";
 import { removeRunTexts } from "../data/inference/index.ts";
 import type { Db } from "../db/index.ts";
 import { homeOwner, knownOwner } from "../owners.ts";
-import { jevRequestOf } from "../prompts/index.ts";
+import { CLAUDE_PROMPTS, jevRequestOf } from "../prompts/index.ts";
+import { tierOfModel } from "../remote/mode.ts";
+import { interactiveTaker, ownTaker } from "../remote/takers.ts";
 import { askedQuestion, CONDITION, GUARD, MEANING_WORDS, parse, type ParseOptions } from "./parse.ts";
 import type { ItemRef, Parsed } from "./parsed.ts";
 import { addedWords, jevScore, NONE_CHOICE, parseTranslation, READ_MARGIN, READ_RUN_SCORE, READ_SECOND_SCORE, readState, scoreState, type ReadAsk, type ScoreAsk } from "./read-ask.ts";
@@ -162,10 +164,22 @@ async function translateOn(db: Db, id: "command.read" | "interactive.command-rea
   }
 }
 
-/** The sender's own Task Runner first; when it gives no answer, any Task Runner with a free Interactive slot, except for a quiet item (`ownOnly`). */
+/** The repos of the call's items, by name. */
+const reposOf = (a: ReadAsk): string[] => [...new Set([a.ref, ...a.items.map((i) => i.ref)].flatMap((r) => (r ? [r.split("#")[0]!.split("/").pop()!] : [])))];
+
+/**
+ * The sender's own Task Runner first; when it gives no answer, any Task Runner with a free Interactive slot, except for a quiet item
+ * (`ownOnly`). A call no Task Runner can take is not made, so the sender does not wait out its queue time for nothing.
+ */
 async function translate(db: Db, a: ReadAsk, login: string, o: { ownOnly: boolean }): Promise<Translation | null> {
+  const repos = reposOf(a);
+  const tier = (id: "command.read" | "interactive.command-read") => tierOfModel(CLAUDE_PROMPTS[id].models[0]!);
   try {
-    return await translateOn(db, "command.read", a, login) ?? (o.ownOnly ? null : await translateOn(db, "interactive.command-read", a));
+    const own = await ownTaker(db, login, { prompt_id: "command.read", repos, tier: tier("command.read") })
+      ? await translateOn(db, "command.read", a, login) : null;
+    if (own || o.ownOnly) return own;
+    return await interactiveTaker(db, { prompt_id: "interactive.command-read", repos, tier: tier("interactive.command-read") })
+      ? await translateOn(db, "interactive.command-read", a) : null;
   } finally {
     await removeRunTexts(db, { steps: [READ_STEP], finishedOnly: true }).catch(() => 0);
   }

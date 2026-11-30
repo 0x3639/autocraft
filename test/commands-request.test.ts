@@ -49,6 +49,7 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
       return {} as Reduced;
     },
     view: async () => ({}) as View,
+    ownRunner: async () => ({ first: "mira", ready: true }),
   };
   return { store, events, now: () => state };
 }
@@ -127,4 +128,20 @@ test("close on several items makes one effect per item", () => {
   const keys = [12, 13].map((number) =>
     applyCommands(rowOf({ item: { repo: "photocraft", number } }), [{ word: "close" }, { word: "ask-author" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] }, author: "dev" }).effects.map((e) => e.key));
   assert.equal(new Set(keys.flat()).size, 4);
+});
+
+test("a question from the dashboard with no Task Runner of the sender's own is refused at once; commands still run", async () => {
+  const offline = (w: ReturnType<typeof world>) => { w.store.ownRunner = async () => ({ first: "mira", ready: false, why: "offline" }); return w; };
+  const q = offline(world(rowOf(), null));
+  const r = await send("why does the export drop the alpha channel?", q, { via: "dashboard" });
+  assert.equal(r.kind, "refused");
+  assert.equal(r.kind === "refused" && r.code, "no-runner");
+  assert.equal(q.events.length, 0);
+
+  const m = offline(world(rowOf(), null));
+  assert.equal((await send("merge", m, { via: "dashboard" })).kind, "applied");
+
+  // On GitHub the question waits on the item for the sender's runner.
+  const g = offline(world(rowOf(), null));
+  assert.equal((await send("ask why does the export drop the alpha channel?", g)).kind, "applied");
 });

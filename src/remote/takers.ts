@@ -27,6 +27,7 @@ import { loadSweepState, loadTakerSignature, loadUserSettings, pickerLoginsOf, s
 import { canWriteOf, itemFilterIn, loadView, settingsOf, takersIn, type RemoteView, type Runner } from "./view.ts";
 import { itemFilterOf } from "./task-items.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
+import { slotsOf } from "./interactive-slots.ts";
 
 /** How long a queued call may have no taker before it is withdrawn, and a pipeline-on repo before the health check warns. */
 export const NO_TAKER_MS = scaled(10 * 60_000);
@@ -231,6 +232,15 @@ export const noTakerReason = (repos: readonly string[], step?: string, items?: r
 /** Whether one of `login`'s own Task Runners is a taker for a call bound to them (NewCall.forLogin) on `repos` now. */
 export async function ownTaker(db: Db, login: string, c: { prompt_id: string; repos: readonly string[]; tier: Tier }, nowMs: number = Date.now()): Promise<boolean> {
   return takerTestIn(await loadView(db, nowMs))({ ...c, forLogin: login });
+}
+
+/**
+ * Whether a fresh, ready Task Runner whose user keeps Interactive slots, with a model of `tier`, may take an interactive call on
+ * `repos` now (role rules and write permission); its slots may all be taken, so the call may still wait for one.
+ */
+export async function interactiveTaker(db: Db, c: { prompt_id: string; repos: readonly string[]; tier: Tier }, nowMs: number = Date.now()): Promise<boolean> {
+  const v = await loadView(db, nowMs), canWrite = canWriteOf(v.snapshot);
+  return takersIn(v).some((r) => slotsOf(settingsOf(v.snapshot, r.login).interactiveSlots, r.role) > 0 && r.tiers.has(c.tier) && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x)));
 }
 
 /** The error of a call withdrawn because the only Task Runners that would take it are on Manual only, which take no automatic work. */
