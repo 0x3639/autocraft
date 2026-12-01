@@ -147,7 +147,7 @@ test("close on several items makes one effect per item", () => {
 test("a question from the dashboard with no Task Runner of the sender's own is refused at once; commands still run", async () => {
   const offline = (w: ReturnType<typeof world>) => { w.store.ownRunner = async () => ({ first: "mira", ready: false, why: "offline" }); return w; };
   const q = offline(world(rowOf(), null));
-  const r = await send("why does the export drop the alpha channel?", q, { via: "dashboard" }, DASHBOARD);
+  const r = await send("ask why does the export drop the alpha channel?", q, { via: "dashboard" }, DASHBOARD);
   assert.equal(r.kind, "refused");
   assert.equal(r.kind === "refused" && r.code, "no-runner");
   assert.equal(q.events.length, 0);
