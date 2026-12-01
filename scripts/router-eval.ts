@@ -67,6 +67,7 @@ export function evalPlanOf(commands: readonly Command[], c: EvalCase): EvalPlan 
       case "review": add("review"); break;
       case "merge": if (x.fullReview) skills.unshift({ skill: "review", instructions: null, parts: null }); add("merge"); break;
       case "implement": if (x.reviewFirst) add("review"); add("implement", { instructions: x.instructions ?? null }); if (x.thenMerge) add("merge"); break;
+      case "plan": if (x.reviewFirst) add("review"); add("plan", { instructions: x.instructions ?? null }); if (x.thenMerge) add("merge"); break;
       case "fix": add("fix-up", { parts: x.parts }); break;
       case "do": {
         const to = skills.find((s) => s.skill === "fix-up" || s.skill === "review" || s.skill === "implement");
@@ -103,7 +104,8 @@ export function samePlan(got: EvalPlan, want: EvalPlan): boolean {
   if (got.kind !== want.kind) return false;
   if ((got.weight ?? null) !== (want.weight ?? null)) return false;
   if (want.kind !== "skills") return true;
-  const strip = (s: EvalSkill[] = []): EvalSkill[] => s.filter((x) => x.skill !== "weight");
+  // `plan` reviews the issue first when it has no review, so a review before a plan is the plan's own.
+  const strip = (s: EvalSkill[] = []): EvalSkill[] => s.filter((x, i, all) => x.skill !== "weight" && !(x.skill === "review" && all[i + 1]?.skill === "plan"));
   const a = strip(got.skills), b = strip(want.skills);
   return a.length === b.length && a.every((x, i) => {
     const y = b[i]!;
@@ -131,7 +133,7 @@ export async function runCase(c: EvalCase, deps: ReadDeps): Promise<{ got: EvalP
 
 /** The scores of one case. */
 export function score(c: EvalCase, got: EvalPlan, reader: string, proposed?: EvalPlan): CaseResult {
-  const unavailable = !!c.expect.skills?.some((s) => s.skill === "plan");
+  const unavailable = false;
   const outcome: Outcome = samePlan(got, c.expect) ? "correct" : got.kind === "unclear" ? "unclear" : "wrong";
   const wrongMergeClose = outcome === "wrong" && ((merges(got) && !merges(c.expect)) || (closes(got) && !closes(c.expect)) || (got.kind === "answer-yes" && c.expect.kind !== "answer-yes"));
   return { id: c.id, risk: c.risk, outcome, got, reader, wrongMergeClose, unavailable, proposedRight: outcome === "unclear" && c.expect.kind !== "unclear" && !!proposed && samePlan(proposed, c.expect) };
@@ -180,7 +182,7 @@ export type Report = { results: CaseResult[]; byRisk: Record<string, Record<Outc
 export function report(results: CaseResult[]): Report {
   const byRisk: Record<string, Record<Outcome, number>> = {};
   for (const r of results) {
-    const k = r.unavailable ? "plan (unavailable)" : r.risk;
+    const k = r.risk;
     byRisk[k] ??= { correct: 0, wrong: 0, unclear: 0 };
     byRisk[k]![r.outcome]++;
   }
