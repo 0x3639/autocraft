@@ -946,7 +946,7 @@ export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, 
 /** One check run of the app at a PR's commit, as written. */
 export type CheckRunWrite = {
   repo: string; number: number; head: string; name: string;
-  status: "in_progress" | "completed"; conclusion?: "success" | "neutral" | "failure" | "cancelled";
+  status: "in_progress" | "completed"; conclusion?: "success" | "neutral" | "failure" | "cancelled" | "timed_out";
   title: string; summary: string; detailsUrl: string | null;
   /** The output's details (GitHub keeps at most 65,535 characters) and its annotations (at most 50 per write). */
   text?: string; annotations?: CheckAnnotation[];

@@ -4,7 +4,8 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 
-export type CiConclusion = "success" | "failure" | "cancelled";
+/** `neutral`: the head is not run any more for a reason other than a newer head; `timed_out`: the build could not run (lost pod, no room, a timeout or out of memory), which reads as transient. */
+export type CiConclusion = "success" | "failure" | "cancelled" | "neutral" | "timed_out";
 export type CiPosted = "in_progress" | "completed" | "skipped";
 export type CiRunRow = {
   id: number; repo: string; number: number; head: string; taskId: number | null; attempts: number; state: "active" | "ended";

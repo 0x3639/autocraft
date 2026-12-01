@@ -15,7 +15,7 @@ import { exec as realExec, type Exec } from "../github/exec.ts";
 import { REPO_SETTINGS, addAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
 import {
   AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, insertCiRun, lastCompletedMainRun, loadCiRunsAt, loadLogTails, loadOpenCiRuns, loadTasks, restartCiRun, TERMINAL, updateCiRun,
-  type CiRunPatch, type CiRunRow, type TaskRecord,
+  type CiConclusion, type CiRunPatch, type CiRunRow, type TaskRecord,
 } from "../data/build/index.ts";
 import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
 import { createTask, warmKeyOf } from "../build/tasks.ts";
@@ -104,20 +104,26 @@ async function targetsOf(db: Db, repos: readonly string[]): Promise<{ targets: T
   return { targets, mains, isPublic: new Set(repos.filter((r) => rows.get(r)?.visibility === "public")) };
 }
 
+/** Why a run ends before its build did: `cancelled` for a newer head, `neutral` when its head is not run at all any more. */
+export type Superseded = { why: string; conclusion: "cancelled" | "neutral" };
+
 /**
  * Which active runs end because their head is not run any more, with the summary they end with: the repo's CI was turned off, the
- * PR closed or left the default branch, or a newer head came. On the default branch the oldest older run is kept while no run there
- * has completed since it was queued (`lastCompleted`: when the latest completed run ended, per repo).
+ * PR closed or left the default branch (neutral), or a newer head came (cancelled). On the default branch the oldest older run is
+ * kept while no run there has completed since it was queued (`lastCompleted`: when the latest completed run ended, per repo).
  */
-export function supersededRuns(active: readonly CiRunRow[], o: { on: ReadonlySet<string>; targets: readonly Target[]; lastCompleted: ReadonlyMap<string, string> }): Map<number, string> {
-  const out = new Map<number, string>();
+export function supersededRuns(active: readonly CiRunRow[], o: { on: ReadonlySet<string>; targets: readonly Target[]; lastCompleted: ReadonlyMap<string, string> }): Map<number, Superseded> {
+  const out = new Map<number, Superseded>();
   const want = new Map(o.targets.map((t) => [`${t.repo}#${t.number}`, t.head]));
   const olderMain = new Map<string, CiRunRow[]>();
   for (const r of active) {
-    if (!o.on.has(r.repo)) { out.set(r.id, `${CI_CHECK_NAME} was turned off for this repository`); continue; }
+    if (!o.on.has(r.repo)) { out.set(r.id, { why: `${CI_CHECK_NAME} was turned off for this repository`, conclusion: "neutral" }); continue; }
     const head = want.get(`${r.repo}#${r.number}`);
     if (head === r.head) continue;
-    if (r.number > 0) { out.set(r.id, head ? `Superseded by a newer commit (${short(head)})` : "The pull request was closed or no longer targets the default branch"); continue; }
+    if (r.number > 0) {
+      out.set(r.id, head ? { why: `Superseded by a newer commit (${short(head)})`, conclusion: "cancelled" } : { why: "The pull request was closed or no longer targets the default branch", conclusion: "neutral" });
+      continue;
+    }
     if (!head) continue;
     (olderMain.get(r.repo) ?? olderMain.set(r.repo, []).get(r.repo)!).push(r);
   }
@@ -126,7 +132,7 @@ export function supersededRuns(active: readonly CiRunRow[], o: { on: ReadonlySet
     const oldest = sorted[0]!;
     const done = o.lastCompleted.get(repo);
     const keep = !(done !== undefined && done > oldest.createdAt) ? oldest.id : null;
-    for (const r of sorted) if (r.id !== keep) out.set(r.id, `Superseded by a newer commit (${short(want.get(`${repo}#0`)!)})`);
+    for (const r of sorted) if (r.id !== keep) out.set(r.id, { why: `Superseded by a newer commit (${short(want.get(`${repo}#0`)!)})`, conclusion: "cancelled" });
   }
   return out;
 }
@@ -173,9 +179,9 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
   const cancelIds = active().filter((r) => gone.has(r.id) && r.taskId !== null).map((r) => r.taskId!);
   if (cancelIds.length) await cancelTasks(db, { ids: cancelIds }, ACTOR, () => "Superseded: AutoCraft CI no longer runs this head.");
   for (const r of active()) {
-    const why = gone.get(r.id);
-    if (why === undefined) continue;
-    if (await patch(r, { state: "ended", conclusion: "cancelled", summary: why, superseded: true, endedAt: iso(), ...(r.posted === null ? { posted: "skipped" } : {}) })) report.superseded++;
+    const end = gone.get(r.id);
+    if (end === undefined) continue;
+    if (await patch(r, { state: "ended", conclusion: end.conclusion, summary: end.why, superseded: true, endedAt: iso(), ...(r.posted === null ? { posted: "skipped" } : {}) })) report.superseded++;
   }
 
   // 3. Runs follow their tasks: an ended task ends its run (a lost pod is run once more); runs without a task get one while there is room.
@@ -231,6 +237,8 @@ async function queueTask(db: Db, r: CiRunRow, base: string): Promise<number> {
   });
 }
 
+const ENDED_TITLE: Record<CiConclusion, string> = { success: "All steps passed", failure: "Failed", cancelled: "Cancelled", neutral: "Not run", timed_out: "The build could not run" };
+
 type PostCtx = { isPublic: ReadonlySet<string>; finals: ReadonlyMap<number, FinalOutput>; deps: CiDeps; iso: () => string; nowMs: () => number; log: (line: string) => void };
 
 /**
@@ -258,14 +266,14 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
     const t = r.taskId === null ? null : fresh.get(r.taskId) ?? null;
     let out: { title: string; summary: string; text?: string; annotations?: CheckAnnotation[] };
     let status: "in_progress" | "completed";
-    let conclusion: "success" | "failure" | "cancelled" | undefined;
+    let conclusion: CiConclusion | undefined;
     let bytes = r.postedBytes;
     if (r.state === "ended") {
       status = "completed";
       conclusion = r.conclusion ?? "cancelled";
       // The task's own output (its failed step's tail and annotations) when the run ended with it; else the run's summary.
-      const ended = r.conclusion !== "cancelled" && r.taskId !== null ? (await loadTasks(db, [r.taskId])).get(r.taskId) : undefined;
-      out = c.finals.get(r.id) ?? (ended ? await finalOf(db, ended) : { title: r.conclusion === "cancelled" ? "Cancelled" : r.conclusion === "success" ? "All steps passed" : "Failed", summary: r.summary ?? "" });
+      const ended = r.conclusion !== "cancelled" && r.conclusion !== "neutral" && r.taskId !== null ? (await loadTasks(db, [r.taskId])).get(r.taskId) : undefined;
+      out = c.finals.get(r.id) ?? (ended ? await finalOf(db, ended) : { title: ENDED_TITLE[conclusion], summary: r.summary ?? "" });
     } else {
       status = "in_progress";
       // -1: posted while no step ran yet.

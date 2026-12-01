@@ -3364,7 +3364,7 @@ CREATE TABLE IF NOT EXISTS ci_runs (
   task_id INTEGER,                    -- the build task of the latest attempt; null before one was queued
   attempts INTEGER NOT NULL DEFAULT 0,
   state TEXT NOT NULL CHECK (state IN ('active', 'ended')),
-  conclusion TEXT CHECK (conclusion IN ('success', 'failure', 'cancelled')),
+  conclusion TEXT CHECK (conclusion IN ('success', 'failure', 'cancelled', 'neutral', 'timed_out')),
   summary TEXT,                       -- the check's summary once ended
   superseded INTEGER NOT NULL DEFAULT 0, -- 1: ended because its head stopped being the PR's or branch's (or CI was turned off); the head runs again if it comes back
   check_id TEXT,                      -- GitHub's check run id; null until posted
