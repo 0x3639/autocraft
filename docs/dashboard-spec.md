@@ -68,10 +68,11 @@ One list over every tracked item of the visible repos, each row with its label a
 
 One item pane. It reads the item (`GET /api/v2/items/<repo>/<n>`: `view()`'s label and state line, the open question, the numbered parts, the linked item, the head, whether the reader may act here and whether a model can read what they write now), its log (`GET /api/v2/items/<repo>/<n>/events?before=&limit=`) and, on its own tab, its GitHub side (`GET /api/v2/items/<repo>/<n>/github`).
 
-- **Chat.** The label and state line; what people said on every surface, each with AutoCraft's confirmation line, refusal or reply; one work row per task; GitHub activity folded; the open question last, with its numbered parts (marking those that block the merge) and what a yes runs. A page holds at most 100 entries; older ones load on request.
+- **Chat.** The label and state line; what people said on every surface, each with AutoCraft's confirmation line, refusal or reply, and Withdraw on a message whose work still waits for a Task Runner (its sender or an operator: the queued work is cancelled and the item is planned again; work already running cannot be withdrawn); one work row per task; GitHub activity folded; the open question last, with its numbered parts (marking those that block the merge) and what a yes runs. A page holds at most 100 entries; older ones load on request.
 - **Composer**, for readers who may act: one box that sends `POST /api/v2/request` (a command, an answer, a question to the model, or a note to a person). It says what a plain command runs before it is sent, and whether a model can read free text now.
 - **Events.** Every entry oldest first, filtered by People, AutoCraft or GitHub, bookkeeping folded, with the item's cost; a task unfolds its tries. Operators and maintainers see a task's summary and reply, a run's error and the link to its transcript; viewers see the lines without them. A line that names a repo hidden from the reader is left out.
 - **GitHub.** The item's text and conversation as the mirror has them, with the CI summary of a pull request's head.
+- **Duplicates.** The items the duplicate check paired with this one as duplicates (`duplicates` in the item read; `main` marks the one kept as the main item of its pair), behind an "n duplicates" marker after the state line. A quiet pull request among them is left out for a reader without internals.
 - A request's result names the event key of what the person said (`said`), and the log's entry for it carries the same key, so the page replaces its own copy of the message with the stored one.
 - A note to the reader leaves their inbox (Home, the rail's count, the agent's `my_items`) when the page shows it: the page sends `POST /api/v2/items/<repo>/<n>/notes/read` once the note is in view. Reading the item has no side effects.
 - A pull request's page sends its head back with a request, so a start accepts the head the reader saw.
@@ -103,14 +104,17 @@ A run's transcript (`/agents/<run>/transcript`, operators and maintainers of a r
 
 ### Stats (`/stats`)
 
-One page from `GET /api/progress` and `GET /api/v2/stats`, with a link to Downloads:
+One page from `GET /api/progress`, `GET /api/v2/stats`, `GET /api/v2/stats/headline`, `GET /api/v2/stats/cost` and `GET /api/v2/stats/rates`, with a link to Downloads:
 
+- **Last 7 or 30 days** (UTC days, today last): PRs merged and how many of them AutoCraft carried (a person started or approved it); PRs with a review task that ended; issues whose implement task pushed; the backlog change (items created minus items closed) with the open count now; merged per day, by AutoCraft and by others.
 - Tiles: open now (and when tracking began), done by AutoCraft (merged and closed), closed by others.
 - **Open items**: the open items by label, with the share started.
 - **Closed or merged since tracking began**: merged by AutoCraft, closed by AutoCraft, closed by others, with counts and shares.
 - **Items closed or merged per hour, by anyone**: the last 24 hours, with how many AutoCraft did.
 - **By repo**: a sortable table (cards on phones); repo names link to Items for that repo.
 - **Work of the last 7 days**: per task kind, how many tasks ended and how (pushed, replied, nothing to do, needs decision, failed, cancelled) and the tries lost to infrastructure; staff also see the cost, and how many turns reported none.
+- **Inference cost** (operators and maintainers): a 7, 30 or 90 day period; tiles for spend (and calls that reported no cost), calls and tokens; spend per UTC day stacked by model (the four models with the most spend, the rest as other models); a table by model, by step or by repo with calls, input, output, cache read, cache write and spend.
+- **Details**, folded: model calls per step per hour (last 24 hours) or day (last 7 days), one chart per step with a dot on buckets with failed calls, and the totals as a table. Read only while open.
 
 Charts are drawn by the app (no chart library) and give their numbers as text beside them.
 

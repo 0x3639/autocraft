@@ -23,6 +23,15 @@ const subsetsOf = <T>(xs: readonly T[]): T[][] =>
 /** Numbers as prose: "1", "1 and 3", "1, 3 and 4". */
 const listed = (ns: readonly number[]): string => (ns.length < 2 ? ns.join("") : `${ns.slice(0, -1).join(", ")} and ${ns[ns.length - 1]}`);
 
+/** How people ask for each weight, beside its number. */
+const WEIGHT_SAYS: Record<WeightWord, string> = {
+  urgent: "People say: urgent, asap, top priority, drop everything for this.",
+  high: "People say: high priority, prioritize this, bump it up, do this one first.",
+  low: "People say: low priority, no rush, whenever there is time, not important.",
+};
+/** The bare fix-up as a choice: the review's findings and nothing the message adds (a change of its own is "fix as written"). */
+const FIXUP_AS_IS = "Fix what the review found, as it stands (every finding nobody dropped), then come back; the message asks for the fix-up and describes no change of its own. People say: fix it, fix-up, address the findings. A message that describes a change of its own is not this choice.";
+
 /** An item of the message as the choices see it. */
 export type ChoiceItem = PlanItem;
 
@@ -88,8 +97,8 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
     const then = all((i) => i.approved) ? "then AutoCraft merges it on green CI, as it is approved for merge already."
       : items.some((i) => i.approved) ? "then the items approved for merge already merge on green CI, and the others are reviewed again, with no merge yet."
       : "then it comes back with one recommendation; no merge yet.";
-    add("fix as written", `Make the change the message describes, in its own words (a change no other choice names, or a part of the plan named in other words), ${then}`, { kind: "request", text });
-    add("fix as written and merge", "Make the change the message describes, in its own words, then merge.", skills(["fix", { instructions: text }], "merge"));
+    add("fix as written", `Make only the change the message describes, in its own words (a change no other choice names, or a part of the plan named in other words), and fix nothing else the review found; ${then}`, { kind: "request", text });
+    add("fix as written and merge", "Make only the change the message describes, in its own words, then merge.", skills(["fix", { instructions: text }], "merge"));
   }
   if (text && one?.planned) {
     add("change the plan", "Write the issue's plan again with the changes the message asks for, in its own words, and come back with it; nothing is implemented yet.", skills(["plan", { instructions: text }]));
@@ -102,11 +111,9 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
   for (const e of availableEntries()) {
     if (!offered(e, items)) continue;
     const plan = e.kind === "sequence" ? skills(...e.of) : e.kind === "skill" ? skills(e.id) : null;
-    if (plan) add(e.name, e.routerHint, plan);
+    if (plan) add(e.name, e.id === "fix-up" && prs ? FIXUP_AS_IS : e.routerHint, plan);
   }
-  if (all((i) => i.live)) {
-    for (const w of Object.keys(WEIGHT_WORDS) as WeightWord[]) add(w, `Change only its priority, to ${w} (${WEIGHT_WORDS[w]} of 10).`, { kind: "skills", skills: [{ skill: "weight" }], weight: WEIGHT_WORDS[w] });
-  }
+  for (const w of Object.keys(WEIGHT_WORDS) as WeightWord[]) add(w, `Change only its priority, to ${w} (${WEIGHT_WORDS[w]} of 10); no work starts. ${WEIGHT_SAYS[w]}`, { kind: "skills", skills: [{ skill: "weight" }], weight: WEIGHT_WORDS[w] });
   if (o.asks) add(ASK_CHOICE, "The message only asks a question about the item and asks for nothing to be done; AutoCraft answers it in words.", { kind: "question", text });
   add(NONE_CHOICE, "The message asks for something none of the other choices is, for several of them at once, or for nothing AutoCraft does.", null);
   return out;
@@ -137,10 +144,16 @@ export function jevChoice(answers: unknown, cands: readonly Candidate[]): Distri
   return out;
 }
 
-/** The steps a plan runs, whatever words its instructions carry: a fix-up in Haiku's words runs the steps of one in the message's. */
+/**
+ * The steps a plan runs, whatever words its instructions carry and whatever reason its close gives: a fix-up in Haiku's words runs the
+ * steps of one in the message's, and a close as a duplicate closes as a close does.
+ */
 const stepsOf = (p: RunPlan): string =>
   p.kind === "question" ? "question"
-    : JSON.stringify(planCommands(p).map((x) => JSON.stringify(x, (k, v: unknown) => ((k === "instructions" || k === "words") && typeof v === "string" ? "…" : v))).sort());
+    : JSON.stringify(planCommands(p).map((x) => JSON.stringify(x, (k, v: unknown) => ((k === "instructions" || k === "words") && typeof v === "string" ? "…" : k === "reason" ? undefined : v))).sort());
+
+/** Whether two plans run the same steps (stepsOf): Jev's choice and Haiku's plan agree. */
+export const sameSteps = (a: RunPlan, b: RunPlan): boolean => stepsOf(a) === stepsOf(b);
 
 /**
  * Jev's choice probability for a plan read elsewhere (Haiku's), and for its likeliest rival, on the one scale of the choice question:

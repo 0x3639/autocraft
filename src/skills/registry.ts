@@ -37,7 +37,7 @@ export type Task = "review" | "plan" | "implement" | "fix-up" | "pre-merge check
  */
 export type Step = { task: Task; optional?: true; back?: true };
 
-/** Sets how sure the router must be before it runs an entry (design 6): low 0.8, medium 0.9, high 0.95 and a clear lead. */
+/** Sets how sure the router must be before it runs an entry (design 6): low 0.75, medium 0.8, high 0.8 and a clear lead (read-ask.ts READ_BARS). */
 export type Risk = "low" | "medium" | "high";
 
 /**
@@ -119,7 +119,7 @@ export const SKILLS: readonly SkillDef[] = [
     does: tk("With findings listed, plans every one nobody dropped and fixes them. With nothing found yet, a full review runs first. Without a merge approval, AutoCraft fixes what it finds, apart from code that belongs upstream, and comes back with one recommendation. With merge, it makes the blocking and recommended fixes, the other findings become follow-ups, and it merges on green CI. fix alone means the same."),
     back: tk("When the work is done, with one recommendation. If the merge is approved: only at a blocker."),
     example: "fix-up and merge",
-    routerHint: "Fixes a pull request: the review's findings, the numbered parts the person names, or the change their own instructions describe, then comes back to them. People say: fix it, fix what the review found, fix 1 and 3, address the comments, also rename the flag. Instructions are passed to the model as written. Without a merge approval it comes back before any merge; fix-up and merge goes on to merge.",
+    routerHint: "Fixes what the review of a pull request found, or the numbered parts the person names, then comes back to them. People say: fix it, fix what the review found, fix 1 and 3, address the comments. Instructions are passed to the model as written, and the fix-up makes them beside the findings (fix-up: keep the old name too). A message that only describes a change of its own, with no word of the fix-up or the findings (rename the flag, add a test, rebase), is a request, not a fix-up. Without a merge approval it comes back before any merge; fix-up and merge goes on to merge.",
     applies: { kinds: PR }, takes: ["instructions", "parts"], steps: [{ task: "review", optional: true }, { task: "fix-up", back: true }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
   {

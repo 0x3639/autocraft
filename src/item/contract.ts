@@ -1,7 +1,7 @@
 // Core v2 contract: the item state machine (design 2, 5, 6, 8.3). One row per open item holds one of 7 states; `next(facts)`
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
-import type { Command } from "../commands/contract.ts";
+import type { Command, ReadRecord } from "../commands/contract.ts";
 import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
@@ -858,9 +858,9 @@ export type Next =
 // ---- events (2.4, 2.6) ----------------------------------------------------------------------------------------------------
 
 /** What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw. */
-export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null };
+export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null; read?: ReadRecord };
 /** `yes`: an unclear answer (`commands` null) the router read as a yes, too unsure to run: a proposal it answers stays open. */
-export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null; yes?: true };
+export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null; yes?: true; read?: ReadRecord };
 /**
  * A message a model reads after the request returned (src/commands/request.ts): its `read` job, keyed by the message's event
  * key, reads it and answers with a `reply`. The first item's event holds what the reading needs: every item the message was
@@ -879,13 +879,19 @@ export type ReplyFollow = { login: string; command: string; author?: string };
  */
 export type ReplyEvent = { kind: "reply"; to: string; text: string; replyTo?: { via: Via; ref: string; items?: ReplyLine[]; follow?: ReplyFollow } };
 /** A message from one person to others (`@login …`): shown and sent to them, never run. */
-export type NoteEvent = { kind: "note"; by: By; text: string; to: string[] };
+export type NoteEvent = { kind: "note"; by: By; text: string; to: string[]; read?: ReadRecord };
 /**
  * A message the chat router read as unclear, with a reading it proposes (src/commands/request.ts): nothing runs, and the reading
  * becomes the item's open question, whose yes runs `recommendation` (the validated plan's commands). `line`: the question's text,
  * the same reply on every surface.
  */
-export type ProposalEvent = { kind: "proposal"; by: By; text: string; recommendation: Command[]; line: string };
+export type ProposalEvent = { kind: "proposal"; by: By; text: string; recommendation: Command[]; line: string; read?: ReadRecord };
+/**
+ * A person takes back their command, answer or message (`said`, its event key; `from`, who sent it) before a Task Runner took
+ * the work it asked for: its queued tasks are cancelled and its requests waiting on the row dropped. A task already running
+ * stays, and a withdraw that finds nothing queued is refused.
+ */
+export type WithdrawEvent = { kind: "withdraw"; by: By; said: string; from: string };
 
 /**
  * Everything that can change an item (closed set). Item events carry the item; resource events carry re-check keys and
@@ -912,6 +918,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | ReplyEvent
   | NoteEvent
   | ProposalEvent
+  | WithdrawEvent
   | { kind: "auto-eligible" }
   /**
    * The dependency links of `from` (this item, or one linked to it) changed, or `from` started, stopped or parked work that

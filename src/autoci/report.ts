@@ -22,6 +22,60 @@ const fenced = (text: string): string => {
   return "```\n" + cut.replace(/```/g, "'''") + "\n```";
 };
 
+/** The log text of a check's output: under GitHub's 65,535 characters (counted in UTF-16 code units, as `length` does) with room for multi-byte text. */
+export const LOG_TEXT_MAX = 60_000;
+/** One step's log as the build stored it (build_task_logs keeps each chunk under its step). */
+export type StepLog = { step: string; text: string };
+
+/** A step's output under a heading, its end kept when `room` is short, with the count of the lines left out; null when almost nothing fits. */
+function stepBlock(step: string, raw: string, room: number): string | null {
+  const body = raw.replace(ANSI, "").replace(/```/g, "'''").replace(/\s+$/, "");
+  if (!body) return null;
+  const head = `### ${step}\n\n`;
+  const fence = "```\n";
+  const fixed = head.length + fence.length + "\n```".length;
+  if (fixed + body.length <= room) return `${head}${fence}${body}\n\`\`\``;
+  const note = (n: number): string => `_${n} earlier lines left out_\n\n`;
+  const lines = body.split("\n");
+  let size = fixed + note(lines.length).length, kept = 0;
+  while (kept < lines.length) {
+    const l = lines[lines.length - 1 - kept]!;
+    if (size + l.length + 1 > room) break;
+    size += l.length + 1;
+    kept++;
+  }
+  if (kept === 0) {
+    // One line longer than the room: its end.
+    const avail = room - size - 1;
+    if (avail < 200) return null;
+    return `${head.replace(/\n\n$/, "\n\n")}${note(lines.length)}${fence}${lines[lines.length - 1]!.slice(-avail)}\n\`\`\``;
+  }
+  if (room - size < 0) return null;
+  return `${head}${note(lines.length - kept)}${fence}${lines.slice(lines.length - kept).join("\n")}\n\`\`\``;
+}
+
+/**
+ * The check's text: the steps' logs up to LOG_TEXT_MAX characters. The failed step comes first with as much room as it needs, the
+ * other steps follow, most recent first, in what is left; on success the steps run in order. A step that does not fit keeps its end.
+ */
+export function logText(steps: StepLog[], failed: string | null): string {
+  const withLog = steps.filter((s) => s.text.trim());
+  const order = failed === null
+    ? [...withLog].reverse()
+    : [...withLog.filter((s) => s.step === failed), ...[...withLog].reverse().filter((s) => s.step !== failed)];
+  const sep = "\n\n";
+  let room = LOG_TEXT_MAX;
+  const made = new Map<StepLog, string>();
+  for (const s of order) {
+    const b = stepBlock(s.step, s.text, room - (made.size ? sep.length : 0));
+    if (!b) continue;
+    made.set(s, b);
+    room -= b.length + (made.size > 1 ? sep.length : 0);
+  }
+  const shown = failed === null ? withLog.filter((s) => made.has(s)) : order.filter((s) => made.has(s));
+  return shown.map((s) => made.get(s)!).join(sep);
+}
+
 const secs = (ms: number): string => (ms >= 60_000 ? `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s` : `${Math.round(ms / 1000)} s`);
 
 /** The check's output while the run goes on: which step runs, with the log's tail. */
@@ -38,16 +92,17 @@ export type FinalOutput = { conclusion: "success" | "failure" | "cancelled" | "t
 
 /**
  * The check's output at the end of a task: `failedTail` is the failed step's log tail (empty when none failed), `reruns` the run's
- * reruns at its head so far. A step that ran and failed is a `failure`, and so is a fetch that the tree broke (its source check
+ * reruns at its head so far, `logs` each step's log (the check's text; without them the failed tail alone). A step that ran and failed is a `failure`, and so is a fetch that the tree broke (its source check
  * refused a package source, or cargo or pnpm refused a stale lock file) and a later step that timed out or ran out of memory on a
  * run after OWN_CI_RERUNS reruns, so a CI fix reads its log. A build that could not run (a lost pod, no environment, no room
  * before its deadline), a networked fetch that failed otherwise, and an earlier timeout or out-of-memory are `timed_out`, which the
  * pipeline reads as no verdict on the code: it runs the check again (src/item/next.ts check 17), never fixing the code for it.
  */
-export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" | "plan">, failedTail: string, reruns = 0): FinalOutput {
+export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" | "plan">, failedTail: string, reruns = 0, logs: StepLog[] = []): FinalOutput {
   const lines = t.results.map((r) => `- ${r.step}: ${r.oomKilled ? "out of memory" : r.timedOut ? "timed out" : r.exitCode === 0 ? "passed" : `failed (exit code ${r.exitCode ?? "none"})`}, ${secs(r.durationMs)}`);
   const steps = lines.length ? `\n\n${lines.join("\n")}` : "";
-  if (t.state === "done") return { conclusion: "success", title: "All steps passed", summary: `All steps passed.${steps}` };
+  const stepsText = logText(logs, null);
+  if (t.state === "done") return { conclusion: "success", title: "All steps passed", summary: `All steps passed.${steps}`, ...(stepsText ? { text: stepsText } : {}) };
   const bad = t.results.find((r) => r.exitCode !== 0 || r.timedOut || r.oomKilled);
   if (!bad) return { conclusion: "timed_out", title: "The build could not run", summary: `The build could not run${t.summary ? `: ${t.summary.slice(0, 500)}` : "."}${steps}` };
   const how = bad.oomKilled ? "ran out of memory" : bad.timedOut ? "timed out" : "failed";
@@ -58,7 +113,7 @@ export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" 
   const unrun = network || ((bad.oomKilled || bad.timedOut) && reruns < OWN_CI_RERUNS);
   return {
     conclusion: unrun ? "timed_out" : "failure", title: `${bad.step} ${how}`, summary: `The ${bad.step} step ${how}.${steps}`,
-    ...(failedTail.trim() ? { text: fenced(failedTail) } : {}), ...(annotations.length ? { annotations } : {}),
+    ...(logs.some((l) => l.text.trim()) ? { text: logText(logs, bad.step) } : failedTail.trim() ? { text: fenced(failedTail) } : {}), ...(annotations.length ? { annotations } : {}),
   };
 }
 

@@ -38,6 +38,8 @@ export type ApplyContext = {
   author?: string | null;
   /** Where a reply to the request goes on its surface (Request.replyTo of a Discord, agent or dashboard request): kept in the task's trigger. */
   replyRef?: string;
+  /** The event key of the command or answer being applied: kept in the trigger of each task it asks for (TaskTrigger.said). */
+  said?: string;
   /** The links the item waits on (LinkFacts.waitsOn), with the head a pin was read at: what an `ignore` names. */
   linked?: readonly Linked[];
   /** The tracked repos: an autorepin's target is read against them (TaskTrigger.upstream). Without them it names no upstream. */
@@ -246,7 +248,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   };
   const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin"): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) } }, requestedBy: by, headAtStart: o.head,
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) }, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
   });
   const clearWork = (): void => {
     all = true;
@@ -329,7 +331,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         }
         const spec: TaskSpec = {
           item: row.item, kind: "plan", scope: null, pushes: false, instruction: c.instructions ?? null,
-          trigger: { replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) } }, requestedBy: by, headAtStart: o.head,
+          trigger: { replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) }, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
         };
         if (implementing && implementing.task.requestedBy === null) replaced.push(implementing.task.id);
         const planning = o.live.readOnly.find((x) => x.task.kind === "plan");
