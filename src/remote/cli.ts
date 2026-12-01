@@ -5,7 +5,7 @@
 // `autocraft-server remote test-call <login> [<repo>#<n>] [--slot]`: queues a one-line small-tier call bound to the login's own
 // Task Runners (in a slot with --slot, else their own lane), waits for it and prints the lane that took it.
 import { audit } from "../dash/audit.ts";
-import { createToken, MCP_TOKENS_PER_LOGIN } from "../dash/mcp/tokens.ts";
+import { createToken, RUNNERS_PER_LOGIN } from "../dash/mcp/tokens.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { awaitCall, enqueueCall } from "./calls.ts";
@@ -84,7 +84,7 @@ async function makeToken(args: string[]): Promise<void> {
   try {
     made = await createToken(db, login, label, { kind: "runner" });
   } catch (e) {
-    console.error(`refused: ${(e as Error).message} (at most ${MCP_TOKENS_PER_LOGIN} Task Runners per login; remove one on the Connect page)`);
+    console.error(`refused: ${(e as Error).message} (at most ${RUNNERS_PER_LOGIN} Task Runners per login; remove one on the Connect page)`);
     process.exit(1);
   }
   const { token, row } = made;

@@ -8,8 +8,9 @@ const DAY = 86_400_000;
 const TOUCH_EVERY = 60_000;
 /** A Task Runner credential lasts this long after its last use. */
 const RUNNER_TOKEN_TTL = 90 * DAY;
-/** Per login and kind. */
-export const TOKENS_PER_LOGIN = 5;
+/** Live tokens per login and kind: Connector tokens, and Task Runners (one per machine or Claude subscription). */
+export const TOKENS_PER_LOGIN = { connector: 5, runner: 10 } as const;
+const limitOf = (kind: string): number => (kind === "runner" ? TOKENS_PER_LOGIN.runner : TOKENS_PER_LOGIN.connector);
 /** Runner logins stay this long past their expiry, for the runner to read the outcome. */
 const LOGIN_KEEP_MS = 3_600_000;
 
@@ -17,7 +18,7 @@ const LOGIN_KEEP_MS = 3_600_000;
 export class TokenLimitError extends Error {
   readonly kind: string;
   constructor(kind: string) {
-    super(`a login holds at most ${TOKENS_PER_LOGIN} live tokens of kind ${kind}`);
+    super(`a login holds at most ${limitOf(kind)} live tokens of kind ${kind}`);
     this.kind = kind;
   }
 }
@@ -39,7 +40,7 @@ export async function listAllTokens(db: Db): Promise<(McpTokenRow & { login: str
     .orderBy(kx.nocase(db, "login")).orderBy("created_at", "desc").orderBy("id", "desc"));
 }
 
-/** Guarded insert (at most 5 live tokens per login and kind) in one statement; null is the 409. */
+/** Guarded insert (at most TOKENS_PER_LOGIN live tokens per login and kind) in one statement; null is the 409. */
 export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | null> {
   const q = queryDb(db);
   const k = q.k as any;
@@ -54,7 +55,7 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
   const inserted = await q.get(k.insertInto("mcp_tokens").columns(names)
     .expression((eb: any) => eb.selectFrom(kx.valuesTable(db, [values], types, "v")).select(names.map((n) => `v.${n}`))
       .where((w: any) => w(w.selectFrom("mcp_tokens as t").select(w.fn.countAll().as("n"))
-        .where("t.login", "=", row.login).where("t.kind", "=", row.kind).where("t.expires_at", ">", now), "<", TOKENS_PER_LOGIN)))
+        .where("t.login", "=", row.login).where("t.kind", "=", row.kind).where("t.expires_at", ">", now), "<", limitOf(row.kind))))
     .returning(TOKEN_COLS)) as McpTokenRow | undefined;
   return inserted ?? null;
 }

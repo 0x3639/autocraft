@@ -224,7 +224,7 @@ A Task Runner has its own credential, separate from MCP Connector tokens. It alw
 | Prefix | `acmcp_` | `acrun_` |
 | Made by | The Connect page's MCP Connector block (the value is shown once) | The Task Runner itself, with `autocraft login` and an approval on the Connect page; no secret travels from the server |
 | Valid for | 90 days (7 for an answering token) | 90 days, extended on every use, whatever its scopes |
-| Limit | 5 per login | 5 per login |
+| Limit | 5 per login | 10 per login |
 | `/mcp` | Yes | With Agent access; otherwise 403 "this Task Runner has no agent access" |
 | `/api/remote/*` (claims, status, leases) | 403 "MCP Connector tokens cannot run tasks" | Yes |
 | Dashboard `/api/*` | Never (session cookie only) | Never |

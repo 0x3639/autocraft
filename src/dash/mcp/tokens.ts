@@ -16,8 +16,10 @@ export const MCP_TOKEN_TTL = 90 * DAY;
 export const MCP_ANSWER_TOKEN_TTL = 7 * DAY;
 /** A Task Runner credential lasts this long after its last use, whatever its scopes. */
 export const RUNNER_TOKEN_TTL = 90 * DAY;
-/** Per login and kind: five connectors and five runners. */
-export const MCP_TOKENS_PER_LOGIN = 5;
+/** Live Connector tokens per login. */
+export const MCP_TOKENS_PER_LOGIN = access.TOKENS_PER_LOGIN.connector;
+/** Live Task Runner credentials per login. */
+export const RUNNERS_PER_LOGIN = access.TOKENS_PER_LOGIN.runner;
 export const MCP_TOKEN_PREFIX = "acmcp_";
 export const RUNNER_TOKEN_PREFIX = "acrun_";
 const LABEL_MAX = 60;
@@ -54,7 +56,7 @@ async function insert(db: Db, login: string, hash: string, label: string | null,
     if (added && machine) await runners.addHelper(db, { tokenId: Number(added.id), login, machine: JSON.parse(machine) as runners.Machine, helperVersion });
     return added;
   });
-  if (!row) throw new HttpError(409, kind === "runner" ? `you have ${MCP_TOKENS_PER_LOGIN} Task Runners; remove one first` : `you have ${MCP_TOKENS_PER_LOGIN} tokens; revoke one first`);
+  if (!row) throw new HttpError(409, kind === "runner" ? `you have ${RUNNERS_PER_LOGIN} Task Runners; remove one first` : `you have ${MCP_TOKENS_PER_LOGIN} tokens; revoke one first`);
   return toRow(row);
 }
 
