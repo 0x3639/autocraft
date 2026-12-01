@@ -162,6 +162,26 @@ export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, me
 }
 
 /**
+ * A merge train landing: the default branch moves by fast-forward to a commit that holds `land` (src/github/write.ts ghFastForward).
+ * Only `guardLand` makes one.
+ */
+export type GuardedLand = GuardedRepo & { readonly land: readonly { number: number; head: string }[] };
+
+/**
+ * The item core's grant to land merge train cars (a car with the cars below it, or a car of one): every member passes
+ * guardQueuedMerge at the head it was built with. Made as the app, since one push lands PRs that several people approved. A refusal
+ * names the first member that does not pass (`number`).
+ */
+export async function guardLand(db: Db, repo: string, members: readonly { number: number; head: string }[], live: Live): Promise<GuardedLand | (Refused & { number?: number })> {
+  if (!members.length) return { refused: `${repo}: nothing to land` };
+  for (const m of members) {
+    const r = await guardQueuedMerge(db, { repo, number: m.number }, m.head, live);
+    if ("refused" in r) return { ...r, number: m.number };
+  }
+  return { scope: "repo", need: "merge", repo, as: "app", land: members.map((m) => ({ number: m.number, head: m.head })) } as unknown as GuardedLand;
+}
+
+/**
  * The item core's grant to approve the fork runs GitHub holds on a batch PR at its tip: every member passes guardQueuedMerge at its
  * batched head, where it was reviewed, and the batch branch is still at its tip. Made as the app.
  */

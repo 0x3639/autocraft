@@ -4,7 +4,7 @@
 // `Guarded` value that only core/guard.ts makes, so the compiler enforces that the
 // guard ran right before. Transports (querier, exec, git, merge command) stay
 // injected so tests fake them and assert the rows.
-import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedRepo } from "./guard.ts";
+import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo } from "./guard.ts";
 import { auditIdentity, githubIdentity, identityFor, type WriteKind } from "./identity.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
@@ -645,13 +645,17 @@ export async function ghClosePr(w: Writer, g: Grant, exec: Exec, o: { repo: stri
     ["pr", "close", String(o.number), "--repo", `${slugOf(o.repo)}`, "--comment", comment], undefined, onceKey(comment));
 }
 
+/** The merge train's integration branches (src/data/merge/train.ts openBurst): `integration-<repo>-<yyyymmdd>-<n>`. */
+const INTEGRATION_BRANCH = /^integration-[A-Za-z0-9._-]+-\d{8}-\d+$/;
+
 /**
- * Deletes one of the pipeline's own branches (`autocraft/…`) of `remote`: the base repository on the app identity, else the
- * pipeline account's fork. A branch that is gone already counts as deleted.
+ * Deletes one of the pipeline's own branches (`autocraft/…`, or a merge train car's integration branch) of `remote`: the base
+ * repository on the app identity, else the pipeline account's fork. A branch that is gone already counts as deleted.
  */
 export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; remote: string; branch: string }, details: Details = {}): Promise<ExecResult> {
-  covers(g, o.repo);
-  if (!/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
+  // An ended car's branch is cleanup of AutoCraft's own, as closing the car's PR is: a close-own grant covers it.
+  covers(g, o.repo, undefined, INTEGRATION_BRANCH.test(o.branch) ? { closeOwn: true } : {});
+  if (!(/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || INTEGRATION_BRANCH.test(o.branch)) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote)) throw new Error("the branch's repository is not owner/name");
   exec = await laneExec(w, g, exec);
   const gone: ExecResult = { code: 0, stdout: "gone", stderr: "" };
@@ -860,14 +864,17 @@ export async function ghRerunFailed(w: Writer, exec: Exec, g: Guarded<"cifix">, 
     ["run", "rerun", String(runId), "--failed", "--repo", `${slugOf(g.repo)}`], undefined, run);
 }
 
-/** Reruns the failed jobs of one Actions run on a head that belongs to no item (a default-branch head, or an integration batch tip): the audit target names the repo and the commit. */
-export async function ghRerunMainFailed(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; head: string; runId: number }, details: Details = {}): Promise<ExecResult> {
+/**
+ * Reruns the failed jobs of one Actions run on a head that belongs to no item (a default-branch head, or an integration batch tip): the
+ * audit target names the repo and the commit. `all`: every job of the run (a run that passed has no failed job to rerun).
+ */
+export async function ghRerunMainFailed(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; head: string; runId: number; all?: boolean }, details: Details = {}): Promise<ExecResult> {
   covers(g, o.repo);
   exec = await laneExec(w, g, exec);
   const run = await rerunOf(await idOf(w, g), exec, o.repo, o.runId, o.head);
   if ("off" in run) return run.off;
-  return viaGh(w, idOf(w, g), exec, "ci-rerun", `${o.repo}:${o.head.slice(0, 8)}`, { ...details, run: o.runId },
-    ["run", "rerun", String(o.runId), "--failed", "--repo", `${slugOf(o.repo)}`], undefined, run);
+  return viaGh(w, idOf(w, g), exec, "ci-rerun", `${o.repo}:${o.head.slice(0, 8)}`, { ...details, run: o.runId, ...(o.all && { all: true }) },
+    ["run", "rerun", String(o.runId), ...(o.all ? [] : ["--failed"]), "--repo", `${slugOf(o.repo)}`], undefined, run);
 }
 
 /** Workflow run states GitHub gives a run that has not ended. */
@@ -1038,6 +1045,28 @@ async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, acti
   // The push stands even when its bookkeeping cannot be written.
   if (r.code === 0 && own) try { await landOwnPush(w.db, own); } catch (e) { console.error(`push not recorded as done: ${oneLine(String((e as Error).message ?? e))}`); }
   return r;
+}
+
+const SHA_TEXT = /^[0-9a-f]{40,64}$/;
+
+/**
+ * Moves the default branch `branch` of `repo` from `expected` to `tip` by fast-forward, from the bare cache: refused here unless
+ * `expected` is an ancestor of `tip`, and refused by GitHub (the lease) when the branch is no longer at `expected`. That is a
+ * compare-and-swap and a fast-forward in one; the push carries the objects, so a tip that was pushed to a fork lands too. Only a land
+ * grant (guardLand) makes it, and the audit row names the PRs it lands. Contributors' commits reach the branch unchanged.
+ */
+export async function ghFastForward(w: Writer, g: GuardedLand, git: Pick<Git, "git">, o: { repo: string; branch: string; expected: string; tip: string }, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo);
+  if (!("land" in g) || g.need !== "merge") throw new Error("a fast-forward of the default branch needs a land grant");
+  if (!SHA_TEXT.test(o.expected) || !SHA_TEXT.test(o.tip)) throw new Error("not a commit id");
+  if (!/^[A-Za-z0-9._/-]+$/.test(o.branch) || o.branch.startsWith("-") || o.branch.includes("..")) throw new Error("not a branch name");
+  const refused = (why: string): ExecResult => ({ code: 1, stdout: "", stderr: why, sent: false });
+  if (o.expected === o.tip) return { code: 0, stdout: "", stderr: "" };
+  // Exit 1: not an ancestor; anything else: git could not tell (a commit missing from the cache).
+  const anc = await git.git(["merge-base", "--is-ancestor", o.expected, o.tip]);
+  if (anc.code !== 0) return refused(anc.code === 1 ? `${o.tip.slice(0, 8)} does not descend from ${o.expected.slice(0, 8)}: not a fast-forward` : `the ancestry of ${o.tip.slice(0, 8)} could not be read: ${oneLine(anc.stderr) || `exit code ${anc.code}`}`);
+  return pushed(w, g, git, "main-fast-forward", `${o.repo}:${o.branch}`, { remote: slugOf(o.repo), branch: o.branch, sha: o.tip },
+    `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
 }
 
 /** The HTTP status in gh's error text, or null. */
