@@ -65,11 +65,11 @@ test("a plan Haiku writes runs only when it passes validation and Jev's score cl
   assert.equal((await route("hang on a sec", skills({ skill: "hold" }), null)).ran, true);
 });
 
-test("Haiku's plan runs only when Jev's choice probability for its steps leads Jev's likeliest other steps", async () => {
+test("Haiku's plan runs only when Jev's choice probability for its steps and none of these leads Jev's likeliest other steps", async () => {
   const text = "delete the unused feature flag EXPORT_V1";
   const plan = skills({ skill: "fix-up", instructions: text });
   // Jev's choice is the free-form change, not a fix-up of the findings: a well scored fix-up does not outrun it.
   assert.equal((await route(text, plan, 0.95, { "fix as written": 0.62, "fix-up": 0.29, "none of these": 0.05 })).ran, false);
-  // No choice runs a fix-up in the message's words, so Jev's "none of these" is its probability.
+  // Jev seeing none of the choices in the message leaves the reading to Haiku.
   assert.equal((await route(text, plan, 0.95, { "none of these": 0.9, "fix-up": 0.05 })).ran, true);
 });

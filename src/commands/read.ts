@@ -8,7 +8,8 @@
 // the number, interactive-slots.ts), else on the sender's own Task Runner (the call's fallback, outside its slots), never on other
 // users' pipeline slots; for a quiet item only on the sender's own Task Runner (a bound call). Haiku's plan must pass validatePlan
 // (every skill applies, parts exist, instructions are the message's own words, no item the message does not name), and Jev scores
-// whether the message asks for it; its lead is Jev's choice probability for its steps over Jev's likeliest other steps (planOdds).
+// whether the message asks for it; its lead is Jev's choice probability for its steps and "none of these" over Jev's likeliest other
+// steps (planOdds).
 //
 // A reading runs only when (readingRuns): Jev's score clears the bar of the plan's risk (READ_BARS: low 0.8, medium 0.9, high 0.95)
 // with a lead of READ_MARGIN; the plan is on the message's own items; and the text holds no hedge, negation, condition or question,

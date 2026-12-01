@@ -129,21 +129,19 @@ const stepsOf = (p: RunPlan): string =>
 
 /**
  * Jev's choice probability for a plan read elsewhere (Haiku's), and for its likeliest rival, on the one scale of the choice question:
- * `mine` sums the choices that run the plan's steps; when no choice does, "none of these" is the answer Jev had for it, so its
- * probability is the plan's. `rival` is the likeliest other steps, "none of these" left out (0 when there are none). Haiku's plan runs
- * only with `mine` READ_MARGIN or more ahead of `rival`, as Jev's choice must lead the next one.
+ * `mine` sums the choices that run the plan's steps and "none of these" (Jev not seeing the message among the choices leaves the
+ * reading to Haiku). `rival` is the likeliest other steps (0 when there are none). Haiku's plan runs only with `mine` READ_MARGIN or
+ * more ahead of `rival`, as Jev's choice must lead the next one.
  */
 export function planOdds(dist: Distribution, cands: readonly Candidate[], plan: RunPlan): { mine: number; rival: number } {
   const key = stepsOf(plan);
   const groups = new Map<string, number>();
-  let offered = false;
   for (const c of cands) {
     if (!c.plan) continue;
     const k = stepsOf(c.plan);
-    if (k === key) offered = true;
     groups.set(k, (groups.get(k) ?? 0) + (dist[c.label] ?? 0));
   }
-  const mine = offered ? groups.get(key)! : dist[NONE_CHOICE] ?? 0;
+  const mine = (groups.get(key) ?? 0) + (dist[NONE_CHOICE] ?? 0);
   groups.delete(key);
   return { mine: Math.min(1, mine), rival: Math.min(1, Math.max(0, ...groups.values())) };
 }
