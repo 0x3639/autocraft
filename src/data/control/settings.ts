@@ -123,8 +123,7 @@ export const SETTINGS = {
   sessionCapMinutes: reg("session_cap_minutes", "int", SESSION_LIMIT_DEFAULTS.capMinutes, { owner: "core" }, (r) => intIn(r, 5, 12 * 60, SESSION_LIMIT_DEFAULTS.capMinutes)),
   /**
    * The full review's variant (src/task/review/variant.ts): `auto` (a plan by the diff's size, src/task/review/plan.ts), `baseline`
-   * (one review with task.review.full), a preset's name, or a JSON configuration, for the review eval. A configuration with
-   * `parallel` needs a workspace that takes concurrent calls (the replay's); a pod binds one call at a time.
+   * (one review with task.review.full), a preset's name, or a JSON configuration, for the review eval.
    */
   reviewVariant: reg("review_variant", "text", "auto", { owner: "core" }, (r) => r?.trim() || "auto"),
   jevEnabled: reg("jev_enabled", "bool", true, { owner: "inference" }, (r) => r !== "no"),

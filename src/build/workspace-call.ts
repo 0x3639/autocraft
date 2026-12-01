@@ -8,7 +8,7 @@ import { ITEM_SERVER } from "../itemtools/index.ts";
 import { REFERENCE_SERVER } from "../remote/bundle.ts";
 import { enqueueCall } from "../remote/calls.ts";
 import { callLevel } from "../remote/level.ts";
-import { bindWorkspaceCall, loadWorkspaces, loadWorkspaceCallSince, WorkspaceError } from "../data/build/index.ts";
+import { bindWorkspaceCall, callWorkspaceId, loadWorkspaces, loadWorkspaceCallSince, WorkspaceError } from "../data/build/index.ts";
 import type { TaskBundle, Tier } from "../remote/protocol.ts";
 import { MCP_PATH, mcpTools } from "../sandbox/agents.ts";
 import { BuildError } from "./envs.ts";
@@ -55,7 +55,15 @@ export type WorkspaceCallRequest = {
    * tool at all (a turn that only corrects its reply); the tool list stays, so a resumed session's prompt cache still matches.
    */
   tools?: readonly WorkspaceToolName[];
+  /**
+   * A read-only sibling: the call shares the workspace with other siblings (a review's specialist passes) instead of holding it
+   * alone. It needs `tools` without edit and write, and binds only while no call holds the workspace alone (bindWorkspaceCall).
+   */
+  sibling?: boolean;
 };
+
+/** The workspace tools that change the tree, which a sibling call may not have. */
+const WRITING_TOOLS: readonly WorkspaceToolName[] = ["edit", "write"];
 
 /** The `claude` arguments of a workspace session: no built-in tools, only the MCP servers' tools `r.tools` allows, allowed without asking. */
 export function workspaceClaudeArgs(r: Pick<WorkspaceCallRequest, "model" | "effort" | "maxTurns" | "system" | "keepSession" | "tools">, servers: string[]): string[] {
@@ -94,6 +102,7 @@ export function workspaceCallBundle(r: WorkspaceCallRequest): { bundle: Omit<Tas
  * awaitCall, which serves the session's tool calls meanwhile.
  */
 export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promise<number> {
+  if (r.sibling && (!r.tools || r.tools.some((t) => WRITING_TOOLS.includes(t)))) throw new BuildError(400, "a sibling call must be read-only");
   const { bundle, referenceRepo } = workspaceCallBundle(r);
   const level = r.level ?? await callLevel(db, r.items[0]);
   return await db.write(async () => {
@@ -101,10 +110,10 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, level, maxAttempts: r.maxAttempts ?? 1,
       ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
       ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true }), ...(r.lane && { lane: r.lane }),
-      bundle,
+      bundle, workspaceId: r.workspaceId,
     });
     // Bound after the enqueue: a resumed job adopts its earlier call, which is then the one bound already.
-    await bindWorkspaceCall(db, r.workspaceId, id, r.parentId === undefined ? {} : { parentId: r.parentId }).catch((e: unknown) => {
+    await bindWorkspaceCall(db, r.workspaceId, id, { ...(r.parentId !== undefined && { parentId: r.parentId }), ...(r.sibling && { sibling: true }) }).catch((e: unknown) => {
       throw e instanceof WorkspaceError ? new BuildError(e.status, e.message) : e;
     });
     return id;
@@ -119,8 +128,9 @@ const hhmm = (iso: string): string => `${iso.slice(11, 16)} UTC`;
  * last resume did, and the changes as of the last checkpoint, which the launcher takes when the call goes back to the queue.
  */
 export async function resumePrompt(db: Db, callId: number, base: string): Promise<string> {
-  const w = [...(await loadWorkspaces(db, { remoteCallIds: [callId] }, { checkpoint: true })).values()].find((x) => (LIVE_STATES as readonly string[]).includes(x.state));
-  if (!w) return base;
+  const id = await callWorkspaceId(db, callId);
+  const w = id === null ? undefined : (await loadWorkspaces(db, { ids: [id] }, { checkpoint: true })).get(id);
+  if (!w || !(LIVE_STATES as readonly string[]).includes(w.state)) return base;
   const { firstWorkAt } = await loadWorkspaceCallSince(db, w.id, callId, OWN_CALLS);
   if (firstWorkAt === null) return base;
   const worked = { created_at: firstWorkAt };

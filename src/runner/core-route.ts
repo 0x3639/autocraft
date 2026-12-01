@@ -29,6 +29,7 @@ import type { Tier } from "../remote/protocol.ts";
 import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { judges } from "../data/runners/index.ts";
+import { loadItemAuthors } from "../data/mirror/index.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 
 const lower = (s: string) => s.toLowerCase();
@@ -336,8 +337,8 @@ const takeInteractive = (v: RouteView, login: string): Route => {
  * The person whose runner a task falls back to when no shared runner has room: who asked for it, else the approver or starter,
  * never an author for a judging kind (`may`). A person's own `do` is not here: it goes by doRoute.
  */
-function ownRoute(v: RouteView, task: Task, row: ItemRow, may: (login: string) => boolean): Route | null {
-  const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
+function ownRoute(v: RouteView, task: Task, row: ItemRow, may: (login: string) => boolean, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
+  const repo = task.item.repo;
   const asked = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
   for (const login of [asked, firstLogin(row)]) if (login && may(login) && loginState(v, login, repo, tiers).ok) return take(v, login, false);
   return null;
@@ -393,10 +394,10 @@ function routeAsOf(task: Task): Exclude<TaskKind, "do"> | undefined {
  * (`may`). A person's `do` goes by doRoute; a task next() started with a `routeAs` kind (the automatic autorepin) goes to runners
  * opted in to that kind. Counts the claim in `v`.
  */
-function optedInRoute(v: RouteView, task: Task, row: ItemRow, may: (login: string) => boolean): Route | null {
+function optedInRoute(v: RouteView, task: Task, row: ItemRow, may: (login: string) => boolean, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
   const routeAs = routeAsOf(task);
   if (task.kind === "do" && !routeAs) return null;
-  const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
+  const repo = task.item.repo;
   const as = routeAs ? { kind: routeAs, scope: null } : { kind: task.kind, scope: task.scope };
   const best = mostRoom(v, loginsOf(v.snapshot).filter((l) => may(l) && takesUnasked(settingsOf(v.snapshot, l), l, { repo, ...as, row })), repo, tiers);
   return best ? take(v, best, false) : null;
@@ -426,6 +427,29 @@ export function routeTasks(v: RouteView, tasks: readonly { task: Task; row: Item
     if (r) out.set(task.id, r);
   }
   return out;
+}
+
+// ---- a review's specialist passes -------------------------------------------------------------------------------------------
+
+/**
+ * The login a specialist pass of a running review goes to, by the review task's own rules (routeTasks) with the pass's tier:
+ * a shared runner whose user opted in for the repo, the task and the item, the one with the most room first; then the runner of
+ * who asked for the review, the approver's or the starter's; an author's only when no other has room. Null when none has room
+ * now: the pass then queues for the review's own runner, as its turns do. Counts the claim in `v`, so one review's passes
+ * spread over the runners with room.
+ */
+export function passRoute(v: RouteView, task: Task, row: ItemRow, tier: Tier, authors: ReadonlySet<string>): string | null {
+  const route = (may: (login: string) => boolean) => optedInRoute(v, task, row, may, [tier]) ?? (personsTask(task, row) ? ownRoute(v, task, row, may, [tier]) : null);
+  return (route(mayJudge(task.kind, task.scope, authors)) ?? route(anyone))?.login ?? null;
+}
+
+/** passRoute with the view, the item's row and its authors read now. Null also for an item with no row. */
+export async function routePass(db: Db, task: Task, tier: Tier): Promise<string | null> {
+  const row = await loadItemRow(db, task.item);
+  if (!row) return null;
+  const id = taskPromptId(task);
+  const authors = id && judges(id) ? (await loadItemAuthors(db, [task.item])).get(itemId(task.item)) ?? [] : [];
+  return passRoute(await loadRouteView(db, Date.now()), task, row, tier, new Set(authors.map(lower)));
 }
 
 // ---- a bound call whose runner went away ---------------------------------------------------------------------------------------

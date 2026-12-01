@@ -572,12 +572,13 @@ export type KindModule = {
 /**
  * What a kind's passes get: the try's task and inputs, more input files placed under /work/inputs (`place`), and one turn in its
  * workspace, a fresh harness session unless `resume` names an earlier pass call. The turn is counted on the run and the session
- * but not noted as the run's call, so a restart starts the try's passes again. `ms`: the turn's time.
+ * but not noted as the run's call, so a restart starts the try's passes again. `ms`: the turn's time. A `sibling` turn is a
+ * read-only call beside other siblings in the workspace, routed to any runner that takes the task (src/task/session.ts).
  */
 export type PassContext = {
   task: Task; input: SessionInput;
   place(files: { path: string; text: string }[]): Promise<void>;
-  turn(prompt: string, as: TurnAs, resume?: string | null): Promise<TurnReply & { ms: number }>;
+  turn(prompt: string, as: TurnAs, resume?: string | null, o?: { sibling?: boolean }): Promise<TurnReply & { ms: number }>;
 };
 export type PassPlan = { prompt: string; kind: KindModule; as: TurnAs; onTurn?(reply: TurnReply, ms: number): void; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
 

@@ -3,14 +3,16 @@
 // merges their candidates, and ends with the integrator's turn loop (task.review.integrate): it checks every candidate in the
 // code, may review the change itself, and reports in the full review's shape, so everything after the review is unchanged.
 // The setting review_variant picks one: `auto` (the default: a plan by the diff's size, src/task/review/plan.ts), `baseline`
-// (one review with task.review.full), a preset's name, or a JSON configuration over a preset. Passes run one after another:
-// a workspace binds one model call at a time (workspaces.remote_call_id, which the tool relay reads to find a call's workspace).
+// (one review with task.review.full), a preset's name, or a JSON configuration over a preset. Parallel passes are read-only
+// sibling calls in the review's workspace, each routed to a runner that takes the review (src/task/session.ts); the integrator
+// binds the workspace alone once they have ended.
 import type { Db } from "../../db/index.ts";
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
 import { REVIEW_LENSES, type ReviewLens } from "../../prompts/tasks.ts";
 import type { FailedEnd, KindModule, PassCall, PassContext, PassPlan, ReviewPasses, RunEnd, SessionInput, SessionReport } from "../contract.ts";
 import { turnText } from "../kinds/prompt-text.ts";
-import { REPORT_MESSAGE, type SessionPrompt, type TurnAs } from "../session.ts";
+import { REPORT_MESSAGE, TURN_CALL, type SessionPrompt, type TurnAs } from "../session.ts";
+import { InfraError } from "../../effects/infra.ts";
 import { uncoveredOf } from "../kinds/review.ts";
 import { diffIndex, splitDiff } from "./diff.ts";
 import { data, reviewBlock } from "./prompts.ts";
@@ -34,10 +36,7 @@ export type VariantConfig = {
   effort: Effort;
   /** Tools beyond the workspace's. `ra`: the rust-analyzer tools, which are not built yet. */
   tools: { ra: boolean };
-  /**
-   * Whether the specialist passes run at the same time. A workspace pod binds one call at a time, so production runs them one
-   * after another; the review replay, whose workspace takes concurrent calls, can run them together.
-   */
+  /** Whether the specialist passes run at the same time, as sibling calls in the workspace. */
   parallel?: boolean;
 };
 
@@ -86,7 +85,7 @@ export const FINE_LENSES: readonly { name: string; parent: ReviewLens; text: str
   { name: "tests-perf", parent: "correctness", text: "tests and cost: tests that cannot fail, cannot produce the case they name, depend on timing or environment, or are missing for the new behaviour; and per-frame or per-item work that grows with input, blocking IO on the UI thread, and unbounded growth." },
 ];
 
-/** A named variant (config null: the baseline review), or `auto`: the plan by the diff's size, its passes in parallel only when asked. */
+/** A named variant (config null: the baseline review), or `auto`: the plan by the diff's size, its passes in parallel unless told not to. */
 export type Variant = { name: string; config: VariantConfig | null } | { name: "auto"; auto: { parallel: boolean } };
 
 const isModel = (v: unknown): v is VariantModel => (VARIANT_MODELS as readonly unknown[]).includes(v);
@@ -95,12 +94,12 @@ const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "
 /**
  * The variant a review_variant value names: `auto` (also the empty value), `baseline` (config null), a preset, or a JSON object
  * with an optional `preset` to start from and any of `specialists` ({model, count, lenses}, or null for none), `integrator`
- * ({model, ownPass}), `effort`, `tools` ({ra}), `parallel` and `name`. `{"preset": "auto", "parallel": true}` is the plan with
- * its passes at the same time (for the replay, whose workspace takes concurrent calls).
+ * ({model, ownPass}), `effort`, `tools` ({ra}), `parallel` and `name`. `{"preset": "auto", "parallel": false}` is the plan with
+ * its passes one after another.
  */
 export function variantOf(raw: string): Variant | { error: string } {
   const s = raw.trim();
-  if (!s || s === "auto") return { name: "auto", auto: { parallel: false } };
+  if (!s || s === "auto") return { name: "auto", auto: { parallel: true } };
   if (s === "baseline") return { name: "baseline", config: null };
   const preset = PRESETS[s];
   if (preset) return { name: s, config: preset };
@@ -113,7 +112,7 @@ export function variantOf(raw: string): Variant | { error: string } {
     const extra = Object.keys(o).find((k) => k !== "preset" && k !== "parallel");
     if (extra) return { error: `the auto plan takes only parallel, not ${extra}` };
     if (o.parallel !== undefined && typeof o.parallel !== "boolean") return { error: "parallel must be true or false" };
-    return { name: "auto", auto: { parallel: o.parallel === true } };
+    return { name: "auto", auto: { parallel: o.parallel !== false } };
   }
   const base = o.preset === undefined ? ARM_A : typeof o.preset === "string" ? PRESETS[o.preset] : undefined;
   if (!base) return { error: `review_variant names no preset ${JSON.stringify(o.preset)}` };
@@ -360,6 +359,12 @@ const failed = (why: string): FailedEnd => ({ end: "outcome", outcome: "failed",
 
 /** The candidates the integrator gets beyond LISTED_MAX for each area past the first, up to LISTED_SPLIT_MAX. */
 export const LISTED_AREA_MORE = 15, LISTED_SPLIT_MAX = 90;
+/**
+ * The harness turns the integrator's call may take: TURN_CALL's for its own review, and INTEGRATOR_TURNS_PER more for each
+ * candidate it checks (open the cited code, read what it depends on).
+ */
+export const INTEGRATOR_TURNS_PER = 2;
+export const integratorTurns = (candidates: number): number => TURN_CALL.maxTurns + INTEGRATOR_TURNS_PER * candidates;
 const listedMax = (plan: ReviewPlan | undefined): number => Math.min(LISTED_SPLIT_MAX, LISTED_MAX + LISTED_AREA_MORE * Math.max(0, (plan?.areas.length ?? 1) - 1));
 
 function candidatesSection(listed: readonly Merged[], cut: number, passes: number, ownPass: boolean, areas: readonly ReviewPlan["areas"][number][]): string {
@@ -412,15 +417,26 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
   const calls: PassCall[] = [];
   const lists: Candidate[][] = [], unread: string[][] = [];
   const specs = run.passes;
-  const pass = async (spec: PassSpec): Promise<{ call: PassCall; got?: Candidate[]; unread?: string[] }> => {
+  const sibling = { sibling: conf.parallel === true };
+  const pass = async (spec: PassSpec): Promise<{ call: PassCall; got?: Candidate[]; unread?: string[]; failure?: InfraError }> => {
     const as: TurnAs = { promptId: "task.review.find", model: spec.model, effort: conf.effort };
-    let r = await c.turn(turnText("task.review.find", item, reviewBlock("full", input, context, [passSection(spec)])), as);
     const call: PassCall = {
       step: "specialist", ...(spec.lens && { lens: spec.focus ? `${spec.lens}/${spec.focus.name}` : spec.lens }), ...(spec.area && { area: spec.area.n }),
-      model: as.model, effort: conf.effort, ms: r.ms, cost: r.cost,
+      model: as.model, effort: conf.effort, ms: 0, cost: null,
     };
+    const started = Date.now();
+    let r: Awaited<ReturnType<PassContext["turn"]>>;
+    try {
+      r = await c.turn(turnText("task.review.find", item, reviewBlock("full", input, context, [passSection(spec)])), as, null, sibling);
+    } catch (e) {
+      // A pass whose call failed or found no runner adds no candidates; the review goes on unless most passes failed (below).
+      if (!(e instanceof InfraError) || (e.layer !== "call" && e.layer !== "runner")) throw e;
+      return { call: { ...call, ms: Date.now() - started, error: e.message.slice(0, 300) }, failure: e };
+    }
+    call.ms = r.ms;
+    call.cost = r.cost;
     if (!r.stopped && !r.report) {
-      const again = await c.turn(REPORT_MESSAGE, as, r.callId);
+      const again = await c.turn(REPORT_MESSAGE, as, r.callId, sibling);
       call.ms += again.ms;
       call.cost = r.cost === null && again.cost === null ? null : (r.cost ?? 0) + (again.cost ?? 0);
       r = again;
@@ -436,9 +452,16 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     }
     return { call };
   };
-  const done = [];
-  if (conf.parallel) done.push(...await Promise.all(specs.map(pass)));
-  else for (const spec of specs) done.push(await pass(spec));
+  const done: Awaited<ReturnType<typeof pass>>[] = [];
+  if (conf.parallel) {
+    // Every pass settles before the review goes on or fails, so none runs on in the workspace beside a retry or the integrator.
+    const settled = await Promise.allSettled(specs.map(pass));
+    const thrown = settled.find((x): x is PromiseRejectedResult => x.status === "rejected");
+    if (thrown) throw thrown.reason;
+    done.push(...settled.map((x) => (x as PromiseFulfilledResult<Awaited<ReturnType<typeof pass>>>).value));
+  } else for (const spec of specs) done.push(await pass(spec));
+  const failures = done.flatMap((d) => (d.failure ? [d.failure] : []));
+  if (failures.length && failures.length * 2 > done.length) throw failures[0]!;
   for (const d of done) {
     calls.push(d.call);
     if (d.got) {
@@ -450,7 +473,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
   const listed = merged.slice(0, listedMax(run.plan));
   const ownPass = conf.integrator.ownPass;
   const section = specs.length ? candidatesSection(listed, merged.length - listed.length, specs.length, ownPass, run.plan?.areas ?? []) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
-  const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort };
+  const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length) };
   let verdicts = { rejected: 0, unsure: 0 };
   const passes = (): ReviewPasses => ({
     variant: run.name, config: conf, ...(run.plan && { plan: planRecord(run.plan) }), calls, totals: totalsOf(calls), candidates: merged.length, cut: merged.length - listed.length, ...verdicts,

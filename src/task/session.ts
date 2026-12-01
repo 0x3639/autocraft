@@ -24,7 +24,7 @@ import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspac
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
-import { giveBackCheck, runLane } from "../runner/core-route.ts";
+import { giveBackCheck, routePass, runLane } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
 import { buildTestLog } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
@@ -75,9 +75,17 @@ export type TurnRequest = {
   reference?: boolean;
   /** The catalogue prompt, model and effort the turn runs with in place of the task's own (a review variant's passes). */
   as?: TurnAs;
+  /**
+   * A read-only sibling call (a review's specialist pass) on `login`'s Task Runner: it shares the workspace with the other passes
+   * (src/build/workspace-call.ts), and waits in the queue for runner room as long as it takes, with no wait limit.
+   */
+  sibling?: { login: string };
 };
-/** A turn's prompt in place of its task's: a registered task prompt, one of its models, and an effort (the prompt's when absent). */
-export type TurnAs = { promptId: TaskPromptId; model: string; effort?: SessionPrompt["effort"] };
+/**
+ * A turn's prompt in place of its task's: a registered task prompt, one of its models, an effort (the prompt's when absent), and
+ * the harness turns the call may take (TURN_CALL.maxTurns when absent).
+ */
+export type TurnAs = { promptId: TaskPromptId; model: string; effort?: SessionPrompt["effort"]; maxTurns?: number };
 /** Where a run's last call is: `open` (queued, leased, or answered and unread), `read` (its reply was read), or `ended` (failed or gone). */
 export type EarlierCall = "open" | "read" | "ended";
 /**
@@ -535,16 +543,36 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     return withNotes(kind.prompt(input), at);
   };
   // A pass turn: fresh unless it continues an earlier pass call, counted on the run and the session, never noted as the run's call.
+  // A sibling pass goes to the runner passRoute picks (else the run's own), its follow-up to the runner of the call it continues;
+  // one given back because that runner went away is routed again.
+  let passTurns = 0;
   const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, docs: InputFile[]): PassContext => {
-    let n = 0;
+    const logins = new Map<string, string>();
+    const own = run.runner?.login;
+    const routed = async (as: TurnAs): Promise<string | undefined> => (await routePass(db, task, tierOfModel(as.model))) ?? own;
     return {
       task, input,
       place: async (files) => await w.placeInputs(db, at, input, files),
-      turn: async (text, as, resume = null) => {
+      turn: async (text, as, resume = null, o = {}) => {
         await stopIfEnded();
-        if (n++ > 0 && docs.length) await w.placeInputs(db, at, input, docs);
+        // Sequential passes run the item's code between turns, which could rewrite the maintainers' documents; siblings get them once, before the integrator.
+        if (passTurns++ > 0 && docs.length && !o.sibling) await w.placeInputs(db, at, input, docs);
         const started = Date.now();
-        const r = await deps.turn({ db, session: s, task, run, workspace: at, prompt: resume === null ? withNotes(text, at) : text, resume, readOnly: !task.pushes, as, ...(input.reference && { reference: true }) });
+        let login = o.sibling ? (resume !== null ? logins.get(resume) ?? own : await routed(as)) : undefined;
+        let r: TurnReply;
+        for (let reroutes = 0; ; reroutes++) {
+          try {
+            r = await deps.turn({
+              db, session: s, task, run, workspace: at, prompt: resume === null ? withNotes(text, at) : text, resume, readOnly: !task.pushes, as,
+              ...(input.reference && { reference: true }), ...(login && { sibling: { login } }),
+            });
+            break;
+          } catch (e) {
+            if (!login || resume !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
+            login = await routed(as);
+          }
+        }
+        if (login) logins.set(r.callId, login);
         await updateSession(db, s.id, { addTurns: 1, addCost: r.cost ?? 0 });
         await noteRun(db, run.id, { addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) });
         return { ...r, ms: Date.now() - started };
@@ -594,6 +622,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // Only a fresh try runs passes: a try a restart cut off, or one going on from a stop, goes on with the kind's own prompt.
     const plan = kind.passes ? await kind.passes(db, passContext(ws, session, input, docs)) : null;
     if (plan && "end" in plan) return (ended = plan.end);
+    if (passTurns > 0 && docs.length) await w.placeInputs(db, ws, input, docs);
     const first = plan ? withNotes(plan.prompt, ws) : prompt;
     const end = await go({ task, run, kind: plan?.kind ?? kind, session, ws: ws!, seed, prompt: first, taskPrompt: first, quiet, deps: plan ? { ...deps, turn: planTurn(deps, plan) } : deps, w, gateOf, record, now, stopIfEnded, input, docs });
     return plan?.finish ? (ended = plan.finish(end)) : end;
@@ -617,6 +646,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     }
   }
 }
+
+/** The times a sibling pass whose runner went away is routed again before its review fails as infra. */
+const PASS_REROUTES = 3;
 
 /** The turn of a passes plan's loop: with the plan's prompt, told to the plan with its time. */
 function planTurn(deps: SessionDeps, plan: Extract<PassPlan, { prompt: string }>): SessionDeps["turn"] {
@@ -914,6 +946,7 @@ export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs): Promis
  */
 /** The Task Runner login a turn runs on, and its lane: a person's own do task, or their question on another user's Interactive slots. */
 function turnLane(o: TurnRequest): { login: string; lane: ReturnType<typeof runLane>; own: boolean; interactive: boolean } {
+  if (o.sibling) return { login: o.sibling.login, lane: "slots", own: false, interactive: false };
   const login = o.run.runner?.login;
   if (!login) throw new InfraError("runner", `run ${o.run.id} has no Task Runner`);
   const lane = runLane(o.task, login);
@@ -927,10 +960,10 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
   const limits = { capSeconds: cfg.sessionCapMinutes * 60, idleSeconds: cfg.sessionIdleMinutes * 60 };
   return {
     workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, ...(interactive && { lane: "interactive" as const }), promptVersion: p.version, model: p.model, tier: tierOfModel(p.model), effort: p.effort, stdin: o.prompt, system: p.system,
-    timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
+    timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: o.as?.maxTurns ?? TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
     servers: [ITEM_SERVER], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
-    ...(o.reference && { servers: [ITEM_SERVER, REFERENCE_SERVER], referenceRepo: o.task.item.repo }),
+    ...(o.reference && { servers: [ITEM_SERVER, REFERENCE_SERVER], referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }
 
@@ -949,8 +982,9 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     return n;
   };
   let id: number, out: CallOutcome;
-  // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts).
-  const wait = { log: () => {}, maxWaitMs: TURN_QUEUE_WAIT_MS, giveBack: giveBackCheck(db, login, o.task.item.repo, tier, lane) };
+  // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts). A
+  // sibling pass waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
+  const wait = { log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack: giveBackCheck(db, login, o.task.item.repo, tier, lane) };
   try {
     if (o.adopt !== undefined) {
       id = Number(o.adopt);
