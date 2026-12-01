@@ -560,18 +560,20 @@ export function failuresOf(keys: Record<string, CheckFailures>): FailingTest[] {
  * its effect is pending, or sent after the checks were last fetched: GitHub queued the jobs again and the mirror has not
  * seen it, so the failure it still shows is the one already rerun.
  */
-function ciEffects(effects: readonly EffectRow[], head: string, checksFetchedAt: string | null): { reruns: number; rerunInFlight: boolean; refused: { at: string; reason: string } | null } {
+function ciEffects(effects: readonly EffectRow[], head: string, checksFetchedAt: string | null): { reruns: number; rerunAfter: number[]; rerunInFlight: boolean; refused: { at: string; reason: string } | null } {
   let reruns = 0, rerunInFlight = false, refused: { at: string; reason: string } | null = null;
+  const rerunAfter: number[] = [];
   const fetched = checksFetchedAt ? Date.parse(checksFetchedAt) : Number.NEGATIVE_INFINITY;
   for (const e of effects) {
     const x = e.effect;
     if (x.kind === "rerun-failed" && x.head === head) {
       reruns++;
+      if (x.afterTask !== undefined) rerunAfter.push(x.afterTask);
       if (e.state === "pending" || (e.state === "done" && Date.parse(e.doneAt ?? e.createdAt) >= fetched)) rerunInFlight = true;
     }
     if (x.kind === "approve-runs" && x.head === head && e.state === "failed" && !retired(e)) refused = { at: e.doneAt ?? e.createdAt, reason: e.error ?? "GitHub refused the approval" };
   }
-  return { reruns, rerunInFlight, refused };
+  return { reruns, rerunAfter, rerunInFlight, refused };
 }
 
 /** The `restart-ci` effects at a head (design 5.1): how many were sent, and the newest one the outbox did not skip. */
@@ -1381,7 +1383,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const stored = checks.get(key);
     const atHead = stored?.head_oid === head ? stored : undefined;
     const approval = approvals.get(headOf(k.repo, k.number, head));
-    const { reruns, rerunInFlight, refused: refusedRun } = ciEffects(effects, head, atHead?.fetched_at ?? null);
+    const { reruns, rerunAfter, rerunInFlight, refused: refusedRun } = ciEffects(effects, head, atHead?.fetched_at ?? null);
     const madeHere = made.get(key) ?? [];
     // A head without the build AutoCraft runs has no check at all in a repo with no CI; while that is unread, the build waits.
     const known = noCi.has(k.repo) && row.goal === "merge" && !parseStoredChecks(atHead?.checks).length ? await knownBuildAt(k.repo, head) : false;
@@ -1405,6 +1407,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
+      ...(rerunAfter.length ? { rerunAfter } : {}),
       ...(own.unrun ? { ownCiUnrun: own.unrun } : {}),
       // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
       // A repo with no CI has no default-branch failures to compare with: a failed build and test is new.

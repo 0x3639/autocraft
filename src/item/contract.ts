@@ -544,6 +544,13 @@ export type Tries = {
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
   lastTaskId?: number;
+  /**
+   * `ci-fix`: its ends at the head that found nothing of the PR's to fix (`notOursEnd`), oldest first, each with the failing tests
+   * its trigger named. They are no failed tries: next() check 17 updates the branch or reruns the failed jobs after one instead.
+   */
+  notOurs?: { taskId: number; tests: string[] }[];
+  /** `update`: the default-branch heads (as the mirror read them) of the updates next() started at the head after such an end (TaskTrigger.notOurs). */
+  updatedFor?: (string | null)[];
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
 export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
@@ -621,6 +628,8 @@ export type CiFacts = {
    */
   knownFlakes?: { entries: string[]; reruns: number };
   rerunsAtHead: number;
+  /** The CI fix tasks whose finding that the failure is not the PR's got its rerun of the failed jobs at the head (check 17). */
+  rerunAfter?: number[];
   /**
    * AutoCraft CI ended at the head without a verdict on the code (conclusion timed_out: its build could not run, or a networked
    * fetch failed; or cancelled): why (`reason`, the run's summary), when its last run ended (`at`), its reruns at the head since

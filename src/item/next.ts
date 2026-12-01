@@ -465,6 +465,8 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
       // 18
       const held = reviewHold(f);
       if (held) return held;
+      const notOurs = afterNotOurs(f, ownSide);
+      if (notOurs) return notOurs;
       return start(f, "ci-fix", null, {
         failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck), failingTests: ci.failing.filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
         ...(f.redMain ? { redMain: true as const } : {}),
@@ -473,6 +475,62 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
     }
   }
   return null;
+}
+
+/** CI fix ends at one head that found the failure not the PR's before a question, whatever their failing tests. */
+const NOT_OURS_MAX = 3;
+
+/**
+ * Check 18 after a CI fix found nothing of the PR's to fix at this head (Tries.notOurs), which is no failed try. The default
+ * branch may have fixed the failure since, so first the branch takes its merge (`update`, once per head and default-branch
+ * head; not for a PR in a car or one whose branch cannot take it from AutoCraft); a head that holds it reruns the failed jobs
+ * once after each such end. Only when a further CI fix finds the same tests not the PR's there (or NOT_OURS_MAX ends whatever
+ * their tests) is a person asked (`notOursAsk`). Null: the CI fix runs again.
+ */
+function afterNotOurs(f: PrFacts, ownSide: boolean): Next | null {
+  const ends = f.tries["ci-fix"]?.notOurs;
+  const last = ends?.at(-1);
+  if (!ends || !last) return null;
+  const head = f.github.head, main = f.github.defaultHead;
+  if (!ownSide && !f.merge.batch && !(f.tries.update?.updatedFor ?? []).includes(main)) {
+    return start(f, "update", null, { notOurs: { main } }, `The CI fix found the failure at ${short(head)} is not the PR's: merge the default branch${main ? ` at ${short(main)}` : ""}, which may have fixed it`);
+  }
+  const ask = notOursAsk(f);
+  if (ask) return { type: "ask", ask, why: "The CI fix found the same failures not the PR's after an update and a rerun" };
+  if (!(f.ci.rerunAfter ?? []).includes(last.taskId) && f.ci.failingRunIds.length > 0) {
+    const reruns = f.ci.rerunsAtHead + 1;
+    const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: f.ci.failingRunIds, afterTask: last.taskId };
+    return wait(ciWait(f, reruns), [rerun], `The CI fix found the failure at ${short(head)} is not the PR's, and the branch holds the default branch: rerun the failed jobs once`);
+  }
+  return null;
+}
+
+/**
+ * The question after CI fixes at a head that holds the default branch (an update for its current head ran there) found the
+ * failure not the PR's: the newest found the same tests as the one before it, after the failed jobs ran again, or NOT_OURS_MAX
+ * did. Its cause is `failed-twice` of ci-fix, so a yes runs the CI fix again with the counts reset; it ends when the default
+ * branch moves on (an update follows) or CI turns green. Null while the steps before it are not done.
+ */
+function notOursAsk(f: PrFacts): Ask | null {
+  const ends = f.tries["ci-fix"]?.notOurs ?? [];
+  const last = ends.at(-1), before = ends.at(-2);
+  if (!last || !before || f.ci.state !== "red") return null;
+  const main = f.github.defaultHead;
+  const updated = f.landing.to === "own-side" || !!f.merge.batch || (f.tries.update?.updatedFor ?? []).includes(main);
+  const same = sameSet(last.tests, before.tests);
+  if (!updated || (!same && ends.length < NOT_OURS_MAX)) return null;
+  const tests = (last.tests.length ? last.tests : f.ci.failingChecks).map((t) => t.replace(/^check:/, ""));
+  const shown = tests.slice(0, 5).join(", ") + (tests.length > 5 ? `, and ${tests.length - 5} more` : "");
+  const head = short(f.github.head);
+  const holds = main ? `The branch holds ${f.github.defaultBranch} at ${short(main)}` : `The branch holds ${f.github.defaultBranch}`;
+  const what = shown ? `the failing tests (${shown})` : "the failing checks";
+  return {
+    kind: "failed-twice",
+    text: `The CI fix found ${ends.length} times that ${what} at ${head} are not the PR's to fix. ${holds}, and the failed jobs ran again and failed. Try the CI fix again, or answer with instructions?`,
+    recommendation: [],
+    options: [{ label: "Try again", commands: [] }, { label: "Hold", commands: [{ word: "hold" }] }],
+    cause: { kind: "failed-twice", head: f.github.head, task: "ci-fix", taskId: last.taskId, ...(f.ci.failingChecks.length ? { trigger: f.ci.failingChecks.join(", ") } : {}) },
+  };
 }
 
 /**
@@ -741,6 +799,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       return f.kind === "pr" && !f.review.headAccepted && f.github.head === c.head;
     case "failed-twice": {
       const key = triesKey({ kind: c.task, taskId: c.taskId });
+      if (c.task === "ci-fix" && f.kind === "pr" && notOursAsk(f)) return true;
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
