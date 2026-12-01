@@ -58,7 +58,7 @@ export const READ_VOCABULARY = [
   "- unclear: the message hedges, sets a condition AutoCraft cannot check, says not to do something other than stop, or mixes a question with a request.",
 ].join("\n");
 
-export const READ_QUESTION = "Does the message ask AutoCraft to run this command? Yes when it asks for the same steps in any words, however short, polite or casual (merge it, ship it, close this out), and when every condition it sets is one that `workflow` says AutoCraft meets anyway, such as green CI before a merge or a clean review before the merge. No when it asks for more or fewer steps than the command, hedges, says not to run a step of the command, puts one of its steps off to a later time or to another person, sets a condition that `workflow` does not cover, asks a question, or contradicts itself.";
+export const READ_QUESTION = "Does the message ask AutoCraft to run this command? Yes when it asks for the same steps in any words, however short, polite or casual (merge it, ship it, close this out), and when every condition it sets is one that `workflow` says AutoCraft meets anyway, such as green CI before a merge or a clean review before the merge. No when it asks for more or fewer steps than the command, hedges, says not to run a step of the command, puts one of its steps off to a later time or to another person, sets a condition that `workflow` does not cover, asks a question, or contradicts itself. Approval or politeness beside the command (looks good, lgtm, sounds good, please, go ahead) asks for nothing more. Land, ship and get it in mean merge.";
 
 /** The answer-yes plan's meaning, which the score's state gives as it gives a command word's. */
 const YES_MEANING = "Do what AutoCraft recommends for the item, as it stands.";
