@@ -40,9 +40,9 @@ const ctx: ReadContext = {
   ask: { ref: "photocraft#812", message: "", items: [{ ref: "photocraft#812", kind: "pull request", work: "waiting" }] }, quiet: false, asks: true,
   choice: [{ kind: "pr", live: true, held: false, approved: false, rec: null, parts }],
 };
-const route = async (text: string, plan: RunPlan, jev: number | null): Promise<{ ran: boolean; scored: boolean }> => {
+const route = async (text: string, plan: RunPlan, jev: number | null, dist: Record<string, number> | null = null): Promise<{ ran: boolean; scored: boolean }> => {
   let scored = false;
-  const deps: ReadDeps = { choose: async () => ({ "none of these": 0.9 }), translate: async () => ({ plan, confidence: 0.99 }), score: async () => { scored = true; return jev; } };
+  const deps: ReadDeps = { choose: async () => dist, translate: async () => ({ plan, confidence: 0.99 }), score: async () => { scored = true; return jev; } };
   const read: ReadText = { text, own: [ITEM], named: false, repo: "photocraft", deps };
   const r = (await routeMessage(null as never, "mira", read, { ...ctx, ask: { ...ctx.ask, message: text } })).reading;
   return { ran: !!r && readingRuns(r, read), scored };
@@ -63,4 +63,13 @@ test("a plan Haiku writes runs only when it passes validation and Jev's score cl
   // Stopping is the safe direction: a hold runs at the low bar, whatever the text says, and on Haiku's own reading when Jev gives no score.
   assert.equal((await route("no no, don't do anything yet", skills({ skill: "hold" }), 0.85)).ran, true);
   assert.equal((await route("hang on a sec", skills({ skill: "hold" }), null)).ran, true);
+});
+
+test("Haiku's plan runs only when Jev's choice probability for its steps leads Jev's likeliest other steps", async () => {
+  const text = "delete the unused feature flag EXPORT_V1";
+  const plan = skills({ skill: "fix-up", instructions: text });
+  // Jev's choice is the free-form change, not a fix-up of the findings: a well scored fix-up does not outrun it.
+  assert.equal((await route(text, plan, 0.95, { "fix as written": 0.62, "fix-up": 0.29, "none of these": 0.05 })).ran, false);
+  // No choice runs a fix-up in the message's words, so Jev's "none of these" is its probability.
+  assert.equal((await route(text, plan, 0.95, { "none of these": 0.9, "fix-up": 0.05 })).ran, true);
 });
