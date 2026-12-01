@@ -946,6 +946,7 @@ export type RefusalGroup = { key: string | null; n: number; failed: number };
 /** `capped`: more refused runs than the server counts; the counts cover the newest ones. */
 export type RefusalBreakdown = { window: RefusalWindow; total: number; failed: number; capped: boolean; byPrompt: RefusalGroup[]; byRepo: RefusalGroup[]; byModel: RefusalGroup[]; byLogin: RefusalGroup[] };
 
+/** One step's model calls in one bucket: `runs` calls, the `items` they covered, `failed` of them failed. */
 export type RateBucket = { t: string; items: number; runs: number; failed: number };
 export type Rates = {
   window: "24h" | "7d"; bucket: "hour" | "day";

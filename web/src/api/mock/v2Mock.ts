@@ -2,7 +2,7 @@
 import type { Api } from "../client";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { HomeResponse, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import type { CostResponse, HomeResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -147,6 +147,8 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       },
       notesRead: () => wait({ read: 0 }),
       stats: () => wait({ now: new Date().toISOString(), days: 7, kinds: [{ kind: "review", done: 12, pushed: 0, replied: 11, nothing: 1, needsDecision: 0, failed: 0, cancelled: 0, infraFailures: 1 }], queued: 1, running: 1, cost: 4.2 }),
+      statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
+      statsRates: (window) => wait(mockRates(window)),
       request: (b) => {
         const text = b.text.trim();
         // Mock: a message containing "fail" shows the failed send.
@@ -158,5 +160,54 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return wait({ result, item: null }, 900);
       },
     },
+  };
+}
+
+// ---- Stats: spend and model-call rates ----------------------------------------------------------------------------------------------
+
+const MOCK_MODELS = [{ model: "claude-opus-4-5", usd: 0.92, tok: 61_000 }, { model: "claude-sonnet-4-5", usd: 0.18, tok: 38_000 }, { model: "claude-haiku-4-5", usd: 0.012, tok: 9_000 }, { model: "jev-1", usd: 0.0004, tok: 1_200 }];
+/** A repeatable wobble in 0.4..1.6 for day `i` and series `k`. */
+const wobble = (i: number, k: number) => 0.4 + ((Math.sin(i * 1.7 + k * 2.3) + 1) / 2) * 1.2;
+const spend = (calls: number, usdPer: number, tok: number, unpriced = 0): SpendTotals =>
+  ({ calls, input: Math.round(calls * tok * 0.12), output: Math.round(calls * tok * 0.05), cacheRead: Math.round(calls * tok * 0.78), cacheWrite: Math.round(calls * tok * 0.05), usd: Math.round(calls * usdPer * 100) / 100, unpriced });
+
+function mockCost(days: number): CostResponse {
+  const DAY = 86_400_000;
+  const start = Math.floor(Date.now() / DAY) * DAY - (days - 1) * DAY;
+  const perModel = MOCK_MODELS.map((m) => ({ ...m, calls: 0 }));
+  const perDay = Array.from({ length: days }, (_, i) => {
+    const models = perModel.map((m, k) => {
+      const calls = Math.round([14, 40, 120, 300][k]! * wobble(i, k));
+      m.calls += calls;
+      return { model: m.model, usd: Math.round(calls * m.usd * 100) / 100, calls };
+    });
+    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd: models.reduce((a, m) => a + m.usd, 0), calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd) };
+  });
+  const models = perModel.map((m) => ({ model: m.model, ...spend(m.calls, m.usd, m.tok, m.model === "jev-1" ? 12 : 0) }));
+  const sum = (rows: SpendTotals[]): SpendTotals => rows.reduce((a, r) => ({ calls: a.calls + r.calls, input: a.input + r.input, output: a.output + r.output, cacheRead: a.cacheRead + r.cacheRead, cacheWrite: a.cacheWrite + r.cacheWrite, usd: a.usd + r.usd, unpriced: a.unpriced + r.unpriced }), { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, unpriced: 0 });
+  const total = sum(models);
+  const share = (f: number): SpendTotals => ({ calls: Math.round(total.calls * f), input: Math.round(total.input * f), output: Math.round(total.output * f), cacheRead: Math.round(total.cacheRead * f), cacheWrite: Math.round(total.cacheWrite * f), usd: Math.round(total.usd * f * 100) / 100, unpriced: 0 });
+  const steps = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
+  const repos = [["photocraft", 0.46], ["designcraft", 0.22], ["craft-libs", 0.17], ["wordcraft", 0.1], [null, 0.05]] as const;
+  return {
+    now: new Date().toISOString(), days, from: new Date(start).toISOString(), total, perDay,
+    models: models.sort((a, b) => b.usd - a.usd),
+    steps: steps.map(([step, title, f]) => ({ step, title, ...share(f) })),
+    repos: repos.map(([repo, f]) => ({ repo, ...share(f) })),
+  };
+}
+
+function mockRates(window: "24h" | "7d"): RatesResponse {
+  const hourly = window === "24h";
+  const step = hourly ? 3_600_000 : 86_400_000;
+  const n = hourly ? 24 : 7;
+  const start = Math.floor(Date.now() / step) * step + step - n * step;
+  const stages = [["triage", "Triage", 30], ["review", "Review", 6], ["fixup", "Fix-up", 4], ["implement", "Implement", 1.5], ["premerge", "Pre-merge check", 3]] as const;
+  return {
+    window, bucket: hourly ? "hour" : "day",
+    stages: stages.map(([s, title, per], k) => ({ step: s, title, buckets: Array.from({ length: n }, (_, i) => {
+      const runs = Math.round(per * (hourly ? 1 : 24) * wobble(i, k));
+      return { t: new Date(start + i * step).toISOString(), runs, items: Math.round(runs * (s === "triage" ? 4 : 1)), failed: (i + k) % 7 === 3 ? 1 : 0 };
+    }) })),
   };
 }
