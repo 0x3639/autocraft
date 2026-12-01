@@ -88,6 +88,11 @@ export const firstNewPart = (parts: readonly Part[]): number => parts.reduce((m,
 
 /** The turn's message for a review task of `scope`: its catalogue prompt, then the item, the inputs and, for a delta review, the delta's note. */
 export function reviewPrompt(scope: ReviewScope, input: SessionInput, context: string | null): string {
+  return turnText(`task.review.${scope}`, input.task.item, reviewBlock(scope, input, context));
+}
+
+/** A review's data block; `extra`: sections placed after its title (a review variant's pass or candidates). */
+export function reviewBlock(scope: ReviewScope, input: SessionInput, context: string | null, extra: readonly string[] = []): string {
   const task = input.task;
   const from = short(task.trigger.from ?? null), to = short(task.headAtStart);
   const item = input.item;
@@ -107,6 +112,7 @@ export function reviewPrompt(scope: ReviewScope, input: SessionInput, context: s
   const out = [
     `# ${TITLE[scope]}: ${task.item.repo}#${task.item.number}`,
     ...(heads ? [heads] : []),
+    ...extra,
     ...(standing.length ? [`## What a person settled\n\n${standing.join("\n")}`] : []),
     ...(context ? [`## The change to judge\n\n${context}`] : []),
     ...(input.context?.upstreams?.length ? [`## Upstream repositories\n\n${task.item.repo} depends on these tracked repositories: ${input.context.upstreams.join(", ")}. A placement finding names one of them.`] : []),
@@ -121,5 +127,5 @@ export function reviewPrompt(scope: ReviewScope, input: SessionInput, context: s
     ...(input.question ? [`## The open question\n\n${data(input.question.text)}`] : []),
     ...(input.earlier ? [`## Earlier work on this item\n\n${data(input.earlier)}`] : []),
   ];
-  return turnText(`task.review.${scope}`, task.item, out.join("\n\n"));
+  return out.join("\n\n");
 }
