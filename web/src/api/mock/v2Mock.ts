@@ -112,6 +112,10 @@ const LOG: ItemEntry[] = [
   { id: "e14", at: at("09:31"), group: "people", actor: "lee", line: "lee: @david the window is 4 KiB, so the trailing byte is always in it", cost: null, kind: "said", via: "dashboard", text: "@david the window is 4 KiB, so the trailing byte is always in it", reply: "", answers: null, key: null, waiting: false, to: ["david"] },
   { id: "t15", at: at("09:40"), group: "autocraft", actor: "mira", line: "Review (delta): running", cost: null, kind: "task", task: { ...evTask(15, "review", "delta", "mira", "replied", ""), state: "running" as never, outcome: null as never, summary: null }, runs: [{ ...run({ id: 151, runner: "mira", model: "opus", turns: 3, minutes: 0, cost: 0, outcome: "replied", from: "09:40", agentRun: 5100 }), endedAt: null, end: null, outcome: null, durationMs: null, progress: "Running cargo test -p png" }] },
   { id: "e16", at: at("09:41"), group: "people", actor: "mira", line: "mira: does the delta review cover the new fixture too?", cost: null, kind: "said", via: "dashboard", text: "does the delta review cover the new fixture too?", reply: "", answers: null, key: null, waiting: true, to: null },
+  { id: "e17", at: at("09:43"), group: "people", actor: "mira", line: "Asked: rename the reader test to chunk_reader_trailing_byte", cost: null, kind: "said", via: "dashboard", text: "do rename the reader test to chunk_reader_trailing_byte", reply: "Queued: rename the reader test to chunk_reader_trailing_byte.", answers: null, key: "request:dashboard:mock-17", waiting: false, to: null, withdrawnBy: "mira" },
+  { id: "t18", at: at("09:43"), group: "autocraft", actor: "mira", line: "The requested change (push): cancelled", cost: null, kind: "task", task: { ...evTask(18, "do", "push", "mira", "replied", ""), state: "cancelled" as never, outcome: null as never, summary: null, requestedVia: "dashboard" }, runs: [] },
+  { id: "e19", at: at("09:46"), group: "people", actor: "mira", line: "Asked: does the 4 GiB case have a fixture?", cost: null, kind: "said", via: "dashboard", text: "ask does the 4 GiB case have a fixture?", reply: "Asked: does the 4 GiB case have a fixture?", answers: null, key: "request:dashboard:mock-19", waiting: false, to: null, withdrawable: true },
+  { id: "t20", at: at("09:46"), group: "autocraft", actor: "mira", line: "The requested change (read-only): queued", cost: null, kind: "task", task: { ...evTask(20, "do", "read-only", "mira", "replied", ""), state: "queued" as never, outcome: null as never, summary: null, requestedVia: "dashboard" }, runs: [] },
 ];
 
 export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
@@ -146,6 +150,16 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: !before && cut > 0 ? "older" : null, cost: all.reduce((s, e) => s + (e.cost ?? 0), 0) });
       },
       notesRead: () => wait({ read: 0 }),
+      withdraw: (_repo, _number, key) => {
+        const i = LOG.findIndex((e) => e.kind === "said" && e.key === key);
+        const e = LOG[i];
+        if (!e || e.kind !== "said" || !e.withdrawable) return Promise.reject(new Error("Nothing of this message waits for a Task Runner."));
+        const { withdrawable: _w, ...rest } = e;
+        LOG[i] = { ...rest, withdrawnBy: me.login };
+        const task = LOG[i + 1];
+        if (task?.kind === "task") LOG[i + 1] = { ...task, line: task.line.replace(/queued$/, "cancelled"), task: { ...task.task, state: "cancelled" } };
+        return wait({ line: `${me.login} withdrew their message: task 20 (do) cancelled`, item: null });
+      },
       stats: () => wait({ now: new Date().toISOString(), days: 7, kinds: [{ kind: "review", done: 12, pushed: 0, replied: 11, nothing: 1, needsDecision: 0, failed: 0, cancelled: 0, infraFailures: 1 }], queued: 1, running: 1, cost: 4.2 }),
       statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
       statsRates: (window) => wait(mockRates(window)),

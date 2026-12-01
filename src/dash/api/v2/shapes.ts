@@ -145,6 +145,10 @@ export type ItemEntry = { id: string; at: string; group: EventGroup; actor: stri
     waiting: boolean;
     /** A note (`@login …`): the people it names; nothing runs. Null for commands, answers and messages. */
     to: string[] | null;
+    /** Work it asked for waits for a Task Runner, and the reader may withdraw it (the sender, or an operator). */
+    withdrawable?: true;
+    /** Who withdrew it. */
+    withdrawnBy?: string;
   }
   /** Any other history line of the core. */
   | { kind: "event"; event: EventKind; via: Via | null }
@@ -232,6 +236,12 @@ export type AgentsResponse = { queued: AgentTask[]; running: AgentTask[]; recent
  */
 export type RequestBody = { items: ItemKey[]; text: string; head?: string; questionId?: number };
 export type RequestReply = { result: RequestResult; /** The item's view after the request, when the request named one item. */ item: ItemResponse | null };
+
+/**
+ * `POST /api/v2/items/:repo/:n/withdraw` with `{ key }`, the `said` entry's key: the sender (or an operator) withdraws a message
+ * whose work waits for a Task Runner. `line` says what was cancelled; a refusal (work already running) is a 409 with its reason.
+ */
+export type WithdrawReply = { line: string; item: ItemResponse | null };
 
 /** `GET /api/v2/enabled`: whether the new core is on (setting core_v2); the web shows the v2 pages only then. */
 export type V2Enabled = { on: boolean };

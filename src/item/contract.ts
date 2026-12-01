@@ -892,6 +892,12 @@ export type NoteEvent = { kind: "note"; by: By; text: string; to: string[] };
  * the same reply on every surface.
  */
 export type ProposalEvent = { kind: "proposal"; by: By; text: string; recommendation: Command[]; line: string };
+/**
+ * A person takes back their command, answer or message (`said`, its event key; `from`, who sent it) before a Task Runner took
+ * the work it asked for: its queued tasks are cancelled and its requests waiting on the row dropped. A task already running
+ * stays, and a withdraw that finds nothing queued is refused.
+ */
+export type WithdrawEvent = { kind: "withdraw"; by: By; said: string; from: string };
 
 /**
  * Everything that can change an item (closed set). Item events carry the item; resource events carry re-check keys and
@@ -918,6 +924,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | ReplyEvent
   | NoteEvent
   | ProposalEvent
+  | WithdrawEvent
   | { kind: "auto-eligible" }
   /**
    * The dependency links of `from` (this item, or one linked to it) changed, or `from` started, stopped or parked work that
