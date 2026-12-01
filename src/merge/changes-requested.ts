@@ -8,7 +8,8 @@
 // Live reads (GraphQL `latestOpinionatedReviews(writersOnly: true)`) are decided on write access, because
 // `authorAssociation` is relative to the viewer: a private org member can show as CONTRIBUTOR or NONE. Each one is stored
 // (review_gates). The planner reads the mirror's reviews with it: a login the last live read named is a writer, one a live read
-// after the review did not name is not; otherwise the cached repo permission decides, else the association.
+// after the review did not name is not; otherwise only a stored write permission makes one. The association never does: a
+// read-only member would hold the PR with nothing to end it. A writer the planner cannot tell is caught by the landing's read.
 import type { Querier } from "../mirror.ts";
 import { ownerOf } from "../owners.ts";
 import { saveGates } from "../data/mirror/index.ts";
@@ -22,8 +23,6 @@ export const FORMAL_REVIEWS = "latestOpinionatedReviews(first: 100, writersOnly:
 
 /** Review states that count as a reviewer's opinion; COMMENTED does not. */
 const FORMAL_STATES = ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"];
-/** Associations taken as write access when no live read or stored permission says. */
-const WRITER_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
 const WRITE = new Set(["write", "maintain", "admin"]);
 
 /** Logins of a live writers-only read whose latest review is CHANGES_REQUESTED. */
@@ -83,7 +82,7 @@ export function standingReviewers(o: {
     // A live read after the review that does not name the reviewer: no write access, or no longer requesting changes.
     if (live && r.at !== null && live.at > r.at) return false;
     const perm = o.permission?.(r.author);
-    return perm !== undefined ? WRITE.has(perm) : WRITER_ASSOCIATIONS.includes(r.association ?? "");
+    return perm !== undefined && WRITE.has(perm);
   };
   const by: string[] = [];
   for (const r of latest.values()) if (r.state === "CHANGES_REQUESTED" && writer(r) && !overruled(r.author, r.at, instructed)) by.push(r.author);

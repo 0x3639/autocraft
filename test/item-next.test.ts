@@ -522,7 +522,8 @@ describe("next() on a pull request", () => {
     const t = (h: number) => `2026-11-29T0${h}:00:00.000Z`;
     await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
       INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
-      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'acme/app', ''), ('app', 6, 'pr', 'OPEN', '${H6}', 'six', 'acme/app', '');`);
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'acme/app', ''), ('app', 6, 'pr', 'OPEN', '${H6}', 'six', 'acme/app', '');
+      INSERT INTO repo_permissions (login, repo, permission, checked_at) VALUES ('dana', 'app', 'write', '${NOW}'), ('sam', 'app', 'maintain', '${NOW}');`);
     const review = (id: string, number: number, author: string, association: string, state: string, at: string) =>
       db.prepare("INSERT INTO comments (repo, number, id, kind, author, created_at, body, review_state, author_association) VALUES ('app', ?, ?, 'review', ?, ?, '', ?, ?)").run(number, id, author, at, state, association);
     const start = async (number: number, by: typeof MIRA) => {
@@ -540,13 +541,16 @@ describe("next() on a pull request", () => {
     };
     const heldBy = (n: Next): string | null => (n.type === "wait" && n.wait.kind === "github" && n.wait.detail.what === "changes-requested" ? n.wait.detail.reviewer ?? "" : null);
 
-    // dana (a maintainer) approved the merge, then requested changes; lee, with no write access, requested changes too.
+    // dana (stored write access) approved the merge, then requested changes. lee, with no write access, and kim, an org member
+    // whose permission nothing has read yet, requested changes too: only a known writer holds the PR (the landing reads kim live).
     const dana = { login: "dana", at: t(1), via: "github" as const };
     const app5 = await start(5, dana);
     await review("r1", 5, "dana", "MEMBER", "CHANGES_REQUESTED", t(2));
     await review("r2", 5, "lee", "NONE", "CHANGES_REQUESTED", t(2));
+    await review("r7", 5, "kim", "MEMBER", "CHANGES_REQUESTED", t(2));
     const held = await decideAt(app5);
     assert.ok(heldBy(held)?.includes("dana") && !heldBy(held)?.includes("lee"), "held on the maintainer's review, named");
+    assert.ok(!heldBy(held)?.includes("kim"), "a member with no stored permission and no live read does not hold");
     const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const }];
     assert.ok(heldBy(await decideAt(app5, { row: approved({ item: app5, parts }) })) !== null, "no fix-up");
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1", check: "test" }], failingChecks: ["test"], failingRunIds: ["9"], noNewFailures: false as const };
