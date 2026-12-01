@@ -1,4 +1,5 @@
-// read_item and search_items read the mirror; read_item with refresh or max_age_minutes asks for a read from GitHub and waits for it.
+// read_item reads the mirror, and with refresh or max_age_minutes asks for a read from GitHub and waits for it; search_items lists
+// what the Items page lists to the user.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -6,29 +7,44 @@ import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { trackRepo } from "../src/repos.ts";
 import { connectDb } from "./helpers/raw-db.ts";
-import { comment, itemRow } from "./data/mirror-fixture.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { itemRow } from "./data/mirror-fixture.ts";
 import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-item-reads-")), "t.db"));
 await trackRepo(db, "op", "storytold/photocraft");
+await trackRepo(db, "op", "storytold/vaultcraft");
+await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "vaultcraft", visibility: "private" }]);
+const T = "2026-11-05T00:00:00Z";
 await db.write(async () => {
   await db.run(db.k.insertInto("main.items").values([
     itemRow("photocraft", 1, { kind: "pr", author: "alice", head_oid: "a1", updated_at: "2026-11-03T00:00:00Z", title: "Wave filter" }),
-    itemRow("photocraft", 2, { kind: "issue", author: "alice_b", updated_at: "2026-11-02T00:00:00Z", title: "Sepia looks wrong" }),
-    itemRow("photocraft", 3, { kind: "issue", author: "bob", updated_at: "2026-11-01T00:00:00Z" }),
-    itemRow("secretcraft", 4, { kind: "issue", author: "alice", updated_at: "2026-11-04T00:00:00Z" }),
+    itemRow("photocraft", 2, { kind: "issue", author: "alice_b", updated_at: "2026-11-02T00:00:00Z", title: "Sepia looks wrong", labels: '["bug"]' }),
+    itemRow("photocraft", 3, { kind: "issue", author: "bob", updated_at: "2026-11-01T00:00:00Z", title: "Crash on a tripod" }),
+    itemRow("secretcraft", 4, { kind: "issue", author: "alice", updated_at: "2026-11-04T00:00:00Z", title: "Untracked" }),
     itemRow("photocraft", 5, { kind: "pr", author: "carol", updated_at: "2026-10-01T00:00:00Z", title: "Quiet landing fix" }),
+    itemRow("vaultcraft", 6, { kind: "issue", author: "alice", updated_at: "2026-11-04T00:00:00Z", title: "Vault key rotation" }),
   ] as never));
+  // The Items page lists the items AutoCraft has a row for: #1 runs a full review, #2 waits for its author, the others rest.
+  await db.run(db.k.insertInto("main.item_state").values([
+    { repo: "photocraft", number: 1, kind: "pr", state: "working", goal: "review", updated_at: T },
+    { repo: "photocraft", number: 2, kind: "issue", state: "waiting", goal: "review", wait_kind: "author", wait_ref: "item:photocraft#2", wait_since: T, wait_detail: "{}", updated_at: T },
+    { repo: "photocraft", number: 3, kind: "issue", state: "idle", updated_at: T },
+    { repo: "secretcraft", number: 4, kind: "issue", state: "idle", updated_at: T },
+    { repo: "photocraft", number: 5, kind: "pr", state: "idle", updated_at: T },
+    { repo: "vaultcraft", number: 6, kind: "issue", state: "idle", updated_at: T },
+  ] as never));
+  await db.run(db.k.insertInto("main.tasks").values({ repo: "photocraft", number: 1, kind: "review", scope: "full", state: "running", created_at: T } as never));
   // photocraft#5 lands a security finding by the quiet route.
   await db.run(db.k.insertInto("main.security_findings").values({ repo: "photocraft", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "f", created_at: "x", updated_at: "x", fix_pr: 5 }));
   await db.run(db.k.insertInto("main.item_reads").values({ repo: "photocraft", number: 1, synced_at: "2026-11-03T00:00:00Z" }));
-  await db.run(db.k.insertInto("main.comments").values(comment("photocraft", 3, "c1", { body: "It also happens on a tripod." })));
 });
 
+/** A maintainer reads every repo; a viewer reads the public ones only. */
 const as = (login: string, role: "maintainer" | "viewer"): McpEnv => ({
   db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0,
-  user: async () => ({ login, role, canWrite: async () => role !== "viewer", canRead: async () => true }) as never,
+  user: async () => ({ login, role, canWrite: async () => role !== "viewer", canRead: async (repo: string) => role !== "viewer" || repo === "photocraft" }) as never,
 });
 const call = async (name: string, args: unknown, env = as("mia", "maintainer")) => {
   const r = await handleMcp(env, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) as { result: { isError?: boolean; content: { text: string }[] } };
@@ -36,32 +52,56 @@ const call = async (name: string, args: unknown, env = as("mia", "maintainer")) 
 };
 const data = (text: string) => JSON.parse(text.slice(text.indexOf("\n", text.indexOf("<<<untrusted")) + 1, text.lastIndexOf("<<<end untrusted>>>")));
 const requests = async () => (await db.all(db.k.selectFrom("main.sync_requests").select(["repo", "number"]))).map((r) => `${r.repo}#${r.number}`);
+type Row = { item: string; title: string; state: string; step: string | null; waitsOn: string | null; url: string | null };
+const search = async (args: object, env?: McpEnv) => {
+  const r = await call("search_items", args, env);
+  assert.equal(r.isError, false, r.text);
+  return data(r.text) as { q: string; items: Row[]; next: string | null; notApplied: string[] };
+};
+const refs = (rows: Row[]) => rows.map((x) => x.item).sort();
 
-test("search_items finds tracked items only, the author as a login and never a pattern, in pages that do not repeat", async () => {
-  const all = data((await call("search_items", { state: "all", limit: 25 })).text);
-  assert.ok(all.items.length > 0);
-  assert.equal(all.items.some((x: { item: string }) => x.item.startsWith("secretcraft#")), false);
-  assert.deepEqual(data((await call("search_items", { author: "ALICE" })).text).items.map((x: { item: string }) => x.item), ["photocraft#1"]);
-  assert.equal(data((await call("search_items", { author: "alice%" })).text).total, 0);
-  const first = data((await call("search_items", { limit: 2 })).text);
+test("search_items lists the tracked items the Items page lists, the author as a login, in pages that do not repeat", async () => {
+  assert.deepEqual(refs((await search({ limit: 25 })).items), ["photocraft#1", "photocraft#2", "photocraft#3", "photocraft#5", "vaultcraft#6"]);
+  assert.deepEqual(refs((await search({ author: "ALICE" })).items), ["photocraft#1", "vaultcraft#6"]);
+  assert.equal((await call("search_items", { author: "alice%" })).isError, true);
+  assert.deepEqual(refs((await search({ query: "tripod" })).items), ["photocraft#3"]);
+  assert.deepEqual(refs((await search({ label: "bug" })).items), ["photocraft#2"]);
+  const first = await search({ limit: 2 });
   assert.ok(first.next);
-  const second = data((await call("search_items", { limit: 2, cursor: first.next })).text);
-  assert.equal(second.items.some((x: { item: string }) => first.items.some((y: { item: string }) => y.item === x.item)), false);
+  const second = await search({ limit: 2, cursor: first.next });
+  assert.equal(second.items.some((x) => first.items.some((y) => y.item === x.item)), false);
 });
 
-test("search_items finds an item by words only one of its comments holds, in the rows and the total", async () => {
-  const r = data((await call("search_items", { query: "tripod" })).text);
-  assert.deepEqual(r.items.map((x: { item: string }) => x.item), ["photocraft#3"]);
-  assert.equal(r.total, 1);
+test("search_items filters by the Items page's views, AutoCraft states and steps, and says where each item is", async () => {
+  // The running view is the page's `is:open autocraft:running`: the item under review.
+  const running = await search({ view: "running" });
+  assert.deepEqual(refs(running.items), ["photocraft#1"]);
+  assert.equal(running.items[0]!.step, "review");
+  assert.deepEqual(refs((await search({ step: "review" })).items), ["photocraft#1"]);
+  assert.deepEqual((await search({ step: "fix-up" })).items, []);
+  const author = await search({ state: "author" });
+  assert.deepEqual(refs(author.items), ["photocraft#2"]);
+  assert.equal(author.items[0]!.waitsOn, "author");
+  // The state argument replaces the view's state of the same kind, and kind narrows it.
+  assert.deepEqual(refs((await search({ view: "waiting", kind: "pr" })).items), []);
+  assert.deepEqual(refs((await search({ view: "all", kind: "pr" })).items), ["photocraft#1", "photocraft#5"]);
 });
 
-test("search_items finds a quiet PR for a maintainer, and for a viewer by no filter and in no total", async () => {
-  const found = (args: object, env?: McpEnv) => call("search_items", args, env).then((r) => data(r.text) as { total: number; items: { item: string }[] });
-  assert.deepEqual((await found({ query: "quiet" })).items.map((x) => x.item), ["photocraft#5"]);
+test("search_items shows a viewer neither a private repo nor a quiet PR's title", async () => {
   const viewer = as("vic", "viewer");
-  assert.equal((await found({ query: "quiet" }, viewer)).total, 0);
-  assert.equal((await found({ author: "carol" }, viewer)).total, 0);
-  assert.equal((await found({ state: "all", limit: 25 }, viewer)).total, (await found({ state: "all", limit: 25 })).total - 1);
+  const all = await search({ limit: 25 }, viewer);
+  assert.equal(all.items.some((x) => x.item.startsWith("vaultcraft#")), false);
+  assert.equal((await call("search_items", { repo: "vaultcraft" }, viewer)).isError, true);
+  assert.deepEqual((await search({ query: "vault" }, viewer)).items, []);
+  // The maintainer finds the quiet PR by its title; the viewer finds it by no title or author, and sees no title on its row.
+  assert.deepEqual(refs((await search({ query: "quiet" })).items), ["photocraft#5"]);
+  assert.deepEqual((await search({ query: "quiet" }, viewer)).items, []);
+  assert.deepEqual((await search({ author: "carol" }, viewer)).items, []);
+  const quiet = all.items.find((x) => x.item === "photocraft#5");
+  assert.ok(quiet);
+  assert.equal(quiet.title, "");
+  assert.equal(quiet.url, null);
+  assert.doesNotMatch(JSON.stringify(all), /Quiet landing fix/);
 });
 
 test("read_item without a refresh asks GitHub for nothing; with max_age_minutes a copy older than that is read again", async () => {

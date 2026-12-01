@@ -16,9 +16,12 @@ import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
 import { mergeSettingsOf } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
-import { allVisibleRepos, hiddenRepos, needVisible, visibleTo } from "../api/visible.ts";
+import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
-import { loadItemSearch } from "../../data/views/items.ts";
+import { AUTOCRAFT_STATES, PRESETS, STEPS, withTerm, type StepValue } from "../../core/item-query.ts";
+import * as v2Items from "../api/v2/items.ts";
+import type { ItemsRow } from "../api/v2/shapes.ts";
+import { loadItemRows } from "../../data/item/index.ts";
 import { loadComments, loadItemReads, loadItems, loadPrMirror, requestReadsAfter } from "../../data/mirror/index.ts";
 import { reader, veiled } from "../api/v2/common.ts";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -98,7 +101,7 @@ const INSTRUCTIONS = `AutoCraft's MCP Connector. AutoCraft runs a maintainer wor
 
 How to help:
 1. Find work: my_items lists your user's items and the ones waiting for an answer, list_repos gives an overview, stats the counts and the work of the last days, list_merge_queue shows the merge queue.
-2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation; read_item gives it as GitHub shows it (with refresh or max_age_minutes read from GitHub again first), search_items finds issues and PRs.
+2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation; read_item gives it as GitHub shows it (with refresh or max_age_minutes read from GitHub again first), search_items lists issues and PRs as the Items page does, by its views, state, step, label, author or words in the title.
 3. Work it with your user on their machine: check out the code, build, run, compare with the reference app, read the discussion. Explain what you find and let the user decide.
 4. Report back: the result of a fix-up belongs on GitHub (a suggestion or commit on the pull request), made by your user.
 
@@ -200,6 +203,11 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
 /** The longest read_item waits for a read from GitHub it asked for. */
 const REFRESH_WAIT_MAX = 30;
+/** search_items: the Items page's views, the GitHub states and AutoCraft states it filters by, and the steps. */
+const SEARCH_VIEWS = PRESETS.map((p) => p.id);
+const GITHUB_STATES = ["open", "closed", "merged"];
+const AUTOCRAFT_SEARCH_STATES: string[] = AUTOCRAFT_STATES.filter((s) => s !== "none");
+const STEP_VALUES = Object.keys(STEPS) as StepValue[];
 
 export const TOOLS = [
   {
@@ -243,18 +251,21 @@ export const TOOLS = [
   },
   {
     name: "search_items",
-    description: "Issues and pull requests in AutoCraft's copy of GitHub, newest update first, optionally matching a text query: each row with its state, title, author, dates and comment count. Use read_item for one in full.",
+    description: "The Items page's list: its search over the tracked issues and pull requests you may see, with the same results (latest state change first unless the view sorts otherwise). The arguments make the page's search text, returned as `q`. Each row gives the item, kind, title, AutoCraft state (as get_item names it) and state line, the step its live work is at, what it waits on (answer, author, runner, ci or another wait), when GitHub last updated it and its GitHub link. Use read_item for one in full, get_item for its workflow.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        query: { type: "string", maxLength: 200, description: "Words to find in the title, body or one of the comments." },
+        query: { type: "string", maxLength: 200, description: "The Items search text: words a title contains, item references (repo#12) for exactly those items, and the page's qualifiers such as is:draft or sort:created." },
+        view: { type: "string", enum: SEARCH_VIEWS, description: "Start from one of the Items page's views: needs (open, asks you), mine, all (open), new, hot, discord, bugs, ready, running, waiting, duplicates." },
         repo: { type: "string", description: "Only this repository, e.g. photocraft." },
         kind: { type: "string", enum: ["issue", "pr"] },
-        state: { type: "string", enum: ["open", "closed", "merged", "all"], description: "Default: open." },
-        author: { type: "string", description: "Only items opened by this GitHub login." },
-        since: { type: "string", description: "Only items updated on or after this day, YYYY-MM-DD." },
+        state: { type: "string", enum: [...GITHUB_STATES, ...AUTOCRAFT_SEARCH_STATES], description: "A GitHub state (open, closed, merged) or an AutoCraft state: running, waiting (for anything but the author), author (waiting for the author), stopped (needs an answer), held, backlog, done. Replaces the view's state of the same kind. Default: every state." },
+        step: { type: "string", enum: STEP_VALUES, description: "Only items whose live work is at this step, e.g. review, fix-up, merge; recommend is an item back with its recommendation." },
+        label: { type: "string", maxLength: 100, description: "Only items with this GitHub label; a comma list matches any of them." },
+        author: { type: "string", description: "Only items opened by this GitHub login (exact, case aside)." },
+        since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD. It filters each page, so a page can hold fewer rows than limit while `next` leads on." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
-        cursor: { type: "string", description: "The next value of the previous page." },
+        cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
       },
     },
     annotations: { readOnlyHint: true },
@@ -1456,30 +1467,70 @@ async function readItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return show(header, `item ${ref}`, data);
 }
 
-/** search_items: tracked items in the mirror the user may see (the top-bar search's visibility), newest update first, a page of rows. */
+/** A GitHub login, a bot's with its `[bot]`: an author: value that stays one term of the search. */
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
+
+/** The step of the row's live work, as `step:` names it (src/data/views/core-query.ts stepExpr); null for none. */
+function stepOfRow(row: ItemsRow): StepValue | null {
+  const t = row.task;
+  if (t) {
+    switch (t.kind) {
+      case "implement": return "implement";
+      case "review": return t.scope === "full" || t.scope === "issue" ? "review" : t.scope === "delta" || t.scope === "final" ? "review-again" : null;
+      case "fix": case "do": return "fix-up";
+      case "update": return "update";
+      case "ci-fix": case "conflict": return "fix-ci";
+    }
+  }
+  if (row.queue) return "batch";
+  return row.state === "asking" ? "recommend" : null;
+}
+
+/**
+ * search_items: GET /api/v2/items with the arguments as the Items page's search text `q`, so it lists what the page lists to the
+ * user, veiled as the page veils it. `since` filters the page's rows by GitHub's last update.
+ */
 async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  spend(env);
-  const a = args(raw, { query: "id", repo: "repo", kind: "id", state: "id", author: "id", since: "id", limit: "limit", cursor: "cursor" });
-  if (a.cursor !== undefined && !/^\d{1,9}$/.test(a.cursor as string)) throw new BadArgs(`"cursor" is not valid`);
-  if (a.query !== undefined && (a.query as string).length > 200) throw new BadArgs(`"query" is longer than 200 characters`);
-  const kind = a.kind as "issue" | "pr" | undefined, state = (a.state as string | undefined) ?? "open", since = a.since as string | undefined;
+  const a = args(raw, { query: "id", view: "id", repo: "repo", kind: "id", state: "id", step: "id", label: "id", author: "id", since: "id", limit: "limit", cursor: "cursor" });
+  const query = a.query as string | undefined, view = a.view as string | undefined, kind = a.kind as string | undefined, state = a.state as string | undefined;
+  const step = a.step as string | undefined, label = a.label as string | undefined, author = a.author as string | undefined, since = a.since as string | undefined;
+  if (query !== undefined && query.length > 200) throw new BadArgs(`"query" is longer than 200 characters`);
+  if (view !== undefined && !SEARCH_VIEWS.includes(view)) throw new BadArgs(`"view" must be one of ${SEARCH_VIEWS.join(", ")}`);
   if (kind !== undefined && kind !== "issue" && kind !== "pr") throw new BadArgs(`"kind" must be issue or pr`);
-  if (state !== "open" && state !== "closed" && state !== "merged" && state !== "all") throw new BadArgs(`"state" must be open, closed, merged or all`);
+  if (state !== undefined && !GITHUB_STATES.includes(state) && !AUTOCRAFT_SEARCH_STATES.includes(state)) throw new BadArgs(`"state" must be one of ${[...GITHUB_STATES, ...AUTOCRAFT_SEARCH_STATES].join(", ")}`);
+  if (step !== undefined && !(STEP_VALUES as string[]).includes(step)) throw new BadArgs(`"step" must be one of ${STEP_VALUES.join(", ")}`);
+  if (label !== undefined && (label.length > 100 || label.includes('"') || !label.trim())) throw new BadArgs(`"label" must be a label name of at most 100 characters, without quotes`);
+  if (author !== undefined && !LOGIN.test(author)) throw new BadArgs(`"author" must be a GitHub login`);
   if (since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(since)) throw new BadArgs(`"since" must be a day, YYYY-MM-DD`);
-  const req = reqOf(await env.user(false));
+  let q = [PRESETS.find((p) => p.id === view)?.query ?? "", query ?? ""].join(" ").trim();
+  // Each argument replaces the term of its key the view or the query gave.
+  if (a.repo !== undefined) q = withTerm(q, "repo", [a.repo as string]);
+  if (kind !== undefined) q = withTerm(q, "type", [kind]);
+  if (state !== undefined) q = GITHUB_STATES.includes(state) ? withTerm(q, "state", [state]) : withTerm(q, "autocraft", [state]);
+  if (step !== undefined) q = withTerm(q, "step", [step]);
+  if (label !== undefined) q = withTerm(q, "label", [label.trim()]);
+  if (author !== undefined) q = withTerm(q, "author", [author]);
+  spend(env);
+  const user = await env.user(false);
+  const req = reqOf(user, { query: { q, limit: String((a.limit as number | undefined) ?? 10), cursor: a.cursor as string | undefined } });
   if (a.repo !== undefined) await needVisible(env.db, req, a.repo as string);
-  const limit = (a.limit as number | undefined) ?? 10;
-  const offset = Number(a.cursor ?? 0);
-  const l = await loadItemSearch(env.db, { hidden: await hiddenRepos(env.db, req), staff: canSeeInternals(req) }, {
-    text: a.query as string | undefined, repo: a.repo as string | undefined, kind, state, author: a.author as string | undefined, since, limit, offset,
+  const page = await v2Items.list(env.db, req);
+  const r = await reader(env.db, req);
+  const shown = page.rows.filter((x) => since === undefined || (x.updatedAt !== null && x.updatedAt >= since));
+  const states = await loadItemRows(env.db, shown.filter((x) => !veiled(r, x.item)).map((x) => x.item));
+  const items = shown.map((x) => {
+    const ref = refText(x.item);
+    const hide = veiled(r, x.item);
+    const wait = states.get(ref)?.wait?.kind ?? null;
+    return {
+      item: ref, kind: x.kind, title: x.title, state: x.label, stateLine: x.line, step: hide ? null : stepOfRow(x),
+      waitsOn: hide ? null : x.state === "asking" ? "answer" : x.state === "waiting" ? wait : null, updatedAt: x.updatedAt, url: x.url,
+    };
   });
-  const rows = l.rows.map((x) => ({
-    item: `${x.repo}#${x.number}`, kind: x.kind === "pr" ? "pr" : "issue", state: x.state.toLowerCase(), title: x.title ?? "", author: x.author ?? "",
-    createdAt: x.created_at, updatedAt: x.updated_at, comments: x.comments_count ?? 0,
-  }));
-  const next = offset + rows.length < l.total && rows.length === limit ? String(offset + rows.length) : null;
-  const header = `${l.total} item${l.total === 1 ? "" : "s"} match in AutoCraft's copy of GitHub; showing ${rows.length}.${next ? ` More: call search_items again with cursor "${next}".` : ""} read_item with refresh reads one from GitHub again.`;
-  return show(header, "items", { total: l.total, items: rows, next });
+  const more = page.next ? ` More: call search_items again with the same arguments and cursor from next.` : "";
+  const skipped = page.unknown.length ? ` ${page.unknown.length} term${page.unknown.length === 1 ? " was" : "s were"} not applied (notApplied).` : "";
+  const header = `${items.length} item${items.length === 1 ? "" : "s"} from the Items page's search q.${skipped}${more} read_item reads one as GitHub shows it.`;
+  return show(header, "items", { q, items, notApplied: page.unknown, next: page.next });
 }
 
 // ---- item history, notes and stats ----------------------------------------------

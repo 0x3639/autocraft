@@ -1,4 +1,4 @@
-// reads: mirror.items, mirror.comments, security.security_findings
+// reads: mirror.items
 // Top-bar search and the hover card of an item.
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
@@ -6,7 +6,6 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { parseSearch, type Search } from "../../db/search.ts";
 import { hiddenRepos, trackedRepo } from "../control/fragments.ts";
-import { quietPrExpr } from "../security/fragments.ts";
 import type { Scope } from "./types.ts";
 
 /** The item's rowid is among the full-text hits of the search; needs the items table aliased `i`. */
@@ -58,42 +57,4 @@ export async function loadQuickSearch(db: Db, scope: Pick<Scope, "hidden">, quer
   }
   const have = new Set(byAuthor.map((r) => `${r.repo}#${r.number}`));
   return [...byAuthor, ...hits.filter((r) => !have.has(`${r.repo}#${r.number}`))].slice(0, o.limit);
-}
-
-export type ItemSearch = {
-  text?: string; repo?: string; kind?: "issue" | "pr"; state: "open" | "closed" | "merged" | "all"; author?: string; since?: string; limit: number; offset: number;
-};
-export type ItemSearchRow = {
-  repo: string; number: number; kind: string; state: string; title: string | null; author: string | null; created_at: string | null; updated_at: string | null; comments_count: number | null;
-};
-
-const STATES = { open: ["OPEN"], closed: ["CLOSED"], merged: ["MERGED"], all: null } as const;
-
-/**
- * One page of the tracked items the scope may see, newest update first: `text` through the full-text indexes of items and their comments, `author` as the exact login
- * (case aside, never a pattern), `since` an update on or after that time. A reader without staff rights finds no quiet PR, by any
- * filter or in the total. `total` counts every match. One wave.
- */
-export async function loadItemSearch(db: Db, scope: Pick<Scope, "hidden" | "staff">, f: ItemSearch): Promise<{ rows: ItemSearchRow[]; total: number }> {
-  const fts = f.text?.trim() ? parseSearch(f.text.trim().slice(0, 200)) : null;
-  if (f.text?.trim() && !fts) return { rows: [], total: 0 };
-  const q = queryDb(db);
-  const states = STATES[f.state];
-  const where = (eb: kx.AnyEb): Expression<SqlBool> => eb.and([
-    trackedRepo(eb, "i.repo"), hiddenRepos(db, "i.repo", scope.hidden),
-    ...(scope.staff ? [] : [eb.not(quietPrExpr(eb, "i.repo", "i.number"))]),
-    ...(f.repo ? [eb("i.repo", "=", f.repo)] : []),
-    ...(f.kind ? [eb("i.kind", "=", f.kind)] : []),
-    ...(states ? [kx.inList(db, "i.state", [...states])] : []),
-    ...(f.author ? [kx.nocaseEq(db, "i.author", eb.val(f.author))] : []),
-    ...(f.since ? [eb("i.updated_at", ">=", f.since)] : []),
-    // The words in the title or body, or in one of the item's comments.
-    ...(fts ? [eb.or([textHit(eb, db, fts), eb.exists(eb.selectFrom(kx.commentHits(db, fts, {}, "ch")).select("ch.id").whereRef("ch.repo", "=", "i.repo").whereRef("ch.number", "=", "i.number"))])] : []),
-  ]);
-  const [rows, count] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("main.items as i").select(["i.repo", "i.number", "i.kind", "i.state", "i.title", "i.author", "i.created_at", "i.updated_at", "i.comments_count"])
-      .where(where).orderBy("i.updated_at", (ob) => ob.desc().nullsLast()).orderBy("i.repo").orderBy("i.number", "desc").limit(f.limit).offset(f.offset)),
-    q.get(q.k.selectFrom("main.items as i").select((eb) => eb.fn.countAll<number>().as("n")).where(where)),
-  ]));
-  return { rows: (rows as ItemSearchRow[]).map((r) => ({ ...r, number: Number(r.number) })), total: Number(count?.n ?? 0) };
 }
