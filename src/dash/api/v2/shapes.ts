@@ -2,7 +2,7 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel, ViewPlan } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 
 /** The state fields every surface shows, copied from `View`. */
@@ -93,6 +93,10 @@ export type ItemResponse = ItemFacts & StateFields & {
   question: QuestionShape | null;
   parts: Part[];
   link: ItemKey | null;
+  /** An issue's newest plan (View.plan); null when it has none or is veiled. */
+  plan: ViewPlan | null;
+  /** A started issue whose plan waits for implement or for changes to it (View.planned). */
+  planned: boolean;
   /** The reader may answer and command in this repo. */
   canAct: boolean;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */

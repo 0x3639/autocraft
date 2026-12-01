@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import type { FindingClass, HealthLayer, InfraLayer, Placement, PlanSize, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import type { FindingClass, HealthLayer, InfraLayer, Placement, Plan, PlanSize, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -962,8 +962,18 @@ export type View = {
   queue: { place: number; of: number; batch: number | null; landing?: number } | null;
   /** An issue's implementation PR; a PR's issue. */
   link: ItemKey | null;
+  /** An issue's newest plan; older revisions stay with their tasks and in the history. Null for a PR and an issue never planned. */
+  plan: ViewPlan | null;
+  /**
+   * A started issue with a current plan and no implementation PR (request.ts plannedIssue): its commands are `implement` and
+   * `implement and merge`, and words that are no command change the plan.
+   */
+  planned: boolean;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
 };
+
+/** A plan as surfaces show it: its revision, the default branch head it read, and whether the implementation follows it (currentPlan). */
+export type ViewPlan = { rev: number; head: string | null; plan: Plan; current: boolean };
 
 /** The instruction of an autorepin AutoCraft starts for a found link (LinkFacts): the upstream as `name#n`. */
 export const autoRepinText = (on: ItemKey): string => `${on.repo}#${on.number}`;

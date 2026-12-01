@@ -105,6 +105,14 @@ export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number; atMos
   return rows.map((r) => taskOf(r as TaskDbRow));
 }
 
+/** The item's plan tasks and issue reviews that ended with a result, oldest first: what its plans and current plan read (src/task/plan.ts). */
+export async function planTasksOf(db: Db, item: ItemKey): Promise<Task[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("state", "=", "done").where("outcome", "=", "replied").where((eb) => eb.or([eb("kind", "=", "plan"), eb.and([eb("kind", "=", "review"), eb("scope", "=", "issue")])])).orderBy("id"));
+  return rows.map((r) => taskOf(r as TaskDbRow));
+}
+
 /**
  * Moves a task's state; false when it was not in `from`. A move to done or cancelled sets `ended_at` to `at`; a field left out of
  * the patch is not changed.

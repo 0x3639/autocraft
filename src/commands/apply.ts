@@ -151,7 +151,6 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         break;
       case "plan":
         if (row.kind === "pr") return no(t("{ref} is a pull request; a plan is for issues. Send review or merge.", { ref }));
-        if (!c.reviewFirst && row.goal === null) return no(t("Nothing is started on {ref}: send review and plan, or implement.", { ref }));
         break;
       case "merge":
         if (row.kind === "issue" && row.goal === null) return no(t("{ref} is an issue: it merges through its pull request. Send implement and merge.", { ref }));
@@ -302,7 +301,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         break;
       }
       case "plan": {
-        if (c.reviewFirst) {
+        if (c.reviewFirst || r.goal === null) {
           // `review and plan`: the issue review runs first, and the issue is planned when it recommends implementing; the plan comes
           // back to the person. A review that has ended already is acted on now, as for `review and implement`.
           const ended = reviewEnded;

@@ -4,7 +4,8 @@ import type { EventLine, ItemKey, ItemRow, Question, View, ViewLabel } from "./c
 import { itemId } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import { ciMedianMsOf, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
-import { liveTasks, runsOf } from "../data/task/index.ts";
+import { liveTasks, planTasksOf, runsOf } from "../data/task/index.ts";
+import { currentPlan, planRevisions } from "../task/plan.ts";
 import { loadWorkspaces } from "../data/build/index.ts";
 import { loadCalls, loadQueue } from "../data/runners/index.ts";
 import { queueViewIn } from "../remote/queue-view.ts";
@@ -74,7 +75,10 @@ async function queueFor(db: Db, row: ItemRow, queues: ReadonlyMap<string, MergeQ
 
 /** One item's view inputs; `held`: its running task's queued call, whose reason heldWhy reads for the whole batch. */
 async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<string, MergeQueue>): Promise<{ input: Omit<Parameters<typeof viewOf>[0], "held">; held: HeldCall | null }> {
-  const [question, tasks, history, queue] = await Promise.all([openQuestion(db, row.item), liveTasks(db, row.item), o.history === false ? [] : eventLines(db, row.item), queueFor(db, row, queues)]);
+  const [question, tasks, history, queue, planned] = await Promise.all([
+    openQuestion(db, row.item), liveTasks(db, row.item), o.history === false ? [] : eventLines(db, row.item), queueFor(db, row, queues),
+    row.kind === "issue" ? planTasksOf(db, row.item) : Promise.resolve([] as Task[]),
+  ]);
   const task = shownTask(tasks);
   const ciMedianMs = o.ciMedianMs !== undefined ? o.ciMedianMs : row.state === "waiting" && row.wait?.kind === "ci" ? await ciMedianMsOf(db, row.item.repo) : null;
   return {
@@ -86,6 +90,7 @@ async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<
       queue,
       link: row.kind === "issue" ? (row.prNumber !== null ? { repo: row.item.repo, number: row.prNumber } : null) : await issueOfPr(db, row.item),
       history,
+      planTasks: planned,
       now: o.now ?? new Date().toISOString(),
       ciMedianMs,
     },
@@ -123,12 +128,16 @@ export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loade
 }
 
 /** The view from loaded rows. Pure. */
-export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; now: string; ciMedianMs: number | null }): View {
+/** `planTasks`: an issue's plan tasks and issue reviews with a result (planTasksOf), for its plan. */
+export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; planTasks?: Task[]; now: string; ciMedianMs: number | null }): View {
   const { row, question, task } = o;
   const history = [...o.history].sort((a, b) => a.id - b.id);
   const answered = [...history].reverse().find((h) => h.kind === "answer");
   const yes = question?.recommendation ?? [];
   const said = stateSaid(row, { question, task, runner: o.runner, held: o.held ?? null });
+  const last = planRevisions(o.planTasks ?? []).at(-1) ?? null;
+  const current = currentPlan(o.planTasks ?? []);
+  const open = row.state !== "merged" && row.state !== "closed";
   return {
     item: row.item,
     kind: row.kind,
@@ -151,6 +160,8 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
     queue: o.queue,
     link: o.link,
+    plan: last ? { rev: last.rev, head: last.head, plan: last.plan, current: current?.taskId === last.taskId } : null,
+    planned: row.kind === "issue" && open && row.goal !== null && current !== null && row.prNumber === null,
     history: history.map((h) => ({ at: h.at, kind: h.kind, actor: h.actor, line: h.line })),
   };
 }

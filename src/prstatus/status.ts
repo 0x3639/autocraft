@@ -3,7 +3,8 @@
 // the line, so a merge or a new batch edits only the items near the front.
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
-import type { Part, View } from "../item/contract.ts";
+import type { Part, View, ViewPlan } from "../item/contract.ts";
+import { planLines } from "../task/plan.ts";
 
 export const MARKER = "<!-- autocraft:pr-status -->";
 /** Places up to this one show as a number; the others show as "in the merge queue". */
@@ -13,6 +14,20 @@ export type StatusText = { line: string; body: string };
 
 export const partLine = (p: Pick<Part, "n" | "title" | "state">): string =>
   `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : p.state === "listed" ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
+
+/** A plan of more lines than this is folded under its heading. */
+export const PLAN_OPEN_LINES = 8;
+
+/** Model text in a comment: no mention pings anyone and no HTML is rendered. */
+const plain = (s: string): string => s.replace(/(?<![\w`])@(?=[A-Za-z0-9])/g, "").replace(/</g, "&lt;");
+
+/** The plan section: its heading, and the plan folded under it when it is long. */
+export function planSection(p: ViewPlan): string {
+  const head = t("Plan, revision {rev} (size {size})", { rev: p.rev, size: p.plan.size });
+  const lines = planLines(p.plan, { approach: t("Approach"), files: t("Files to change"), tests: t("Tests"), risks: t("Risks and open choices"), size: t("Size") }).slice(0, -1).map(plain);
+  if (lines.length <= PLAN_OPEN_LINES) return [`**${head}:**`, ...lines].join("\n");
+  return [`<details><summary>${head}</summary>`, "", ...lines, "", "</details>"].join("\n");
+}
 
 function queueLine(q: NonNullable<View["queue"]>): string {
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
@@ -45,6 +60,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
+  if (v.plan) out.push(planSection(v.plan));
   if (v.question) {
     const q = [`**${t("Question:")}** ${v.question.text}`];
     if (o.slug && v.question.yesRuns.length) q.push(t("Reply `@{slug} yes` to run: {commands}.", { slug: o.slug, commands: v.question.yesLine }));

@@ -181,15 +181,18 @@ function trackedRepo(tracked: ReadonlySet<string>, written: string): string | nu
 
 /**
  * The parser's reading as commands. A fix's words that name one open part of the item fix that part; other words are
- * instructions, run as a `do` task, or beside `implement` the implementation's instructions. `review` beside `merge` is
+ * instructions, run as a `do` task, beside `implement` the implementation's instructions, and on a planned issue (`planned`) the
+ * changes to its plan, a new revision of it. `review` beside `merge` is
  * `review and merge`; `implement` beside it is `implement and merge`, and after `review` it is `review and implement`.
  */
-export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo: string; parts: readonly Part[] | null }): Command[] {
+export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo: string; parts: readonly Part[] | null; planned?: boolean }): Command[] {
   if (p.kind === "yes") return [{ word: "yes" }, ...(p.weight === undefined ? [] : [{ word: "weight", weight: p.weight } as const])];
   const words = new Set(p.parts.map((x) => x.word));
   const implementing = words.has("implement");
   const order = p.parts.map((x) => x.word);
   const reviewFirst = words.has("review") && order.indexOf("review") < order.indexOf("implement");
+  // `review and plan`: the plan takes the review; with implement beside it, implement already plans first.
+  const planning = words.has("plan") && !implementing;
   const out: Command[] = p.yes ? [{ word: "yes" }] : [];
   let fix: Extract<Command, { word: "fix" }> | null = null;
   const fixPart = (n: number): void => {
@@ -199,7 +202,8 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
   const instructions: string[] = [];
   for (const x of p.parts as CommandPart[]) {
     switch (x.word) {
-      case "review": if (!words.has("merge") && !implementing) out.push({ word: "review" }); break;
+      case "review": if (!words.has("merge") && !implementing && !planning) out.push({ word: "review" }); break;
+      case "plan": if (planning) out.push({ word: "plan", reviewFirst: true }); break;
       case "no-merge": if (!words.has("review") && !implementing) out.push({ word: "review" }); break;
       case "merge": if (!implementing) out.push({ word: "merge", fullReview: words.has("review") }); break;
       case "implement":
@@ -212,6 +216,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
         const found = o.parts ? partsMatching(o.parts, x.part, ["planned", "listed"]) : [];
         if (found.length === 1) fixPart(found[0]!.n);
         else if (implementing) instructions.push(x.text ?? x.part);
+        else if (o.planned) out.push({ word: "plan", instructions: x.text ?? x.part });
         else out.push({ word: "do", instructions: x.text ?? x.part, form: "push" });
         break;
       }
@@ -243,6 +248,11 @@ const ambiguousReply = (p: Extract<Parsed, { kind: "ambiguous" }>, text: string)
     ? t("I read “{understood}”, but not “{rest}”. Nothing runs: send it again in other words.", { understood: p.understood, rest: p.rest })
     : t("I could not read “{rest}” as a command. Nothing runs.", { rest: (p.rest || text).slice(0, 200) });
 
+/** A started issue with a current plan and no implementation PR yet: words that are no command change its plan. */
+export function plannedIssue(f: Facts): boolean {
+  return f.kind === "issue" && f.row.goal !== null && f.plan !== null && f.implementationPr === null;
+}
+
 /** What the readers see of one item, from its facts (read.ts ReadContext). */
 function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: ChoiceItem } {
   const row = f.row;
@@ -251,7 +261,7 @@ function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: Choice
   return {
     read: { ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(q && !veiled ? { question: q.text, parts } : {}) },
     choice: {
-      kind: row.kind, live: row.goal !== null && row.state !== "merged" && row.state !== "closed", held: row.parked !== null, approved: row.approved !== null,
+      kind: row.kind, live: row.goal !== null && row.state !== "merged" && row.state !== "closed", held: row.parked !== null, approved: row.approved !== null, planned: plannedIssue(f),
       rec: q ? { text: veiled ? null : q.text, merges: q.recommendation.some((c) => c.word === "merge") } : null, parts: q ? parts : [],
     },
   };
@@ -287,7 +297,7 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
     if (reading.asks) return { kind: "commands", commands: [{ word: "do", instructions: req.text.trim(), form: "read-only" }], items: [], reader, score: reading.score };
     if (reading.parsed.kind !== "ambiguous") {
       const one = targets.length === 1 ? targets[0]!.facts.row.parts : null;
-      return { kind: "commands", commands: commandsOf(reading.parsed, { repo: targets[0]!.key.repo, parts: one }), items: [], reader, score: reading.score };
+      return { kind: "commands", commands: commandsOf(reading.parsed, { repo: targets[0]!.key.repo, parts: one, planned: targets.length === 1 && plannedIssue(targets[0]!.facts) }), items: [], reader, score: reading.score };
     }
   }
   const proposed = reading.asks ? `ask ${req.text.trim().slice(0, 200)}` : reading.command;
@@ -320,7 +330,7 @@ async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOpti
   if (plain.kind === "parsed") {
     const one = targets.length === 1 ? targets[0]!.facts.row.parts : null;
     const items = plain.items.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number }));
-    return { kind: "commands", commands: commandsOf(plain.parsed, { repo: repo ?? "", parts: one }), items, reader: "parser" };
+    return { kind: "commands", commands: commandsOf(plain.parsed, { repo: repo ?? "", parts: one, planned: targets.length === 1 && plannedIssue(targets[0]!.facts) }), items, reader: "parser" };
   }
   return await modelReading(db, req, s, o, targets, waits);
 }
