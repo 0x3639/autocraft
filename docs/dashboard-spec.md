@@ -96,7 +96,7 @@ A run's transcript (`/agents/<run>/transcript`, operators and maintainers of a r
 
 ### Stats (`/stats`)
 
-One page from `GET /api/progress` and `GET /api/v2/stats`, with a link to Downloads:
+One page from `GET /api/progress`, `GET /api/v2/stats`, `GET /api/v2/stats/cost` and `GET /api/v2/stats/rates`, with a link to Downloads:
 
 - Tiles: open now (and when tracking began), done by AutoCraft (merged and closed), closed by others.
 - **Open items**: the open items by label, with the share started.
@@ -104,6 +104,8 @@ One page from `GET /api/progress` and `GET /api/v2/stats`, with a link to Downlo
 - **Items closed or merged per hour, by anyone**: the last 24 hours, with how many AutoCraft did.
 - **By repo**: a sortable table (cards on phones); repo names link to Items for that repo.
 - **Work of the last 7 days**: per task kind, how many tasks ended and how (pushed, replied, nothing to do, needs decision, failed, cancelled) and the tries lost to infrastructure; staff also see the cost, and how many turns reported none.
+- **Inference cost** (operators and maintainers): a 7, 30 or 90 day period; tiles for spend (and calls that reported no cost), calls and tokens; spend per UTC day stacked by model (the four models with the most spend, the rest as other models); a table by model, by step or by repo with calls, input, output, cache read, cache write and spend.
+- **Details**, folded: model calls per step per hour (last 24 hours) or day (last 7 days), one chart per step with a dot on buckets with failed calls, and the totals as a table. Read only while open.
 
 Charts are drawn by the app (no chart library) and give their numbers as text beside them.
 
