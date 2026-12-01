@@ -4,6 +4,11 @@
 // Cargo.lock changes against the base commit, read in the workspace pod. Without a crate mirror it refuses: there is no
 // fallback to the public network. The pod is deleted when the fetch ends; one left behind by a job that died, or by a
 // workspace parked or ended meanwhile, is deleted by the launcher's pass (fetchPodKept).
+//
+// A Node workspace (workspaces.toolchain node-<major>) fetches as a Node build task does (src/worker/node.ts): a pod with
+// network `fetch` runs `pnpm fetch --frozen-lockfile` on a copy of the tree, scripts off and the pnpmfile removed, into the
+// pnpm store on the volume; then `pnpm install --offline --frozen-lockfile` runs in the workspace pod, which has no network.
+// The harness runs the same at seed (src/task/workspace.ts fetchIfNeeded).
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import type { ExecResult, KPod, KubeApi } from "./kube-api.ts";
@@ -12,9 +17,9 @@ import { envSettings } from "./envs.ts";
 import { MIRROR_WAIT_CONTAINER, PULL_REASONS } from "./pods.ts";
 import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
-import { isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
+import { isNodeToolchain, nodeInstall, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
 import {
-  FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, workspaceFetchPodSpec,
+  FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, nodeFetchCommand, workspaceFetchPodSpec,
 } from "./workspace-pods.ts";
 import { cleanOutput, execInWorkspace, getWorkspace, type WorkspaceRow } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
@@ -22,6 +27,10 @@ import { isFenced } from "../db/fence.ts";
 
 /** How long the call may take in all: the pod's start, its deadline and the diff, as the call row's deadline. */
 export const FETCH_CALL_MS = FETCH_START_MS + FETCH_DEADLINE_SEC * 1000 + 60_000;
+/** The offline install's own time limit in a Node workspace's pod. */
+export const NODE_INSTALL_LIMIT_SEC = 600;
+/** A dependency call's deadline (the tool's, and the one at seed): the fetch and, in a Node workspace, the offline install. */
+export const DEPENDENCIES_CALL_MS = FETCH_CALL_MS + (NODE_INSTALL_LIMIT_SEC + 30) * 1000;
 const POLL_MS = 2000;
 /** cargo's output a successful fetch returns, from its end. */
 const OK_LOG_BYTES = 4 * 1024;
@@ -31,7 +40,7 @@ export type FetchResult = { text: string; isError?: boolean };
  * `stable`: a name suffix the pod has instead of its call row's, one pod per workspace: a pod with that suffix from an earlier
  * call (a job that restarted, an earlier pod of the workspace) is deleted, and gone, before the new one starts.
  */
-export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string };
+export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string; network?: "mirror" | "fetch" };
 
 const refused = (text: string): FetchResult => ({ text: `refused: ${text}`, isError: true });
 const failed = (text: string): FetchResult => ({ text: `failed: ${text}`, isError: true });
@@ -40,36 +49,77 @@ const failed = (text: string): FetchResult => ({ text: `failed: ${text}`, isErro
 const terminated = (p: KPod, name: string) =>
   [...(p.status?.initContainerStatuses ?? []), ...(p.status?.containerStatuses ?? [])].find((x) => x.name === name)?.state?.terminated;
 
-/** Runs cargo fetch in `dir` (a path in the workspace) for workspace call `row`; never throws for an outcome of the fetch. */
+/**
+ * Fetches the dependencies of the tree at `dir` (a path in the workspace) for workspace call `row`: cargo fetch, or in a Node
+ * workspace the pnpm fetch and offline install (nodeDependencies). Never throws for an outcome of the fetch.
+ */
 export async function fetchDependencies(db: Db, api: KubeApi, workspaceId: number, row: number, dir: string, o: FetchOptions = {}): Promise<FetchResult> {
   const w = await getWorkspace(db, workspaceId);
-  const tc = w ? await repoToolchain(db, w.repo) : null;
-  if (tc && !isRustToolchain(tc.toolchain)) {
-    return refused(`${w!.repo} builds in ${tc.toolchain}, and fetching its packages needs a package registry the workspace's pods cannot reach (the crate mirror serves crates.io and GitHub only); if the change needs a package that is not in the workspace, report blocked with "needs dependencies"`);
-  }
+  if (w && isNodeToolchain(w.toolchain)) return await nodeDependencies(db, api, workspaceId, row, dir, o);
   const r = await runMirrorPod(db, api, workspaceId, row, fetchCommand(dir), o);
   if ("text" in r) return r;
   if (r.pod.status?.phase !== "Succeeded") return failed(failure(r.pod, r.log, r.ms));
   return await lockDiff(db, api, r.w, r.log, r.ms);
 }
 
+/**
+ * A Node workspace's packages: `pnpm fetch` of pnpm-lock.yaml in a pod with network `fetch` (nodeFetchCommand), then the offline
+ * install in the workspace pod, so node_modules matches the lockfile. The lockfile is never resolved again: one that does not
+ * match package.json fails here as it does in CI.
+ */
+async function nodeDependencies(db: Db, api: KubeApi, workspaceId: number, row: number, dir: string, o: FetchOptions): Promise<FetchResult> {
+  const r = await runMirrorPod(db, api, workspaceId, row, nodeFetchCommand(dir), { ...o, network: "fetch" });
+  if ("text" in r) return r;
+  if (r.pod.status?.phase !== "Succeeded") return failed(nodeFetchFailure(r.pod, r.log, r.ms));
+  const head = `pnpm fetch finished in ${seconds(r.ms)}.`;
+  // node_modules goes in the repository's exclude file too, so the tree's diff never takes it for the session's change.
+  const install = ["sh", "-c", `cd "$1" || exit 2; ${EXCLUDE_NODE_MODULES}; exec timeout -k 10 ${NODE_INSTALL_LIMIT_SEC} ${nodeInstall(WORKSPACE_PNPM_DIRS)}`, "install", dir];
+  let x: ExecResult;
+  try {
+    x = await execInWorkspace(db, api, r.w.id, install, { maxOut: 256 * 1024, timeoutMs: (NODE_INSTALL_LIMIT_SEC + 30) * 1000 });
+  } catch (e) {
+    return failed(`${head} The offline install could not run: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`);
+  }
+  const out = cleanOutput(Buffer.concat([x.stdout, x.stderr]).subarray(-OK_LOG_BYTES));
+  if (x.exitCode === 124) return failed(`${head} pnpm install --offline did not finish within ${NODE_INSTALL_LIMIT_SEC / 60} min\n${out}`);
+  if (x.exitCode !== 0) return failed(`${head} pnpm install --offline exited ${x.exitCode}${LOCKFILE_REFUSAL.test(out) ? ` (${LOCKFILE_HINT})` : ""}\n${out || "(no output)"}`);
+  return { text: `${head} pnpm install --offline installed node_modules from pnpm-lock.yaml.${out ? `\n${out}` : ""}` };
+}
+
+const EXCLUDE_NODE_MODULES = 'f=$(git rev-parse --git-path info/exclude 2>/dev/null) && mkdir -p "$(dirname "$f")" && { grep -qxF node_modules "$f" 2>/dev/null || echo node_modules >> "$f"; }';
+
+/** pnpm's refusal under `--frozen-lockfile` of a lockfile that does not match package.json, or of none. */
+const LOCKFILE_REFUSAL = /ERR_PNPM_(OUTDATED_LOCKFILE|NO_LOCKFILE|LOCKFILE_MISSING|LOCKFILE_CONFIG_MISMATCH)/;
+const LOCKFILE_HINT = "pnpm-lock.yaml does not match package.json or is missing; the workspace cannot resolve packages again, so if the change needs a package the lockfile does not list, report blocked with \"needs dependencies\"";
+
+/** What a failed Node fetch pod says: the time limit, or pnpm's error. */
+function nodeFetchFailure(p: KPod, log: string, ms: number): string {
+  const t = terminated(p, FETCH_CONTAINER);
+  if (t?.exitCode === 124) return `pnpm fetch did not finish within ${FETCH_LIMIT_SEC / 60} min\n${log}`;
+  if (p.status?.reason === "DeadlineExceeded") return `the fetch pod passed its ${FETCH_DEADLINE_SEC / 60} min deadline\n${log}`;
+  if (!t) return `the fetch pod failed before pnpm ran${p.status?.message ? `: ${cleanOutput(Buffer.from(p.status.message)).slice(0, 300)}` : ""}`;
+  return `pnpm fetch exited ${t.exitCode} after ${seconds(ms)}${LOCKFILE_REFUSAL.test(log) ? ` (${LOCKFILE_HINT})` : ""}\n${log || "(no output)"}`;
+}
+
 /** An ended mirror pod: the pod, the end of its main container's output, how long it took, and the workspace it ran on. */
 export type MirrorPodEnd = { pod: KPod; log: string; ms: number; w: WorkspaceRow };
 
 /**
- * Runs `command` in a mirror pod (workspaceFetchPodSpec) on workspace `workspaceId`'s volume for workspace call `row`, waits for it
- * to end and deletes it: the ended pod, or why it did not run (refused, failed). Never throws for an outcome of the pod.
+ * Runs `command` in a mirror pod (workspaceFetchPodSpec; with `network` fetch, a pod of the fetch class instead) on workspace
+ * `workspaceId`'s volume for workspace call `row`, waits for it to end and deletes it: the ended pod, or why it did not run
+ * (refused, failed). Never throws for an outcome of the pod.
  */
 export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, row: number, command: string[], o: FetchOptions = {}): Promise<MirrorPodEnd | FetchResult> {
   const now = o.now ?? Date.now;
   const w = await getWorkspace(db, workspaceId);
   if (!w) return refused(`there is no workspace ${workspaceId}`);
   const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
-  if (!s.crateMirror) {
+  const network = o.network ?? "mirror";
+  if (network === "mirror" && !s.crateMirror) {
     return refused(`the environment ${w.env_id} has no crate mirror (its crateMirror setting is unset), so nothing can be fetched; if the change needs a crate that is not in the workspace, report blocked with "needs dependencies"`);
   }
   if (w.state !== "ready" || !w.pod || !w.pvc) return refused(`the workspace is ${w.state}`);
-  const images = workspaceImages(s, o.defaultImage === undefined ? envVar("IMAGE") ?? null : o.defaultImage, (await repoToolchain(db, w.repo)).toolchain);
+  const images = workspaceImages(s, o.defaultImage === undefined ? envVar("IMAGE") ?? null : o.defaultImage, w.toolchain);
   if (typeof images === "string") return failed(images);
   const ns = s.namespace;
   const name = fetchPodName(w.pod, o.stable ?? row);
@@ -85,7 +135,7 @@ export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, ro
     if (!prior) {
       const ci = ciLayoutOf(w) ?? undefined;
       effect("build-launch");
-      await api.createPod(ns, workspaceFetchPodSpec({ s, envId: w.env_id, id: w.id, ...images, name, pvc: w.pvc, ...(ci ? { ci } : {}), command }));
+      await api.createPod(ns, workspaceFetchPodSpec({ s, envId: w.env_id, id: w.id, ...images, toolchain: w.toolchain, name, pvc: w.pvc, ...(ci ? { ci } : {}), command, network }));
     }
   } catch (e) {
     if (isFenced(e)) throw e;

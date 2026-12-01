@@ -222,7 +222,7 @@ One gate guards every push. A refusal names every problem and goes back to the s
 1. **Head lease.** The item's head is still the one the task started from.
 2. **Mechanical checks.** No protected path (`.github/`, licence and ownership files and the protected list), no symlink, binary or mode change, no added `allow` attribute, no deleted or ignored test unless the instruction asks for it.
 3. **Dependencies.** A changed `Cargo.toml` dependency is allowed only for `do` and `implement`, and only for a licence on the allowed list.
-4. **Lint.** `fmt` and `clippy` for the changed crates, on a fresh build pod.
+4. **Lint.** `fmt` and `clippy` for the changed crates, on a fresh build pod. A Node repo runs the `check` and `lint` scripts its package.json defines instead (after `pnpm fetch` and the offline install); in a Node repo with no CI they run once, as part of its build and test.
 5. **Push check.** One read-only model call judges the diff against the task's scope sentence ("fixes parts 1 and 2 and nothing else").
 6. **Push.** With the lease, through `src/github/write.ts`, recorded in `own_pushes`.
 

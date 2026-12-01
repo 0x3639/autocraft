@@ -15,7 +15,8 @@ import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
 import { gh } from "./review/diff.ts";
 import { artifactText, changedRsFiles, FETCH_STEP, lintPlan, LOCKED_REFUSAL, readLint, STEP_TAIL_BYTES } from "./lint/index.ts";
-import { buildManifestOf, buildTestPlanOf, DEFAULT_TOOLCHAIN, isRustToolchain, repoToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
+import { buildManifestOf, buildTestPlanOf, DEFAULT_TOOLCHAIN, isNodeToolchain, isRustToolchain, repoToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
+import { NODE_LINT_SCRIPTS, nodePlan } from "../worker/node.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 
 /** The build step names of the gate's tasks. */
@@ -197,13 +198,15 @@ const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^
  * Step 4: rustfmt on the changed `.rs` files and clippy on the patched tree, on a fresh build pod. A file rustfmt would change is
  * a `fmt` problem; a clippy diagnostic on a line the session changed, a build the change broke or a step it made fail is a
  * `clippy` problem; each goes back to the session. A change with no `.rs` file passes. Only a task that could not run its steps
- * is the lint layer's failure.
+ * is the lint layer's failure. A Node repo runs its check and lint scripts instead (nodeLintOnPod).
  */
 export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
+  const tc = await repoToolchain(db, input.repo);
+  if (isNodeToolchain(tc.toolchain)) return await nodeLintOnPod(db, input, tree, tc);
   const own = input.diff.map((f) => f.patch).join("");
   const plan = lintPlan(changedRsFiles(own));
   if (!plan) return [];
-  const id = await queue(db, input, LINT_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)));
+  const id = await queue(db, input, LINT_STEP, plan, tree, rustToolchainOf(tc));
   await awaitBuildTask(db, id);
   // Findings count on the session's own lines: for a conflict those of its resolution, not the merge's.
   const r = await readLint(db, id, { against: own });
@@ -215,6 +218,27 @@ export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Pro
   for (const f of r.findings)
     out.push({ step: "lint", code: "clippy", path: f.file, line: f.line, detail: (f.rendered || f.message).slice(0, 2000) });
   return out;
+}
+
+/**
+ * Step 4 in a Node repo: the `check` and `lint` scripts of the default branch's package.json (NODE_LINT_SCRIPTS, those it
+ * defines) on the changed tree, each after the fetch and the offline install, on a fresh build pod. A script that fails is a
+ * `lint-script` problem with its log tail, which goes back to the session; a repo with neither script has no lint step. A task
+ * that could not run is its layer's failure.
+ */
+async function nodeLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: ToolchainChoice): Promise<GateProblem[]> {
+  const scripts = tc.scripts.filter((s) => (NODE_LINT_SCRIPTS as readonly string[]).includes(s));
+  if (!scripts.length) return [];
+  const id = await queue(db, input, LINT_STEP, nodePlan(scripts), tree, tc.toolchain);
+  await awaitBuildTask(db, id);
+  const t = (await loadTasks(db, [id])).get(id);
+  if (!t) throw new InfraError("lint", `lint task ${id} is gone`);
+  const r = await readBuildTest(db, t, { tail: true });
+  if (r.kind === "pending") throw new InfraError("lint", `lint task ${id} ended without a result`);
+  if (r.kind === "lost") throw new InfraError(r.layer === "network" ? "network" : "lint", r.reason);
+  if (r.kind === "passed") return [];
+  const what = r.step === FETCH_STEP ? "the package fetch (pnpm fetch --frozen-lockfile)" : `pnpm run ${r.step}`;
+  return [{ step: "lint", code: "lint-script", detail: `${what} failed on the changed tree:\n${r.tail || "(no output)"}`.slice(0, 6000) }];
 }
 
 type Package = { name?: unknown; license?: unknown };

@@ -21,6 +21,7 @@ import { adoptCall, ASK_PROMPT, loadCalls } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, withdrawCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall } from "../build/workspace-call.ts";
+import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { giveBackCheck } from "../runner/core-route.ts";
@@ -381,6 +382,7 @@ export function unusableMessage(why: string): string {
 /** The note a session gets when its tree's dependencies could not all be fetched at seed: a missing crate is not the code's fault. */
 export function dependencyNote(f: DependencyFetch | undefined): string | null {
   if (f?.state === "no-mirror") return "Note: the Cargo.lock files changed since the workspace's warm cache was built, and this workspace has no crate mirror, so the new crates were not fetched. A build that fails on a missing crate is not a fault of the code.";
+  if (f?.state === "failed" && f.node) return `Note: fetching and installing the packages of pnpm-lock.yaml failed at seed, so node_modules may be missing or incomplete. A build, check or test that fails on a missing package is not a fault of the code. The fetch said: ${f.text.trim().split("\n").slice(-3).join(" / ").slice(0, 400)}`;
   if (f?.state === "failed") return `Note: fetching the crates of the changed Cargo.lock files failed at seed, so some may be missing. A build that fails on a missing crate is not a fault of the code. The fetch said: ${f.text.trim().split("\n").slice(-3).join(" / ").slice(0, 400)}`;
   return null;
 }
@@ -818,7 +820,8 @@ export async function itemSessionPrompt(db: Db, task: Task): Promise<SessionProm
   const id = taskPromptId(task);
   if (!id) throw new HarnessFault(`task ${task.id}: a ${task.kind} task runs no model`);
   await ensurePrompts(db);
-  const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}` }], false);
+  const toolchain = isNodeToolchain((await repoToolchain(db, task.item.repo)).toolchain) ? "node" : "rust";
+  const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}`, toolchain }], false);
   return {
     id, version: `${callVersionOf(id, repoGuidance(task.item.repo))}.s${system.version}`, model: p.models[0]!, effort: p.effort, system: system.system ?? "",
   };

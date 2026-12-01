@@ -1243,7 +1243,8 @@ CREATE TABLE IF NOT EXISTS workspaces (
   prepared TEXT,                      -- layout 2: JSON WorkspacePrepared, the CI gate's env at the base commit
   warm TEXT,                          -- layout 2: JSON WorkspaceWarm, how the current volume's target started
   warm_commit TEXT,                   -- the warm version the target was copied from; null when it started cold
-  fail_kind TEXT                      -- failed: capacity (its pod was never scheduled: no node had room or the quota was used); null for any other failure
+  fail_kind TEXT,                     -- failed: capacity (its pod was never scheduled: no node had room or the quota was used); null for any other failure
+  toolchain TEXT NOT NULL DEFAULT 'rust-stable' -- the toolchain image the workspace was made with (src/build/toolchain-choice.ts); a repo whose toolchain changed gets a new workspace
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
 

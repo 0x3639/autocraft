@@ -1,31 +1,54 @@
 import type { TaskStep } from "./types.ts";
 
+/** Whether a toolchain name (src/build/toolchain-choice.ts) is a Node one: node-<major>. */
+export const isNodeToolchain = (t: string): boolean => /^node-\d+$/.test(t);
+
 /** The package.json scripts a Node build runs, in this order, when the repo defines them. */
 export const NODE_GATE_SCRIPTS = ["check", "lint", "build", "test"] as const;
 
-/**
- * pnpm's package store and metadata cache on the task's volume: the networked fetch fills them and every offline step installs
- * from them (pnpm checks the lockfile against the cached registry metadata). Given as flags: pnpm 11 reads its settings from
- * `pnpm_config_*` variables, older releases from `npm_config_*`.
- */
-const DIRS = "--store-dir /cache/pnpm-store --cache-dir /cache/pnpm-cache";
-/** pnpm settings as variables, under both prefixes. */
-const settings = (o: Record<string, string>): string => Object.entries(o).flatMap(([k, v]) => [`npm_config_${k}=${v}`, `pnpm_config_${k}=${v}`]).join(" ");
+/** The package.json scripts the gate runs before AutoCraft pushes a session's change in a Node repo, when the repo defines them. */
+export const NODE_LINT_SCRIPTS = ["check", "lint"] as const;
 
 /**
- * The networked fetch: `pnpm fetch` reads only pnpm-lock.yaml and downloads every package into the store; it runs no
- * lifecycle script. The repository's pnpmfile is removed and ignored, so no repository code runs with network access, and
- * the environment is empty apart from the paths and those settings (the source overlay is discarded after the step).
+ * pnpm's package store and metadata cache: the networked fetch fills them and every offline install takes its packages from
+ * them (pnpm checks the lockfile against the cached registry metadata). A build task keeps them on the task's volume; a
+ * workspace on its own volume, beside the tree. Given as flags: pnpm 11 reads its settings from `pnpm_config_*` variables,
+ * older releases from `npm_config_*`.
  */
-export const NODE_FETCH_SCRIPT = [
-  "cd /src",
+export type PnpmDirs = { store: string; cache: string };
+const BUILD_DIRS: PnpmDirs = { store: "/cache/pnpm-store", cache: "/cache/pnpm-cache" };
+export const WORKSPACE_PNPM_DIRS: PnpmDirs = { store: "/work/pnpm/store", cache: "/work/pnpm/cache" };
+const flags = (d: PnpmDirs): string => `--store-dir ${d.store} --cache-dir ${d.cache}`;
+/** pnpm settings as variables, under both prefixes. */
+const settings = (o: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(o).flatMap(([k, v]) => [[`npm_config_${k}`, v], [`pnpm_config_${k}`, v]]));
+const assignments = (o: Record<string, string>): string => Object.entries(settings(o)).map(([k, v]) => `${k}=${v}`).join(" ");
+
+/**
+ * The networked fetch in `dir`, a copy of the tree the step may change: `pnpm fetch` reads only pnpm-lock.yaml and downloads
+ * every package into the store; it runs no lifecycle script. The repository's pnpmfile is removed and ignored, so no
+ * repository code runs with network access, and the environment is empty apart from the paths and those settings.
+ * `virtualStore`: where the fetch links its packages (else `dir`'s node_modules), so they can sit on the store's own volume.
+ */
+export const nodeFetchScript = (dir: string, dirs: PnpmDirs, virtualStore?: string): string => [
+  `cd ${dir}`,
   "rm -f .pnpmfile.cjs .pnpmfile.mjs",
-  `exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp ${settings({ ignore_pnpmfile: "true", ignore_scripts: "true", manage_package_manager_versions: "false", update_notifier: "false" })} pnpm fetch --frozen-lockfile ${DIRS}`,
+  `exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp ${assignments({ ignore_pnpmfile: "true", ignore_scripts: "true", manage_package_manager_versions: "false", update_notifier: "false" })} pnpm fetch --frozen-lockfile ${flags(dirs)}${virtualStore ? ` --virtual-store-dir ${virtualStore}` : ""}`,
 ].join("\n");
 
-/** An offline step: node_modules from the store (lifecycle scripts run, as in CI), then the script. */
-const INSTALL = `pnpm install --offline --frozen-lockfile ${DIRS}`;
-const runScript = (script: string): string => [`${INSTALL} || exit $?`, `exec pnpm run ${script}`].join("\n");
+/** A build task's fetch: the step's source overlay is discarded after it, so the pnpmfile's removal changes nothing else. */
+export const NODE_FETCH_SCRIPT = nodeFetchScript("/src", BUILD_DIRS);
+
+/** node_modules from the store with no network; lifecycle scripts run, as in CI. */
+export const nodeInstall = (dirs: PnpmDirs): string => `pnpm install --offline --frozen-lockfile ${flags(dirs)}`;
+const runScript = (script: string): string => [`${nodeInstall(BUILD_DIRS)} || exit $?`, `exec pnpm run ${script}`].join("\n");
+
+/**
+ * The pnpm settings of a workspace pod of a Node repo: the store and cache on its volume, and offline, so the session's own
+ * `pnpm install` takes the packages the harness fetched and never waits on a network the pod does not have.
+ */
+export const nodeWorkspaceEnv = (): Record<string, string> =>
+  settings({ store_dir: WORKSPACE_PNPM_DIRS.store, cache_dir: WORKSPACE_PNPM_DIRS.cache, offline: "true", update_notifier: "false" });
 
 /**
  * Steps for a Node repo: `fetch deps` is the only step with network; each of the repo's gate scripts (NODE_GATE_SCRIPTS that
@@ -35,6 +58,6 @@ export function nodePlan(scripts: readonly string[], o: { fetchTimeoutSec?: numb
   const steps: TaskStep[] = [{ name: "fetch deps", cmd: ["sh", "-c", NODE_FETCH_SCRIPT], network: "fetch", timeoutSec: o.fetchTimeoutSec ?? 900 }];
   const run = NODE_GATE_SCRIPTS.filter((s) => scripts.includes(s));
   for (const s of run) steps.push({ name: s, cmd: ["sh", "-c", runScript(s)], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
-  if (!run.length) steps.push({ name: "install", cmd: ["sh", "-c", `exec ${INSTALL}`], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
+  if (!run.length) steps.push({ name: "install", cmd: ["sh", "-c", `exec ${nodeInstall(BUILD_DIRS)}`], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
   return steps;
 }

@@ -34,7 +34,6 @@ import { loadJobs } from "../data/jobs/index.ts";
 import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reviewWorkspaceJob } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
 import { envSettings } from "./envs.ts";
-import { repoToolchain } from "./toolchain-choice.ts";
 import { KubeError, type KPod, type KubeApi } from "./kube-api.ts";
 import type { LauncherDeps } from "./launcher.ts";
 import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
@@ -303,11 +302,12 @@ export function workspaceImages(s: KubeSettings, defaultImage: string | null, to
   if (!toolchainImage) return `The environment has no ${toolchain} toolchain image for workspace pods`;
   return { appImage, toolchainImage };
 }
-const imagesOf = async (c: Ctx, w: Pick<WorkspaceRow, "repo">): Promise<Images | string> => workspaceImages(c.s, c.d.defaultImage, (await repoToolchain(c.d.db, w.repo)).toolchain);
+/** The images of the toolchain the workspace was made with: a resume runs the toolchain its volume was seeded in. */
+const imagesOf = (c: Ctx, w: Pick<WorkspaceRow, "toolchain">): Images | string => workspaceImages(c.s, c.d.defaultImage, w.toolchain);
 
 /** Starts a requested workspace. False when the environment should wait before the next create. */
 async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {
-  const images = await imagesOf(c, w);
+  const images = imagesOf(c, w);
   if (typeof images === "string") {
     await giveUp(c, w, images);
     return true;
@@ -447,7 +447,7 @@ async function create(c: Ctx, row: WorkspaceRow, images: Images): Promise<boolea
       if (!conflict(e)) throw e;
     });
     effect("build-launch");
-    await c.api.createPod(ns, workspacePodSpec({ s: c.s, envId: c.env.id, id: w.id, ...images, limits: limitsOf(w), pod: w.pod ?? undefined, pvc: w.pvc ?? undefined, ci: ciLayoutOf(w) ?? undefined })).catch(async (e: unknown) => {
+    await c.api.createPod(ns, workspacePodSpec({ s: c.s, envId: c.env.id, id: w.id, ...images, toolchain: w.toolchain, limits: limitsOf(w), pod: w.pod ?? undefined, pvc: w.pvc ?? undefined, ci: ciLayoutOf(w) ?? undefined })).catch(async (e: unknown) => {
       if (!conflict(e)) throw e;
       const old = (await c.api.listPods(ns, workspaceSelector(w.id))).find((p) => p.metadata.name === w.pod);
       if (old?.metadata.deletionTimestamp) throw new PodDeleting();
@@ -528,7 +528,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     // Not made, or gone before it started (a failed create, an old pod of the same name deleted meanwhile): create again.
     if (now - Date.parse(w.pod_created_at ?? w.state_at) < LIST_GRACE_MS) return;
     if (w.create_tries >= CREATE_TRIES) return giveUp(c, w, `The workspace pod could not be created in ${CREATE_TRIES} tries${w.error ? `: ${w.error}` : ""}`);
-    const images = await imagesOf(c, w);
+    const images = imagesOf(c, w);
     if (typeof images === "string") return giveUp(c, w, images);
     await create(c, w, images);
     return;

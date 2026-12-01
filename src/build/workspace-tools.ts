@@ -14,7 +14,7 @@ import {
   ArgError, checkArgs, cutMiddle, FILE_MAX_BYTES, GLOB_LIMIT, IMAGE_EDGE, IMAGE_MAX_BYTES, imageMime, imageSize, isToolName, OUTPUT_CAP, podPath,
   READ_LINE_CHARS, seconds, SESSION_IMAGES, SRC_ROOT, TOOL_DEFINITIONS, WORK_ROOT, type Args, type Rect, type WorkspaceToolName,
 } from "./workspace-tool-specs.ts";
-import { FETCH_CALL_MS, fetchDependencies } from "./workspace-fetch.ts";
+import { DEPENDENCIES_CALL_MS, fetchDependencies } from "./workspace-fetch.ts";
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { CALL_GRACE_MS, cleanOutput, execHelper, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
 
@@ -499,7 +499,7 @@ export class WorkspaceSession {
   private async fetchDependencies(a: Args, row: number): Promise<Out> {
     const dir = a.path !== undefined ? podPath(a.path as string) : SRC_ROOT;
     // A call number marks the row as one a restarted job hands back to the session, which finds its fetch pod again.
-    await this.begin(row, FETCH_CALL_MS, await this.callNumber(row));
+    await this.begin(row, DEPENDENCIES_CALL_MS, await this.callNumber(row));
     return await fetchDependencies(this.db, this.api, this.workspaceId, row, dir);
   }
 

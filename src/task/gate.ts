@@ -14,6 +14,7 @@ import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, typ
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { rustAttrChange, TEST_PATH } from "./test-guard.ts";
 import { buildTestOnPod, licencesOnPod, lintOnPod } from "./build-check.ts";
+import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
@@ -67,7 +68,10 @@ export const gateDeps: GateDeps = {
   tree: cloneOf,
   lint: async (input, db) => {
     const tree = await cloneOf(input);
-    const [lint, built] = await Promise.all([lintOnPod(db, input, tree), (await repoHasNoCi(db, input.repo)) ? buildTestOnPod(db, input, tree) : []]);
+    const noCi = await repoHasNoCi(db, input.repo);
+    // A Node repo's build and test runs its check and lint scripts too, so a repo with no CI runs them once.
+    const lintToo = !noCi || !isNodeToolchain((await repoToolchain(db, input.repo)).toolchain);
+    const [lint, built] = await Promise.all([lintToo ? lintOnPod(db, input, tree) : [], noCi ? buildTestOnPod(db, input, tree) : []]);
     return [...lint, ...built];
   },
   pushCheck: async (input, db) => await pushCheck(input, db),

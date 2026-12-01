@@ -11,7 +11,7 @@ import type { Db } from "../db/index.ts";
 import { readConfig, saveSettings } from "../data/control/index.ts";
 import { loadRepoToolchains, type StoredToolchain } from "../data/build/index.ts";
 import { listEnvs } from "./envs.ts";
-import { NODE_GATE_SCRIPTS, nodePlan } from "../worker/node.ts";
+import { isNodeToolchain, NODE_GATE_SCRIPTS, nodePlan } from "../worker/node.ts";
 import { rustPlan } from "../worker/rust.ts";
 import type { TaskStep } from "../worker/types.ts";
 
@@ -20,7 +20,7 @@ export const NODE_DEFAULT_MAJOR = 24;
 /** The root files the decision reads. */
 export const TOOLCHAIN_FILES: readonly string[] = ["rust-toolchain.toml", "rust-toolchain", "Cargo.toml", "package.json", ".nvmrc", ".node-version"];
 
-export const isNodeToolchain = (t: string): boolean => /^node-\d+$/.test(t);
+export { isNodeToolchain };
 export const isRustToolchain = (t: string): boolean => t.startsWith("rust-");
 
 /** The channel a rust-toolchain(.toml) file names: `channel = "…"` (TOML form) or the file's one line (legacy form). */
