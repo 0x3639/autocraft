@@ -74,10 +74,22 @@ export function ItemBody({ d, me, narrow, dockView, onDockView, dockOpen, onDock
     return r.ok;
   };
 
+  const withdraw = async (key: string): Promise<string | null> => {
+    try {
+      await api.v2.withdraw(repo, number, key);
+      return null;
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    } finally {
+      onChange();
+      log.refetch();
+    }
+  };
+
   const chat = (
     <ItemChat d={d} entries={entries} sent={req.sent} me={me} hasOlder={log.hasMore} loadingOlder={log.loadingMore} onOlder={log.loadMore}
       onNotesSeen={() => void api.v2.notesRead(repo, number).catch(() => undefined)}
-      onShow={(v, event) => select(v, event)} onDismiss={req.dismiss} visible={!narrow || tab === "main"}
+      onShow={(v, event) => select(v, event)} onDismiss={req.dismiss} onWithdraw={withdraw} visible={!narrow || tab === "main"}
       composer={d.canAct && d.talk ? <Composer repo={repo} draft={draft} onDraft={setDraft} question={d.question} talk={d.talk} onSend={send} /> : null} />
   );
   const github = <div className="h-full overflow-y-auto"><div className="px-4 py-3"><GithubTab repo={repo} number={number} /></div></div>;

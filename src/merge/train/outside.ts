@@ -2,7 +2,7 @@
 // integration PRs and rebuild the whole train on the new head as one layered batch, started at once. `rebuildFrom` is that rebuild
 // from any car of the stack upward (land.ts uses it when a member left the queue).
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { openBurst, saveMainMark, updateCars } from "../../data/merge/train.ts";
+import { openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";

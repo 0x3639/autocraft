@@ -1,6 +1,6 @@
 // Ended cars leave nothing behind: integration PRs still open are closed, and branches of merged, superseded and failed cars are
 // deleted through the write wrapper (branch_gone records it). Cars from before the train are swept the same way.
-import { loadCars, loadEndedCarBranches, markCarBranchesGone } from "../../data/merge/train.ts";
+import { loadCars, loadEndedCarBranches, markCarBranchesGone } from "../../data/merge/index.ts";
 import { guardRepo } from "../../github/guard.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
 import { ghDeleteOwnBranch, type Writer } from "../../github/write.ts";

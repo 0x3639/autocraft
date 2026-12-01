@@ -12,7 +12,7 @@ import type { Effect, EffectRow } from "../../effects/contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import type { TaskSpec } from "../../task/contract.ts";
 
-export { ciMedianMsOf } from "./ci-duration.ts";
+export { ciMedianMsOf, medianMs } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
@@ -558,6 +558,15 @@ export async function saidEventOf(db: Db, item: ItemKey, eventKey: string): Prom
   if (!r) return null;
   const data = parse<{ commands?: unknown } | null>(r.data, null);
   return { line: r.line, ran: r.kind === "command" || (r.kind === "answer" && Array.isArray(data?.commands)) };
+}
+
+/** Who sent the person's command, answer or message under `eventKey` on the item; null when the item has none under the key. */
+export async function saidByOf(db: Db, item: ItemKey, eventKey: string): Promise<{ kind: "command" | "answer" | "message"; by: By } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("item_events").select(["kind", "data"]).where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("event_key", "=", eventKey).where("kind", "in", ["command", "answer", "message"]));
+  const by = parse<{ by?: By } | null>(r?.data, null)?.by;
+  return r && by && typeof by.login === "string" ? { kind: r.kind as "command" | "answer" | "message", by } : null;
 }
 
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */

@@ -28,7 +28,8 @@ export type EvalSkill = { skill: string; instructions: string | null; parts: num
 export type EvalPlan = { kind: "skills" | "question" | "request" | "answer-yes" | "unclear"; skills?: EvalSkill[]; weight?: number | null };
 export type EvalCase = {
   id: string;
-  item: { kind: "pr" | "issue"; state: string; parts: number; question: string | null };
+  /** `planned`: an issue with a current plan and no implementation yet (state "planned", or a question about its plan). */
+  item: { kind: "pr" | "issue"; state: string; parts: number; question: string | null; planned?: boolean };
   message: string;
   expect: EvalPlan;
   risk: "low" | "medium" | "high";
@@ -49,10 +50,12 @@ const WORK: Record<string, string> = { "not-started": "not started", working: "r
 export function itemOf(c: EvalCase): { read: ReadItem; choice: PlanItem } {
   const parts = Array.from({ length: c.item.parts }, (_v, k) => ({ n: k + 1, title: `Finding ${k + 1}` }));
   const q = c.item.question;
+  const planned = c.item.kind === "issue" && (c.item.state === "planned" || c.item.planned === true);
   return {
-    read: { ref: `${REPO}#${NUMBER}`, kind: c.item.kind === "pr" ? "pull request" : "issue", work: WORK[c.item.state] ?? "waiting", ...(q ? { question: q } : {}), ...(parts.length ? { parts } : {}) },
+    read: { ref: `${REPO}#${NUMBER}`, kind: c.item.kind === "pr" ? "pull request" : "issue", work: WORK[c.item.state] ?? "waiting", ...(planned ? { planned: true as const } : {}), ...(q ? { question: q } : {}), ...(parts.length ? { parts } : {}) },
     choice: {
       kind: c.item.kind, live: c.item.state !== "not-started", held: c.item.state === "on-hold", approved: false,
+      ...(planned ? { planned: true } : {}),
       rec: q ? { text: q, merges: /(?<![\w-])merge/i.test(q) } : null, parts,
     },
   };
@@ -111,8 +114,14 @@ export function samePlan(got: EvalPlan, want: EvalPlan): boolean {
   if (got.kind !== want.kind) return false;
   if ((got.weight ?? null) !== (want.weight ?? null)) return false;
   if (want.kind !== "skills") return true;
-  // `plan` reviews the issue first when it has no review, so a review before a plan is the plan's own.
-  const strip = (s: EvalSkill[] = []): EvalSkill[] => s.filter((x, i, all) => x.skill !== "weight" && !(x.skill === "review" && all[i + 1]?.skill === "plan"));
+  // A sequence runs as the combined command it equals (planCommands): `plan` reviews the issue first when it has no review, so a
+  // review before a plan is the plan's own; a fix-up has a full review find what to fix; implement plans first, and its pull request
+  // is reviewed and fixed up.
+  const own = (x: EvalSkill, i: number, all: EvalSkill[]): boolean =>
+    (x.skill === "review" && (all[i + 1]?.skill === "plan" || (all[i + 1]?.skill === "fix-up" && !all[i + 1]!.parts))) ||
+    (x.skill === "plan" && all[i + 1]?.skill === "implement") ||
+    (x.skill === "fix-up" && !x.parts && !x.instructions && all.slice(0, i).some((y) => y.skill === "implement"));
+  const strip = (s: EvalSkill[] = []): EvalSkill[] => s.filter((x, i, all) => x.skill !== "weight" && !own(x, i, all));
   const a = strip(got.skills), b = strip(want.skills);
   return a.length === b.length && a.every((x, i) => {
     const y = b[i]!;

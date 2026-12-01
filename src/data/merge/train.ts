@@ -351,3 +351,11 @@ export async function loadEjectionsAt(db: Db, heads: readonly { repo: string; nu
 export async function releaseEjection(db: Db, by: string, key: { repo: string; number: number; head: string }, car: number, why: string): Promise<void> {
   await db.write(() => addAudit(db, [{ login: by, action: "batch-again", target: refOf(key.repo, key.number), at: new Date().toISOString(), details: { head: key.head, batch: car, summary: null, why } }]));
 }
+
+/** Whether AutoCraft's build of commit `sha` in `repo` passed or had nothing to build: the green signal of a repo with no CI. */
+export async function tipBuildPassed(db: Db, repo: string, sha: string): Promise<boolean> {
+  const q = queryDb(db);
+  const row = await q.get(q.k.selectFrom("merge_batches").select("build_state").where("repo", "=", repo).where("commit_sha", "=", sha)
+    .where("build_state", "in", ["passed", "skipped"]).limit(1));
+  return !!row;
+}

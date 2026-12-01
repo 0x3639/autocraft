@@ -1880,7 +1880,8 @@
    "kind": "issue",
    "state": "needs-answer",
    "parts": 0,
-   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan."
+   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan.",
+   "planned": true
   },
   "message": "yes",
   "expect": {
@@ -1895,7 +1896,8 @@
    "kind": "issue",
    "state": "needs-answer",
    "parts": 0,
-   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan."
+   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan.",
+   "planned": true
   },
   "message": "yes, but use the existing metadata helper instead of a new one",
   "expect": {
@@ -2470,11 +2472,19 @@
   },
   "message": "convert the sketch tests to use the new fixtures helper",
   "expect": {
-   "kind": "request",
-   "text": "convert the sketch tests to use the new fixtures helper"
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "convert the sketch tests to use the new fixtures helper",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
   },
-  "risk": "medium",
-  "why": "change no skill covers; whole text verbatim"
+  "risk": "low",
+  "why": "free text on a planned issue is feedback on its plan; whole text verbatim"
  },
  {
   "id": "requests-15",
@@ -3129,6 +3139,164 @@
   },
   "risk": "high",
   "why": "merge dependent on author push, which AutoCraft cannot condition on"
+ },
+ {
+  "id": "sequences-11",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review it, then fix what you find",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "review then fix-up: the fix-up's full review, back with one recommendation"
+ },
+ {
+  "id": "sequences-12",
+  "item": {
+   "kind": "pr",
+   "state": "reviewed-with-findings",
+   "parts": 4,
+   "question": null
+  },
+  "message": "fix 1 and 3 then merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": [
+      1,
+      3
+     ]
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "parts then merge"
+ },
+ {
+  "id": "sequences-13",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review and plan, then implement",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "implement",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
+  },
+  "risk": "medium",
+  "why": "review and implement"
+ },
+ {
+  "id": "sequences-14",
+  "item": {
+   "kind": "pr",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "review, fix what you find, then merge it",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "review",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "fix-up",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "fix-up and merge with a full review"
+ },
+ {
+  "id": "sequences-15",
+  "item": {
+   "kind": "issue",
+   "state": "not-started",
+   "parts": 0,
+   "question": null
+  },
+  "message": "plan it, then implement it and merge",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "implement",
+     "instructions": null,
+     "parts": null
+    },
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "approvesMerge": true,
+   "weight": null
+  },
+  "risk": "high",
+  "why": "implement and merge"
  },
  {
   "id": "unclear-01",
