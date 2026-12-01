@@ -20,6 +20,7 @@ import { envSettings, hashKey, newPodKey, type EnvHealth } from "./envs.ts";
 import { computeCapacity, feedbackCapacity, overQuota, placeOrder, quotaHard, quotaRoom, toCapNode, type Capacity, type CapNode, type Res } from "./capacity.ts";
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KubeApi } from "./kube-api.ts";
+import { podPhases, recordPodPhases } from "./pod-phases.ts";
 import { gib, memoryOf, raiseAfterOom, repoMemory, repoSizing } from "./sizing.ts";
 import { decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
@@ -784,6 +785,7 @@ function disruptionText(pod: KPod): string {
  */
 async function disrupted(c: EnvCtx, run: Run, t: TaskRow, pod: KPod | null, why: string): Promise<void> {
   const { db } = c.d;
+  if (pod) await recordPodPhases(db, { kind: "build", refId: run.task_id, stage: run.stage, pod: pod.metadata.name, podCreatedAt: run.pod_created_at ?? run.started_at, phases: podPhases(pod) }, c.d.log);
   if (!disruptionPolicy(run.disruptions).recreate) return lose(c, run, `The cluster took this task's build pods away ${MAX_DISRUPTIONS + 1} times; the last: ${why}`.slice(0, 300));
   c.d.log(`pod launcher: task ${run.task_id}: stage ${run.stage} pod taken away (${why}); running it again`);
   if (pod && statusOf(pod, WARM_GC_CONTAINER)) await releaseGc(db, c.now());
@@ -816,6 +818,7 @@ async function replace(c: EnvCtx, run: Run, t: TaskRow, why: string): Promise<vo
 
 async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<void> {
   const { db } = c.d;
+  await recordPodPhases(db, { kind: "build", refId: run.task_id, stage: run.stage, pod: pod.metadata.name, podCreatedAt: run.pod_created_at ?? run.started_at, phases: podPhases(pod) }, c.d.log);
   const plan = json<TaskStep[]>(t.plan, []);
   const groups = groupsOf(plan);
   const up = uploadStage(plan);

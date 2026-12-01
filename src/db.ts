@@ -376,6 +376,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
   // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.
   ["task_runs", "cost_unreported", "INTEGER NOT NULL DEFAULT 0"],
+  // The run's first model call (task_runs.call_id holds its latest), for the self-evaluation's start-gap detector.
+  ["task_runs", "first_call_id", "TEXT"],
   // JSON PassRecord: a try's passes plan and each pass's latest call (src/task/session.ts), so a resumed try or a continuation rebuilds the plan and adopts the calls.
   ["task_runs", "pass_record", "TEXT"],
   // When a Task Runner's harness login renews, while its claims name less room on that login than a longer call needs; null after a claim with room.

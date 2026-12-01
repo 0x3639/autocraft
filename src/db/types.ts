@@ -2232,6 +2232,17 @@ export interface PlanShadowDiffs {
   detail: string;
 }
 
+export interface PodPhases {
+  pod: string;
+  pod_created_at: string;
+  phase: string;
+  kind: string;
+  ref_id: number;
+  stage: number | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
 export interface PostmergeFollowups {
   repo: string;
   number: number;
@@ -3060,6 +3071,7 @@ export interface TaskRuns {
   transcript: string | null;
   login_cuts: Generated<number>;
   cost_unreported: Generated<number>;
+  first_call_id: string | null;
   pass_record: string | null;
 }
 
@@ -3494,6 +3506,7 @@ export interface DB {
   plan_pass_hours: PlanPassHours;
   plan_pass_stats: PlanPassStats;
   plan_shadow_diffs: PlanShadowDiffs;
+  pod_phases: PodPhases;
   postmerge_followups: PostmergeFollowups;
   postmerge_reviews: PostmergeReviews;
   pr_builds: PrBuilds;
@@ -3749,6 +3762,7 @@ export interface DB {
   "main.plan_pass_hours": PlanPassHours;
   "main.plan_pass_stats": PlanPassStats;
   "main.plan_shadow_diffs": PlanShadowDiffs;
+  "main.pod_phases": PodPhases;
   "main.postmerge_followups": PostmergeFollowups;
   "main.postmerge_reviews": PostmergeReviews;
   "main.pr_builds": PrBuilds;
@@ -4008,6 +4022,7 @@ export const COLUMNS = {
   plan_pass_hours: ["kind", "hour", "passes", "refs", "last_at", "ms", "max_ms", "db_statements", "db_round_trips", "db_ms"],
   plan_pass_stats: ["kind", "passes", "refs", "last_at", "ms", "max_ms"],
   plan_shadow_diffs: ["at", "ref", "side", "fields", "detail"],
+  pod_phases: ["pod", "pod_created_at", "phase", "kind", "ref_id", "stage", "started_at", "ended_at"],
   postmerge_followups: ["repo", "number", "review_at", "finding", "title", "issue_number", "url", "state", "at", "duplicate_of", "attempts", "note"],
   postmerge_reviews: ["repo", "number", "merge_sha", "at", "model", "run_id", "findings", "error", "tries"],
   pr_builds: ["repo", "number", "head_sha", "base_sha", "scope", "task_id", "retried", "state", "summary", "ci_overall", "disagree", "created_at", "finished_at"],
@@ -4069,7 +4084,7 @@ export const COLUMNS = {
   sync_requests: ["repo", "number", "event", "requested_at"],
   sync_runs: ["started_at", "ended_at", "mode", "items", "error"],
   sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at"],
-  task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "login_cuts", "cost_unreported", "pass_record"],
+  task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "login_cuts", "cost_unreported", "first_call_id", "pass_record"],
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at"],

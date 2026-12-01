@@ -31,7 +31,7 @@ export type KPod = {
     message?: string;
     /** When the kubelet took the pod; unset while it waits for a node. */
     startTime?: string;
-    conditions?: { type: string; status: string; reason?: string; message?: string }[];
+    conditions?: { type: string; status: string; reason?: string; message?: string; lastTransitionTime?: string }[];
     initContainerStatuses?: ContainerStatus[];
     containerStatuses?: ContainerStatus[];
   };
