@@ -318,7 +318,7 @@ export type GateStep = (typeof GATE_STEPS)[number];
 
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
-  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "lint-script" | "build-test" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
+  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "lint-script" | "package-source" | "build-test" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
   | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
 
@@ -326,7 +326,8 @@ export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string
 export type GateResult =
   /** `pr`: the pull request the push opened (an `implement` task's own branch). */
   | { pass: true; head: string; pr?: number; steps: { step: GateStep; ok: true }[] }
-  | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string } };
+  /** `cannot`: a step found what only a person can change (the repository's own package sources); the try ends asking. */
+  | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string }; cannot?: CannotBlock };
 
 /**
  * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app

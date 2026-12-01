@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { NODE_FETCH_SCRIPT } from "../src/worker/node.ts";
+import { LOCK_SOURCE_EXIT, NODE_FETCH_SCRIPT, SOURCE_CHECK_JS } from "../src/worker/node.ts";
 import { test } from "node:test";
 import { chooseToolchain, detectToolchain, nodeMajor, repoToolchain, setRepoToolchain } from "../src/build/toolchain-choice.ts";
 import { refreshMirrorSources } from "../src/build/mirror-sources.ts";
@@ -71,6 +71,24 @@ test("pnpm fetch ignores a hostile pnpm-workspace.yaml: its pnpmfile does not ru
     .replace("PATH=/usr/local/bin:/usr/bin:/bin", `PATH=${process.env.PATH}`);
   const r = spawnSync("sh", ["-c", script], { encoding: "utf8", timeout: 60_000 });
   assert.equal(existsSync(ran), false, r.stdout + r.stderr);
+});
+
+test("the fetch's source check reads the lockfile as YAML: a quoted tarball key outside the allowed sources is refused, and the scopes are pinned", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pnpm-sources-"));
+  const check = (phase: string) => spawnSync(process.execPath, ["-e", SOURCE_CHECK_JS, phase, dir], { cwd: dir, encoding: "utf8" });
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies: { "@acme/ui": "^1.0.0", local: "file:vendor/local.tgz" } }));
+  const lock = (resolution: string) => `lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      '@acme/ui':\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  '@acme/ui@1.0.0':\n    resolution: ${resolution}\n`;
+  writeFileSync(join(dir, "pnpm-lock.yaml"), lock("{integrity: sha512-AAAA}"));
+  const pre = check("pre"), ok = check("lock");
+  assert.equal(pre.status, 0, pre.stderr);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(ok.stdout.trim().split("\n").sort(), ["@acme", "@jsr"], "every scope is named for its registry pin");
+  writeFileSync(join(dir, "pnpm-lock.yaml"), lock(`{'tarball': "https://packages.example.net/ui-1.0.0.tgz", integrity: sha512-AAAA}`));
+  const bad = check("lock");
+  assert.equal(bad.status, LOCK_SOURCE_EXIT);
+  assert.match(bad.stderr, /AUTOCRAFT-REFUSED\tpnpm-lock\.yaml\thttps:\/\/packages\.example\.net\/ui-1\.0\.0\.tgz\t/);
+  writeFileSync(join(dir, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\nregistries:\n  '@acme': https://packages.example.net/\n");
+  assert.equal(check("pre").status, LOCK_SOURCE_EXIT, "a pnpm-workspace.yaml registry is refused before pnpm runs");
 });
 
 test("the fetch script takes the hardening flags", () => {

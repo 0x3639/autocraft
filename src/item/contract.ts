@@ -266,7 +266,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * GitHub lets no app push, whatever its permissions.
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
-export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent";
+export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "package-sources";
 
 /**
  * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed

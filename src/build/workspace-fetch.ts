@@ -20,7 +20,7 @@ import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
 import { isNodeToolchain, LOCK_SOURCE_EXIT, NODE_OFFLINE_EXPORTS, nodeInstall, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
 import {
-  FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, nodeFetchCommand, workspaceFetchPodSpec,
+  FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, NODE_COPY_EXIT, nodeFetchCommand, workspaceFetchPodSpec,
 } from "./workspace-pods.ts";
 import { cleanOutput, execInWorkspace, getWorkspace, type WorkspaceRow } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
@@ -41,7 +41,8 @@ export type FetchResult = { text: string; isError?: boolean };
  * `stable`: a name suffix the pod has instead of its call row's, one pod per workspace: a pod with that suffix from an earlier
  * call (a job that restarted, an earlier pod of the workspace) is deleted, and gone, before the new one starts.
  */
-export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string; network?: "mirror" | "fetch" };
+/** `readOnly`: the session may not change the tree, so a Node fetch takes pnpm-lock.yaml as it is: no resolve, nothing written back. */
+export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string; network?: "mirror" | "fetch"; readOnly?: boolean };
 
 const refused = (text: string): FetchResult => ({ text: `refused: ${text}`, isError: true });
 const failed = (text: string): FetchResult => ({ text: `failed: ${text}`, isError: true });
@@ -67,10 +68,11 @@ export async function fetchDependencies(db: Db, api: KubeApi, workspaceId: numbe
  * A Node workspace's packages: `pnpm fetch` of pnpm-lock.yaml in a pod with network `fetch` (nodeFetchCommand), then the offline
  * install in the workspace pod, so node_modules matches the lockfile. When a package.json differs from the base commit (or
  * is new), the pod resolves pnpm-lock.yaml again first and writes it back to the tree, so a package the change adds is
- * fetched; otherwise a lockfile that does not match package.json fails here as it does in CI.
+ * fetched; otherwise a lockfile that does not match package.json fails here as it does in CI. A read-only session's fetch never
+ * resolves: it fetches pnpm-lock.yaml as the tree has it.
  */
 async function nodeDependencies(db: Db, api: KubeApi, w: WorkspaceRow, row: number, dir: string, o: FetchOptions): Promise<FetchResult> {
-  const resolve = await packageJsonChanged(db, api, w, dir);
+  const resolve = o.readOnly ? false : await packageJsonChanged(db, api, w, dir);
   if (typeof resolve === "string") return failed(`whether package.json changed could not be read: ${resolve}`);
   const r = await runMirrorPod(db, api, w.id, row, nodeFetchCommand(dir, resolve), { ...o, network: "fetch" });
   if ("text" in r) return r;
@@ -126,7 +128,8 @@ function nodeFetchFailure(p: KPod, log: string, ms: number, resolved: boolean): 
   if (t?.exitCode === 124) return `pnpm fetch did not finish within ${FETCH_LIMIT_SEC / 60} min\n${log}`;
   if (p.status?.reason === "DeadlineExceeded") return `the fetch pod passed its ${FETCH_DEADLINE_SEC / 60} min deadline\n${log}`;
   if (!t) return `the fetch pod failed before pnpm ran${p.status?.message ? `: ${cleanOutput(Buffer.from(p.status.message)).slice(0, 300)}` : ""}`;
-  if (t.exitCode === LOCK_SOURCE_EXIT) return `the fetch was refused before pnpm fetch ran\n${log}`;
+  if (t.exitCode === NODE_COPY_EXIT) return `the tree could not be copied into the fetch pod, so nothing was fetched\n${log}`;
+  if (t.exitCode === LOCK_SOURCE_EXIT) return `the fetch was refused before pnpm reached the network: a package.json, pnpm-workspace.yaml or pnpm-lock.yaml names a package source outside the default registry (https://registry.npmjs.org/), https://registry.yarnpkg.com/, GitHub and the repository, or a pnpm-workspace.yaml sets a registry, proxy, TLS setting or another lockfile; change the change's own sources, or, when the base commit already has them, report blocked with them named\n${log}`;
   if (t.exitCode === 3 && resolved) return `pnpm-lock.yaml was resolved but could not be written back to the tree\n${log}`;
   const hint = LOCKFILE_REFUSAL.test(log) ? ` (${LOCKFILE_HINT}${resolved ? "" : `; ${BASE_LOCKFILE}`})` : "";
   return `${resolved ? "pnpm install --lockfile-only or pnpm fetch" : "pnpm fetch"} exited ${t.exitCode} after ${seconds(ms)}${hint}\n${log || "(no output)"}`;

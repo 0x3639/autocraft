@@ -198,15 +198,18 @@ export const FETCH_KEEP_MS = FETCH_START_MS + FETCH_DEADLINE_SEC * 1000 + 60_000
 export const FETCH_LOG_TAIL = 16 * 1024;
 export const FETCH_LABEL = "craft.build/workspace-fetch";
 
+/** The Node fetch pod's exit code when the tree could not be copied to its /tmp (NODE_FETCH_SH). */
+export const NODE_COPY_EXIT = 5;
+
 /**
  * A Node workspace's fetch (nodeFetchScript), `$1` the directory, `$2` the script and `$3` its virtual store: the tree without node_modules and .git
  * is copied to the pod's own /tmp and fetched there, so the pnpmfile's removal never touches the session's tree, and the
  * store and cache on the volume (WORKSPACE_PNPM_DIRS) get the packages. With `$4` = resolve the script first resolves
  * pnpm-lock.yaml, and on success that file replaces the tree's (removed first, so a symbolic link there is not followed).
- * Prints the end of pnpm's output and exits with its code (124: the time limit).
+ * Prints the end of pnpm's output and exits with its code (124: the time limit; NODE_COPY_EXIT: the tree was not copied).
  */
-export const NODE_FETCH_SH = `rm -rf /tmp/src "$3" && mkdir /tmp/src || exit 2
-tar -C "$1" -c --exclude=node_modules --exclude=.git . | tar -C /tmp/src -x || exit 2
+export const NODE_FETCH_SH = `rm -rf /tmp/src "$3" && mkdir /tmp/src || exit ${NODE_COPY_EXIT}
+tar -C "$1" -c --exclude=node_modules --exclude=.git . | tar -C /tmp/src -x || exit ${NODE_COPY_EXIT}
 timeout -k 10 ${FETCH_LIMIT_SEC} sh -c "$2" >/tmp/fetch.log 2>&1
 rc=$?
 rm -rf "$3"

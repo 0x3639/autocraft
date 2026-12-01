@@ -580,7 +580,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
-      if (f.kind === "issue") return c.rule === "protected-file";
+      if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head);
       switch (c.rule) {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
@@ -594,6 +594,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until the head moves, or the tries were reset after it was asked.
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
+        // Until the head moves: the default branch's package sources are the repository's, which only a person changes.
+        case "package-sources": return f.github.head === c.head;
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
       }
   }

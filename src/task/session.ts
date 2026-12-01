@@ -755,6 +755,10 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       await c.stopIfEnded();
       return { end: "infra", layer: g.infra.layer, error: g.infra.error };
     }
+    if (g.cannot) {
+      await c.stopIfEnded();
+      return failed(`Nothing was pushed: ${g.cannot.detail}`, g.cannot);
+    }
     if (g.step === "lease" || g.step === "push") {
       await c.stopIfEnded();
       return superseded(g);

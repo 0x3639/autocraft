@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { addWorkspaceCalls, loadCallAccounting, loadToolCalls, loadWorkspaces, markCalls, patchWorkspaces } from "../data/build/index.ts";
 import type { WorkspaceCallRow } from "../data/build/index.ts";
+import { loadRunAllowedTools } from "../data/runners/index.ts";
 import type { ExecOptions, KubeApi } from "./kube-api.ts";
 import {
   ArgError, checkArgs, cutMiddle, FILE_MAX_BYTES, GLOB_LIMIT, IMAGE_EDGE, IMAGE_MAX_BYTES, imageMime, imageSize, isToolName, OUTPUT_CAP, podPath,
@@ -500,7 +501,14 @@ export class WorkspaceSession {
     const dir = a.path !== undefined ? podPath(a.path as string) : SRC_ROOT;
     // A call number marks the row as one a restarted job hands back to the session, which finds its fetch pod again.
     await this.begin(row, DEPENDENCIES_CALL_MS, await this.callNumber(row));
-    return await fetchDependencies(this.db, this.api, this.workspaceId, row, dir);
+    return await fetchDependencies(this.db, this.api, this.workspaceId, row, dir, { readOnly: await this.readOnly(row) });
+  }
+
+  /** Whether the row's session may not change the tree: its run's call allows neither write nor edit (a review session). */
+  private async readOnly(row: number): Promise<boolean> {
+    const run = this.runs.get(row) ?? null;
+    const tools = run === null ? null : await loadRunAllowedTools(this.db, run);
+    return tools !== null && !tools.includes(`mcp__${WORKSPACE_SERVER}__write`) && !tools.includes(`mcp__${WORKSPACE_SERVER}__edit`);
   }
 
   // ---- files -------------------------------------------------------------------
