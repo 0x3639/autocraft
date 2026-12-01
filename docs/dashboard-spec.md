@@ -43,7 +43,7 @@ The project picker at the top of the rail (in the phone's navigation drawer) lis
 
 One response, `GET /api/v2/home`, in this order:
 
-- A Task Runner line that links to the Runner page: "0 Task Runners connected · Set up a Task Runner", or how many Task Runners run how many calls (runner counts for operators and maintainers only).
+- A Task Runner line that links to the Runner page: "0 Task Runners connected · Set up a Task Runner", or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
 - **Needs your answer**: the open questions in the reader's inbox, up to 20, each with its item and state line. The rail's Home entry counts them together with unread notes.
 - **Notes to you**: unread notes written to the reader, with who wrote them and when (shown only when there are some). A note leaves the inbox when the reader opens its item.
 - **Waiting longer than expected**: items whose wait is past its bound, up to 20.

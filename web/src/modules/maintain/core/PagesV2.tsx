@@ -23,15 +23,15 @@ const Empty = ({ text }: { text: string }) => <EmptyState className="px-0 py-0 t
 export function HomeV2View(_: ViewProps) {
   const { data: d, error } = useQuery("v2:home", (a) => a.v2.home());
   if (!d) return <Pending error={error} />;
-  const calls = d.runners.reduce((n, r) => n + r.runs, 0);
-  const runnerLine = d.runners.length === 0
+  const { connected, runs: calls } = d.runners;
+  const runnerLine = connected === 0
     ? t("0 Task Runners connected")
-    : d.runners.length === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: d.runners.length, n: calls });
+    : connected === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: connected, n: calls });
   return (
     <Page narrow title={t("Home")}>
       <Link to="/runner" className="flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm hover:bg-ink/[0.04]">
-        <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", d.runners.length ? "bg-ok" : "bg-bad")} />
-        <span className="min-w-0 flex-1">{runnerLine}{d.runners.length === 0 && <span className="font-semibold text-accent-ink"> · {t("Set up a Task Runner")}</span>}</span>
+        <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", connected ? "bg-ok" : "bg-bad")} />
+        <span className="min-w-0 flex-1">{runnerLine}{connected === 0 && <span className="font-semibold text-accent-ink"> · {t("Set up a Task Runner")}</span>}</span>
       </Link>
       <Section title={t("Needs your answer")}>
         {d.inbox.length === 0 ? <Empty text={t("Nothing waits for you.")} /> : (

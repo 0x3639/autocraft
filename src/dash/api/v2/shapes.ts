@@ -178,8 +178,8 @@ export type HomeResponse = {
   repos: { repo: string; queued: number; working: number; asking: number; waiting: number }[];
   /** Runs now: who runs what. */
   running: { taskId: number; item: ItemKey; kind: TaskKind; runner: string | null; since: string }[];
-  /** Task Runners with a live run, with the number of runs. */
-  runners: { login: string; runs: number }[];
+  /** The connected Task Runners (live credentials with a fresh status, each of a person's counted) and the runs on Task Runners now. */
+  runners: { connected: number; runs: number };
 };
 
 // ---- Queue --------------------------------------------------------------------------------------------------------------------------
