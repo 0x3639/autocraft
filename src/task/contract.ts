@@ -97,6 +97,11 @@ export type TaskTrigger = {
    * car's clean PRs, in place of the default branch head. The resolution is kept for that base (resolutions.base).
    */
   base?: string;
+  /**
+   * `update` next() started after a CI fix found the failure not the PR's (check 17): the default branch's head the mirror read
+   * then. One such update runs per PR head and default-branch head.
+   */
+  notOurs?: { main: string | null };
   /** A person's `update` (a `conflict` task): its key, which the work asked for after it in the same message names (`afterUpdate`). */
   update?: string;
   /**

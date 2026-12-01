@@ -427,6 +427,68 @@ describe("next() on a pull request", () => {
     assert.deepEqual(lost.ask.recommendation, [{ word: "merge", fullReview: true }]);
   });
 
+  test("a CI fix that finds the failure not the PR's is no failed try: the branch takes the default branch, the failed jobs rerun, and only then a person is asked", async () => {
+    // Counting: two not-ours ends at one head are no work tries (triesAt), and the update next() started is recorded per main head.
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { insertTask, moveTask, triesAt } = await import("../src/data/task/index.ts");
+    const db = await connectDb(":memory:");
+    const item = { repo: REPO, number: 7 };
+    const trigger = { failingChecks: ["test"], failingTests: ["suite::slow"] };
+    const ended: number[] = [];
+    for (const min of [1, 2]) {
+      const t = await insertTask(db, { item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: "aaa1111" }, NOW);
+      await moveTask(db, t.id, ["queued"], { state: "done", at: `2026-11-29T10:0${min}:00.000Z`, outcome: "nothing-to-do", result: { summary: "flaky", notThePrs: true } });
+      ended.push(t.id);
+    }
+    await insertTask(db, { item, kind: "update", scope: null, pushes: true, instruction: null, trigger: { notOurs: { main: "fff0000" } }, requestedBy: null, headAtStart: "aaa1111" }, NOW);
+    const counted = await triesAt(db, item, "aaa1111", null);
+    assert.equal(counted["ci-fix"]?.work, 0, "not-ours ends are no failed tries");
+    assert.deepEqual(counted["ci-fix"]?.notOurs?.map((e) => e.taskId), ended);
+    assert.deepEqual(counted.update?.updatedFor, ["fff0000"]);
+
+    // Planning: an approved PR, red with new failures, at a head behind the default branch.
+    const covered = { ...pr().review, finalCovered: true };
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "suite::slow", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
+    const github = { ...pr().github, defaultHead: "fff0000" };
+    const end = (taskId: number) => ({ taskId, tests: ["suite::slow"] });
+    const at = (o: { ends: number[]; updatedFor?: string[]; rerunAfter?: number[]; batch?: boolean; main?: string }) => pr({
+      row: approved(), review: covered, github: { ...github, defaultHead: o.main ?? "fff0000" },
+      ci: { ...red, rerunsAtHead: o.rerunAfter?.length ?? 0, ...(o.rerunAfter ? { rerunAfter: o.rerunAfter } : {}) },
+      tries: { "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: o.ends.map(end) }, ...(o.updatedFor ? { update: { head: "aaa1111", since: null, work: 0, infra: 0, updatedFor: o.updatedFor } } : {}) },
+      ...(o.batch ? { merge: { ...pr().merge, batch: { id: 4, ref: "autocraft/car-4" } } } : {}),
+    });
+    const first = decide(pr({ row: approved(), review: covered, github, ci: red }));
+    assert.ok(first.type === "start-task" && first.task.kind === "ci-fix");
+
+    // 1. After the first not-ours end: an update for the current default-branch head, never a question; the approval stays.
+    const update = decide(at({ ends: [50] }));
+    assert.ok(update.type === "start-task" && update.task.kind === "update", JSON.stringify(update));
+    assert.deepEqual(update.task.trigger.notOurs, { main: "fff0000" });
+    // A PR in a merge car is not updated.
+    const inCar = decide(at({ ends: [50], batch: true }));
+    assert.ok(!(inCar.type === "start-task" && inCar.task.kind === "update"));
+
+    // 2. The branch holds the default branch (the update ended with nothing to do): the failed jobs rerun once.
+    const rerun = decide(at({ ends: [50], updatedFor: ["fff0000"] }));
+    assert.ok(rerun.type === "wait" && rerun.wait.kind === "ci" && rerun.effects.some((e) => e.kind === "rerun-failed" && e.afterTask === 50), JSON.stringify(rerun));
+    // Still red after the rerun: the CI fix runs again.
+    const again = decide(at({ ends: [50], updatedFor: ["fff0000"], rerunAfter: [50] }));
+    assert.ok(again.type === "start-task" && again.task.kind === "ci-fix", JSON.stringify(again));
+
+    // 3. That CI fix too finds the same tests not the PR's: a person is asked, naming the tests.
+    const asked = decide(at({ ends: [50, 51], updatedFor: ["fff0000"], rerunAfter: [50] }));
+    assert.ok(asked.type === "ask" && asked.ask.kind === "failed-twice", JSON.stringify(asked));
+    assert.match(asked.ask.text, /suite::slow/);
+    assert.match(asked.ask.text, /not the PR's/);
+    const q: Question = { id: 9, item: { repo: REPO, number: 7 }, ...asked.ask, options: asked.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" };
+    assert.ok(causeHolds(q, at({ ends: [50, 51], updatedFor: ["fff0000"], rerunAfter: [50] })));
+    // The default branch moves on: the question's cause is gone and the branch takes the new head.
+    const moved = at({ ends: [50, 51], updatedFor: ["fff0000"], rerunAfter: [50], main: "eee9999" });
+    assert.ok(!causeHolds(q, moved));
+    const next2 = decide(moved);
+    assert.ok(next2.type === "start-task" && next2.task.kind === "update" && next2.task.trigger.notOurs?.main === "eee9999");
+  });
+
   test("a PR that depends on another PR, through the stored links: waits, is repinned once, asks on a cycle, and goes on past failed reads", async () => {
     const { connectDb } = await import("./helpers/raw-db.ts");
     const { computeLinks } = await import("../src/deps/links.ts");
