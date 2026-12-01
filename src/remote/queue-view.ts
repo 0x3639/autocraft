@@ -104,7 +104,7 @@ function takerWhy(c: WhyCall, runners: readonly ReadyRunner[], ahead: number, ca
 
 /** A queued call of the view, before the role's redaction. `pickedBy`: the login of its live pick. */
 export type QueuedCall = {
-  id: number; step: string; promptId: string; tier: Tier; model: string; refs: ItemRef[]; repos: string[]; authors: ReadonlySet<string>; forLogin: string | null;
+  id: number; step: string; promptId: string; tier: Tier; model: string; refs: ItemRef[]; repos: string[]; forLogin: string | null;
   waitedMs: number; followUp: boolean; gating: boolean; pickedBy: string | null; pickUntil: number | null; seenAt: number; lastError: string | null;
   why: { code: ModelQueueWhyCode; text: string };
 };
@@ -147,7 +147,7 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     if (!followUp && picked === null && r.forLogin === null && why.code !== "task-off" && why.code !== "items-off" && why.code !== "no-repo-access") ahead.set(r.tier, n + 1);
     if (!asked) continue;
     calls.push({
-      id: r.id, step: r.step, promptId: r.prompt_id, tier: r.tier, model: r.askedModel, refs: r.refs, repos: r.repos, authors: r.authors, forLogin: r.forLogin,
+      id: r.id, step: r.step, promptId: r.prompt_id, tier: r.tier, model: r.askedModel, refs: r.refs, repos: r.repos, forLogin: r.forLogin,
       waitedMs: r.queuedMs + (r.queuedSince === null ? 0 : Math.max(0, nowMs - r.queuedSince)), followUp, gating: gating(r),
       pickedBy: picked, pickUntil: picked === null ? null : r.pickUntil, seenAt: r.seen_at, lastError: r.error, why,
     });

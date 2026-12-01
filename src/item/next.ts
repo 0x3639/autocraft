@@ -642,7 +642,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const ref = first ? refs.login(first) : refs.repo(f.item.repo);
   return {
     kind: "runner", ref, since: since(f, "runner", ref),
-    detail: { task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in", ...(route?.shared && { shared: true as const }), ...(route?.author && { author: true as const }) },
+    detail: { task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in", ...(route?.shared && { shared: true as const }) },
   };
 }
 

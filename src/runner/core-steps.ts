@@ -14,9 +14,6 @@ import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { loadItemAuthors } from "../data/mirror/index.ts";
-import { judges } from "../data/runners/index.ts";
-import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
@@ -170,10 +167,7 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
   // A question on a quiet pull request runs only on its sender's own runner (core-route.ts asksElsewhere).
   const asks = [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
   const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
-  // The authors of items with a judging task, whose runners never take it (core-route.ts mayJudge).
-  const judged = [...new Map(cands.filter(({ task }) => { const id = taskPromptId(task); return !!id && judges(id); }).map(({ task }) => [itemId(task.item), task.item])).values()];
-  const authors = judged.length ? await loadItemAuthors(db, judged) : new Map<string, string[]>();
-  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)), authors: new Set(authors.get(itemId(c.task.item)) ?? []) })));
+  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item))})));
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
 }
 
