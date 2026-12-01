@@ -5,7 +5,7 @@
 import type { Db } from "../db/index.ts";
 import { guardRepo } from "../github/guard.ts";
 import { countPendingFirstPosts, loadStatusRow, saveStatusComments, type StatusRow } from "../data/github/index.ts";
-import { countAudit, loadRepoGuards, loadStageLimits, saveSettings, setting, SETTINGS } from "../data/control/index.ts";
+import { countAudit, loadRepoGuards, loadStageLimits, saveSettingsIfAbsent, setting, SETTINGS } from "../data/control/index.ts";
 import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "./limit.ts";
 import { recentUnstarted, statusCandidates, type UnstartedScope } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -75,7 +75,7 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
       // Started: a person (or the automatic rule) gave it a goal, or it has a comment already. An item nobody started is
       // posted only in a repo that is On, with the pipeline on (the candidates hold no other).
       if (!v) continue;
-      if (v.state === "idle" && v.goal === null && line === null) {
+      if (v.goal === null && line === null && !byPerson(v.people.startedBy) && !byPerson(v.people.approvedBy)) {
         const g = guards.get(v.item.repo);
         if (!g?.on || !g.pipelineOn) continue;
       }
@@ -99,9 +99,10 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
 async function unstartedScope(db: Db, at: string): Promise<UnstartedScope> {
   let since = SETTINGS.statusUnstartedSince.read(await setting(db, SETTINGS.statusUnstartedSince.name));
   if (since === null) {
+    // Written only if absent: two passes at once keep the first one's cut-off and backfill, and both read them back.
     const keep = await recentUnstarted(db, SETTINGS.statusBackfill.read(await setting(db, SETTINGS.statusBackfill.name)));
-    await saveSettings(db, [{ key: SETTINGS.statusUnstartedSince.name, value: at }, { key: SETTINGS.statusBackfillItems.name, value: JSON.stringify(keep.map((i) => [i.repo, i.number])) }], ACTOR);
-    return { since: at, backfill: keep };
+    await saveSettingsIfAbsent(db, [{ key: SETTINGS.statusUnstartedSince.name, value: at }, { key: SETTINGS.statusBackfillItems.name, value: JSON.stringify(keep.map((i) => [i.repo, i.number])) }], ACTOR);
+    since = SETTINGS.statusUnstartedSince.read(await setting(db, SETTINGS.statusUnstartedSince.name)) ?? at;
   }
   const raw = SETTINGS.statusBackfillItems.read(await setting(db, SETTINGS.statusBackfillItems.name));
   let pairs: unknown = [];

@@ -292,7 +292,7 @@ export async function recentUnstarted(db: Db, n: number): Promise<ItemKey[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.item_state as s").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
     .select(["s.repo", "s.number"]).where("i.state", "=", "OPEN").where("s.goal", "is", null).where("s.started_by", "is", null)
-    .where(kx.inList(db, "s.state", ["merged", "closed"], "text", true)).orderBy("s.repo").orderBy("i.updated_at", "desc"));
+    .where(kx.inList(db, "s.state", ["merged", "closed"], "text", true)).orderBy("s.repo").orderBy("i.updated_at", (o) => o.desc().nullsLast()).orderBy("s.number"));
   const count = new Map<string, number>();
   const out: ItemKey[] = [];
   for (const r of rows) {

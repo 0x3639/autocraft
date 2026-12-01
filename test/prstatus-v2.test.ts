@@ -55,4 +55,6 @@ test("the comment ends with the commands that fit the item's state, and none onc
   assert.match(tail(body({ ...idle, kind: "issue" })), /`review and plan`, `review and implement`$/);
   assert.ok(!body({ ...idle, state: "merged", label: "Merged", line: "Merged.", headline: "Merged." }).includes("Take actions"));
   assert.ok(statusText(idle, { slug: null, base: null }).body.indexOf("Take actions") < 0);
+  const withSlug = statusText(idle, { slug: "bot", base: null });
+  assert.ok(withSlug.body.includes("Take actions") && !withSlug.line.includes("Take actions"));
 });
