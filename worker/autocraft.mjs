@@ -5573,6 +5573,40 @@ function printResult(r, json) {
   return r?.isError ? 1 : 0;
 }
 
+/**
+ * `queue` as plain lines: per repo the queued PRs, then the cars bottom first. The server frames the JSON as untrusted GitHub
+ * text; the summary keeps that frame around everything it prints. Null when the text is not that shape (print it as it is).
+ * @param {string} text
+ */
+export function queueSummary(text) {
+  const m = /^([\s\S]*?)<<<untrusted GitHub text: merge queue>>>\n([\s\S]*)\n<<<end untrusted>>>\s*$/.exec(text);
+  if (!m) return null;
+  /** @type {any} */
+  let d;
+  try { d = JSON.parse(m[2]); } catch { return null; }
+  if (!d || !Array.isArray(d.prs) || !Array.isArray(d.cars)) return null;
+  const repoOf = (/** @type {string} */ ref) => ref.slice(0, ref.lastIndexOf("#"));
+  /** @type {Map<string, { prs: any[], cars: any[] }>} */
+  const byRepo = new Map();
+  const at = (/** @type {string} */ repo) => { let e = byRepo.get(repo); if (!e) byRepo.set(repo, e = { prs: [], cars: [] }); return e; };
+  for (const p of d.prs) at(repoOf(String(p.item))).prs.push(p);
+  for (const c of d.cars) at(String(c.repo)).cars.push(c);
+  const out = [];
+  for (const [repo, { prs, cars }] of byRepo) {
+    out.push(repo, "  queued PRs:");
+    if (!prs.length) out.push("    none");
+    for (const p of prs) out.push(`    ${p.item}  place ${p.place ?? "-"}  weight ${p.weight ?? "-"}  ${[p.state, p.line].filter(Boolean).join(": ")}${p.car ? `  (car ${p.car})` : ""}`);
+    out.push("  cars, bottom first:");
+    if (!cars.length) out.push("    none");
+    for (const c of cars) {
+      out.push(`    car ${c.car}  ${c.pr === null || c.pr === undefined ? "no integration PR yet" : `integration PR #${c.pr}`}  ${c.state ?? ""}`.trimEnd());
+      out.push(`      members: ${(c.members ?? []).join(", ") || "none"}`);
+      out.push(`      waits on: ${c.waitsOn ?? "nothing"}${typeof c.minutesLeft === "number" ? `; about ${c.minutesLeft} min of CI left` : ""}`);
+    }
+  }
+  return `${m[1]}<<<untrusted GitHub text: merge queue>>>\n${out.join("\n").replace(/<{3,}|>{3,}/g, (x) => x.split("").join(" "))}\n<<<end untrusted>>>`;
+}
+
 /** `queue`, `calls`, `repos` and their subcommands. @param {string} group @param {string[]} argv */
 async function cmdServer(group, argv) {
   const sub = CLI_COMMANDS.find((c) => c.path[0] === group && c.path[1] !== undefined && c.path[1] === argv[0]);
@@ -5591,6 +5625,10 @@ async function cmdServer(group, argv) {
   const { argv: rest, dir } = cmd.images ? takeSave(sub ? argv.slice(1) : argv) : { argv: sub ? argv.slice(1) : argv, dir: null };
   const { args, json } = parseToolArgs(tool, rest, cmd);
   const r = await client.call(tool.name, args);
+  if (cmd.tool === "list_merge_queue" && !json && !r?.isError) {
+    const sum = queueSummary(contentText(r?.content));
+    if (sum) { console.log(sum); return 0; }
+  }
   if (dir && !json) {
     const files = saveImages(r?.content, dir, tool.name.replace(/^workspace_/, ""));
     (r?.isError ? console.error : console.log)([contentText((r?.content ?? []).filter((/** @type {any} */ c) => c.type !== "image")), ...files.map((f) => `image saved: ${f}`)].join("\n"));
@@ -5772,7 +5810,16 @@ const ITEMS_SEARCH_GUIDE = `\`items search\` lists issues and PRs as the Items p
                autocraft items search --query "crash on export" --repo designcraft
   --step S     only items whose live work is at a step (review, fix-up, merge, ...)
                autocraft items search --step fix-up --state running
-  Also --state, --kind, --label, --author, --since and --limit; --cursor continues a long list.`;
+  Also --state, --kind, --label, --author, --since and --limit; --cursor continues a long list.
+  The text option is --query (not --text). No match: exit 0 and "0 items".`;
+
+const QUEUE_GUIDE = `\`queue\` prints a summary per repo; --json prints the raw result.
+  place    the PR's position in the queue (1 is next)
+  weight   its priority, 1-10 (default 5; urgent 10, high 8, low 2)
+  car      PRs merged together on one integration PR; "car n of m", bottom first (car 1 lands first)
+  waits on what the car needs before it lands (checks, a report, a failed job being traced)
+  CI left  about how many minutes of CI the car has left
+  autocraft queue --repo designcraft`;
 
 const WORKSPACE_GUIDE = `Prefer a workspace to building on this machine, which is always busy. A workspace is a pod on
 AutoCraft's cluster with a checkout of a default-branch commit. It needs the workspaces permission,
@@ -5782,12 +5829,30 @@ Worked example (ids and paths are examples):
   autocraft workspace base designcraft                 prints the base commit
   git diff <base> > my.patch                           your local changes as a patch (add new files)
   autocraft workspace open designcraft --patch-file my.patch      prints the workspace id, say 7
+  autocraft workspace fetch-deps 7     first: fetch dependencies (else cargo: "offline mode")
   autocraft workspace build 7 "cargo build" "cargo test"          each line's exit code and log end
   autocraft workspace grep 7 "fn render" --glob "*.rs"            look at the failure
   autocraft workspace edit 7 src/lib.rs --old "foo()" --new "bar()"
   autocraft workspace build 7 "cargo test"                        incremental after the first build
   autocraft workspace diff 7 > fix.patch               the changes against the base (git apply)
-  autocraft workspace close 7                          end it; what diff did not save is lost`;
+  autocraft workspace close 7                          end it; what diff did not save is lost
+
+Long builds
+  Each build line stops after --step-minutes N. A build that outlasts one call answers with its
+  call id and each line's state; read it later with \`autocraft workspace result 7 <call>\`
+  (--wait-sec N waits for it).
+
+Errors
+  HTTP 5xx or Bad Gateway from the cluster's exec proxy is transient: retry. The command may have
+  run. Check first with \`autocraft workspace shell-status 7 <shell call>\` (a background command)
+  or \`autocraft workspace result 7 <call>\` (a build), or read the files it changes. Do not repeat
+  a command that is not safe to run twice before you have checked.
+
+Exit codes
+  workspace build exits 0 whenever the build ran, also when a command line failed: read each
+  line's "exit code" in the output (every line runs, also after one fails). It exits 1 only when
+  nothing ran (workspace gone or refused) and 2 for a wrong command line. items search exits 0
+  with no results.`;
 
 const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result. Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
 
@@ -5821,6 +5886,7 @@ The loop (an item is a GitHub issue or PR, written repo#number)
   1. Find work
        autocraft items                  your items and the ones waiting for your answer
        autocraft items search --repo designcraft --view waiting
+       autocraft items search --query "crash on export"     words in the title
   2. Read one
        autocraft item designcraft#1557          state, open recommendation, who it asks
        autocraft history designcraft#1557       its history (--github: the conversation)
@@ -5866,6 +5932,7 @@ function topicText(name) {
   const parts = [t.title, ...wrap(t.intro, HELP_WIDTH)];
   if (name === "commands") parts.push("", COMMAND_WORDS);
   if (name === "items") parts.push("", ITEMS_SEARCH_GUIDE);
+  if (name === "queue") parts.push("", QUEUE_GUIDE);
   if (name === "workspaces") parts.push("", WORKSPACE_GUIDE);
   if (docs.length) parts.push("", docs.map((c) => entry(c, true)).join("\n"));
   if (docs.some((c) => c.server)) parts.push("", SERVER_NOTE);
@@ -6067,6 +6134,13 @@ async function cmdUpdate() {
 export async function main(argv) {
   const [cmd, ...rest] = argv;
   try {
+    // `<group> help`: the group's topic page; `<group> --help` adds it after the group command's own usage.
+    if (cmd && SERVER_GROUPS.has(cmd) && rest.length === 1 && rest[0] === "help") return await cmdHelp([GROUP_TOPIC[cmd] ?? "admin"]);
+    if (cmd && SERVER_GROUPS.has(cmd) && rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
+      const own = commandHelp([cmd]);
+      if (own) console.log(`${own}\n`);
+      return await cmdHelp([GROUP_TOPIC[cmd] ?? "admin"]);
+    }
     // `<command> --help`: the command's own help (its words come before the first option).
     if (cmd && !cmd.startsWith("-") && cmd !== "help" && (rest.includes("--help") || rest.includes("-h"))) {
       const at = rest.findIndex((a) => a.startsWith("-"));
