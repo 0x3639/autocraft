@@ -711,12 +711,14 @@ const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "opti
  * failing check whose log names nothing to compare counts as the default branch's where that check failed there by name
  * (noNewFailures `byName`): it can be neither excused nor fixed by a CI fix.
  * - `fromDefault`: the current default head (`current`) is green, and an earlier red head's failures hold every failure of the
- *   PR, a head the tree CI tested at the PR head holds (`tested`): they came in with the default branch and left it since.
+ *   PR, a head the tree CI tested at the PR head holds (`tested`): they came in with the default branch and left it since. None
+ *   when the tested tree holds the current head too: the failures are the PR's.
  * - `onDefault`: the default branch is still red (its current head, or the newest settled one while the current one runs), and
- *   its failures there hold every failure of the PR: the item waits for the default branch to turn green.
+ *   its failures there hold every failure of the PR: the item waits for the default branch to turn green. `newer` names the
+ *   current head while its CI runs, when the tested tree is known not to hold it: the failures are an older head's.
  * Neither when a log is unread. `heads` caches the repo's stored default-branch heads for one load. A containment that cannot
- * be read, or that `later` defers past the transaction, counts as held: a needless update costs one CI run, while a ci-fix
- * cannot fix the default branch's failure.
+ * be read, or that `later` defers past the transaction, counts as holding an earlier red head (a car tests the PR, while a ci-fix
+ * cannot fix the default branch's failure) and not as holding the current one, except for `newer`, which needs it read.
  */
 /** What fromDefault reads once per repo in one load: the stored default-branch heads and the red-main state. */
 type RepoReads = { heads: (repo: string) => Promise<MainHeadSummary[]>; red: (repo: string) => Promise<RedMainState> };
@@ -746,13 +748,17 @@ async function fromDefault(db: Db, reads: RepoReads, item: ItemKey, head: string
     const checks = named.length ? named : checkNamesOf(settled.failing);
     // A wait for the default branch names the checks it waits on; with none to name the failure is the PR's to fix.
     if (!checks.length) return {};
-    return { onDefault: { sha: settled.head_sha, checks, ...(red.pr || red.opening ? { redMainPr: true as const } : {}) } };
+    // The branch moved past the red head and its CI runs: a PR CI did not test on the current head failed only the older one's.
+    const moved = settled.head_sha !== current ? await testedHolds(deps.tested, item, head, [current], later) : null;
+    const newer = moved !== null && !moved.has(current);
+    return { onDefault: { sha: settled.head_sha, checks, ...(newer ? { newer: current } : {}), ...(red.pr || red.opening ? { redMainPr: true as const } : {}) } };
   }
   const red = rows.filter((h) => h.head_sha !== current && settledOf(h) === "red").sort(newestFirst).slice(0, FROM_DEFAULT_HEADS);
   const matched: string[] = [];
   for (const r of red) if (await holds(r.head_sha)) matched.push(r.head_sha);
   if (!matched.length) return {};
-  const held = await testedHolds(deps.tested, item, head, matched, later);
+  const held = await testedHolds(deps.tested, item, head, [...matched, current], later);
+  if (held?.has(current)) return {};
   const sha = matched.find((s) => held === null || held.has(s));
   return sha ? { fromDefault: sha } : {};
 }
