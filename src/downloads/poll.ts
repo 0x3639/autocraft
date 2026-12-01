@@ -19,6 +19,8 @@ export const HOUR_KEEP_MS = 48 * 3600_000;
 /** The whole poll stops starting repos after this long, so the sync run is not held; repos left over are read next time. */
 export const BUDGET_MS = 90_000;
 const CALL_TIMEOUT_MS = 30_000;
+/** Short, so a slow or unreachable registry does not hold a repo's read and use up the poll's BUDGET_MS. */
+const IMAGE_TIMEOUT_MS = 5_000;
 const CONCURRENCY = 4;
 /** A repo last read longer ago than this (it was untracked, or reads failed) starts a new baseline instead of recording the gap as one spike. */
 export const STALE_MS = 6 * 3600_000;
@@ -47,7 +49,7 @@ export const ghFetcher = (db?: Db): Fetcher => async (owner, repo) => {
 export async function imagePulls(owner: string, repo: string, get: typeof fetch = fetch): Promise<ImagePulls[]> {
   const read = async (url: string, count: (r: Response) => Promise<number | null>): Promise<number | null> => {
     try {
-      const r = await get(url, { signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
+      const r = await get(url, { signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS) });
       return r.ok ? await count(r) : null;
     } catch {
       return null;
