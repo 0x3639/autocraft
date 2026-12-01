@@ -303,7 +303,15 @@ export function workspaceImages(s: KubeSettings, defaultImage: string | null, to
   if (!toolchainImage) return `The environment has no ${toolchain} toolchain image for workspace pods`;
   return { appImage, toolchainImage };
 }
-const imagesOf = async (c: Ctx, w: Pick<WorkspaceRow, "repo">): Promise<Images | string> => workspaceImages(c.s, c.d.defaultImage, (await repoToolchain(c.d.db, w.repo)).toolchain);
+/** The toolchains an environment has an image for. */
+export const imagesOfEnv = (s: KubeSettings): Set<string> => new Set(Object.entries(s.toolchainImages).filter(([, i]) => i).map(([t]) => t));
+/** A repo's toolchain among this environment's images, read once per launcher pass. */
+const passToolchains = new WeakMap<WorkspacePass, Map<string, Promise<string>>>();
+const toolchainOf = (c: Ctx, repo: string): Promise<string> => {
+  const m = passToolchains.get(c.pass) ?? passToolchains.set(c.pass, new Map()).get(c.pass)!;
+  return m.get(repo) ?? m.set(repo, repoToolchain(c.d.db, repo, imagesOfEnv(c.s)).then((t) => t.toolchain)).get(repo)!;
+};
+const imagesOf = async (c: Ctx, w: Pick<WorkspaceRow, "repo">): Promise<Images | string> => workspaceImages(c.s, c.d.defaultImage, await toolchainOf(c, w.repo));
 
 /** Starts a requested workspace. False when the environment should wait before the next create. */
 async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {

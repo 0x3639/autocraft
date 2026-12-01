@@ -20,12 +20,14 @@ const settings = (o: Record<string, string>): string => Object.entries(o).flatMa
 export const NODE_FETCH_SCRIPT = [
   "cd /src",
   "rm -f .pnpmfile.cjs .pnpmfile.mjs",
-  `exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp ${settings({ ignore_pnpmfile: "true", ignore_scripts: "true", manage_package_manager_versions: "false", update_notifier: "false" })} pnpm fetch --frozen-lockfile ${DIRS}`,
+  `exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp ${settings({ ignore_pnpmfile: "true", ignore_scripts: "true", pm_on_fail: "ignore", update_notifier: "false" })} pnpm fetch --frozen-lockfile --ignore-pnpmfile --ignore-scripts --registry=https://registry.npmjs.org/ ${DIRS}`,
 ].join("\n");
 
+/** pnpm never switches to the version a `packageManager` field names (a download, which an offline step cannot do). */
+const NO_PM_SWITCH = `export ${settings({ pm_on_fail: "ignore" })}`;
 /** An offline step: node_modules from the store (lifecycle scripts run, as in CI), then the script. */
 const INSTALL = `pnpm install --offline --frozen-lockfile ${DIRS}`;
-const runScript = (script: string): string => [`${INSTALL} || exit $?`, `exec pnpm run ${script}`].join("\n");
+const runScript = (script: string): string => [NO_PM_SWITCH, `${INSTALL} || exit $?`, `exec pnpm run ${script}`].join("\n");
 
 /**
  * Steps for a Node repo: `fetch deps` is the only step with network; each of the repo's gate scripts (NODE_GATE_SCRIPTS that
@@ -35,6 +37,6 @@ export function nodePlan(scripts: readonly string[], o: { fetchTimeoutSec?: numb
   const steps: TaskStep[] = [{ name: "fetch deps", cmd: ["sh", "-c", NODE_FETCH_SCRIPT], network: "fetch", timeoutSec: o.fetchTimeoutSec ?? 900 }];
   const run = NODE_GATE_SCRIPTS.filter((s) => scripts.includes(s));
   for (const s of run) steps.push({ name: s, cmd: ["sh", "-c", runScript(s)], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
-  if (!run.length) steps.push({ name: "install", cmd: ["sh", "-c", `exec ${INSTALL}`], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
+  if (!run.length) steps.push({ name: "install", cmd: ["sh", "-c", `${NO_PM_SWITCH}\nexec ${INSTALL}`], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
   return steps;
 }

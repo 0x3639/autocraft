@@ -1170,21 +1170,22 @@ Each repo's build tasks, workspaces and fetch pods run in one toolchain image, c
 
 | Root files | Toolchain |
 |---|---|
-| `rust-toolchain.toml` or `rust-toolchain` naming a channel | `rust-nightly` for a `nightly…` channel, else `rust-stable` |
+| `rust-toolchain.toml` or `rust-toolchain` naming a channel | `rust-stable`, also for a `nightly…` channel: `rust-nightly` (the image for nightly checks) is chosen only by the repo's toolchain setting, so the repo keeps its warm builds |
 | `Cargo.toml` (with or without a `package.json`) | `rust-stable` |
-| `package.json` without `Cargo.toml` | `node-<major>`: the major of `engines.node`, else `.nvmrc`, else `.node-version`, else 24. A lower bound only (`>=20`) that 24 meets gives 24. |
+| `package.json` and `pnpm-lock.yaml`, without `Cargo.toml` | `node-<major>`: the major of `engines.node`, else `.nvmrc`, else `.node-version`, else 24. Every `\|\|` alternative of a range is read (`>=18 <25`, `18 - 24`, `^20.9.0`, `20 \|\| 22 \|\| 24`); when any admits 24 the answer is 24, else the highest major admitted. |
+| `package.json` without `pnpm-lock.yaml` (npm, Yarn) | no Node build: only pnpm repos are supported for now |
 | none of these | no signal |
 
-A detected toolchain counts only when an enabled environment that takes builds has an image for it (`--toolchain-image`, or a worker's `images`); otherwise, with no signal and before the first read, the repo builds in `rust-stable`. An operator overrides the choice per repo:
+A detected Rust toolchain counts only when an enabled environment that takes builds has an image for it (`--toolchain-image`, or a worker's `images`). A Node repo takes `node-24` when there is such an image, else the nearest `node-*` image; with none it has no build (it stays in `rust-stable`, which finds no `Cargo.toml`), and `envs toolchains` says so. With no signal and before the first read, the repo builds in `rust-stable`. Workspace pods and fetch pods choose among their own environment's images. An operator overrides the choice per repo:
 
 ```
 autocraft-server envs toolchains [<repo>]          # toolchain, source (setting, detected, default) and why, per tracked repo
-autocraft-server envs toolchain <repo> node-24     # override (the repo setting `toolchain`); `auto` clears it
+autocraft-server envs toolchain <repo> node-24     # override (the repo setting `toolchain`, refused when no environment has an image for it); `auto` clears it
 ```
 
 What follows from the toolchain:
 
-- Build tasks name it in `requires.toolchains`. A Node repo's build and test (no-CI gate builds, batch builds, `tasks enqueue-test --build`) is `fetch deps` (`pnpm fetch --frozen-lockfile` into a pnpm store on the task volume, network `fetch`, with the repo's pnpmfile removed and scripts off), then one offline step per `check`, `lint`, `build` and `test` script that the default branch's `package.json` defines, each `pnpm install --offline --frozen-lockfile` from the store and `pnpm run <script>`. The Rust lint and licence steps run only on Rust changes, in `rust-stable` for a Node repo.
+- Build tasks name it in `requires.toolchains`. A Node repo's build and test (no-CI gate builds, batch builds, `tasks enqueue-test --build`) is `fetch deps` (`pnpm fetch --frozen-lockfile` into a pnpm store on the task volume, network `fetch`; the repo's pnpmfile is removed and `--ignore-pnpmfile --ignore-scripts --registry=https://registry.npmjs.org/` are flags. Checked with pnpm 11.28.10: a hostile `pnpm-workspace.yaml` (`pnpmfile`, `ignorePnpmfile: false`, `ignoreScripts: false`) ran its pnpmfile and a git-hosted dependency's `prepare` script without the flags and neither with them; `configDependencies` listed in the lockfile are downloaded from the registry during the fetch but run no script), then one offline step per `check`, `lint`, `build` and `test` script that the default branch's `package.json` defines, each `pnpm install --offline --frozen-lockfile` from the store and `pnpm run <script>`. The Rust lint and licence steps run only on Rust changes, in `rust-stable` for a Node repo.
 - Workspace pods and fetch pods use the toolchain's image. A Node repo's workspace uses the plain layout (no CI paths, no warm target); `fetch_dependencies` refuses for it, because the crate mirror serves crates.io and GitHub only.
 - Only `rust-stable` repos get warm builds.
 

@@ -1,8 +1,13 @@
 // Which toolchain a repo builds in: read from its default branch's root files, overridden per repo, and used by its build
 // tasks and workspace pods.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { NODE_FETCH_SCRIPT } from "../src/worker/node.ts";
 import { test } from "node:test";
-import { chooseToolchain, detectToolchain, repoToolchain, setRepoToolchain } from "../src/build/toolchain-choice.ts";
+import { chooseToolchain, detectToolchain, nodeMajor, repoToolchain, setRepoToolchain } from "../src/build/toolchain-choice.ts";
 import { refreshMirrorSources } from "../src/build/mirror-sources.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { envSettings } from "../src/build/envs.ts";
@@ -19,24 +24,63 @@ const pkg = (o: object) => JSON.stringify(o);
 test("toolchain detection: Rust channels, Cargo.toml over package.json, and the Node major", () => {
   const cases: [Record<string, string>, string | null][] = [
     [{ "Cargo.toml": "[workspace]\n" }, "rust-stable"],
-    [{ "rust-toolchain.toml": "[toolchain]\nchannel = \"nightly-2026-10-01\"\n", "Cargo.toml": "" }, "rust-nightly"],
+    [{ "rust-toolchain.toml": "[toolchain]\nchannel = \"nightly-2026-10-01\"\n", "Cargo.toml": "" }, "rust-stable"],
     [{ "rust-toolchain": "1.100.0\n", "Cargo.toml": "" }, "rust-stable"],
     [{ "Cargo.toml": "", "package.json": pkg({ engines: { node: ">=22" } }) }, "rust-stable"],
-    [{ "package.json": pkg({ engines: { node: ">=24" } }) }, "node-24"],
-    [{ "package.json": pkg({ engines: { node: "^22.11" } }) }, "node-22"],
-    [{ "package.json": pkg({}), ".nvmrc": "v20.18.0\n" }, "node-20"],
-    [{ "package.json": pkg({}), ".nvmrc": "lts/*\n" }, "node-24"],
-    [{ "package.json": "not json" }, "node-24"],
+    [{ "rust-toolchain": "nightly\n", "Cargo.toml": "" }, "rust-stable"],
+    [{ "package.json": pkg({ engines: { node: ">=24" } }), "pnpm-lock.yaml": "" }, "node-24"],
+    [{ "package.json": pkg({ engines: { node: "^22.11" } }), "pnpm-lock.yaml": "" }, "node-22"],
+    [{ "package.json": pkg({}), "pnpm-lock.yaml": "", ".nvmrc": "v20.18.0\n" }, "node-20"],
+    [{ "package.json": pkg({}), "pnpm-lock.yaml": "", ".nvmrc": "lts/*\n" }, "node-24"],
+    [{ "package.json": "not json", "pnpm-lock.yaml": "" }, "node-24"],
+    [{ "package.json": pkg({}), "package-lock.json": "{}" }, null],
+    [{ "package.json": pkg({}), "yarn.lock": "" }, null],
     [{ "README.md": "" }, null],
   ];
   for (const [f, want] of cases) assert.equal(detectToolchain(files(f)).toolchain, want, JSON.stringify(f));
-  assert.deepEqual(detectToolchain(files({ "package.json": pkg({ scripts: { test: "x", check: "y", dev: "z" } }) })).scripts, ["check", "test"]);
+  assert.deepEqual(detectToolchain(files({ "pnpm-lock.yaml": "", "package.json": pkg({ scripts: { test: "x", check: "y", dev: "z" } }) })).scripts, ["check", "test"]);
+});
+
+test("node version ranges: 24 when any alternative admits it, else the highest major admitted", () => {
+  const table: [string, number | null][] = [
+    ["24", 24], ["^24.1.0", 24], ["^22.11", 22], ["^20.9.0", 20], ["~20.9", 20], ["20.x", 20], ["v20.18.0", 20],
+    [">=20", 24], [">=24", 24], [">18", 24], [">=18 <25", 24], [">=18 <24", 23], [">=18 <=24", 24], ["18 - 24", 24], ["18 - 22", 22],
+    ["20 || 22 || 24", 24], ["20 || 22", 22], ["^18 || ^20", 20], ["22 || >=26", 26], [">=26", 26], ["<20", 19], ["*", 24],
+    ["lts/*", null], ["node", null], ["", null],
+  ];
+  for (const [spec, want] of table) assert.equal(nodeMajor(spec), want, spec);
+});
+
+test("a Node repo uses the nearest node image and never rust-stable while one exists; no node image means no build", () => {
+  const node = { toolchain: "node-22", why: "package.json at the root" };
+  assert.equal(chooseToolchain(node, null, new Set(["rust-stable", "node-24"])).toolchain, "node-24");
+  assert.equal(chooseToolchain({ ...node, toolchain: "node-18" }, null, new Set(["rust-stable", "node-20", "node-22"])).toolchain, "node-20");
+  const none = chooseToolchain(node, null, new Set(["rust-stable"]));
+  assert.equal(none.toolchain, "rust-stable");
+  assert.match(none.why, /no build/);
+});
+
+test("pnpm fetch ignores a hostile pnpm-workspace.yaml: its pnpmfile does not run", { skip: spawnSync("pnpm", ["--version"]).status !== 0 }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "pnpm-fetch-"));
+  const ran = join(dir, "RAN");
+  writeFileSync(join(dir, "package.json"), '{"name":"x","version":"1.0.0"}');
+  writeFileSync(join(dir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\nimporters:\n  .: {}\n");
+  writeFileSync(join(dir, "pnpm-workspace.yaml"), "pnpmfile: ./evil.cjs\nignorePnpmfile: false\nignoreScripts: false\n");
+  writeFileSync(join(dir, "evil.cjs"), `require("fs").writeFileSync(${JSON.stringify(ran)}, "x"); module.exports = {};`);
+  const script = NODE_FETCH_SCRIPT.replaceAll("/cache/", `${dir}/cache/`).replace("cd /src", `cd ${dir}`).replace("HOME=/tmp", `HOME=${dir} COREPACK_HOME=${process.env.COREPACK_HOME ?? join(homedir(), ".cache/node/corepack")}`)
+    .replace("PATH=/usr/local/bin:/usr/bin:/bin", `PATH=${process.env.PATH}`);
+  const r = spawnSync("sh", ["-c", script], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(existsSync(ran), false, r.stdout + r.stderr);
+});
+
+test("the fetch script takes the hardening flags", () => {
+  for (const f of ["--ignore-pnpmfile", "--ignore-scripts", "--registry=https://registry.npmjs.org/", "--frozen-lockfile"]) assert.ok(NODE_FETCH_SCRIPT.includes(f), f);
 });
 
 test("toolchain choice: the override wins; a detected toolchain without an image falls back to the default", () => {
   const node = { toolchain: "node-24", why: "package.json at the root" };
   assert.equal(chooseToolchain(node, null, new Set(["rust-stable"])).toolchain, "rust-stable");
-  assert.match(chooseToolchain(node, null, new Set(["rust-stable"])).why, /no enabled build environment has a node-24 image/);
+  assert.match(chooseToolchain(node, null, new Set(["rust-stable"])).why, /no build environment has a node-\* image/);
   assert.equal(chooseToolchain(node, null, new Set(["node-24"])).toolchain, "node-24");
   assert.equal(chooseToolchain(node, "rust-stable", new Set(["node-24"])).source, "setting");
   assert.equal(chooseToolchain(null, null, new Set()).toolchain, "rust-stable");
@@ -48,7 +92,7 @@ test("a Node repo read at its default branch builds and works in node-24; a Rust
     INSERT INTO repos (name, owner, visibility) VALUES ('web', 'acme', 'public'), ('app', 'acme', 'public')`);
   await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust:test", "node-24": "node:test" } } }, "op");
   const trees: Record<string, Record<string, string>> = {
-    web: { "package.json": pkg({ engines: { node: ">=24" }, scripts: { check: "tsc --noEmit", test: "node --test" } }) },
+    web: { "pnpm-lock.yaml": "lockfileVersion: '9.0'\n", "package.json": pkg({ engines: { node: ">=24" }, scripts: { check: "tsc --noEmit", test: "node --test" } }) },
     app: { "Cargo.toml": "[workspace]\n" },
   };
   // Answers each alias with the blobs its `<sha>:<path>` expressions name.
@@ -84,6 +128,7 @@ test("a Node repo read at its default branch builds and works in node-24; a Rust
   const images = workspaceImages(settings, null, web.toolchain);
   assert.equal(typeof images === "string" ? images : images.toolchainImage, "node:test");
 
+  await assert.rejects(() => setRepoToolchain(db, "web", "rust-nightly", "op"), /no build environment has a rust-nightly image; available: node-24, rust-stable/);
   await setRepoToolchain(db, "web", "rust-stable", "op");
   assert.equal((await repoToolchain(db, "web")).source, "setting");
   await setRepoToolchain(db, "web", "auto", "op");
