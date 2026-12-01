@@ -93,7 +93,7 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
   if (!canWriteOf(s)(login, repo)) return { ok: false, why: "not-ready" };
   const ready = fresh.filter((r) => freshReady(s, r, now));
   if (!ready.length) {
-    const why = s.cooled.has(key) ? "not-ready" : fresh.some((r) => r.readiness === "quota-held") ? "quota-held" : fresh.some((r) => r.readiness === "login-refresh") ? "login-refresh" : "not-ready";
+    const why = fresh.some((r) => s.cooled.has(r.tokenId)) ? "not-ready" : fresh.some((r) => r.readiness === "quota-held") ? "quota-held" : fresh.some((r) => r.readiness === "login-refresh") ? "login-refresh" : "not-ready";
     return { ok: false, why };
   }
   // A harness login that renews soon leaves every core turn (an hour's limit) for after its refresh (src/remote/calls.ts LOGIN_CUT_MIN_MS).

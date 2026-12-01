@@ -88,8 +88,8 @@ export async function removeHelpers(db: Db, tokenIds: number[]): Promise<void> {
 }
 
 /**
- * Helpers per login (newest credential first) with machine, version, times and scopes, and the login's cool-off. 2 statements, 1 RT.
- * `readiness` is the reported one; `cooledUntil` and `cooledReason` say the login is cooling off, which the caller shows instead of it
+ * Helpers per login (newest credential first) with machine, version, times and scopes, and each one's cool-off. 2 statements, 1 RT.
+ * `readiness` is the reported one; `cooledUntil` and `cooledReason` say the credential is cooling off, which the caller shows instead of it
  * unless the helper reports `cooled-off` itself.
  */
 export async function loadHelpers(db: Db, logins: string[], now: number): Promise<Map<LowerLogin, HelperInfo[]>> {
@@ -98,13 +98,13 @@ export async function loadHelpers(db: Db, logins: string[], now: number): Promis
   const q = queryDb(db);
   const [rows, cooled] = await db.together(() => Promise.all([
     q.all(runnerCredentials(db, now).where(kx.inList(db, "t.login", logins, "citext")).orderBy("t.created_at", "desc").orderBy("t.id", "desc")),
-    q.all(q.k.selectFrom("main.remote_cooloffs").select(["login", "until", "reason"]).where("until", ">", now).where(kx.inList(db, "login", logins, "citext"))),
+    q.all(q.k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now).where(kx.inList(db, "login", logins, "citext"))),
   ]));
-  const cool = new Map(cooled.map((c) => [c.login.toLowerCase(), c] as const));
+  const cool = new Map(cooled.map((c) => [Number(c.token_id), c] as const));
   for (const r of rows) {
     const row = runnerRowOf(r);
     const key = r.login.toLowerCase();
-    const c = cool.get(key);
+    const c = cool.get(row.tokenId);
     const used = r.last_used_at ? Date.parse(r.last_used_at) : null;
     const seen = Math.max(row.reportedAt ?? -Infinity, used ?? -Infinity);
     const info: HelperInfo = {

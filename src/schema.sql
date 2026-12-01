@@ -255,7 +255,7 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   can_agent INTEGER NOT NULL DEFAULT 0
 );
 -- Leases that ended without a release or a reply (lost heartbeat, past a time limit), at most one per token in 10 minutes
--- and one per call and login in 2 hours, newest 2 hours kept; counted per login toward its cool-off (src/remote/cooloff.ts).
+-- and one per call and token in 2 hours, newest 2 hours kept; counted per token toward its cool-off (src/remote/cooloff.ts).
 CREATE TABLE IF NOT EXISTS remote_lease_drops (
   token_id INTEGER NOT NULL, at INTEGER NOT NULL,
   login TEXT COLLATE NOCASE,
@@ -268,7 +268,16 @@ CREATE TABLE IF NOT EXISTS remote_no_taker (
   repo TEXT PRIMARY KEY,
   since INTEGER NOT NULL              -- ms since epoch
 ) WITHOUT ROWID;
--- The cool-off of a login's helpers in the user-local inference mode (src/remote/cooloff.ts): no calls until `until`.
+-- The cool-off of one Task Runner credential in the user-local inference mode (src/remote/cooloff.ts): no calls until `until`.
+CREATE TABLE IF NOT EXISTS remote_runner_cooloffs (
+  token_id INTEGER PRIMARY KEY,       -- mcp_tokens.id
+  login TEXT NOT NULL COLLATE NOCASE, -- the credential's user: an operator clears all of a login's runners at once
+  until INTEGER,                      -- ms since epoch; null or past when not cooling off
+  reason TEXT,                        -- why, as the claim reply and the Connect page show it
+  failures INTEGER NOT NULL DEFAULT 0, -- failed replies (ok: false) in a row
+  failures_since INTEGER              -- the first of them
+);
+-- Per-login cool-offs, read and written only by the release before remote_runner_cooloffs while a rollout replaces it; the next release drops it.
 CREATE TABLE IF NOT EXISTS remote_cooloffs (
   login TEXT PRIMARY KEY COLLATE NOCASE,
   until INTEGER,                      -- ms since epoch; null or past when not cooling off

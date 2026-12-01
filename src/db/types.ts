@@ -2529,6 +2529,15 @@ export interface RemotePassages {
   at: number;
 }
 
+export interface RemoteRunnerCooloffs {
+  token_id: Generated<number>;
+  login: string;
+  until: number | null;
+  reason: string | null;
+  failures: Generated<number>;
+  failures_since: number | null;
+}
+
 export interface RepoDeps {
   repo: string;
   upstream: string;
@@ -3379,6 +3388,7 @@ export interface DB {
   remote_liveness: RemoteLiveness;
   remote_no_taker: RemoteNoTaker;
   remote_passages: RemotePassages;
+  remote_runner_cooloffs: RemoteRunnerCooloffs;
   repo_deps: RepoDeps;
   repo_permissions: RepoPermissions;
   repo_step_approvals: RepoStepApprovals;
@@ -3625,6 +3635,7 @@ export interface DB {
   "main.remote_liveness": RemoteLiveness;
   "main.remote_no_taker": RemoteNoTaker;
   "main.remote_passages": RemotePassages;
+  "main.remote_runner_cooloffs": RemoteRunnerCooloffs;
   "main.repo_deps": RepoDeps;
   "main.repo_permissions": RepoPermissions;
   "main.repo_step_approvals": RepoStepApprovals;
@@ -3875,6 +3886,7 @@ export const COLUMNS = {
   remote_liveness: ["id", "alive_at", "since"],
   remote_no_taker: ["repo", "since"],
   remote_passages: ["id", "call_id", "run_id", "user_login", "repo", "passage_id", "page", "at"],
+  remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since"],
   repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],
   repo_step_approvals: ["repo", "step", "by", "at"],

@@ -29,8 +29,7 @@ export function pickerLoginsOf(s: RunnerSnapshot, now: number): Set<string> {
   const out = new Set<string>();
   for (const r of s.runners) {
     const login = r.login.toLowerCase();
-    if (out.has(login) || r.reportedAt === null || r.reportedAt < now - STATUS_FRESH_MS) continue;
-    if (s.cooled.has(login)) continue;
+    if (out.has(login) || r.reportedAt === null || r.reportedAt < now - STATUS_FRESH_MS || s.cooled.has(r.tokenId)) continue;
     const max = s.settings.get(login)?.maxCalls ?? null;
     if (max !== null && (s.leasedByLogin.get(login)?.leased ?? 0) >= max) continue;
     out.add(login);
@@ -49,7 +48,7 @@ const livePickCount = (db: Db, login: string, now: number, except = -1) => {
 };
 
 /**
- * The call, the user's live runners, live pick count, cool-off, the logins whose picks count and the pick cap in one wave (the
+ * The call, the user's live runners, live pick count, their runners' cool-offs, the logins whose picks count and the pick cap in one wave (the
  * snapshot's own reads join it). The rules over it (`pickRefusal`, `pickerState`) are pure.
  */
 export async function loadPickContext(db: Db, user: string, callId: number, now: number): Promise<PickContext> {
@@ -61,6 +60,7 @@ export async function loadPickContext(db: Db, user: string, callId: number, now:
     setting(db, PICK_MINUTES_KEY),
   ]));
   const login = user.toLowerCase();
+  const mine = snapshot.runners.filter((r) => r.login.toLowerCase() === login);
   let call: QueuedCall | null = null;
   if (row) {
     let refs: ItemRef[] = [];
@@ -80,8 +80,8 @@ export async function loadPickContext(db: Db, user: string, callId: number, now:
     };
   }
   return {
-    call, callState: row ? row.state as CallState : null, runners: snapshot.runners.filter((r) => r.login.toLowerCase() === login), livePicks: Number(live!.n),
-    cooled: snapshot.cooled.get(login) ?? null, pickerLogins: [...pickerLoginsOf(snapshot, now)], cap: pickCapOf(minutes), max: PICKS_MAX,
+    call, callState: row ? row.state as CallState : null, runners: mine, livePicks: Number(live!.n),
+    cooled: new Map(mine.flatMap((r) => { const c = snapshot.cooled.get(r.tokenId); return c ? [[r.tokenId, c] as const] : []; })), pickerLogins: [...pickerLoginsOf(snapshot, now)], cap: pickCapOf(minutes), max: PICKS_MAX,
   };
 }
 

@@ -146,7 +146,7 @@ export async function withdrawJobCalls(db: Db, reason: string, jobId?: number): 
  * The failure backoff of remote calls (registered in src/stages/registry.ts): a lease with no heartbeat for LEASE_IDLE_MS, a
  * lease still preparing too long after the claim, or one running past its time limit plus LEASE_MARGIN_MS goes back to the
  * queue (attempt + 1, up to the prompt's attempts); a call whose caller stopped polling fails. Leases end only while the
- * dashboard serves (liveness.ts). The lost lease counts toward its login's cool-off. Run by a claim's first try and by the
+ * dashboard serves (liveness.ts). The lost lease counts toward its Task Runner's cool-off. Run by a claim's first try and by the
  * caller's poll for its calls (`id`); old rows go with pruneRemote.
  */
 export async function expireLeases(db: Db, nowMs: number = Date.now(), id?: number): Promise<void> {
@@ -734,7 +734,7 @@ const storedTokens = (v: unknown): { input: number; output: number; cacheRead: n
  * Takes a helper's result; null when the lease is gone (the route answers 410). A repeat of an accepted reply (the first
  * answer was lost) is accepted again. A reply from another model than the claim declared for the tier, and a failed reply
  * (`ok: false`), send the call back to the queue with its next attempt, not offered to that login for a while, and count
- * toward the login's cool-off; the call fails once its attempts are used up. A lease cut to its login's room (LOGIN_CUT_MIN_MS)
+ * toward the Task Runner's cool-off; the call fails once its attempts are used up. A lease cut to its login's room (LOGIN_CUT_MIN_MS)
  * that fails at its cut goes back to the queue without any of these. A result for a call whose items all merged or closed while it
  * ran is accepted and discarded (runners.discardGoneLease): its job skips the item, and the call is neither applied nor asked again.
  */

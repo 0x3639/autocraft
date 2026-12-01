@@ -21,7 +21,7 @@ registerTriggerSource("remote-queue",
 // (src/agents/call.ts PoolRoom.changed); not planner input, and no page reads it.
 registerTriggerSource("remote-room",
   { table: "user_settings" },
-  { table: "remote_cooloffs" },
+  { table: "remote_runner_cooloffs" },
 );
 
 // What a caller awaiting a model call reacts to (src/remote/calls.ts CallPoller): the call changing state or reporting progress,

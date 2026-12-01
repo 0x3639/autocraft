@@ -71,13 +71,13 @@ both("helpers: a helper made at device login has no status until its first repor
   assert.equal((await hasFreshRunners(db, ["u0"], NOW)).size, 1);
 });
 
-both("noteDrops: a token's drops, and one call lost again by a login, count once in a batch", async ({ db }) => {
+both("noteDrops: a token's drops count once in a batch; another token's loss of the same call counts for that token", async ({ db }) => {
   const q = queryDb(db);
   const rows = async () => (await q.all(q.k.selectFrom("main.remote_lease_drops").select(["token_id", "call_id"]).orderBy("token_id").orderBy("call_id"))).map((r) => `${r.token_id}:${r.call_id}`);
   assert.deepEqual(await noteDrops(db, [{ tokenId: 1, login: "u0", callId: 10 }, { tokenId: 1, login: "u0", callId: 11 }, { tokenId: 2, login: "u0", callId: 10 }], NOW), []);
-  assert.deepEqual(await rows(), ["1:10"]);
+  assert.deepEqual(await rows(), ["1:10", "2:10"]);
   assert.deepEqual(await noteDrops(db, [{ tokenId: 3, login: "u1", callId: 12 }], NOW), []);
-  assert.deepEqual(await rows(), ["1:10", "3:12"]);
+  assert.deepEqual(await rows(), ["1:10", "2:10", "3:12"]);
 });
 
 both("loadUserSettings: raw values with defaults, the stored `fast` item choice read as `started`", async ({ db }) => {

@@ -133,7 +133,7 @@ export type ClaimReply = ({ lease: null; /** Seconds to wait before the next cla
 /**
  * Whether a helper takes calls now. `ready`: it claims. `quota-held`: a plan window is at or below the reserve, its usage
  * could not be read, or the provider refused a run for its limit. `paused`: its user paused it until a reset. `cooled-off`: the
- * server gives the login, across all its helpers and tokens, no calls for a while after repeated lost leases or failed
+ * server gives the helper's credential no calls for a while after its repeated lost leases or failed
  * replies (ClaimReply `reason`, `until`; src/remote/cooloff.ts). `failing`: the helper's last 5 calls failed or were given
  * back in a row; it claims again at `until` if its checks pass (`reason` names the last error). `login-refresh`: no call fits
  * before the helper has its harness refresh the login, at `until`; it claims again once the login is refreshed. A server

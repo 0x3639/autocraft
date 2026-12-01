@@ -49,9 +49,9 @@ export type Picker = { login: string; role: Role; canWrite: (repo: string) => Pr
 /** What the user may pick: `canPick` with the tiers their fresh runners cover, their live picks and the most they may hold. */
 export type PickerState = { canPick: boolean; why: string | null; tiers: ReadonlySet<Tier>; picks: number; pickMax: number };
 
-/** The user's fresh Task Runners together: the tiers their models cover (accepted families) and their slots without the fast lane. */
+/** The user's fresh Task Runners that are not cooling off, together: the tiers their models cover (accepted families) and their slots without the fast lane. */
 function freshRunnersOf(ctx: PickContext, accepted: Record<Tier, string[]>, nowMs: number): { tiers: Set<Tier>; slots: number; count: number } {
-  const rows = ctx.runners.filter((r) => r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS);
+  const rows = ctx.runners.filter((r) => r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS && !ctx.cooled.has(r.tokenId));
   const tiers = new Set<Tier>();
   let slots = 0;
   for (const r of rows) {
@@ -80,8 +80,9 @@ function pickerStateOf(ctx: PickContext, accepted: Record<Tier, string[]>, user:
   const runners = freshRunnersOf(ctx, accepted, nowMs);
   const picks = ctx.livePicks;
   const pickMax = Math.min(ctx.max, runners.slots);
+  const cooled = [...ctx.cooled.values()][0];
+  if (!runners.count && cooled && ctx.runners.some((r) => r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS)) return { ...none(`your Task Runners are cooled off: ${cooled.reason}`), picks };
   if (!runners.count || !runners.tiers.size) return { ...none("none of your Task Runners is running"), picks };
-  if (ctx.cooled) return { ...none(`your Task Runners are cooled off: ${ctx.cooled.reason}`), picks, pickMax };
   return { canPick: pickMax > 0, why: pickMax > 0 ? null : "your Task Runners have no free slots", tiers: runners.tiers, picks, pickMax };
 }
 

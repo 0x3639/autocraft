@@ -19,7 +19,7 @@ export function readyRunnersOf(s: RunnerSnapshot, tiersOf: (models: RunnerRow["m
   const out: ReadyRunner[] = [];
   for (const r of s.runners) {
     const login = r.login.toLowerCase();
-    if (r.role === null || r.readiness !== "ready" || r.reportedAt === null || r.reportedAt < s.at - STATUS_FRESH_MS || s.cooled.has(login)) continue;
+    if (r.role === null || r.readiness !== "ready" || r.reportedAt === null || r.reportedAt < s.at - STATUS_FRESH_MS || s.cooled.has(r.tokenId)) continue;
     const set = s.settings.get(login);
     const slots = (r.slots ?? 1) - ((r.slots ?? 1) >= 2 ? 1 : 0);
     const left = set?.maxCalls == null ? Infinity : Math.max(0, set.maxCalls - (s.leasedByLogin.get(login)?.leased ?? 0));

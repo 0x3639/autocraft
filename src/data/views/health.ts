@@ -73,7 +73,7 @@ export async function loadTakerRows(db: Db, nowMs: number): Promise<TakerRow[]> 
     .leftJoin("main.remote_helpers as h", "h.token_id", "t.id")
     .leftJoin("main.user_settings as us", (j) => j.onRef("us.login", "=", "t.login").on("us.key", "=", "interactive_slots"))
     .select(["t.id", "t.login", "a.role", "us.value as slots", "h.readiness", "h.until", "h.models", "h.reported_at",
-      (eb) => eb.exists(eb.selectFrom("main.remote_cooloffs as co").select(eb.lit(1).as("one")).whereRef("co.login", "=", "t.login").where("co.until", ">", nowMs)).as("cooled")])
+      (eb) => eb.exists(eb.selectFrom("main.remote_runner_cooloffs as co").select(eb.lit(1).as("one")).whereRef("co.token_id", "=", "t.id").where("co.until", ">", nowMs)).as("cooled")])
     .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(nowMs).toISOString()).where("a.role", "=", "operator"))) as unknown as TakerRow[];
 }
 

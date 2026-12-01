@@ -57,7 +57,7 @@ async function fixture(db: Db): Promise<void> {
   // bob has no Task Runner status, so his picks lapse.
   await ins(db.k.insertInto("main.remote_helpers").values(logins.filter((l) => l !== "bob").map((login) =>
     ({ token_id: logins.indexOf(login) + 1, login, readiness: "ready", harness: "h", models: "[]", reserve: "{}", reported_at: NOW }))));
-  await ins(db.k.insertInto("main.remote_cooloffs").values({ login: "carol", until: NOW + 60_000 }));
+  await ins(db.k.insertInto("main.remote_runner_cooloffs").values({ token_id: logins.indexOf("carol") + 1, login: "carol", until: NOW + 60_000 }));
   await ins(db.k.insertInto("main.user_settings").values([
     { login: "alice", key: MANUAL_ONLY_KEY, value: "1", updated_at: T },
     { login: "bob", key: MANUAL_ONLY_KEY, value: "0", updated_at: T },

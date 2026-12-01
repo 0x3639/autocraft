@@ -18,7 +18,7 @@ import type { ClaimCaller, ClaimFacts, LeaseSource, QueueSnapshot, RunnerSnapsho
 const NO_SETTINGS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
 
 /**
- * The facts of a claim: role and idle flag, cool-off, settings, lease counts, queue signature, and, for the first try (`requestId`), the orphan lease of a
+ * The facts of a claim: role and idle flag, the runner's cool-off, its user's settings, lease counts, queue signature, and, for the first try (`requestId`), the orphan lease of a
  * repeated claim and the lost and gone calls of the expiry. About 9 statements in one round trip.
  */
 export async function loadClaimFacts(db: Db, caller: ClaimCaller, opts: { requestId?: string; now: number }): Promise<ClaimFacts> {
@@ -28,7 +28,7 @@ export async function loadClaimFacts(db: Db, caller: ClaimCaller, opts: { reques
   const first = opts.requestId !== undefined;
   const [role, cooled, settings, counts, signature, orphan, liveness, lost, gone] = await db.together(async () => await Promise.all([
     loadRunnerRole(db, caller.tokenId, now),
-    loadCooloffs(db, [login], now),
+    loadCooloffs(db, [caller.tokenId], now),
     loadUserSettings(db, [login]),
     q.get(q.k.selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "c")).select((eb) => [
       eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.own_lane", "=", 1).then(0).else(1).end()), eb.lit(0)).as("leased"),
@@ -40,7 +40,7 @@ export async function loadClaimFacts(db: Db, caller: ClaimCaller, opts: { reques
     first ? q.all(q.k.selectFrom("main.remote_calls").select("id").where((eb) => lostLeaseExpr(db, eb, now))) : Promise.resolve([]),
     first ? q.all(q.k.selectFrom("main.remote_calls").select("id").where((eb) => goneCallExpr(db, eb, now))) : Promise.resolve([]),
   ]));
-  const c = cooled.get(login);
+  const c = cooled.get(caller.tokenId);
   return {
     role: (role?.role as ClaimFacts["role"]) ?? null, idle: role?.idleClaimAt != null, cooled: c ? { until: Date.parse(c.until), reason: c.reason } : null, settings: settings.get(login) ?? NO_SETTINGS,
     leased: Number(counts?.leased ?? 0), interactive: Number(counts?.interactive ?? 0), signature,

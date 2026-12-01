@@ -80,7 +80,7 @@ export type StartedWork = {
 export type LoginLeases = { leased: number; interactive: number; bound: number; asks: number };
 
 export type RunnerSnapshot = {
-  at: number; runners: RunnerRow[]; settings: Map<LowerLogin, UserSettings>; cooled: Map<LowerLogin, { until: string; reason: string }>;
+  at: number; runners: RunnerRow[]; settings: Map<LowerLogin, UserSettings>; cooled: Map<number, { until: string; reason: string }>;
   denied: ReadonlySet<string>;
   /** Leases by user outside the own lane (`leased`), of them those of calls bound to the user (`bound`: NewCall.forLogin), and own-lane interactive ones. */
   leasedByLogin: Map<LowerLogin, LoginLeases>; started: StartedWork;
@@ -130,7 +130,7 @@ export type LeaseRequest = {
   live: () => boolean;
 };
 export type Lease = { id: number; secret: string; runId: number | null; bundle: string; attempt: number };
-export type ExpiryResult = { requeued: number[]; failed: number[]; withdrawn: number[]; beaten: string[] };
+export type ExpiryResult = { requeued: number[]; failed: number[]; withdrawn: number[]; beaten: number[] };
 /** A validated reply, its path root already taken off the text and the tool rows; `usage` is the stored usage object. */
 export type ParsedSubmit = {
   reply: string; model: string; usage: unknown; turns: number | null; sessionId: string | null; tools: Omit<ToolRow, "runId">[]; durationMs: number;
@@ -141,11 +141,11 @@ export type RefusalRetry = { token: number } | { tier: Tier; model: string } | n
 
 /**
  * What the pick rules read. `callState` is the call's state (null: no such call); `call` is read whatever its state. `runners` are the
- * user's live Task Runner credentials. `pickerLogins` are the lowercase logins whose picks count now. `cap`: how long a new pick counts, in ms
+ * user's live Task Runner credentials and `cooled` the live cool-offs among them. `pickerLogins` are the lowercase logins whose picks count now. `cap`: how long a new pick counts, in ms
  * (null: until it ends otherwise). `max`: the most live picks one user holds whatever their slots (`PICKS_MAX`).
  */
 export type PickContext = {
-  call: QueuedCall | null; callState: CallState | null; runners: RunnerRow[]; livePicks: number; cooled: { until: string; reason: string } | null;
+  call: QueuedCall | null; callState: CallState | null; runners: RunnerRow[]; livePicks: number; cooled: Map<number, { until: string; reason: string }>;
   pickerLogins: string[]; cap: number | null; max: number;
 };
 /** `limit`: the user already holds `max` live picks; `taken`: another user's pick counts, or the call is no longer queued. */

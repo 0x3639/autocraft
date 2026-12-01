@@ -1,4 +1,5 @@
-// `autocraft-server remote cooloff clear <login>`: ends the cool-off of a login's helpers (src/remote/cooloff.ts).
+// `autocraft-server remote cooloff clear <runner|login>`: ends the cool-off of one Task Runner (its credential id or label) or of every
+// Task Runner of a login (src/remote/cooloff.ts).
 // `autocraft-server remote token <login>`: makes a Task Runner credential for a maintainer or operator and prints only the credential,
 // so it can be piped into `autocraft login --stdin` on the same host without anyone seeing it (no device login needed).
 // `autocraft-server remote test-call <login> [<repo>#<n>] [--slot]`: queues a one-line small-tier call bound to the login's own
@@ -10,7 +11,7 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import { awaitCall, enqueueCall } from "./calls.ts";
 import { clearCooloff } from "./cooloff.ts";
 import { openDb } from "../db/open.ts";
-import { loadAccess } from "../data/access/index.ts";
+import { listAllTokens, loadAccess } from "../data/access/index.ts";
 import { loadCalls } from "../data/runners/index.ts";
 import type { Db } from "../db/index.ts";
 
@@ -19,18 +20,44 @@ const accessOf = async (db: Db, login: string): Promise<{ login: string; role: s
 
 export const commands = {
   remote: {
-    summary: "remote cooloff clear <login>: lets the login's helpers claim calls again after a cool-off; remote token <login> [--label <text>]: a Task Runner credential on stdout, for piping into autocraft login --stdin; remote test-call <login> [<repo>#<n>] [--slot]: a one-line call on the login's own Task Runner",
+    summary: "remote cooloff clear <runner|login>: lets one Task Runner (credential id or label), or every Task Runner of a login, claim calls again after a cool-off; remote token <login> [--label <text>]: a Task Runner credential on stdout, for piping into autocraft login --stdin; remote test-call <login> [<repo>#<n>] [--slot]: a one-line call on the login's own Task Runner",
     async run(args: string[]): Promise<void> {
       if (args[0] === "token") return await makeToken(args.slice(1));
       if (args[0] === "test-call") return await testCall(args.slice(1));
       if (args[0] !== "cooloff" || args[1] !== "clear" || !args[2] || args.length > 3) {
-        console.error("usage: autocraft-server remote cooloff clear <login>");
+        console.error(COOLOFF_USAGE);
         process.exit(1);
       }
-      console.log(await clearCooloff(await openDb(), args[2], "cli") ? `cleared the cool-off of ${args[2]}` : `${args[2]} is not cooling off`);
+      await clearCool(args[2]);
     },
   },
 };
+
+const COOLOFF_USAGE = "usage: autocraft-server remote cooloff clear <runner|login>   (runner: its credential id or its label)";
+
+/**
+ * Clears the cool-off of the Task Runner `who` names: a live runner credential's id, else every runner of a login that has live runners,
+ * else the one live runner with that label (refused when several have it), else every runner of `who` as a login.
+ */
+async function clearCool(who: string): Promise<void> {
+  const db = await openDb();
+  const runners = (await listAllTokens(db)).filter((t) => t.kind === "runner");
+  const key = who.toLowerCase();
+  const byId = /^[0-9]+$/.test(who) ? runners.find((t) => t.id === Number(who)) : undefined;
+  const labelled = runners.filter((t) => t.label?.toLowerCase() === key);
+  const one = byId ?? (!runners.some((t) => t.login.toLowerCase() === key) && labelled.length === 1 ? labelled[0] : undefined);
+  if (!one && !runners.some((t) => t.login.toLowerCase() === key) && labelled.length > 1) {
+    console.error(`refused: ${labelled.length} Task Runners are labelled ${who}: ${labelled.map((t) => `${t.id} (${t.login})`).join(", ")}; name one by its id`);
+    process.exit(1);
+  }
+  if (one) {
+    const name = `${one.login}'s Task Runner ${one.id}${one.label ? ` (${one.label})` : ""}`;
+    console.log((await clearCooloff(db, { tokenId: one.id }, "cli")).length ? `cleared the cool-off of ${name}` : `${name} is not cooling off`);
+    return;
+  }
+  const cleared = await clearCooloff(db, { login: who }, "cli");
+  console.log(cleared.length ? `cleared the cool-off of ${who}'s Task Runners ${cleared.join(", ")}` : `no Task Runner of ${who} is cooling off`);
+}
 
 const TOKEN_USAGE = "usage: autocraft-server remote token <login> [--label <text>] | autocraft login --stdin <dashboard url>   (stdout must not be a terminal)";
 

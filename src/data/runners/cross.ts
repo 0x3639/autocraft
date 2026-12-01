@@ -160,7 +160,7 @@ export function leasedCountExpr(db: Db, eb: Eb, loginExpr: Ex): Expression<numbe
 
 /**
  * On a `remote_calls` row that has a pick: the pick no longer counts at `now`, as its time is up or its picker cannot take it now: no fresh Task Runner
- * credential, cooling off, or already at its Max calls at once.
+ * credential that is not cooling off, or already at its Max calls at once.
  */
 export function pickLapsedExpr(db: Db, eb: Eb, now: number): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
@@ -169,8 +169,8 @@ export function pickLapsedExpr(db: Db, eb: Eb, now: number): Expression<SqlBool>
   const max = w.cast(w.case().when("ps.key", "=", MAX_CALLS_KEY).then(w.ref("ps.value")).end(), "bigint");
   const picker = w.and([
     w.exists(schemaEb(w).selectFrom("main.remote_helpers as ph").innerJoin("main.mcp_tokens as pt", "pt.id", "ph.token_id").select(one)
-      .where("ph.login", "=", login).where("pt.kind", "=", "runner").where("pt.expires_at", ">", new Date(now).toISOString()).where("ph.reported_at", ">=", now - STATUS_FRESH_MS)),
-    w.not(w.exists(schemaEb(w).selectFrom("main.remote_cooloffs as pc").select(one).where("pc.login", "=", login).where("pc.until", ">", now))),
+      .where("ph.login", "=", login).where("pt.kind", "=", "runner").where("pt.expires_at", ">", new Date(now).toISOString()).where("ph.reported_at", ">=", now - STATUS_FRESH_MS)
+      .where((e: any) => e.not(e.exists(schemaEb(e).selectFrom("main.remote_runner_cooloffs as pc").select(one).where("pc.token_id", "=", e.ref("ph.token_id")).where("pc.until", ">", now))))),
     w.not(w.exists(schemaEb(w).selectFrom("main.user_settings as ps").select(one).where("ps.login", "=", login).where("ps.key", "=", MAX_CALLS_KEY)
       .where(w.between(max, 1, MAX_CALLS_MAX)).where(w(leasedCountExpr(db, w, login), ">=", max)))),
   ]);

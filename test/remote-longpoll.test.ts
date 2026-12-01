@@ -124,7 +124,7 @@ describe("long-polling claims", async () => {
 
     const cooled = claim("dave");
     await sleep(200);
-    await other.prepare("INSERT INTO remote_cooloffs (login, until, reason) VALUES ('dave', ?, 'testing cool-off')").run(Date.now() + 60_000);
+    await other.prepare("INSERT INTO remote_runner_cooloffs (token_id, login, until, reason) VALUES (?, 'dave', ?, 'testing cool-off')").run(tokens.dave!.id, Date.now() + 60_000);
     const b = await cooled;
     assert.equal(b.reply.reason, "testing cool-off");
     assert.ok(b.ms < 2500, `answered after ${b.ms} ms of a 5 s hold`);

@@ -46,7 +46,7 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
     q.all(runnerCredentials(db, now).orderBy("t.id")),
     q.all(q.k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
       .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso))),
-    q.all(q.k.selectFrom("main.remote_cooloffs").select(["login", "until", "reason"]).where("until", ">", now)),
+    q.all(q.k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now)),
     q.all(q.k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveLane(eb, "c.lane", "c.prompt_id")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
@@ -88,15 +88,15 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
   });
   return {
     at: now, runners, settings: settingsByLogin(settingRows, logins),
-    cooled: new Map(cooled.map((c) => [c.login.toLowerCase(), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
+    cooled: new Map(cooled.map((c) => [Number(c.token_id), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
     denied: new Set(denials.keys()), leasedByLogin, started: startedOf(started),
   };
 }
 
-/** Runner credentials that may take calls now: live, fresh, ready, and their login not cooling off. On `t` joined to its status `h`. */
+/** Runner credentials that may take calls now: live, fresh, ready, and not cooling off. On `t` joined to its status `h`. */
 const takerExpr = (eb: kx.Eb, now: number) => eb.and([
   eb("t.kind", "=", "runner"), eb("t.expires_at", ">", new Date(now).toISOString()), eb("h.readiness", "=", "ready"), eb("h.reported_at", ">=", now - STATUS_FRESH_MS),
-  eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.remote_cooloffs as co").select(eb.lit(1).as("one")).where("co.login", "=", eb.ref("t.login")).where("co.until", ">", now))),
+  eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.remote_runner_cooloffs as co").select(eb.lit(1).as("one")).where("co.token_id", "=", eb.ref("t.id")).where("co.until", ">", now))),
 ]);
 
 const lastSignature = new WeakMap<Db, string>();

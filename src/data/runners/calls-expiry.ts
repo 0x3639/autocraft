@@ -97,7 +97,7 @@ export async function pruneRemote(db: Db, now: number): Promise<void> {
     await q.run(q.k.deleteFrom("main.remote_lease_tombstones").where("at", "<", old));
     await q.run(q.k.deleteFrom("main.remote_passages").where("at", "<", old));
     await q.run(q.k.deleteFrom("main.remote_lease_drops").where("at", "<", now - DROP_WINDOW_MS));
-    await q.run(q.k.deleteFrom("main.remote_cooloffs").where((eb) => eb.and([eb(eb.fn.coalesce("until", eb.lit(0)), "<=", now),
+    await q.run(q.k.deleteFrom("main.remote_runner_cooloffs").where((eb) => eb.and([eb(eb.fn.coalesce("until", eb.lit(0)), "<=", now),
       eb.or([eb("failures", "=", 0), eb("failures_since", "<", now - FAILURE_WINDOW_MS)])])));
     await deleteOrphanHelpers(db);
   });

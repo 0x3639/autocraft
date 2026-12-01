@@ -1,5 +1,5 @@
 // Takers in the user-local model queue: whether some Task Runner may take calls on a repo now, and what happens when none
-// can. A taker is a fresh, ready Task Runner (helpers.ts) of a user who is not cooled off (cooloff.ts) and who may take the
+// can. A taker is a fresh, ready Task Runner (helpers.ts) that is not cooled off (cooloff.ts) of a user who may take the
 // call (runnerTakes: role rules, write permission by the room's rule roomCanWrite, My repos narrowed by the runner's own
 // list), busy or not. A Manual only user's runner (manual-only.ts) is no taker for automatic work, which it never claims: only
 // for the calls it claims (work its user started or approved, calls bound to its user, follow-ups and picks). For work
@@ -107,7 +107,7 @@ export function waitingOnIn(v: RemoteView, c: TakerCall): RunnerWait[] {
 export function runnerHoldOf(v: RemoteView, login: string): RunnerWait {
   const key = login.toLowerCase(), nowMs = v.now;
   const fresh = v.snapshot.runners.filter((r) => r.login.toLowerCase() === key && r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS);
-  const hold: RunnerHold = !fresh.length ? "offline" : fresh.some((r) => r.readiness === "quota-held") ? "usage-limit" : v.snapshot.cooled.has(key) || fresh.some((r) => r.readiness === "cooled-off") ? "cooling-off" : "not-ready";
+  const hold: RunnerHold = !fresh.length ? "offline" : fresh.some((r) => r.readiness === "quota-held") ? "usage-limit" : fresh.some((r) => v.snapshot.cooled.has(r.tokenId) || r.readiness === "cooled-off") ? "cooling-off" : "not-ready";
   const ends = hold === "usage-limit" ? fresh.flatMap((r) => (r.readiness === "quota-held" && r.until !== null && Date.parse(r.until) > nowMs ? [Date.parse(r.until)] : [])) : [];
   return { login: key, hold, until: ends.length ? Math.min(...ends) : null };
 }

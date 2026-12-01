@@ -28,7 +28,7 @@ export async function submitLease(db: Db, lease: LiveLease, s: ParsedSubmit, now
     const up = await q.run(q.k.updateTable("main.remote_calls").set({ state: "done", reply: s.reply, usage: JSON.stringify(s.usage), turns: s.turns, session_id: s.sessionId, duration_ms: s.durationMs, ended_at: now, progress: null })
       .where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash));
     if (Number(up.changes) !== 1) return { accepted: false };
-    await noteSuccess(db, [lease.login]);
+    if (lease.tokenId !== null) await noteSuccess(db, [lease.tokenId]);
     // The claim named the model the helper meant to run (often an alias); the reply names the one that ran.
     if (lease.runId !== null) {
       await setReportedModel(db, [{ id: lease.runId, model: s.model.slice(0, 100) }]);
@@ -55,7 +55,7 @@ export async function failLease(db: Db, lease: LiveLease, f: { error: string; sk
     if (state === null) return false;
     // The bundle hash stays: a resumed job adopts the call as it was asked.
     if (more && state === "queued") await q.run(q.k.updateTable("main.remote_calls").set({ bundle: JSON.stringify(more) }).where("id", "=", lease.id).where("state", "=", "queued"));
-    await noteFailure(db, lease.login, now);
+    if (lease.tokenId !== null) await noteFailure(db, { tokenId: lease.tokenId, login: lease.login }, now);
     // The last attempt's tokens stay with the failed call.
     if (state === "failed") await q.run(q.k.updateTable("main.remote_calls").set({ usage: f.usage ? JSON.stringify(f.usage) : null, duration_ms: f.duration }).where("id", "=", lease.id).where("state", "=", "failed"));
     return true;

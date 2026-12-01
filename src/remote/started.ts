@@ -28,12 +28,12 @@ export const OWNER_GONE_MS = scaled(10 * 60_000);
 /**
  * Whether a runner credential still holds its user's started work for the taker rule: it reported within OWNER_GONE_MS (or, never
  * reported, was made within it: its runner is being set up), or its last report was a usage limit or cool-off with an end still ahead
- * (within a day), or its user cools off until a known time (within a day).
+ * (within a day), or it cools off until a known time (within a day).
  */
 const holdsWork = (s: RunnerSnapshot, r: RunnerRow, now: number): boolean =>
   (r.reportedAt ?? Date.parse(r.createdAt)) >= now - OWNER_GONE_MS
   || ((r.readiness === "quota-held" || r.readiness === "cooled-off") && r.until !== null && endsAhead(Date.parse(r.until), now))
-  || endsAhead(Date.parse(s.cooled.get(r.login.toLowerCase())?.until ?? ""), now);
+  || endsAhead(Date.parse(s.cooled.get(r.tokenId)?.until ?? ""), now);
 
 /** A reported end of a hold counts while it is ahead and within HOLD_END_CAP_MS: a later one is read as unknown. */
 const HOLD_END_CAP_MS = 24 * 3600_000;

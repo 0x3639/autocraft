@@ -33,9 +33,9 @@ export const canWriteOf = (s: RunnerSnapshot) => (login: string, repo: string): 
 export const tiersOf = (models: RunnerRow["models"], accepted: Record<Tier, string[]>): Set<Tier> =>
   new Set(Object.entries(models).flatMap(([t, m]) => (isTier(t) && typeof m === "string" && familyOf(m, accepted[t]) !== null ? [t] : [])));
 
-/** A runner whose last status is fresh and ready, of a login not cooling off. */
+/** A runner whose last status is fresh and ready, not cooling off. */
 export const freshReady = (s: RunnerSnapshot, r: RunnerRow, now: number): boolean =>
-  r.readiness === "ready" && r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS && !s.cooled.has(r.login.toLowerCase());
+  r.readiness === "ready" && r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS && !s.cooled.has(r.tokenId);
 
 /** The roles whose Task Runners take calls (rules.ts roleFits): maintainers and operators. */
 export const takesCalls = (r: RunnerRow): boolean => r.role === "maintainer" || r.role === "operator";
