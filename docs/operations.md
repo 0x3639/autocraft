@@ -1212,7 +1212,9 @@ What runs:
 
 The check is written through the write wrapper with the app's installation token: in progress while the run waits or runs, with the running step and the log's tail, updated when the step changes and otherwise at most every 90 s while the log grows (at most 10 live updates per repo owner in one pass); then success, failure or cancelled, with a summary of each step, the failed step's log tail and annotations for `tsc` errors, failed node tests and rustc errors. Only the check's creation and its completion leave audit rows (actions `ci-check`, `ci-check-end`; the completion is outside the bulk share of the write budget and is written before any live update); a live update of the output counts toward the write pacing like any other write (table `write_pace`, kept for the pacing window) and leaves an audit row only when it fails. A write that fails is sent again by a later pass; a repo whose write failed waits 2 minutes first. The app needs the Checks: write permission.
 
-Logs: the check's Details link for a public repo is `<dashboard>/ci/<run id>/log`, the run's whole log as plain text, readable without sign-in (60 requests a minute per address). For a private repo that page answers 404 and the link goes to the PR's item page, which needs sign-in. The log is the build task's log, also on the task's page.
+Only a tracked public repo can switch it on: a build pod fetches the source as an anonymous tarball, which a private repo does not serve.
+
+Logs: the check's Details link is `<dashboard>/ci/<run id>/log`, the run's whole log as plain text, readable without sign-in (60 requests a minute per address); the item page's GitHub tab links to it too. A repo that is not public answers 404 there. The log is the build task's log, also on the task's page.
 
 AutoCraft's readers of CI (the merge rule, the merge queue, items' CI state, main CI and "no new failures") count `AutoCraft CI` as a check like any other and leave out AutoCraft's merge check. A failed `AutoCraft CI` check has no workflow run: a CI fix reads the failed step's tail from the check's own output. A repo whose CI AutoCraft runs never counts as a repo with no CI.
 

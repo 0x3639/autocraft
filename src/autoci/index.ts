@@ -46,15 +46,24 @@ const clip = (s: string, n = 300): string => { const one = s.replace(/\s+/g, " "
 
 // ---- the setting -----------------------------------------------------------------------------------------------------------
 
-/** The repos whose CI AutoCraft runs. */
+/** The tracked repos whose CI AutoCraft runs. */
 export async function ciRepos(db: Db): Promise<Set<string>> {
   const d = REPO_SETTINGS.ci;
-  return new Set((await listSettings(db, { scope: "repo" })).filter((r) => r.def === d && r.repo !== null && d.read(r.value ?? undefined) === "autocraft").map((r) => r.repo!));
+  const on = (await listSettings(db, { scope: "repo" })).filter((r) => r.def === d && r.repo !== null && d.read(r.value ?? undefined) === "autocraft").map((r) => r.repo!);
+  if (!on.length) return new Set();
+  const tracked = await loadTrackedRepos(db, on);
+  return new Set(on.filter((r) => tracked.has(r)));
 }
 
-/** Sets who runs the repo's CI: "autocraft", or "off" for the repo's own. Audited as `ci-setting`; false when nothing changed. */
+/**
+ * Sets who runs the repo's CI: "autocraft", or "off" for the repo's own. Audited as `ci-setting`; false when nothing changed.
+ * Only a public repo can switch it on: a build pod fetches the source as an anonymous tarball.
+ */
 export async function setCi(db: Db, by: string, repo: string, value: "autocraft" | "off"): Promise<boolean> {
   if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not tracked`);
+  if (value === "autocraft" && (await loadRepos(db, { names: [repo] })).get(repo)?.visibility !== "public") {
+    throw new Error(`${repo} is not public: a build pod fetches the source as an anonymous tarball, so ${CI_CHECK_NAME} runs only for public repos`);
+  }
   const on = (await ciRepos(db)).has(repo);
   if (on === (value === "autocraft")) return false;
   await saveSettings(db, [{ key: REPO_SETTINGS.ci.name, repo, value: value === "autocraft" ? "autocraft" : null }], by, { action: "ci-setting", target: repo, details: { ci: value } });
