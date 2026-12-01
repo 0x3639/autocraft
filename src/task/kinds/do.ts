@@ -83,7 +83,7 @@ function end(task: Task, r: SessionReport): RunEnd {
     case "nothing-to-do":
       return { end: "outcome", outcome: "nothing-to-do", result: base };
     case "needs-decision": {
-      const question = questionOf(r, task.item.repo, { doOptions: true });
+      const question = questionOf(r, task.item.repo, { doOptions: readOnly(task) ? "read-only" : "push" });
       if (!question) return unreadQuestionEnd(r, base);
       return { end: "outcome", outcome: "needs-decision", result: { ...base, question } };
     }

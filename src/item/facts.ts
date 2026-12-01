@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { stuckHeads } from "../merge/mergeable.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -363,6 +363,44 @@ export function ownPushUndone(edges: readonly OwnEdge[], accepted: string | null
  */
 export function acceptedBy(edges: readonly OwnEdge[], accepted: string | null, head: string, readAt?: string | null): boolean {
   return reachedByOwn(edges, accepted, head) || aheadOfMirror(edges, accepted, head, readAt);
+}
+
+/** How much of a failed update's summary the reply on the work dropped after it quotes. */
+const UPDATE_WHY_CHARS = 300;
+
+/**
+ * PrFacts.afterUpdate: for each update the row's requests wait on (TaskTrigger.afterUpdate), whether `head` holds the merge of the
+ * default branch it made. The update's task carries the same key (TaskTrigger.update), and its result the default-branch head the
+ * branch holds after it (`mergedDefault`), at its pushed head or, when the branch held it already, its start head. `readAt`: the
+ * start of the mirror's last read of the item (aheadOfMirror). Undefined when no request waits on an update.
+ */
+export function afterUpdateOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null): Record<string, AfterUpdate> | undefined {
+  const keys = new Set(row.requests.flatMap((s) => (s.trigger.afterUpdate ? [s.trigger.afterUpdate] : [])));
+  if (!keys.size) return undefined;
+  const out: Record<string, AfterUpdate> = {};
+  for (const key of keys) out[key] = updateHeld(key, row, tasks, edges, head, readAt);
+  return out;
+}
+
+function updateHeld(key: string, row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null): AfterUpdate {
+  if (row.requests.some((s) => s.trigger.update === key)) return { state: "running" };
+  const u = tasks.find((t) => t.trigger.update === key);
+  if (!u) return { state: "dropped", why: "the update did not run" };
+  if (u.state === "queued" || u.state === "running") return { state: "running" };
+  const at = (sha: string) => sha.slice(0, 7);
+  if (u.state === "cancelled") {
+    return { state: "dropped", why: u.headAtStart !== null && u.headAtStart !== head ? `the head moved to ${at(head)} before the update merged anything` : "the update was cancelled" };
+  }
+  const r = u.result;
+  if (u.outcome === "failed") {
+    const said = (r?.summary ?? "").replace(/\s+/g, " ").trim();
+    return { state: "dropped", why: said ? `the update failed: ${said.length > UPDATE_WHY_CHARS ? `${said.slice(0, UPDATE_WHY_CHARS)}…` : said}` : "the update failed" };
+  }
+  const holder = u.outcome === "pushed" ? u.pushedHead : u.headAtStart;
+  if (!r?.mergedDefault || !holder) return { state: "dropped", why: r?.landing?.detail ?? "the default branch was not merged into the pull request's branch" };
+  if (reachedByOwn(edges, holder, head)) return { state: "holds" };
+  if (aheadOfMirror(edges, holder, head, readAt)) return { state: "unseen", head: holder };
+  return { state: "dropped", why: `a push that was not AutoCraft's moved the head to ${at(head)} after the update` };
 }
 
 /** Own pushes from both records: own_pushes rows (any source; written before every push, kept for rollback) and v2 tasks that pushed. */
@@ -1461,6 +1499,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
     };
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
+    const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt);
     const facts: PrFacts = {
       ...base, kind: "pr",
       github: {
@@ -1468,6 +1507,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
       },
+      ...(afterUpdate ? { afterUpdate } : {}),
       landing: landingOf(landings.get(key), {
         fork: isFork({ repo: k.repo, head_repo: it.head_repo }), editsOff: !(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), app: identity === "app", triesSince: row.triesSince,
       }),

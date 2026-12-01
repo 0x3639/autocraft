@@ -11,7 +11,8 @@ import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
-import { ownEdges, reviewFacts } from "../src/item/facts.ts";
+import { afterUpdateOf, ownEdges, reviewFacts } from "../src/item/facts.ts";
+import { next } from "../src/item/next.ts";
 import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadRun, moveTask, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
@@ -44,6 +45,8 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     nextCalls: [] as string[],
     commandCalls: 0,
     decide,
+    /** The PR head the mirror shows. */
+    head: "h1",
   };
   let ids = 0;
   const liveOf = (item: ItemKey) => [...s.tasks.values()].filter((t) => itemId(t.item) === itemId(item) && (t.state === "queued" || t.state === "running"));
@@ -86,14 +89,16 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
       if (!row) return null;
       const live = liveOf(item);
       const pushing = live.find((t) => t.pushes);
+      const all = [...s.tasks.values()].filter((t) => itemId(t.item) === itemId(item));
+      const afterUpdate = afterUpdateOf(row, all, ownEdges([], all), s.head, null);
       return {
-        kind: "pr", item, row: structuredClone(row), now, question: null,
+        kind: "pr", item, row: structuredClone(row), now, question: null, ...(afterUpdate ? { afterUpdate } : {}),
         live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: live.filter((t) => !t.pushes).map((t) => ({ task: t, claimed: t.state === "running" })) },
         tries: {}, runner: {}, ownRunners: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
-        github: { state: "open", draft: false, head: "h1", base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        github: { state: "open", draft: false, head: s.head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
-        review: reviewFacts(row, "h1", live, ownEdges([], live)),
+        review: reviewFacts(row, s.head, live, ownEdges([], live)),
         merge: { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
       } as unknown as Facts;
     },
@@ -477,30 +482,64 @@ test("a do decision asked in plain text is a question, and structured options ar
   assert.deepEqual(first.result?.question?.recommendation, [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }]);
 });
 
-test("update queues the merge of the default branch before the work after it, and drops that work when the branch cannot take the merge", async () => {
+test("work asked after an update starts only on a head that holds its merge, and is dropped with a reply when it will not", async () => {
   const db = await testDb();
   try {
     const by = { login: "mira", at: at(1), via: "github" as const };
-    const applied = applyCommands(rowOf(1), [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
-    assert.deepEqual(applied.tasks.map((t) => t.kind), ["conflict"], "the merge starts at once");
-    assert.deepEqual(applied.row.requests.map((t) => [t.kind, t.trigger.afterUpdate]), [["do", true]], "the work waits for it");
+    const fresh = (n: number) => {
+      const applied = applyCommands(rowOf(n), [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+      assert.deepEqual(applied.tasks.map((t) => t.kind), ["conflict"], "the merge starts at once");
+      assert.deepEqual(applied.row.requests.map((t) => [t.kind, t.trigger.afterUpdate]), [["do", applied.tasks[0]!.trigger.update]], "the work waits for that update");
+      return applied;
+    };
+    const endWith = async (s: ReturnType<typeof world>["s"], deps: Partial<ReduceDeps>, n: number, taskId: number, runId: number, end: RunEnd) => {
+      s.runs.set(runId, { id: runId, taskId, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(2), endedAt: at(3), end, gate: [], turns: 0, cost: 0, transcript: null });
+      await reduceItem(db, { item: key(n), at: at(3), kind: "run-ended", taskId, runId }, deps);
+    };
+    const doTasks = (s: ReturnType<typeof world>["s"]) => [...s.tasks.values()].filter((t) => t.kind === "do");
 
-    // Like next() check 5, the world starts a waiting request once nothing pushing is live.
-    const { s, deps } = world([applied.row], (f) => {
-      const request = f.row.requests[0];
-      if (!request || f.live.pushing) return { type: "done", state: "idle", why: "nothing asked" };
-      return { type: "start-task", task: request, hold: runnerWait("mira"), why: "asked" };
-    });
-    const merge = (await deps.insertTask!(db, applied.tasks[0]!, at(1)));
-    s.tasks.get(merge.id)!.state = "running";
-    const landing = { why: "fork-workflows" as const, detail: "merging main brings in CI workflow changes (.github/workflows/ci.yml), which GitHub lets no app push to a fork" };
-    s.runs.set(50, { id: 50, taskId: merge.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(2), endedAt: at(3), end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "Nothing was pushed", landing } }, gate: [], turns: 0, cost: 0, transcript: null });
-    await reduceItem(db, { item: key(1), at: at(3), kind: "run-ended", taskId: merge.id, runId: 50 }, deps);
+    // A branch that cannot take the merge from AutoCraft: the work is dropped, and the reply says why.
+    {
+      const applied = fresh(1);
+      const { s, deps } = world([applied.row], next);
+      const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      s.tasks.get(merge.id)!.state = "running";
+      const landing = { why: "fork-workflows" as const, detail: "merging main brings in CI workflow changes (.github/workflows/ci.yml), which GitHub lets no app push to a fork" };
+      await endWith(s, deps, 1, merge.id, 50, { end: "outcome", outcome: "nothing-to-do", result: { summary: "Nothing was pushed", landing } });
+      assert.deepEqual(s.rows.get(itemId(key(1)))!.requests, [], "the work asked after the update is dropped");
+      assert.equal(doTasks(s).length, 0, "it never runs on the unmerged head");
+      const reply = s.effects.find((e) => e.kind === "comment");
+      assert.ok(reply && "body" in reply && /did not run/.test(reply.body) && /workflow/.test(reply.body), "the reply says what did not run and why");
+    }
 
-    assert.deepEqual(s.rows.get(itemId(key(1)))!.requests, [], "the work asked after the update is dropped");
-    assert.ok(![...s.tasks.values()].some((t) => t.kind === "do"), "it never runs on the unmerged head");
-    const reply = s.effects.find((e) => e.kind === "comment");
-    assert.ok(reply && "body" in reply && /did not run/.test(reply.body) && /workflow/.test(reply.body), "the reply says what did not run and why");
+    // A merge that fails for good drops its own work with a reply; another message's work queued behind it stays.
+    {
+      const applied = fresh(2);
+      const other = { ...applied.row.requests[0]!, instruction: "rename the flag", trigger: { replyTo: { via: "github" as const } }, requestedBy: { login: "ola", at: at(2), via: "github" as const } };
+      const { s, deps } = world([{ ...applied.row, requests: [...applied.row.requests, other] }], next);
+      deps.retryRule = () => ({ type: "failed-twice", tries: 2, why: "it failed twice" });
+      const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      s.tasks.get(merge.id)!.state = "running";
+      await endWith(s, deps, 2, merge.id, 60, { end: "outcome", outcome: "failed", why: "the gate refused the merge at lint", result: { summary: "the gate refused the merge at lint" } });
+      assert.equal(doTasks(s).length, 0, "nothing runs on the unmerged head");
+      assert.deepEqual(s.rows.get(itemId(key(2)))!.requests.map((r) => r.instruction), ["rename the flag"], "only the update's own work is dropped");
+      const reply = s.effects.find((e) => e.kind === "comment" && e.key?.startsWith("after-update-dropped"));
+      assert.ok(reply && "body" in reply && /dropped/.test(reply.body) && /lint/.test(reply.body), "the reply says it was dropped and why");
+    }
+
+    // A pushed merge: the work waits while the mirror shows the old head, and starts on the head that holds the merge.
+    {
+      const applied = fresh(3);
+      const { s, deps } = world([applied.row], next);
+      const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      s.tasks.get(merge.id)!.state = "running";
+      await endWith(s, deps, 3, merge.id, 70, { end: "outcome", outcome: "pushed", pushedHead: "h2", result: { summary: "Merge main", mergedDefault: "m1" } });
+      assert.equal(doTasks(s).length, 0, "nothing starts on the head the mirror still shows");
+      assert.equal(s.rows.get(itemId(key(3)))!.requests.length, 1, "the work still waits");
+      s.head = "h2";
+      await reduceItem(db, { item: key(3), at: at(4), kind: "head-moved", head: "h2", own: true, pusher: null }, deps);
+      assert.deepEqual(doTasks(s).map((t) => t.headAtStart), ["h2"], "the work starts on the merged head");
+    }
   } finally {
     await db.close();
   }

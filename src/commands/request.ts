@@ -507,6 +507,9 @@ export async function readMessage(db: Db, m: { item: ItemKey; key: string }, o: 
   return `${m.key}: read on ${targets.length} item${targets.length === 1 ? "" : "s"}`;
 }
 
+/** A PR's base and its repo's default branch, for `applicable`; null for an issue. */
+const branchesOf = (f: Facts): { base: string; defaultBranch: string } | null => (f.kind === "pr" ? { base: f.github.base, defaultBranch: f.github.defaultBranch } : null);
+
 /**
  * The open question a proposal becomes on its one item, as its text: the reply with a yes in it, then the confirmation a yes
  * gives (what runs and where it comes back). Null when the item has an open question the item core asked, which a yes answers,
@@ -517,7 +520,7 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const open = f.question?.state === "open" ? f.question : null;
   if (open && !proposalOf(open)) return null;
   const linked = (f.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
-  if (!applicable(f.row, p.commands, linked).ok) return null;
+  if (!applicable(f.row, p.commands, linked, branchesOf(f)).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
   const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
@@ -588,7 +591,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
       if (!route?.ready && route?.why !== "busy") { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(form, route?.why) }); continue; }
     }
     const linked = (facts.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
-    const ok = applicable(row, runs, linked);
+    const ok = applicable(row, runs, linked, branchesOf(facts));
     if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const question = facts.question?.state === "open" ? facts.question : null;
     const head = facts.kind === "pr" ? facts.github.head : null;

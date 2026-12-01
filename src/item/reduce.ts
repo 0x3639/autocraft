@@ -13,7 +13,7 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
 import { resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
-import { causeHolds, failedTwiceAsk, next } from "./next.ts";
+import { afterUpdateDropped, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -615,13 +615,31 @@ function cannotText(c: CannotBlock): string {
  * merged head, so it is dropped rather than run on the old one, and the reply says why.
  */
 function updateRefused(it: Intent, task: Task, result: TaskResult, landing: NonNullable<TaskResult["landing"]>): void {
-  const after = it.row.requests.filter((s) => s.trigger.afterUpdate);
-  it.row.requests = it.row.requests.filter((s) => !s.trigger.afterUpdate);
+  const tied = (s: TaskSpec): boolean => task.trigger.update !== undefined && s.trigger.afterUpdate === task.trigger.update;
+  const after = it.row.requests.filter(tied);
+  it.row.requests = it.row.requests.filter((s) => !tied(s));
   const why = landing.why === "fork-workflows" ? t("the branch is on the author's fork, and {detail}", { detail: landing.detail }) : landing.detail;
   const body = after.length
     ? t("The default branch was not merged into the pull request: {why}. The work asked for after the update did not run, as it needs the merged head. The author can merge the default branch into their branch; send the work again after that.", { why })
     : t("The default branch was not merged into the pull request: {why}. The author can merge the default branch into their branch.", { why });
   postReply(it, task, result, body);
+}
+
+/**
+ * The replies for work a person asked for after their `update` that next() left out, as the head will not hold the update's merge
+ * (afterUpdateDropped): one per update, on the item and on the surface that asked.
+ */
+function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; why: string }[]): Effect[] {
+  const out: Effect[] = [];
+  for (const key of new Set(gone.map((g) => g.request.trigger.afterUpdate ?? ""))) {
+    const first = gone.find((g) => (g.request.trigger.afterUpdate ?? "") === key)!;
+    const body = t("The work asked for after the update did not run and was dropped, as it needs the default branch merged into the pull request: {why}. Send it again once the branch holds the default branch.", { why: first.why });
+    const k = `after-update-dropped:${itemId(item)}:${key}`;
+    out.push({ item, as: null, key: k, kind: "comment", body });
+    const to = first.request.trigger.replyTo;
+    if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) out.push({ item, as: null, key: `${k}:reply`, kind: "reply", via: to.via, ref: to.ref ?? null, body });
+  }
+  return out;
 }
 
 /** A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that asked. */
@@ -984,6 +1002,12 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     // 4. The result's writes.
     let row2: ItemRow = { ...row1, version };
     const effects: Effect[] = [...it.effects];
+    // Work asked for after an update whose merge the head will not hold: next() left it out, and it is dropped with a reply.
+    const gone = afterUpdateDropped(facts);
+    if (gone.length) {
+      row2 = { ...row2, requests: row2.requests.filter((r) => !gone.some((g) => sameSpec(g.request, r))) };
+      effects.push(...afterUpdateReplies(item, gone));
+    }
     if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
       const filed = await postMergeEffects(db, item, task.id, end.result);
       effects.push(...filed);

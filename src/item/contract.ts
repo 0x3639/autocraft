@@ -803,10 +803,21 @@ export type PrFacts = FactsBase & {
   sensitive?: string[] | "unread" | { diff: string; failures: number; retryAt: string };
   /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
   landing: Landing;
+  /** The person's work queued after their `update` (TaskTrigger.afterUpdate), by the update's key; absent: none waits. */
+  afterUpdate?: Record<string, AfterUpdate>;
   ci: CiFacts;
   review: ReviewFacts;
   merge: MergeFacts;
 };
+
+/**
+ * Whether the PR's head holds the merge of the default branch a person's `update` made, for the work they asked for after it.
+ * `holds`: the head is the commit that holds it (the pushed merge, or the start head that held the default branch already) or is
+ * reached from it by AutoCraft's own pushes. `unseen`: the update pushed `head`, which the mirror does not show yet. `running`: the
+ * update is live or still asked for. `dropped`: the head will not hold it (the update failed, was cancelled, merged nothing into
+ * the branch, or someone else's push moved the head after it); `why` says which, for the reply.
+ */
+export type AfterUpdate = { state: "holds" } | { state: "unseen"; head: string } | { state: "running" } | { state: "dropped"; why: string };
 
 /**
  * Where AutoCraft's merge of the default branch into a PR lands. `branch`: on the PR's branch, through `update` or `conflict`.
