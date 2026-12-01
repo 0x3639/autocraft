@@ -121,6 +121,7 @@ export function stateSaid(row: ItemRow, o: { question: Question | null; task: Ta
       case "asking":
         return o.question ? questionSaid(o.question) : said(t("Needs an answer; ends when a maintainer answers."), t("Needs an answer"));
       case "parked":
+        if (row.parked?.kind === "hold" && row.updateFirst?.why) return said(t("On hold: the work asked for after the update needs its merge, and {why}; ends with the next command.", { why: row.updateFirst.why }), t("On hold"));
         return row.parked?.kind === "backlog"
           ? said(t("In the backlog (put there by {login}); ends when a maintainer starts it.", { login: row.parked.by }), t("In the backlog"))
           : said(t("On hold (held by {login}); ends when a maintainer says resume.", { login: row.parked?.by ?? "a maintainer" }), t("On hold"));

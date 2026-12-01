@@ -62,6 +62,12 @@ export type AfterReview = "fix-up" | "implement" | "plan";
 
 export type ParkedKind = "hold" | "backlog";
 export type Parked = { kind: ParkedKind; by: string; at: string };
+/**
+ * Goal work (a review, fix, fix-up, merge or implementation) a person set after their `update` in the same message. `key`: the update
+ * (TaskTrigger.update), `by`: who sent it. It waits while the update runs; once the head holds its merge the tie ends. When the head
+ * will not hold it, the item goes on hold (`parked` by `by`) with `why` and `at`, until a person's next command (src/commands/apply.ts).
+ */
+export type UpdateFirst = { key: string; by: string; why?: string; at?: string };
 
 // ---- parts (2.1) ----------------------------------------------------------------------------------------------------------
 
@@ -419,7 +425,9 @@ export type ResolutionConflict = { main: string; commit: string | null };
  */
 export type Carry = { head: string; at: string; why: string };
 /** What the carrying pull request takes over from the carried one, as it was when the carry was sent. */
-export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "parts" | "requests">;
+export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "parts" | "requests" | "updateFirst">;
+/** The PR a carrying PR carries, and its author, whom AutoCraft addresses on the carrying PR in place of itself (facts.ts prAuthor). */
+export type CarriedFrom = { item: ItemKey; author: string };
 
 export type ItemRow = {
   item: ItemKey;
@@ -459,6 +467,8 @@ export type ItemRow = {
   wait: Wait | null;
   /** Set exactly in state parked (I5). */
   parked: Parked | null;
+  /** Goal work a person set in the same message after an `update`: it waits for that update's merge (UpdateFirst). */
+  updateFirst?: UpdateFirst | null;
   /** An issue's implementation PR. */
   prNumber: number | null;
   /** A red-main PR's targets, set by the reducer from `PrFacts.redMain`; null for any other item. `queueOf` reads it. */
@@ -467,6 +477,8 @@ export type ItemRow = {
   ignored: Ignored[];
   /** Set while AutoCraft carries the PR to a pull request of its own (Carry); a push by someone else clears it. */
   carry: Carry | null;
+  /** On a PR AutoCraft opened to carry another (ItemEvent `carried`): that PR and its author. */
+  carriedFrom?: CarriedFrom | null;
   version: number;
   updatedAt: string;
 };
@@ -952,8 +964,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "links-changed"; from: ItemKey }
   /** The app's permissions on the owner's repositories changed, and the item's failed-twice question came from a push GitHub refused for them: the tries reset. */
   | { kind: "permissions-granted"; owner: string }
-  /** AutoCraft opened this PR to carry `from` by `author` (ItemRow.carry): it takes over `from`'s work (`moved`). */
-  | { kind: "carried"; from: ItemKey; author: string; moved: Carried }
+  /** AutoCraft opened this PR to carry `from` by `author` (ItemRow.carry; null: GitHub names none): it takes over `from`'s work (`moved`). */
+  | { kind: "carried"; from: ItemKey; author: string | null; moved: Carried }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   | { kind: "run-ended"; taskId: number; runId: number }
   | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string }

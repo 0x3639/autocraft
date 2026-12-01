@@ -365,17 +365,24 @@ export function acceptedBy(edges: readonly OwnEdge[], accepted: string | null, h
   return reachedByOwn(edges, accepted, head) || aheadOfMirror(edges, accepted, head, readAt);
 }
 
+/**
+ * The author AutoCraft addresses on a PR: the carried PR's author on a PR that carries one (ItemRow.carriedFrom), whose GitHub
+ * author is AutoCraft itself; else GitHub's.
+ */
+export const prAuthor = (row: Pick<ItemRow, "carriedFrom">, github: string | null | undefined): string | null => row.carriedFrom?.author || github || null;
+
 /** How much of a failed update's summary the reply on the work dropped after it quotes. */
 const UPDATE_WHY_CHARS = 300;
 
 /**
- * PrFacts.afterUpdate: for each update the row's requests wait on (TaskTrigger.afterUpdate), whether `head` holds the merge of the
- * default branch it made. The update's task carries the same key (TaskTrigger.update), and its result the default-branch head the
+ * PrFacts.afterUpdate: for each update the row's requests or goal work wait on (TaskTrigger.afterUpdate, ItemRow.updateFirst),
+ * whether `head` holds the merge of the default branch it made. The update's task carries the same key (TaskTrigger.update), and its result the default-branch head the
  * branch holds after it (`mergedDefault`), at its pushed head or, when the branch held it already, its start head. `readAt`: the
- * start of the mirror's last read of the item (aheadOfMirror). Undefined when no request waits on an update.
+ * start of the mirror's last read of the item (aheadOfMirror). Undefined when nothing waits on an update.
  */
 export function afterUpdateOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null): Record<string, AfterUpdate> | undefined {
   const keys = new Set(row.requests.flatMap((s) => (s.trigger.afterUpdate ? [s.trigger.afterUpdate] : [])));
+  if (row.updateFirst && row.updateFirst.why === undefined) keys.add(row.updateFirst.key);
   if (!keys.size) return undefined;
   const out: Record<string, AfterUpdate> = {};
   for (const key of keys) out[key] = updateHeld(key, row, tasks, edges, head, readAt);
@@ -1203,7 +1210,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 3: comments by each item's author (one read per author), the batches and the car below, a red-main PR's targets, tries.
   const authorOf = new Map<string, string>();
-  for (const k of prKeys) { const a = prs.get(keyOf(k))?.item.author; if (a) authorOf.set(keyOf(k), a); }
+  for (const k of prKeys) { const a = prAuthor(rowOf(k), prs.get(keyOf(k))?.item.author); if (a) authorOf.set(keyOf(k), a); }
   for (const k of issueKeys) { const a = issues.get(keyOf(k))?.author; if (a) authorOf.set(keyOf(k), a); }
   const byAuthor = new Map<string, ItemKey[]>();
   for (const k of present) { const a = authorOf.get(keyOf(k)); if (a) (byAuthor.get(a) ?? byAuthor.set(a, []).get(a)!).push(k); }
@@ -1407,7 +1414,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
     const pr = prs.get(key);
     if (!pr?.item.head_oid) continue;
-    const it = pr.item, head = pr.item.head_oid, author = it.author ?? "";
+    const it = pr.item, head = pr.item.head_oid, author = prAuthor(row, it.author) ?? "";
     const edges = ownEdges(made.get(key) ?? [], tasks);
     const stored = checks.get(key);
     const atHead = stored?.head_oid === head ? stored : undefined;

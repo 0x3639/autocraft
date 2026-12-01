@@ -67,7 +67,7 @@ export const closeText = (to: CarryOpened, why: string): string =>
 /** The carried PR's work, as the carrying PR takes it over. */
 export const movedOf = (row: ItemRow): Carried => ({
   goal: row.goal, fullReview: row.fullReview, afterReview: row.afterReview, started: row.started, approved: row.approved, acceptedHead: row.acceptedHead,
-  seenHead: row.seenHead, weight: row.weight, parts: row.parts, requests: row.requests,
+  seenHead: row.seenHead, weight: row.weight, parts: row.parts, requests: row.requests, updateFirst: row.updateFirst ?? null,
 });
 
 /**
@@ -83,15 +83,17 @@ export async function writeCarry(db: Db, e: CarryEffect, _row: EffectRow, d: Car
   const pr = (await loadItems(db, [e.item], "full")).get(itemId(e.item));
   if (!pr || pr.kind !== "pr" || pr.state !== "OPEN") return { skipped: `${itemId(e.item)} is not open` };
   if (pr.head_oid !== e.head) return { skipped: `the head of ${itemId(e.item)} moved to ${short(pr.head_oid ?? "")}` };
+  // A carried PR carried again still credits the person who wrote the commits.
+  const author = row.carriedFrom?.author ?? pr.author ?? null;
   const base = pr.base_ref ?? (await loadRepos(db, { names: [e.item.repo] })).get(e.item.repo)?.default_branch ?? "main";
   const opened = await d.github.open(db, {
-    item: e.item, head: e.head, branch: e.branch, base, title: pr.title?.trim() || `Carries #${e.item.number}`, body: carryBody(e.item.number, pr.author, carry.why, pr.body),
+    item: e.item, head: e.head, branch: e.branch, base, title: pr.title?.trim() || `Carries #${e.item.number}`, body: carryBody(e.item.number, author, carry.why, pr.body),
   });
   const to: ItemKey = { repo: e.item.repo, number: opened.number };
   if (!(await d.github.mirror(db, to))) throw new InfraError("github", `${itemId(to)} is not in the mirror yet`);
   const key = carriedKey(e.item);
   if (!(await d.applied(db, to, key))) {
-    await d.send(db, { kind: "carried", item: to, at: d.now().toISOString(), key, from: e.item, author: pr.author ?? "the author", moved: movedOf(row) });
+    await d.send(db, { kind: "carried", item: to, at: d.now().toISOString(), key, from: e.item, author, moved: movedOf(row) });
     if (!(await d.applied(db, to, key))) throw new InfraError("github", `${itemId(to)} does not carry the work of ${itemId(e.item)} yet`);
   }
   await d.github.close(db, e.item, closeText(opened, carry.why));

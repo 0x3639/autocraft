@@ -159,7 +159,7 @@ function what(event: ItemEvent): string {
     case "proposal": return `${event.by.login}: ${event.text}`;
     case "auto-eligible": return "Started by the automatic merge rule";
     case "permissions-granted": return `GitHub permissions on ${event.owner} changed; the refused push is tried again`;
-    case "carried": return `Carries ${event.from.repo}#${event.from.number} by ${event.author}, whose commits it keeps`;
+    case "carried": return `Carries ${event.from.repo}#${event.from.number} by ${event.author ?? "its author"}, whose commits it keeps`;
     case "links-changed": return event.from.repo === event.item.repo && event.from.number === event.item.number ? "Its dependency links changed" : `${event.from.repo}#${event.from.number} changed its dependency links or its work`;
     case "run-claimed": return event.runner ? `Task ${event.taskId} claimed by ${event.runner}'s Task Runner` : `Task ${event.taskId} started`;
     case "run-ended": return `Task ${event.taskId} ended`;

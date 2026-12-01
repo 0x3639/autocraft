@@ -44,7 +44,12 @@ export type ApplyContext = {
   tracked?: readonly string[];
   /** The item's review since it was started, as the facts read it (reviewedOf). Absent: none has ended. */
   reviewed?: Reviewed;
+  /** The update the row's goal work waits on (ItemRow.updateFirst) will not reach the head (PrFacts.afterUpdate dropped). */
+  updateDropped?: boolean;
 };
+
+/** Commands that set or change an item's goal work, which waits for an `update` earlier in the same message (ItemRow.updateFirst). */
+const GOAL_WORK: ReadonlySet<Command["word"]> = new Set(["review", "merge", "fix", "implement", "plan", "drop"]);
 
 /**
  * `ended`: a pull request's full review, or an issue review, ended since the item was started (PrFacts.review.fullCovered,
@@ -219,6 +224,15 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   if (seen && ((o.question && answersQuestion(commands)) || list.some((c) => c.word === "do"))) r.seenHead = seen;
   if (o.question && answersQuestion(commands)) lines.push(t("Answered by {login}.", who));
   if (!o.question && row.parked && commands.some((c) => c.word === "yes")) list.unshift({ word: "resume" });
+  // A person's next command lifts the hold of goal work whose update did not reach the head; an update in it ties that work again.
+  const heldFirst = r.updateFirst?.why !== undefined || (r.updateFirst !== null && r.updateFirst !== undefined && o.updateDropped === true);
+  if (heldFirst && by.login !== AUTO_RULE) {
+    if (r.parked?.kind === "hold" && r.updateFirst?.at === r.parked.at) {
+      r.parked = null;
+      lines.push(t("The hold after the update is lifted by {login}.", who));
+    }
+    r.updateFirst = null;
+  }
 
   // The item's review that has ended already counts for this message: a start that stays keeps the facts' window (start()).
   const reviewEnded = r.goal !== null && r.started !== null && r.started.login !== AUTO_RULE && o.reviewed?.ended === true;
@@ -263,9 +277,11 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   const clearWork = (): void => {
     all = true;
     r.requests = [];
+    r.updateFirst = null;
   };
 
   for (const c of list) {
+    if (updating !== null && GOAL_WORK.has(c.word)) r.updateFirst = { key: updating, by: by.login };
     switch (c.word) {
       case "yes":
         break;
@@ -421,6 +437,7 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo, update: key }, requestedBy: by, headAtStart: o.head },
           t("update {ref} with its default branch", { ref: refText(row) }));
         updating = key;
+        if (heldFirst) r.updateFirst = { key, by: by.login };
         break;
       }
       case "autorepin": {

@@ -7,7 +7,7 @@ import type { RunEnd, Task, TaskSpec } from "../src/task/contract.ts";
 import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { next } from "../src/item/next.ts";
-import { ownEdges, reviewFacts } from "../src/item/facts.ts";
+import { loadFacts, ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { writeCarry, type CarryGithub } from "../src/item/carry.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
@@ -111,6 +111,19 @@ test("a requested update a fork refuses for good carries an approved PR to one o
     assert.equal(taken.approved?.login, "mira");
     assert.deepEqual(taken.requests.map((s) => [itemId(s.item), s.kind, s.trigger.update ?? s.trigger.afterUpdate]), [[itemId(key(8)), "conflict", "u1"], [itemId(key(8)), "do", "u1"]],
       "the update runs there first, and the rework waits for its merge");
+
+    // On the carrying PR, whose GitHub author is AutoCraft, the author AutoCraft asks and waits for is the carried PR's.
+    await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)").run(REPO, T0);
+    await db.prepare("INSERT INTO repos (name, owner, default_branch) VALUES (?, 'org', 'main')").run(REPO);
+    await q.run(q.k.insertInto("main.items").values({
+      repo: REPO, number: 8, kind: "pr", state: "OPEN", title: "Add a ruler", body: "Carries #7", author: "app/autocraft", labels: "[]", assignees: "[]",
+      head_ref: "autocraft/carry-7", head_oid: HEAD, head_repo: `org/${REPO}`, base_ref: "main", maintainer_can_modify: 1,
+    }));
+    const eight = await ensureItemRow(db, key(8), "pr", T0);
+    assert.ok(await writeItemRow(db, { ...taken, state: "working", version: eight.version }, eight.version));
+    const f = await loadFacts(db, key(8), T0);
+    assert.ok(f?.kind === "pr");
+    assert.equal(f.github.author, "alice", "ask author, author waits and the author's activity go to the carried PR's author");
   } finally {
     await db.close();
   }

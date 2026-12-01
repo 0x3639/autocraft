@@ -4,8 +4,8 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
-  type MergeHeld, type MergeRefused, type MergeStarted, type Parked, type Part, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
+  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  type MergeHeld, type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
 import type { Effect, EffectRow } from "../../effects/contract.ts";
@@ -38,10 +38,10 @@ type StateDbRow = {
   accepted_head: string | null; seen_head: string | null; weight: number | string; parts: string;
   author_ask_by: string | null; author_ask_at: string | null; author_ask_via: string | null; author_ask_text: string | null;
   requests: string; merge_head: string | null; merge_mode: string | null; merge_queued_at: string | null;
-  merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null;
+  merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; carry: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; carry: string | null; carried_from: string | null; version: number | string; updated_at: string;
 };
 
 const by = (login: string | null, at: string | null, via: string | null): By | null =>
@@ -75,6 +75,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     mergeStarted: started,
     mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
     mergeHeld: parse<MergeHeld | null>(r.merge_held, null),
+    updateFirst: parse<UpdateFirst | null>(r.update_first, null),
     triesSince: r.tries_since,
     wait,
     parked,
@@ -82,6 +83,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     redMain: parse<FailingTest[] | null>(r.red_main, null),
     ignored: parse<Ignored[]>(r.ignored, []),
     carry: parse<Carry | null>(r.carry ?? null, null),
+    carriedFrom: parse<CarriedFrom | null>(r.carried_from ?? null, null),
     version: Number(r.version),
     updatedAt: r.updated_at,
   };
@@ -103,11 +105,12 @@ function stateCols(row: ItemRow) {
     merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
     merge_refused: jsonOrNull(row.mergeRefused),
     merge_held: jsonOrNull(row.mergeHeld),
+    update_first: jsonOrNull(row.updateFirst ?? null),
     tries_since: row.triesSince,
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), carry: jsonOrNull(row.carry), updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), updated_at: row.updatedAt,
   };
 }
 
