@@ -7,10 +7,9 @@ import { approvedLaneJob, resumingJobs } from "../jobs/fragments.ts";
 import { loadJobs } from "../jobs/index.ts";
 import { adoptableCall } from "./fragments.ts";
 import { finishCalls } from "./calls-unlease.ts";
-import { ITEM_WITHDRAWN_PREFIX, dropQueueCache, judges, laneOfPrompt, queuedMsAfter } from "./calls-shared.ts";
+import { ITEM_WITHDRAWN_PREFIX, dropQueueCache, laneOfPrompt, queuedMsAfter } from "./calls-shared.ts";
 import { itemsGoneExpr } from "./cross.ts";
 import { reuseKey } from "../../remote/reuse-key.ts";
-import { loadItemAuthors } from "../mirror/authors.ts";
 import type { NewCall } from "./types.ts";
 
 /** Why a resumed job's earlier call is withdrawn: the resumed run asked the same prompt about its items with other input. */
@@ -23,7 +22,6 @@ const adoptedEarlier = new Set<number>();
 /** One adoption at a time, so two equal calls of one job made side by side do not adopt the same earlier call. */
 let adopting: Promise<unknown> = Promise.resolve();
 
-const refKey = (r: { repo: string; number: number }): string => `${r.repo}#${r.number}`;
 const parentOf = (c: NewCall) => (eb: Eb) => (c.parentId === undefined ? eb("parent_id", "is", null) : eb("parent_id", "=", c.parentId));
 
 /**
@@ -98,11 +96,9 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
   const q = queryDb(db);
   const jobIds = [...new Set(calls.flatMap((c) => (c.job.jobId === null ? [] : [c.job.jobId])))];
   const parentIds = [...new Set(calls.flatMap((c) => (c.parentId === undefined ? [] : [c.parentId])))];
-  const judged = new Map(calls.filter((c) => judges(c.promptId)).flatMap((c) => c.items).map((i) => [refKey(i), i]));
-  const [jobs, parents, authors] = await db.together(async () => await Promise.all([
+  const [jobs, parents] = await db.together(async () => await Promise.all([
     jobIds.length ? loadJobs(db, jobIds) : Promise.resolve(new Map<number, { resumes: number; started_at: string | null }>()),
     parentIds.length ? q.all(q.k.selectFrom("main.remote_calls").select(["id", "user_login", "for_login", "bound_slot", "lane"]).where(inList(db, "id", parentIds, "bigint"))) : Promise.resolve([]),
-    judged.size ? loadItemAuthors(db, [...judged.values()].map((r) => ({ repo: r.repo, number: r.number }))) : Promise.resolve(new Map<string, string[]>()),
   ]));
   const parentRow = new Map(parents.map((r) => [Number(r.id), r]));
   const ids: (number | null)[] = [];
@@ -121,13 +117,12 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
         const forLogin = c.forLogin ?? parent?.for_login ?? null;
         const boundSlot = forLogin !== null && (c.forLogin !== undefined ? c.boundSlot === true : Number(parent?.bound_slot) === 1);
         const lane = c.lane ?? (parent ? parent.lane : laneOfPrompt(c.promptId));
-        const names = judges(c.promptId) ? [...new Set(c.items.flatMap((i) => authors.get(refKey(i)) ?? []))] : [];
         return {
           job_id: c.job.jobId, step: c.job.step, stage: c.job.stage, prompt_id: c.promptId, prompt_version: c.promptVersion, tier: c.tier, effort: c.effort, asked_model: c.askedModel,
           bundle: JSON.stringify(c.bundle), bundle_hash: hash, state: "queued" as const, items: JSON.stringify(c.items), repo: c.job.repo, class: c.job.cls, level: c.level,
           since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
-          sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, authors: JSON.stringify(names), for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
-          fallback_login: forLogin === null ? c.fallbackLogin ?? null : null,
+          sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
+          fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null,
         };
       });
       const inserted: number[] = [];

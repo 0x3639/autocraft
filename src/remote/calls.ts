@@ -14,7 +14,6 @@ import { joinParts, TASK_BUDGET_CLAUDE, taskBudgetOf, withoutTaskBudget, withTas
 import { TURN_LIMIT_SUBTYPE } from "./turn-limit.ts";
 import { scrub } from "../runner/scrub.ts";
 import { remoteToolRows } from "../agents/tools.ts";
-import { loadFreshWrites, permKey } from "../data/access/index.ts";
 import { setting } from "../data/control/index.ts";
 import { CALL_WAIT_LIMIT } from "../data/jobs/index.ts";
 import * as runners from "../data/runners/index.ts";
@@ -32,7 +31,7 @@ import { itemsFit, type ItemFilter } from "./task-items.ts";
 import { INTERACTIVE_HELPER, interactive, slotsOf } from "./interactive-slots.ts";
 import { holdMs, Ticket, type ClaimTry, type ClaimWaits, type EmptyReply } from "./claim-wait.ts";
 import { scaled, scaledS } from "./time-scale.ts";
-import { CALLER_STALE_MS, IDLE_FRESH_MS, SEEN_EVERY_MS } from "./room.ts";
+import { CALLER_STALE_MS, SEEN_EVERY_MS } from "./room.ts";
 import { loadQueuedWorkspaces } from "../data/build/index.ts";
 import { WorkspaceServer, type ToolSession } from "../build/workspace-relay.ts";
 import { resumePrompt } from "../build/workspace-call.ts";
@@ -81,7 +80,7 @@ const CUT_END_MARGIN_MS = 30_000;
 /**
  * The most queue time the runner leaves out of a job's deadline and no-progress stop. Helpers run on people's own machines
  * across time zones, so a call may wait out a night with nobody online; past 12 hours the call is unlikely to be taken at all
- * (no eligible helper: the only maintainers authored the item), and the job is stopped so it no longer holds its item.
+ * (no eligible helper), and the job is stopped so it no longer holds its item.
  */
 export const REMOTE_WAIT_CAP_MS = 12 * 3600_000;
 /** The start of the error of a call withdrawn because no Task Runner could take it (takers.ts sweepTakers). */
@@ -108,6 +107,8 @@ export type NewCall = {
    * shared runner has room for it now (started.ts poolHasRoom), as for work they started or approved. Ignored with forLogin.
    */
   fallbackLogin?: string;
+  /** The workspace whose tools the call uses (src/build/workspace-call.ts). */
+  workspaceId?: number;
 };
 
 /**
@@ -174,37 +175,16 @@ export async function leaseState(db: Db, secret: string | undefined): Promise<{ 
 export type Caller = { tokenId: number; login: string; role: Role };
 
 /**
- * Whether a login other than the caller could take a call now: its helper's last claim found nothing within IDLE_FRESH_MS,
- * the login is not Manual only, that claim covered the call's tier and repos, the login fits the role rules, a write
- * permission of it on every repo is cached and fresh (an author gives way only to someone known to be able to take the call),
- * and it authored no item of the call. Over the runner snapshot; the permissions are read the first time they matter.
- */
-function idleOthers(db: Db, v: RemoteView, login: string): (c: Cand) => Promise<boolean> {
-  const s = v.snapshot, self = login.toLowerCase();
-  const idle = s.runners.filter((r) => r.role !== null && r.idleClaimAt !== null && r.idleClaimAt >= v.now - IDLE_FRESH_MS && r.login.toLowerCase() !== self && !settingsOf(s, r.login).manualOnly)
-    .map((r) => ({ login: r.login.toLowerCase(), role: r.role!, tiers: new Set<string>(r.idleTiers ?? []), only: r.idleRepos ? new Set(r.idleRepos) : null, skip: skipsIn(settingsOf(s, r.login).skipTasks), items: itemFilterIn(s, r.login) }));
-  let writes: Promise<ReadonlySet<string>> | null = null;
-  return async (c) => {
-    const others = idle.filter((o) => o.tiers.has(c.tier) && !c.authors.has(o.login) && itemsFit(o.items, c));
-    if (!others.length) return false;
-    const writable = await (writes ??= loadFreshWrites(db, [...new Set(idle.map((o) => o.login))], v.now));
-    return others.some((o) => runnerTakes({ login: o.login, role: o.role, repos: o.only, skip: o.skip }, c, (who, repo) => writable.has(permKey(who, repo))));
-  };
-}
-
-/**
  * Who may take a call: a maintainer or operator with write permission on every repo of the call (which covers reading a
- * private one); discord.* calls and calls that name no repo go to operators only. An author or co-author of an item a judging
- * prompt judges is passed over only while another helper that could take the call is asking for work (idleOthers). A call
- * bound to a user (NewCall.forLogin) goes to that user alone, author or not; an item workflow's bound work (takeableBound) also to
+ * private one); discord.* calls and calls that name no repo go to operators only. A call
+ * bound to a user (NewCall.forLogin) goes to that user alone; an item workflow's bound work (takeableBound) also to
  * a person who took it, as claimOrder offers it and the lease checks it (boundTakeAllows).
  */
-async function mayTake(caller: Caller, c: Cand, canWrite: (repo: string) => Promise<boolean>, othersIdle: (c: Cand) => Promise<boolean>): Promise<boolean> {
+async function mayTake(caller: Caller, c: Cand, canWrite: (repo: string) => Promise<boolean>): Promise<boolean> {
   if (c.forLogin !== null && !sameLogin(c.forLogin, caller.login) && !runners.takeableBound(c.prompt_id)) return false;
   if (!roleFits(caller.role, c)) return false;
   for (const repo of c.repos) if (!(await canWrite(repo))) return false;
-  // A call bound to the caller is theirs whatever they authored: nobody else may take it.
-  return c.forLogin !== null || !(judges(c.prompt_id) && c.authors.has(caller.login.toLowerCase()) && await othersIdle(c));
+  return true;
 }
 
 const HARNESSES: HarnessId[] = ["claude", "codex"];
@@ -407,9 +387,9 @@ export async function claimableCalls(db: Db, caller: Caller, opts: { tiers?: rea
   // A tier counts when the model the helper would use for it is of an accepted family; without a model, when the tier accepts any.
   const tiers = new Set((opts.tiers ?? TIERS).filter((t) => x.accepted[t].length > 0 && (opts.models?.[t] === undefined || familyOf(opts.models[t]!, x.accepted[t]) !== null)));
   const w = claimView(x, nowMs);
-  const can = memoWrite(canWrite), others = idleOthers(db, w.view, caller.login);
+  const can = memoWrite(canWrite);
   let n = 0;
-  for (const r of claimOrder(w.q, orderReadsOf(w.view, caller.login), caller, tiers, claimReposOf(set.repos, undefined), [], nowMs)) if (await mayTake(caller, r, can, others)) n++;
+  for (const r of claimOrder(w.q, orderReadsOf(w.view, caller.login), caller, tiers, claimReposOf(set.repos, undefined), [], nowMs)) if (await mayTake(caller, r, can)) n++;
   return n;
 }
 
@@ -528,7 +508,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     const x = (now === nowMs && pending) || await claimReads(db, caller, now);
     pending = null;
     const f = x.facts, set = f.settings;
-    const slots = lane ? slotsOf(set.interactiveSlots, caller.role) : 0;
+    const slots = lane ? slotsOf(set, caller.role) : 0;
     last = { at: now, reserve: set.reserve, slots };
     // A held claim outlives the route's credential check: a credential removed, expired or demoted meanwhile ends the hold untaken.
     if (f.role !== caller.role) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "this Task Runner credential was removed or its user's role changed", reserve: set.reserve };
@@ -549,7 +529,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     tiers = claimTiers(claim, x.accepted, x.floors);
     if (!tiers.size && cooled) return coolReply(cooled);
     if (!tiers.size) throw new HttpError(400, `no tier of the claim has an accepted model at the minimum effort; accepted: ${(Object.keys(x.accepted) as Tier[]).map((t) => `${t} ${x.accepted[t].join("/")}${x.floors[t] ? ` at effort ${x.floors[t]} or higher` : ""}`).join(", ")}`);
-    const can = memoWrite(canWrite), others = idleOthers(db, w.view, caller.login);
+    const can = memoWrite(canWrite);
     repos = claimReposOf(set.repos, claim.repos);
     const max = set.maxCalls;
     // An interactive-lane claim is bounded by the user's Interactive slots alone; Max calls at once and the pipeline slots do not apply to it.
@@ -568,7 +548,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
         // Only follow-ups of the helper's own sessions carry a parent here (claimOrder). The own lane's calls count toward no
         // calls at once: it takes them at the limit too, with no limit of its own. An older helper runs them in a slot, as any call.
         if (full && r.parent_id === null && !own) continue;
-        if (!(await mayTake(caller, r, can, others))) {
+        if (!(await mayTake(caller, r, can))) {
           if (r.pickedBy === login) unpick.push(r.id);
           continue;
         }
@@ -601,8 +581,8 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
   };
   return {
     attempt,
-    // An idle helper, with what it takes (the user's picks narrowed by the helper's list): an author's claim gives way to it
-    // (idleOthers). The fast lane and the own lane say nothing about the helper's other slots.
+    // An idle helper, with what it takes (the user's picks narrowed by the helper's list). The fast lane and the own lane say
+    // nothing about the helper's other slots.
     // A claim that left calls for want of login room is no idle helper's (its renewal is recorded by noteLoginRoom).
     idle: async (now) => {
       if (!tooLong && !fast && !own && !oldHelper) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers], repos: repos ? [...repos] : null });
@@ -1103,6 +1083,27 @@ const parseJson = (v: string | null): unknown => {
   if (!v) return {};
   try { return JSON.parse(v) as unknown; } catch { return {}; }
 };
+
+/**
+ * One look at a call its caller does not wait on in place (the caller records the call's id and comes back on its own passes):
+ * `waiting` while it is queued or leased, else its end as awaitCall gives it. Each look stamps the caller's `seen_at` first, so a call
+ * looked at at least every CALLER_STALE_MS stays queued; a lost lease is ended in the same look. A done call's reply is taken (handed
+ * out once). Every failed end comes back as `failed` with its error, no taker and a withdrawn item included.
+ */
+export async function peekCall(db: Db, id: number, nowMs: number = Date.now()): Promise<Outcome | { state: "waiting" }> {
+  await runners.markCallersSeen(db, [id], nowMs);
+  await runners.expireLeases(db, { now: nowMs, ids: [id] });
+  const r = (await runners.loadCallPolls(db, [id], nowMs)).get(id)?.call ?? null;
+  if (!r) return { state: "failed", error: "the call is gone", tokens: null, runId: null };
+  if (r.state === "queued" || r.state === "leased") return { state: "waiting" };
+  if (r.state === "done") {
+    await runners.takeReplies(db, [id], nowMs);
+    const stored = parseJson(r.usage) as { byModel?: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>; costUsd?: number };
+    const costUsd = typeof stored.costUsd === "number" ? stored.costUsd : null;
+    return { state: "done", text: r.reply ?? "", usage: { ...storedTokens(stored), cost: costUsd }, byModel: stored.byModel ?? null, costUsd, turns: r.turns, sessionId: r.sessionId, runId: r.runId };
+  }
+  return { state: "failed", error: r.error ?? "failed", tokens: r.usage ? storedTokens(parseJson(r.usage)) : null, runId: r.runId };
+}
 
 async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceServer | null, poller: CallPoller): Promise<Outcome> {
   const log = opts.log ?? console.log;

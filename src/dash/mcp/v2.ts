@@ -1,8 +1,9 @@
 // The agent's side of the core v2 request path (design 7.3): `command` sends the same request() as GitHub, Discord and the
 // dashboard, and `get_item` and `my_items` return the same view() as data. Used only while core_v2 is on; imports nothing from
 // src/workflow.
-import { request } from "../../commands/request.ts";
+import { request, type RequestOptions } from "../../commands/request.ts";
 import type { Request, RequestResult } from "../../commands/contract.ts";
+import { skillCommands, type SkillArgs } from "../../commands/skill.ts";
 import { openQuestionsFor, itemsOfLogin, unreadNotes } from "../../data/item/index.ts";
 import { view, views } from "../../item/view.ts";
 import { itemId, type ItemKey, type View } from "../../item/contract.ts";
@@ -65,8 +66,24 @@ export async function sendCommandV2(db: Db, user: User, o: { item: ItemKey; text
     via: "agent",
     ...(o.question !== undefined ? { questionId: o.question } : {}),
   };
+  return await agentRequest(db, user, req);
+}
+
+/**
+ * run_skill: one registry entry with its arguments, applied as the command tool applies text, with no reading. `ok: false`: the
+ * skill or its arguments are not valid, and nothing was sent.
+ */
+export async function runSkillV2(db: Db, user: User, o: { item: ItemKey; skill: string } & SkillArgs, ro: RequestOptions = {}): Promise<{ ok: true; text: string } | { ok: false; line: string }> {
+  const got = skillCommands(o.skill, o, o.item.repo);
+  if (!got.ok) return got;
+  const req: Request = { actor: { login: user.login, githubId: null }, on: o.item, items: [], text: got.text, commands: got.commands, via: "agent" };
+  return { ok: true, text: await agentRequest(db, user, req, ro) };
+}
+
+/** `ro`: tests replace the store. */
+async function agentRequest(db: Db, user: User, req: Request, ro: RequestOptions = {}): Promise<string> {
   // A tool call has no channel for a later answer: the agent waits for the reading. Its sender waits for the outcome.
-  const result: RequestResult = await request(db, req, { canWrite: (repo) => user.canWrite(repo), refuseWithoutRunner: true });
+  const result: RequestResult = await request(db, req, { ...ro, canWrite: (repo) => user.canWrite(repo), refuseWithoutRunner: true });
   if (result.kind !== "applied") return result.line;
   return result.items.map((r) => (r.ok && r.view.line && !r.line.includes(r.view.line) ? `${r.line}\n${r.view.line}` : r.line)).join("\n");
 }

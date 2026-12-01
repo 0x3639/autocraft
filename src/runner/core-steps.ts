@@ -14,14 +14,11 @@ import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { loadItemAuthors } from "../data/mirror/index.ts";
-import { judges } from "../data/runners/index.ts";
-import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
-import { loadFacts, prefetchFreshness, workspaceSlotFree } from "../item/facts.ts";
+import { loadFacts, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
@@ -170,10 +167,7 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
   // A question on a quiet pull request runs only on its sender's own runner (core-route.ts asksElsewhere).
   const asks = [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
   const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
-  // The authors of items with a judging task, whose runners never take it (core-route.ts mayJudge).
-  const judged = [...new Map(cands.filter(({ task }) => { const id = taskPromptId(task); return !!id && judges(id); }).map(({ task }) => [itemId(task.item), task.item])).values()];
-  const authors = judged.length ? await loadItemAuthors(db, judged) : new Map<string, string[]>();
-  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)), authors: new Set(authors.get(itemId(c.task.item)) ?? []) })));
+  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item))})));
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
 }
 
@@ -316,13 +310,12 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
 
 /**
  * Ends a run and applies its end to the item in one transaction, so the item is never working without a claimed run (I2).
- * Freshness reads git, so it is read before the transaction, as the reducer does on its own. When the reducer fails, the end
+ * When the reducer fails, the end
  * is written alone and its event is sent again by the next task step (the ended run of a running task). False when the
  * run had ended.
  */
 async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string): Promise<boolean> {
   const event = endEvent(task, runId, end, at);
-  await prefetchFreshness(db, task.item).catch(() => []);
   try {
     return await db.write(async () => {
       if (!(await endRun(db, runId, end, { at }))) return false;

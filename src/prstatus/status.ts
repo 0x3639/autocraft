@@ -1,6 +1,7 @@
 // The status comment of a started item, rendered from view() (design 7.3, 8.3): one comment per item, edited when its
 // `line` changes. Pure; the write is in write.ts. A change of the place in the merge queue past QUEUE_EXACT does not change
 // the line, so a merge or a new batch edits only the items near the front.
+import { skillsForView } from "../skills/registry.ts";
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import type { Part, View, ViewPlan } from "../item/contract.ts";
@@ -29,7 +30,10 @@ export function planSection(p: ViewPlan): string {
   return [`<details><summary>${head}</summary>`, "", ...lines, "", "</details>"].join("\n");
 }
 
+
+// The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
 function queueLine(q: NonNullable<View["queue"]>): string {
+  if (q.car) return t("In car {index} of {of} of the merge train.", { index: q.car.index, of: q.car.of });
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
   return q.place <= QUEUE_EXACT ? t("Place {place} in the merge queue.", { place: q.place }) : t("In the merge queue.");
 }
@@ -48,20 +52,6 @@ function peopleLine(p: View["people"]): string | null {
 }
 
 /**
- * The commands that fit the item's state, spelled as the command parser reads them; empty where no state clearly fits (a
- * question's reply already says how to answer; merged, closed, backlog and waiting items offer none). A review's result is
- * read from the parts: open parts mean reviewed with fixes; no open parts and a full review at the current head (`reviewed`) mean reviewed clean.
- */
-export function commandsFor(v: View): string[] {
-  if (v.state === "working" || (v.state === "waiting" && v.label === "Waiting")) return ["hold"];
-  if (v.state === "parked") return v.label === "On hold" ? ["resume"] : [];
-  if (v.state !== "idle" || v.goal !== null || v.people.approvedBy) return [];
-  if (v.kind === "issue") return ["review and plan", "review and implement"];
-  if (!v.parts.length) return v.reviewed ? ["merge"] : ["review", "review and merge", "merge"];
-  return v.parts.some((p) => p.state === "planned" || p.state === "listed") ? ["fix-up", "fix-up and merge", "merge"] : ["merge"];
-}
-
-/**
  * The comment for a view. `slug`: the name the app is mentioned by (no `@`), null when unknown; `base`: the dashboard's
  * address. No logins are mentioned: an edit notifies nobody. `line` is what the comment says except the dashboard link and the commands line, so the comment is edited exactly when that text changes;
  * the commands line goes out with the next edit.
@@ -75,7 +65,8 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
   if (v.plan) out.push(planSection(v.plan));
-  if (v.question) {
+  // A proposal of a message sent off GitHub quotes that message, which is not public.
+  if (v.question && !v.question.offGithub) {
     const q = [`**${t("Question:")}** ${v.question.text}`];
     if (o.slug && v.question.yesRuns.length) q.push(t("Reply `@{slug} yes` to run: {commands}.", { slug: o.slug, commands: v.question.yesLine }));
     else if (o.slug) q.push(t("Reply to `@{slug}` with what to do.", { slug: o.slug }));
@@ -83,7 +74,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
     out.push(q.join("\n"));
   }
   const main = out.join("\n\n");
-  const commands = o.slug ? commandsFor(v) : [];
+  const commands = o.slug ? skillsForView(v) : [];
   const last = commands.length ? t("Take actions (reply `@{slug} <command>`): {commands}", { slug: o.slug!, commands: commands.map((c) => `\`${c}\``).join(", ") }) : null;
   const link = o.base ? `\n\n${t("Details for maintainers: {link}", { link: `[${t("this item")}](${o.base}${itemPath(v.item.repo, v.item.number)})` })}` : "";
   return { line: main, body: `${main}${link}${last ? `\n\n${last}` : ""}\n\n${MARKER}` };

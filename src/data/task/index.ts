@@ -151,6 +151,15 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
 }
 
 /**
+ * A CI fix that found nothing of the PR's to fix (a nothing-to-do with no progress): the failure is the default branch's, which
+ * may have fixed it since, or a flake. It is no failed try (Tries.notOurs). A red-main PR's CI fix, whose failure is its task,
+ * and one for a merge car the PR failed alone in (its end sets the ejection aside) count as any task's.
+ */
+export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean; trigger: TaskTrigger }, outcome: Task["outcome"], result: TaskResult | null): boolean {
+  return task.kind === "ci-fix" && !task.trigger.redMain && !task.trigger.failedBatch && outcome === "nothing-to-do" && endsWithoutProgress(task, outcome, result);
+}
+
+/**
  * Retry counts at a head (design 3.5), keyed by `triesKey`: by kind, and each do task on its own. Work tries come from the
  * item's tasks at `head` that are in the window of `since` (`ItemRow.triesSince`; null counts every task at the head):
  * created at or after it, still live, or with a run that ended at or after it. A task queued before the reset keeps
@@ -177,7 +186,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     ]));
   };
   const tasks = scoped(q.k.selectFrom("tasks as t")
-    .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
+    .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.trigger", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.error", "r.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
@@ -201,7 +210,12 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
     const result = parse<TaskResult | null>(t.result as string | null, null);
-    const stalled = t.state === "done" && endsWithoutProgress({ kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1 }, t.outcome as Task["outcome"], result);
+    const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
+    const shape = { kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1, trigger };
+    if (t.kind === "update" && trigger.notOurs) (e.updatedFor ??= []).push(trigger.notOurs.main);
+    const notOurs = t.state === "done" && notOursEnd(shape, t.outcome as Task["outcome"], result);
+    if (notOurs) (e.notOurs ??= []).push({ taskId: Number(t.id), tests: trigger.failingTests ?? [] });
+    const stalled = t.state === "done" && !notOurs && endsWithoutProgress(shape, t.outcome as Task["outcome"], result);
     if (stalled) { e.work += 1; stalledTasks.add(Number(t.id)); }
     if (t.state === "done") e.nothingToDo = stalled && t.outcome === "nothing-to-do";
     if (Number(t.tries) > 0 || t.outcome === "nothing-to-do") e.lastTaskId = Number(t.id);
@@ -267,7 +281,8 @@ type RunDbRow = {
   workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
 };
-const RUN_COLS = kx.cols("task_runs");
+/** Every column but pass_record, which only a resumed try reads (loadPassRecord). */
+const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record");
 
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
@@ -347,6 +362,8 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
     layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
+    // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
+    ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
   }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
 }
 

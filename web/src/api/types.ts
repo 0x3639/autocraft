@@ -946,6 +946,7 @@ export type RefusalGroup = { key: string | null; n: number; failed: number };
 /** `capped`: more refused runs than the server counts; the counts cover the newest ones. */
 export type RefusalBreakdown = { window: RefusalWindow; total: number; failed: number; capped: boolean; byPrompt: RefusalGroup[]; byRepo: RefusalGroup[]; byModel: RefusalGroup[]; byLogin: RefusalGroup[] };
 
+/** One step's model calls in one bucket: `runs` calls, the `items` they covered, `failed` of them failed. */
 export type RateBucket = { t: string; items: number; runs: number; failed: number };
 export type Rates = {
   window: "24h" | "7d"; bucket: "hour" | "day";
@@ -1127,7 +1128,8 @@ export type TaskStep = {
   postgres?: boolean;                   // a Postgres server runs beside the step at localhost (DATABASE_URL, PG*); build pods only
 };
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
-export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; oomKilled?: boolean };
+/** `cpuMs`: the CPU time the step used (build pods only), which over `durationMs` gives its average cores. */
+export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; oomKilled?: boolean };
 export type TaskArtifact = { name: string; bytes: number; contentType: string };
 export type BuildTask = {
   id: number; jobId: number | null; step: string;   // pipeline step that created it
@@ -1490,8 +1492,22 @@ export interface MaintainRepo {
   on: boolean;
   /** The reader runs the repo: an operator, or a maintainer with write access. */
   canRun: boolean;
+  /** The repo's paused merge breaker, if any: its reason, and whether the reader may resume it (operators, maintainers with write access). */
+  trips: { key: string; text: string; canResume: boolean }[];
   open: number;
   started: number;
   waiting: number;
   mergedWeek: number;
+}
+
+/** A browser error a dashboard page reports (POST /api/web-errors); the server adds the time and the login. */
+export interface WebErrorReport {
+  message: string;
+  /** At most 4 KB; the server trims a longer one. */
+  stack?: string;
+  /** The page's path, without query or fragment. */
+  path?: string;
+  /** The hash of the build's entry chunk. */
+  build?: string;
+  userAgent?: string;
 }

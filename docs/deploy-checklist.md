@@ -70,7 +70,6 @@ The image sets every path (`/data/...`, `/config/...`). A deployment sets only t
 | `AUTOCRAFT_TRANSCRIPT_ACCESS_KEY_ID` | with the endpoint | none | Access key id of an API token that may read, write and delete objects in that bucket only. |
 | `AUTOCRAFT_TRANSCRIPT_SECRET_ACCESS_KEY` | with the endpoint | none | Its secret access key. Keep it in a Secret. |
 | `AUTOCRAFT_TRANSCRIPT_PREFIX` | no | none | Key prefix inside the bucket, ending in `/`, for instances that share one bucket. |
-| `AUTOCRAFT_MERGE_CMD` | no | built-in `safe-merge` | External merge command; it must accept `--head <sha>`. |
 
 Never set `AUTOCRAFT_DEV_AUTH`: it signs in as any login and is allowed only on a loopback address.
 

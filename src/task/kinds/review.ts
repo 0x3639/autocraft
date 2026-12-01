@@ -7,6 +7,7 @@ import { REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type Ki
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
+import { RECOMMENDED } from "./report.ts";
 import { t } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
@@ -16,6 +17,7 @@ import { lintReview, stripReview } from "../review/lint.ts";
 import { classifyPostMerge } from "../review/classify.ts";
 import { findingClassOf } from "../review/blocking-ask.ts";
 import { runTask } from "../session.ts";
+import { reviewPasses } from "../review/variant.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
@@ -128,7 +130,7 @@ export function conflictsOf(v: unknown, statements: readonly string[]): Statemen
 export function commandsFrom(v: unknown, repo: string): Command[] | null {
   const s = Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : typeof v === "string" ? v : null;
   if (!s?.trim()) return null;
-  const p = parse(s.slice(0, 500), { repo });
+  const p = parse(s.slice(0, 500), { repo, titles: true });
   if (p.kind === "ambiguous") return null;
   const c = commandsOf(p, { repo, parts: null });
   return c.length && !c.some((x) => x.word === "yes") ? c : null;
@@ -142,19 +144,25 @@ function recommendationOf(v: unknown, repo: string): TaskResult["recommendation"
   return commands && words ? { text: words, commands } : undefined;
 }
 
-/** The report's question with the options whose commands read plainly; at most OPTIONS_MAX. */
+/**
+ * The report's question with the options whose commands read plainly; at most OPTIONS_MAX. Its recommendation is the report's own,
+ * else the option marked recommended (report.ts RECOMMENDED).
+ */
 function questionOf(v: unknown, repo: string, kind: "decision" | "author-work"): TaskResult["question"] | undefined {
   const o = v as Record<string, unknown> | null;
   if (!o || typeof o !== "object") return undefined;
   const q = text(o.text, TEXT_CHARS);
   if (!q) return undefined;
-  const options = (Array.isArray(o.options) ? o.options : []).flatMap((x) => {
+  const read = (Array.isArray(o.options) ? o.options : []).flatMap((x) => {
     const p = x as Record<string, unknown> | null;
     if (!p || typeof p !== "object") return [];
-    const label = text(p.label, 120), commands = commandsFrom(p.commands ?? p.command, repo);
-    return label && commands ? [{ label, commands }] : [];
+    const written = text(p.label, 120), commands = commandsFrom(p.commands ?? p.command, repo);
+    if (!written || !commands) return [];
+    const marked = p.recommended === true || RECOMMENDED.test(written);
+    return [{ label: written.replace(RECOMMENDED, "") || written, commands, marked }];
   }).slice(0, OPTIONS_MAX);
-  return { kind, text: q, recommendation: commandsFrom(o.recommendation, repo) ?? [], options };
+  const recommendation = commandsFrom(o.recommendation, repo) ?? read.find((x) => x.marked)?.commands ?? [];
+  return { kind, text: q, recommendation, options: read.map(({ label, commands }) => ({ label, commands })) };
 }
 
 /** Whether a review's text is posted on the item: a full or issue review always; others when they found something or did not accept. */
@@ -263,6 +271,8 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   context: reviewContext,
   lint: (db, task, report, o) => lintReview(db, task, report, o),
   strip: stripReview,
+  // A full review under a variant other than the baseline (setting review_variant) runs its passes first.
+  passes: async (db, c) => await reviewPasses(db, c, reviewKind),
   // A post-merge review's blocking findings without a class are classed before the reducer reads them.
   run: async (db, task, run, deps) => await classifyPostMerge(db, task, await runTask(db, task, run, reviewKind, deps.session)),
 };

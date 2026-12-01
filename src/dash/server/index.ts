@@ -33,6 +33,7 @@ import { finishRegistration, githubAppRoutes, startRegistration } from "./github
 import { OrgSetup } from "./github-setup.ts";
 import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
+import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission } from "../../remote/permission.ts";
@@ -84,7 +85,7 @@ const WORKSPACE_BODY_LIMIT = 12 * 1024 * 1024;
 const toolBodyLimit = (server: string): number => (server === WORKSPACE_SERVER ? WORKSPACE_BODY_LIMIT : TOOL_BODY_LIMIT);
 const HELPER_FILE = new URL("../../../worker/autocraft.mjs", import.meta.url);
 /** The routes answered without a dashboard session (a trailing slash: every path below it). */
-const SESSIONLESS = ["/auth/", "/mcp", "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
+const SESSIONLESS = ["/auth/", "/mcp", ROUTES.helperMcp, "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
 const PUBLIC_FILES = new Set(["/artcraft-mark.svg", "/artcraft-mark.png"]);
 const FILE_TYPES: Record<string, string> = {
   css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", svg: "image/svg+xml",
@@ -182,6 +183,13 @@ async function readBody(req: IncomingMessage): Promise<URLSearchParams> {
   return new URLSearchParams(raw.toString("utf8"));
 }
 
+/**
+ * The body cap of an MCP message from a credential offered the workspace tools (one that sends commands, of an operator or
+ * a maintainer with the workspaces permission): workspace_open takes a patch of up to 1 MiB and workspace_write a file, which
+ * JSON escaping can grow; any other keeps BODY_LIMIT.
+ */
+const MCP_BODY_LIMIT = 4 * 1024 * 1024;
+
 async function readJson(req: IncomingMessage, limit: number = BODY_LIMIT): Promise<unknown> {
   const raw = await readRaw(req, limit);
   if (raw.length === 0) return undefined;
@@ -264,7 +272,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   };
   const vault = new Vault(db, box, () => appProviderNow() ?? provider);
   const appDeps = { apiBase: opts.githubApi };
-  const routes = compile([...opts.routes, ...githubAppRoutes(config, appDeps)]);
+  const routes = compile([...opts.routes, ...githubAppRoutes(config, appDeps, opts.githubApi ? installationTokenAt(opts.githubApi) : undefined)]);
   const signinLimit = new RateLimiter(share(60), 10 * 60_000);
   // The public contributor verification: its own budgets, so its traffic never uses up the dashboard's sign-ins. A flow is a few
   // page requests and up to seven status polls.
@@ -699,7 +707,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (url.pathname.startsWith("/api/remote/")) return await handleRemoteHttp(req, res, url);
       if (url.pathname.startsWith(`${ROUTES.mcp}/`)) return await handleTaskMcp(req, res, url);
       // Public: the helper script, which a maintainer downloads before having any credential.
-      if (url.pathname === ROUTES.helper || url.pathname === ROUTES.legacyHelper) return await sendHelper(req, res);
+      if (url.pathname === ROUTES.helper || url.pathname === ROUTES.helperMcp || url.pathname === ROUTES.legacyHelper) return await sendHelper(req, res);
       if (url.pathname === WEBHOOK_PATH) return await handleWebhook(req, res);
       const method = req.method;
       // Public: contributor verification for Discord members who are not dashboard users; every path under /verify answers here.
@@ -815,19 +823,22 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (!mcpLimitToken.allow(caller.login.toLowerCase())) return reply(429, rpcError(-32000, "too many requests for this login; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
     try {
-      msg = await readJson(req);
+      msg = await readJson(req, caller.canAnswer && caller.mayUseWorkspaces && caller.role !== "viewer" ? MCP_BODY_LIMIT : BODY_LIMIT);
     } catch (e) {
       if (e instanceof HttpError) return reply(e.status, rpcError(e.status === 400 ? -32700 : -32600, e.message));
       throw e;
     }
     if (!msg || typeof msg !== "object" || Array.isArray(msg)) return reply(400, rpcError(-32600, "send one JSON-RPC message as an object; batches are not supported"));
     const m = msg as McpMsg;
+    // A tool call may wait minutes (a workspace's shell command): its reply keeps the request open with leading spaces.
+    const waiting = m.method === "tools/call" ? waitingJson(res) : null;
     let perm: ReturnType<typeof claimPermission> | undefined;
     const answer = async (fresh: boolean, reader?: User) => handleMcp({
-      db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"),
+      db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
+      ...(waiting && { wait: waiting.opts }),
     }, m);
     // As on the dashboard: a call that only reads takes its settings from one reading, shares its rows and sends side-by-side
     // reads as one, and a read ahead that failed is left to the code that needs it.
@@ -839,6 +850,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       return await withSettingsSnapshot(db, () => answer(runs, settled(reader)), snapshot && Promise.resolve(snapshot));
     }));
     if (mcpWrites(m)) await live.poke();
+    if (waiting && res.headersSent) return waiting.send(out ?? { jsonrpc: "2.0", id: null, result: {} });
     // A notification or a response from the client: accepted, nothing to say.
     if (!out) return reply(202, null);
     return reply(200, out);
@@ -1129,9 +1141,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
 
   // The frontend's build output: hashed files under /assets/ are cached for a
   // year; any other path gets index.html, never cached, so a new build is
-  // picked up on the next load.
+  // picked up on the next load. A missing asset (a chunk of a build no image
+  // carries any more) is a plain uncached 404, so the page's dynamic import
+  // fails cleanly and the app reloads itself onto the current build.
   async function sendWeb(res: ServerResponse, nonce: string, pathname: string): Promise<void> {
     const notFound = () => send(res, nonce, errorPage(nonce, 404, "Not found", "No such file."));
+    const assetMissing = () => {
+      res.writeHead(404, secure({ "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }, "default-src 'none'"));
+      res.end("Not found\n");
+    };
     const rel: string[] = [];
     for (const raw of pathname.split("/")) {
       let seg: string;
@@ -1147,7 +1165,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const ext = rel.length ? /\.([a-z0-9]+)$/.exec(rel[rel.length - 1]!)?.[1] : undefined;
     if (rel[0] === "assets") {
       const data = ext && FILE_TYPES[ext] ? await readDist(rel) : null;
-      if (!data) return notFound();
+      if (!data) return assetMissing();
       return sendFile(res, FILE_TYPES[ext!]!, "private, max-age=31536000, immutable", "default-src 'none'", data);
     }
     if (rel.length === 1 && ext && FILE_TYPES[ext]) {

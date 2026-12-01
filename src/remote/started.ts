@@ -14,7 +14,7 @@
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import type { Goal } from "../item/contract.ts";
-import { judges, roleFits, runnerTakes } from "./rules.ts";
+import { roleFits, runnerTakes } from "./rules.ts";
 import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/index.ts";
@@ -176,15 +176,14 @@ function buildStarted(v: RemoteView): StartedCalls {
 }
 
 /** A queued call as the room reads it. */
-type PoolCall = Pick<Cand, "prompt_id" | "repos" | "step" | "refs" | "tier" | "authors" | "refusedToken" | "timeoutMs" | "releasedBy" | "releasedToken" | "releasedAt" | "releaseWaitMs" | "workspace">;
+type PoolCall = Pick<Cand, "prompt_id" | "repos" | "step" | "refs" | "tier" | "refusedToken" | "timeoutMs" | "releasedBy" | "releasedToken" | "releasedAt" | "releaseWaitMs" | "workspace">;
 
 /**
  * Whether runner `r` would claim the call now as a shared runner, its free room apart: the same checks as its claim
  * (src/remote/calls.ts claimOrder, mayTake, leaseOne). Its user's settings take the call as automatic work (not Manual only; role
  * rules, write permission, My repos, tasks and items); it offers the call's tier at the effort floor; its harness runs the call (a
  * workspace session only claude); its last empty claim covered the tier and the repos; it is claiming; the call's give-back wait
- * does not keep it away and its model did not decline the call; its harness login has room for the call before its refresh; and
- * it is not the runner of an author of an item a judging call judges.
+ * does not keep it away and its model did not decline the call; and its harness login has room for the call before its refresh.
  */
 function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: string, repo: string) => boolean): boolean {
   const row = r.row, harness = row.harness as HarnessId | null;
@@ -195,7 +194,6 @@ function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: s
   if (skipsRunner(releaseSkip(c, v.now), r)) return false;
   const renews = row.loginRenewsAt ?? null;
   if (renews !== null && renews > v.now && c.timeoutMs > renews - LOGIN_ROOM_SLACK_MS - v.now) return false;
-  if (judges(c.prompt_id) && c.authors.has(r.login.toLowerCase())) return false;
   return isActive(row, v.now) && runnerTakes(r, c, canWrite);
 }
 
@@ -219,7 +217,7 @@ export function poolHasRoom(v: RemoteView, c: PoolCall, o: { exceptToken?: numbe
 export function interactivePoolHasRoom(v: RemoteView, c: PoolCall, exceptLogin: string, picker: string | null = null): boolean {
   const canWrite = canWriteOf(v.snapshot), self = exceptLogin.toLowerCase();
   const room = (login: string, role: string): number =>
-    slotsOf(settingsOf(v.snapshot, login).interactiveSlots, role) - (v.snapshot.leasedByLogin.get(login.toLowerCase())?.interactive ?? 0);
+    slotsOf(settingsOf(v.snapshot, login), role) - (v.snapshot.leasedByLogin.get(login.toLowerCase())?.interactive ?? 0);
   return takersIn(v).some((r) => r.login.toLowerCase() !== self && (!picker || r.login.toLowerCase() === picker) && r.row.interactiveLane === true
     && claimsShared(v, r, c, canWrite) && room(r.login, r.role) > 0);
 }

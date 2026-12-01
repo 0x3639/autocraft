@@ -10,13 +10,12 @@ const words = (text: string): string[] => {
   return p.kind === "commands" ? p.parts.map((x) => x.word) : [];
 };
 
-test("plan is a command only on its own or in review and plan; in a sentence it is part of the words", () => {
+test("plan is a command only on its own or in review and plan; a sentence that holds it goes to the router", () => {
   assert.deepEqual(words("review and plan"), ["review", "plan"]);
   assert.deepEqual(words("plan"), ["plan"]);
-  assert.deepEqual(words("Stop. We need to plan this first."), ["hold"]);
-  const fix = parse("fix the CSV export and plan the docs update");
-  assert.ok(fix.kind === "commands" && fix.parts.length === 1 && fix.parts[0]!.word === "fix");
-  assert.match("text" in fix.parts[0]! ? fix.parts[0].text ?? "" : "", /plan the docs update/);
+  // A sentence that holds the word is the router's, whatever command words it holds.
+  assert.equal(parse("Stop. We need to plan this first.").kind, "ambiguous");
+  assert.equal(parse("fix the CSV export and plan the docs update").kind, "ambiguous");
   const implement = parse("implement: store it per document, plan for both formats");
   assert.ok(implement.kind === "commands" && !implement.parts.some((x) => x.word === "plan"));
   assert.ok(implement.parts.some((x) => x.word === "fix" && "text" in x && x.text?.includes("plan for both formats")));

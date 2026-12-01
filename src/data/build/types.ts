@@ -153,6 +153,8 @@ export type RepoSizing = {
   repo: string; memory: StepMemory | null; memorySource: MemorySource;
   /** The history size, also when another source wins; null below the minimum of measured builds. */
   history: (StepMemory & { builds: number }) | null;
+  /** Per plan step name, the millicores its measured runs typically used (sizes.ts cpuHistory); a step without enough runs is absent. */
+  cpu: Record<string, number>;
   warmTarget: WarmTarget; warmSource: WarmSource; autoWarmTarget: WarmTarget; warmBytes: number | null; updatedAt: string | null; reason: string | null;
   /** Whether the build nodes reflink a warm copy into a pod's volume (loadWarmReflink). */
   reflink: boolean;
@@ -182,7 +184,8 @@ export type CallActivity = {
   background: { id: number; tool: string; startedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null }[];
 };
 export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased"> };
-export type NewWorkspaceCall = Omit<WorkspaceCallRow, "id">;
+/** `agent_login`, `progress` and `parent_id` are set only by the MCP Connector's workspace tools. */
+export type NewWorkspaceCall = Omit<WorkspaceCallRow, "id" | "agent_login" | "progress" | "parent_id"> & { agent_login?: string | null; progress?: string | null; parent_id?: number | null };
 export type ToolCallQuery = { tool?: string; n?: number; id?: number; ids?: number[] };
 /** A tool call's bookkeeping: its `acct` numbers (from the result) and the background flag and time limit of its arguments. */
 export type CallAccounting = {

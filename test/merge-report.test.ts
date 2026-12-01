@@ -29,6 +29,8 @@ test("the report splits latency by stretch and landing, and counts shares, super
       { sha: "c0ffee1", state: "red", committedAt: at(D1, "11:30"), firstSeenAt: at(D1, "11:30"), stateChangedAt: at(D1, "12:00"), headline: "Merge pull request #900 from autocraft/x" },
       { sha: "b", state: "green", committedAt: at(D1, "13:00"), firstSeenAt: at(D1, "13:00"), stateChangedAt: at(D1, "14:00"), headline: "Fix (#8)" },
     ],
+    runs: [],
+    ejections: [],
   };
   const r = mergeReport("app", data, { since: at(D1, "00:00"), until: at(D2, "23:59") });
   const [day1, day2] = r.days;

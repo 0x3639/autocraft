@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { ciPass } from "../src/autoci/index.ts";
-import { finalOutput } from "../src/autoci/report.ts";
+import { finalOutput, LOG_TEXT_MAX } from "../src/autoci/report.ts";
 import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../src/worker/node.ts";
 import type { TaskResult, TaskStep } from "../web/src/api/types.ts";
 import { parseChecks } from "../src/github/pr-checks.ts";
@@ -123,4 +123,20 @@ test("the default branch's run that could not run runs again, a bounded number o
   now += 24 * 60 * 60_000;
   await run();
   assert.equal((await tasks(w)).length, tasksMade, "past the series the head stays red");
+});
+
+test("a failed run's check text holds the failed step's end first, then the other steps, under the limit with balanced fences", () => {
+  const step = (name: string, n: number, tag: string) => Array.from({ length: n }, (_, i) => `${name} ${tag} line ${i} ${"x".repeat(60)}`).join("\n") + "\n```\n";
+  const t = {
+    state: "failed", summary: null, plan: [{ name: "build" }, { name: "test" }], results: [
+      { step: "build", exitCode: 0, durationMs: 1000 }, { step: "test", exitCode: 1, durationMs: 1000 },
+    ],
+  } as unknown as Parameters<typeof finalOutput>[0];
+  const out = finalOutput(t, "tail", 0, [{ step: "build", text: step("build", 600, "b") }, { step: "test", text: step("test", 600, "t") }]);
+  const text = out.text ?? "";
+  assert.ok(text.length <= LOG_TEXT_MAX);
+  assert.ok(text.includes("test t line 599"));
+  assert.ok(text.includes("earlier lines left out"));
+  assert.ok(text.indexOf("### test") < text.indexOf("### build"));
+  assert.equal((text.match(/^```/gm) ?? []).length % 2, 0);
 });

@@ -243,7 +243,7 @@ export async function ownTaker(db: Db, login: string, c: { prompt_id: string; re
  */
 export async function interactiveTaker(db: Db, login: string, c: { prompt_id: string; repos: readonly string[]; tier: Tier }, nowMs: number = Date.now()): Promise<boolean> {
   const v = await loadView(db, nowMs), canWrite = canWriteOf(v.snapshot), self = login.toLowerCase();
-  return takersIn(v).some((r) => r.login.toLowerCase() !== self && slotsOf(settingsOf(v.snapshot, r.login).interactiveSlots, r.role) > 0 && !r.manual && r.tiers.has(c.tier) && runnerTakes(r, c, canWrite))
+  return takersIn(v).some((r) => r.login.toLowerCase() !== self && slotsOf(settingsOf(v.snapshot, r.login), r.role) > 0 && !r.manual && r.tiers.has(c.tier) && runnerTakes(r, c, canWrite))
     || takerTestIn(v)({ ...c, forLogin: login });
 }
 

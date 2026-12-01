@@ -2,7 +2,7 @@
 import type { Db } from "../db/index.ts";
 import { claimEffect, dueEffects, hasEarlierPending, insertEffects, recordEffectFailed, settleEffect } from "../data/effects/index.ts";
 import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
-import { itemId, type ItemKey } from "../item/contract.ts";
+import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { onRegression } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
@@ -93,6 +93,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       const failed = await db.write(async () => {
         if (!(await settleEffect(db, row.id, { state: "failed", tries, doneAt: now, error: outcome.error }))) return false;
         await recordEffectFailed(db, row, outcome.error, now);
+        if (row.effect.kind === "carry-pr") await carryFailed(db, row.effect, outcome.error, now);
         return true;
       });
       if (failed) {
@@ -117,6 +118,15 @@ async function settleDone(db: Db, row: EffectRow, now: string, result: unknown):
     if (row.effect.kind === "rerun-failed") await markChecksRerun(db, row.effect.item, row.effect.head, now);
     return true;
   });
+}
+
+/**
+ * A carry that failed for good ends: the carried PR's wait on it would otherwise never end, so its refusal is asked or answered
+ * there as without a carry (ItemEvent `carry-ended`). Emitted in the write that settles the effect failed: the event's inbox row
+ * commits with it and is applied (or retried) from there, so the wait always ends.
+ */
+async function carryFailed(db: Db, e: Extract<Effect, { kind: "carry-pr" }>, error: string, now: string): Promise<void> {
+  await emit(db, { kind: "carry-ended", item: e.item, at: now, key: carryEndedKey(e.item, e.head, e.at), head: e.head, since: e.at, why: `the carry failed: ${error}` });
 }
 
 /** Kinds no next() wait sends (bookkeeping, often in bulk): their holding back changes no item's step. */

@@ -1,13 +1,13 @@
 // view(item): everything a surface shows (design 8.3). Status comment, Discord, MCP get_item and the dashboard render it. T1.9.
 import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Question, View, ViewLabel } from "./contract.ts";
-import { itemId } from "./contract.ts";
+import { itemId, proposalOf } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import { ciMedianMsOf, fullReviewedAtHead, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
 import { liveTasks, planTasksOf, runsOf } from "../data/task/index.ts";
 import { currentPlan, planRevisions } from "../task/plan.ts";
-import { loadWorkspaces } from "../data/build/index.ts";
-import { loadCalls, loadQueue } from "../data/runners/index.ts";
+import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
+import { loadQueue } from "../data/runners/index.ts";
 import { queueViewIn } from "../remote/queue-view.ts";
 import { loadView } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
@@ -26,7 +26,7 @@ async function runnerOf(db: Db, task: Task | null): Promise<string | null> {
   return runs.find((r) => r.endedAt === null)?.runner?.login ?? null;
 }
 
-/** The queued call a running task's run waits on: its run's workspace is bound to a call no Task Runner took yet. */
+/** The queued call a running task's run waits on: a call bound to its run's workspace (its turn, or a review's pass) that no Task Runner took yet. */
 type HeldCall = { callId: number; runner: string | null };
 
 async function heldCallOf(db: Db, task: Task | null): Promise<HeldCall | null> {
@@ -34,9 +34,10 @@ async function heldCallOf(db: Db, task: Task | null): Promise<HeldCall | null> {
   const run = (await runsOf(db, task.id)).find((r) => r.endedAt === null);
   if (!run?.workspaceId) return null;
   const ws = (await loadWorkspaces(db, { ids: [Number(run.workspaceId)] })).get(Number(run.workspaceId));
-  const callId = ws?.remote_call_id == null ? null : Number(ws.remote_call_id);
-  if (callId === null || (await loadCalls(db, [callId])).get(callId)?.state !== "queued") return null;
-  return { callId, runner: run.runner?.login ?? null };
+  const live = ws ? (await liveBoundCalls(db, [ws])).get(ws.id) ?? [] : [];
+  const queued = live.find((c) => c.state === "queued");
+  if (!queued) return null;
+  return { callId: queued.id, runner: run.runner?.login ?? null };
 }
 
 /**
@@ -68,9 +69,8 @@ async function queueFor(db: Db, row: ItemRow, queues: ReadonlyMap<string, MergeQ
   const queue = queues.get(row.item.repo) ?? await queueOf(db, row.item.repo);
   const at = queue.entries.findIndex((e) => itemId(e.item) === itemId(row.item));
   if (at < 0) return null;
-  const batch = row.wait?.kind === "ci" ? (row.wait.detail.batch ?? null) : null;
-  const landing = row.wait?.kind === "item" && row.wait.detail.why === "car-landing" ? row.wait.detail.batch : undefined;
-  return { place: at + 1, of: queue.entries.length, batch, ...(landing !== undefined ? { landing } : {}) };
+  const d = row.wait?.kind === "ci" ? row.wait.detail : null;
+  return { place: at + 1, of: queue.entries.length, batch: d?.batch ?? null, ...(d?.car ? { car: d.car } : {}) };
 }
 
 /** One item's view inputs; `held`: its running task's queued call, whose reason heldWhy reads for the whole batch. */
@@ -157,7 +157,10 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
       heldBy: row.parked?.kind === "hold" ? row.parked.by : null,
       answeredBy: answered?.actor ?? null,
     },
-    question: question ? { id: question.id, kind: question.kind, text: question.text, yesRuns: yes, yesLine: commandsText(yes), options: question.options } : null,
+    question: question ? {
+      id: question.id, kind: question.kind, text: question.text, yesRuns: yes, yesLine: commandsText(yes), options: question.options,
+      ...(proposalOf(question) && proposalOf(question)!.via !== "github" ? { offGithub: true as const } : {}),
+    } : null,
     parts: row.parts,
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
     queue: o.queue,

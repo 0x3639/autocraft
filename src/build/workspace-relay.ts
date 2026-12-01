@@ -6,7 +6,7 @@
 import { allocation } from "../agents/call.ts";
 import type { Db } from "../db/index.ts";
 import {
-  addWorkspaceCalls, claimQueuedCalls, countKeptImages, loadCallResult, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
+  addWorkspaceCalls, callWorkspaceId, claimQueuedCalls, countKeptImages, loadCallResult, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
 } from "../data/build/index.ts";
 import { scaled } from "../remote/time-scale.ts";
 import { assertFence } from "../db/fence.ts";
@@ -39,9 +39,11 @@ export type ToolSession = Pick<WorkspaceSession, "call"> & Partial<Pick<Workspac
 const refusal = (why: string): WorkspaceToolResult => ({ text: `refused: ${why}`, isError: true });
 const iso = (): string => new Date().toISOString();
 
-/** The live workspace bound to a remote call, if any. */
+/** The live workspace whose tools a remote call uses (the session's own call, or a read-only sibling beside it), if any. */
 async function boundWorkspace(db: Db, callId: number): Promise<{ id: number } | undefined> {
-  return [...(await loadWorkspaces(db, { remoteCallIds: [callId] })).values()].find((w) => (LIVE_STATES as readonly string[]).includes(w.state));
+  const id = await callWorkspaceId(db, callId);
+  const w = id === null ? undefined : (await loadWorkspaces(db, { ids: [id] })).get(id);
+  return w && (LIVE_STATES as readonly string[]).includes(w.state) ? w : undefined;
 }
 
 /** Resolves a waiter early: `poke` before `wait` makes the next wait return at once. */
@@ -71,7 +73,7 @@ class Waker {
 }
 
 /** The model-facing part of a settled row's result (the session's bookkeeping stays in the row). */
-function parseResult(text: string): WorkspaceToolResult {
+export function parseResult(text: string): WorkspaceToolResult {
   try {
     const o = JSON.parse(text) as WorkspaceToolResult;
     if (typeof o?.text === "string") {
@@ -152,7 +154,7 @@ async function abandon(db: Db, workspaceId: number, runId: number | null, id: nu
  * Once the session has a result's images, the row keeps their bytes while the session has kept fewer than KEPT_IMAGES;
  * past that it keeps only their type, size and hash. The rest of the result stays as the record.
  */
-async function settleImages(db: Db, workspaceId: number, runId: number | null, id: number, stored: string): Promise<void> {
+export async function settleImages(db: Db, workspaceId: number, runId: number | null, id: number, stored: string): Promise<void> {
   if (await countKeptImages(db, workspaceId, runId, id) < KEPT_IMAGES) return;
   const stubbed = stubbedImages(stored, "session image limit");
   if (stubbed !== null) await stubRows(db, [{ id, stored, stubbed }]);

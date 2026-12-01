@@ -2,7 +2,7 @@
 // end or reopening the mirror shows for a row in any state, and check invariants I1–I5. A sweep that changes an item's state
 // counts in health as a missed event. T1.3.
 import type { Db } from "../db/index.ts";
-import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId } from "./contract.ts";
+import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
 import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import type { Question } from "./contract.ts";
@@ -185,8 +185,9 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
     if (main) add("I3", main);
   }
 
-  // I4: asking exactly with one open question.
-  const open = live.questions.filter((q) => q.state === "open");
+  // I4: asking exactly with one open question. A proposal (the router's reading of an unclear message) is an offer beside the
+  // workflow, open in any state but parked, merged or closed, so it counts for neither.
+  const open = live.questions.filter((q) => q.state === "open" && !proposalOf(q));
   if (row.state === "asking" && open.length !== 1) add("I4", `asking with ${open.length} open questions`);
   if (row.state !== "asking" && open.length) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
 

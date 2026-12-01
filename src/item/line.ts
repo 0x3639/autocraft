@@ -1,8 +1,9 @@
 // The one state line (design 5.1, 8.3), for every state, wait kind and question kind, through i18n. Each names what ends it. T1.9.
-import type { ItemRow, Question, RunnerWhy, Wait } from "./contract.ts";
+import type { ItemRow, Question, Wait } from "./contract.ts";
 import { delayedAfter, UPSTREAM_POLL_MS } from "./contract.ts";
 import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
 import type { Command } from "../commands/contract.ts";
+import type { CloseWait } from "../merge/train/types.ts";
 import type { Task } from "../task/contract.ts";
 import { locale as activeLocale, setLocale, t } from "../i18n/index.ts";
 
@@ -39,6 +40,7 @@ export function commandText(c: Command): string {
     case "fix": return c.parts ? `fix ${c.parts.join(", ")}` : "fix-up";
     case "drop": return `drop ${c.part}`;
     case "do": return `${c.form === "push" ? "do" : "ask"} ${oneLine(c.instructions, 80)}`;
+    case "answer": return `answer: ${oneLine(c.instructions, 80)}`;
     case "ask-author": return c.words ? `ask author ${oneLine(c.words, 80)}` : "ask author";
     case "weight": return `weight ${c.weight}`;
     case "ignore": return `ignore ${c.target}`;
@@ -59,12 +61,6 @@ export function commandsText(commands: Command[]): string {
 export type Said = { line: string; head: string };
 
 const said = (line: string, head: string): Said => ({ line, head });
-
-/** A person's Task Runner state as a runner wait names it in parentheses. */
-const runnerState = (why: Exclude<RunnerWhy, "not-opted-in">): string => ({
-  offline: t("offline"), busy: t("all slots busy"), "quota-held": t("holding back for its usage reserve"), "login-refresh": t("waiting for its login to refresh"),
-  "not-ready": t("not ready to take work"), "no-model": t("it offers no model this task needs"), "manual-only": t("set to manual only"),
-})[why];
 
 /** Free text inside a headline: up to its first `;`, without parenthesised asides. */
 const plain = (s: string): string => s.split(";")[0]!.replace(/\s*\([^()]*\)/g, "");
@@ -121,6 +117,7 @@ export function stateSaid(row: ItemRow, o: { question: Question | null; task: Ta
       case "asking":
         return o.question ? questionSaid(o.question) : said(t("Needs an answer; ends when a maintainer answers."), t("Needs an answer"));
       case "parked":
+        if (row.parked?.kind === "hold" && row.updateFirst?.why) return said(t("On hold: the work asked for after the update needs its merge, and {why}; ends with the next command.", { why: row.updateFirst.why }), t("On hold"));
         return row.parked?.kind === "backlog"
           ? said(t("In the backlog (put there by {login}); ends when a maintainer starts it.", { login: row.parked.by }), t("In the backlog"))
           : said(t("On hold (held by {login}); ends when a maintainer says resume.", { login: row.parked?.by ?? "a maintainer" }), t("On hold"));
@@ -137,6 +134,17 @@ export function waitLine(wait: Wait, locale?: string): string {
   return inLocale(locale, () => waitSaid(wait).line);
 }
 
+/** A PR in the merge queue: what the close rule waits for before a car takes it (CiWait `close`), when the train told it. */
+function queueSaid(close: CloseWait | undefined): Said {
+  const head = t("Waiting in the merge queue for the next car");
+  if (!close) return said(t("Waiting in the merge queue for the next car; ends when a car takes it."), head);
+  const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
+    : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car") : t("a running car to finish");
+  return close.until
+    ? said(t("Waiting in the merge queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
+    : said(t("Waiting in the merge queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
+}
+
 function waitSaid(wait: Wait): Said {
   switch (wait.kind) {
     case "ci": {
@@ -147,31 +155,21 @@ function waitSaid(wait: Wait): Said {
           ? said(t("Waiting for {checks} to pass on the default branch; ends when it is green there.", { checks }), t("Waiting for {checks} to pass on the default branch", { checks: plain(checks) }))
           : said(t("Waiting for the default branch's failing checks to pass; ends when it is green there."), t("Waiting for the default branch's failing checks to pass"));
       }
-      if (d.refused && d.required?.length) {
-        if (d.required.length === 1) {
-          const check = d.required[0]!;
-          return said(t("Waiting for {check} to pass on the default branch: GitHub requires it to merge; ends when it is green there.", { check }),
-            t("Waiting for {check} to pass on the default branch: GitHub requires it to merge", { check: plain(check) }));
-        }
-        const checks = d.required.join(", ");
-        return said(t("Waiting for {checks} to pass on the default branch: GitHub requires them to merge; ends when they are green there.", { checks }),
-          t("Waiting for {checks} to pass on the default branch: GitHub requires them to merge", { checks: plain(checks) }));
-      }
-      if (d.refused) return said(t("The merge found CI not ready ({reason}); ends when the PR's checks or the default branch's CI change.", { reason: oneLine(d.refused, 120) }), t("The merge found CI not ready"));
       if (d.batch !== undefined && d.held && d.until) {
         const until = when(d.until);
-        return said(t("Batch {batch} did not merge ({reason}); it is tried again at {until}.", { batch: d.batch, reason: oneLine(d.held, 160), until }), t("Batch {batch} is tried again at {until}", { batch: d.batch, until }));
+        return said(t("Merge car {batch} did not land ({reason}); it is tried again at {until}.", { batch: d.batch, reason: oneLine(d.held, 160), until }), t("Merge car {batch} is tried again at {until}", { batch: d.batch, until }));
       }
       if (d.batch !== undefined && d.reruns && !wait.ref.startsWith("queue:")) {
-        return said(t("Rerunning batch {batch}'s failed CI once; ends when the rerun finishes.", { batch: d.batch }), t("Rerunning batch {batch}'s failed CI once", { batch: d.batch }));
+        return said(t("Rerunning merge car {batch}'s failed CI; ends when the rerun finishes.", { batch: d.batch }), t("Rerunning merge car {batch}'s failed CI", { batch: d.batch }));
       }
       const head = short(d.head);
+      const car = d.car ? t("car {index} of {of}", { index: d.car.index, of: d.car.of }) : null;
       const subject = wait.ref.startsWith("queue:")
-        ? said(t("Waiting for the merge queue to place it in a batch; ends when a batch takes it or it merges directly."), t("Waiting for the merge queue to place it in a batch"))
+        ? queueSaid(d.close)
         : d.batch !== undefined
           ? d.total === 0
-            ? said(t("Waiting for CI on batch {batch} to report; ends when the checks settle.", { batch: d.batch }), t("Waiting for CI on batch {batch} to report", { batch: d.batch }))
-            : said(t("Waiting for CI on batch {batch} ({running} of {total} checks running); ends when the checks settle.", { batch: d.batch, running: d.running, total: d.total }), t("Waiting for CI on batch {batch}", { batch: d.batch }))
+            ? said(t("Waiting for CI on merge car {batch}{place} to report; ends when the checks settle.", { batch: d.batch, place: car ? ` (${car})` : "" }), t("Waiting for CI on merge car {batch} to report", { batch: d.batch }))
+            : said(t("Waiting for CI on merge car {batch} ({place}{running} of {total} checks running); ends when the checks settle.", { batch: d.batch, place: car ? `${car}, ` : "", running: d.running, total: d.total }), t("Waiting for CI on merge car {batch}", { batch: d.batch }))
           : d.build
             ? said(t("Waiting for AutoCraft's build and test of {head} (the repo has no CI); ends when it finishes or the head changes.", { head }), t("Waiting for AutoCraft's build and test of {head}", { head }))
             : d.total === 0 && d.restart
@@ -187,8 +185,6 @@ function waitSaid(wait: Wait): Said {
       const ends = t("ends when a runner claims the {task} task.", { task: d.task });
       const theirs = login ? t("Waiting for {login}'s Task Runner", { login }) : "";
       if (d.shared && login) return said(t("Waiting for a shared Task Runner (all slots busy) or {login}'s Task Runner; {ends}", { login, ends }), t("Waiting for a shared Task Runner"));
-      if (d.author && login && d.why && d.why !== "not-opted-in")
-        return said(t("Waiting for {login}'s Task Runner ({state}), the author's: no other Task Runner can take this task; {ends}", { login, state: runnerState(d.why), ends }), theirs);
       if (d.why === "offline" && login)
         return said(t("Waiting for {login}'s Task Runner (offline{since}); {ends}", { login, since: d.offlineSince ? t(" since {at}", { at: when(d.offlineSince) }) : "", ends }), theirs);
       if (d.why === "quota-held" && login) return said(t("Waiting for {login}'s Task Runner (holding back for its usage reserve); {ends}", { login, ends }), theirs);
@@ -233,7 +229,11 @@ function waitSaid(wait: Wait): Said {
         case "log": return said(t("Waiting for GitHub to provide the CI log; ends when it is readable."), t("Waiting for GitHub to provide the CI log"));
         case "changes-requested": {
           const reviewer = d.reviewer ?? t("A reviewer");
-          return said(t("{reviewer} requested changes; ends when they approve or dismiss the review.", { reviewer }), t("{reviewer} requested changes", { reviewer }));
+          return said(t("{reviewer} requested changes; ends when they approve, the review is dismissed, or they send a command on the item.", { reviewer }), t("{reviewer} requested changes", { reviewer }));
+        }
+        case "carry": {
+          const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
+          return said(t("AutoCraft cannot push to the author's fork{reason}: it opens a pull request of its own that keeps the author's commits, and closes this one; the work goes on there.", { reason }), t("Carried to a pull request of AutoCraft's own"));
         }
         case "mirror": return said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives."), t("Waiting for the mirror to catch up with GitHub"));
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
@@ -258,8 +258,6 @@ function waitSaid(wait: Wait): Said {
       const other = d.hidden ? t("a private repository's PR") : d.item ? itemName(d.item) : d.batch !== undefined ? t("batch {n}", { n: d.batch }) : refTail(wait.ref);
       switch (d.why) {
         case "implementation-pr": return said(t("Waiting for the implementation PR {other}; ends when it merges or closes.", { other }), t("Waiting for the implementation PR {other}", { other }));
-        case "car-landing": return said(t("Waiting for {other} to land: merging this PR now would make that batch's CI stale; ends when the batch merges or ends.", { other }), t("Waiting for {other} to land", { other }));
-        case "car-ahead": return said(t("Waiting for {other}, the car ahead in the batch; ends when it merges or leaves the batch.", { other }), t("Waiting for {other}, the car ahead in the batch", { other }));
         case "blocker": return said(t("Blocked by {other}; ends when it merges, closes or moves.", { other }), t("Blocked by {other}", { other }));
         case "upstream-pr": return said(t("Waiting for the upstream PR {other}; ends when it merges or closes.", { other }), t("Waiting for the upstream PR {other}", { other }));
         case "update-line": return said(t("Waiting for its turn in the update line behind {other}; ends when that update finishes.", { other }), t("Waiting for its turn in the update line behind {other}", { other }));

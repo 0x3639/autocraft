@@ -3,7 +3,7 @@
 // asks failed-twice instead of the same task starting forever (a ci-fix "not the PR's" ends so too).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { itemId, type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
+import { type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
 import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { stopsOfRuns } from "../src/data/task/stops.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
@@ -27,8 +27,8 @@ const PARTS: Part[] = [
 function world(kind: Task["kind"], trigger: TaskTrigger) {
   const row: ItemRow = {
     item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: null, acceptedHead: HEAD, seenHead: null, weight: 5,
-    parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, triesSince: null,
-    wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 0, updatedAt: T0,
+    parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null,
+    wait: null, parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 0, updatedAt: T0,
   };
   const s = { row, tasks: new Map<number, Task>(), runs: new Map<number, TaskRun>(), lines: [] as string[], asked: [] as Question[] };
   let ids = 0;
@@ -75,7 +75,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
         github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
-        merge: { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } as unknown as Facts;
     },
     next,
@@ -182,7 +182,7 @@ test("fix: a push marks the trigger's parts; a fix that finds them already made 
   }
 });
 
-test("ci-fix: a push ends pushed; a failure that is not the PR's counts as a try while CI stays red", async () => {
+test("ci-fix: a push ends pushed; a failure that is not the PR's is no failed try, so its ends ask nobody", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   try {
@@ -199,9 +199,8 @@ test("ci-fix: a push ends pushed; a failure that is not the PR's counts as a try
 
     const { ends, w: w2 } = await nothingTwice(db, ciFixKind, trigger, { outcome: "nothing-to-do", summary: "The default branch fails the same test", notThePrs: true });
     assert.ok(ends.every((e) => e.end === "outcome" && e.outcome === "nothing-to-do" && e.result.notThePrs === true));
-    assert.equal(w2.s.asked.length, 1);
-    assert.equal(w2.s.asked[0]!.kind, "failed-twice");
-    assert.ok(itemId(w2.s.asked[0]!.item) === itemId(item));
+    // next() goes on from such ends (an update, a rerun) and asks only after both (test/item-next.test.ts).
+    assert.equal(w2.s.asked.length, 0, "no failed-twice question");
   } finally {
     await t.close();
   }

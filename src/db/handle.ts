@@ -54,6 +54,12 @@ export interface Engine {
    * how `together` fuses a wave. Absent where reads cost no round trip (SQLite), which runs a wave's reads in turn.
    */
   fuse?(k: Kysely<DB>, nodes: readonly OperationNode[]): CompiledQuery<Row>;
+  /**
+   * Runs a SELECT outside any transaction at once, on a connection that no transaction of this process holds (SQLite's
+   * reader connections). Absent where such a read never waits for a transaction anyway (the Postgres pool), or where no
+   * second connection can open (SQLite in memory), which runs it on `kysely`.
+   */
+  read?(text: string, args: readonly unknown[]): Promise<Row[]>;
   /** An engine whose statements see tracked repos only (src/db/scoped.ts): this one with its views, or a new one. */
   scope(): Promise<Engine>;
   /** The transaction settings for `mode` (the driver turns them into its BEGIN). */
@@ -214,6 +220,12 @@ function jsonRows(v: unknown): Record<string, unknown>[] {
   return rows;
 }
 
+/** Kysely statements that write, also when they return rows. */
+const WRITE_NODE = /^(?:Insert|Update|Delete|Merge)QueryNode$/;
+
+/** Raw statement text that only reads. */
+const SELECT_TEXT = /^\s*select\b/i;
+
 /** Copies, so a caller that changes its rows does not change another's. */
 const copies = (rows: readonly unknown[]): unknown[] => rows.map((r) => ({ ...(r as object) }));
 
@@ -268,6 +280,16 @@ export class Handle implements QueryDb {
     return undefined;
   }
 
+  /**
+   * On SQLite, refuses a statement that may write inside `db.read` before it reaches the connection, as Postgres refuses it
+   * in a read-only transaction: the snapshot may run on the writer connection (in memory, or not in WAL mode), where it
+   * would write.
+   */
+  #refuseInRead(reads: boolean): void {
+    if (this.dialect === "postgres" || reads) return;
+    if (this.#current()?.mode === "read") throw new Error("a write inside db.read: a read snapshot cannot write");
+  }
+
   get k(): Kysely<DB> {
     return this.#current()?.trx ?? this.#engine.kysely;
   }
@@ -278,6 +300,7 @@ export class Handle implements QueryDb {
 
   async all<O>(q: Compilable<O>, o?: QueryOpts): Promise<O[]> {
     const c = q.compile();
+    this.#refuseInRead(!WRITE_NODE.test(c.query.kind));
     const shared = this.#sharedReads();
     if (!shared || this.#current()) return [...(await this.#query(q, c, this.k, o))] as O[];
     if (c.query.kind !== "SelectQueryNode") return [...(await this.#forgetting(() => this.#query(q, c, this.k, o)))] as O[];
@@ -315,10 +338,17 @@ export class Handle implements QueryDb {
 
   async #direct(c: CompiledQuery<unknown>, k: Kysely<DB>, o: QueryOpts | undefined): Promise<readonly unknown[]> {
     try {
-      return (await k.executeQuery(c)).rows;
+      return await this.#execute(c, k);
     } catch (e) {
       throw labelled(e, o?.label);
     }
+  }
+
+  /** Runs `c` on `k`; a SELECT outside any transaction runs on the engine's reader where it has one. */
+  async #execute(c: CompiledQuery<unknown>, k: Kysely<DB>): Promise<readonly unknown[]> {
+    const read = this.#engine.read;
+    if (read && k === this.#engine.kysely && c.query.kind === "SelectQueryNode") return await read(c.sql, c.parameters);
+    return (await k.executeQuery(c)).rows;
   }
 
   /** Queues a read in the wave of `k`, which goes out at the end of this turn (or earlier, when a write flushes it). */
@@ -369,7 +399,7 @@ export class Handle implements QueryDb {
   /** Runs one read, or several identical ones as one, on `k`. */
   async #lone(k: Kysely<DB>, same: readonly Member[]): Promise<void> {
     try {
-      const rows = (await k.executeQuery(same[0]!.c)).rows;
+      const rows = await this.#execute(same[0]!.c, k);
       same.forEach((m, i) => m.resolve(i ? copies(rows) : rows));
     } catch (e) {
       for (const m of same) m.reject(labelled(e, m.label));
@@ -544,6 +574,7 @@ export class Handle implements QueryDb {
 
   async run(q: Compilable<unknown>): Promise<RunResult> {
     const compiled = q.compile();
+    this.#refuseInRead(compiled.query.kind === "SelectQueryNode");
     const m = this.#meters.getStore();
     if (m) m.statements++;
     const r = await this.#settingsWrite(compiled.sql, () => this.#forgetting(() => this.k.executeQuery(compiled)));
@@ -553,6 +584,7 @@ export class Handle implements QueryDb {
 
   prepare(text: string): Statement {
     const exec = async (op: Op, args: Args) => {
+      if (op === "run") this.#refuseInRead(SELECT_TEXT.test(text));
       const m = this.#meters.getStore();
       if (m) m.statements++;
       const go = () => this.#engine.exec(op, text, args, this.#current());
@@ -608,14 +640,15 @@ export class Handle implements QueryDb {
     await old.close();
   }
 
-  script(text: string): Promise<void> {
+  async script(text: string): Promise<void> {
+    this.#refuseInRead(SELECT_TEXT.test(text));
     const m = this.#meters.getStore();
     if (m) m.statements++;
-    return this.#forgetting(() => this.#engine.script(text, this.#current()));
+    return await this.#forgetting(() => this.#engine.script(text, this.#current()));
   }
 
   async read<T>(fn: () => Promise<T>): Promise<T> {
-    // On SQLite a wave waiting outside would wait for the snapshot's connection, which `fn` may be waiting on.
+    // On SQLite in memory a wave waiting outside would wait for the snapshot's connection, which `fn` may be waiting on.
     if (this.#together.getStore()) await this.#flush(this.#current()?.trx ?? this.#engine.kysely);
     return await this.#transaction("read", fn, {});
   }
