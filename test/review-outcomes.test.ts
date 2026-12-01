@@ -33,7 +33,7 @@ function row(over: Partial<ItemRow> = {}): ItemRow {
   return {
     item: { repo: REPO, number: 7 }, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null,
     acceptedHead: HEAD, seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, mergeHeld: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW, ...over,
+    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW, ...over,
   };
 }
 
@@ -46,9 +46,9 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", defaultHead: null, author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
-    ci: { head: HEAD, state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+    ci: { head: HEAD, state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
     review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 12, recommendation: null },
-    merge: { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+    merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
     ...over,
   };
 }
@@ -131,7 +131,7 @@ test("a paused repo still merges what ends the pause, and the pause lifts once t
   const [id] = await insertEffects(db, effects, at);
   await tripForPostMerge(db, merged, review.id, result, at, new Set(effects.map((e) => e.key!)));
   const deps: Partial<FactsDeps> = {
-    freshness: async () => ({ unknown: "no git in this test" }), layerHealthy: async () => true,
+    layerHealthy: async () => true,
     ownDiffs: async () => ({ ok: false, error: "no git in this test" }), readHead: async () => { throw new Error("no CI logs in this test"); },
   };
   const pausedMerge = async (n: number) => (await loadFacts(db, { repo: "demo", number: n }, NOW, deps))!.paused.merge?.ref ?? null;

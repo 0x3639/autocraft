@@ -21,7 +21,7 @@ import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
-import { loadFacts, prefetchFreshness, workspaceSlotFree } from "../item/facts.ts";
+import { loadFacts, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
@@ -316,13 +316,12 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
 
 /**
  * Ends a run and applies its end to the item in one transaction, so the item is never working without a claimed run (I2).
- * Freshness reads git, so it is read before the transaction, as the reducer does on its own. When the reducer fails, the end
+ * When the reducer fails, the end
  * is written alone and its event is sent again by the next task step (the ended run of a running task). False when the
  * run had ended.
  */
 async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string): Promise<boolean> {
   const event = endEvent(task, runId, end, at);
-  await prefetchFreshness(db, task.item).catch(() => []);
   try {
     return await db.write(async () => {
       if (!(await endRun(db, runId, end, { at }))) return false;

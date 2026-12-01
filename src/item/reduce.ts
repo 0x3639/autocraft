@@ -10,9 +10,9 @@ import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
-import { releaseFailedBatch } from "../data/merge/index.ts";
+import { releaseEjection, releaseFailedBatch } from "../data/merge/index.ts";
 import { resolutionBranches } from "../data/landing/index.ts";
-import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
+import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins } from "./facts.ts";
 import { causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, withdraw } from "./questions.ts";
@@ -78,16 +78,14 @@ export type ReduceDeps = {
   emit: typeof emit;
   /** Sets aside the failed batch a PR failed alone in, when it still holds the head (Intent.release). */
   releaseFailedBatch: typeof releaseFailedBatch;
+  /** Sets aside the train's ejection of the PR at its head (Intent.release), when no batch-era batch holds it. */
+  releaseEjection: typeof releaseEjection;
   /** Ends what the tasks this step cancelled hold outside their rows: calls, a read-only session, gate build tasks (src/task/stop.ts). */
   stopTasks: typeof stopTasks;
   /** Ends the sessions and workspaces of an item that stopped (parked, merged, closed). */
   endItemSessions: typeof endItemSessions;
   /** An item's autorepin pins from GitHub, for the registered poll; called outside the transaction. */
   readPins: typeof readPins;
-  /** Freshness read from git into the loader's cache, before the transaction; called outside it. */
-  prefetchFreshness: typeof prefetchFreshness;
-  /** Freshness answers the transaction missed, read after its commit; called outside it. */
-  fetchFreshness: typeof fetchFreshness;
   /** A rule-approved PR head's sensitive-content reasons from GitHub into the loader's cache, before the transaction. */
   prefetchSensitive: typeof prefetchSensitive;
   /** An open PR's failed head logs and unseen workflow diffs from GitHub and git into the loader's caches, before the transaction. */
@@ -111,7 +109,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
-  releaseFailedBatch, readPins, prefetchFreshness, fetchFreshness, prefetchSensitive, prefetchReads,
+  releaseFailedBatch, releaseEjection, readPins, prefetchSensitive, prefetchReads,
   trackedRepos: async (db) => [...(await loadTrackedRepos(db)).keys()],
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
   stopTasks: (db, ids, at) => stopTasks(db, ids, at),
@@ -174,9 +172,6 @@ export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "rec
 // ---- the pure part --------------------------------------------------------------------------------------------------------
 
 const LIVE: TaskState[] = ["queued", "running"];
-
-/** Events whose step can set the merge goal, so freshness is read before it whatever the row's goal. */
-const MAY_MERGE: readonly EventKind[] = ["command", "answer", "auto-eligible"];
 
 /**
  * Item events that most often change nothing (a reading of what next() read already, a comment from someone the item does
@@ -258,8 +253,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   const f = ctx.facts;
   const fns = ctx.fns ?? REDUCE_DEPS;
   const author = f?.github.author ?? null;
-  // A stale refusal is about the default branch, not the PR's checks or mergeability: it stays until the head moves or a merge starts.
-  const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.stale) row.mergeRefused = null; };
+  // A conflict onto a car's base is about the train, not the PR's checks or mergeability: it stays until the head moves or a merge starts.
+  const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.conflict) row.mergeRefused = null; };
   switch (event.kind) {
     case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed": case "message":
       break;
@@ -289,7 +284,6 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "head-moved": {
       row.triesSince = event.at;
       if (row.mergeRefused && row.mergeRefused.head !== event.head) row.mergeRefused = null;
-      if (row.mergeHeld && row.mergeHeld.head !== event.head) row.mergeHeld = null;
       if (row.mergeStarted && row.mergeStarted.head !== event.head) row.mergeStarted = null;
       if (!event.own) {
         if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
@@ -321,7 +315,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       // changes (design 6.2): next() offers the merge again, and the mechanics refuse once more if the rule still holds.
       const r = row.mergeRefused;
       const approval = event.kind === "mergeable-changed" || event.state.toUpperCase() === "APPROVED";
-      if (r && !r.canClear && !r.missingToken && approval) row.mergeRefused = null;
+      if (r && !r.canClear && approval) row.mergeRefused = null;
       break;
     }
     case "comment":
@@ -340,7 +334,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, parked: null, triesSince: event.at });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, triesSince: event.at });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -378,7 +372,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const yes = event.commands.every((c) => c.word === "yes" || c.word === "merge");
       // A yes on a merge refusal only a person can clear: they cleared it, so the merge is tried again.
       if (yes && q.cause.kind === "cannot" && q.cause.rule === "human-review" && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
-      if (batch && yes && f?.kind === "pr" && f.merge.failedAlone?.batch === batch.id) {
+      if (batch && yes && f?.kind === "pr" && f.merge.ejected?.car === batch.id) {
         out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${event.by.login} answered: ${event.text}` };
       }
       return out;
@@ -392,7 +386,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
       // at the head counts as the failed try that asks.
       const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
-      if (batch && end.end === "outcome" && end.outcome === "nothing-to-do" && f?.kind === "pr" && f.merge.failedAlone?.batch === batch.id
+      if (batch && end.end === "outcome" && end.outcome === "nothing-to-do" && f?.kind === "pr" && f.merge.ejected?.car === batch.id
         && task.headAtStart === f.github.head && triesOf(f, task).work === 0) {
         it.release = { batch: batch.id, head: f.github.head, by: "core", why: end.result?.notThePrs ? "the CI fix found the failure is not the PR's" : "the CI fix found nothing to fix" };
       }
@@ -410,31 +404,45 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
         case "merge-started":
           row.mergeStarted = { head: m.head, at: event.at, call: m.call };
           row.mergeRefused = null;
-          row.mergeHeld = null;
           break;
         case "merged":
           row.mergeStarted = null;
           row.mergeQueued = null;
           row.mergeRefused = null;
-          row.mergeHeld = null;
           row.requests = [];
           it.merged = m.sha;
           break;
-        case "refused":
+        case "refused": {
+          // A batch-era refusal may also name a conflict resolution that no longer merges with the default branch.
+          const conflict = "conflict" in m ? m.conflict : undefined;
           row.mergeStarted = null;
           row.mergeRefused = {
-            head: m.head, at: event.at, reason: m.reason, canClear: m.canClear, missingToken: !!m.missingToken,
-            ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.stale ? { stale: true } : {}), ...(m.main !== undefined ? { main: m.main } : {}),
-            ...(m.required?.length ? { required: m.required } : {}), ...(m.conflict ? { conflict: m.conflict } : {}), ...(m.batch !== undefined ? { batch: m.batch } : {}),
+            head: m.head, at: event.at, reason: m.reason, canClear: m.canClear,
+            ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.main !== undefined ? { main: m.main } : {}),
+            ...(conflict ? { conflict } : {}), ...(m.batch !== undefined ? { batch: m.batch } : {}),
           };
           break;
+        }
+        // The head, or its resolution, does not merge onto a car's base: next() starts a conflict task onto that base (check 13).
+        case "needs-resolution": {
+          const resolution = f?.kind === "pr" && f.github.head === m.head ? f.landing.resolution : null;
+          row.mergeRefused = {
+            head: m.head, at: event.at, reason: `does not merge onto ${m.base.slice(0, 7)} in the merge train`, canClear: true,
+            conflict: { main: m.base, commit: resolution?.commit ?? null },
+          };
+          break;
+        }
         case "left-batch": case "failed-alone":
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.batch) row.mergeStarted = null;
           break;
-        case "held":
-          row.mergeHeld = { head: m.head, at: event.at, batch: m.batch, reason: m.reason };
+        // Out of the car, with the approval kept: the facts read the ejection (MergeFacts.ejected) and next() starts its ci-fix.
+        case "left-car": case "ejected":
+          if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
           break;
-        case "joined-batch": case "behind-car": case "dry-run":
+        // Read by this step's facts (withMergeEvent); the item's wait keeps the place.
+        case "joined-car": case "car-place":
+          break;
+        case "held": case "joined-batch": case "behind-car": case "dry-run":
           break;
       }
       break;
@@ -821,7 +829,7 @@ const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
 const WRITES = ["ensureItemRow", "writeItemRow", "insertEventLine", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
-  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseFailedBatch", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
+  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseFailedBatch", "releaseEjection", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
   const refuse = () => Promise.reject(WOULD_WRITE);
@@ -848,23 +856,19 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       return { item, before: seen.state, after: seen.state, next: nextOfRow(seen, "the event was applied before"), changed: false, line: null };
     }
   }
-  // Freshness reads git: before the transaction here, or, inside a caller's transaction (the migration), by that caller.
-  const tried = db.inTransaction() ? [] : await d.prefetchFreshness(db, item, { mayMerge: event !== null && MAY_MERGE.includes(event.kind) });
-  // So does the sensitive-content check of a rule-approved head (GitHub); a step inside a caller's transaction reads it unread.
+  // Git and GitHub are read before the transaction: the sensitive-content check of a rule-approved head (GitHub); a step inside a
+  // caller's transaction reads it unread.
   if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible", now: at });
   // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
   const headRead = await d.prefetchReads(db, item);
-  const missed: FreshWant[] = [];
   const later = new Map<string, () => Promise<unknown>>();
   const factsDeps = {
-    ...(pins?.size ? { pins } : {}), freshRead: tried, freshMissed: (w: FreshWant) => { missed.push(w); },
-    headRead, readLater: (k: string, read: () => Promise<unknown>) => { if (!later.has(k)) later.set(k, read); },
+    ...(pins?.size ? { pins } : {}), headRead, readLater: (k: string, read: () => Promise<unknown>) => { if (!later.has(k)) later.set(k, read); },
   };
   // After the commit, outside the transaction: what the facts missed is read, and once it lands the item is reduced again.
   const after = async () => {
-    const fresh = missed.length > 0 && (await d.fetchFreshness(missed, tried));
     for (const read of later.values()) await read().catch(() => undefined);
-    if ((fresh || later.size > 0) && again) await step(db, item, at, null, "checks-changed", d, undefined, false);
+    if (later.size > 0 && again) await step(db, item, at, null, "checks-changed", d, undefined, false);
   };
   let appliedBefore = false;
   // The step's body, in its transaction: the write transaction, or a re-check's read snapshot with `dryDeps`.
@@ -923,9 +927,11 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
     for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); }
     for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
-    if (it.release && (await d.releaseFailedBatch(db, it.release.by, { ...item, head: it.release.head }, it.release.batch, it.release.why))) {
+    if (it.release) {
+      const r = it.release, key = { ...item, head: r.head };
+      if (!(await d.releaseFailedBatch(db, r.by, key, r.batch, r.why))) await d.releaseEjection(db, r.by, key, r.batch, r.why);
       wrote = true;
-      notes.push(`merge batch ${it.release.batch} set aside (${it.release.why}); back in the merge queue`);
+      notes.push(`merge car ${r.batch} set aside (${r.why}); back in the merge queue`);
     }
     let asked: Question | null = null;
     let withdrawn = false;
@@ -949,7 +955,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const facts1 = wrote ? await d.loadFacts(db, item, at, factsDeps) : facts0;
     // next() reads the event's row: the stored row's state and wait may be provisional.
-    const facts: Facts = withFailedAlone(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
+    const facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
 
     // 3. next().
     let n = d.next(facts);
@@ -1003,10 +1009,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
         break;
       }
       case "merge": {
-        const fresh = !queued || queued.head !== n.head || queued.mode !== n.mode;
-        if (fresh) {
-          queued = { head: n.head, mode: n.mode, at };
-          effects.push({ item, as: null, key: `request-merge:${itemId(item)}:${n.head}:${n.mode}:${at}`, kind: "request-merge", head: n.head, mode: n.mode });
+        if (!queued || queued.head !== n.head) {
+          queued = { head: n.head, at };
+          effects.push({ item, as: null, key: `request-merge:${itemId(item)}:${n.head}:${at}`, kind: "request-merge", head: n.head });
         }
         break;
       }
@@ -1085,7 +1090,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null;
     const refused = it.refused;
-    const lineDue = moved || (event !== null && LINE_KINDS.includes(event.kind)) || (event !== null && key !== null && changedAny) || refused !== null;
+    // A place the train tells again (the same car, or only its minutes of CI left) moves nothing and keeps no line.
+    const placeOnly = event?.kind === "merge-event" && event.event.kind === "car-place";
+    const lineDue = moved || (event !== null && LINE_KINDS.includes(event.kind) && !placeOnly) || (event !== null && key !== null && changedAny) || refused !== null;
     let line: string | null = null;
     if (lineDue) {
       const base = refused ?? it.line ?? (event ? eventLine(event, before, state) : recheckLine(lineKind, before, state, wait));
@@ -1117,7 +1124,6 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       await after();
       return dry;
     }
-    missed.length = 0;
     later.clear();
   }
   const out = await db.write(async () => {
@@ -1128,10 +1134,22 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
   return out;
 }
 
-/** A failed-alone event's own step takes the failing tests from the event: the history line that keeps them is written after next(). */
-function withFailedAlone(f: Facts, event: ItemEvent | null): Facts {
-  if (f.kind !== "pr" || event?.kind !== "merge-event" || event.event.kind !== "failed-alone" || f.merge.failedAlone?.batch !== event.event.batch) return f;
-  return { ...f, merge: { ...f.merge, failedAlone: { ...f.merge.failedAlone, failing: event.event.failing } } };
+/**
+ * A merge event's own step reads what it carries before the history line keeps it: an ejection's failing tests (a batch-era
+ * failed-alone's the same), and the place the train gave the PR at its current head.
+ */
+function withMergeEvent(f: Facts, event: ItemEvent | null): Facts {
+  if (f.kind !== "pr" || event?.kind !== "merge-event") return f;
+  const m = event.event;
+  const ejected = f.merge.ejected;
+  if ((m.kind === "ejected" && ejected?.car === m.car) || (m.kind === "failed-alone" && ejected?.car === m.batch)) {
+    return { ...f, merge: { ...f.merge, ejected: { ...ejected!, failing: m.failing } } };
+  }
+  if ((m.kind === "car-place" || m.kind === "joined-car") && m.head === f.github.head) {
+    const fits = m.place.in === "car" ? f.merge.batch?.id === m.place.car : f.merge.batch === null;
+    if (fits) return { ...f, merge: { ...f.merge, place: m.place } };
+  }
+  return f;
 }
 
 /**

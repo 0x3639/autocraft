@@ -25,7 +25,7 @@ const keys = (test: string) => JSON.stringify({ [CHECK]: { steps: [{ step: "test
  */
 async function setup(n: number, fresh: boolean, red = true): Promise<World> {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ freshness: async () => (fresh ? { fresh: true } : { fresh: false, why: "main moved" }), sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => [] });
   await w.pr(n);
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
   await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
@@ -87,7 +87,7 @@ test("a merge refused for its CI is planned again on the default branch's next C
   w.close();
   const w2 = await setup(8, true);
   await w2.db.prepare("UPDATE item_state SET merge_refused = ? WHERE repo = 'app' AND number = 8")
-    .run(JSON.stringify({ head: "sha8", at: T1, reason: "not ready at merge time: CI failure, mergeable mergeable", canClear: true, missingToken: false, main: refused[0]!.main }));
+    .run(JSON.stringify({ head: "sha8", at: T1, reason: "not ready at merge time: CI failure, mergeable mergeable", canClear: true, main: refused[0]!.main }));
   const item = { repo: "app", number: 8 };
   const waiting = await recheckItem(w2.db, item, T1, "recheck");
   assert.ok(waiting.next.type === "wait" && waiting.next.wait.kind === "ci" && waiting.next.wait.ref === "main:app", `waits on the default branch: ${waiting.next.why}`);

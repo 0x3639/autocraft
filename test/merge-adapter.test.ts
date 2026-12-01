@@ -26,7 +26,7 @@ async function setup(numbers: number[], o: { on?: boolean; fresh?: number[]; dir
   const w = (current = await (await world()).repo());
   const fresh = new Set(o.fresh ?? []);
   const direct = new Set(o.direct ?? fresh);
-  installFactsDeps({ freshness: async (_repo, n) => (fresh.has(n) ? { fresh: true } : { fresh: false, why: "main moved" }), sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => [] });
   for (const n of numbers) {
     await w.pr(n);
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
@@ -228,9 +228,9 @@ test("a PR whose batch failed with it alone never merges directly on its own old
   assert.ok(await releaseFailedBatch(w.db, "core", { ...item, head: "sha7" }, failed.id, "the CI fix found nothing to fix"));
   // A PR number no other test uses: the freshness answers are cached by PR, head and default-branch head.
   const f = await loadFacts(w.db, item, T1);
-  assert.ok(f?.kind === "pr" && f.merge.failedAlone === null, "the batch no longer holds it");
+  assert.ok(f?.kind === "pr" && f.merge.ejected === null, "the batch no longer holds it");
   const n = next(f!);
-  assert.ok(n.type === "merge" && n.mode === "batch", `the batch that failed it tested it on a newer default branch than its own CI: ${JSON.stringify(n)}`);
+  assert.ok(n.type === "merge", `the batch that failed it tested it on a newer default branch than its own CI: ${JSON.stringify(n)}`);
 });
 
 test("in a repo with no CI a batch PR without checks lands only once AutoCraft's build and test of its tip passed", async () => {
@@ -338,7 +338,7 @@ test("while a car is in flight, a fresh PR whose direct merge would make its CI 
   await w.db.prepare("UPDATE merge_batches SET state = 'merged' WHERE id = ?").run(car.id);
   const f = await loadFacts(w.db, { repo: "app", number: 4 }, T1);
   const n = f && next(f);
-  assert.ok(n?.type === "merge" && n.mode === "direct", `once the car landed it merges directly on its fresh CI: ${JSON.stringify(n)}`);
+  assert.ok(n?.type === "merge", `once the car landed it merges directly on its fresh CI: ${JSON.stringify(n)}`);
 });
 
 test("a car closed for a rebuild has its CI runs still going cancelled", async () => {

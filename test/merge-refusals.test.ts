@@ -20,7 +20,7 @@ afterEach(() => { current?.close(); current = null; installFactsDeps({}); });
 /** Tracked repo "app" with open green PRs queued for a direct merge by next(), the item core on. */
 async function setup(numbers: number[]): Promise<World> {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ freshness: async () => ({ fresh: true }), sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => [] });
   for (const n of numbers) {
     await w.pr(n);
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
@@ -68,18 +68,6 @@ test("a rule only a person can satisfy asks; GitHub's own failure is tried again
   assert.ok(past?.canClear && past.retryAt === undefined, "past its series it waits on GitHub for any change to the PR, still no question");
 });
 
-test("a PR whose CI the default branch outran is refused as stale, and next() sends it to the next batch at once", async () => {
-  const w = await setup([4]);
-  const [stale] = await pass(w, [4], null, { freshness: async () => ({ fresh: false, why: "main changed src/a.ts" }) });
-  assert.equal(stale?.stale, true);
-  assert.deepEqual(w.gh.writesOf("merge"), [], "not merged on CI that does not hold");
-
-  const refused = { reason: stale!.reason, canClear: true, at: T1, missingToken: false, stale: true };
-  // The mirror's default-branch head has not moved yet, so the freshness rule still reads fresh: the refusal decides.
-  const n = next(facts({ merge: { ...MERGE, refused } }));
-  assert.ok(n.type === "merge" && n.mode === "batch", "the refusal sends it to the batch, not to another direct try");
-});
-
 test("passes merging at the same moment share the day's merge limit", async () => {
   const w = await setup([]);
   await w.db.prepare("UPDATE stage_limits SET per_day = 1 WHERE step = 'merge'").run();
@@ -92,12 +80,13 @@ test("passes merging at the same moment share the day's merge limit", async () =
   freeMergeRoom(1);
 });
 
-test("a timed refusal waits as a backoff until its time, then the merge is tried again", () => {
-  const refused = { reason: "safe-merge: HTTP 502", canClear: true, at: NOW, missingToken: false, retryAt: "2026-11-29T10:10:00.000Z" };
-  const waiting = next(facts({ merge: { ...MERGE, refused } }));
-  assert.ok(waiting.type === "wait" && waiting.wait.kind === "backoff" && waiting.wait.until === refused.retryAt);
-  const due = next(facts({ now: "2026-11-29T10:11:00.000Z", merge: { ...MERGE, refused } }));
-  assert.ok(due.type === "merge" && due.mode === "direct");
+test("a car's timed landing refusal shows on its members' wait until its time, then the car is tried again", () => {
+  const refused = { reason: "safe-merge: HTTP 502", canClear: true, at: NOW, retryAt: "2026-11-29T10:10:00.000Z", batch: 3 };
+  const inCar = { ...MERGE, batch: { id: 3, ref: "integration-app-3" }, refused };
+  const waiting = next(facts({ merge: inCar }));
+  assert.ok(waiting.type === "merge" && waiting.hold.kind === "ci" && waiting.hold.ref === "batch:3" && waiting.hold.detail.until === refused.retryAt, JSON.stringify(waiting));
+  const due = next(facts({ now: "2026-11-29T10:11:00.000Z", merge: inCar }));
+  assert.ok(due.type === "merge" && due.hold.kind === "ci" && due.hold.detail.until === undefined);
 });
 
 test("an unknown mergeable state is requested once after a run of reads, then the branch is updated once", async () => {
@@ -128,14 +117,14 @@ test("an unknown mergeable state is requested once after a run of reads, then th
 
 const NOW = "2026-11-29T10:00:00.000Z";
 const MIRA = { login: "mira", at: "2026-11-29T09:00:00.000Z", via: "github" as const };
-const MERGE: PrFacts["merge"] = { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null };
+const MERGE: PrFacts["merge"] = { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null };
 
 /** An approved PR with green, fresh CI and a done final review: next() merges it unless `over` says otherwise. */
 function facts(over: Partial<PrFacts> = {}): PrFacts {
   const row: ItemRow = {
     item: { repo: "acme/widget", number: 7 }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: MIRA, approved: MIRA,
     acceptedHead: "aaa1111", seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, mergeHeld: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW,
+    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW,
   };
   const ready = { first: "mira", ready: true };
   return {
@@ -145,7 +134,7 @@ function facts(over: Partial<PrFacts> = {}): PrFacts {
     github: { state: "open", draft: false, head: "aaa1111", base: "main", defaultBranch: "main", defaultHead: null, author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
-    ci: { head: "aaa1111", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+    ci: { head: "aaa1111", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
     review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: null, recommendation: null },
     merge: MERGE,
     ...over,

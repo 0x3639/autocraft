@@ -4,7 +4,15 @@
 import type { Command } from "../commands/contract.ts";
 import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
+import type { BatchChange, MergeCall, MergeEvent as BatchEvent } from "../merge/adapter.ts";
+import type { CarPlace, MergeEvent as TrainEvent } from "../merge/train/events.ts";
+import type { CloseWait } from "../merge/train/types.ts";
+
+/**
+ * What the merge mechanics tell the item core: the train's events, and the batch-era adapter's until the train's pass replaces it
+ * (its `held`, `behind-car` and `joined-batch` change nothing here, and `failed-alone` is read like `ejected`).
+ */
+export type MergeEvent = TrainEvent | BatchEvent;
 
 // ---- identity ------------------------------------------------------------------------------------------------------------
 
@@ -152,11 +160,14 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * (waitsDue) re-plans the item then. `restart`: the head's workflow runs were cancelled and rerun once because none reported.
  * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5). `main` (ref `main:<repo>`): the
  * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` event re-checks it. `redMainPr`:
- * the repo's red-main PR is open or opening. `refused` (ref `main:<repo>`): the merge step's own CI read refused the merge at the
- * head (MergeRefused `main`); the PR's next checks or the default branch's `main-ci` event re-checks it. `required`: with `refused`,
- * the checks GitHub's branch protection requires that fail only where the default branch fails.
+ * the repo's red-main PR is open or opening. `close` (ref `queue:<repo>`): what the merge train's close rule waits for before a car
+ * takes the PR (MergeEvent `car-place`). `car` (ref `batch:<id>`): the car is car `index` of `of` in the train, counting from the
+ * bottom. The minutes of CI left stay out of the wait, so a car's CI running on does not move it.
  */
-export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[]; redMainPr?: true }; refused?: string; required?: string[] }>;
+export type CiWait = WaitBase<"ci", {
+  head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; restart?: true; build?: true;
+  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number };
+}>;
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
@@ -175,7 +186,7 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
 export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 /** `hidden`: the item is in a repo the waiting item's viewers may not see; it is shown without its name. */
-export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "car-landing" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
+export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
 /** `until` only for a limit, and always there (design I7): a switch, breaker or surge pause carries no time. */
 export type PausedWait =
@@ -379,8 +390,11 @@ export type AuthorAsk = { by: By; at: string; text?: string };
  */
 export type Ignored = { item: ItemKey; head: string | null };
 
-/** The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). */
-export type MergeQueued = { head: string; mode: "direct" | "batch"; at: string };
+/**
+ * The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). `mode` is never set: the batch-era
+ * adapter reads it until the train's pass replaces it.
+ */
+export type MergeQueued = { head: string; at: string; mode?: "direct" | "batch" };
 
 /**
  * A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. `call` is what the
@@ -389,23 +403,17 @@ export type MergeQueued = { head: string; mode: "direct" | "batch"; at: string }
 export type MergeStarted = { head: string; at: string; call: MergeCall };
 
 /**
- * The last merge call the mechanics refused (MergeEvent `refused`), as next() reads it (design 3.6). `retryAt`: the merge is tried
- * again then, whatever else happens (a refusal from GitHub or the network, or one that says nothing yet); `stale`: the PR is behind
- * a default branch that requires up-to-date branches, or its CI ran on an older default branch, so it goes to the next batch.
+ * The last landing the mechanics refused (MergeEvent `refused`), or the train's finding that the head does not merge onto a car's
+ * base (`needs-resolution`), as next() reads it (design 3.6). `retryAt`: the landing is tried again then, whatever else happens.
+ * `main`: a refusal for CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `conflict`: the head,
+ * or its conflict resolution `commit` (`Landing.resolution`; null for none), does not merge onto `conflict.main`, so the core makes
+ * a resolution onto it. `batch`: the car whose landing was refused.
  */
+export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number };
 /**
- * `main`: a refusal for the PR's CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `required`: the
- * checks GitHub requires that failed only where the default branch fails, so GitHub blocked the merge. `conflict`: a batch found
- * the PR's conflict resolution `commit` (`Landing.resolution`; null for a head that merged cleanly then) no longer merging with the
- * default branch at `main`.
+ * A conflict resolution the train judged: its commit (null: the head as it was, or no resolution) and the commit it does not merge
+ * onto (a car's base: the default branch head or the tip of the car below).
  */
-export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict; batch?: number };
-/**
- * A fresh PR the merge pass kept from merging directly at `head` while car `batch` lands (MergeEvent `held`): its merge would make that
- * car's CI stale. It counts while that car is in flight.
- */
-export type MergeHeld = { head: string; at: string; batch: number; reason: string };
-/** A conflict resolution a batch judged: its commit (null: the head as it was) and the default branch head it no longer merges with. */
 export type ResolutionConflict = { main: string; commit: string | null };
 
 export type ItemRow = {
@@ -436,10 +444,8 @@ export type ItemRow = {
   mergeQueued: MergeQueued | null;
   /** From MergeEvent `merge-started` until its result, a head move, or the facts finding the call lost (I2). */
   mergeStarted: MergeStarted | null;
-  /** From MergeEvent `refused` until the head moves, a later merge starts, or a mirror event that can clear it (design 6.2). */
+  /** From MergeEvent `refused` or `needs-resolution` until the head moves, a later merge starts, or a mirror event that can clear it (design 6.2). */
   mergeRefused: MergeRefused | null;
-  /** From MergeEvent `held` until the head moves or a merge starts; it counts only while its car is in flight (MergeFacts.held). */
-  mergeHeld: MergeHeld | null;
   /** The retry counts' reset point (design 3.5): a head move, an answer or a person's command. Null: count every task at the head. */
   triesSince: string | null;
   /** Set exactly in state waiting (I3). */
@@ -577,8 +583,6 @@ export type CiFacts = {
    * opening (src/item/red-main.ts redMainState), which carries the default branch's delay. Absent otherwise.
    */
   onDefault?: { sha: string; checks: string[]; redMainPr?: true };
-  /** Fresh by src/merge/fresh.ts; `unknown` while it cannot be read. */
-  fresh: boolean | "unknown";
   /** Fork runs wait for approval at this head. */
   forkRunsAwaiting: boolean;
   /** The approve-runs effect at this head failed for good (GitHub refused it): check 14 waits `github` instead of approving again. */
@@ -647,18 +651,17 @@ export type ReviewFacts = {
  */
 export type MergeFacts = {
   /**
-   * From the kept merge mechanics' batch tables: the batch the item is in; null when it is in none. `rerun`: the batch's CI failed and
-   * its one rerun of the failed runs was made; the batch waits for that rerun's result. `ci`: from the batch PR's stored checks at
-   * the batch commit, with the repo's optional checks left out, how many still run of how many; absent while none are stored there.
+   * From the merge train's car tables: the car the item is in; null when it is in none. `rerun`: the car's CI failed and its failed
+   * runs were rerun; the car waits for that rerun's result. `ci`: from the car's integration PR's stored checks at the car's tip,
+   * with the repo's optional checks left out, how many still run of how many; absent while none are stored there.
    */
   batch: { id: number; ref: string; rerun?: boolean; ci?: { running: number; total: number } } | null;
-  /** From the same tables: the item ahead whose car this one waits behind. */
-  behind: ItemKey | null;
   /**
-   * `ItemRow.mergeHeld` at the current head while its car is in flight and the PR is in no car: the car that lands next, which a direct
-   * merge would make stale. `pr`: the car's batch PR, once opened.
+   * Where the train last placed the PR at its head (MergeEvent `car-place`), as the item's `ci` wait keeps it: the close rule's wait
+   * in the queue, or its car's place in the train while it is still in that car (`minutesLeft` only in the event's own step). Null:
+   * no place told yet.
    */
-  held: { batch: number; pr: ItemKey | null; reason: string } | null;
+  place: CarPlace | null;
   /** From the mirror: GitHub says it can be merged now. */
   mergeable: "mergeable" | "conflicting" | "unknown";
   /**
@@ -666,29 +669,23 @@ export type MergeFacts = {
    * is in flight, so the item is working (I2). Null when the row has none, or its call is lost.
    */
   inFlight: { head: string; since: string } | null;
-  /** `ItemRow.mergeRefused` at the current head. A missing-token refusal counts only while the approver has not signed in since. */
   /**
-   * A CI refusal (`main`) counts only while the default branch reads as it did then: the PR's checks changing clears it (reduce.ts),
-   * and so does the branch's next head or state, which its `main-ci` event re-checks.
+   * `ItemRow.mergeRefused` at the current head. A CI refusal (`main`) counts only while the default branch reads as it did then: the
+   * PR's checks changing clears it (reduce.ts), and so does the branch's next head or state, which its `main-ci` event re-checks. A
+   * refused landing of a car (`batch`) counts only while the PR is in that car.
    */
-  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict; batch?: number } | null;
-  /**
-   * GitHub kept reporting the mergeable state as unknown at this head, and the REST read that asks it to compute the state
-   * answered nothing either (src/item/ci-poll.ts): the branch is updated once, then the PR waits `github` for the state. Absent: false.
-   */
-  mergeableStuck?: boolean;
+  refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number } | null;
   /** From the access tables: the person the merge runs as still has write access; true when it runs as the app. */
   approverCanWrite: boolean;
-  /** From the token store: a token for the person the merge runs as; true when it runs as the app. */
-  approverToken: boolean;
   /** A rule only a person can satisfy refuses the merge (human-review, base-not-default), from the mirror's rules or `refused`. */
   humanRule: CannotRule | null;
   /**
-   * The newest batch the PR failed alone in at its current head: the batch commit whose CI failed, and the tests that failed
-   * there (from its failed-alone event), and the batch's summary (the failure's tail when it failed before CI, at the combined
-   * tree's build). Null once the default branch moved past the batch's base: the PR is batched again on the new one.
+   * The newest car the train ejected the PR from at its current head as a culprit of the car's failure (merge_ejections; a
+   * batch-era failed-alone batch counts the same): the car's tip whose CI failed, the tests that failed there (from its `ejected`
+   * event), and the reason. Null once set aside (`batch-again`), once the train found the failure was not the PR's (outcome
+   * `wrong`), or once a CI fix of it ended and the default branch moved past the car's base: the PR goes into a car again.
    */
-  failedAlone: { batch: number; commit: string | null; summary: string | null; failing: FailingTest[] } | null;
+  ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[] } | null;
   /** From the repo's settings: its merge queue runs dry (merge_dry_run), so a queued merge holds on it. Absent: false. */
   dryRun?: boolean;
 };
@@ -856,7 +853,7 @@ export type Facts = PrFacts | IssueFacts;
  */
 export type Next =
   | { type: "start-task"; task: TaskSpec; hold: Wait | "harness"; why: string }
-  | { type: "merge"; mode: "direct" | "batch"; head: string; hold: Wait; why: string }
+  | { type: "merge"; head: string; hold: Wait; why: string }
   | { type: "wait"; wait: Wait; effects: Effect[]; why: string }
   | { type: "ask"; ask: Ask; why: string }
   | { type: "done"; state: "idle" | "working" | "asking" | "parked" | "merged" | "closed"; why: string };
@@ -1013,8 +1010,11 @@ export type View = {
   question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[]; offGithub?: true } | null;
   parts: Part[];
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
-  /** `landing`: the car whose landing holds this PR's direct merge back (ItemWait `car-landing`). */
-  queue: { place: number; of: number; batch: number | null; landing?: number } | null;
+  /**
+   * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).
+   * `landing` is never set: the batch-era check text reads it until the train's status replaces it.
+   */
+  queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number }; landing?: number } | null;
   /** An issue's implementation PR; a PR's issue. */
   link: ItemKey | null;
   /** An issue's newest plan; older revisions stay with their tasks and in the history. Null for a PR and an issue never planned. */

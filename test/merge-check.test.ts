@@ -24,7 +24,7 @@ type Call = { what: "check" | "merge"; args: string[]; body?: { name?: string; h
 /** Tracked repo "app" with its merge check on and PR #1 queued for a direct merge at HEAD, the item core on. */
 async function setup(): Promise<World> {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ freshness: async () => ({ fresh: true }), sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => [] });
   await w.pr(1, { head: HEAD });
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
   await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
@@ -197,7 +197,7 @@ test("a merge check pass does no work per queued PR where no repo has the check 
 
 test("a car whose check cannot be posted is tried again after a growing backoff, and its members' waits name the reason and the time", async () => {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ freshness: async () => ({ fresh: false, why: "main moved" }), sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => [] });
   for (const n of [2, 3]) {
     await w.pr(n);
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
@@ -239,7 +239,7 @@ test("a car whose check cannot be posted is tried again after a growing backoff,
 
   // The member's wait, as next() reads that refusal while it is in that car: the car is tried again at a named time.
   const at = new Date(clock).toISOString();
-  await w.db.prepare("UPDATE item_state SET merge_refused = ? WHERE repo = 'app' AND number = 2").run(JSON.stringify({ head: "sha2", at, reason: second.reason, canClear: true, missingToken: false, retryAt: second.retryAt, batch: second.batch }));
+  await w.db.prepare("UPDATE item_state SET merge_refused = ? WHERE repo = 'app' AND number = 2").run(JSON.stringify({ head: "sha2", at, reason: second.reason, canClear: true, retryAt: second.retryAt, batch: second.batch }));
   const n = next((await loadFacts(w.db, { repo: "app", number: 2 }, at))!);
   assert.equal(n.type, "merge", "the member stays in the merge queue, in its car");
   const hold = (n as Extract<typeof n, { type: "merge" }>).hold;

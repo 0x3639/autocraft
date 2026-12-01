@@ -61,7 +61,7 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * Runs a pass of the repo's merge queue now (src/merge/adapter.ts). The queue itself is the rows `queueOf` reads
    * (`ItemRow.mergeQueued`); this effect only wakes the pass, and its outcome never reports a refusal.
    */
-  | { kind: "request-merge"; head: string; mode: "direct" | "batch" }
+  | { kind: "request-merge"; head: string }
   /**
    * The pipeline's account assigned while AutoCraft works the item, unassigned once it stops for a person, so someone else
    * may pick it up (src/effects/assignment.ts). The writer acts only while the item is still that way.

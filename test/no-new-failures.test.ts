@@ -163,16 +163,16 @@ test("next(): red CI with checks still running waits; flaky tests rerun once bef
     kind: "pr", item: { repo: "app", number: 7 }, now: at, question: null, live: { pushing: null, readOnly: [] }, tries: {}, ownRunners: {}, repins: {},
     row: {
       item: { repo: "app", number: 7 }, kind: "pr", state: "idle", goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: "h1", seenHead: null,
-      weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, triesSince: null, wait: null, parked: null,
+      weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null,
       prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: at,
     },
     runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", draft: false, head: "h1", base: "main", defaultBranch: "main", defaultHead: null, author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
-    ci: { head: "h1", state: "red", total: 4, running: 0, failing: [{ id: "check:unit", check: "unit" }], failingChecks: ["unit"], failingRunIds: ["r1"], transient: false, rerunsAtHead: 0, noNewFailures: false, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false, ...ci },
+    ci: { head: "h1", state: "red", total: 4, running: 0, failing: [{ id: "check:unit", check: "unit" }], failingChecks: ["unit"], failingRunIds: ["r1"], transient: false, rerunsAtHead: 0, noNewFailures: false, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false, ...ci },
     review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null },
-    merge: { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+    merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
   });
   const running = next(facts({ running: 2, noNewFailures: "unknown" }));
   assert.ok(running.type === "wait" && running.wait.kind === "ci" && running.effects.length === 0, running.why);
