@@ -13,11 +13,11 @@ import { expireLeases } from "./calls-expiry.ts";
 import { unlease } from "./calls-unlease.ts";
 
 /**
- * The started-work condition inside the lease update: the call names at least one item (`remote_call_items`) and every one holds
- * started work (an item core row with a goal, not parked, merged or closed) started or approved by `login`, or is the implementation PR of an
- * issue that does.
+ * The started-work condition inside the lease update: the call names `login` as its fallback (`fallbackRef`, NewCall.fallbackLogin), or it
+ * names at least one item (`remote_call_items`) and every one holds started work (an item core row with a goal, not parked, merged or
+ * closed) started or approved by `login`, or is the implementation PR of an issue that does.
  */
-export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: string): Expression<SqlBool> {
+export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: string, fallbackRef: string): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
   const one = w.lit(1).as("one");
   const owns = (e: any, item: string) => e.exists(schemaEb(e).selectFrom("main.item_state as os").select(one)
@@ -25,7 +25,7 @@ export function startedWorkAllows(db: Db, eb: Eb, login: string, callIdRef: stri
     .where((x: any) => x.or([ciEq(db, "os.started_by", x.val(login)), ciEq(db, "os.approved_by", x.val(login))]))
     .where((x: any) => x.or([x("os.number", "=", ref<number>(`${item}.number`)), x.and([x("os.kind", "=", "issue"), x("os.pr_number", "=", ref<number>(`${item}.number`))])])));
   const items = () => schemaEb(w).selectFrom("main.remote_call_items as ci").select(one).where("ci.call_id", "=", ref<number>(callIdRef));
-  return w.and([w.exists(items()), w.not(w.exists(items().where((e: any) => e.not(owns(e, "ci")))))]);
+  return w.or([ciEq(db, fallbackRef, w.val(login)), w.and([w.exists(items()), w.not(w.exists(items().where((e: any) => e.not(owns(e, "ci")))))])]);
 }
 
 /**

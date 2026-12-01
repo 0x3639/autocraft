@@ -4,10 +4,11 @@
 // READ_RUN_SCORE or more, a lead of READ_MARGIN or more over the next choice, the message's own items (a text that names another item
 // is only proposed), and no condition or hedge in the text (a hold runs anyway) (readingRuns). "None of these" is no reading. A
 // reading of `ask` (the text is only a question) runs at the same bar; on a surface without questions `ask` is no choice.
-// When Jev's choice does not run (Jev unsure, or no answer), Haiku translates the text into one command in the parser's words: on the
-// sender's own Task Runner first (a bound call, outside its slots), else on any Task Runner's Interactive slots (never for a quiet
-// item), never on pipeline slots. The command must parse in full, name no item the text does not, and hold no word in a fix's
-// instructions that the text (or a plan part's title) does not; Jev's score of whether the text asks for exactly it decides as above.
+// When Jev's choice does not run (Jev unsure, or no answer), Haiku translates the text into one command in the parser's words: on
+// another user's free Interactive slot first, else on the sender's own Task Runner (the call's fallback, outside its slots), never
+// on other users' pipeline slots; for a quiet item only on the sender's own Task Runner (a bound call). The command must parse in
+// full, name no item the text does not, and hold no word in a fix's instructions that the text (or a plan part's title) does not;
+// Jev's score of whether the text asks for exactly it decides as above.
 // When Haiku's reading does not run either, the caller proposes Jev's choice, and the next one too at READ_SECOND_SCORE or more
 // (Haiku's reading when Jev gave no answer); when no Task Runner was free for Haiku, the caller's reply gives that reason. The
 // text goes only into the calls, whose recorded texts are deleted when they end.
@@ -158,9 +159,9 @@ const SCORE: JevStep<ScoreAsk, number> = {
 };
 
 /** One translate call; null when no Task Runner took it in time or it gave no answer. */
-async function translateOn(db: Db, id: "command.read" | "interactive.command-read", a: ReadAsk, waitMs: number, forLogin?: string): Promise<Translation | null> {
+async function translateOn(db: Db, id: "command.read" | "interactive.command-read", a: ReadAsk, waitMs: number, who: { forLogin: string } | { fallbackLogin: string }): Promise<Translation | null> {
   try {
-    const r = await runModelStep(db, TRANSLATE(id), a, { maxWaitMs: waitMs, ...(forLogin ? { forLogin } : {}) });
+    const r = await runModelStep(db, TRANSLATE(id), a, { maxWaitMs: waitMs, ...who });
     return r.ok ? r.value : null;
   } catch {
     return null;
@@ -171,20 +172,18 @@ async function translateOn(db: Db, id: "command.read" | "interactive.command-rea
 const reposOf = (a: ReadAsk): string[] => [...new Set([a.ref, ...a.items.map((i) => i.ref)].flatMap((r) => (r ? [r.split("#")[0]!.split("/").pop()!] : [])))];
 
 /**
- * The sender's own Task Runner first; when it gives no answer, any Task Runner with a free Interactive slot, except for a quiet item
- * (`ownOnly`). A call no Task Runner can take is not made, so the sender does not wait out its queue time for nothing: `no-runner`
- * when no call was made.
+ * One call: another user's free Interactive slot first, else the sender's own Task Runner (NewCall.fallbackLogin); for a quiet item
+ * (`ownOnly`) only the sender's own runner. A call no Task Runner can take is not made, so the sender does not wait out its queue time
+ * for nothing: `no-runner` when no call was made.
  */
 async function translate(db: Db, a: ReadAsk, login: string, o: { ownOnly: boolean; takeWaitMs?: number }): Promise<Translation | "no-runner" | null> {
   const wait = o.takeWaitMs ?? READ_TAKE_WAIT_MS;
   const repos = reposOf(a);
-  const tier = (id: "command.read" | "interactive.command-read") => tierOfModel(CLAUDE_PROMPTS[id].models[0]!);
+  const id = o.ownOnly ? "command.read" : "interactive.command-read";
+  const c = { prompt_id: id, repos, tier: tierOfModel(CLAUDE_PROMPTS[id].models[0]!) };
   try {
-    const ownTakes = await ownTaker(db, login, { prompt_id: "command.read", repos, tier: tier("command.read") });
-    const own = ownTakes ? await translateOn(db, "command.read", a, wait, login) : null;
-    if (own || o.ownOnly) return own ?? (ownTakes ? null : "no-runner");
-    if (!await interactiveTaker(db, { prompt_id: "interactive.command-read", repos, tier: tier("interactive.command-read") })) return ownTakes ? null : "no-runner";
-    return await translateOn(db, "interactive.command-read", a, wait);
+    if (!await (o.ownOnly ? ownTaker(db, login, c) : interactiveTaker(db, login, c))) return "no-runner";
+    return await translateOn(db, id, a, wait, o.ownOnly ? { forLogin: login } : { fallbackLogin: login });
   } finally {
     await removeRunTexts(db, { steps: [READ_STEP], finishedOnly: true }).catch(() => 0);
   }

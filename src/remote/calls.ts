@@ -39,7 +39,7 @@ import { resumePrompt } from "../build/workspace-call.ts";
 import { WORKSPACE_SERVER } from "../build/workspace-tools.ts";
 import { NO_TAKER_SKIP, skipItem } from "../runner/leases.ts";
 import { tierTaker } from "./takers.ts";
-import { poolHasRoom, startedOf, tierTokens, type StartedCalls } from "./started.ts";
+import { interactivePoolHasRoom, poolHasRoom, startedOf, tierTokens, type StartedCalls } from "./started.ts";
 import { orderedOf, releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
@@ -115,6 +115,11 @@ export type NewCall = {
    * the own lane (Claim.ownLane), which is for short turns; a follow-up keeps its parent's.
    */
   boundSlot?: boolean;
+  /**
+   * An unbound call that is this user's work: a shared runner takes it first, and this user's own Task Runners take it when no
+   * shared runner has room for it now (started.ts poolHasRoom), as for work they started or approved. Ignored with forLogin.
+   */
+  fallbackLogin?: string;
 };
 
 /**
@@ -278,8 +283,8 @@ export const leasedBy = async (db: Db, login: string): Promise<number> => leased
  */
 export const leaseTurnover = async (db: Db, login: string): Promise<string> => (await runners.loadLeaseTurnover(db, [login])).get(login.toLowerCase()) ?? "0:";
 
-/** Whether the queued call is for work the caller started or approved (started.ts): never a call bound to a user. */
-const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && s.owners(r.refs).has(login.toLowerCase());
+/** Whether the queued call is for work the caller started or approved, or names the caller as its fallback (started.ts): never a call bound to a user. */
+const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && s.owners(r.refs, r.fallbackLogin).has(login.toLowerCase());
 
 /** What the claim order reads of the caller: Manual only, skipped tasks, item filter; whose calls are whose; whose picks count; the runners (`view`). */
 /** `pickRunners`: the login's runner tokens whose status is fresh and that are not cooling off (the runners a pick of the login counts for). */
@@ -292,12 +297,13 @@ const orderReadsOf = (v: RemoteView, login: string): OrderReads => {
 
 /**
  * The queued calls a claim could take in the order it takes them, before eligibility: follow-up turns of the sessions its
- * helper holds first, then calls bound to the caller, then calls for work a person started or approved (started.ts) in queue
- * order, then the user's own live picks (picks.ts) oldest first, then the model queue's order without other users' live picks.
- * A started call is the caller's here when its settings take it as automatic work (a shared runner: not Manual only, its tiers,
- * repos, tasks and items), or when it is the caller's own started work and the caller is no shared runner for it but no shared
- * runner has room for it now (started.ts poolHasRoom); the caller's own started work goes by no repo, task, item choice or Manual
- * only. Every repo a queue-order call names must be in the repo set; picks do not go by it, nor by the user's tasks
+ * helper holds first, then calls bound to the caller, then calls for work a person started or approved or that names a person as
+ * its fallback (started.ts) in queue order, then the user's own live picks (picks.ts) oldest first, then the model queue's order
+ * without other users' live picks. A started call is the caller's here when its settings take it as automatic work (a shared
+ * runner: not Manual only, its tiers, repos, tasks and items), or when it is the caller's own started work and no shared runner
+ * has room for it now (started.ts poolHasRoom; for an interactive call another user's Interactive slot, interactivePoolHasRoom);
+ * the caller's own started work goes by no repo, task, item choice or Manual only. An interactive call whose fallback is the
+ * caller goes, when no other user's Interactive slot has room, with the caller's bound calls, also outside the interactive lane. Every repo a queue-order call names must be in the repo set; picks do not go by it, nor by the user's tasks
  * (my-tasks.ts) and items (task-items.ts). Calls bound to another user are not offered. `bound` says where the caller's bound
  * calls and their follow-ups go: an own-lane claim (Claim.ownLane) gets only them ("only"), the slots of a Task Runner that has
  * an own lane (Claim.withOwnLane) none of them ("without"), and other Task Runners' slots take them with the rest ("with").
@@ -306,12 +312,13 @@ const orderReadsOf = (v: RemoteView, login: string): OrderReads => {
  * or whose role rules it no longer fits go to `unpick`. Pure.
  */
 function claimOrder(q: ReturnType<typeof orderedOf>, reads: OrderReads, caller: Caller, tiers: ReadonlySet<Tier>, repos: ReadonlySet<string> | null, sessionIds: readonly number[], nowMs: number, o: { fastLane?: boolean; bound?: BoundCalls; lane?: InteractiveMode; unpick?: number[] } = {}): Cand[] {
-  const all = claimOrderAll(q, reads, caller, tiers, repos, sessionIds, nowMs, o.fastLane ?? false, o.bound ?? "with", o.unpick ?? []);
+  const fallbacks = new Set<number>();
+  const all = claimOrderAll(q, reads, caller, tiers, repos, sessionIds, nowMs, o.fastLane ?? false, o.bound ?? "with", o.unpick ?? [], fallbacks);
   const lane = o.lane ?? "off";
-  return lane === "legacy" ? all : all.filter((r) => interactive(r) === (lane === "lane"));
+  return lane === "legacy" ? all : all.filter((r) => interactive(r) === (lane === "lane") || (lane === "off" && fallbacks.has(r.id)));
 }
 
-function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, caller: Caller, tiers: ReadonlySet<Tier>, repos: ReadonlySet<string> | null, sessionIds: readonly number[], nowMs: number, fastLane: boolean, bound: BoundCalls, unpick: number[]): Cand[] {
+function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, caller: Caller, tiers: ReadonlySet<Tier>, repos: ReadonlySet<string> | null, sessionIds: readonly number[], nowMs: number, fastLane: boolean, bound: BoundCalls, unpick: number[], fallbacks: Set<number>): Cand[] {
   const { manual, skip, items, started, pickers, view } = reads;
   const login = caller.login.toLowerCase();
   const live = (r: Cand): boolean => r.seen_at >= nowMs - CALLER_STALE_MS;
@@ -327,7 +334,10 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   // (a started item's call bypasses My repos, and its fix turn must too).
   const allFollowUps = q.followUps.filter((r) => sessions.has(r.parent_id!) && sameLogin(r.sticky_login, caller.login) && live(r) && !released(r) && tiers.has(r.tier));
   // Calls bound to the caller (a maintainer's own conversation turn) next, oldest first: like picks, they go by no repo, task or item choice.
-  const own = q.ordered.filter((r) => r.forLogin === login && live(r) && !released(r) && tiers.has(r.tier) && fast(r));
+  // With them an interactive call whose fallback is the caller while no other user's Interactive slot has room (their own reading).
+  const fallback = (r: Cand): boolean => r.forLogin === null && r.fallbackLogin === login && interactive(r) && !interactivePoolHasRoom(view, r, login);
+  const own = q.ordered.filter((r) => (r.forLogin === login || fallback(r)) && live(r) && !released(r) && tiers.has(r.tier) && fast(r));
+  for (const r of own) if (r.forLogin === null) fallbacks.add(r.id);
   if (bound === "only") return [...allFollowUps.filter((r) => r.forLogin === login && !r.boundSlot), ...own.filter((r) => !r.boundSlot)];
   const followUps = bound === "without" ? allFollowUps.filter((r) => r.forLogin === null || r.boundSlot) : allFollowUps;
   const ownHere = bound === "with" ? own : own.filter((r) => r.boundSlot);
@@ -335,13 +345,14 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const counts = (r: Cand): boolean => pickCounts(r, nowMs, (who) => who === login || pickers.has(who));
   // A call the caller takes from the queue's order as automatic work: its settings take it (a shared runner for it).
   const shares = (r: Cand): boolean => !manual && r.forLogin === null && fits(r) && !skip.has(taskOfStep(r.step)) && itemsFit(items, r);
-  const startedWork = (r: Cand): boolean => r.forLogin === null && started.owners(r.refs).size > 0;
+  const startedWork = (r: Cand): boolean => r.forLogin === null && started.owners(r.refs, r.fallbackLogin).size > 0;
   // Started work comes next, in queue order (started.ts): on a shared runner every person's, ahead of automatic work; the caller's
   // own also when no shared runner has room for it now, by no repo, task, item choice or Manual only, in a slot that counts toward
   // their Max calls at once. A pick that counts keeps the call with its picker (below), but the caller's pick of their own.
-  const startedHere = q.ordered.filter((r) => startedWork(r) && live(r) && !released(r) && tiers.has(r.tier) && fast(r)
+  const room = (r: Cand): boolean => (interactive(r) ? interactivePoolHasRoom(view, r, login) : poolHasRoom(view, r, caller.tokenId));
+  const startedHere = q.ordered.filter((r) => startedWork(r) && !fallbacks.has(r.id) && live(r) && !released(r) && tiers.has(r.tier) && fast(r)
     && !(r.pickedBy !== null && counts(r) && !(r.pickedBy === login && startedBy(started, r, login)))
-    && (shares(r) || (startedBy(started, r, login) && !poolHasRoom(view, r, caller.tokenId))));
+    && (shares(r) || (startedBy(started, r, login) && !room(r))));
   const mine: Cand[] = [];
   for (const r of q.ordered) {
     if (r.forLogin !== null || r.pickedBy !== login || startedBy(started, r, login) || !counts(r)) continue;

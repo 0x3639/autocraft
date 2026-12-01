@@ -560,6 +560,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "lane", "TEXT"],
   // When AutoCraft last had the failed runs of the stored head rerun (src/effects/outbox.ts): the first read after it ends the rerun in flight.
   ["pr_checks", "rerun_at", "TEXT"],
+  // The person whose own Task Runners take an unbound call when no shared runner has room for it (NewCall.fallbackLogin).
+  ["remote_calls", "fallback_login", "TEXT COLLATE NOCASE"],
 ];
 
 const STATE_INDEXES = [

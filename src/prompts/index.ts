@@ -831,7 +831,7 @@ const COMMAND_READ: ClaudePrompt = {
   id: "command.read",
   stage: "Commands",
   runner: "claude",
-  purpose: "Reads a message to AutoCraft that the command parser could not read, on any surface, into one command in the parser's words, or into ask when the message is only a question, when Jev's choice (command.read.jev) does not run. This id runs on the sender's own Task Runner, outside its slots; interactive.command-read is the same prompt on any Task Runner's Interactive slots.",
+  purpose: "Reads a message to AutoCraft that the command parser could not read, on any surface, into one command in the parser's words, or into ask when the message is only a question, when Jev's choice (command.read.jev) does not run. This id runs only on the sender's own Task Runner, outside its slots, for a message on a quiet item; interactive.command-read is the same prompt for every other message.",
   models: ["haiku"],
   effort: "low",
   placeholders: { ask: `A JSON object indented by one space: message (the text, first ${READ_TEXT_CHARS} characters) and items (at most ${READ_ITEMS_MAX}: ref, kind, work, and with an open question its recommendation and up to ${READ_PARTS_MAX} plan parts by number and title).` },
@@ -845,7 +845,7 @@ const COMMAND_READ: ClaudePrompt = {
 const COMMAND_READ_INTERACTIVE: ClaudePrompt = {
   ...COMMAND_READ,
   id: "interactive.command-read",
-  purpose: "The command.read prompt, on any Task Runner with a free Interactive slot, when the sender's own Task Runner does not take the call.",
+  purpose: "The command.read prompt, on another user's Task Runner with a free Interactive slot, or on the sender's own Task Runner, outside its slots, when no other user's Interactive slot has room.",
 };
 
 const ASK_INTERACTIVE: ClaudePrompt = {

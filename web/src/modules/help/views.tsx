@@ -344,7 +344,7 @@ function After() {
       </Part>
       <Part title={t("Messages AutoCraft can't read")}>
         <ul className="flex list-disc flex-col gap-1 pl-5">
-          <li>{t("Plain commands run as written. A model reads the rest: first a small classifier, then, when it is unsure, a model on your own Task Runner or a free one of someone who opted in.")}</li>
+          <li>{t("Plain commands run as written. A model reads the rest: first a small classifier, then, when it is unsure, a model on a free Task Runner of someone who opted in, or on your own when none is free.")}</li>
           <li>{t("A clear reading runs. The confirmation line ends with the command it read from your words.")}</li>
           <li>{t("Otherwise AutoCraft replies with the command it thinks you meant and runs nothing. Send that command to run it.")}</li>
           <li>{t("A message that says not to, hedges, asks a question or sets a condition never runs this way, except a hold.")}</li>

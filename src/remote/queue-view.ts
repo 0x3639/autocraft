@@ -146,7 +146,7 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
 
 /** The one person whose Task Runner a queued call waits for (WhyCall.waits), from the same rules the claims and the taker rule use; null when none. */
 function waitOf(v: RemoteView, r: ReturnType<typeof orderedOf>["all"][number], shown: boolean): WhyCall["waits"] {
-  const call = { prompt_id: r.prompt_id, repos: r.repos, step: r.step, refs: r.refs, tier: r.tier };
+  const call = { prompt_id: r.prompt_id, repos: r.repos, step: r.step, refs: r.refs, tier: r.tier, fallbackLogin: r.fallbackLogin };
   const [off] = waitingOnIn(v, call);
   if (off) return { kind: "owner-off", ...off, shown };
   const renew = loginWaitIn(v, call);

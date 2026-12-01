@@ -1,6 +1,7 @@
 // A queued call whose only taker went away is withdrawn after NO_TAKER_MS; its caller skips the unit without a failure, and
 // the remote-no-taker health check names the repo. A Manual only Task Runner is no taker for automatic work, only for the work it claims.
-// Approved work goes to a shared Task Runner first and to the approver's when no shared one has room. An approver's Task Runner holds
+// Approved work, and a call that names a person as its fallback, go to a shared Task Runner first and to that person's when no shared
+// one has room. An approver's Task Runner holds
 // the work they approved for the taker rule while it reports, and stops holding it once silent past OWNER_GONE_MS.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
@@ -12,6 +13,7 @@ import { computeChecks } from "../src/health-checks.ts";
 import { awaitCall, enqueueCall, withdrawCall } from "../src/remote/calls.ts";
 import { parseStatus, STATUS_FRESH_MS, storeStatus } from "../src/remote/helpers.ts";
 import { setManualOnly } from "../src/remote/manual-only.ts";
+import { setUserInteractiveSlots } from "../src/remote/interactive-slots.ts";
 import { claimCall } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { OWNER_GONE_MS } from "../src/remote/started.ts";
@@ -140,5 +142,40 @@ test("approved work goes to a shared runner first, to the approver's Manual only
   // Erin's runner comes back and may take photocraft: it takes the call.
   await ready("erin", t2);
   assert.equal(await claim("erin", t2), second);
+  await db.close();
+});
+
+test("a call with a fallback login goes to a shared runner while one has room, and to the fallback's own runner when none has", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-fallback-")), "t.db"));
+  for (const login of ["dave", "erin"]) {
+    await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+    await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  }
+  const t0 = Date.now();
+  const tokens = { dave: (await createToken(db, "dave", "helper", { kind: "runner" })).row.id, erin: (await createToken(db, "erin", "helper", { kind: "runner" })).row.id };
+  for (const login of ["dave", "erin"] as const) await storeStatus(db, tokens[login], login, parseStatus({ slots: login === "erin" ? 3 : 2, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), t0);
+  // Dave takes no automatic work and keeps no Interactive slot; Erin takes anything and keeps one.
+  await setManualOnly(db, "dave", true);
+  await setUserInteractiveSlots(db, "erin", "maintainer", 1);
+  const call = (promptId: string) => enqueueCall(db, { promptId, promptVersion: "1", tier: "top", effort: "low", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1, fallbackLogin: "dave",
+    bundle: { promptId, promptVersion: "1", tier: "top", effort: "low", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
+  let n = 0;
+  const claim = async (login: "dave" | "erin", o: { interactiveLane?: true } = {}) => (await claimCall(db, { tokenId: tokens[login], login, role: "maintainer" },
+    { requestId: `fallback-claim-${++n}`, protocol: PROTOCOL_VERSION, helperVersion: "9.9.9", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, ...o }, async () => true, t0)).lease?.id ?? null;
+
+  // In slots: Erin's runner has two free (three less the fast lane).
+  const a = await call("lint.reference.haiku"), b = await call("lint.reference.haiku"), c = await call("lint.reference.haiku");
+  assert.equal(await claim("erin"), a, "the shared runner takes it first");
+  assert.equal(await claim("dave"), null, "the fallback's runner passes it over while a shared runner has room");
+  assert.equal(await claim("erin"), b);
+  assert.equal(await claim("dave"), c, "with no shared room left, the fallback's runner takes it");
+  for (const id of [a, b, c]) await withdrawCall(db, id, "test", ["leased"], t0);
+
+  // On the interactive lane: Erin's one Interactive slot first, then Dave's own runner outside the lane. Her lane is claiming.
+  assert.equal(await claim("erin", { interactiveLane: true }), null);
+  const x = await call("interactive.command-read"), y = await call("interactive.command-read");
+  assert.equal(await claim("dave"), null, "another user's Interactive slot has room");
+  assert.equal(await claim("erin", { interactiveLane: true }), x);
+  assert.equal(await claim("dave"), y, "with every other Interactive slot taken, the sender's own runner reads it");
   await db.close();
 });

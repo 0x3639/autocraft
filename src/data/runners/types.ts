@@ -22,6 +22,8 @@ export type NewCall = {
   /** Only this user's own Task Runners take the call. */
   forLogin?: string;
   boundSlot?: boolean;
+  /** An unbound call: this user's own Task Runners take it when no shared runner has room (src/remote/calls.ts NewCall.fallbackLogin). */
+  fallbackLogin?: string;
   /** The interactive lane for a call whose prompt does not put it there (CallLane); a follow-up keeps its parent's lane. */
   lane?: CallLane;
 };
@@ -33,7 +35,7 @@ export type CallSummary = {
 export type QueuedCall = {
   id: number; promptId: string; promptVersion: string; tier: Tier; step: string; parentId: number | null; stickyLogin: string | null; seenAt: number;
   timeoutMs: number; refs: ItemRef[]; repos: string[]; authors: ReadonlySet<string>; releasedBy: string | null; releasedToken: number | null; releasedAt: number | null; releaseWaitMs: number | null;
-  forLogin: string | null; boundSlot: boolean; lane: CallLane | null; refusedToken: number | null; pickedBy: string | null; pickedAt: number | null; pickUntil: number | null;
+  forLogin: string | null; boundSlot: boolean; fallbackLogin: string | null; lane: CallLane | null; refusedToken: number | null; pickedBy: string | null; pickedAt: number | null; pickUntil: number | null;
   askedModel: string; queuedMs: number; queuedSince: number | null; error: string | null; level: number; jobId: number | null; since: number;
   /** Queue class and the call's repo: the inputs of the pure queue order. */
   cls: number; repo: string | null;

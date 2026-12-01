@@ -1,6 +1,7 @@
 // Calls for work a person started or approved (the item core's rows, src/data/control/started.ts loadStartedWork): every item a
 // queued call names holds started work whose starter or approver is the person, or is the implementation PR of an issue that
-// they started or approved. Such a call goes to a shared runner first: one whose user's settings take it as automatic work
+// they started or approved; or the call names the person as its fallback (NewCall.fallbackLogin: a reading of what they wrote, a
+// check of their review's reply). Such a call goes to a shared runner first: one whose user's settings take it as automatic work
 // (not Manual only, My repos, tasks and items), ahead of automatic work (calls.ts claimOrder). The person's own runners take it
 // at once when they are shared runners for it themselves, or when no shared runner has room for it now (poolHasRoom); otherwise
 // they pass it over. There is no timer: a busy pool never delays the work. In their own runners the call takes a slot that counts
@@ -16,7 +17,8 @@ import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/index.ts";
 import { scaled } from "./time-scale.ts";
-import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, loadView, takersIn, tiersOf, type RemoteView } from "./view.ts";
+import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, loadView, settingsOf, takersIn, tiersOf, type RemoteView } from "./view.ts";
+import { slotsOf } from "./interactive-slots.ts";
 
 /** How long after its last status an owner's Task Runner still holds their started work for the taker rule (holdsWork). */
 export const OWNER_GONE_MS = scaled(10 * 60_000);
@@ -45,8 +47,11 @@ const GOAL_TASKS: Record<Goal, ReadonlySet<string>> = {
 const WORKING = new Set(["working", "waiting"]);
 
 export type StartedCalls = {
-  /** The lowercase logins whose call one with these items is: those that started or approved work on every one of them (none without items). */
-  owners: (refs: readonly ItemRef[]) => ReadonlySet<string>;
+  /**
+   * The lowercase logins whose call one with these items is: those that started or approved work on every one of them (none without
+   * items), and the call's `fallback` login (NewCall.fallbackLogin), whose own work it is whatever its items.
+   */
+  owners: (refs: readonly ItemRef[], fallback?: string | null) => ReadonlySet<string>;
   /** The tiers the lowercase login's fresh, ready Task Runners offer while the login is not cooling off (empty: none). */
   tiersOf: (login: string) => ReadonlySet<Tier>;
   /** Whether one of the login's such runners, of a credential other than `refusedToken`, may take a call on `repos` of `prompt_id`. */
@@ -56,15 +61,15 @@ export type StartedCalls = {
   /**
    * The lowercase logins whose started work a call or job is: with `refs`, owners(refs); without (a job asked about before its
    * items are known), the logins with such a runner that have, in every one of `repos`, started work AutoCraft is working
-   * on (working or waiting) whose goal's steps include `step`'s task. No step: none.
+   * on (working or waiting) whose goal's steps include `step`'s task (no step: none); and the call's fallback login either way.
    */
-  ownersFor: (c: { repos: readonly string[]; refs?: readonly ItemRef[]; step?: string; tier?: Tier }) => ReadonlySet<string>;
+  ownersFor: (c: { repos: readonly string[]; refs?: readonly ItemRef[]; step?: string; tier?: Tier; fallbackLogin?: string | null }) => ReadonlySet<string>;
   /**
    * The lowercase logins whose started work a call or job is (as ownersFor) and who have a runner token that holds the work (holdsWork),
    * ready or not, that may take it once it claims: the role rules, write permission, and its tier among the models the runner last
    * reported (any tier before its first report). The taker rule counts them, so the work waits for their runner.
    */
-  waitersFor: (c: { prompt_id: string; repos: readonly string[]; refs?: readonly ItemRef[]; step?: string; tier?: Tier }) => ReadonlySet<string>;
+  waitersFor: (c: { prompt_id: string; repos: readonly string[]; refs?: readonly ItemRef[]; step?: string; tier?: Tier; fallbackLogin?: string | null }) => ReadonlySet<string>;
   /** The part one of a call's people has in its work, to name them to a reader who may not see logins: approver, else starter; none for a call that names no item. */
   roleOf: (login: string, c: { refs: readonly ItemRef[] }) => OwnerRole | undefined;
 };
@@ -126,19 +131,22 @@ function buildStarted(v: RemoteView): StartedCalls {
   const tokenLogins = [...tokensOf.keys()];
   // The room's write rule: only a non-write permission confirmed within the cache's lifetime leaves a login out.
   const canWrite = canWriteOf(snapshot);
-  const owners = (refs: readonly ItemRef[]): ReadonlySet<string> => {
+  const ofItems = (refs: readonly ItemRef[]): ReadonlySet<string> => {
     if (!refs.length || !byItem.size) return NONE;
     const [first, ...rest] = refs.map((r) => byItem.get(`${r.repo}#${r.number}`));
     if (!first || rest.some((s) => !s)) return NONE;
     return new Set([...first].filter((l) => rest.every((s) => s!.has(l))));
   };
-  /** owners(refs) with `refs`; without, those of `logins` with a working live workflow in every repo whose steps include the step's task. */
-  const startedBy = (logins: readonly string[], c: { repos: readonly string[]; refs?: readonly ItemRef[]; step?: string }): ReadonlySet<string> => {
-    if (c.refs) return owners(c.refs);
-    if (c.step === undefined || !c.repos.length) return NONE;
+  const withFallback = (logins: ReadonlySet<string>, fallback: string | null | undefined): ReadonlySet<string> =>
+    fallback ? new Set([...logins, fallback.toLowerCase()]) : logins;
+  const owners = (refs: readonly ItemRef[], fallback?: string | null): ReadonlySet<string> => withFallback(ofItems(refs), fallback);
+  /** owners(refs) with `refs`; without, those of `logins` with a working live workflow in every repo whose steps include the step's task; with the fallback login. */
+  const startedBy = (logins: readonly string[], c: { repos: readonly string[]; refs?: readonly ItemRef[]; step?: string; fallbackLogin?: string | null }): ReadonlySet<string> => {
+    if (c.refs) return owners(c.refs, c.fallbackLogin);
+    if (c.step === undefined || !c.repos.length) return withFallback(NONE, c.fallbackLogin);
     const task = taskOfStep(c.step);
     const working = live.filter((w) => WORKING.has(w.state) && GOAL_TASKS[w.goal as Goal]?.has(task));
-    return new Set(logins.filter((l) => c.repos.every((x) => working.some((w) => w.repo === x && [w.started_by, w.approved_by].some((b) => b?.toLowerCase() === l)))));
+    return withFallback(new Set(logins.filter((l) => c.repos.every((x) => working.some((w) => w.repo === x && [w.started_by, w.approved_by].some((b) => b?.toLowerCase() === l))))), c.fallbackLogin);
   };
   const deniedOn = (login: string, repos: readonly string[]): boolean => repos.some((x) => !canWrite(login, x));
   return {
@@ -175,4 +183,17 @@ export function poolHasRoom(v: RemoteView, c: PoolCall, exceptToken: number | nu
   const canWrite = canWriteOf(v.snapshot), judging = judges(c.prompt_id);
   return takersIn(v).some((r) => !r.manual && r.tiers.has(c.tier) && r.tokenId !== c.refusedToken && r.tokenId !== exceptToken && !(judging && c.authors.has(r.login.toLowerCase()))
     && runnerTakes(r, c, canWrite) && isActive(r.row, v.now) && freeSlotsOf(r.row) > 0 && callsLeftOf(v.snapshot, r.login) > 0);
+}
+
+/**
+ * Whether another user's Interactive slot has room for an interactive call now: a fresh, ready, claiming runner of a user other than
+ * `exceptLogin` (the call's fallback login) whose settings take the call as automatic work (as for poolHasRoom), that offers its tier
+ * and is not the credential whose model declined it, while the user's Interactive slots exceed their interactive leases.
+ */
+export function interactivePoolHasRoom(v: RemoteView, c: PoolCall, exceptLogin: string): boolean {
+  const canWrite = canWriteOf(v.snapshot), self = exceptLogin.toLowerCase();
+  const room = (login: string, role: string): number =>
+    slotsOf(settingsOf(v.snapshot, login).interactiveSlots, role) - (v.snapshot.leasedByLogin.get(login.toLowerCase())?.interactive ?? 0);
+  return takersIn(v).some((r) => r.login.toLowerCase() !== self && !r.manual && r.tiers.has(c.tier) && r.tokenId !== c.refusedToken
+    && runnerTakes(r, c, canWrite) && isActive(r.row, v.now) && room(r.login, r.role) > 0);
 }

@@ -965,6 +965,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   own_lane INTEGER NOT NULL DEFAULT 0, -- 1 while leased on the Task Runner's own lane (Claim.ownLane): counts toward no slot or Max calls at once
   bound_slot INTEGER NOT NULL DEFAULT 0, -- 1: a call bound to for_login that runs in one of that user's Task Runner slots (counts toward Max calls at once), never in the own lane
   lane TEXT,                          -- 'interactive': the call runs on its user's Interactive slots (CallLane); NULL: the ordinary slots
+  fallback_login TEXT COLLATE NOCASE, -- an unbound call: this user's own Task Runners take it when no shared runner has room (NewCall.fallbackLogin)
   released_by TEXT COLLATE NOCASE, released_at INTEGER, -- the last helper that gave the lease back or failed it, and when
   released_token INTEGER,             -- that helper's runner token: not offered to it again for a while; NULL (rows of before it): not offered to released_by's runners
   release_wait_ms INTEGER,            -- how long that give-back keeps the call from that runner; NULL: RELEASE_SKIP_MS (src/remote/calls.ts)

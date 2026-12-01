@@ -44,6 +44,8 @@ export type TakerCall = {
   tier?: Tier;
   /** For a bound call: the runner credential whose model declined it, which is no taker for it. */
   refusedToken?: number | null;
+  /** An unbound call's fallback login (NewCall.fallbackLogin): their runners count as for their started work (StartedCalls.waitersFor). */
+  fallbackLogin?: string | null;
 };
 
 /**
@@ -183,7 +185,7 @@ export function tierTaker(v: RemoteView, c: TakerCall & { tier: Tier }, exceptTo
   const canWrite = canWriteOf(v.snapshot), s = startedOf(v);
   const logins = c.forLogin ? new Set([c.forLogin.toLowerCase()]) : null;
   // An unbound call also runs on a runner of the people whose started work it is, whatever their My repos, tasks or Manual only.
-  const owners = logins ? null : s.ownersFor({ repos: c.repos, ...(c.refs && { refs: c.refs }), ...(c.step !== undefined && { step: c.step }), tier: c.tier });
+  const owners = logins ? null : s.ownersFor({ repos: c.repos, ...(c.refs && { refs: c.refs }), ...(c.step !== undefined && { step: c.step }), tier: c.tier, fallbackLogin: c.fallbackLogin ?? null });
   const asPerson = (r: Runner): boolean => roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x));
   return takersIn(v).some((r) => r.tokenId !== exceptToken && r.tiers.has(c.tier) && (logins
     ? logins.has(r.login.toLowerCase()) && asPerson(r)
@@ -235,12 +237,14 @@ export async function ownTaker(db: Db, login: string, c: { prompt_id: string; re
 }
 
 /**
- * Whether a fresh, ready Task Runner whose user keeps Interactive slots, with a model of `tier`, may take an interactive call on
- * `repos` now (role rules and write permission); its slots may all be taken, so the call may still wait for one.
+ * Whether an interactive call whose fallback is `login` (NewCall.fallbackLogin) has a taker now: a fresh, ready Task Runner of another
+ * user who keeps Interactive slots, offers `tier` and whose settings take the call as automatic work (src/remote/calls.ts claimOrder;
+ * its slots may all be taken, so the call may still wait for one), or one of `login`'s own runners (ownTaker).
  */
-export async function interactiveTaker(db: Db, c: { prompt_id: string; repos: readonly string[]; tier: Tier }, nowMs: number = Date.now()): Promise<boolean> {
-  const v = await loadView(db, nowMs), canWrite = canWriteOf(v.snapshot);
-  return takersIn(v).some((r) => slotsOf(settingsOf(v.snapshot, r.login).interactiveSlots, r.role) > 0 && r.tiers.has(c.tier) && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x)));
+export async function interactiveTaker(db: Db, login: string, c: { prompt_id: string; repos: readonly string[]; tier: Tier }, nowMs: number = Date.now()): Promise<boolean> {
+  const v = await loadView(db, nowMs), canWrite = canWriteOf(v.snapshot), self = login.toLowerCase();
+  return takersIn(v).some((r) => r.login.toLowerCase() !== self && slotsOf(settingsOf(v.snapshot, r.login).interactiveSlots, r.role) > 0 && !r.manual && r.tiers.has(c.tier) && runnerTakes(r, c, canWrite))
+    || takerTestIn(v)({ ...c, forLogin: login });
 }
 
 /** The error of a call withdrawn because the only Task Runners that would take it are on Manual only, which take no automatic work. */
