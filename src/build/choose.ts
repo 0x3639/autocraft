@@ -12,7 +12,7 @@ import { warmClaim } from "./warm-queue.ts";
  * "stop" ends claiming for now (no later task is taken in its place, so priority order holds), "skip" passes over a task
  * this environment can never run but another may, and `fail` ends the task at once with that summary (no environment can run it).
  */
-export type ClaimFit = (t: { id: number; repo: string; step: string; warmKey: string | null; requires: Requires }) => Promise<"fit" | "stop" | "skip" | { fail: string }>;
+export type ClaimFit = (t: { id: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] }) => Promise<"fit" | "stop" | "skip" | { fail: string }>;
 
 export type ChooseOptions = { free: number; nowMs: number; fit?: ClaimFit; config: Config; warmMinIntervalMinutes: number };
 export type Chosen = { picks: ClaimPick[]; failed: { id: number; summary: string }[] };
@@ -93,7 +93,7 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
       facts!.newestClaimedAt = new Date(o.nowMs).toISOString();
     }
     if (o.fit) {
-      const f = await o.fit({ id: t.id, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires });
+      const f = await o.fit({ id: t.id, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires, plan });
       if (f === "stop") break;
       if (f === "skip") continue;
       if (f !== "fit") {
