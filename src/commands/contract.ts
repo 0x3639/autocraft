@@ -20,6 +20,13 @@ export type Command =
    * person's words for the implementation (`implement: <words>`).
    */
   | { word: "implement"; thenMerge: boolean; reviewFirst?: true; instructions?: string }
+  /**
+   * An issue's implementation plan. `reviewFirst` (`review and plan`): the issue is reviewed first, planned when the review
+   * recommends implementing it, and comes back with the plan; `thenMerge` (`review and plan and merge`) approves the merge too,
+   * so a yes to the plan implements and merges it. Without `reviewFirst`: a new revision of the plan that follows
+   * `instructions`, a maintainer's changes to it (their free text on a planned issue, or a chosen option of a plan's question).
+   */
+  | { word: "plan"; reviewFirst?: true; thenMerge?: true; instructions?: string }
   /** `fix <n…>` plans those parts; `fix-up` (parts omitted) plans every listed part, or what the next full review finds. */
   | { word: "fix"; parts: number[] | null }
   /** A part named by number, or by words from its title. */

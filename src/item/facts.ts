@@ -2,6 +2,7 @@
 // questions. Reads only kept tables and the core's own, through the data modules: one wave of reads per kind of fact for
 // many items. The pure parts (accepted heads, the CI summary, review cover, pauses, pods) are exported; runner routes are
 // in src/runner/core-route.ts. T1.4.
+import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { stuckHeads } from "../merge/mergeable.ts";
 import type { Db } from "../db/index.ts";
@@ -478,6 +479,12 @@ export function issueReviewDone(row: ItemRow, tasks: readonly Task[]): boolean {
 export function issueReviewEnded(row: ItemRow, tasks: readonly Task[]): boolean {
   const since = row.started?.at ?? null;
   return tasks.some((t) => readCode(t) && t.scope === "issue" && t.outcome === "replied" && (since === null || t.createdAt >= since));
+}
+
+/** The issue's current plan: what its implementation follows (IssueFacts.plan). */
+export function issuePlan(tasks: readonly Task[]): IssueFacts["plan"] {
+  const p = currentPlan(tasks);
+  return p ? { taskId: p.taskId, rev: p.rev, head: p.head, size: p.plan.size } : null;
 }
 
 /** The newest issue review task and its recommendation. */
@@ -1317,6 +1324,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         reviewDone: issueReviewDone(row, tasks),
         reviewEnded: issueReviewEnded(row, tasks),
         review: issueReview(tasks),
+        plan: issuePlan(tasks),
         implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
         closeRefused: closeRefused(effects, k, row.prNumber),
       };

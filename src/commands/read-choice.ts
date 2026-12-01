@@ -22,6 +22,8 @@ export type ChoiceItem = {
   held: boolean;
   approved: boolean;
   rec: { text: string | null; merges: boolean } | null;
+  /** An issue with a current plan and no implementation yet (request.ts plannedIssue): words that are no command change the plan. */
+  planned?: boolean;
   /** The planned parts of the open question's plan; none on a quiet item. */
   parts: { n: number; title: string }[];
 };
@@ -68,6 +70,10 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
     add("fix as written", `Make the change the message describes, in its own words (a fix the plan does not list, or a part of it named in other words), ${then}`, commands(fix(false)), `fix: ${words}`);
     add("fix as written and merge", "Make the change the message describes, in its own words, then merge.", commands(fix(true)), `merge, fix: ${words}`);
   }
+  if (one?.planned && said) {
+    // Read as a fix's own words, which commandsOf turns into the plan's changes on a planned issue.
+    add("change the plan", "Write the issue's plan again with the changes the message asks for, in its own words, and come back with it; nothing is implemented yet.", commands([{ word: "fix", part: said, text }]), `fix: ${words}`);
+  }
   if (!all((i) => i.live && i.approved && !i.rec) && !issues) add("merge", one?.rec ? "Approve the merge: do what AutoCraft recommends, then merge, with no further question." : "Approve the merge, with no full review: AutoCraft makes any outstanding fixes and merges on green CI.", commands([{ word: "merge" }]));
   add("review", "Review it (again), and come back with one recommendation; no merge yet.", commands([{ word: "review" }]));
   if (prs) {
@@ -76,7 +82,7 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
     add("fix-up and merge", "Review it, fix what the review finds, then merge.", commands([{ word: "fix-up" }, { word: "merge" }]), "fix-up, merge");
     add("ask author", "Ask the pull request's author to finish or fix it, and wait for their push.", commands([{ word: "ask-author" }]));
   }
-  if (issues && all((i) => !i.live)) {
+  if (issues && all((i) => !i.live || i.planned === true)) {
     add("implement", "Write the change in a new pull request, then review and fix it; no merge yet.", commands([{ word: "implement" }]));
     add("implement and merge", "Write the change in a new pull request, review and fix it, then merge.", commands([{ word: "implement" }, { word: "merge" }]), "implement, merge");
     if (said) {

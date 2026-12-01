@@ -392,14 +392,21 @@ export function nextIssue(f: IssueFacts): Next {
   // 2
   const shared = common(f);
   if (shared) return shared;
-  // 3
+  // 3. `review and plan`: a review that recommends implementing keeps the plan step (ItemRow.afterReview), and the plan comes back.
   if (f.row.goal === "review") {
+    if (f.reviewDone && f.row.afterReview === "plan") {
+      if (f.plan) return { type: "ask", ask: planAsk(f, f.plan), why: `Plan revision ${f.plan.rev} is written` };
+      return start(f, "plan", null, {}, "The issue review recommends implementing it: the issue is planned");
+    }
     if (f.reviewDone) return { type: "ask", ask: issueRecommendationAsk(f), why: "The issue review is done" };
     return start(f, "review", "issue", {}, "Goal review: the issue is reviewed");
   }
   const pr = f.implementationPr;
-  // 4
-  if (!pr) return start(f, "implement", null, {}, "Goal implement, no implementation PR");
+  // 4. The implementation follows the current plan; without one the issue is planned first, and the work goes on.
+  if (!pr) {
+    if (!f.plan) return start(f, "plan", null, {}, "Goal implement, no current plan: the issue is planned first");
+    return start(f, "implement", null, { plan: f.plan.taskId }, `Goal implement, no implementation PR: it follows plan revision ${f.plan.rev}`);
+  }
   const prKey: ItemKey = { repo: f.item.repo, number: pr.number };
   // 5
   if (pr.state === "open") {
@@ -586,6 +593,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       if (c.neededBy) return !f.row.goal && f.kind === "pr" && !f.github.draft && sameSet(c.neededBy, (f.links?.neededBy ?? []).map(itemId));
       if (!f.row.goal) return false;
       if (c.pr !== undefined) return f.kind === "issue" && f.implementationPr?.number === c.pr && f.implementationPr.state === "closed";
+      // A plan's question holds while that plan is the current one and the plan step stays.
+      if (c.plan !== undefined) return f.kind === "issue" && f.row.goal === "review" && f.row.afterReview === "plan" && f.plan?.taskId === c.plan;
       // A newer review replaces the recommendation it asked.
       const latest = f.kind === "pr" ? f.review.lastReviewTaskId : f.review?.taskId ?? null;
       return latest === null || c.taskId === null || latest <= c.taskId;
@@ -854,6 +863,26 @@ function issueRecommendationAsk(f: IssueFacts): Ask {
   };
 }
 
+/**
+ * The plan of `review and plan` comes back: a yes implements it as planned, and merges it when the merge is approved already
+ * (`review and plan and merge`); words that are no command change the plan.
+ */
+function planAsk(f: IssueFacts, plan: NonNullable<IssueFacts["plan"]>): Ask {
+  const implement: Command = { word: "implement", thenMerge: false };
+  const merge: Command = { word: "implement", thenMerge: true };
+  const approved = f.row.approved !== null;
+  const both = [{ label: "Implement", commands: [implement] }, { label: "Implement and merge", commands: [merge] }];
+  return {
+    kind: "recommendation",
+    text: approved
+      ? `Plan revision ${plan.rev} is ready (size ${plan.size}). Implement it as planned and merge it? Or reply with changes to the plan.`
+      : `Plan revision ${plan.rev} is ready (size ${plan.size}). Implement it as planned? Or reply with changes to the plan.`,
+    recommendation: [approved ? merge : implement],
+    options: [...(approved ? both.reverse() : both), { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+    cause: { kind: "recommendation", head: null, taskId: f.review?.taskId ?? null, plan: plan.taskId },
+  };
+}
+
 /** A write-maintainer decides a rule-approved PR whose head the rule may not merge: merge it in their name, release or close it. */
 /** The rule reason of changed files a review did not read, naming the first of them. */
 export const UNCOVERED_REASON = "has changed files its review did not read";
@@ -906,16 +935,20 @@ function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskT
 
 /** A task kind in words, for history lines and questions. */
 export const KIND_WORDS: Record<TaskKind, string> = {
-  review: "Review", fix: "Fix", "ci-fix": "CI fix", conflict: "Conflict fix", update: "Update from the default branch", implement: "Implementation", do: "The requested change",
+  review: "Review", fix: "Fix", "ci-fix": "CI fix", conflict: "Conflict fix", update: "Update from the default branch", implement: "Implementation", plan: "Plan", do: "The requested change",
 };
 
 /**
  * The failed-twice question (design 3.5), asked by next() before a third try and by the reducer when a task's second try
- * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again. `own`: every try
+ * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again, and a plan task's its
+ * changes to the plan. `own`: every try
  * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
 export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false): Ask {
-  const again: Command[] = task.kind === "do" && task.instruction ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }] : [];
+  const again: Command[] = !task.instruction ? []
+    : task.kind === "do" ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }]
+    : task.kind === "plan" ? [{ word: "plan", instructions: task.instruction }]
+    : [];
   const what = `${KIND_WORDS[task.kind]}${task.kind === "review" && task.scope ? ` (${task.scope})` : ""}`;
   const checks = task.trigger.failingChecks;
   // A ci-fix for a batch the PR failed alone in: a yes sets that batch aside and the queue tests the PR again (reduce.ts).

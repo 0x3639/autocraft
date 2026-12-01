@@ -5,7 +5,7 @@ import { MARKER, QUEUE_EXACT, statusText } from "../src/prstatus/status.ts";
 
 const base: View = {
   item: { repo: "r", number: 7 }, kind: "pr", state: "waiting", label: "Waiting", line: "Waiting for CI.", headline: "Waiting for CI.", delayed: false, goal: "merge", fullReview: false,
-  weight: 5, reviewed: false, people: { startedBy: "ann", approvedBy: "ann", heldBy: null, answeredBy: null }, question: null, parts: [], task: null, queue: null, link: null, history: [],
+  weight: 5, reviewed: false, people: { startedBy: "ann", approvedBy: "ann", heldBy: null, answeredBy: null }, question: null, parts: [], task: null, queue: null, link: null, plan: null, planned: false, history: [],
 };
 const o = { slug: "bot", base: null };
 

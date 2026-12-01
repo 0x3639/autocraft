@@ -958,7 +958,7 @@ function valuesOf<K extends ClaudePromptId>(id: K, input: ClaudeInput[K], remote
 /** The prompts that receive a repository's guidance, in the `{{repo_guidance}}` line above their first data block. */
 export const GUIDANCE_PROMPTS = [
   "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.issue",
-  "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do",
+  "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.plan", "task.do",
 ] as const satisfies readonly ClaudePromptId[];
 /** The prompt id of a repository's guidance in the revisions (its scope is the repo). */
 export const GUIDANCE_PROMPT_ID = "repo.guidance";
@@ -1176,7 +1176,7 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   "task.review.full": ([t]) => ({ task: t!.task }), "task.review.delta": ([t]) => ({ task: t!.task }), "task.review.final": ([t]) => ({ task: t!.task }),
   "task.review.post-merge": ([t]) => ({ task: t!.task }), "task.review.issue": ([t]) => ({ task: t!.task }),
   "task.fix": ([t]) => ({ task: t!.task }), "task.ci-fix": ([t]) => ({ task: t!.task }), "task.conflict": ([t]) => ({ task: t!.task }),
-  "task.implement": ([t]) => ({ task: t!.task }), "task.do": ([t]) => ({ task: t!.task }),
+  "task.implement": ([t]) => ({ task: t!.task }), "task.plan": ([t]) => ({ task: t!.task }), "task.do": ([t]) => ({ task: t!.task }),
   "task.push-check": ([c]) => ({ change: pushCheckValue(c!) }),
   "eval.investigate": ([c]) => {
     const { repo_dir, repo_docs: _d, ...rest } = c!;

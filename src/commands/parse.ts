@@ -323,13 +323,15 @@ const any = (words: readonly string[]): string => words.map(escape).sort((a, b) 
 /** Nothing but a hold word and what people write around one: "no, stop", "let's wait", "hold the merge for now". */
 const HOLD_ONLY = new RegExp(`^(?:(?:no|oh|ok|okay|sorry|actually|please|pls|just|let'?s|let us|we should) )*(?:${any(HOLD_WORDS)})(?: (?:${any([...HOLD_WORDS, "please", "pls", "thanks", "thank you", "thx", "for now", "right now", "now", "for a moment", "a moment", "a minute", "a sec", "the merge", "merging", "it", "this", "that", "everything"])}))*$`);
 /** What a text beside a hold word may not hold: another command, a yes, or a condition. */
-const ASKS = new RegExp(`(?<![\\w-])(?:${any([...COMMANDS.filter((c) => c.word !== "hold").flatMap((c) => [c.word, ...c.aliases]), ...YES_WORDS, "merging", "if", "unless", "until", "but", "after", "when", "then", "not", "instead", "only"])})(?![\\w-])|n't(?![\\w-])`, "i");
+const ASKS = new RegExp(`(?<![\\w-])(?:${any([...COMMANDS.filter((c) => c.word !== "hold" && c.word !== "plan").flatMap((c) => [c.word, ...c.aliases]), ...YES_WORDS, "merging", "if", "unless", "until", "but", "after", "when", "then", "not", "instead", "only"])})(?![\\w-])|n't(?![\\w-])`, "i");
+/** `plan` is a command only on its own or in `review and plan`; in a sentence it is a plain word ("we need to plan this first"). */
+const LONE_PLAN = /^(?:(?:please|pls|and|then|now) )*plan(?: (?:it|this))?$/;
 
 /** The message only says to hold: hold words first, and after them nothing that asks for anything ("stop. I will look"). */
 function saysHold(s: string): boolean {
   const sentences = s.replace(/\u2019/g, "'").split(/[.!;\n]+/).map((x) => norm(x.replace(/,/g, " "))).filter(Boolean);
   for (let k = sentences.length; k > 0; k--) {
-    if (HOLD_ONLY.test(sentences.slice(0, k).join(" "))) return !sentences.slice(k).some((x) => ASKS.test(x));
+    if (HOLD_ONLY.test(sentences.slice(0, k).join(" "))) return !sentences.slice(k).some((x) => ASKS.test(x) || LONE_PLAN.test(x));
   }
   return false;
 }
@@ -391,8 +393,11 @@ function normalise(text: string): { text: string; conditions: Condition[]; /** A
 /** Stands for a fix's own words taken out of the text (pullInstruction). */
 const INSTRUCTION = "\u00030\u0003";
 const INSTRUCTION_RE = /\u0003\d+\u0003/g;
-/** Words that start the next command after a fix's words: every command word and alias, and the weights. */
-const NEXT_COMMAND = String.raw`(?:(?:please|pls|also)\s+)?(?=(?:${any([...COMMANDS.flatMap((c) => [c.word, ...c.aliases]), ...Object.keys(WEIGHT_WORDS), "weight"])})(?![\w-]))`;
+/**
+ * Words that start the next command after a fix's words: every command word and alias, and the weights. `plan` only as a word on
+ * its own: "and plan the docs update" stays part of the words.
+ */
+const NEXT_COMMAND = String.raw`(?:(?:please|pls|also)\s+)?(?=(?:${any([...COMMANDS.filter((c) => c.word !== "plan").flatMap((c) => [c.word, ...c.aliases]), ...Object.keys(WEIGHT_WORDS), "weight"])})(?![\w-])|plan\s*(?:[,;.!\n]|$))`;
 const LIST_ITEM = String.raw`(?:https?:\/\/\S+|(?:[\w.-]+\/)?[\w.-]*#\d+|\d+)`;
 /** Where a fix's words end: a comma, semicolon, new line or full stop, or `and` / `then`, before the next command; or the colon of a list of items. */
 const ITEMS_AHEAD = String.raw`\s*(?=:\s*${LIST_ITEM}(?:(?:[\s,;]+(?:and\s+|&\s*)?)${LIST_ITEM})*[\s.]*$)`;
@@ -702,8 +707,8 @@ function splitThen(list: string): [string, string | null] {
   return m ? [list.slice(0, m.index), list.slice(m.index + m[0].length)] : [list, null];
 }
 
-/** Every command word and alias, and the steps a person may name: words an exception never drops as a part. */
-const STEP_RE = new RegExp(`(?<![\\w-])(?:${any([...COMMANDS.flatMap((c) => [c.word, ...c.aliases]), "fix up", "ci", "tests", "test", "checks", "build", "builds", "review", "reviews", "merging", "closing", "approval", "merge queue"])})(?![\\w-])`, "i");
+/** Every command word and alias but `plan` (a plain word in a part's title), and the steps a person may name: words an exception never drops as a part. */
+const STEP_RE = new RegExp(`(?<![\\w-])(?:${any([...COMMANDS.filter((c) => c.word !== "plan").flatMap((c) => [c.word, ...c.aliases]), "fix up", "ci", "tests", "test", "checks", "build", "builds", "review", "reviews", "merging", "closing", "approval", "merge queue"])})(?![\\w-])`, "i");
 function namesStep(piece: string): boolean {
   const t = norm(piece.replace(CODE_RE, " "));
   return STEP_RE.test(t) || t.split(/[^\p{L}\p{N}-]+/u).some((w) => typoOf(w) !== null);

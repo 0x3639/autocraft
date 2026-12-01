@@ -126,6 +126,7 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
         )}
         {rows.length === 0 && !d.question && <li className="text-sm text-ink/60">{t("Nothing yet.")}</li>}
         {withDays(rows, (r) => <ChatRow key={r.id} r={r} me={me} onShow={onShow} onDismiss={onDismiss} />)}
+        {d.plan && <li><PlanCard plan={d.plan} /></li>}
         {d.question && (
           <li>
             <section aria-label={t("AutoCraft asks")} className="rounded-xl border border-line-strong bg-raised p-3">
@@ -149,6 +150,30 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
       </div>
       {composer}
     </div>
+  );
+}
+
+/** An issue's newest plan: what the implementation follows, or what a maintainer answers with implement or changes. */
+function PlanCard({ plan: p }: { plan: NonNullable<ItemResponse["plan"]> }) {
+  const head = t("Plan, revision {rev}", { rev: p.rev });
+  const list = (title: string, items: { key: string; text: ReactNode }[]) => items.length > 0 && (
+    <>
+      <h4 className="mt-2 text-xs font-medium text-ink/70">{title}</h4>
+      <ul className="mt-0.5 list-disc pl-5 text-sm">{items.map((x) => <li key={x.key} className="break-words">{x.text}</li>)}</ul>
+    </>
+  );
+  return (
+    <section aria-label={head} className="rounded-xl border border-line bg-raised p-3">
+      <h3 className="mb-1 flex flex-wrap items-center gap-2 text-xs font-medium text-ink/70">
+        <Logo size={14} />{head}
+        <Badge>{t("size {size}", { size: p.plan.size })}</Badge>
+        {!p.current && <Badge tone="warn">{t("not current: the issue was reviewed after it")}</Badge>}
+      </h3>
+      <p className="whitespace-pre-wrap break-words text-sm">{p.plan.approach}</p>
+      {list(t("Files to change"), p.plan.files.map((f) => ({ key: f.path, text: <><code className="text-xs">{f.path}</code>: {f.change}</> })))}
+      {list(t("Tests"), p.plan.tests.map((x, i) => ({ key: `${i}`, text: <>{x.path && <><code className="text-xs">{x.path}</code>: </>}{x.change}</> })))}
+      {list(t("Risks and open choices"), p.plan.risks.map((r, i) => ({ key: `${i}`, text: r })))}
+    </section>
   );
 }
 
