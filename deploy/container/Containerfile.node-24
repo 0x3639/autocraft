@@ -3,7 +3,7 @@
 #
 # Node 24 LTS and pnpm are pinned. pnpm is installed with npm, as in the AutoCraft image, not through corepack: corepack's
 # shim downloads whatever version a repository's `packageManager` field names, which an offline step cannot do. pnpm's own
-# switch to that version is turned off for the same reason (npm_config_manage_package_manager_versions). git, python3, make
+# switch to that version is turned off for the same reason (pnpm_config_manage_package_manager_versions). git, python3, make
 # and g++ come with the base image, for native modules; node-gyp builds against this Node's headers (npm_config_nodedir), so
 # it needs no download.
 #
@@ -16,8 +16,7 @@
 #   podman build -f deploy/container/Containerfile.node-24 -t node-24 deploy/container
 FROM docker.io/library/node:24.22.2-bookworm
 
-ENV npm_config_manage_package_manager_versions=false \
-    pnpm_config_manage_package_manager_versions=false \
+ENV pnpm_config_manage_package_manager_versions=false \
     npm_config_nodedir=/usr/local \
     npm_config_update_notifier=false \
     COREPACK_ENABLE_DOWNLOAD_PROMPT=0
