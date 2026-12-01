@@ -342,11 +342,13 @@ type TurnRecord = {
 };
 const turnsDone: TurnRecord[] = [];
 let system: string | null = null, callArgs: string[] = [], callMeta: Record<string, unknown> = {};
+// Turns can run at the same time (a variant's parallel passes): each gets its own call id, and the lease stays while any runs.
+let callsMade = 0, liveCalls = 0;
 
 async function turn(o: TurnRequest): Promise<TurnReply> {
   const p = await session.itemSessionPrompt(o.db, o.task, o.as);
   const { bundle } = workspaceCallBundle(await session.turnCallRequest(o.db, p, o, o.resume));
-  const b = { ...bundle, callId: turnsDone.length + 1 } as Bundle & typeof bundle;
+  const b = { ...bundle, callId: ++callsMade } as Bundle & typeof bundle;
   const model = ({ ...adapter.defaultTiers, ...cfg.tiers } as Record<string, string>)[b.tier]!;
   system ??= p.system;
   callArgs = (bundle.hints.claude?.args ?? []) as string[];
@@ -375,8 +377,8 @@ async function turn(o: TurnRequest): Promise<TurnReply> {
   const c = adapter.command({ bundle: b, model, bin, token: tok.token, mounts: [], taskDir, mcpFile, sessionDir, ...(parent && { resumeId: parent.sessionId }), lease: { server: mcpUrl, secret } });
   const started = Date.now();
   log(`turn ${b.callId}: ${model}, effort ${p.effort}${parent ? `, resuming call ${b.resume!.parentCallId}` : ""}`);
-  const r = await helper.harness(c, b, null, undefined, adapter, "", null);
-  lease = null;
+  liveCalls++;
+  const r = await helper.harness(c, b, null, undefined, adapter, "", null).finally(() => { if (--liveCalls === 0) lease = null; });
   const reply = adapter.parse(r.stdout, model);
   if (sessionDir && reply.sessionId) harnessSessions.set(b.callId, { dir: sessionDir, sessionId: reply.sessionId });
   const transcript = join(RUN, `transcript-${b.callId}.jsonl`);

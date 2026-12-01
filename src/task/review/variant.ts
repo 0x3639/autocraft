@@ -27,6 +27,11 @@ export type VariantConfig = {
   effort: Effort;
   /** Tools beyond the workspace's. `ra`: the rust-analyzer tools, which are not built yet. */
   tools: { ra: boolean };
+  /**
+   * Whether the specialist passes run at the same time. A workspace pod binds one call at a time, so production runs them one
+   * after another; the review replay, whose workspace takes concurrent calls, can run them together.
+   */
+  parallel?: boolean;
 };
 
 export const SPECIALISTS_MAX = 12;
@@ -88,8 +93,10 @@ export function variantOf(raw: string): Variant | { error: string } {
   const ra = tp.ra ?? base.tools.ra;
   if (typeof ra !== "boolean") return { error: "tools ra must be true or false" };
   if (!specialists && !integrator.ownPass) return { error: "a variant without specialists needs the integrator's own pass" };
+  const parallel = o.parallel ?? base.parallel ?? false;
+  if (typeof parallel !== "boolean") return { error: "parallel must be true or false" };
   const name = typeof o.name === "string" && o.name.trim() ? o.name.trim().slice(0, 60) : `${typeof o.preset === "string" ? o.preset : "custom"}*`;
-  return { name, config: { specialists, integrator: { model: integrator.model, ownPass: integrator.ownPass }, effort: effort as Effort, tools: { ra } } };
+  return { name, config: { specialists, integrator: { model: integrator.model, ownPass: integrator.ownPass }, effort: effort as Effort, tools: { ra }, ...(parallel && { parallel }) } };
 }
 
 // ---- passes ----------------------------------------------------------------------------------------------------------------
@@ -286,7 +293,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
   const calls: PassCall[] = [];
   const lists: Candidate[][] = [], unread: string[][] = [];
   const specs = conf.specialists ? passSpecs(conf.specialists, input.diff !== null ? diffIndex(input.diff).map((e) => e.path) : []) : [];
-  for (const spec of specs) {
+  const pass = async (spec: (typeof specs)[number]): Promise<{ call: PassCall; got?: Candidate[]; unread?: string[] }> => {
     const as: TurnAs = { promptId: "task.review.find", model: conf.specialists!.model, effort: conf.effort };
     let r = await c.turn(turnText("task.review.find", item, reviewBlock("full", input, context, [passSection(spec)])), as);
     const call: PassCall = { step: "specialist", ...(spec.lens && { lens: spec.lens }), model: as.model, effort: conf.effort, ms: r.ms, cost: r.cost };
@@ -302,11 +309,20 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     else if (report.outcome === "failed") call.error = report.summary.slice(0, 300);
     else {
       const got = candidatesOf(report.candidates);
-      lists.push(got);
-      unread.push(uncoveredOf(report.uncovered));
       call.candidates = got.length;
+      return { call, got, unread: uncoveredOf(report.uncovered) };
     }
-    calls.push(call);
+    return { call };
+  };
+  const done = [];
+  if (conf.parallel) done.push(...await Promise.all(specs.map(pass)));
+  else for (const spec of specs) done.push(await pass(spec));
+  for (const d of done) {
+    calls.push(d.call);
+    if (d.got) {
+      lists.push(d.got);
+      unread.push(d.unread ?? []);
+    }
   }
   const merged = mergeCandidates(lists);
   const listed = merged.slice(0, LISTED_MAX);
