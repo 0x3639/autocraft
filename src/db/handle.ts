@@ -281,11 +281,13 @@ export class Handle implements QueryDb {
   }
 
   /**
-   * Refuses a statement that may write inside `db.read`, before it reaches the connection: Postgres refuses it in a read-only
-   * transaction, and SQLite's snapshot may run on the writer connection (in memory, or not in WAL mode), where it would write.
+   * On SQLite, refuses a statement that may write inside `db.read` before it reaches the connection, as Postgres refuses it
+   * in a read-only transaction: the snapshot may run on the writer connection (in memory, or not in WAL mode), where it
+   * would write.
    */
   #refuseInRead(reads: boolean): void {
-    if (!reads && this.#current()?.mode === "read") throw new Error("a write inside db.read: a read snapshot cannot write");
+    if (this.dialect === "postgres" || reads) return;
+    if (this.#current()?.mode === "read") throw new Error("a write inside db.read: a read snapshot cannot write");
   }
 
   get k(): Kysely<DB> {
