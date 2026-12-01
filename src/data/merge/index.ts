@@ -6,3 +6,4 @@ export * from "./keys.ts";
 export * from "./pr-builds.ts";
 export * from "./run-approvals.ts";
 export * from "./types.ts";
+export * from "./report.ts";

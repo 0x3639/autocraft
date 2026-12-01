@@ -518,6 +518,11 @@ function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined 
  */
 export function mergeHold(facts: PrFacts, mode: "direct" | "batch"): Wait {
   const f = facts;
+  // A repo whose queue runs dry keeps its items queued, so each pass can say what it would do; the switch going off ends the hold.
+  if (f.merge.dryRun) {
+    const ref = refs.dryRun(f.item.repo);
+    return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "dry-run", step: "merge" } };
+  }
   if (mode === "direct") return githubHold(f, { what: "mergeable" });
   const batch = f.merge.batch;
   if (batch && f.merge.behind) {

@@ -17,7 +17,7 @@ import { ciMedianMsOf, effectsOf, eventApplied, eventLines, loadItemRows, openQu
 import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
-import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
+import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
@@ -1042,7 +1042,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Wave 1: the rows and what every item reads.
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login"]),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", ...repoNames.map((r) => settingKey(REPO_SETTINGS.mergeDryRun.name, r))]),
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
@@ -1375,6 +1375,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       approverToken: tokenOk,
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear && !r.missingToken ? "human-review" : null,
       failedAlone: failedAlone.get(key) ?? null,
+      ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
     };
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const facts: PrFacts = {

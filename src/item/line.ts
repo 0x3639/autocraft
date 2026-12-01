@@ -260,6 +260,10 @@ function waitSaid(wait: Wait): Said {
         const action = refTail(wait.ref);
         return said(t("Paused by the daily {action} limit; ends at {until} or when the limit is raised.", { action, until: when((wait as { until: string }).until) }), t("Paused by the daily {action} limit", { action }));
       }
+      if (wait.detail.by === "dry-run") {
+        const repo = refTail(wait.ref);
+        return said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo }));
+      }
       if (wait.detail.by === "switch") {
         if (wait.ref === "switch:*") return said(t("Automatic work is switched off everywhere; ends when an operator switches it on."), t("Automatic work is switched off everywhere"));
         const repo = refTail(wait.ref);

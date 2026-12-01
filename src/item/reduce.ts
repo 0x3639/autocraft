@@ -422,7 +422,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
         case "held":
           row.mergeHeld = { head: m.head, at: event.at, batch: m.batch, reason: m.reason };
           break;
-        case "joined-batch": case "behind-car":
+        case "joined-batch": case "behind-car": case "dry-run":
           break;
       }
       break;

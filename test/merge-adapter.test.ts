@@ -363,3 +363,19 @@ test("a car closed for a rebuild has its CI runs still going cancelled", async (
   assert.equal((await w.rows("SELECT state FROM merge_batches WHERE pr_number = ?", car.pr_number))[0]!.state, "superseded");
   assert.deepEqual(cancelled, ["11"], "the run still going is cancelled, the finished one left alone");
 });
+
+test("a repo in dry run says what its queue would do and pushes, opens and merges nothing", async () => {
+  const w = await setup([31, 32, 33], { fresh: [31] });
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_dry_run:app', 'on')").run();
+  const applied: MergeEvent[] = [];
+  await runQueue(w.db, "app", JOB, { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {}, apply: async (e) => { applied.push(e); } });
+  assert.deepEqual(w.gh.writes, [], "nothing reaches GitHub");
+  assert.deepEqual(await w.rows("SELECT id FROM merge_batches"), [], "no car is recorded");
+  const would = new Map(of(applied, "dry-run").map((e) => [e.item.number, e.would]));
+  assert.match(would.get(31) ?? "", /would merge #31 directly/);
+  for (const n of [32, 33]) assert.match(would.get(n) ?? "", /would build car: #32 #33 on /, `#${n} hears the car it would join`);
+  assert.deepEqual(applied.filter((e) => e.kind !== "dry-run"), [], "no merge, batch or refusal event");
+  const f = await loadFacts(w.db, { repo: "app", number: 32 }, T1);
+  const n = next(f!);
+  assert.ok(n.type === "merge" && n.hold.kind === "paused" && n.hold.ref === "dry-run:app", `the queued item holds on the dry run: ${JSON.stringify(n)}`);
+});

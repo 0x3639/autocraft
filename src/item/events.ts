@@ -176,6 +176,7 @@ function what(event: ItemEvent): string {
         case "left-batch": return `Left merge batch ${m.batch}: ${m.reason}`;
         case "failed-alone": return `Failed alone in merge batch ${m.batch}`;
         case "held": return `Not merged directly while merge batch ${m.batch} lands: ${m.reason}`;
+        case "dry-run": return `Dry run: ${m.would}`;
       }
     }
   }
