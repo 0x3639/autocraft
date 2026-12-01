@@ -5607,6 +5607,13 @@ export function queueSummary(text) {
   return `${m[1]}<<<untrusted GitHub text: merge queue>>>\n${out.join("\n").replace(/<{3,}|>{3,}/g, (x) => x.split("").join(" "))}\n<<<end untrusted>>>`;
 }
 
+/** Whether a finished build answer ("2 of 3 lines passed") has a line that did not pass. @param {string} tool @param {string} text */
+export function buildFailed(tool, text) {
+  if (tool !== "workspace_build" && tool !== "workspace_result") return false;
+  const m = /: (\d+) of (\d+) lines passed\./.exec(text);
+  return !!m && m[1] !== m[2];
+}
+
 /** `queue`, `calls`, `repos` and their subcommands. @param {string} group @param {string[]} argv */
 async function cmdServer(group, argv) {
   const sub = CLI_COMMANDS.find((c) => c.path[0] === group && c.path[1] !== undefined && c.path[1] === argv[0]);
@@ -5629,12 +5636,13 @@ async function cmdServer(group, argv) {
     const sum = queueSummary(contentText(r?.content));
     if (sum) { console.log(sum); return 0; }
   }
+  const failed = !r?.isError && buildFailed(tool.name, contentText(r?.content));
   if (dir && !json) {
     const files = saveImages(r?.content, dir, tool.name.replace(/^workspace_/, ""));
     (r?.isError ? console.error : console.log)([contentText((r?.content ?? []).filter((/** @type {any} */ c) => c.type !== "image")), ...files.map((f) => `image saved: ${f}`)].join("\n"));
-    return r?.isError ? 1 : 0;
+    return r?.isError || failed ? 1 : 0;
   }
-  return printResult(r, json);
+  return printResult(r, json) || (failed ? 1 : 0);
 }
 
 /** Takes `--save DIR` out of a command line. @param {string[]} argv */
@@ -5849,10 +5857,10 @@ Errors
   a command that is not safe to run twice before you have checked.
 
 Exit codes
-  workspace build exits 0 whenever the build ran, also when a command line failed: read each
-  line's "exit code" in the output (every line runs, also after one fails). It exits 1 only when
-  nothing ran (workspace gone or refused) and 2 for a wrong command line. items search exits 0
-  with no results.`;
+  workspace build (and workspace result of a finished build) exits 1 when any command line failed
+  (non-zero exit code or timed out), like make; 0 when every line passed; also 1 when nothing ran
+  (workspace gone or refused); 2 for a wrong command line. The output still lists each line's exit
+  code. items search exits 0 with no results.`;
 
 const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result. Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
 

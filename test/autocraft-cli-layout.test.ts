@@ -159,3 +159,11 @@ test("queue prints a framed plain summary: PRs per repo, then cars bottom first"
   assert.ok(out.trimEnd().endsWith("<<<end untrusted>>>"));
   assert.equal(queueSummary("plain text"), null);
 });
+
+test("a finished build with a failed line is a failure; a running or fully passed build is not", async () => {
+  const { buildFailed } = await import("../worker/autocraft.mjs");
+  assert.equal(buildFailed("workspace_build", "Build call 4 in workspace 7: 2 of 3 lines passed.\n"), true);
+  assert.equal(buildFailed("workspace_build", "Build call 4 in workspace 7: 3 of 3 lines passed.\n"), false);
+  assert.equal(buildFailed("workspace_result", "Build call 4 in workspace 7: running line 2 of 3, 40 s so far.\n"), false);
+  assert.equal(buildFailed("workspace_shell", "x: 1 of 2 lines passed."), false);
+});
