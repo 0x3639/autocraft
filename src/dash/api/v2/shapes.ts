@@ -127,6 +127,8 @@ export type EventRunShape = ItemRunShape & {
   agentRun: number | null;
   /** Staff only, while the try runs: the Task Runner's latest progress line of that call. */
   progress: string | null;
+  /** While the try runs: its workspace is installing the dependencies (`packages`, also beside the model call) or being made or seeded (`workspace`). */
+  preparing: "packages" | "workspace" | null;
 };
 
 export type EventTaskShape = {

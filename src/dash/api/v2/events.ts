@@ -157,6 +157,7 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
         outcome: run.end?.end === "outcome" ? run.end.outcome : null, layer: run.end?.end === "infra" ? run.end.layer : null, turns: run.turns, cost: run.cost, ...(run.costUnreported && { costUnreported: run.costUnreported }),
         model: call?.model ?? null, durationMs: run.endedAt ? Math.max(0, Date.parse(run.endedAt) - Date.parse(run.claimedAt)) : null,
         error: staff ? endText(run.end) : null, agentRun: staff ? call?.agentRun ?? null : null, progress: staff && !run.endedAt ? call?.progress ?? null : null,
+        preparing: run.endedAt ? null : log.preparing.get(run.id) ?? null,
       };
     });
     const cost = runs.reduce((s, x) => s + x.cost, 0), unreported = runs.reduce((s, x) => s + (x.costUnreported ?? 0), 0);
