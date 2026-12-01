@@ -9,7 +9,7 @@ import {
   AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
-import { HARNESS_KINDS, HEALTH_LAYERS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
@@ -172,6 +172,16 @@ export async function prefetchFreshness(db: Db, item: ItemKey, o: { mayMerge?: b
 const sensitiveCache = new Map<string, string[]>();
 const SENSITIVE_CACHE_MAX = 5_000;
 const sensitiveKey = (item: ItemKey, head: string): string => `${keyOf(item)}@${head}`;
+/**
+ * The sensitive-content check's failed reads of a head's diff (neither GitHub nor git gave it), by the same key: how many, the
+ * last reason and when it is read again (INFRA_BACKOFF_MS). In memory, as the reasons are: a restart reads the head again.
+ */
+const diffUnread = new Map<string, { failures: number; error: string; at: string; retryAt: string }>();
+/** A failed read counts until the item's tries are reset after it (an answer, new permissions): then the head is read afresh. */
+const unreadOf = (key: string, triesSince: string | null) => {
+  const failed = diffUnread.get(key);
+  return failed && !(triesSince !== null && triesSince > failed.at) ? failed : undefined;
+};
 
 /**
  * Whether a head has the build AutoCraft runs, by `<repo>@<head>`: a commit's tree does not change, so the answer holds. GitHub is
@@ -200,17 +210,39 @@ const ruleApprovedMerge = (row: ItemRow): boolean => row.kind === "pr" && row.go
  * rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A failed read leaves the head
  * unread, and the next step reads again.
  */
-export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps> } = {}): Promise<void> {
+export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string } = {}): Promise<void> {
   const [rows, prs] = await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
   const row = rows.get(keyOf(item));
   if (row ? !(ruleApprovedMerge(row) || (o.ruleMayApprove && row.kind === "pr")) : !o.ruleMayApprove) return;
   const pr = prs.get(keyOf(item))?.item;
   const head = pr?.head_oid;
-  if (!head || pr.state !== "OPEN" || sensitiveCache.has(sensitiveKey(item, head))) return;
+  const key = head ? sensitiveKey(item, head) : null;
+  if (!head || !key || pr.state !== "OPEN" || sensitiveCache.has(key)) return;
+  const now = o.now ?? new Date().toISOString();
+  const failed = unreadOf(key, row?.triesSince ?? null);
+  // A diff that failed is read again after its backoff, and no more once the item asks a person (an answer resets the count).
+  if (failed && (failed.failures >= DIFF_UNREAD_MAX || now < failed.retryAt)) return;
   const reasons = await ({ ...realDeps(), ...o.deps }.sensitive)(item.repo, item.number, head).catch(() => null);
   if (!reasons) return;
+  if (!Array.isArray(reasons)) {
+    const failures = (failed?.failures ?? 0) + 1;
+    const backoff = INFRA_BACKOFF_MS[Math.min(failures, INFRA_BACKOFF_MS.length) - 1]!;
+    if (!failed && diffUnread.size >= SENSITIVE_CACHE_MAX) { const oldest = diffUnread.keys().next().value; if (oldest !== undefined) diffUnread.delete(oldest); }
+    diffUnread.set(key, { failures, error: reasons.diffError, at: now, retryAt: new Date(Date.parse(now) + backoff).toISOString() });
+    return;
+  }
+  diffUnread.delete(key);
   if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
-  sensitiveCache.set(sensitiveKey(item, head), reasons);
+  sensitiveCache.set(key, reasons);
+}
+
+/** The sensitive-content check's state of a rule-approved head: its reasons, a diff it could not read, or unread. */
+function sensitiveOf(item: ItemKey, head: string, triesSince: string | null): NonNullable<PrFacts["sensitive"]> {
+  const key = sensitiveKey(item, head);
+  const reasons = sensitiveCache.get(key);
+  if (reasons) return reasons;
+  const failed = unreadOf(key, triesSince);
+  return failed ? { diff: failed.error, failures: failed.failures, retryAt: failed.retryAt } : "unread";
 }
 
 /**
@@ -433,6 +465,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
     recommendation: reviews[0]?.result?.recommendation ?? null,
+    ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
   };
 }
 
@@ -1392,7 +1425,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       }),
       redMain,
       ...(redMainChange ? { redMainChange } : {}),
-      ...(ruleApprovedMerge(row) ? { sensitive: sensitiveCache.get(sensitiveKey(k, head)) ?? "unread" } : {}),
+      ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
       ci,
       review: reviewFacts(row, head, tasks, edges, readAt),
       merge,

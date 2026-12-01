@@ -79,9 +79,13 @@ export function wholeInDiff(f: FileDiff, side: "before" | "after"): string | nul
 }
 
 /** The diff of `repo#number` at `head`, from the cache when present. The fetch is of that commit, and a diff is stored only under it. */
-export async function cachedDiff(repo: string, number: number, head: string, fetch: DiffFetcher): Promise<DiffResult> {
+/**
+ * `from`: `git` caches a diff read from git (src/task/review/own-diffs.ts cachedOrGit) apart from GitHub's, so a kind that reads
+ * only GitHub's never gets it.
+ */
+export async function cachedDiff(repo: string, number: number, head: string, fetch: DiffFetcher, from: "github" | "git" = "github"): Promise<DiffResult> {
   const dir = join(diffCacheDir(), repo);
-  const file = join(dir, `${number}-${head}.diff`);
+  const file = join(dir, `${number}-${head}${from === "git" ? ".git" : ""}.diff`);
   if (existsSync(file)) return { ok: true, text: readFileSync(file, "utf8") };
   const r = await fetch(repo, number, head);
   if (r.ok) {
@@ -95,7 +99,7 @@ export async function cachedDiff(repo: string, number: number, head: string, fet
 
 /** Forgets the cached diff of a head, so the next read fetches it against the PR's current base. */
 export function dropCachedDiff(repo: string, number: number, head: string): void {
-  rmSync(join(diffCacheDir(), repo, `${number}-${head}.diff`), { force: true });
+  for (const name of [`${number}-${head}.diff`, `${number}-${head}.git.diff`]) rmSync(join(diffCacheDir(), repo, name), { force: true });
 }
 
 /** Diff characters above which a diff is more than one read holds: a review then works through it by its file index (diffIndex). */
@@ -191,10 +195,9 @@ const GENERATED_PATH = [
   /(^|\/)(vendor|vendored|third[_-]party|node_modules|dist|generated)\//, /\.min\.(js|css)$/, /[._-]generated\.\w+$/, /\.pb\.\w+$/,
 ];
 
-/** Whether a diff's code (tests kept while they fit) is more than one read holds (MAX_DIFF_CHARS). */
+/** Whether a diff without its lockfiles (tests included) is more than one read holds (MAX_DIFF_CHARS). */
 export function overReadLimit(text: string): boolean {
-  const cd = codeDiff(text, MAX_DIFF_CHARS);
-  return cd.text.length > MAX_DIFF_CHARS || (!cd.files.length && cd.testsOmitted.length > 0);
+  return codeDiff(text, true).text.length > MAX_DIFF_CHARS;
 }
 
 /** One changed file of a diff. `skim`: a lockfile, generated or vendored file. */
@@ -292,6 +295,7 @@ export const mergedVia = (ownDiff: DiffFetcher): MergedFetcher => async (repo, n
   const c = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slugOf(repo)}/commits/${sha}`]);
   if (c.code !== 0) return fallback;
   const keep = new Set(splitDiff(own.text).map((f) => f.path));
-  const text = splitDiff(c.out).filter((f) => keep.has(f.path)).map((f) => f.text).join("");
-  return text ? { ok: true, sha, text } : fallback;
+  const landed = splitDiff(c.out).filter((f) => keep.has(f.path));
+  // A merge commit that shows fewer of the PR's files than its own diff (a diff GitHub cut short) is not what landed.
+  return landed.length && new Set(landed.map((f) => f.path)).size >= keep.size ? { ok: true, sha, text: landed.map((f) => f.text).join("") } : fallback;
 };

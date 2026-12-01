@@ -75,7 +75,7 @@ export function largeChangeNote(path: string, text: string): string | null {
     `1. Group the files below by what belongs together (a directory, a feature and its tests). \`grep -n '^diff --git' ${path}\` gives each file's line in the diff.`,
     `2. For each group, read its sections of the diff and the changed files themselves in /work/src, and judge the group before the next.`,
     `3. Cover every changed file that is not generated, vendored or a lockfile. The files marked "skim" are those: a skim is enough.`,
-    `4. Name in the summary any changed file you did not cover, and why.`,
+    `4. List in the report's "uncovered" (an array of paths) every changed file you did not read, and say why in the summary. Leave it out when you read them all.`,
     "",
     "Changed files, most changed lines first:",
     data(listed.map(indexLine).join("\n")),

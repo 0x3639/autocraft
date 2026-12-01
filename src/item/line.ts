@@ -286,6 +286,12 @@ function waitSaid(wait: Wait): Said {
     case "backoff": {
       const until = when(wait.until);
       if ("merge" in wait.detail) return said(t("The merge is tried again at {until} ({reason}).", { until, reason: wait.detail.merge }), t("The merge is tried again at {until}", { until }));
+      const unreadSaid = (u: { head: string; error: string }): Said => {
+        const head = u.head.slice(0, 7), reason = oneLine(u.error, 160);
+        return said(t("The diff at {head} could not be read: {reason}; tried again at {until}.", { head, reason, until }), t("The diff at {head} could not be read: {reason}", { head, reason }));
+      };
+      if ("diff" in wait.detail) return unreadSaid(wait.detail.diff);
+      if (wait.detail.unread) return unreadSaid(wait.detail.unread);
       const layer = wait.detail.layer ? t(" in the {layer} layer", { layer: wait.detail.layer }) : "";
       return said(t("Retrying after a failure{layer}; ends at {until}.", { layer, until }), t("Retrying after a failure{layer}", { layer }));
     }
@@ -305,6 +311,7 @@ function cannotWhy(rule: string | null): string {
     case "base-not-default": return t("The PR's base is not the default branch");
     case "cannot-push": case "fork-workflows": return t("AutoCraft cannot push to the PR's branch");
     case "ci-silent": return t("No check ran at this head");
+    case "diff-unread": return t("The diff at this head could not be read");
     default: return t("Only a person can do the next step");
   }
 }

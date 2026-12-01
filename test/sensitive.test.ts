@@ -21,12 +21,13 @@ test("sensitive content", () => {
   assert.deepEqual(sensitiveReasons("diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1 +0,0 @@\n-https://example.com\n", "storytold"), []);
 });
 
-test("a diff GitHub does not serve is checked from git, and a diff neither gives waits rather than holding the PR", async () => {
+test("a diff GitHub does not serve is checked from git, and a diff neither gives is a read failure that names why", async () => {
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const at = { head: "a".repeat(40), base: "b".repeat(40) };
   const unserved = async () => ({ ok: false as const, tooLarge: true, error: "HTTP 406", at });
   const fromGit = sensitiveReader({ diff: unserved, git: async () => ({ ok: true, text: diff("docs/Readme.md", "text") }) });
   assert.deepEqual(await fromGit("demo", 1, at.head), ["changes the README"]);
   const neither = sensitiveReader({ diff: unserved, git: async () => ({ ok: false, tooLarge: false, error: "commit gone" }) });
-  assert.equal(await neither("demo", 2, at.head), null);
+  const failed = await neither("demo", 2, at.head);
+  assert.ok(failed !== null && !Array.isArray(failed) && failed.diffError.includes("commit gone"));
 });

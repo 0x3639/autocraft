@@ -93,5 +93,12 @@ export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff)
   return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}` };
 };
 
+/** The PR's diff at `head`, GitHub's or git's (orGit), each cached by head in its own file. */
+export async function cachedOrGit(repo: string, number: number, head: string, fetch: DiffFetcher = ghDiff, fromGit: typeof gitPrDiff = gitPrDiff): Promise<DiffResult> {
+  const r = await cachedDiff(repo, number, head, fetch);
+  if (r.ok || !r.tooLarge) return r;
+  return await cachedDiff(repo, number, head, orGit(async () => r, fromGit), "git");
+}
+
 /** The PR's diff at `head` (the live head when none), GitHub's or git's (orGit), cached by head. */
-export const prDiffOrGit: DiffFetcher = async (repo, number, head) => (head ? await cachedDiff(repo, number, head, orGit(ghDiff)) : await orGit(ghDiff)(repo, number));
+export const prDiffOrGit: DiffFetcher = async (repo, number, head) => (head ? await cachedOrGit(repo, number, head) : await orGit(ghDiff)(repo, number));

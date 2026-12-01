@@ -171,7 +171,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const tasks = scoped(q.k.selectFrom("tasks as t")
     .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
-  const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.ended_at"])
+  const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.error", "r.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const [taskRows, runRows] = await Promise.all([q.all(tasks.orderBy("t.id")), q.all(runs.orderBy("r.id"))]);
   const endedSince = new Set(runRows.filter((r) => since !== null && r.ended_at !== null && (r.ended_at as string) >= since).map((r) => Number(r.task_id)));
@@ -217,12 +217,16 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const key = keyOfTask.get(taskId)!;
     // A progress stop is never an own fault.
     const stopped = r.end_kind === "infra" && isStopLayer(r.layer as string | null);
-    const own = !stopped && ownFault(r);
+    const unread = r.end_kind === "infra" && r.layer === UNREAD_LAYER;
+    const own = !stopped && !unread && ownFault(r);
     const before = wentOn.get(taskId) ?? 0;
     if (stopped && wentOnOfLayer(r.layer as string) === true) wentOn.set(taskId, before + 1);
     // A stop that could not go on ended the try as a failed one, which raised the task's `tries` as a failed end does.
     const countedStop = stopped && before >= STOPS_CONTINUED_MAX;
-    if (r.end_kind === "infra" && !stopped && !own && (since === null || ended >= since) && !applying) e.infra += 1;
+    if (r.end_kind === "infra" && !stopped && !own && (since === null || ended >= since) && !applying) {
+      if (unread) e.unread = (e.unread ?? 0) + 1;
+      else e.infra += 1;
+    }
     // Each failed run raised its task's `tries` by one, so a released own fault can come off `work` again.
     const left = triesLeft.get(taskId) ?? 0;
     if (countedStop && left > 0 && !applying) {
@@ -238,7 +242,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
       e.lastEndedAt = ended;
       delete e.lastLayer;
       delete e.lastFault;
+      delete e.lastUnread;
       if (r.end_kind === "infra" && own) e.lastFault = true;
+      else if (unread) e.lastUnread = (r.error as string | null) ?? "";
       else if (r.end_kind === "infra" && !stopped) e.lastLayer = r.layer as InfraLayer;
     }
   }
@@ -258,6 +264,13 @@ const RUN_COLS = kx.cols("task_runs");
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
 
+/**
+ * A diff that could not be read (UnreadEnd) is stored as end_kind `infra` with this layer, which no InfraLayer takes, as a
+ * progress stop is (STOP_LAYERS); its head is in `end_data`.
+ */
+export const UNREAD_LAYER = "diff-unread";
+type UnreadData = { head: string };
+
 /** What `end_data` holds for a progress stop (src/data/task/stops.ts STOP_LAYERS); readers go through `endOf`. */
 type StoppedData = { limit: SessionLimit; note: string; fromStop?: true };
 
@@ -274,6 +287,7 @@ function endOf(r: RunDbRow): RunEnd | null {
     const wentOn = wentOnOfLayer(r.layer as string);
     return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note, ...(wentOn !== undefined && { wentOn }), ...(d.fromStop && { fromStop: true as const }) };
   }
+  if (r.end_kind === "infra" && r.layer === UNREAD_LAYER) return { end: "unread", head: parse<UnreadData>(r.end_data, { head: "" }).head, error: r.error ?? "" };
   const own = ownFault(r);
   if (r.end_kind === "infra") return own ? { end: "fault", error: r.error ?? "" } : { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
   const d = parse<OutcomeData>(r.end_data, {});
@@ -310,7 +324,10 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   // 2026-12-07 (with ownFault's layer test).
   const own = end.end === "fault" || (end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot);
   if (end.end === "infra" || end.end === "fault") error = end.error;
-  else if (end.end === "stopped") {
+  else if (end.end === "unread") {
+    error = end.error;
+    endData = json({ head: end.head } satisfies UnreadData);
+  } else if (end.end === "stopped") {
     error = end.error;
     endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);
   } else if (end.outcome === "failed") {
@@ -319,8 +336,8 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   }
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
-    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
-    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
+    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
   }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
 }

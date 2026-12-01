@@ -32,7 +32,7 @@ import { ITEM_SERVER } from "../itemtools/index.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { gh, type DiffResult } from "./review/diff.ts";
+import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
@@ -94,7 +94,7 @@ export type InputDeps = {
   question(db: Db, item: ItemKey): Promise<Question | null>;
   /** Whether the item is a pull request, as the mirror has it: only a PR has a diff to place. */
   isPr(db: Db, item: ItemKey): Promise<boolean>;
-  /** The PR's diff at the task's head (the cached read), null when the task names no head. The session gets its text; a review's size check reads it before the seed. */
+  /** The PR's diff at the task's head (the cached read), null when the task names no head. The session gets its text; a review reads it before the seed (reviewBeforeRun). */
   prDiff(db: Db, task: Task): Promise<DiffResult | null>;
   /**
    * The failing checks' logs at the task's head, one text per check. `notYet`: the check failed in an Actions run whose failed
@@ -243,7 +243,10 @@ export const inputDeps: InputDeps = {
   parts: async (db, item) => (await loadItemRow(db, item))?.parts ?? [],
   question: (db, item) => openQuestion(db, item),
   isPr: async (db, item) => (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number))?.kind === "pr",
-  prDiff: async (_db, task) => task.headAtStart ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart) : null,
+  // Only a review reads from git what GitHub does not serve: it must judge the whole change. Other kinds go on without it.
+  prDiff: async (_db, task) => !task.headAtStart ? null
+    : task.kind === "review" ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart)
+    : await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff),
   async ciLogs(db, task) {
     // A repo with no CI: the failure is AutoCraft's build and test, whose log the build task holds.
     if (task.trigger.buildTask !== undefined) {
@@ -293,10 +296,13 @@ async function earlierNote(db: Db, task: Task, session: ItemSession, run: TaskRu
   return lines.length ? lines.join("\n") : null;
 }
 
-/** The PR diff text the session gets, whatever its size (prDiffOrGit reads from git what GitHub does not serve). */
+/**
+ * The PR diff text the session gets. A diff GitHub does not serve is not placed for a kind other than review: the session has
+ * the tree. A review reads it from git (prDiffOrGit), and a diff neither gives ended its run before the seed (reviewBeforeRun).
+ */
 async function placedDiff(db: Db, task: Task, d: InputDeps): Promise<string | null> {
   const r = await d.prDiff(db, task);
-  if (!r) return null;
+  if (!r || (!r.ok && r.tooLarge)) return null;
   if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
   return r.text;
 }

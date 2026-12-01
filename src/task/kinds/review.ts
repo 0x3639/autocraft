@@ -11,7 +11,7 @@ import { t } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
 import { firstNewPart, reviewPrompt } from "../review/prompts.ts";
-import { reviewBeforeRun, reviewContext } from "../review/context.ts";
+import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
 import { lintReview, stripReview } from "../review/lint.ts";
 import { classifyPostMerge } from "../review/classify.ts";
 import { findingClassOf } from "../review/blocking-ask.ts";
@@ -82,6 +82,22 @@ export function findingsOf(v: unknown, first?: number, upstreams: readonly strin
     out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }) });
   }
   return out;
+}
+
+/** The most uncovered files a report keeps, and the characters of each path. */
+export const UNCOVERED_MAX = 500;
+const PATH_CHARS = 300;
+
+/** The changed files a report says the review did not read: distinct paths, without a leading /work/src/. */
+export function uncoveredOf(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out = new Set<string>();
+  for (const x of v) {
+    if (out.size >= UNCOVERED_MAX) break;
+    const path = text(x, PATH_CHARS).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
+    if (path) out.add(path);
+  }
+  return [...out];
 }
 
 export const CONFLICT_REASON_CHARS = 300;
@@ -216,7 +232,10 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const findings = scope === "issue" ? [] : findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined, input?.context?.upstreams ?? []);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
-  const result: TaskResult = { summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }) };
+  const uncovered = scope === "issue" ? [] : uncoveredOf(raw.uncovered);
+  const result: TaskResult = {
+    summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
+  };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo);
     if (rec) result.recommendation = rec;
@@ -240,7 +259,7 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   prompt: (input) => reviewPrompt(scopeOf(input.task), input, input.context?.text ?? null),
   scopeSentence: () => null,
   end: reviewEnd,
-  beforeRun: (db, task) => reviewBeforeRun(db, task),
+  beforeRun: (db, task, inputs) => reviewBeforeRun(db, task, { ...reviewContextDeps, prDiff: inputs.prDiff }),
   context: reviewContext,
   lint: (db, task, report, o) => lintReview(db, task, report, o),
   strip: stripReview,

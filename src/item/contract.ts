@@ -178,8 +178,13 @@ export type PausedWait =
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never });
 /** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
+/**
+ * `unread`: the task's last run could not read the PR's diff at `head` (UnreadEnd), for `error`. The `diff` form: the automatic
+ * rule's sensitive-content check could not read it.
+ */
 export type BackoffWait =
-  | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer }> & { ref: `task:${number}`; until: string })
+  | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer; unread?: { head: string; error: string } }> & { ref: `task:${number}`; until: string })
+  | (WaitBase<"backoff", { diff: { head: string; error: string } }> & { ref: `item:${ItemId}`; until: string })
   | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string });
 export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
@@ -265,7 +270,11 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * GitHub lets no app push, whatever its permissions.
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
-export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent";
+/**
+ * `diff-unread`: neither GitHub nor git gave the PR's diff at the head DIFF_UNREAD_MAX times in a row (src/task/contract.ts), for
+ * the review (its UnreadEnd) or the automatic rule's sensitive-content check.
+ */
+export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "diff-unread";
 
 /**
  * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
@@ -283,13 +292,17 @@ export type Cause =
   | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[] }
   /**
    * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
-   * names a decision about the PR's dependency links.
+   * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
+   * did not read every changed file (ReviewFacts.uncovered); a later review ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered"; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
-  /** `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. */
-  | { kind: "cannot"; head: string | null; rule: CannotRule; detail?: string; taskId?: number };
+  /**
+   * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
+   * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
+   */
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number };
 
 export type QuestionOption = { label: string; commands: Command[] };
 export type QuestionState = "open" | "answered" | "withdrawn";
@@ -432,6 +445,8 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
  */
 export type Tries = {
   head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
+  /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
+  unread?: number; lastUnread?: string;
   lastTaskId?: number;
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
@@ -576,6 +591,8 @@ export type ReviewFacts = {
   lastReviewTaskId: number | null;
   /** That review's recommendation; null while none is ready. */
   recommendation: Recommendation | null;
+  /** The changed files that review says it did not read (TaskResult.uncovered); absent when it read them all. */
+  uncovered?: { taskId: number; files: string[] };
   /** The accepted head is our push the mirror has not seen yet: reached from the mirror's head by our own pushes alone (next() waits github "mirror"). */
   aheadOfMirror?: boolean;
   /** Our push someone removed: the mirror read the PR after our push of the accepted head was done and its head is still under it (an author force-pushing an older branch). That push; next() check 8 reviews the head as the author's move. */
@@ -735,9 +752,11 @@ export type PrFacts = FactsBase & {
    * The sensitive-content reasons of the current head (src/core/sensitive.ts: README, brand files, CI and build configuration,
    * third-party links), loaded only for a goal-merge PR the automatic rule alone approved: the rule's intake checks the head it
    * takes up, and this checks every later head before the merge. Empty: none. `unread`: GitHub could not be read for this head
-   * yet (read outside the reducer's transaction, `prefetchSensitive`). Absent for any other PR.
+   * yet (read outside the reducer's transaction, `prefetchSensitive`). `diff`: neither GitHub nor git gave the head's diff, in
+   * `failures` reads; the next is not before `retryAt` (INFRA_BACKOFF_MS), and the DIFF_UNREAD_MAX-th asks `cannot`. Absent for
+   * any other PR.
    */
-  sensitive?: string[] | "unread";
+  sensitive?: string[] | "unread" | { diff: string; failures: number; retryAt: string };
   /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
   landing: Landing;
   ci: CiFacts;

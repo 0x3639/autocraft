@@ -12,12 +12,14 @@ import type { BlockingRead } from "../src/task/review/blocking-ask.ts";
 import { loadFacts, type FactsDeps } from "../src/item/facts.ts";
 import { postMergeEffects } from "../src/effects/followups.ts";
 import { ensureItemRow } from "../src/data/item/index.ts";
-import { insertTask, moveTask } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, moveTask, triesAt } from "../src/data/task/index.ts";
 import { insertEffects, settleEffect } from "../src/data/effects/index.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
-import { next } from "../src/item/next.ts";
-import { AUTO_RULE, type ItemRow, type PrFacts } from "../src/item/contract.ts";
+import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next.ts";
+import { applyIntent } from "../src/item/reduce.ts";
+import { waitLine } from "../src/item/line.ts";
+import { AUTO_RULE, type ItemEvent, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
 import type { FindingClass, RunEnd, SessionInput, Task, TaskResult } from "../src/task/contract.ts";
 import type { Db } from "../src/db/index.ts";
 
@@ -65,6 +67,7 @@ const huge = fileDiff("src/lib.rs", "x".repeat(200_000));
 const deps = (o: Partial<ReviewContextDeps>): ReviewContextDeps => ({
   baseRef: async () => "main",
   merged: async () => ({ ok: true, sha: null, text: small }),
+  prDiff: async () => ({ ok: true, text: small }),
   ownDiffs: async () => ({ ok: true, before: small, after: small + fileDiff("src/more.rs", "fn more() {}") }),
   upstreams: async () => [],
   ...o,
@@ -166,6 +169,8 @@ test("a change of any size is reviewed: a diff over one read runs the review and
   assert.ok(at("- src/engine.rs") < at("- tests/engine_test.rs (+20 -1; test)") && at("- tests/engine_test.rs") < at("- Cargo.lock (+5 -1; skim)")
     && at("- Cargo.lock") < at("- src/small.rs (+1 -1)"), "most changed first, tests and files to skim marked");
   assert.equal(reviewPrompt("full", input(small), null).indexOf("## A large change"), -1, "a diff one read holds gets no index");
+  const bigTests = fileDiff("src/small.rs", "fn tiny() {}") + fileDiff("tests/engine_test.rs", lines(3000));
+  assert.ok(reviewPrompt("full", input(bigTests), null).indexOf("## A large change") > 0, "large tests beside small code count toward the read");
 });
 
 test("a review that finds the PR incomplete asks its author at once and waits for their push", () => {
@@ -189,4 +194,52 @@ test("a review that finds the PR incomplete asks its author at once and waits fo
   assert.equal(next({ ...f, row: row({ goal: "review", started: { ...MIRA, login: AUTO_RULE } }) }).type, "ask");
   assert.equal(next({ ...f, github: { ...f.github, author: "dependabot[bot]" } }).type, "ask");
   assert.equal(next({ ...f, review: { ...f.review, recommendation: { ...rec, commands: [...rec.commands, { word: "close" as const }] } } }).type, "ask");
+});
+
+test("a diff neither GitHub nor git gives backs off with its reason named, and the third failure at one head asks a person", async () => {
+  const error = "GitHub does not serve the diff (the diff is over GitHub's size limit); git: commit 1a2b3c4 could not be fetched";
+  const before = await reviewBeforeRun({} as Db, task(), deps({ prDiff: async () => ({ ok: false, tooLarge: false, error }) }));
+  assert.ok("end" in before && before.end.end === "unread", "the review ends before its seed, with no pod");
+  if (!("end" in before) || before.end.end !== "unread") return;
+  const end = before.end;
+
+  // The end is kept as no work try and no layer's failure, with its reason.
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const item = { repo: REPO, number: 7 };
+  const review = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: LATER }, NOW);
+  const run = await insertRun(db, { taskId: review.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: NOW });
+  await endRun(db, run.id, end, { at: NOW });
+  const tries = (await triesAt(db, item, LATER, null)).review!;
+  assert.ok((tries.unread ?? 0) > 0 && tries.infra === 0 && tries.work === 0 && tries.lastUnread === error);
+  await t.close();
+
+  const ended = (unread: number) => applyIntent(row(), { item, at: NOW, kind: "run-ended", taskId: review.id, runId: run.id } as ItemEvent,
+    { facts: { ...pr(), tries: { review: { ...tries, unread } } }, task: { ...review, state: "running" }, end });
+  const first = ended(0);
+  const requeued = first.moves.find((m) => m.id === review.id)?.patch;
+  assert.ok(requeued?.state === "queued" && requeued.notBefore && requeued.notBefore > NOW && !first.asks.length, "the review is tried again after a backoff");
+  const hold = queuedHold({ ...review, notBefore: requeued.notBefore }, { ...pr(), tries: { review: tries } });
+  assert.ok(hold !== "harness" && hold.kind === "backoff" && waitLine(hold).includes("could not be read") && waitLine(hold).includes("1a2b3c4"), "the wait names the diff and why");
+
+  const third = ended(2);
+  const ask = third.asks[0];
+  assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "diff-unread" && ask.text.includes(error), "the third failure asks a person, naming the reason");
+  assert.equal(third.moves.find((m) => m.id === review.id)?.patch.state, "done");
+});
+
+test("changed files a review did not read keep a head off the automatic rule until a later review reads them all; a person's approval merges", () => {
+  const ruled = row({ goal: "merge", started: { ...MIRA, login: AUTO_RULE, via: "auto" as const }, approved: { ...MIRA, login: AUTO_RULE, via: "auto" as const } });
+  const uncovered = { taskId: 12, files: ["src/engine/huge.rs", "src/engine/other.rs"] };
+  const f = pr({ row: ruled, sensitive: [], review: { ...pr().review, uncovered } });
+  const n = next(f);
+  assert.ok(n.type === "ask" && n.ask.text.includes(UNCOVERED_REASON) && n.ask.text.includes("src/engine/huge.rs"), "the rule does not take the head");
+  if (n.type !== "ask") return;
+  const question = { id: 1, item: f.item, kind: n.ask.kind, text: n.ask.text, recommendation: n.ask.recommendation, options: n.ask.options ?? [], cause: n.ask.cause, state: "open", askedAt: NOW } as Question;
+  assert.ok(causeHolds(question, f), "the question stands while that review is the newest");
+  assert.ok(!causeHolds(question, { ...f, review: { ...f.review, lastReviewTaskId: 13, uncovered: undefined } }), "a later review that read every file ends it");
+  assert.notEqual(next({ ...f, review: { ...f.review, uncovered: undefined } }).type, "ask", "with every file read the rule goes on");
+
+  const approved = row({ goal: "merge", started: MIRA, approved: MIRA });
+  assert.deepEqual(next(pr({ row: approved, review: { ...pr().review, uncovered } })), next(pr({ row: approved })), "a person's approval merges as if every file was read");
 });

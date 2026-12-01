@@ -4,14 +4,17 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownOwner, slugOf } from "../owners.ts";
-import { cachedDiff, diffCacheDir, gh, ghDiff, isDeletedFile, isNewFile, splitDiff, type DiffFetcher } from "../task/review/diff.ts";
+import { diffCacheDir, gh, ghDiff, isDeletedFile, isNewFile, splitDiff, type DiffFetcher } from "../task/review/diff.ts";
 import { lockfileNeedsWhole } from "./lockfiles.ts";
 import { sensitiveReasons } from "./sensitive.ts";
-import { gitPrDiff, orGit } from "../task/review/own-diffs.ts";
+import { cachedOrGit, gitPrDiff } from "../task/review/own-diffs.ts";
 import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "./workflow-runs.ts";
 
-/** The reasons a PR's head stays outside the automatic rule (empty: none), or null when GitHub could not be read now. */
-export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | null>;
+/**
+ * The reasons a PR's head stays outside the automatic rule (empty: none); null when GitHub could not be read now; `diffError`
+ * when neither GitHub nor git gave the diff at the head, a failure of this item's that the rule backs off on (facts.ts).
+ */
+export type SensitiveRead = (repo: string, number: number, head: string) => Promise<string[] | null | { diffError: string }>;
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
 const PACKAGE_JSON = /(^|\/)package\.json$/;
@@ -73,8 +76,8 @@ async function workflowStepsAt(repo: string, slug: string, ref: string): Promise
 
 /**
  * The real reader: the diff at `head` (cached by head), the head's text of the files read whole and the workflow steps of the
- * repo's default branch. A diff GitHub does not serve is read from git (orGit). A failed read gives null, so the next sweep
- * reads again and the rule waits on it.
+ * repo's default branch. A diff GitHub does not serve is read from git (cachedOrGit); one neither gives is `diffError`. Any other
+ * failed read gives null, so the next sweep reads again and the rule waits on it.
  */
 export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff } = {}): SensitiveRead {
   const fetch = o.diff ?? ghDiff, fromGit = o.git ?? gitPrDiff;
@@ -84,8 +87,8 @@ export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff 
     if (hit) return hit;
     const org = knownOwner(repo);
     if (org === null) return null;
-    const d = await cachedDiff(repo, number, head, orGit(fetch, fromGit));
-    if (!d.ok) return null;
+    const d = await cachedOrGit(repo, number, head, fetch, fromGit);
+    if (!d.ok) return { diffError: d.error };
     const slug = slugOf(repo);
     const files: Record<string, string> = {};
     for (const path of wholeFilesOf(d.text).slice(0, MAX_WHOLE_FILES)) {
