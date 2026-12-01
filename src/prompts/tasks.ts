@@ -152,11 +152,13 @@ const REVIEW_DELTA = review(
   '{"outcome": "replied", "summary": "...", "accepted": true, "findings": [FINDING, ...]}', true,
 );
 
+const FINAL_SETTLE = "Settle doubts with the workspace instead of reporting them as unsure: read the code. /work/src is the tree, and the shell runs in it. CI's results on this head are the test evidence, and the merge waits for green CI. Do not run the full build or the full test suites. Run only targeted commands (one test file, one build of one crate or package) when they confirm or rule out a specific defect you suspect.";
+
 const REVIEW_FINAL = review(
   "task.review.final",
   "The check for blocking problems only, of a pull request a maintainer approved for merge without a full review; non-blocking findings only when they matter, as follow-ups.",
   ["This pull request was approved for merge without a full review. Check it for blocking problems only: they are fixed before the merge. Report a non-blocking finding only when it matters; it becomes a follow-up issue.",
-    BLOCKING, LOCATED, SETTLE, REVIEW_DECISION, PLACEMENT, NUMBERED].join("\n\n"),
+    BLOCKING, LOCATED, FINAL_SETTLE, REVIEW_DECISION, PLACEMENT, NUMBERED].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...]}', true,
 );
 

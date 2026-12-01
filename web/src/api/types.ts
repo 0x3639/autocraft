@@ -1128,7 +1128,8 @@ export type TaskStep = {
   postgres?: boolean;                   // a Postgres server runs beside the step at localhost (DATABASE_URL, PG*); build pods only
 };
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
-export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; oomKilled?: boolean };
+/** `cpuMs`: the CPU time the step used (build pods only), which over `durationMs` gives its average cores. */
+export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; oomKilled?: boolean };
 export type TaskArtifact = { name: string; bytes: number; contentType: string };
 export type BuildTask = {
   id: number; jobId: number | null; step: string;   // pipeline step that created it

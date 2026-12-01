@@ -127,6 +127,8 @@ export type EventRunShape = ItemRunShape & {
   agentRun: number | null;
   /** Staff only, while the try runs: the Task Runner's latest progress line of that call. */
   progress: string | null;
+  /** While the try runs: the tool calls its session has made in the workspace so far; `turns` counts only finished model turns. */
+  toolCalls?: number;
 };
 
 export type EventTaskShape = {

@@ -94,9 +94,9 @@ export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: strin
 /**
  * Compare-and-set claim of a queued task for a pod environment: the task goes to `running` in the same transaction that inserts
  * its pod run (`claimed_at` and `started_at` are equal). Null when the task was no longer queued. A warm task's `heads` replace its
- * head, base and plan. 3 statements.
+ * head, base and plan; `image` is the AutoCraft image all of the run's pods use. 3 statements.
  */
-export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHash: string; pvc: string | null; stage: number; at: string; heads?: { head: string; base: string | null; plan: unknown } }): Promise<{ task: TaskRecord; run: PodRun } | null> {
+export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHash: string; pvc: string | null; stage: number; at: string; image?: string | null; heads?: { head: string; base: string | null; plan: unknown } }): Promise<{ task: TaskRecord; run: PodRun } | null> {
   const q = queryDb(db);
   return await db.write(async () => {
     const won = await q.get(q.k.updateTable("build_tasks").set((eb) => ({
@@ -104,7 +104,7 @@ export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHa
       ...(a.heads ? { head_sha: a.heads.head, base_sha: a.heads.base, plan: JSON.stringify(a.heads.plan) } : {}),
     })).where("id", "=", a.taskId).where("state", "=", "queued").returning("id"));
     if (!won) return null;
-    const run = await q.get(q.k.insertInto("build_pod_runs").values({ task_id: a.taskId, env_id: a.envId, key_hash: a.keyHash, pvc: a.pvc ?? "", stage: a.stage, started_at: a.at }).returningAll());
+    const run = await q.get(q.k.insertInto("build_pod_runs").values({ task_id: a.taskId, env_id: a.envId, key_hash: a.keyHash, pvc: a.pvc ?? "", stage: a.stage, started_at: a.at, image: a.image ?? null }).returningAll());
     const task = (await loadTasks(db, [a.taskId])).get(a.taskId)!;
     return { task, run: run! };
   });

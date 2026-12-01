@@ -297,14 +297,15 @@ const OS = ["linux", "macos", "windows"];
 
 const MEMORY_WHY: Record<RepoSizing["memorySource"], string> = { operator: "override", history: "automatic", oom: "automatic, raised after an OOM kill", environment: "automatic: the environment's" };
 
-/** One repo's effective step memory and warm target, each marked automatic or override. */
+/** One repo's effective step memory and warm target, each marked automatic or override, and its steps' typical cores. */
 function sizingLine(r: RepoSizing): string {
   const mem = r.memory ? `${gib(r.memory.requestBytes)} / ${gib(r.memory.limitBytes)}` : "environment's";
   const hist = r.history ? `${r.history.builds} builds: ${gib(r.history.requestBytes)} / ${gib(r.history.limitBytes)}` : "fewer than 3 measured builds";
   const memWhy = r.memorySource === "operator" ? `override (automatic would be from ${hist})` : r.memorySource === "environment" ? `${MEMORY_WHY.environment}, ${hist}` : `${MEMORY_WHY[r.memorySource]} (${hist})`;
   const version = r.warmBytes ? `${(r.warmBytes / 1e9).toFixed(1)} GB version` : "no version yet";
   const warmWhy = r.warmSource === "operator" ? `override (automatic would be ${r.autoWarmTarget}, ${version})` : `automatic (${version})`;
-  return `${safe(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
+  const cpu = Object.entries(r.cpu).map(([step, m]) => `${safe(step)} ${(m / 1000).toFixed(1)}`).join(", ");
+  return `${safe(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; ${cpu ? `typical cores ${cpu}; ` : ""}warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
 }
 
 const ago = (at: string | null): string => {
@@ -401,7 +402,7 @@ async function tasks(args: string[]): Promise<void> {
     console.log(`requires ${JSON.stringify(t.requires)}  priority ${t.priority}  env ${t.envId ?? "-"}  queued ${t.queuedAt}${t.endedAt ? `  ended ${t.endedAt}` : ""}`);
     for (const s of t.plan) {
       const r = t.results.find((x) => x.step === s.name);
-      console.log(`  step ${safe(s.name)}: ${safe(s.cmd.join(" "))}  [network ${s.network}, ${s.timeoutSec} s]${r ? `  exit ${r.exitCode ?? "-"}${r.timedOut ? " (timed out)" : ""}, ${r.durationMs} ms${r.peakMemBytes !== undefined ? `, peak ${(r.peakMemBytes / 1e9).toFixed(2)} GB` : ""}${r.oomKilled ? " (out of memory)" : ""}` : ""}`);
+      console.log(`  step ${safe(s.name)}: ${safe(s.cmd.join(" "))}  [network ${s.network}, ${s.timeoutSec} s]${r ? `  exit ${r.exitCode ?? "-"}${r.timedOut ? " (timed out)" : ""}, ${r.durationMs} ms${r.peakMemBytes !== undefined ? `, peak ${(r.peakMemBytes / 1e9).toFixed(2)} GB` : ""}${r.cpuMs !== undefined && r.durationMs > 0 ? `, ${(r.cpuMs / r.durationMs).toFixed(1)} cores on average` : ""}${r.oomKilled ? " (out of memory)" : ""}` : ""}`);
     }
     if (t.summary) console.log(`summary: ${safe(t.summary)}`);
     for (const a of t.artifacts) console.log(`artifact ${a.name} ${a.bytes} bytes ${a.contentType}`);
