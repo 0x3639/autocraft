@@ -451,13 +451,25 @@ export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun
   return (await q.all(sel.orderBy("id"))).map((r) => runOf(r as RunDbRow));
 }
 
-/** The runs claimed and not ended: their login and what decides where they run (src/runner/core-route.ts runLane). */
-export async function liveRunLanes(db: Db): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null }[]> {
+/**
+ * The runs claimed and not ended: their login, what decides where they run (src/runner/core-route.ts runLane), and `calling`: the
+ * run is about to take one of its runner's call slots, as its current call is queued and not yet leased, or its workspace is ready
+ * and it has made no call yet. A run whose call is leased (counted among the leases), that waits for its workspace, or that works
+ * between calls (a build, a check, a push) is not calling.
+ */
+export async function liveRunLanes(db: Db): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by"])
+    .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id"])
     .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
-  return rows.map((r) => ({ login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null }));
+  const callIds = [...new Set(rows.flatMap((r) => (r.call_id ? [Number(r.call_id)] : [])))];
+  const queued = new Set(callIds.length
+    ? (await q.all(q.k.selectFrom("main.remote_calls").select("id").where(kx.inList(db, "id", callIds, "bigint")).where("state", "=", "queued"))).map((c) => Number(c.id))
+    : []);
+  return rows.map((r) => ({
+    login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
+    calling: r.call_id ? queued.has(Number(r.call_id)) : r.workspace_id !== null,
+  }));
 }
 /**
  * The newest run of each running task when that run has ended: its end was written but the reducer has not applied it (a

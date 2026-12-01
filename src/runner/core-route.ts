@@ -8,8 +8,8 @@
 // task goes first to a runner whose user opted in for the repo, the task kind and the item; a task a person asked for, started or
 // approved goes, when no such runner has room, to the runner of who asked for it, else the approver's or starter's; never to a runner that did not opt in. A task next() starts with a `routeAs` kind (the automatic autorepin, a `do`) counts as that kind for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
 // a recent empty claim), runs the claude harness (every turn is a workspace session), offers the models the task needs and whose
-// harness login is not about to refresh; and only while its free slots, less every lease it holds and the tasks bound to it that
-// have no lease yet, leave room.
+// harness login is not about to refresh; and only while its free slots, less every lease it holds and the runs bound to it that
+// are about to make a call, leave room.
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, personOf, type ItemKey, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
@@ -36,15 +36,17 @@ const person = (login: string | undefined | null): login is string => !!login &&
 const firstLogin = (row: ItemRow): string | null => personOf(row);
 
 /**
- * What the routing reads: the runners, the accepted model families, and the core tasks each login holds that have no lease yet,
- * in its slots (`pending`) and on its Interactive slots (`interactivePending`: other people's questions).
+ * What the routing reads: the runners, the accepted model families, and the core runs each login holds that are about to make a
+ * call without a lease yet, in its slots (`pending`) and on its Interactive slots (`interactivePending`: other people's questions).
  */
 export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, string[]>; pending: Map<string, number>; interactivePending: Map<string, number>; now: number };
 
 /**
- * The runners, the accepted models and the tasks bound to each login: a login's live runs, less the calls bound to it that
- * a runner leased (those count among its leases), are runs that will take a slot (a run claimed before its workspace is
- * ready, or a turn queued for its runner). A person's own `do` on their own runner runs in its own lane and takes no slot.
+ * The runners, the accepted models and the runs about to take a slot of each login: a live run whose current call is queued and not
+ * yet leased, or whose workspace is ready before its first call (liveRunLanes `calling`). Max calls at once bounds model calls: a
+ * leased call counts among the leases, and a run that waits for its workspace or works between calls (a build, a check, a push)
+ * takes no slot; the lease (src/remote/calls.ts) stays the hard cap. A person's own `do` on their own runner runs in its own lane
+ * and takes no slot.
  */
 export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
   const [snapshot, accepted, runs] = await db.together(() => Promise.all([
@@ -53,17 +55,22 @@ export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
     liveRunLanes(db),
     ensurePrompts(db),
   ]));
+  return { snapshot, accepted, ...pendingOf(runs), now: nowMs };
+}
+
+/** A live run as the routing counts it (liveRunLanes). */
+export type LiveRunLane = Parameters<typeof runLane>[0] & { login: string; calling: boolean };
+
+/** The runs of each login about to make a call, in its slots and on its Interactive slots (loadRouteView). Pure. */
+export function pendingOf(runs: readonly LiveRunLane[]): Pick<RouteView, "pending" | "interactivePending"> {
   const pending = new Map<string, number>(), interactivePending = new Map<string, number>();
   for (const r of runs) {
     const lane = runLane(r, r.login);
-    if (lane === "own") continue;
+    if (lane === "own" || !r.calling) continue;
     const m = lane === "interactive" ? interactivePending : pending;
     m.set(lower(r.login), (m.get(lower(r.login)) ?? 0) + 1);
   }
-  for (const [login, n] of pending) pending.set(login, Math.max(0, n - (snapshot.leasedByLogin.get(login)?.bound ?? 0)));
-  // Only question calls stand for question runs: a Discord call or a command reading leased on the same slots is no run's.
-  for (const [login, n] of interactivePending) interactivePending.set(login, Math.max(0, n - (snapshot.leasedByLogin.get(login)?.asks ?? 0)));
-  return { snapshot, accepted, pending, interactivePending, now: nowMs };
+  return { pending, interactivePending };
 }
 
 // ---- what a task needs, and whether a login's runners give it ------------------------------------------------------------------
@@ -128,7 +135,7 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
   const roomOf = (past: boolean) => Math.min(slotsFree(past), left) - pending;
   const room = roomOf(person);
   if (room > 0) return { ok: true, room, idle: roomOf(false) };
-  // The runners have free slots, but the user's Max calls at once is used up by calls and runs that will make one.
+  // The runners have free slots, but the user's Max calls at once is used up by calls and runs about to make one.
   return { ok: false, why: slotsFree(person) - pending > 0 ? "at-limit" : "busy" };
 }
 

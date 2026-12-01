@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { passRouter, routeRunnable, routeTasks, runnerRoute, talkOf, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { passRouter, pendingOf, routeRunnable, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -249,10 +249,10 @@ const ASKERS = [...LOGINS, "jem"] as const;
  * kind, approved, started, asked for or automatic, and people's `do` tasks (changes and questions, some on quiet pull requests,
  * some by a person with no Task Runner), with weights, of which some wait for something other than a runner.
  */
-function randomWorld(seed: number): { v: RouteView; cands: RouteCand[]; runnable: Set<number> } {
+function randomWorld(seed: number): { v: RouteView; callless: RouteView; cands: RouteCand[]; runnable: Set<number> } {
   const r = rng(seed);
   const runners: RunnerRow[] = [];
-  const set: Record<string, Partial<UserSettings>> = {}, pending: Record<string, number> = {};
+  const set: Record<string, Partial<UserSettings>> = {}, runs: LiveRunLane[] = [];
   for (const login of some(r, LOGINS, 0.7)) {
     const n = r.int(1, 2);
     for (let i = 0; i < n; i++) {
@@ -269,10 +269,19 @@ function randomWorld(seed: number): { v: RouteView; cands: RouteCand[]; runnable
       skipTasks: r.chance(0.3) ? some(r, ["review", "fixup", "fix", "postmerge"], 0.4) : [], taskItems: r.pick(["all", "all", "started", "mine"] as const),
       interactiveSlots: r.chance(0.6) ? null : r.int(0, 2),
     };
-    pending[login] = r.int(0, 3);
+    // Runs about to make a call, and many that wait for a pod or work between calls (a build, a push).
+    const run = (calling: boolean): LiveRunLane => ({ login, kind: r.pick(KINDS).kind, pushes: r.chance(0.5), requestedBy: null, calling });
+    for (let n = r.int(0, 3); n > 0; n--) runs.push(run(true));
+    for (let n = r.int(0, 30); n > 0; n--) runs.push(run(false));
   }
-  const v = view(runners, set, pending);
-  for (const login of Object.keys(set)) if (r.chance(0.2)) v.interactivePending.set(login, 1);
+  const asking = Object.keys(set).filter(() => r.chance(0.2));
+  const base = view(runners, set);
+  const viewOf = (counted: readonly LiveRunLane[]): RouteView => {
+    const v = { ...base, ...pendingOf(counted) };
+    for (const login of asking) v.interactivePending.set(login, 1);
+    return v;
+  };
+  const v = viewOf(runs), callless = viewOf(runs.filter((x) => x.calling));
   for (const login of new Set(runners.map((x) => x.login))) {
     v.snapshot.leasedByLogin.set(login, { leased: runners.filter((x) => x.login === login).reduce((n, x) => n + x.leased, 0), interactive: 0, bound: 0, asks: 0 });
     if (r.chance(0.1)) (v.snapshot.denied as Set<string>).add(`${login}\n${r.pick(REPOS)}`);
@@ -297,7 +306,7 @@ function randomWorld(seed: number): { v: RouteView; cands: RouteCand[]; runnable
     if (r.chance(0.7)) runnable.add(id);
   }
   cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
-  return { v, cands, runnable };
+  return { v, callless, cands, runnable };
 }
 
 const passOf = (v: RouteView, cands: RouteCand[], runnable: ReadonlySet<number>) =>
@@ -306,9 +315,12 @@ const passOf = (v: RouteView, cands: RouteCand[], runnable: ReadonlySet<number>)
 test("after one routing pass no task waits for a runner while one that may take it has room, and no held task takes room", async () => {
   const breaks: string[] = [];
   for (let seed = 1; seed <= 400; seed++) {
-    const { v, cands, runnable } = randomWorld(seed);
+    const { v, callless, cands, runnable } = randomWorld(seed);
     const v0 = copyView(v);
     const routes = await passOf(v, cands, runnable);
+    // Runs that wait for a pod or work between calls take no room: the pass binds as if they were not there.
+    const without = await passOf(callless, cands, runnable);
+    if (JSON.stringify([...routes]) !== JSON.stringify([...without])) breaks.push(`seed ${seed}: runs without a call change the routes`);
     for (const b of [...routingBreaks(v0, cands, runnable, routes), ...talkBreaks(v0, cands)]) breaks.push(`seed ${seed}: ${b}`);
   }
   assert.deepEqual(breaks.slice(0, 5), []);
