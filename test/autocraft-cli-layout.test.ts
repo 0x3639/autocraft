@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ALL_TOOL_NAMES, PROMPT_EDIT_TOOLS, TOOLS } from "../src/dash/mcp/index.ts";
+import { ALL_TOOL_NAMES, PROMPT_EDIT_TOOLS, REPO_SETTING_TOOLS, TOOLS, WORKFLOW_COMMAND_TOOLS } from "../src/dash/mcp/index.ts";
 import { CLI_COMMANDS, MCP_ONLY, parseToolArgs } from "../worker/autocraft.mjs";
 
 const WORKER = new URL("../worker/autocraft.mjs", import.meta.url).pathname;
@@ -48,7 +48,7 @@ test("a boolean flag takes a following on/off only when no positional argument n
 
 test("commands send their tool with their arguments", async () => {
   const calls: { name: string; arguments: unknown }[] = [];
-  let tools: { name: string }[] = [...TOOLS, ...PROMPT_EDIT_TOOLS];
+  let tools: { name: string }[] = [...TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_SETTING_TOOLS];
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -66,7 +66,7 @@ test("commands send their tool with their arguments", async () => {
   try {
     const file = join(mkdtempSync(join(tmpdir(), "ac-prompt-")), "review.txt");
     writeFileSync(file, "Look closer.\n⟦locked:output⟧{}⟦/locked⟧");
-    for (const args of [["queue", "--repo", "photocraft"], ["repos"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"]]) {
+    for (const args of [["queue", "--repo", "photocraft"], ["repos"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"], ["do", "photocraft#1", "yes", "--asked", "12"], ["repos", "optional-check", "photocraft", "Lint", "off"]]) {
       const r = await cli(url, args);
       assert.equal(r.code, 0, `${args.join(" ")}: ${r.err}`);
     }
@@ -75,11 +75,13 @@ test("commands send their tool with their arguments", async () => {
       { name: "list_merge_queue", arguments: { repo: "photocraft" } },
       { name: "list_repos", arguments: {} },
       { name: "edit_prompt", arguments: { id: "review.opus", body: "Look closer.\n⟦locked:output⟧{}⟦/locked⟧", note: "stricter" } },
+      { name: "command", arguments: { asked: "12", item: "photocraft#1", text: "yes" } },
+      { name: "set_optional_check", arguments: { repo: "photocraft", check: "Lint", optional: false } },
     ]);
     // A tool the credential lacks gets one line.
     tools = [...TOOLS];
     assert.equal((await cli(url, ["queue", "nope"])).code, 2);
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 5);
   } finally { server.close(); }
 });
 
