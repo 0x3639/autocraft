@@ -106,5 +106,6 @@ export function closeWaitText(w: { close: true } | { close: false; wait: CloseWa
     case "pace": return `pace between car starts${until}`;
     case "value": return "value test: stacking on the running cars does not pay yet (checked each pass)";
     case "slots": return "every CI slot is in use (a car ending frees one)";
+    case "repin": return "the top car waits for its repin's lockfile rebuild";
   }
 }

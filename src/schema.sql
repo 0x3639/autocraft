@@ -1736,6 +1736,23 @@ CREATE TABLE IF NOT EXISTS merge_car_checks (
   url TEXT,                           -- its log or details
   PRIMARY KEY (batch_id, name)
 );
+-- A merge train car's repin (src/merge/train/repin.ts): the car built with its members merged (`from_sha`, its tip before the repin)
+-- moves each upstream it pins at more than one commit to one commit (`plan`, JSON: the targets and the members that moved the pins).
+-- `task_id`: the build task that rebuilds the lockfile; `commit_sha`: the repin commit on `from_sha` once it is written.
+-- state: pending | done | failed (`reason` says why). A rebuild of the same car finds its row by `from_sha`.
+CREATE TABLE IF NOT EXISTS merge_car_repins (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  from_sha TEXT NOT NULL,
+  plan TEXT NOT NULL,
+  task_id INTEGER,
+  state TEXT NOT NULL,
+  commit_sha TEXT,
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS merge_car_repins_from ON merge_car_repins(repo, from_sha);
 -- PRs the merge train ejected from a red car as its culprit (src/merge/train/failure.ts), for the repo's ejection share (the layer
 -- target) and the culprit sources' accuracy. outcome: null until the car rebuilt without it reports | held (the failure left with the
 -- PR: it went to its CI fix) | wrong (the failure stayed: the PR went back to the queue).

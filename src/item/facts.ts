@@ -1485,10 +1485,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       place: placeOf(row, head, membership?.batchId ?? null),
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
-      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}) } : null,
+      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
       // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
-      humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? "human-review" : null,
+      humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,
       ejected: ejectedOf.get(key) ?? null,
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
       changesRequested: changesRequestedOf(k, row),

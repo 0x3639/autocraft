@@ -1868,6 +1868,19 @@ export interface MergeCarChecks {
   url: string | null;
 }
 
+export interface MergeCarRepins {
+  id: Generated<number>;
+  repo: string;
+  from_sha: string;
+  plan: string;
+  task_id: number | null;
+  state: string;
+  commit_sha: string | null;
+  reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface MergeCarRuns {
   repo: string;
   batch_id: number;
@@ -3473,6 +3486,7 @@ export interface DB {
   merge_batch_prs: MergeBatchPrs;
   merge_batches: MergeBatches;
   merge_car_checks: MergeCarChecks;
+  merge_car_repins: MergeCarRepins;
   merge_car_runs: MergeCarRuns;
   merge_checks: MergeChecks;
   merge_ejections: MergeEjections;
@@ -3729,6 +3743,7 @@ export interface DB {
   "main.merge_batch_prs": MergeBatchPrs;
   "main.merge_batches": MergeBatches;
   "main.merge_car_checks": MergeCarChecks;
+  "main.merge_car_repins": MergeCarRepins;
   "main.merge_car_runs": MergeCarRuns;
   "main.merge_checks": MergeChecks;
   "main.merge_ejections": MergeEjections;
@@ -3989,6 +4004,7 @@ export const COLUMNS = {
   merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo", "resolved"],
   merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side", "culprit_call", "branch_gone", "pr_at", "silent_rebuilt", "first_failed_at", "failed_job", "run_ids", "burst_id", "split_of"],
   merge_car_checks: ["repo", "batch_id", "name", "role", "status", "conclusion", "started_at", "completed_at", "url"],
+  merge_car_repins: ["id", "repo", "from_sha", "plan", "task_id", "state", "commit_sha", "reason", "created_at", "updated_at"],
   merge_car_runs: ["repo", "batch_id", "run_id", "workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"],
   merge_checks: ["repo", "number", "head", "check_id", "status", "text", "final", "updated_at"],
   merge_ejections: ["id", "repo", "number", "head", "batch_id", "at", "source", "reason", "outcome"],

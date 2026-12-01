@@ -4,7 +4,7 @@
 //
 // Safety: the default branch moves only to a car tip that is green on that exact commit, or whose ended runs fail nothing new against
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
-import { loadCars, loadPublishFailures, loadTrain, openBurst, updateCars } from "../../data/merge/index.ts";
+import { loadCarRepin, loadCars, loadPublishFailures, loadTrain, openBurst, updateCars } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import type { Db } from "../../db/index.ts";
 import { exec } from "../../github/exec.ts";
@@ -25,6 +25,7 @@ import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./
 import { handleOutside, isOutsidePush, rebuildFrom, stackOf, stranded, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { resolutionEvents, resolutionLookup } from "./resolve.ts";
+import { advanceRepin, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
 import type { Car, CarCi, CarCiReading, CloseDecision, CloseWait, InFlight, NewCar, Params, PassCtx, Train, TrainDeps, Waiting } from "./types.ts";
@@ -69,7 +70,7 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
   // so no new car takes them.
   const gone = new Set<string>();
   const emit = async (e: MergeEvent): Promise<void> => {
-    if (e.kind === "ejected" || e.kind === "merged") gone.add(`${e.item.number}@${e.head}`);
+    if (e.kind === "ejected" || e.kind === "merged" || (e.kind === "refused" && e.repin)) gone.add(`${e.item.number}@${e.head}`);
     if (e.kind === "dry-run" && !dryLineNew(repo, e)) return;
     if (e.kind === "car-place" && !placeNew(repo, e.item.number, e.head, e.place)) return;
     if (e.kind === "joined-car") placeNew(repo, e.item.number, e.head, e.place);
@@ -148,6 +149,7 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
     train = built.train;
     const after = closeOf(train, waitingOf(train), params, now);
     wait = built.retry ? { kind: "pace", until: new Date(now.getTime() + CAR_PUBLISH_RETRY_MIN[0]! * 60_000).toISOString() }
+      : built.repin ? { kind: "repin" }
       : after.close ? { kind: "pace", until: new Date(now.getTime() + params.paceMs).toISOString() } : after.wait;
   }
   if (dryRun) return { events, cars: [] };
@@ -216,11 +218,24 @@ const START_TRY = /\(start try (\d+)\)/;
  */
 async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
-  for (const [idx, car] of stackOf(train).entries()) {
+  for (const [idx, stacked] of stackOf(train).entries()) {
+    let car = stacked;
     if (car.state !== "checking" || car.pr || car.summary === SINGLE_NOTE || car.tip === car.base) continue;
     const gone = car.members.filter((m) => queued.get(m.number) !== m.head);
     if (gone.length) {
       return await rebuildFrom(ctx, train, idx, car.base, `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue before the car's CI started`, { ...rebuild, drop: new Set(gone.map((m) => m.number)) });
+    }
+    // A car built with a repin waiting starts once the repin commit is its tip.
+    const p = await loadCarRepin(ctx.db, ctx.repo, car.tip) ? await advanceRepin(await repinEnvFor(ctx, car.root, rebuild.who), car.tip) : { kind: "none" as const };
+    if (p.kind === "wait") { await note(ctx, car, p.note); continue; }
+    if (p.kind === "failed") return await repinFailed(ctx, train, idx, car, p, rebuild);
+    if (p.kind === "done") {
+      const at = ctx.now.toISOString();
+      await updateCars(ctx.db, [{ id: car.id, at, set: { tip: p.tip, summary: null }, onlyIf: ACTIVE_BATCH }]);
+      await ctx.git.keepCar(car.id, p.tip, train.cars.map((c) => c.id));
+      ctx.log(`  ${car.branch}: repinned ${p.plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")} at ${short(p.tip)}`);
+      car = { ...car, tip: p.tip, summary: null, updatedAt: at };
+      train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? car : c)) };
     }
     const tries = Number(START_TRY.exec(car.summary ?? "")?.[1] ?? 0);
     const delay = (CAR_PUBLISH_RETRY_MIN[Math.min(Math.max(tries - 1, 0), CAR_PUBLISH_RETRY_MIN.length - 1)] ?? 1) * 60_000;
@@ -245,6 +260,21 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
     ctx.log(`  ${car.branch}: its CI did not start (try ${tries + 1}): ${why}`);
   }
   return train;
+}
+
+/**
+ * A car whose repin failed: it is rebuilt without the members that change the moved pins, which go back to the queue with the
+ * reason. From the second failed try for the same target, the first of them also asks the repo's maintainers (a merge refusal only
+ * a person clears, repin-failed): a yes tries the repin again.
+ */
+export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: Car, p: Extract<RepinProgress, { kind: "failed" }>, rebuild: RebuildOptions): Promise<Train> {
+  const text = repinFailedText(p.plan, p.why);
+  const drop = new Set(p.plan.movers.filter((n) => car.members.some((m) => m.number === n)));
+  ctx.log(`  ${car.branch}: ${text}`);
+  const after = await rebuildFrom(ctx, train, idx, car.base, text, { ...rebuild, drop });
+  const asked = p.failures >= 2 ? car.members.find((m) => drop.has(m.number)) : undefined;
+  if (asked) await ctx.emit({ kind: "refused", item: key(ctx.repo, asked.number), head: asked.head, reason: text, canClear: false, repin: true });
+  return after;
 }
 
 /**
@@ -343,11 +373,16 @@ function singleDue(repo: string, first: Waiting | undefined, mainHead: string): 
  * batch. A red-main PR's layer is built apart, so a conflict of its own never moves it into the last car. PRs that need a
  * resolution ask for one; PRs the builder put off stay queued. `retry`: nothing was built because git failed; the next pass tries again.
  */
-async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], main: string, branch: string, author?: { name: string; email: string }): Promise<{ train: Train; retry: boolean }> {
+async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], main: string, branch: string, author?: { name: string; email: string }): Promise<{ train: Train; retry: boolean; repin?: true }> {
   const repo = ctx.repo;
   const stack = stackOf(train);
   const top = stack.length ? stack[stack.length - 1]! : null;
   const base = top ? top.tip : main;
+  // No car is built on a tip its repin is about to replace.
+  if (top && top.state === "checking" && !top.pr) {
+    const r = await loadCarRepin(ctx.db, repo, top.tip);
+    if (r && r.from === top.tip && r.state !== "done") return { train, retry: false, repin: true };
+  }
   try {
     if (!await ctx.git.hasCommit(base)) await ctx.git.fetchMain(ownerOf(repo), repo, branch);
   } catch (e) {
@@ -360,14 +395,16 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
   try {
     const who = author ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
     const resolution = resolutionLookup(ctx.db, repo, ctx.git);
+    const repin = repinHook(await repinEnvFor(ctx, top ? top.root : base, { name: who.name, email: who.email }));
     let cur = base;
     for (const g of groups) {
       if (!g.length) continue;
-      const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, resolution });
+      const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, resolution, repin });
       for (const e of resolutionEvents(repo, b)) await ctx.emit(e);
       for (const l of b.later) ctx.log(`  ${repo}#${l.number}: waits for the next car: ${l.why}`);
       built.push(...b.cars);
       if (b.cars.length) cur = b.cars[b.cars.length - 1]!.tip;
+      if (b.cars.some((c) => c.held)) break;
     }
   } catch (e) {
     ctx.log(`merge ${repo}: the car could not be built: ${errorOf(e)}; waits`);
@@ -384,7 +421,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
   }
   const at = ctx.now.toISOString();
   const news: NewCar[] = built.map((c) => ({
-    repo, base: c.base, tip: c.tip, below: top?.id ?? null, root: top ? top.root : base, state: "checking",
+    repo, base: c.base, tip: c.tip, below: top?.id ?? null, root: top ? top.root : base, state: "checking", ...(c.held ? { summary: c.held } : {}),
     members: c.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })),
   }));
   const opened = await openBurst(ctx.db, news, at, `train:${repo}:${at}`);
@@ -392,6 +429,8 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
   for (const c of opened) await ctx.git.keepCar(c.id, c.tip, live);
   const cars: Car[] = [];
   for (const car of opened) {
+    // Held for its repin: startPending starts it once the repin commit is written.
+    if (car.summary !== null && built.some((c) => c.tip === car.tip && c.held)) { cars.push(car); continue; }
     const r = await ctx.ci.start(car);
     if (r.ok) {
       await updateCars(ctx.db, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
@@ -409,7 +448,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     }
   }
   ctx.log(`merge ${repo}: closed ${cars.length} car${cars.length === 1 ? "" : "s"} of ${cars.reduce((n, c) => n + c.members.length, 0)} PRs on ${short(base)}`);
-  return { train: { ...train, cars: [...train.cars, ...cars] }, retry: false };
+  return { train: { ...train, cars: [...train.cars, ...cars] }, retry: false, ...(built.some((c) => c.held) ? { repin: true as const } : {}) };
 }
 
 /** Each car that moved in the pass: formed, its CI started (its PR opened or its failed jobs rerun), landed or dissolved. */

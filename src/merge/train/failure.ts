@@ -19,7 +19,8 @@ import type { FailingTest } from "../../item/contract.ts";
 import { optionalChecks } from "../../optional-checks.ts";
 import { readFailure, type CiFailure } from "../../task/ci-logs.ts";
 import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.ts";
-import { buildCar } from "./build.ts";
+import { buildCar, REPIN_BELOW } from "./build.ts";
+import { repinEnvFor, repinHook } from "./repin.ts";
 import { failingOf as storedFailing, UNREPORTED_NOTE } from "./ci.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
@@ -279,28 +280,37 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const at = ctx.now.toISOString();
   const actor = await pipelineActor(ctx.db, ctx.repo, ctx.deps.exec, ctx.deps.bot);
   const resolution = resolutionLookup(ctx.db, ctx.repo, ctx.git);
+  const repin = repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
   const news: NewCar[] = [];
+  const held = new Set<number>();
   let cur = input.base;
-  for (const layer of layers) {
+  for (const [i, layer] of layers.entries()) {
     if (!layer.length) continue;
-    const built = await buildCar(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, resolution });
+    const built = await buildCar(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, resolution, repin });
     for (const e of resolutionEvents(ctx.repo, built)) await ctx.emit(e);
     for (const l of built.later) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: l.why });
     if (!built.merged.length) continue;
+    if (built.held) held.add(news.length);
     news.push({
       repo: ctx.repo, base: cur, tip: built.tip, below: news.length ? null : input.below?.id ?? null, root: input.root, state: "checking",
-      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), splitOf: input.splitOf, summary: input.why,
+      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), splitOf: input.splitOf, summary: built.held ?? input.why,
     });
     cur = built.tip;
+    if (built.held) {
+      // The layers above would be built on a tip the repin replaces: their PRs wait for the next car.
+      for (const p of layers.slice(i + 1).flat()) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: p.number }, car: input.splitOf, reason: REPIN_BELOW });
+      break;
+    }
   }
   const cars = await openBurst(ctx.db, news, at, `train-${ctx.repo}-${at.replace(/[-:]/g, "").slice(0, 15)}`);
   const live = [...(await loadTrain(ctx.db, ctx.repo)).cars.map((c) => c.id)];
   for (const c of cars) await ctx.git.keepCar(c.id, c.tip, live);
   const of = input.belowCount + cars.length;
   for (const [i, car] of cars.entries()) {
-    const r = await ctx.ci.start(car);
-    if (r.ok) await updateCars(ctx.db, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
-    else {
+    // Held for its repin: the pass's start step starts it once the repin commit is written.
+    const r = held.has(i) ? null : await ctx.ci.start(car);
+    if (r?.ok) await updateCars(ctx.db, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
+    else if (r) {
       await updateCars(ctx.db, [{ id: car.id, at, set: { summary: `${input.why}; its CI did not start: ${r.error.replace(/\s+/g, " ").slice(0, 200)}` }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: its CI did not start: ${r.error.slice(0, 200)}`);
     }

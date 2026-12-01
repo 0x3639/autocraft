@@ -230,6 +230,8 @@ export const CAR_PUBLISH_TRIES = 5;
 export const CAR_PUBLISH_BACKOFF_MIN: readonly number[] = [30, 60, 120, 240];
 /** How long a car in a repo with no CI waits for AutoCraft's build of its tip before the build counts as lost. */
 export const CAR_BUILD_MAX_MS = 3 * 3600_000;
+/** How long a merge train car waits for the lockfile rebuild of its repin before the repin counts as failed. */
+export const REPIN_LOCK_MAX_MS = 60 * 60_000;
 /** The waits before a car's tip build is queued again after a build-environment error, from the second retry on (the first is at once). */
 export const CAR_BUILD_RETRY_MIN: readonly number[] = [5, 10, 20, 30];
 /** The period at which the planner checks again a PR whose reviews could not be read at the landing (src/merge/changes-requested.ts); it stays held until a read succeeds. */
@@ -251,6 +253,7 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Car publish backoff", why: "After cars in a row of a repo failed to publish (a GitHub outage, a refused push), its next car starts only after each period in turn, counted from the last failure of the last 24 hours. Its PRs wait in the queue meanwhile; a car whose PR opens ends the series", everyMs: CAR_PUBLISH_BACKOFF_MIN.map((m) => m * 60_000), showsAs: "Job log of the merge queue (the next car starts after …)" },
   { name: "Review read retry", why: "A landing reads each PR's reviews live first and skips the pass when a read fails; after three failed reads in a row the PR leaves its car, so the rest lands, and stays out of new cars until a read of its reviews succeeds (the mirror's sync or the next landing read, which ends the wait at once); the planner checks again after each period", everyMs: REVIEW_READ_RETRY_MS, showsAs: "The item's `backoff` wait" },
   { name: "Car tip build wait", why: "In a repo with no CI, AutoCraft's build and test of a car's tip is its check: a build not finished this long after it was queued counts as lost. A build lost to a build-environment error is queued again at once, then after each further period in turn, up to three tries", everyMs: [CAR_BUILD_MAX_MS, ...CAR_BUILD_RETRY_MIN.map((m) => m * 60_000)], showsAs: "The car's summary; the item's `ci` wait on the car" },
+  { name: "Car repin lockfile wait", why: "A car whose members pin one upstream at different commits waits for the build task that rebuilds its lockfile for the repin before its CI starts: a task not finished this long after it was queued is cancelled and the repin counts as failed, so the car is rebuilt without the PRs that moved those pins", everyMs: REPIN_LOCK_MAX_MS, showsAs: "The car's summary; the item's `ci` wait on the car" },
   { name: "Sweep", why: "The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices", everyMs: 10 * 60_000, showsAs: "Health check `core`" },
   { name: "Runner stale check", why: "A Task Runner that stops reporting sends nothing: each minute the runner maintenance finds the runners whose last status went stale since its last pass and re-checks the items waiting on their login", everyMs: 60_000, showsAs: "The item's `runner` wait (offline since …)" },
   { name: "Infra re-check", why: "A task waiting on an unhealthy layer is checked again after each period at the layer's health check", everyMs: INFRA_RECHECK_MS, showsAs: "The item's `infra` wait" },

@@ -9,6 +9,7 @@ import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { applyVerdict, decideFailure, handleFailures, splitParts, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
+import { repinFailed } from "../src/merge/train/pass.ts";
 import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, Waiting } from "../src/merge/train/types.ts";
 import { testDatabase } from "./test-db.ts";
 
@@ -154,6 +155,28 @@ test("an ejection that did not remove the failure sends the PR back to the queue
     assert.ok(w.events.some((e) => e.kind === "left-car" && e.item.number === 2), "the ejected PR goes back to the queue");
     assert.deepEqual((await loadEjections(db, REPO)).map((r) => [r.number, r.outcome]), [[2, "wrong"]]);
     assert.ok(w.started.some((s) => s.splitOf === rebuilt!.id), "the rebuilt car is handled as having no culprit");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a car whose repin failed is rebuilt without the PRs that moved the pins, and a second failure for the same target asks on one of them", async () => {
+  const db = await migrated();
+  try {
+    const plan = { targets: [{ ecosystem: "cargo", upstream: "libs", slug: "acme/libs", commit: "c".repeat(40), crates: ["libs"] }], movers: [1, 2] };
+    for (const failures of [1, 2]) {
+      const [car] = await openBurst(db, [{ repo: REPO, base: "main1", tip: `tip${failures}`, below: null, root: "main1", members: [member(1), member(2), member(3)], state: "checking" }], AT, "test");
+      const w = worldOf(db, [waiting(1), waiting(2), waiting(3)]);
+      const after = await repinFailed(w.ctx, await loadTrain(db, REPO), 0, car!, { kind: "failed", why: "its lockfile rebuild failed", plan, failures }, REBUILD);
+      assert.deepEqual(after.cars.flatMap((c) => c.members.map((m) => m.number)), [3], "the car is rebuilt with the PR that moved no pin");
+      for (const n of [1, 2]) {
+        const left = w.events.find((e) => e.kind === "left-car" && e.item.number === n);
+        assert.ok(left?.kind === "left-car" && left.reason.includes("its lockfile rebuild failed"), `#${n} goes back to the queue with the reason`);
+      }
+      const asked = w.events.filter((e) => e.kind === "refused" && e.repin);
+      assert.deepEqual(asked.map((e) => e.item.number), failures >= 2 ? [1] : [], failures >= 2 ? "the second failure asks once" : "the first failure asks nothing");
+      await updateCars(db, after.cars.map((c) => ({ id: c.id, at: LATER, set: { state: "superseded" } })));
+    }
   } finally {
     await db.close();
   }

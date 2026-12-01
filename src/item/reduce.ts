@@ -442,7 +442,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const batch = q.kind === "failed-twice" && q.cause.kind === "failed-twice" && q.cause.task === "ci-fix" && ctx.causeTask?.id === q.cause.taskId ? ctx.causeTask.trigger.failedBatch : undefined;
       const yes = event.commands.every((c) => c.word === "yes" || c.word === "merge");
       // A yes on a merge refusal only a person can clear: they cleared it, so the merge is tried again.
-      if (yes && q.cause.kind === "cannot" && q.cause.rule === "human-review" && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
+      if (yes && q.cause.kind === "cannot" && (q.cause.rule === "human-review" || q.cause.rule === "repin-failed") && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
       if (batch && yes && f?.kind === "pr" && f.merge.ejected?.car === batch.id) {
         out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${event.by.login} answered: ${event.text}` };
       }
@@ -488,6 +488,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           row.mergeRefused = {
             head: m.head, at: event.at, reason: m.reason, canClear: m.canClear,
             ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.main !== undefined ? { main: m.main } : {}), ...(m.batch !== undefined ? { batch: m.batch } : {}),
+            ...(m.repin ? { repin: true as const } : {}),
           };
           break;
         }

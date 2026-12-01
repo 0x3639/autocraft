@@ -45,7 +45,8 @@ function waitText(w: QueueWaitShape, running: number): string {
     case "quiet":
     case "hold": return w.until ? t("Waiting for company, starts by {time}", { time: clock(w.until) }) : t("Waiting for company");
     case "pace": return w.until ? t("Next car starts at {time}", { time: clock(w.until) }) : t("Next car starts soon");
-    case "value": return t("Waiting for the cars ahead");
+    case "value":
+    case "repin": return t("Waiting for the cars ahead");
     case "slots": return running === 1 ? t("1 car running") : t("{n} cars running", { n: running });
   }
 }

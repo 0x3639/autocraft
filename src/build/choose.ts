@@ -36,8 +36,8 @@ const SWITCHED = [["pr-build", "pr-builds"], ["nightly", "nightly"]] as const;
 export const claimConfigKeys = (inputs: Pick<ClaimInputs, "candidates">): string[] =>
   inputs.candidates.flatMap((t) => SWITCHED.filter(([step]) => step === t.step).map(([, feature]) => `build_feature:${feature}:${t.repo}`));
 
-/** The task builds code from a PR: its head, or an integration branch of PRs. */
-const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.number !== null;
+/** The task builds code from a PR: its head, or an integration branch of PRs (a car's tip build or its repin's lockfile rebuild). */
+const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.step === "merge-repin" || t.number !== null;
 
 /** The refs of the items a task builds: its PR, or the members of its batch. */
 function refsOf(t: TaskRecord, inputs: ClaimInputs): string[] {

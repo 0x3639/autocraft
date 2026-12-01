@@ -142,6 +142,7 @@ export function closeWords(kind: CloseWaitKind): string {
     case "pace": return "the pace between cars";
     case "value": return "enough PRs to be worth a car";
     case "slots": return "a running car to finish";
+    case "repin": return "the repin of the car ahead";
   }
 }
 

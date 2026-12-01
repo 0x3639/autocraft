@@ -382,7 +382,7 @@ export function nextPr(f: PrFacts): Next {
   }
   if (f.merge.humanRule) {
     // A yes on a refusal only a person can clear says it is cleared: the merge is tried again (reduce.ts answer).
-    const again: Command[] = f.merge.humanRule === "human-review" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];
+    const again: Command[] = f.merge.humanRule === "human-review" || f.merge.humanRule === "repin-failed" ? [{ word: "merge", fullReview: f.row.fullReview }] : [];
     return { type: "ask", ask: cannotAsk(f, f.merge.humanRule, humanRuleText(f.merge.humanRule, f.merge.refused?.reason), again), why: `A rule only a person can satisfy: ${f.merge.humanRule}` };
   }
   const paused = f.paused.merge;
@@ -810,6 +810,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
         case "human-review": return f.merge.humanRule === "human-review";
+        // Until a yes (reduce.ts answer) or a new head.
+        case "repin-failed": return f.merge.humanRule === "repin-failed";
         // A new head withdraws it (the check above).
         case "protected-file": return true;
         // Until the head moves, the author's fork now allows the edits the refusal named, or the tries were reset after it
@@ -1123,6 +1125,10 @@ function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: C
 }
 
 function humanRuleText(rule: CannotRule, reason: string | undefined): string {
+  if (rule === "repin-failed") {
+    const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The merge train could not repin this PR's dependency pins with the rest of its car";
+    return `${what}. That repin failed twice, so the PR left its car. Repin the PR yourself, or a yes tries again.`;
+  }
   // `human-review` is any refusal only a person can clear; the review wording only where the reason is a required review.
   if (rule === "human-review" && (!reason || /\breview/i.test(reason))) return "The repo requires a review by a person. Review it on GitHub; AutoCraft merges when it is approved.";
   return `GitHub refuses the merge for a rule only a person can satisfy${reason ? `: ${reason}` : ""}.`;

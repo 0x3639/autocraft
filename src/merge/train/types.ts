@@ -197,9 +197,10 @@ export type Params = {
 /**
  * Why the queue does not close a car yet. `quiet`: approvals still arrive (until the quiet time after the newest); `hold`: the hold
  * limit of the oldest ends first; `pace`: the last car started less than C / K ago; `value`: the value test fails (checked again
- * every pass, no `until`); `slots`: K runs are in flight (a run ending frees one, no `until`).
+ * every pass, no `until`); `slots`: K runs are in flight (a run ending frees one, no `until`); `repin`: the top car waits for its
+ * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
-export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots";
+export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 
 /** A car in flight as the close rule sees it. */
