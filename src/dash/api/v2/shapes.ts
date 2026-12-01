@@ -197,18 +197,21 @@ export type QueueEntryShape = ItemFacts & {
   item: ItemKey; place: number;
   /** The login the merge runs as; null: the app identity. */
   approver: string | null;
-  weight: number; head: string; mode: "direct" | "batch" | null;
-  /** CI at the head is fresh: merges at once. */
-  fresh: boolean;
-  /** The batch the entry waits in, when it has one. */
+  weight: number; head: string;
+  /** The car the entry is in, when it is in one. */
   batch: number | null;
   redMain: boolean;
   line: string; label: ViewLabel; delayed: boolean;
   /** Staff only: why the last merge call was refused. */
   refused: string | null;
 };
-/** `GET /api/v2/queue?repo=`: each tracked repo's merge order. */
-export type QueueResponse = { repos: { repo: string; entries: QueueEntryShape[] }[] };
+/**
+ * A car of a repo's merge train, bottom first: car `index` of `of`, its integration PR once open, its members in build order, and
+ * about how many minutes of CI it has left (rounded up to 5; null before its CI started).
+ */
+export type QueueCarShape = { id: number; index: number; of: number; state: string; pr: number | null; members: number[]; minutesLeft: number | null };
+/** `GET /api/v2/queue?repo=`: each tracked repo's merge order and its cars. */
+export type QueueResponse = { repos: { repo: string; entries: QueueEntryShape[]; cars: QueueCarShape[] }[] };
 
 // ---- Agents (the Work queue) ---------------------------------------------------------------------------------------------------
 
