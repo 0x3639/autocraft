@@ -946,6 +946,8 @@ export type View = {
   goal: Goal | null;
   fullReview: boolean;
   weight: number;
+  /** A pull request nobody started: a full review that read the code ended at its current head. */
+  reviewed: boolean;
   people: { startedBy: string | null; approvedBy: string | null; heldBy: string | null; answeredBy: string | null };
   question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] } | null;
   parts: Part[];

@@ -35,14 +35,14 @@ function peopleLine(p: View["people"]): string | null {
 /**
  * The commands that fit the item's state, spelled as the command parser reads them; empty where no state clearly fits (a
  * question's reply already says how to answer; merged, closed, backlog and waiting items offer none). A review's result is
- * read from the parts: a started-nothing item with open parts is reviewed with fixes, with only dropped or fixed parts it is reviewed clean.
+ * read from the parts: open parts mean reviewed with fixes; no open parts and a full review at the current head (`reviewed`) mean reviewed clean.
  */
 export function commandsFor(v: View): string[] {
-  if (v.state === "working") return ["hold"];
+  if (v.state === "working" || (v.state === "waiting" && v.label === "Waiting")) return ["hold"];
   if (v.state === "parked") return v.label === "On hold" ? ["resume"] : [];
   if (v.state !== "idle" || v.goal !== null || v.people.approvedBy) return [];
-  if (v.kind === "issue") return ["review and implement"];
-  if (!v.parts.length) return ["review", "review and merge", "merge"];
+  if (v.kind === "issue") return ["review and plan", "review and implement"];
+  if (!v.parts.length) return v.reviewed ? ["merge"] : ["review", "review and merge", "merge"];
   return v.parts.some((p) => p.state === "planned" || p.state === "listed") ? ["fix-up", "fix-up and merge", "merge"] : ["merge"];
 }
 

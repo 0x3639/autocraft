@@ -132,7 +132,7 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "status", title: "Status comments", order: 7, runStage: 6, docSection: "Status comments", mode: "steps",
-    description: "Keeps one status comment per pull request up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it.",
+    description: "Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it.",
     steps: [],
     lanes: [],
     models: [],

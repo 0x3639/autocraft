@@ -3,7 +3,7 @@ import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Question, View, ViewLabel } from "./contract.ts";
 import { itemId } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
-import { ciMedianMsOf, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
+import { ciMedianMsOf, fullReviewedAtHead, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
 import { liveTasks, runsOf } from "../data/task/index.ts";
 import { loadWorkspaces } from "../data/build/index.ts";
 import { loadCalls, loadQueue } from "../data/runners/index.ts";
@@ -88,6 +88,7 @@ async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<
       history,
       now: o.now ?? new Date().toISOString(),
       ciMedianMs,
+      reviewed: row.kind === "pr" && row.state === "idle" && row.goal === null ? await fullReviewedAtHead(db, row.item) : false,
     },
     held: await heldCallOf(db, task),
   };
@@ -123,7 +124,7 @@ export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loade
 }
 
 /** The view from loaded rows. Pure. */
-export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; now: string; ciMedianMs: number | null }): View {
+export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; now: string; ciMedianMs: number | null; reviewed?: boolean }): View {
   const { row, question, task } = o;
   const history = [...o.history].sort((a, b) => a.id - b.id);
   const answered = [...history].reverse().find((h) => h.kind === "answer");
@@ -140,6 +141,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     goal: row.goal,
     fullReview: row.fullReview,
     weight: row.weight,
+    reviewed: o.reviewed ?? false,
     people: {
       startedBy: row.started?.login ?? null,
       approvedBy: row.approved?.login ?? null,
