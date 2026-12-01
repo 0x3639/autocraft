@@ -1000,7 +1000,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   ended_at INTEGER,
   reference_repo TEXT,                -- the repo whose reference documentation the call's reference tools search
   root TEXT,                          -- the lease's path root: the claim's directory the sandbox paths are placed below (macOS helpers), or NULL for the fixed paths
-  authors TEXT,                       -- JSON: lowercase logins that authored or co-authored an item of the call, read when it was queued (author preference)
+  authors TEXT,                       -- retired (src/db/retired-names.ts)
   picked_by TEXT COLLATE NOCASE,      -- a user picked the queued call for their own Task Runners ("Run on my Task Runner"); cleared on requeue and unlease
   picked_at INTEGER,
   pick_until INTEGER,                 -- the pick counts until then
