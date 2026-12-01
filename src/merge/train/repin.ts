@@ -157,7 +157,8 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
       let target: string | null = commits.size === 1 ? [...commits][0]! : null;
       if (commits.size > 1) {
         const h = await up.history(name);
-        if (!h) throw new Error(`the default branch of ${slug} could not be read for the car's repin`);
+        // An upstream whose history cannot be read stays a plain git merge, like one with no target.
+        if (!h) continue;
         target = await highestNeeded(h.git, h.head, [...commits]);
       }
       if (!target) continue;

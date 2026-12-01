@@ -132,3 +132,23 @@ both("a car whose PRs pin one upstream at different commits is repinned once, to
   assert.equal(await file(tip, "Cargo.lock"), lock(u3));
   for (const c of [a, b]) assert.ok(await isAncestor(c, tip), "contributors' commits stay in");
 });
+
+both("an upstream whose history cannot be read leaves its pins a plain git merge and does not stop the car build", async ({ db }) => {
+  const { git, commit } = await repo();
+  const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
+  const lock = (rev: string) => `version = 4\n\n[[package]]\nname = "libs"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${rev}#${rev}"\n`;
+  const [u1, u2, u3] = ["1", "2", "3"].map((c) => c.repeat(40)) as [string, string, string];
+  const main = await commit([], { "Cargo.toml": manifest(u1), "Cargo.lock": lock(u1) });
+  const a = await commit([main], { "Cargo.toml": manifest(u2), "Cargo.lock": lock(u2) });
+  const b = await commit([main], { "Cargo.toml": manifest(u3), "Cargo.lock": lock(u3) });
+  const queued: unknown[] = [];
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => null },
+    jobs: { queue: async (i) => { queued.push(i); return 41; }, read: async () => ({ state: "running", queuedAt: AT }), cancel: async () => {} },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
+  assert.equal(queued.length, 0, "no lockfile rebuild for an upstream that cannot be read");
+  assert.ok(built.cars.length > 0, "the car is built");
+  assert.ok(!built.cars.some((c) => c.held), "the car does not wait for a repin");
+});

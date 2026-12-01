@@ -1,6 +1,7 @@
 // The merge train's car repins (`merge_car_repins`, src/merge/train/repin.ts): one row per try of a car tip's repin, keyed by the
 // tip before it, with the build task that rebuilds the lockfile and the repin commit once written.
 import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 
 export type RepinState = "pending" | "done" | "failed";
@@ -64,4 +65,17 @@ export async function updateCarRepin(db: Db, id: number, at: string, set: { stat
     state: set.state, updated_at: at,
     ...(set.commit !== undefined ? { commit_sha: set.commit } : {}), ...(set.reason !== undefined ? { reason: set.reason } : {}), ...(set.taskId !== undefined ? { task_id: set.taskId } : {}),
   }).where("id", "=", id)));
+}
+
+/** The car members that moved the pins of each repin task (by task id): the PRs whose code its lockfile rebuild runs. 1 statement. */
+export async function loadRepinMoversByTask(db: Db, taskIds: number[]): Promise<Map<number, number[]>> {
+  const out = new Map<number, number[]>();
+  if (taskIds.length === 0) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_car_repins").select(["task_id", "plan"]).where(kx.inList(db, "task_id", taskIds, "bigint")).orderBy("id", "desc"), { label: "merge.repinMovers" });
+  for (const r of rows) {
+    const id = Number(r.task_id);
+    if (!out.has(id)) out.set(id, (JSON.parse(r.plan as string) as RepinPlan).movers);
+  }
+  return out;
 }

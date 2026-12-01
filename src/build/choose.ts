@@ -39,11 +39,12 @@ export const claimConfigKeys = (inputs: Pick<ClaimInputs, "candidates">): string
 /** The task builds code from a PR: its head, or an integration branch of PRs (a car's tip build or its repin's lockfile rebuild). */
 const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.step === "merge-repin" || t.number !== null;
 
-/** The refs of the items a task builds: its PR, or the members of its batch. */
+/** The refs of the items a task builds: its PR, the members of its batch, or the members that moved the pins of its car repin. */
 function refsOf(t: TaskRecord, inputs: ClaimInputs): string[] {
   if (t.number !== null) return [`${t.repo}#${t.number}`];
   const b = inputs.batches.get(t.id);
-  return b ? b.members.map((n) => `${b.repo}#${n}`) : [];
+  if (b) return b.members.map((n) => `${b.repo}#${n}`);
+  return (inputs.repinMovers.get(t.id) ?? []).map((n) => `${t.repo}#${n}`);
 }
 
 /**
