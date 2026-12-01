@@ -59,9 +59,18 @@ function fakeServer(w: World, answer: (tool: string, args: any) => WorkspaceTool
   }));
   return { server, ran };
 }
-const settle = async (server: AgentWorkspaceServer): Promise<void> => {
-  for (let i = 0; i < 100 && server.running; i++) await new Promise((r) => setTimeout(r, 5));
+/** Polls a condition every few ms; the deadline is generous because it only ends a hang, and a slow run never trips it. */
+const until = async (what: string, cond: () => boolean | Promise<boolean>): Promise<void> => {
+  const end = Date.now() + 30_000;
+  while (!(await cond())) {
+    if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
 };
+const settle = (server: AgentWorkspaceServer): Promise<void> => until("the server to go idle", () => !server.running);
+/** The agent's tool call waiting on a workspace has stored its row (a CLI row has no agent login), so a serve pass now sees it. */
+const queuedFor = (w: World, ws: number): Promise<void> => until(`a queued call for workspace ${ws}`, async () =>
+  (await w.db.get(w.db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", ws).where("state", "=", "queued").where("agent_login", "is not", null))) !== undefined);
 
 test("the workspace tools are offered to operators and maintainers only where a kubernetes environment takes workspaces", async () => {
   const none = await fresh(false);
@@ -151,7 +160,7 @@ test("the patch is applied before any other call, results and images come back, 
   assert.match((await call(maint, "workspace_result", { workspace: ws, call: callId, wait_sec: 0 })).text, /exited 0/);
   assert.equal((await json(maint, "workspace_status", { workspace: ws })).patch, "applied");
   const shot = call(maint, "workspace_screenshot", { workspace: ws, wait_sec: 5 });
-  await new Promise((r) => setTimeout(r, 20));
+  await queuedFor(w, ws);
   await server.serve();
   const r = await shot;
   assert.equal(r.content.find((c: { type: string }) => c.type === "image")?.data, png);
@@ -166,7 +175,7 @@ test("a patch that did not apply refuses the workspace's other calls, and a sess
   await settle(server);
   assert.match((await json(maint, "workspace_status", { workspace: ws })).patch, /^failed: exited 1/);
   const shell = call(maint, "workspace_shell", { workspace: ws, command: "cargo test", wait_sec: 5 });
-  await new Promise((r) => setTimeout(r, 20));
+  await queuedFor(w, ws);
   await server.serve();
   const r = await shell;
   assert.equal(r.isError, true);
@@ -177,7 +186,7 @@ test("a patch that did not apply refuses the workspace's other calls, and a sess
   const plain = (await json(maint, "workspace_open", { repo: "app" })).id;
   const offline = new AgentWorkspaceServer(w.db, null, () => {});
   const read = call(maint, "workspace_read", { workspace: plain, path: "Cargo.toml", wait_sec: 5 });
-  await new Promise((r) => setTimeout(r, 20));
+  await queuedFor(w, plain);
   await offline.serve();
   const out = await read;
   assert.equal(out.isError, true);
@@ -199,7 +208,7 @@ test("rows the server does not own are left alone, a closed workspace refuses it
   await server.serve();
   assert.deepEqual(ran, []);
   const queued = call(maint, "workspace_read", { workspace: ws, path: "Cargo.toml", wait_sec: 5 });
-  await new Promise((r) => setTimeout(r, 20));
+  await queuedFor(w, ws);
   assert.match((await call(maint, "workspace_close", { workspace: ws })).text, /closed/);
   const r = await queued;
   assert.equal(r.isError, true);
@@ -258,10 +267,10 @@ test("workspace_diff resumes a parked workspace and then reads its changes", asy
   } as unknown as KubeApi;
   const server = new AgentWorkspaceServer(w.db, api, () => {});
   const asked = call(maint, "workspace_diff", { workspace: ws, format: "json" });
-  await new Promise((r) => setTimeout(r, 20));
+  await queuedFor(w, ws);
   await server.serve();
   // The launcher's part: once the row asks for a pod again, bring it up.
-  for (let i = 0; i < 200 && (await getWorkspace(w.db, ws))!.state === "parked"; i++) await new Promise((r) => setTimeout(r, 5));
+  await until("the workspace to leave parked", async () => (await getWorkspace(w.db, ws))!.state !== "parked");
   await moveWorkspace(w.db, ws, ["requested"], "ready", { pod: "pod" });
   const r = await asked;
   assert.equal(r.isError, false, r.text);
@@ -315,7 +324,7 @@ test("a build runs its lines one after another, every line also after one fails,
   const queued = await call(maint, "workspace_build", { workspace: ws, steps: ["cargo build", "cargo test", "cargo run --bin shot"], files: ["shots/*.png", "out/*"], wait_sec: 0 });
   const build = Number(/call (\d+)/.exec(queued.text)![1]);
   await server.serve();
-  for (let i = 0; i < 100 && ran.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+  await until("the second build line to run", () => ran.length >= 2);
   // While line 2 runs, the state comes from the runner's progress, not a log.
   const live = (await call(maint, "workspace_result", { workspace: ws, call: build, wait_sec: 0 })).text;
   assert.match(live, /running line 2 of 3/);
@@ -345,7 +354,7 @@ test("taking the workspaces permission back closes the login's workspaces and re
   const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
   const mine = (await json(envOf(w, "operator"), "workspace_open", { repo: "app" })).id;
   const queued = call(maint, "workspace_build", { workspace: ws, steps: ["cargo build"], wait_sec: 5 });
-  await new Promise((r) => setTimeout(r, 20));
+  await queuedFor(w, ws);
   await setWorkspaces(w.db, OPERATOR, "Maint", false); // another spelling of the login still closes its workspaces
   const r = await queued;
   assert.equal(r.isError, true);
