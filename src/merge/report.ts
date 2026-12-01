@@ -1,7 +1,13 @@
 // A repo's merge queue report (merge-queue plan G9), per UTC day and for the whole window: merge latency and where it goes, the
 // default branch's red time and the red episodes AutoCraft's merges started, the cars and why they were superseded, and the share
-// of the repo's merges AutoCraft made. The maths is pure over the rows src/data/merge/report.ts loads.
-import type { MergeReportData } from "../data/merge/index.ts";
+// of the repo's merges AutoCraft made, the cars' CI minutes and runner queue time, and the PRs ejected from red cars. With them the
+// train's measures now (C, approval rate, ejection share), each culprit source's accuracy and the repo's known flakes. The maths is
+// pure over the rows src/data/merge/report.ts loads; loadMergeReport at the end reads them.
+import { loadFlakes, loadMergeReportData, type KnownFlake, type MergeReportData } from "../data/merge/index.ts";
+import type { Db } from "../db/index.ts";
+import { flakeConfig } from "./flakes.ts";
+import { loadMetrics } from "./train/metrics.ts";
+import type { EjectSource, TrainMetrics } from "./train/types.ts";
 
 /** Nearest-rank percentiles, in minutes rounded to 0.1; null with no samples. */
 export type Pct = { n: number; p50: number | null; p90: number | null };
@@ -24,9 +30,20 @@ export type ReportRow = {
   main: { redHours: number; episodes: number; autocraftEpisodes: number };
   /** Cars started; superseded of them (share and by reason); cars landed, with their PRs per car. */
   cars: { started: number; superseded: number; supersededShare: number | null; byReason: Record<string, number>; landed: number; prsPerLandedCar: number | null };
+  /** The cars' runs that ended: their CI minutes (start to end) and the runner queue time (created to started) of those that started. */
+  ci: { runs: number; minutes: number; queue: Pct };
+  /** PRs ejected from a red car, and how the ejections turned out: `held` the failure left with the PR, `wrong` it stayed. */
+  ejections: { n: number; held: number; wrong: number };
 };
 
-export type MergeReport = { repo: string; since: string; until: string; days: ReportRow[]; total: ReportRow };
+/** One culprit source over the window: its ejections and the share of the settled ones that held. */
+export type CulpritAccuracy = { source: EjectSource; ejected: number; held: number; wrong: number; accuracy: number | null };
+
+/**
+ * `train`: what the repo's recent cars and approvals measure now (null when not read); `culprits`: per source over the window;
+ * `flakes`: the repo's known flakes that still count, most flaky first (src/merge/flakes.ts).
+ */
+export type MergeReport = { repo: string; since: string; until: string; days: ReportRow[]; total: ReportRow; train: TrainMetrics | null; culprits: CulpritAccuracy[]; flakes: KnownFlake[] };
 
 const DAY_MS = 24 * 3600_000;
 const ms = (iso: string): number => Date.parse(iso);
@@ -124,6 +141,10 @@ export function mergeReport(repo: string, data: MergeReportData, o: { since: str
     const redMs = episodes.reduce((sum, e) => sum + Math.max(0, Math.min(e.end, hi) - Math.max(e.start, lo)), 0);
     const started = episodes.filter((e) => e.start >= lo && e.start < hi);
     const direct = ours.filter((m) => !m.car).length;
+    const ended = data.runs.filter((x) => x.completedAt !== null && ms(x.completedAt) >= lo && ms(x.completedAt) < hi);
+    const runMinutes = ended.reduce((sum, x) => sum + Math.max(0, ms(x.completedAt!) - ms(x.startedAt ?? x.createdAt)), 0) / 60_000;
+    const queued = data.runs.filter((x) => x.startedAt !== null && ms(x.startedAt) >= lo && ms(x.startedAt) < hi).map((x) => Math.max(0, ms(x.startedAt!) - ms(x.createdAt)) / 60_000);
+    const ejected = data.ejections.filter((e) => ms(e.at) >= lo && ms(e.at) < hi);
     return {
       day,
       merges: { all: ms_.length, autocraft: ours.length, direct, car: ours.length - direct, autocraftShare: ratio(ours.length, ms_.length), directShare: ratio(direct, ours.length) },
@@ -136,31 +157,73 @@ export function mergeReport(repo: string, data: MergeReportData, o: { since: str
         started: cars.length, superseded: superseded.length, supersededShare: ratio(superseded.length, cars.length), byReason,
         landed: landed.length, prsPerLandedCar: landed.length ? round(landed.reduce((n, c) => n + c.members.length, 0) / landed.length, 2) : null,
       },
+      ci: { runs: ended.length, minutes: round(runMinutes), queue: pct(queued) },
+      ejections: { n: ejected.length, held: ejected.filter((e) => e.outcome === "held").length, wrong: ejected.filter((e) => e.outcome === "wrong").length },
     };
   };
   const days: ReportRow[] = [];
   for (let d = ms(dayOf(since)); d <= until; d += DAY_MS) days.push(row(dayOf(d), Math.max(d, since), Math.min(d + DAY_MS, until + 1)));
-  return { repo, since: o.since, until: o.until, days, total: row("total", since, until + 1) };
+  const windowEjections = data.ejections.filter((e) => inWindow(ms(e.at)));
+  const culprits = (["trace", "model", "split"] as const).map((source): CulpritAccuracy => {
+    const of = windowEjections.filter((e) => e.source === source);
+    const held = of.filter((e) => e.outcome === "held").length, wrong = of.filter((e) => e.outcome === "wrong").length;
+    return { source, ejected: of.length, held, wrong, accuracy: ratio(held, held + wrong) };
+  });
+  return { repo, since: o.since, until: o.until, days, total: row("total", since, until + 1), train: data.metrics ?? null, culprits, flakes: data.flakes ?? [] };
 }
 
 /** The report as text: one line per day and the total, then the window's superseded reasons. */
 export function reportText(r: MergeReport): string {
   const p = (x: Pct) => (x.n ? `${x.p50}/${x.p90}` : "-");
   const n = (x: number | null, pctOf = false) => (x === null ? "-" : pctOf ? `${Math.round(x * 100)}%` : String(x));
-  const head = ["day", "merges", "ours", "share", "direct", "total", "final", "ci", "q-direct", "q-car", "red-h", "red-eps", "cars", "superseded", "landed", "prs/car"];
+  const head = ["day", "merges", "ours", "share", "direct", "total", "final", "ci", "q-direct", "q-car", "red-h", "red-eps", "cars", "superseded", "landed", "prs/car", "ci-min", "runner-q", "ejected"];
   const line = (x: ReportRow) => [
     x.day, x.merges.all, x.merges.autocraft, n(x.merges.autocraftShare, true), n(x.merges.directShare, true),
     p(x.latency.total), p(x.latency.finalCheck), p(x.latency.ci), p(x.latency.queueDirect), p(x.latency.queueCar),
     x.main.redHours, `${x.main.episodes}(${x.main.autocraftEpisodes})`, x.cars.started, `${x.cars.superseded} ${n(x.cars.supersededShare, true)}`, x.cars.landed, n(x.cars.prsPerLandedCar),
+    x.ci.minutes, p(x.ci.queue), `${x.ejections.n}(${x.ejections.held}/${x.ejections.wrong})`,
   ].map(String);
   const rows = [head, ...r.days.map(line), line(r.total)];
   const widths = head.map((_, i) => Math.max(...rows.map((x) => x[i]!.length)));
   const out = [
     `merge queue report ${r.repo}, ${r.since} to ${r.until} (UTC days)`,
-    "latency in minutes as p50/p90 from the merge approval; red-eps: episodes (started by AutoCraft merges)",
+    ...(r.train ? [trainText(r.train)] : []),
+    "latency in minutes as p50/p90 from the merge approval; red-eps: episodes (started by AutoCraft merges); ci-min: CI minutes of car runs; runner-q: runner queue minutes p50/p90; ejected: PRs ejected (held/wrong)",
     ...rows.map((x) => x.map((c, i) => c.padEnd(widths[i]!)).join("  ").trimEnd()),
   ];
   const reasons = Object.entries(r.total.cars.byReason).sort((a, b) => b[1] - a[1]);
   if (reasons.length) out.push("", "superseded cars by reason:", ...reasons.map(([why, k]) => `  ${String(k).padStart(4)}  ${why}`));
+  const culprits = r.culprits.filter((c) => c.ejected);
+  if (culprits.length) out.push("", "culprit accuracy (ejections that held of those settled):", ...culprits.map((c) => `  ${c.source.padEnd(5)}  ${c.ejected} ejected, ${c.held} held, ${c.wrong} wrong, ${n(c.accuracy, true)}`));
+  out.push("", flakesText(r.flakes));
   return out.join("\n");
+}
+
+/** The train's measures now, in one line. */
+function trainText(m: TrainMetrics): string {
+  const min = (x: number) => Math.round(x / 6_000) / 10;
+  const from = m.ciFrom === "cars" ? "car runs" : m.ciFrom === "main" ? "the default branch's CI" : "the fallback";
+  return `train now: C ${min(m.ciMs)} min (from ${from}); ${Math.round(m.approvalsPerMin * 600) / 10} approvals per hour over ${min(m.windowMs)} min; `
+    + `ejection share ${m.ejectionShare === null ? "-" : `${Math.round(m.ejectionShare * 100)}%`}; runner queue ${m.queueMs === null ? "-" : `${min(m.queueMs)} min`}; ${Math.round(m.ciMinutes)} CI minutes in that window`;
+}
+
+/** Known flakes as text: per entry the commits it flaked at, when it last did, the check and the entry. */
+export function flakesText(flakes: readonly KnownFlake[]): string {
+  if (!flakes.length) return "no known flakes";
+  return ["known flakes (commits flaked at, last seen, check, test or location):",
+    ...flakes.map((f) => `  ${String(f.flakes).padStart(4)}  ${f.lastSeenAt.slice(0, 16).replace("T", " ")}  ${f.check ?? "-"}  ${f.entry}`)].join("\n");
+}
+
+/** How far before the window the report reads approvals, cars and the default branch's heads, for PRs merged early in it. */
+const LOOKBACK_DAYS = 7;
+
+/** The report of `repo` over the `days` days before `now`, read from the database with the train's measures and known flakes. */
+export async function loadMergeReport(db: Db, repo: string, days: number, now: Date): Promise<MergeReport> {
+  const since = new Date(now.getTime() - days * DAY_MS);
+  const [data, flakes, metrics] = await Promise.all([
+    loadMergeReportData(db, repo, new Date(since.getTime() - LOOKBACK_DAYS * DAY_MS).toISOString(), since.toISOString()),
+    flakeConfig(db, now.getTime()).then((c) => loadFlakes(db, repo, c.since)),
+    loadMetrics(db, repo, now),
+  ]);
+  return mergeReport(repo, { ...data, flakes, metrics }, { since: since.toISOString(), until: now.toISOString() });
 }

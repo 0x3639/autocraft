@@ -2,7 +2,7 @@
 import { Link } from "react-router-dom";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useQuery } from "../../../api/client";
-import type { AgentTask, ItemKey } from "../../../api/v2";
+import type { AgentTask, ItemKey, QueueResponse } from "../../../api/v2";
 import type { ViewProps } from "../../../registry/types";
 import { EmptyState } from "../../../ui/atoms/EmptyState";
 import { Pending } from "../../../ui/atoms/Pending";
@@ -98,7 +98,7 @@ export function QueueV2View(_: ViewProps) {
               <li key={ref(e.item)} className="flex flex-col gap-1 px-3 py-2.5">
                 <div className="flex flex-wrap items-baseline gap-x-3 text-sm">
                   <span className="num text-ink/60">#{e.place}</span><ItemLink k={e.item} title={e.title} />
-                  <span className="text-ink/60">{e.mode === "batch" ? t("batch {n}", { n: e.batch ?? 0 }) : e.mode === "direct" ? t("direct") : ""}{e.fresh ? ` · ${t("CI fresh")}` : ""}{e.redMain ? ` · ${t("red main")}` : ""}</span>
+                  <span className="text-ink/60">{carText(r.cars, e.item.number, e.redMain)}</span>
                 </div>
                 <StateLine s={e} />
                 {e.refused && <p className="text-sm text-warn">{e.refused}</p>}
@@ -109,6 +109,12 @@ export function QueueV2View(_: ViewProps) {
       ))}
     </Page>
   );
+}
+
+/** The entry's car in the merge train (car n of m), and whether it is the red-main PR. */
+function carText(cars: QueueResponse["repos"][number]["cars"], n: number, redMain: boolean): string {
+  const car = cars.find((c) => c.members.includes(n));
+  return [car ? t("car {index} of {of}", { index: car.index, of: car.of }) : "", redMain ? t("red main") : ""].filter(Boolean).join(" · ");
 }
 
 function TaskRows({ tasks }: { tasks: AgentTask[] }) {
