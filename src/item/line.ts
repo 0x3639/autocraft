@@ -124,7 +124,7 @@ export function stateSaid(row: ItemRow, o: { question: Question | null; task: Ta
       case "merged": {
         if (!o.task) return said(t("Merged."), t("Merged"));
         const doing = taskPhrase(o.task, o.runner, o.held ?? null);
-        return said(t("Merged; {what}", { what: doing.line }), t("Merged; {what}", { what: doing.head }));
+        return said(t("Merged; {what}", { what: doing.line }), t("Merged"));
       }
       case "closed":
         return said(t("Closed."), t("Closed"));
