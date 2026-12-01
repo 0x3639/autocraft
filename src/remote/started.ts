@@ -219,7 +219,7 @@ export function poolHasRoom(v: RemoteView, c: PoolCall, o: { exceptToken?: numbe
 export function interactivePoolHasRoom(v: RemoteView, c: PoolCall, exceptLogin: string, picker: string | null = null): boolean {
   const canWrite = canWriteOf(v.snapshot), self = exceptLogin.toLowerCase();
   const room = (login: string, role: string): number =>
-    slotsOf(settingsOf(v.snapshot, login).interactiveSlots, role) - (v.snapshot.leasedByLogin.get(login.toLowerCase())?.interactive ?? 0);
+    slotsOf(settingsOf(v.snapshot, login), role) - (v.snapshot.leasedByLogin.get(login.toLowerCase())?.interactive ?? 0);
   return takersIn(v).some((r) => r.login.toLowerCase() !== self && (!picker || r.login.toLowerCase() === picker) && r.row.interactiveLane === true
     && claimsShared(v, r, c, canWrite) && room(r.login, r.role) > 0);
 }

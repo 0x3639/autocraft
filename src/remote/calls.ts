@@ -528,7 +528,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     const x = (now === nowMs && pending) || await claimReads(db, caller, now);
     pending = null;
     const f = x.facts, set = f.settings;
-    const slots = lane ? slotsOf(set.interactiveSlots, caller.role) : 0;
+    const slots = lane ? slotsOf(set, caller.role) : 0;
     last = { at: now, reserve: set.reserve, slots };
     // A held claim outlives the route's credential check: a credential removed, expired or demoted meanwhile ends the hold untaken.
     if (f.role !== caller.role) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "this Task Runner credential was removed or its user's role changed", reserve: set.reserve };
