@@ -1,4 +1,4 @@
-// reads: mirror.items, security.security_findings
+// reads: mirror.items, mirror.comments, security.security_findings
 // Top-bar search and the hover card of an item.
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
@@ -70,7 +70,7 @@ export type ItemSearchRow = {
 const STATES = { open: ["OPEN"], closed: ["CLOSED"], merged: ["MERGED"], all: null } as const;
 
 /**
- * One page of the tracked items the scope may see, newest update first: `text` through the full-text index, `author` as the exact login
+ * One page of the tracked items the scope may see, newest update first: `text` through the full-text indexes of items and their comments, `author` as the exact login
  * (case aside, never a pattern), `since` an update on or after that time. A reader without staff rights finds no quiet PR, by any
  * filter or in the total. `total` counts every match. One wave.
  */
@@ -87,7 +87,8 @@ export async function loadItemSearch(db: Db, scope: Pick<Scope, "hidden" | "staf
     ...(states ? [kx.inList(db, "i.state", [...states])] : []),
     ...(f.author ? [kx.nocaseEq(db, "i.author", eb.val(f.author))] : []),
     ...(f.since ? [eb("i.updated_at", ">=", f.since)] : []),
-    ...(fts ? [textHit(eb, db, fts)] : []),
+    // The words in the title or body, or in one of the item's comments.
+    ...(fts ? [eb.or([textHit(eb, db, fts), eb.exists(eb.selectFrom(kx.commentHits(db, fts, {}, "ch")).select("ch.id").whereRef("ch.repo", "=", "i.repo").whereRef("ch.number", "=", "i.number"))])] : []),
   ]);
   const [rows, count] = await db.together(() => Promise.all([
     q.all(q.k.selectFrom("main.items as i").select(["i.repo", "i.number", "i.kind", "i.state", "i.title", "i.author", "i.created_at", "i.updated_at", "i.comments_count"])

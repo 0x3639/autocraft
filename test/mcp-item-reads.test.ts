@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { trackRepo } from "../src/repos.ts";
 import { connectDb } from "./helpers/raw-db.ts";
-import { itemRow } from "./data/mirror-fixture.ts";
+import { comment, itemRow } from "./data/mirror-fixture.ts";
 import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -23,6 +23,7 @@ await db.write(async () => {
   // photocraft#5 lands a security finding by the quiet route.
   await db.run(db.k.insertInto("main.security_findings").values({ repo: "photocraft", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "f", created_at: "x", updated_at: "x", fix_pr: 5 }));
   await db.run(db.k.insertInto("main.item_reads").values({ repo: "photocraft", number: 1, synced_at: "2026-11-03T00:00:00Z" }));
+  await db.run(db.k.insertInto("main.comments").values(comment("photocraft", 3, "c1", { body: "It also happens on a tripod." })));
 });
 
 const as = (login: string, role: "maintainer" | "viewer"): McpEnv => ({
@@ -46,6 +47,12 @@ test("search_items finds tracked items only, the author as a login and never a p
   assert.ok(first.next);
   const second = data((await call("search_items", { limit: 2, cursor: first.next })).text);
   assert.equal(second.items.some((x: { item: string }) => first.items.some((y: { item: string }) => y.item === x.item)), false);
+});
+
+test("search_items finds an item by words only one of its comments holds, in the rows and the total", async () => {
+  const r = data((await call("search_items", { query: "tripod" })).text);
+  assert.deepEqual(r.items.map((x: { item: string }) => x.item), ["photocraft#3"]);
+  assert.equal(r.total, 1);
 });
 
 test("search_items finds a quiet PR for a maintainer, and for a viewer by no filter and in no total", async () => {
@@ -88,4 +95,24 @@ test("read_item with refresh waits for the read it asked for and then reports th
   // That read is newer than 30 minutes, so nothing more is asked of GitHub.
   assert.equal(data((await call("read_item", { item: "photocraft#1", max_age_minutes: 30, wait_seconds: 0 })).text).fresh, true);
   assert.deepEqual(await requests(), []);
+});
+
+test("read_item with refresh asks again when the read under way at the call ends with an older copy", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  await db.run(db.k.updateTable("main.item_reads").set({ synced_at: "2026-11-03T00:00:00Z" }).where("repo", "=", "photocraft").where("number", "=", 1));
+  // A read queued before the call is under way; it started before the call, so its copy is too old.
+  await db.run(db.k.insertInto("main.sync_requests").values({ repo: "photocraft", number: 1, event: "issues", requested_at: new Date().toISOString().replace(/\.\d+Z$/, "Z") }));
+  const started = new Date(Date.now() - 5_000).toISOString().replace(/\.\d+Z$/, "Z");
+  const drain = (async () => {
+    await new Promise((r) => setTimeout(r, 300));
+    await db.write(async () => {
+      await db.run(db.k.updateTable("main.item_reads").set({ synced_at: started }).where("repo", "=", "photocraft").where("number", "=", 1));
+      await db.run(db.k.deleteFrom("main.sync_requests"));
+    });
+  })();
+  const r = data((await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 2 })).text);
+  await drain;
+  assert.equal(r.fresh, false);
+  assert.equal(r.refreshQueued, true);
+  assert.deepEqual(await requests(), ["photocraft#1"]);
 });

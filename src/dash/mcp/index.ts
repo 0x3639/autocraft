@@ -247,7 +247,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        query: { type: "string", maxLength: 200, description: "Words to find in the title, body and comments." },
+        query: { type: "string", maxLength: 200, description: "Words to find in the title, body or one of the comments." },
         repo: { type: "string", description: "Only this repository, e.g. photocraft." },
         kind: { type: "string", enum: ["issue", "pr"] },
         state: { type: "string", enum: ["open", "closed", "merged", "all"], description: "Default: open." },
@@ -1389,22 +1389,21 @@ const jsonList = (s: string | null | undefined): unknown[] => {
 };
 
 /**
- * Queues a read of the item from GitHub that starts after `after` unless one did (the runner's webhook drain reads it), and waits up
- * to `waitMs` for it. The item's last read and whether it is that new; `queued` when the copy was older, so a read is asked for.
+ * Queues a read of the item from GitHub that starts after `after` unless one is queued (the runner's webhook drain reads it), and waits
+ * up to `waitMs` for it. A read that was already under way when the call came started too early: once it ends, another is queued. The
+ * item's last read, whether it is that new, and `queued`: a read is still asked for.
  */
 async function readAfter(db: Db, r: { repo: string; number: number }, after: Date, waitMs: number): Promise<{ readAt: string | null; fresh: boolean; queued: boolean }> {
   const ref = refText(r);
-  const { stale } = await requestReadsAfter(db, [{ ref, after: after.toISOString() }], new Date().toISOString());
-  const lastRead = async (): Promise<string | null> => (await db.fresh(() => loadItemReads(db, [r]))).get(ref) ?? null;
-  const isFresh = (at: string | null): boolean => at !== null && Date.parse(at) > after.getTime();
-  let readAt = await lastRead();
-  if (!stale.length) return { readAt, fresh: true, queued: false };
+  const ask = async (): Promise<boolean> => (await db.fresh(() => requestReadsAfter(db, [{ ref, after: after.toISOString() }], new Date().toISOString()))).stale.length > 0;
   const until = Date.now() + waitMs;
-  while (!isFresh(readAt) && Date.now() < until) {
+  let stale = await ask();
+  while (stale && Date.now() < until) {
     await sleep(Math.min(500, until - Date.now()));
-    readAt = await lastRead();
+    stale = await ask();
   }
-  return { readAt, fresh: isFresh(readAt), queued: true };
+  const readAt = (await db.fresh(() => loadItemReads(db, [r]))).get(ref) ?? null;
+  return { readAt, fresh: !stale, queued: stale };
 }
 
 /**
