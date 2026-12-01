@@ -478,6 +478,8 @@ export type KindContext = {
   text: string | null; files: { path: string; text: string }[]; diff?: string | null;
   /** A review's: the tracked repos the item's repo depends on, listed when the repo has guidance (placement findings name one). */
   upstreams?: string[];
+  /** An implementation's: the maintainer who approved the plan it follows (src/task/kinds/plan.ts planApprover); null: AutoCraft's own plan. */
+  planApprovedBy?: string | null;
 };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */

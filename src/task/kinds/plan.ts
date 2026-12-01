@@ -1,13 +1,16 @@
 // Task kind `plan`: the implementation plan of an issue, written in a read-only workspace at the default branch head. The plan
 // is kept with the task (TaskResult.plan); its revision is its place among the item's plans. A maintainer's changes to the plan
 // run a new plan task with their words as the instruction and the current plan in its context. The implementation follows the
-// item's current plan (TaskTrigger.plan), which reaches its session through `planContext`.
+// item's current plan (TaskTrigger.plan), which reaches its session through `planContext`: as the maintainers' instruction when
+// a maintainer approved it by answering its question, else as AutoCraft's own plan, which the issue text may have shaped.
 import type { Db } from "../../db/index.ts";
-import { itemId } from "../../item/contract.ts";
+import { AUTO_RULE, itemId, type Question } from "../../item/contract.ts";
 import type { Command } from "../../commands/contract.ts";
+import { expandAnswer } from "../../commands/apply.ts";
+import { questionsOf } from "../../data/item/index.ts";
 import type { KindContext, KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
 import { loadTask, tasksOf } from "../../data/task/index.ts";
-import { planLines, planOf, planRevisions, type PlanRevision } from "../plan.ts";
+import { currentPlan, planLines, planOf, planRevisions, type PlanRevision } from "../plan.ts";
 import { turnText } from "./prompt-text.ts";
 import { unreadQuestionEnd } from "./report.ts";
 
@@ -35,11 +38,29 @@ ${section("Comments, oldest first:", comments)}${section("The maintainers' instr
   return turnText("task.plan", task.item, text.trimEnd());
 }
 
-/** A chosen option's commands: a new plan that follows the option's words. */
-const optionCommands = (label: string): Command[] => [{ word: "plan", instructions: label }];
+/** A chosen option's commands: a new plan that follows the option's words, after the changes the task was asked to make. */
+const optionCommands = (task: Task, label: string): Command[] => [{ word: "plan", instructions: task.instruction?.trim() ? `${task.instruction.trim()}\n\n${label}` : label }];
 
-/** The run's end from a plan session's report. A plan task never pushes. */
-export function planEnd(_task: Task, report: SessionReport): RunEnd {
+/** What a plan that found nothing to implement offers: close as completed (recommended), the backlog, or a plan anyway. */
+function nothingToImplement(task: Task, summary: string): NonNullable<TaskResult["question"]> {
+  const close: Command[] = [{ word: "close", reason: { as: "completed" } }];
+  return {
+    kind: "decision",
+    text: `Nothing to implement: ${summary || "the default branch already does what the issue asks."} Close the issue as completed?`,
+    recommendation: close,
+    options: [
+      { label: "Close as completed", commands: close },
+      { label: "Backlog", commands: [{ word: "backlog" }] },
+      { label: "Plan it anyway", commands: optionCommands(task, "Plan what the issue asks for that the default branch does not do yet, even though an earlier plan found nothing to implement.") },
+    ],
+  };
+}
+
+/**
+ * The run's end from a plan session's report. A plan task never pushes. A plan that found nothing to implement ends with that
+ * question, not as a try without progress: running it again would find the same.
+ */
+export function planEnd(task: Task, report: SessionReport): RunEnd {
   const raw = report as SessionReport & { plan?: unknown };
   const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, 2000) : "";
   const base: TaskResult = { summary, ...(report.followUps?.length ? { followUps: report.followUps } : {}) };
@@ -51,7 +72,7 @@ export function planEnd(_task: Task, report: SessionReport): RunEnd {
     const labels = (Array.isArray(o?.options) ? o.options as unknown[] : [])
       .map((x) => (typeof x === "string" ? x : x && typeof x === "object" && typeof (x as { label?: unknown }).label === "string" ? (x as { label: string }).label : "").trim())
       .filter((l) => l.length > 0);
-    const options = labels.map((label) => ({ label, commands: optionCommands(label) }));
+    const options = labels.map((label) => ({ label, commands: optionCommands(task, label) }));
     return { end: "outcome", outcome: "needs-decision", result: { ...base, question: { kind: "decision", text, recommendation: options[0]?.commands ?? [], options } } };
   }
   switch (report.outcome) {
@@ -62,25 +83,38 @@ export function planEnd(_task: Task, report: SessionReport): RunEnd {
     }
     case "failed": return { end: "outcome", outcome: "failed", why: summary || "no plan could be made", result: base };
     case "pushed": return { end: "outcome", outcome: "failed", why: "a plan task reported a push", result: base };
-    default: return { end: "outcome", outcome: "nothing-to-do", result: base };
+    default: return { end: "outcome", outcome: "needs-decision", result: { ...base, question: nothingToImplement(task, summary) } };
   }
 }
 
-/** A plan task's context: the item's newest plan before it, which a maintainer's changes revise. */
+/**
+ * A plan task's context: the item's current plan when the task was asked for, which a maintainer's changes revise. A plan an
+ * issue review after it outdated is not given: the new plan starts from the issue as it is reviewed now.
+ */
 async function planTaskContext(db: Db, task: Task): Promise<KindContext> {
-  const before = planRevisions(await tasksOf(db, task.item, { limit: 500 })).filter((r) => r.taskId < task.id).at(-1);
+  const before = currentPlan((await tasksOf(db, task.item, { limit: 500 })).filter((t) => t.id < task.id));
   return { text: before ? revisionText(before) : null, files: [] };
 }
 
-/** An implementation's context: the plan it follows (TaskTrigger.plan), as the maintainers' plan. */
+/**
+ * Who approved plan task `id`: the person whose answer to that plan's question implements it. Null when nobody did: the plan
+ * is then AutoCraft's own, written by a model from the issue.
+ */
+export function planApprover(questions: readonly Question[], id: number): string | null {
+  const q = questions.find((x) => x.state === "answered" && x.cause.kind === "recommendation" && x.cause.plan === id && x.answer
+    && x.answer.by.login !== AUTO_RULE && expandAnswer(x.answer.commands, x).some((c) => c.word === "implement"));
+  return q?.answer?.by.login ?? null;
+}
+
+/** An implementation's context: the plan it follows (TaskTrigger.plan), and the maintainer who approved it, if one did. */
 export async function planContext(db: Db, task: Task): Promise<KindContext> {
   const id = task.trigger.plan;
   if (id === undefined) return { text: null, files: [] };
-  const t = await loadTask(db, id);
+  const [t, tasks, questions] = await Promise.all([loadTask(db, id), tasksOf(db, task.item, { limit: 500 }), questionsOf(db, task.item)]);
   const plan = t?.result?.plan;
   if (!t || !plan) return { text: null, files: [] };
-  const rev = planRevisions(await tasksOf(db, task.item, { limit: 500 })).find((r) => r.taskId === id);
-  return { text: rev ? revisionText(rev) : planLines(plan).join("\n"), files: [] };
+  const rev = planRevisions(tasks).find((r) => r.taskId === id);
+  return { text: rev ? revisionText(rev) : planLines(plan).join("\n"), files: [], planApprovedBy: planApprover(questions, id) };
 }
 
 export const planKind: KindModule = {

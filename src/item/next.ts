@@ -861,15 +861,22 @@ function issueRecommendationAsk(f: IssueFacts): Ask {
   };
 }
 
-/** The plan of `review and plan` comes back: a yes implements it as planned; words that are no command change the plan. */
+/**
+ * The plan of `review and plan` comes back: a yes implements it as planned, and merges it when the merge is approved already
+ * (`review and plan and merge`); words that are no command change the plan.
+ */
 function planAsk(f: IssueFacts, plan: NonNullable<IssueFacts["plan"]>): Ask {
   const implement: Command = { word: "implement", thenMerge: false };
   const merge: Command = { word: "implement", thenMerge: true };
+  const approved = f.row.approved !== null;
+  const both = [{ label: "Implement", commands: [implement] }, { label: "Implement and merge", commands: [merge] }];
   return {
     kind: "recommendation",
-    text: `Plan revision ${plan.rev} is ready (size ${plan.size}). Implement it as planned? Or reply with changes to the plan.`,
-    recommendation: [implement],
-    options: [{ label: "Implement", commands: [implement] }, { label: "Implement and merge", commands: [merge] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+    text: approved
+      ? `Plan revision ${plan.rev} is ready (size ${plan.size}). Implement it as planned and merge it? Or reply with changes to the plan.`
+      : `Plan revision ${plan.rev} is ready (size ${plan.size}). Implement it as planned? Or reply with changes to the plan.`,
+    recommendation: [approved ? merge : implement],
+    options: [...(approved ? both.reverse() : both), { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
     cause: { kind: "recommendation", head: null, taskId: f.review?.taskId ?? null, plan: plan.taskId },
   };
 }
@@ -931,11 +938,15 @@ export const KIND_WORDS: Record<TaskKind, string> = {
 
 /**
  * The failed-twice question (design 3.5), asked by next() before a third try and by the reducer when a task's second try
- * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again. `own`: every try
+ * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again, and a plan task's its
+ * changes to the plan. `own`: every try
  * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
 export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false): Ask {
-  const again: Command[] = task.kind === "do" && task.instruction ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }] : [];
+  const again: Command[] = !task.instruction ? []
+    : task.kind === "do" ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }]
+    : task.kind === "plan" ? [{ word: "plan", instructions: task.instruction }]
+    : [];
   const what = `${KIND_WORDS[task.kind]}${task.kind === "review" && task.scope ? ` (${task.scope})` : ""}`;
   const checks = task.trigger.failingChecks;
   // A ci-fix for a batch the PR failed alone in: a yes sets that batch aside and the queue tests the PR again (reduce.ts).

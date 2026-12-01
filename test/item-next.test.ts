@@ -8,6 +8,8 @@ import { pausesOf, podsOf, pushesBetween, reviewFacts } from "../src/item/facts.
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
+import { parse } from "../src/commands/parse.ts";
+import { commandsOf } from "../src/commands/request.ts";
 import { endsWithoutProgress } from "../src/data/task/index.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
@@ -661,6 +663,19 @@ describe("review and plan on an issue", () => {
     // Any other recommendation comes back as it is, with no plan.
     const other = decide(issue({ row: ended([{ word: "backlog" }]), reviewDone: true }));
     assert.ok(other.type === "ask" && other.ask.cause.kind === "recommendation" && other.ask.cause.plan === undefined);
+  });
+
+  test("with merge beside it still runs the review first, and the plan's yes implements and merges", () => {
+    const live = { pushing: null, readOnly: [] };
+    const parsed = parse("review and plan and merge");
+    assert.ok(parsed.kind === "commands");
+    const started = applyCommands(issue().row, commandsOf(parsed, { repo: REPO, parts: null }), MIRA, { question: null, head: null, live }).row;
+    assert.deepEqual([started.goal, started.afterReview, started.approved?.login], ["review", "plan", MIRA.login]);
+    const review = decide(issue({ row: started }));
+    assert.ok(review.type === "start-task" && review.task.kind === "review" && review.task.scope === "issue");
+    const back = decide(issue({ row: started, reviewDone: true, review: { taskId: 40, recommendation: null }, plan: { taskId: 50, rev: 1, head: "fff0000", size: "M" } }));
+    assert.ok(back.type === "ask" && back.ask.recommendation.length === 1);
+    assert.deepEqual(back.ask.recommendation[0], { word: "implement", thenMerge: true });
   });
 });
 

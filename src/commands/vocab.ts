@@ -54,7 +54,7 @@ export const COMMANDS: readonly CommandDef[] = [
   {
     word: "plan", usage: "review and plan", aliases: [], entry: "review",
     short: tk("Review an issue, plan its implementation and come back with the plan."),
-    does: tk("Issues only. Reviews the issue against the code, and when the review recommends implementing it, writes the implementation plan: the approach, the files to change, the tests, the risks and the size. Reply yes or implement to build it as planned, implement and merge to also approve the merge, or reply with changes to the plan in your own words: the plan is written again and comes back. implement follows the issue's plan, or writes one first and goes on without stopping."),
+    does: tk("Issues only. Reviews the issue against the code, and when the review recommends implementing it, writes the implementation plan: the approach, the files to change, the tests, the risks and the size. Reply yes or implement to build it as planned, implement and merge to also approve the merge, or reply with changes to the plan in your own words: the plan is written again and comes back. review and plan and merge also approves the merge: the plan still comes back, and a yes implements and merges it. implement follows the issue's plan, or writes one first and goes on without stopping."),
     back: tk("With the plan. If the review recommends something other than implementing, with that recommendation."),
     example: "review and plan",
   },

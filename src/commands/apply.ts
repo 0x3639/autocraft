@@ -303,35 +303,46 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
       case "plan": {
         if (c.reviewFirst || r.goal === null) {
           // `review and plan`: the issue review runs first, and the issue is planned when it recommends implementing; the plan comes
-          // back to the person. A review that has ended already is acted on now, as for `review and implement`.
+          // back to the person. A review that has ended already is acted on now, as for `review and implement`. With the merge
+          // approved too, a yes to the plan implements and merges it.
           const ended = reviewEnded;
           const recommended = ended ? recommendedImplement(o.reviewed?.recommendation) : null;
           start("review");
-          r.approved = null;
+          r.approved = c.thenMerge ? keepApproval() : null;
           r.fullReview = false;
           if (!ended || recommended) r.afterReview = "plan";
           r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
           lines.push(!ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
             : recommended ? t("The issue review recommends implementing it: AutoCraft plans it and comes back with the plan.")
             : t("The issue review is done and recommends something other than implementing it: it comes back to you with its recommendation."));
+          if (c.thenMerge) lines.push(t("Approved for merge by {login}: a yes to the plan implements it, and the pull request merges when its review finds no blocker.", { login: r.approved!.login }));
           break;
         }
-        // A change to the plan: a new revision with the person's words. It waits behind a running implementation or plan, and takes
-        // the place of an implementation AutoCraft queued, which then follows the new plan.
+        // A change to the plan: a new revision with the person's words. A running implementation follows the plan it started with,
+        // so a change now would come after its pull request: it is refused, and the person sends it on the pull request. The change
+        // takes the place of an implementation AutoCraft queued, which then follows the new plan, and waits behind a running plan.
+        const implementing = o.live.pushing?.task.kind === "implement" ? o.live.pushing : null;
+        if (implementing?.claimed) {
+          lines.push(t("Task {id} is implementing the current plan, so the plan is not changed. Send your change on its pull request once it is open.", { id: implementing.task.id }));
+          break;
+        }
         const spec: TaskSpec = {
           item: row.item, kind: "plan", scope: null, pushes: false, instruction: c.instructions ?? null,
           trigger: { replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) } }, requestedBy: by, headAtStart: o.head,
         };
-        const implementing = o.live.pushing?.task.kind === "implement" ? o.live.pushing : null;
+        if (implementing && implementing.task.requestedBy === null) replaced.push(implementing.task.id);
         const planning = o.live.readOnly.find((x) => x.task.kind === "plan");
-        if (implementing?.claimed || planning) {
+        // An implement or merge in the same message moves the goal on after this, so the plan does not come back.
+        const back = r.goal === "review" && !list.some((x) => x.word === "implement" || x.word === "merge");
+        if (planning) {
           r.requests.push(spec);
-          lines.push(t("Queued after task {id}: the plan is written again with your changes.", { id: (planning ?? implementing)!.task.id }));
+          lines.push(back
+            ? t("Queued after task {id}: the plan is written again with your changes and comes back to you.", { id: planning.task.id })
+            : t("Queued after task {id}: the plan is written again with your changes; the implementation follows it.", { id: planning.task.id }));
           break;
         }
-        if (implementing && implementing.task.requestedBy === null) replaced.push(implementing.task.id);
         tasks.push(spec);
-        lines.push(r.goal === "review"
+        lines.push(back
           ? t("The plan is written again with your changes and comes back to you.")
           : t("The plan is written again with your changes; the implementation follows it."));
         break;

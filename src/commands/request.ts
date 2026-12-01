@@ -183,7 +183,8 @@ function trackedRepo(tracked: ReadonlySet<string>, written: string): string | nu
  * The parser's reading as commands. A fix's words that name one open part of the item fix that part; other words are
  * instructions, run as a `do` task, beside `implement` the implementation's instructions, and on a planned issue (`planned`) the
  * changes to its plan, a new revision of it. `review` beside `merge` is
- * `review and merge`; `implement` beside it is `implement and merge`, and after `review` it is `review and implement`.
+ * `review and merge`; `implement` beside it is `implement and merge`, and after `review` it is `review and implement`. `plan` is
+ * `review and plan`, and beside `merge` it carries the merge approval to the plan's question.
  */
 export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo: string; parts: readonly Part[] | null; planned?: boolean }): Command[] {
   if (p.kind === "yes") return [{ word: "yes" }, ...(p.weight === undefined ? [] : [{ word: "weight", weight: p.weight } as const])];
@@ -191,7 +192,8 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
   const implementing = words.has("implement");
   const order = p.parts.map((x) => x.word);
   const reviewFirst = words.has("review") && order.indexOf("review") < order.indexOf("implement");
-  // `review and plan`: the plan takes the review; with implement beside it, implement already plans first.
+  // `review and plan`: the plan takes the review, and a merge beside it the plan's approval, so the review still runs; with
+  // implement beside it, implement already plans first.
   const planning = words.has("plan") && !implementing;
   const out: Command[] = p.yes ? [{ word: "yes" }] : [];
   let fix: Extract<Command, { word: "fix" }> | null = null;
@@ -203,9 +205,9 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
   for (const x of p.parts as CommandPart[]) {
     switch (x.word) {
       case "review": if (!words.has("merge") && !implementing && !planning) out.push({ word: "review" }); break;
-      case "plan": if (planning) out.push({ word: "plan", reviewFirst: true }); break;
-      case "no-merge": if (!words.has("review") && !implementing) out.push({ word: "review" }); break;
-      case "merge": if (!implementing) out.push({ word: "merge", fullReview: words.has("review") }); break;
+      case "plan": if (planning) out.push({ word: "plan", reviewFirst: true, ...(words.has("merge") ? { thenMerge: true as const } : {}) }); break;
+      case "no-merge": if (!words.has("review") && !implementing && !planning) out.push({ word: "review" }); break;
+      case "merge": if (!implementing && !planning) out.push({ word: "merge", fullReview: words.has("review") }); break;
       case "implement":
         if (x.args) instructions.push(x.args);
         out.push({ word: "implement", thenMerge: words.has("merge"), ...(reviewFirst ? { reviewFirst: true as const } : {}) });

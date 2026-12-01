@@ -35,7 +35,7 @@ export function commandText(c: Command): string {
     case "review": return "review";
     case "merge": return c.fullReview ? "review and merge" : "merge";
     case "implement": return `${c.reviewFirst ? "review and " : ""}${c.thenMerge ? "implement and merge" : "implement"}`;
-    case "plan": return c.reviewFirst ? "review and plan" : c.instructions ? `plan ${oneLine(c.instructions, 80)}` : "plan";
+    case "plan": return c.reviewFirst ? (c.thenMerge ? "review and plan and merge" : "review and plan") : c.instructions ? `plan ${oneLine(c.instructions, 80)}` : "plan";
     case "fix": return c.parts ? `fix ${c.parts.join(", ")}` : "fix-up";
     case "drop": return `drop ${c.part}`;
     case "do": return `${c.form === "push" ? "do" : "ask"} ${oneLine(c.instructions, 80)}`;
