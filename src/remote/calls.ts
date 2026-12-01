@@ -39,7 +39,7 @@ import { resumePrompt } from "../build/workspace-call.ts";
 import { WORKSPACE_SERVER } from "../build/workspace-tools.ts";
 import { NO_TAKER_SKIP, skipItem } from "../runner/leases.ts";
 import { tierTaker } from "./takers.ts";
-import { heldForOwner, startedOf, tierTokens, type StartedCalls } from "./started.ts";
+import { poolHasRoom, startedOf, tierTokens, type StartedCalls } from "./started.ts";
 import { orderedOf, releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
@@ -281,28 +281,29 @@ export const leaseTurnover = async (db: Db, login: string): Promise<string> => (
 /** Whether the queued call is for work the caller started or approved (started.ts): never a call bound to a user. */
 const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && s.owners(r.refs).has(login.toLowerCase());
 
-/** What the claim order reads of the caller: Manual only, skipped tasks, item filter; whose calls are whose; whose picks count. */
+/** What the claim order reads of the caller: Manual only, skipped tasks, item filter; whose calls are whose; whose picks count; the runners (`view`). */
 /** `pickRunners`: the login's runner tokens whose status is fresh and that are not cooling off (the runners a pick of the login counts for). */
-type OrderReads = { manual: boolean; skip: ReadonlySet<string>; items: ItemFilter; started: StartedCalls; pickers: ReadonlySet<string>; pickRunners: ReadonlySet<number> };
+type OrderReads = { manual: boolean; skip: ReadonlySet<string>; items: ItemFilter; started: StartedCalls; pickers: ReadonlySet<string>; pickRunners: ReadonlySet<number>; view: RemoteView };
 const orderReadsOf = (v: RemoteView, login: string): OrderReads => {
   const set = settingsOf(v.snapshot, login), key = login.toLowerCase();
   const pickRunners = new Set(v.snapshot.runners.filter((r) => r.login.toLowerCase() === key && r.reportedAt !== null && r.reportedAt >= v.now - runners.STATUS_FRESH_MS && !v.snapshot.cooled.has(r.tokenId)).map((r) => r.tokenId));
-  return { manual: set.manualOnly, skip: skipsIn(set.skipTasks), items: itemFilterIn(v.snapshot, login), started: startedOf(v), pickers: runners.pickerLoginsOf(v.snapshot, v.now), pickRunners };
+  return { manual: set.manualOnly, skip: skipsIn(set.skipTasks), items: itemFilterIn(v.snapshot, login), started: startedOf(v), pickers: runners.pickerLoginsOf(v.snapshot, v.now), pickRunners, view: v };
 };
 
 /**
  * The queued calls a claim could take in the order it takes them, before eligibility: follow-up turns of the sessions its
- * helper holds first, then calls for work the user started or approved (started.ts) in queue order, then the user's own live
- * picks (picks.ts) oldest first, then the model queue's order without other users' live picks or the started calls of other
- * users who can take them, filtered by tiers and repos (every repo a call names must be in the set; picks do not go by it);
- * the queue's order also by the user's tasks (my-tasks.ts) and items (task-items.ts), which picks, started calls and
- * follow-ups do not go by. Calls bound to the caller (NewCall.forLogin) come after its follow-ups, like picks; calls bound to
- * another user are not offered. `bound` says where the caller's bound calls and their follow-ups go: an own-lane claim
- * (Claim.ownLane) gets only them ("only"), the slots of a Task Runner that has an own lane (Claim.withOwnLane) none of them
- * ("without"), and other Task Runners' slots take them with the rest ("with"). Bound calls that run in a slot
- * (NewCall.boundSlot) and their follow-ups go with the slots' calls. A fast-lane claim gets only what fastLaneFits. A Manual
- * only user gets no calls from the queue's order. The ids of the caller's picks of calls it released or whose role rules it
- * no longer fits go to `unpick`. Pure.
+ * helper holds first, then calls bound to the caller, then calls for work a person started or approved (started.ts) in queue
+ * order, then the user's own live picks (picks.ts) oldest first, then the model queue's order without other users' live picks.
+ * A started call is the caller's here when its settings take it as automatic work (a shared runner: not Manual only, its tiers,
+ * repos, tasks and items), or when it is the caller's own started work and the caller is no shared runner for it but no shared
+ * runner has room for it now (started.ts poolHasRoom); the caller's own started work goes by no repo, task, item choice or Manual
+ * only. Every repo a queue-order call names must be in the repo set; picks do not go by it, nor by the user's tasks
+ * (my-tasks.ts) and items (task-items.ts). Calls bound to another user are not offered. `bound` says where the caller's bound
+ * calls and their follow-ups go: an own-lane claim (Claim.ownLane) gets only them ("only"), the slots of a Task Runner that has
+ * an own lane (Claim.withOwnLane) none of them ("without"), and other Task Runners' slots take them with the rest ("with").
+ * Bound calls that run in a slot (NewCall.boundSlot) and their follow-ups go with the slots' calls. A fast-lane claim gets only
+ * what fastLaneFits. A Manual only user gets no calls from the queue's order. The ids of the caller's picks of calls it released
+ * or whose role rules it no longer fits go to `unpick`. Pure.
  */
 function claimOrder(q: ReturnType<typeof orderedOf>, reads: OrderReads, caller: Caller, tiers: ReadonlySet<Tier>, repos: ReadonlySet<string> | null, sessionIds: readonly number[], nowMs: number, o: { fastLane?: boolean; bound?: BoundCalls; lane?: InteractiveMode; unpick?: number[] } = {}): Cand[] {
   const all = claimOrderAll(q, reads, caller, tiers, repos, sessionIds, nowMs, o.fastLane ?? false, o.bound ?? "with", o.unpick ?? []);
@@ -311,7 +312,7 @@ function claimOrder(q: ReturnType<typeof orderedOf>, reads: OrderReads, caller: 
 }
 
 function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, caller: Caller, tiers: ReadonlySet<Tier>, repos: ReadonlySet<string> | null, sessionIds: readonly number[], nowMs: number, fastLane: boolean, bound: BoundCalls, unpick: number[]): Cand[] {
-  const { manual, skip, items, started, pickers } = reads;
+  const { manual, skip, items, started, pickers, view } = reads;
   const login = caller.login.toLowerCase();
   const live = (r: Cand): boolean => r.seen_at >= nowMs - CALLER_STALE_MS;
   const released = (r: Cand): boolean => r.refusedToken === caller.tokenId || skipsRunner(releaseSkip(r, nowMs), caller);
@@ -332,9 +333,15 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const ownHere = bound === "with" ? own : own.filter((r) => r.boundSlot);
   // The caller's own picks count for it; other pickers' while they can take them.
   const counts = (r: Cand): boolean => pickCounts(r, nowMs, (who) => who === login || pickers.has(who));
-  // Calls for work the caller started or approved come next, in queue order (started.ts): like picks, they go by no repo, task,
-  // item choice or Manual only, and count toward the caller's Max calls at once like any call in a slot.
-  const startedHere = q.ordered.filter((r) => startedBy(started, r, login) && live(r) && !released(r) && tiers.has(r.tier) && !(r.pickedBy !== null && r.pickedBy !== login && counts(r)) && fast(r));
+  // A call the caller takes from the queue's order as automatic work: its settings take it (a shared runner for it).
+  const shares = (r: Cand): boolean => !manual && r.forLogin === null && fits(r) && !skip.has(taskOfStep(r.step)) && itemsFit(items, r);
+  const startedWork = (r: Cand): boolean => r.forLogin === null && started.owners(r.refs).size > 0;
+  // Started work comes next, in queue order (started.ts): on a shared runner every person's, ahead of automatic work; the caller's
+  // own also when no shared runner has room for it now, by no repo, task, item choice or Manual only, in a slot that counts toward
+  // their Max calls at once. A pick that counts keeps the call with its picker (below), but the caller's pick of their own.
+  const startedHere = q.ordered.filter((r) => startedWork(r) && live(r) && !released(r) && tiers.has(r.tier) && fast(r)
+    && !(r.pickedBy !== null && counts(r) && !(r.pickedBy === login && startedBy(started, r, login)))
+    && (shares(r) || (startedBy(started, r, login) && !poolHasRoom(view, r, caller.tokenId))));
   const mine: Cand[] = [];
   for (const r of q.ordered) {
     if (r.forLogin !== null || r.pickedBy !== login || startedBy(started, r, login) || !counts(r)) continue;
@@ -344,9 +351,7 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   }
   mine.sort((a, b) => a.pickedAt! - b.pickedAt! || a.id - b.id);
   if (manual) return [...followUps, ...ownHere, ...startedHere, ...mine];
-  // The queue's order leaves out the caller's started calls (above) and other users' while one of theirs can take them.
-  const held = (r: Cand): boolean => startedBy(started, r, login) || heldForOwner(started, r, login, nowMs);
-  return [...followUps, ...ownHere, ...startedHere, ...mine, ...q.ordered.filter((r) => r.forLogin === null && fits(r) && !held(r) && !skip.has(taskOfStep(r.step)) && itemsFit(items, r) && !(r.pickedBy !== null && counts(r)) && fast(r))];
+  return [...followUps, ...ownHere, ...startedHere, ...mine, ...q.ordered.filter((r) => !startedWork(r) && shares(r) && !(r.pickedBy !== null && counts(r)) && fast(r))];
 }
 
 /** The logins (lowercase) whose picks count now. */

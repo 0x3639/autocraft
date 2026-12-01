@@ -13,7 +13,7 @@ import { NO_TAKER_PREFIX } from "./calls.ts";
 import { t, tk } from "../i18n/index.ts";
 import { orderedOf, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
-import { heldForOwner, STARTED_HOLD_MS, startedOf, type OwnerRole } from "./started.ts";
+import { startedOf, type OwnerRole } from "./started.ts";
 import { acceptedModels } from "./mode.ts";
 import type { Tier } from "./protocol.ts";
 import { roleFits, runnerTakes } from "./rules.ts";
@@ -277,7 +277,7 @@ export async function noTakerFor(db: Db, repo: string, step: string, nowMs: numb
 /**
  * One maintenance pass at `nowMs`. Each pipeline-on repo with no taker whose user takes some task keeps the time it was first seen so
  * (remote_no_taker); one with a taker loses it. Each queued call with a live caller that is no follow-up, has no pick
- * that counts and is not held for the user who started its work (started.ts) gets the same mark (no_taker_since), and is withdrawn once
+ * that counts gets the same mark (no_taker_since), and is withdrawn once
  * the mark is NO_TAKER_MS old. Before that, queued calls whose items all merged or closed are withdrawn (withdrawGoneCalls), so one the sync
  * did not see close (queued before that rule, say) ends here; their jobs skip the item. One statement, one read wave and one write transaction.
  * Then `stalled` gets the calls that cannot run now (StalledHook). Returns the
@@ -287,12 +287,12 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
   const gone = (await withdrawGoneCalls(db, nowMs)).length;
   const [st, accepted] = await db.together(() => Promise.all([loadSweepState(db, nowMs), acceptedModels(db)]));
   const v: RemoteView = { now: nowMs, snapshot: st.snapshot, accepted };
-  const takes = takerTestIn(v), started = startedOf(v), pickers = pickerLoginsOf(st.snapshot, nowMs);
+  const takes = takerTestIn(v), pickers = pickerLoginsOf(st.snapshot, nowMs);
   const untaken = st.pipelineRepos.filter((repo) => !takes({ prompt_id: "", repos: [repo], someTask: true }));
   const plan = { insertRepos: untaken, deleteRepos: [...st.noTakerRepos.keys()].filter((r) => !untaken.includes(r)), mark: [] as number[], clear: [] as number[], withdraw: [] as { id: number; reason: string }[] };
   for (const c of orderedOf(st.queue, nowMs).all) {
     const since = st.marked.get(c.id);
-    const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || heldForOwner(started, c, null, nowMs) || pickCounts(c, nowMs, (who) => pickers.has(who));
+    const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || pickCounts(c, nowMs, (who) => pickers.has(who));
     if (own || takes(c)) {
       if (since !== undefined) plan.clear.push(c.id);
     } else if (since === undefined) plan.mark.push(c.id);
@@ -301,12 +301,12 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
   const withdrawn = await saveTakerSweep(db, plan, nowMs);
   if (o.stalled) {
     const cleared = new Set(plan.clear), marking = new Set(plan.mark);
-    // Without a taker (a bound call only when it is an item workflow's implementation, whose people are told); or started work past its
-    // owners' hold that waits for their runners, none of which can claim it (waitingOnIn).
+    // Without a taker (a bound call only when it is an item workflow's implementation, whose people are told); or started work that
+    // waits for its people's runners, none of which can claim it (waitingOnIn).
     const untaken = (c: Cand): boolean => !cleared.has(c.id) && (st.marked.has(c.id) || marking.has(c.id));
     const stalled = orderedOf(st.queue, nowMs).all.filter((c) => c.parent_id === null && c.seen_at >= nowMs - CALLER_STALE_MS && (c.forLogin !== null
       ? takeableBound(c.prompt_id) && untaken(c)
-      : untaken(c) || (c.since < nowMs - STARTED_HOLD_MS && waitingOnIn(v, c).length > 0)));
+      : untaken(c) || waitingOnIn(v, c).length > 0));
     if (stalled.length) await o.stalled(v, stalled);
   }
   return gone + withdrawn;
@@ -314,7 +314,7 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
 
 /**
  * What the sweep hands on: queued calls with a live caller that have no taker (marked or withdrawn this pass, or marked before), and calls
- * of started work queued longer than STARTED_HOLD_MS that wait only for their people's runners, none of which can claim now. Of the bound
+ * of started work that wait only for their people's runners, none of which can claim now. Of the bound
  * calls only an item workflow's implementation calls with no taker; follow-ups are left out.
  */
 export type StalledHook = (v: RemoteView, calls: readonly Cand[]) => Promise<void>;

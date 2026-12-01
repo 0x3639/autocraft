@@ -479,30 +479,32 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}) } };
   }
   if (HARNESS_KINDS.includes(task.kind)) return "harness";
-  // runner: a person's task goes to their own runner first (a `do` task only there, or a question on another user's Interactive
-  // slots, which ownRunners counts); any other then to the approver's or
-  // starter's, then to opted-in runners (src/runner/core-route.ts pickRunner). The wait names the runner tried first that can
-  // take it now, else the person's own.
+  // runner: a person's `do` goes to their own runner (or a question on another user's Interactive slots, which ownRunners
+  // counts); any other task to a shared runner first, then to the runner of who asked for it, then the approver's or starter's
+  // (src/runner/core-route.ts routeTasks). The wait names the person's runner it falls back to, else the repo.
   const { own, route, first } = taskRoute(task, f);
   const ref = first ? refs.login(first) : refs.repo(f.item.repo);
   return {
     kind: "runner", ref, since: since(f, "runner", ref),
-    detail: { task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in" },
+    detail: { task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in", ...(route?.shared && { shared: true as const }) },
   };
 }
 
 /**
- * The runner route a task waits on (the `runner` wait of queuedHold): a person's task goes to their own runner first, a `do`
- * task only there (or, for their question, another user's Interactive slots, which ownRunner counts); any other then to the
- * item's route. `first` is the login tried first that can take it now, else the person's own. request() refuses a `do` by it
- * on a surface whose sender waits for the outcome. Pure.
+ * The runner route a task waits on (the `runner` wait of queuedHold): a person's `do` task goes only to their own runner (or, for
+ * their question, another user's Interactive slots, which ownRunner counts); any other first to the item's shared runners, then
+ * to the runner of who asked for it, then the item's approver's or starter's (src/runner/core-route.ts routeTasks). `first` is the
+ * person whose runner takes it or that it falls back to. request() refuses a `do` by it on a surface whose sender waits for the
+ * outcome. Pure.
  */
 export function taskRoute(task: Pick<Task, "kind" | "requestedBy">, f: Pick<Facts, "ownRunners" | "runner">): { own: string | undefined; route: RunnerFacts | undefined; first: string | null } {
   const own = task.requestedBy && task.requestedBy.login !== AUTO_RULE ? task.requestedBy.login : undefined;
   const mine = own ? f.ownRunners[own] : undefined;
-  const fallback = own && task.kind === "do" ? undefined : f.runner[task.kind];
-  const route = own && (mine?.ready || !fallback?.ready) ? mine : fallback;
-  return { own, route, first: route === mine && own ? own : route?.first ?? null };
+  const item = own && task.kind === "do" ? undefined : f.runner[task.kind];
+  if (!own) return { own, route: item, first: item?.first ?? null };
+  // The item's route is ready on a shared runner (first null) or on the approver's or starter's, which comes after the asker's.
+  if (item?.ready && (item.first === null || !mine?.ready)) return { own, route: item, first: item.first };
+  return { own, route: mine && !mine.ready && item?.shared ? { ...mine, shared: true } : mine, first: own };
 }
 
 function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined {

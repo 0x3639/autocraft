@@ -71,11 +71,26 @@ test("slots count every lease and every task bound to the login that has no leas
   assert.deepEqual(routed(capped, { task: task(1, "review"), row: row(1) }), {});
 });
 
-test("a maintainer's own work takes their runner before heavier work nobody asked them for", () => {
+test("approved work takes a shared runner before heavier automatic work", () => {
   const v = view([runner("mira", { slots: 2 })]);
   const theirs = { task: task(1, "review"), row: row(1, { weight: 2 }) };
   const automatic = { task: task(2, "review"), row: row(2, { ...auto, weight: 10 }) };
   assert.deepEqual(routed(v, automatic, theirs), { 1: "mira" });
+});
+
+test("approved work binds to a shared runner first and to the approver's runner only when no shared runner has room", () => {
+  const review = { task: task(1, "review"), row: row(1) };
+  const set = { mira: { manualOnly: true } };
+  const v = (lee: Partial<RunnerRow> = {}, mira: Partial<RunnerRow> = {}) => view([runner("mira", mira), runner("lee", lee)], set);
+  assert.deepEqual(routed(v(), review), { 1: "lee" });
+  assert.deepEqual(runnerRoute(v(), { row: review.row, repo: "app", kind: "review" }), { first: null, ready: true });
+  // Lee's slots are all taken: the approver's runner takes it at once.
+  assert.deepEqual(routed(v({ slots: 2, leased: 1 }), review), { 1: "mira" });
+  // Both busy: the wait names the approver's runner and says the shared ones are busy too.
+  const both = runnerRoute(v({ slots: 2, leased: 1 }, { slots: 2, leased: 1 }), { row: review.row, repo: "app", kind: "review" });
+  assert.deepEqual([both.ready, both.first, both.shared], [false, "mira", true]);
+  // A task a person asked for goes to the shared runner first as well.
+  assert.deepEqual(routed(v(), { task: task(2, "fix", { requestedBy: by("mira") }), row: row(2, auto) }), { 2: "lee" });
 });
 
 test("opted-in runners go by My tasks per kind, the item choice and Manual only; Fix red main covers every task of the red-main PR", () => {

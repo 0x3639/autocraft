@@ -178,6 +178,7 @@ function waitSaid(wait: Wait): Said {
       const login = d.login ?? (wait.ref.startsWith("login:") ? refTail(wait.ref) : null);
       const ends = t("ends when a runner claims the {task} task.", { task: d.task });
       const theirs = login ? t("Waiting for {login}'s Task Runner", { login }) : "";
+      if (d.shared && login) return said(t("Waiting for a shared Task Runner (all slots busy) or {login}'s Task Runner; {ends}", { login, ends }), t("Waiting for a shared Task Runner"));
       if (d.why === "offline" && login)
         return said(t("Waiting for {login}'s Task Runner (offline{since}); {ends}", { login, since: d.offlineSince ? t(" since {at}", { at: when(d.offlineSince) }) : "", ends }), theirs);
       if (d.why === "quota-held" && login) return said(t("Waiting for {login}'s Task Runner (holding back for its usage reserve); {ends}", { login, ends }), theirs);

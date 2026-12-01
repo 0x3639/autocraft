@@ -1,6 +1,7 @@
 // A queued call whose only taker went away is withdrawn after NO_TAKER_MS; its caller skips the unit without a failure, and
 // the remote-no-taker health check names the repo. A Manual only Task Runner is no taker for automatic work, only for the work it claims.
-// An approver's Task Runner holds the work they approved while it reports, and stops holding it once silent past OWNER_GONE_MS.
+// Approved work goes to a shared Task Runner first and to the approver's when no shared one has room. An approver's Task Runner holds
+// the work they approved for the taker rule while it reports, and stops holding it once silent past OWNER_GONE_MS.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -98,7 +99,7 @@ test("a Manual only runner is no taker for an automatic call, which is withdrawn
   await db.close();
 });
 
-test("approved work goes to the approver's runner first while it reports, and to any runner that allows it once that runner is silent", async () => {
+test("approved work goes to a shared runner first, to the approver's Manual only runner when no shared runner has room, and to any runner that allows it once the approver's is silent", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-approved-")), "t.db"));
   for (const login of ["dave", "erin"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
@@ -106,25 +107,27 @@ test("approved work goes to the approver's runner first while it reports, and to
   }
   const t0 = Date.now();
   const tokens = { dave: (await createToken(db, "dave", "helper", { kind: "runner" })).row.id, erin: (await createToken(db, "erin", "helper", { kind: "runner" })).row.id };
-  const ready = (login: "dave" | "erin", at: number) => storeStatus(db, tokens[login], login, parseStatus({ slots: 2, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
+  const ready = (login: "dave" | "erin", at: number) => storeStatus(db, tokens[login], login, parseStatus({ slots: login === "erin" ? 3 : 2, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
   await ready("dave", t0);
   await ready("erin", t0);
-  // Dave's own settings take no automatic work: his approval alone sends the calls to his runner.
+  // Dave's own settings take no automatic work: only his approval sends calls to his runner. Erin's take anything: she is the shared pool.
   await setManualOnly(db, "dave", true);
   const at = new Date(t0).toISOString();
-  for (const number of [8, 9]) await db.run(db.k.insertInto("item_state").values({ repo: "photocraft", number, kind: "pr", state: "working", goal: "merge", weight: 5, started_by: "dave", approved_by: "dave", started_at: at, started_via: "github", updated_at: at } as never));
+  for (const number of [8, 9, 10, 11]) await db.run(db.k.insertInto("item_state").values({ repo: "photocraft", number, kind: "pr", state: "working", goal: "merge", weight: 5, started_by: "dave", approved_by: "dave", started_at: at, started_via: "github", updated_at: at } as never));
   const call = (number: number) => enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number }], level: 0, maxAttempts: 1,
     bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
-  const first = await call(8), second = await call(9);
+  const first = await call(8), next = await call(9), last = await call(10), second = await call(11);
   let n = 0;
   const claim = async (login: "dave" | "erin", when: number) => (await claimCall(db, { tokenId: tokens[login], login, role: "maintainer" },
     { requestId: `approved-claim-${++n}`, protocol: PROTOCOL_VERSION, helperVersion: "9.9.9", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true, when)).lease?.id ?? null;
   const sweep = async (when: number): Promise<number> => { await db.run(db.k.updateTable("remote_calls").set({ seen_at: when }).where("id", "=", second)); return await sweepTakers(db, when); };
   const marked = async () => (await db.get(db.k.selectFrom("remote_calls").select("no_taker_since as s").where("id", "=", second)))!.s !== null;
 
-  assert.equal(await claim("erin", t0), null, "erin's runner passes dave's work over while his runner can take it");
-  assert.equal(await claim("dave", t0), first);
-  await withdrawCall(db, first, "test", ["leased"], t0);
+  assert.equal(await claim("erin", t0), first, "the shared runner takes approved work first");
+  assert.equal(await claim("dave", t0), null, "the approver's runner passes it over while a shared runner has room");
+  assert.equal(await claim("erin", t0), next);
+  assert.equal(await claim("dave", t0), last, "with no shared runner room left, the approver's runner takes it at once");
+  for (const id of [first, next, last]) await withdrawCall(db, id, "test", ["leased"], t0);
 
   // Neither runner reports any more. Dave's runner still holds his work for a while, so the call waits for it.
   const t1 = t0 + STATUS_FRESH_MS + 1000;

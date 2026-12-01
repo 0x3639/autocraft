@@ -1,26 +1,22 @@
 // Calls for work a person started or approved (the item core's rows, src/data/control/started.ts loadStartedWork): every item a
 // queued call names holds started work whose starter or approver is the person, or is the implementation PR of an issue that
-// they started or approved. Their own Task Runners take such a call first, ahead of
-// automatic work, in a slot that counts toward their Max calls at once, and not held back by their cool-off. While one of
-// their runners is fresh, ready and not cooling off, offers the call's tier and may take it (role rules, write permission, a
-// token whose model did not decline it), other users' runners pass the call over, for at most STARTED_HOLD_MS from its
-// queueing (calls.ts claimOrder, takers.ts sweepTakers). Then, or when no owner can take it, any runner takes it under all
-// its own limits. For the taker rule (takers.ts) an owner's runner counts ready or not while it holds the work (holdsWork: it
-// reported within OWNER_GONE_MS, or its usage limit or cool-off has a known end): the work waits for it rather than being reported
-// as having no taker. An owner's runner silent for longer holds nothing: the call goes to any runner its settings allow, or the
-// no-taker withdrawal ends it, until that runner reports again. Registered as a wait in src/stages/registry.ts.
+// they started or approved. Such a call goes to a shared runner first: one whose user's settings take it as automatic work
+// (not Manual only, My repos, tasks and items), ahead of automatic work (calls.ts claimOrder). The person's own runners take it
+// at once when they are shared runners for it themselves, or when no shared runner has room for it now (poolHasRoom); otherwise
+// they pass it over. There is no timer: a busy pool never delays the work. In their own runners the call takes a slot that counts
+// toward their Max calls at once, whatever their My repos, tasks, items or Manual only. For the taker rule (takers.ts) an owner's
+// runner counts ready or not while it holds the work (holdsWork: it reported within OWNER_GONE_MS, or its usage limit or cool-off
+// has a known end): the work waits for it rather than being reported as having no taker. An owner's runner silent for longer
+// holds nothing: the call goes to any runner its settings allow, or the no-taker withdrawal ends it, until that runner reports again.
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import type { Goal } from "../item/contract.ts";
-import { judges, roleFits } from "./rules.ts";
+import { judges, roleFits, runnerTakes } from "./rules.ts";
 import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/index.ts";
 import { scaled } from "./time-scale.ts";
-import { canWriteOf, freshReady, loadView, tiersOf, type RemoteView } from "./view.ts";
-
-/** How long other users' runners pass a started call over for its owner, from its queueing. */
-export const STARTED_HOLD_MS = scaled(10 * 60_000);
+import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, loadView, takersIn, tiersOf, type RemoteView } from "./view.ts";
 
 /** How long after its last status an owner's Task Runner still holds their started work for the taker rule (holdsWork). */
 export const OWNER_GONE_MS = scaled(10 * 60_000);
@@ -166,24 +162,17 @@ function buildStarted(v: RemoteView): StartedCalls {
   };
 }
 
+/** A queued call as poolHasRoom reads it. */
+type PoolCall = { prompt_id: string; repos: readonly string[]; step: string; refs: readonly ItemRef[]; tier: Tier; authors: ReadonlySet<string>; refusedToken: number | null };
+
 /**
- * Whether a queued call is held for an owner other than `login` (null: anyone): within STARTED_HOLD_MS of its queueing, an
- * owner who may take it (canTake: a fresh, ready runner not cooling off that offers its tier, the role rules, write permission,
- * a credential other than the one whose model declined it; not a judging call on an item they authored). A call bound to a
- * user is never one of these. A runner's harness, effort and time limit are known only at its claim: a call none of the
- * owner's runners will lease for those is free once the hold ends.
+ * Whether a shared runner has room for a call now: a fresh, ready runner that is claiming, not cooling off, of a user whose settings
+ * take the call as automatic work (not Manual only; role rules, write permission, My repos, tasks and items), that offers its
+ * tier, is not the credential whose model declined it, is not the runner of an author of an item a judging call judges, and has a
+ * free slot under its user's Max calls at once; never `exceptToken` (the claiming runner). The same rule core tasks bind by (src/runner/core-route.ts routeTasks).
  */
-export function heldForOwner(s: StartedCalls, c: HeldCall, login: string | null, nowMs: number): boolean {
-  return heldFor(s, c, login, nowMs) !== null;
-}
-
-type HeldCall = { forLogin: string | null; refs: readonly ItemRef[]; repos: readonly string[]; prompt_id: string; step: string; tier: Tier; authors: ReadonlySet<string>; refusedToken: number | null; since: number };
-
-/** The owner (lowercase login) a queued call is held for, as heldForOwner decides it; null when it is held for none. */
-export function heldFor(s: StartedCalls, c: HeldCall, login: string | null, nowMs: number): string | null {
-  if (c.forLogin !== null || c.since < nowMs - STARTED_HOLD_MS) return null;
-  const self = login?.toLowerCase() ?? null;
-  const judging = judges(c.prompt_id);
-  for (const o of s.owners(c.refs)) if (o !== self && !(judging && c.authors.has(o)) && s.canTake(o, c)) return o;
-  return null;
+export function poolHasRoom(v: RemoteView, c: PoolCall, exceptToken: number | null = null): boolean {
+  const canWrite = canWriteOf(v.snapshot), judging = judges(c.prompt_id);
+  return takersIn(v).some((r) => !r.manual && r.tiers.has(c.tier) && r.tokenId !== c.refusedToken && r.tokenId !== exceptToken && !(judging && c.authors.has(r.login.toLowerCase()))
+    && runnerTakes(r, c, canWrite) && isActive(r.row, v.now) && freeSlotsOf(r.row) > 0 && callsLeftOf(v.snapshot, r.login) > 0);
 }

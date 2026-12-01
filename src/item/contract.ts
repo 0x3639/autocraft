@@ -158,7 +158,8 @@ export type CiWait = WaitBase<"ci", { head: string; running: number; total: numb
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
-export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy }>;
+/** `shared`: shared runners are tried first and all their slots are taken; `login`'s runner is the fallback. */
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
@@ -453,8 +454,10 @@ export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number })
 export type Talk = { state: "own" | "opted-in" | "busy" | "none"; ahead?: number; changes: boolean };
 
 export type RunnerFacts = {
-  /** The login whose runner is tried first (approver or starter), or null when only opted-in runners may take it. */
+  /** The person whose runner takes it when no shared (opted-in) runner has room (approver or starter), or null when only opted-in runners may. */
   first: string | null;
+  /** Not ready, and some shared runner would take it but has all its slots taken: it goes to whichever runner frees first. */
+  shared?: true;
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
   offlineSince?: string;
@@ -665,8 +668,8 @@ type FactsBase = {
   /** Retry counts at the current head since `row.triesSince`, by `triesKey`. */
   tries: Partial<Record<TriesKey, Tries>>;
   /**
-   * The item's runner route by task kind: the approver's or starter's runner first, then runners opted in for the repo and
-   * that kind (a red-main PR's ci-fix: the Fix red main opt-in). Absent for a harness kind (HARNESS_KINDS).
+   * The item's runner route by task kind: runners opted in for the repo and that kind first (a red-main PR's ci-fix: the Fix red
+   * main opt-in), then the approver's or starter's runner. Absent for a harness kind (HARNESS_KINDS).
    */
   runner: Partial<Record<TaskKind, RunnerFacts>>;
   /** Each person whose own task is live or requested on the item: their runner (their `do` and `ask` run there, design 7.2). */

@@ -3,9 +3,9 @@
 // `giveBackCheck` says when a bound call's runner can no longer take it. A person's own `do` task goes to their own runner,
 // outside its calls-at-once limit; their question (a read-only `do`) that their own runner cannot take goes to the Interactive
 // slots of another user who keeps some (the same opt-in as the model reading and Discord calls), never for a quiet pull request,
-// and a change only to their own; any other task a person asked for to their runner first; then to the approver's or
-// starter's runner, then to a runner whose user opted in for the repo, the task kind and the item, never one that did not opt
-// in. A task next() starts with a `routeAs` kind (the automatic autorepin, a `do`) counts as that kind for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
+// and a change only to their own. Any other task goes first to a shared runner: one whose user opted in for the repo, the task
+// kind and the item. A task a person asked for, started or approved goes, when no shared runner has room, to the runner of who
+// asked for it, else the approver's or starter's; never to a runner that did not opt in. A task next() starts with a `routeAs` kind (the automatic autorepin, a `do`) counts as that kind for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
 // a recent empty claim), offers the models the task needs and whose harness login is not about to refresh; and only while
 // its free slots, less every lease it holds and the tasks bound to it that have no lease yet, leave room.
 import type { Db } from "../db/index.ts";
@@ -225,22 +225,24 @@ export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
 }
 
 /**
- * The route of one model kind of an item: the approver's or starter's runner first, then the opted-in runners. Ready while one
- * of them can take the task now; opted-in runners whose slots are all taken read `busy`. `redMain`: the item is a red-main PR
- * (the row's mark when absent). `routeAs`: the kind whose opt-in routes a task next() starts of this kind (TaskTrigger.routeAs).
- * A null row is automatic work not yet taken up.
+ * The route of one model kind of an item: the shared runners first (those whose users opted in for the repo, the task kind and the
+ * item), then the approver's or starter's runner when none of them has room. Ready while one of them can take the task now. When
+ * none can, the person's runner's facts with `shared` when some shared runner has all its slots taken (the task goes to whichever
+ * frees first); without a person, opted-in runners whose slots are all taken read `busy`. `redMain`: the item is a red-main PR (the
+ * row's mark when absent). `routeAs`: the kind whose opt-in routes a task next() starts of this kind (TaskTrigger.routeAs). A null
+ * row is automatic work not yet taken up.
  */
 export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean; routeAs?: TaskKind }): RunnerFacts {
   const scope = o.scope ?? null, tiers = tiersFor(o.kind, scope);
   const first = o.row ? firstLogin(o.row) : null;
-  const own = first ? ownRunner(v, first, o.repo, o.kind, scope) : null;
-  if (own?.ready) return own;
   const as = o.routeAs ? { kind: o.routeAs, scope: null } : { kind: o.kind, scope };
   const opted = loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo: o.repo, ...as, row: o.row, redMain: o.redMain }));
   const states = opted.map((l) => loginState(v, l, o.repo, tiers));
-  if (states.some((x) => x.ok)) return { first, ready: true };
-  if (own) return own;
-  if (states.some((x) => !x.ok && x.why === "busy")) return { first: null, ready: false, why: "busy" };
+  if (states.some((x) => x.ok)) return { first: null, ready: true };
+  const busy = states.some((x) => !x.ok && x.why === "busy");
+  const own = first ? ownRunner(v, first, o.repo, o.kind, scope) : null;
+  if (own) return own.ready || !busy ? own : { ...own, shared: true };
+  if (busy) return { first: null, ready: false, why: "busy" };
   const manual = loginsOf(v.snapshot).some((l) => settingsOf(v.snapshot, l).manualOnly && loginState(v, l, o.repo, tiers).ok);
   return { first: null, ready: false, why: manual ? "manual-only" : "not-opted-in" };
 }
@@ -261,23 +263,32 @@ const takeInteractive = (v: RouteView, login: string): Route => {
 };
 
 /**
- * The login whose runner claims the task now, among the people it belongs to: its requester's own `do` (their own lane, no
- * room), else their question on another user's Interactive slots (asksElsewhere), what a person asked for on their own runner,
- * then the approver's or starter's. Null when none of them can (the task may still go to an opted-in runner). Counts the claim in `v`.
+ * The person whose runner a task falls back to when no shared runner has room (sharedRoute): who asked for it, else the approver or
+ * starter. A person's own `do` is not here: it goes by ownDoRoute.
  */
-function ownRoute(v: RouteView, task: Task, row: ItemRow, quiet: boolean): Route | null {
+function ownRoute(v: RouteView, task: Task, row: ItemRow): Route | null {
   const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
   const asked = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
-  if (asked && task.kind === "do") {
-    const st = loginState(v, asked, repo, tiers);
-    if (st.ok || st.why === "busy") return take(v, asked, true);
-    const other = asksElsewhere(task.kind, task.scope, quiet) ? interactiveRoute(v, asked, repo, tiers) : null;
-    return other && other !== "busy" ? takeInteractive(v, other.login) : null;
-  }
-  // What a person asked for runs on their own runner first: their request is their permission (owner, 11-24).
   for (const login of [asked, firstLogin(row)]) if (login && loginState(v, login, repo, tiers).ok) return take(v, login, false);
   return null;
 }
+
+/**
+ * A person's own `do`: their own lane (no room), else their question on another user's Interactive slots (asksElsewhere). Null
+ * for a task that is no person's `do`, and `none` when neither can take it now. Counts the claim in `v`.
+ */
+function ownDoRoute(v: RouteView, task: Task, quiet: boolean): Route | "none" | null {
+  const asked = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
+  if (!asked || task.kind !== "do") return null;
+  const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
+  const st = loginState(v, asked, repo, tiers);
+  if (st.ok || st.why === "busy") return take(v, asked, true);
+  const other = asksElsewhere(task.kind, task.scope, quiet) ? interactiveRoute(v, asked, repo, tiers) : null;
+  return other && other !== "busy" ? takeInteractive(v, other.login) : "none";
+}
+
+/** Whether a task is a person's work: someone asked for it, or a person started or approved its item. */
+const personsTask = (task: Task, row: ItemRow): boolean => person(task.requestedBy?.login) || firstLogin(row) !== null;
 
 /**
  * The kind whose opt-in routes a task next() started (TaskTrigger.routeAs). An automatic autorepin a release before routeAs queued
@@ -308,18 +319,22 @@ function optedInRoute(v: RouteView, task: Task, row: ItemRow): Route | null {
 }
 
 /**
- * Binds queued tasks to logins, in the order given (heaviest item first): first every task that goes to the runner of a
- * person it belongs to, then the rest to opted-in runners, so a maintainer's own work takes their runner's room before work
- * nobody asked them for (owner, 11-24). A task left out keeps its runner wait. Pure; counts the claims in `v`.
+ * Binds queued tasks to logins, in the order given (heaviest item first). A person's `do` goes to their own runner (ownDoRoute).
+ * Every other task a person asked for, started or approved goes first to a shared runner with room (optedInRoute), else to the
+ * runner of who asked for it, else the approver's or starter's, when it has room (owner, 12-01: the subscriptions set up for
+ * AutoCraft take approved work first, and a busy pool never delays it). These bind before automatic work takes the shared runners'
+ * room. A task left out keeps its runner wait and is bound to whichever frees first. Pure; counts the claims in `v`.
  */
 export function routeTasks(v: RouteView, tasks: readonly { task: Task; row: ItemRow; /** A quiet pull request's. */ quiet?: boolean }[]): Map<number, Route> {
   const out = new Map<number, Route>();
   for (const { task, row, quiet } of tasks) {
-    const r = ownRoute(v, task, row, quiet ?? false);
+    const own = ownDoRoute(v, task, quiet ?? false);
+    if (own === "none") continue;
+    const r = own ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : null);
     if (r) out.set(task.id, r);
   }
   for (const { task, row } of tasks) {
-    if (out.has(task.id)) continue;
+    if (out.has(task.id) || personsTask(task, row)) continue;
     const r = optedInRoute(v, task, row);
     if (r) out.set(task.id, r);
   }
