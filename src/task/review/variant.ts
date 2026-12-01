@@ -335,7 +335,7 @@ export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Mer
     else findings.push({ title: c.title, detail: c.detail, class: null, ...(c.file && { file: c.file }), ...(c.line && { line: c.line }) });
   }
   const count = (v: Verdict): number => [...verdicts.values()].filter((x) => x === v).length;
-  return { report: { ...raw, findings }, rejected: count("rejected"), unsure: count("unsure"), unjudged };
+  return { report: { ...raw, findings }, rejected: count("rejected"), unsure: count("unsure") + listed.filter((c) => covered.has(c.id) && !verdicts.has(c.id)).length, unjudged };
 }
 
 /** One area of a review for coverage: its changed files, and what each of its passes that returned a report did not read. */
@@ -428,7 +428,7 @@ type PassDone = { call: PassCall; got?: Candidate[]; unread?: string[] };
  * and with `merged` the integrator goes on with the same candidates.
  */
 type SavedReview = {
-  run: Omit<RunSpec, "files">; done: Record<string, PassDone>;
+  run: Omit<RunSpec, "files" | "passes">; done: Record<string, PassDone>;
   merged?: { listed: Merged[]; total: number; calls: PassCall[]; unread: { area?: number; files: string[] }[] };
 };
 const savedReview = (v: unknown): SavedReview | null => (obj(v) && obj((v as SavedReview).run) ? v as SavedReview : null);
@@ -442,7 +442,12 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
   if (c.task.scope !== "full") return null;
   const saved = savedReview(c.saved);
   let run: RunSpec;
-  if (saved) run = { ...saved.run, files: saved.run.plan ? areaFiles(saved.run.plan, c.input.diff ?? "") : [] };
+  // The passes are not kept: each area's files are in the plan, and the specs are rebuilt from the plan or the configuration alone.
+  if (saved) {
+    const r = saved.run;
+    const names = c.input.diff !== null ? diffIndex(c.input.diff).map((e) => e.path) : [];
+    run = { ...r, passes: r.plan ? planPasses(r.plan) : r.config.specialists ? passSpecs(r.config.specialists, names) : [], files: r.plan ? areaFiles(r.plan, c.input.diff ?? "") : [] };
+  }
   else {
     const cfg = await readConfig(db, [SETTINGS.reviewVariant.name]);
     const v = variantOf(cfg.reviewVariant);
@@ -452,7 +457,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     run = spec;
   }
   const conf = run.config;
-  const state: SavedReview = saved ?? { run: { name: run.name, config: conf, passes: run.passes, ...(run.plan && { plan: run.plan }) }, done: {} };
+  const state: SavedReview = saved ?? { run: { name: run.name, config: conf, ...(run.plan && { plan: run.plan }) }, done: {} };
   if (!saved) await c.save(state);
   if (run.plan?.tier === "small") return smallRun(c, base, run);
   if (conf.tools.ra) return { end: failed(`review variant ${run.name} asks for the rust-analyzer tools, which this AutoCraft does not have yet`) };

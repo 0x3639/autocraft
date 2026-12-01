@@ -230,26 +230,35 @@ export async function placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput,
 }
 
 /**
- * The shell that puts /work/src back at commit `$1`: tracked changes, a moved HEAD and untracked files dropped (ignored files,
- * build output and installed dependencies among them, stay). Prints `changed` first when the tree was not at `$1`. A lock a
- * killed call left behind is removed first; nothing else runs in the tree while this does.
+ * The shells that put /work/src back at commit `$1`: the first prints `changed` when the tree was not at `$1` (HEAD moved, tracked
+ * changes or untracked files); the second drops tracked changes, a moved HEAD and untracked files (ignored files, build output
+ * and installed dependencies stay). A lock a killed call left behind is removed first; nothing else runs in the tree meanwhile.
  */
-const RESTORE_SH = `set -e
+const CHECK_SH = `set -e
 rm -f .git/index.lock
-if [ "$(git rev-parse HEAD)" != "$1" ] || ! git diff --quiet --no-ext-diff "$1" -- || [ -n "$(git ls-files --others --exclude-standard | head -n 1)" ]; then echo changed; fi
+if [ "$(git rev-parse HEAD)" != "$1" ] || ! git diff --quiet --no-ext-diff "$1" -- || [ -n "$(git ls-files --others --exclude-standard | head -n 1)" ]; then echo changed; fi`;
+const RESET_SH = `set -e
+rm -f .git/index.lock
 git reset --quiet --hard "$1"
 git clean -fdq`;
 
 /**
- * Puts the workspace's tree back at `base`, dropping what calls changed in it (restoreTree's shell), and says whether it had
- * changed. A transport failure is infra (layer pod), any other failure infra on the workspace layer.
+ * Puts the workspace's tree back at `base`, dropping what calls changed in it, and says whether it had changed. `changed` runs
+ * after the check and before the reset, so a restart between them still finds the change recorded. A transport failure is infra
+ * (layer pod), any other failure infra on the workspace layer.
  */
-export async function restoreTree(db: Db, ws: WorkspaceRef, base: string, api?: KubeApi): Promise<boolean> {
-  const r = await execWs(db, api ?? clusterApi(db), Number(ws.id), ["run", "120", "--", "sh", "-c", RESTORE_SH, "restore", base], { tool: "restore", args: { base }, timeoutMs: 130_000 });
-  if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) {
-    throw new InfraError(r.transport ? "pod" : "workspace", `the tree could not be put back at ${base.slice(0, 8)}: ${r.error ?? describeHeader(r.header)} ${r.output.trim().split("\n").pop()?.slice(0, 200) ?? ""}`.trim());
-  }
-  return /^changed$/m.test(r.output);
+export async function restoreTree(db: Db, ws: WorkspaceRef, base: string, api?: KubeApi, changed?: () => Promise<void>): Promise<boolean> {
+  const run = async (sh: string): Promise<string> => {
+    const r = await execWs(db, api ?? clusterApi(db), Number(ws.id), ["run", "120", "--", "sh", "-c", sh, "restore", base], { tool: "restore", args: { base }, timeoutMs: 130_000 });
+    if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) {
+      throw new InfraError(r.transport ? "pod" : "workspace", `the tree could not be put back at ${base.slice(0, 8)}: ${r.error ?? describeHeader(r.header)} ${r.output.trim().split("\n").pop()?.slice(0, 200) ?? ""}`.trim());
+    }
+    return r.output;
+  };
+  const was = /^changed$/m.test(await run(CHECK_SH));
+  if (was) await changed?.();
+  await run(RESET_SH);
+  return was;
 }
 
 type DiffEntry = GateInput["diff"][number];
@@ -354,7 +363,7 @@ export type WorkspaceDeps = {
   workspaceAsIs?(db: Db, session: ItemSession, id: string): Promise<WorkspaceRef | null>;
   placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[]): Promise<void>;
   /** Puts the tree back at `base` and says whether it had changed (restoreTree); a fake without it has a tree nothing changes. */
-  restoreTree?(db: Db, ws: WorkspaceRef, base: string): Promise<boolean>;
+  restoreTree?(db: Db, ws: WorkspaceRef, base: string, changed?: () => Promise<void>): Promise<boolean>;
   readChange(db: Db, ws: WorkspaceRef, base: string, message: string): Promise<ReadChange | null>;
   releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void>;
 };
@@ -362,7 +371,7 @@ export const workspaceDeps: WorkspaceDeps = {
   workspaceFor: (db, s, seed, stop) => workspaceFor(db, s, seed, { db, api: clusterApi(db), log: () => {}, ...(stop && { stop }) }),
   workspaceAsIs: (db, s, id) => workspaceAsIs(db, s, id),
   placeInputs: (db, ws, input, files) => placeInputs(db, ws, input, files),
-  restoreTree: (db, ws, base) => restoreTree(db, ws, base),
+  restoreTree: (db, ws, base, changed) => restoreTree(db, ws, base, undefined, changed),
   readChange: (db, ws, base, message) => readChange(db, ws, base, message),
   releaseWorkspace,
 };

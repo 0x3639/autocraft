@@ -19,6 +19,7 @@ import {
   savePassRecord, sessionsOf, taskStops, updateSession,
 } from "../data/task/index.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, withdrawCalls } from "../data/runners/index.ts";
+import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
@@ -72,7 +73,9 @@ const SHA = /^[0-9a-f]{40}$/;
  */
 export type TurnRequest = {
   db: Db; session: ItemSession; task: Task; run: TaskRun; workspace: WorkspaceRef;
-  prompt: string; resume: string | null; readOnly: boolean; adopt?: string; queued?: (callId: string) => Promise<void>;
+  prompt: string; resume: string | null; readOnly: boolean; adopt?: string;
+  /** The prompt of the fresh call a resumed turn falls back to when its session's runner never takes the resume (`prompt` continues a session; this one starts it). */
+  fresh?: string; queued?: (callId: string) => Promise<void>;
   /** The call gets the repo's reference documentation tools. */
   reference?: boolean;
   /** The catalogue prompt, model and effort the turn runs with in place of the task's own (a review variant's passes). */
@@ -554,15 +557,21 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   let passTurns = 0;
   const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, files: InputFile[], base: string, book: PassBook): PassCtx => {
     const docs = files.filter(isDocFile), placedFiles: InputFile[] = [];
-    const placed = new Map<string, number>();
+    // The passes whose calls are queued count against a runner's room; a leased one is already in the view's leases.
+    const placedCalls = new Map<string, { call: string; login: string }>();
+    const placedQueued = async (): Promise<Map<string, number>> => {
+      const states = await loadCalls(db, [...placedCalls.values()].map((x) => Number(x.call)));
+      const n = new Map<string, number>();
+      for (const x of placedCalls.values()) if (states.get(Number(x.call))?.state === "queued") n.set(x.login, (n.get(x.login) ?? 0) + 1);
+      return n;
+    };
     const own = run.runner?.login ?? null;
     let router: ReturnType<typeof loadPassRouter> | null = null;
     const routed = async (as: TurnAs, fresh: boolean): Promise<{ login: string; as: TurnAs } | null> => {
-      if (fresh || !router) router = loadPassRouter(db, task, own, placed);
+      if (fresh || !router) router = loadPassRouter(db, task, own, await placedQueued());
       const p = (await router)(tierOfModel(as.model));
       return p && { login: p.login, as: p.tier === tierOfModel(as.model) ? as : { ...as, model: TIER_MODEL[p.tier] } };
     };
-    const count = (login: string, n: number) => placed.set(login, (placed.get(login) ?? 0) + n);
     return {
       task, input, saved: book.record.plan, save: book.save,
       place: async (more) => {
@@ -573,7 +582,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       // Once per try whose passes ran (here, or before a restart): the record says when it was done.
       restoreTree: async () => {
         if (book.record.restored || (passTurns === 0 && !Object.keys(book.record.calls).length)) return false;
-        const changed = (await w.restoreTree?.(db, at, base)) ?? false;
+        const changed = (await w.restoreTree?.(db, at, base, async () => { book.record.treeChanged = true; await book.flush(); })) ?? false;
         await w.placeInputs(db, at, input, [...files, ...placedFiles]);
         book.record.restored = true;
         if (changed) book.record.treeChanged = true;
@@ -582,6 +591,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       },
       turn: async (text, as, resume = null, o = {}) => {
         await stopIfEnded();
+        // A pass call queued just before a restart whose id never reached the record is no one's: it is withdrawn before the integrator's call joins the workspace.
+        if (!o.sibling && Object.keys(book.record.calls).length) {
+          const known = new Set(Object.values(book.record.calls).map((c) => Number(c.call)));
+          const ws = (await loadWorkspaces(db, { ids: [Number(at.id)] })).get(Number(at.id));
+          const orphans = ws ? (await liveBoundCalls(db, [ws])).get(Number(at.id))?.filter((c) => !c.alone && !known.has(c.id)) ?? [] : [];
+          if (orphans.length) await withdrawCalls(db, orphans.map((c) => ({ id: c.id, reason: "withdrawn: a review pass call the restart left without a record" })));
+        }
         // Sequential passes run the item's code between turns, which could rewrite the maintainers' documents; siblings get them once, before the integrator.
         if (passTurns++ > 0 && docs.length && !o.sibling) await w.placeInputs(db, at, input, docs);
         const started = Date.now();
@@ -590,6 +606,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         const earlier = resume === null && key !== undefined ? book.take(key) : null;
         const was: EarlierCall = earlier ? await earlierOf(db, earlier.call) : "ended";
         let adopt = was === "open" ? earlier!.call : undefined;
+        const fresh = was === "read" ? withNotes(text, at) : undefined;
         const from = was === "read" ? earlier!.call : resume;
         const prompt = was === "read" ? LOST_REPLY_MESSAGE : resume === null ? withNotes(text, at) : text;
         // The call taken back or continued, with the runner and model it ran on.
@@ -598,18 +615,21 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         let r: TurnReply;
         for (let reroutes = 0; ; reroutes++) {
           const where = to;
-          if (where) count(where.login, 1);
-          const queued = key === undefined ? undefined : async (id: string): Promise<void> => await book.note(key, id, where?.login, where?.as.model);
+          if (key !== undefined && where && adopt !== undefined) placedCalls.set(key, { call: adopt, login: where.login });
+          const queued = key === undefined ? undefined : async (id: string): Promise<void> => {
+            await book.note(key, id, where?.login, where?.as.model);
+            if (where) placedCalls.set(key, { call: id, login: where.login });
+          };
           try {
             r = await deps.turn({
-              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }),
+              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }), ...(fresh !== undefined && { fresh }),
               ...(input.reference && { reference: true }), ...(where && { sibling: { login: where.login } }),
             });
             break;
           } catch (e) {
             if (!where || from !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
           } finally {
-            if (where) count(where.login, -1);
+            if (key !== undefined) placedCalls.delete(key);
           }
           to = await routed(as, true);
           adopt = undefined;
@@ -1093,10 +1113,10 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
 async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnReply> {
   const { login, lane } = turnLane(o);
   const tier: Tier = tierOfModel(p.model);
-  const queue = async (parent: string | null): Promise<number> => {
+  const queue = async (parent: string | null, prompt = o.prompt): Promise<number> => {
     let id: number;
     try {
-      id = await queueWorkspaceCall(db, await turnCallRequest(db, p, o, parent));
+      id = await queueWorkspaceCall(db, await turnCallRequest(db, p, { ...o, prompt }, parent));
     } catch (e) {
       // The workspace is held by other calls (a review's passes still running beside the integrator): a wait for them, not a fault.
       if (e instanceof BuildError && e.status === 409) throw new InfraError("workspace", e.message, { cause: e });
@@ -1109,8 +1129,8 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     if (await withdrawIfStopped(db, o.task.id, id)) throw new TaskStoppedError(o.task.id, (await loadTask(db, o.task.id))?.state ?? null);
     return id;
   };
-  const queued = async (parent: string | null): Promise<number> => {
-    const n = await queue(parent);
+  const queued = async (parent: string | null, prompt?: string): Promise<number> => {
+    const n = await queue(parent, prompt);
     await o.queued?.(String(n));
     return n;
   };
@@ -1128,7 +1148,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       id = await queued(o.resume);
       out = await awaitCall(db, id, wait);
       if (out.state === "unclaimed" && o.resume !== null) {
-        id = await queued(null);
+        id = await queued(null, o.fresh);
         out = await awaitCall(db, id, wait);
       }
     }
