@@ -9,6 +9,7 @@
 import type { Db } from "../../db/index.ts";
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
 import { REVIEW_LENSES, type ReviewLens } from "../../prompts/tasks.ts";
+import { claudePromptOf } from "../../prompts/index.ts";
 import type { FailedEnd, KindModule, PassCall, PassContext, PassPlan, ReviewPasses, RunEnd, SessionInput, SessionReport } from "../contract.ts";
 import { turnText } from "../kinds/prompt-text.ts";
 import { REPORT_MESSAGE, TURN_CALL, type SessionPrompt, type TurnAs } from "../session.ts";
@@ -297,12 +298,13 @@ export type Verdict = "confirmed" | "rejected" | "unsure";
 
 /**
  * The integrator's report with its verdicts applied: a finding whose listed candidates were all rejected is dropped, one with no
- * confirmed candidate never blocks (class null), and a candidate it did not reject that no finding covers is added as a finding
- * that does not block, so a forgotten candidate is not lost. A candidate without a verdict counts as unsure. Without the own
- * pass, a finding that names no listed candidate is dropped. A dropped finding leaves a null in its place, so the numbers the
- * report's commands use still point at the same findings.
+ * confirmed candidate never blocks (class null), and a candidate it judged confirmed or unsure that no finding covers is added as
+ * a finding that does not block, so a judged candidate is not lost. A candidate a finding cites without a verdict counts as
+ * unsure; one with neither a verdict nor a finding is not posted: it is returned in `unjudged`, for staff. Without the own pass,
+ * a finding that names no listed candidate is dropped. A dropped finding leaves a null in its place, so the numbers the report's
+ * commands use still point at the same findings.
  */
-export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Merged[], ownPass: boolean): { report: Record<string, unknown>; rejected: number; unsure: number } {
+export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Merged[], ownPass: boolean): { report: Record<string, unknown>; rejected: number; unsure: number; unjudged: Merged[] } {
   const ids = new Set(listed.map((c) => c.id));
   const verdicts = new Map<string, Verdict>();
   for (const x of Array.isArray(raw.verdicts) ? raw.verdicts : []) {
@@ -326,17 +328,31 @@ export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Mer
     if (vs.every((v) => v === "rejected")) findings.push(null);
     else findings.push(vs.includes("confirmed") ? f : { ...o, class: null, blocking: false });
   }
+  const unjudged: Merged[] = [];
   for (const c of listed) {
     if (covered.has(c.id) || of(c.id) === "rejected") continue;
-    findings.push({ title: c.title, detail: c.detail, class: null, ...(c.file && { file: c.file }), ...(c.line && { line: c.line }) });
+    if (!verdicts.has(c.id)) unjudged.push(c);
+    else findings.push({ title: c.title, detail: c.detail, class: null, ...(c.file && { file: c.file }), ...(c.line && { line: c.line }) });
   }
-  return { report: { ...raw, findings }, rejected: listed.filter((c) => of(c.id) === "rejected").length, unsure: listed.filter((c) => of(c.id) === "unsure").length };
+  const count = (v: Verdict): number => [...verdicts.values()].filter((x) => x === v).length;
+  return { report: { ...raw, findings }, rejected: count("rejected"), unsure: count("unsure"), unjudged };
 }
 
-/** The changed files no pass read: those in every list (each pass that reported says what it did not read). Null with no list. */
-export function uncoveredByAll(lists: readonly (readonly string[])[]): string[] | null {
-  if (!lists.length) return null;
-  return lists[0]!.filter((p) => lists.every((l) => l.includes(p)));
+/** One area of a review for coverage: its changed files, and what each of its passes that returned a report did not read. */
+export type AreaCover = { files: readonly string[]; unread: readonly (readonly string[])[] };
+
+/**
+ * The changed files the review did not cover, area by area: those every pass of the area that returned a report says it did not
+ * read (and the integrator's own pass, `own`, when it ran one); all of an area's files when none of its passes returned a report.
+ * With no area (no specialist passes), the own pass's list; null without one.
+ */
+export function uncoveredByArea(areas: readonly AreaCover[], own: readonly string[] | null): string[] | null {
+  if (!areas.length) return own ? [...own] : null;
+  const out = new Set<string>();
+  for (const a of areas) {
+    for (const f of a.files) if (!a.unread.length || (a.unread.every((l) => l.includes(f)) && (!own || own.includes(f)))) out.add(f);
+  }
+  return [...out];
 }
 
 /** Each step and model's calls, time and cost. */
@@ -381,7 +397,10 @@ function candidatesSection(listed: readonly Merged[], cut: number, passes: numbe
 /** What a review runs: the variant's name and configuration, its passes, and under the plan the plan and its areas' diff files. */
 type RunSpec = { name: string; config: VariantConfig; passes: PassSpec[]; plan?: ReviewPlan; files: { path: string; text: string }[] };
 
-/** The run of a variant on this input; null for the baseline. Under `auto` a small change runs arm-a, any other arm M per area. */
+/**
+ * The run of a variant on this input; null for the baseline. Under `auto` a small change runs no passes (reviewPasses runs it
+ * with task.review.full, as the baseline), any other arm M per area.
+ */
 export function runSpecOf(v: Variant, input: Pick<SessionInput, "diff" | "item">): RunSpec | null {
   if ("auto" in v) {
     const diff = input.diff ?? "";
@@ -396,20 +415,21 @@ export function runSpecOf(v: Variant, input: Pick<SessionInput, "diff" | "item">
 
 /** The plan as a review's record keeps it: sizes and lenses, with each area's file count instead of its files. */
 const planRecord = (p: ReviewPlan): NonNullable<ReviewPasses["plan"]> => ({
-  tier: p.tier, lines: p.lines, files: p.files, areas: p.areas.map((a) => ({ name: a.name, files: a.files.length, lines: a.lines, lenses: a.lenses })),
+  tier: p.tier, lines: p.lines, files: p.files, areas: p.areas.map((a) => ({ name: a.name, files: a.files.length, lines: a.lines, lenses: a.lenses })), ...(p.capped && { capped: p.capped }),
 });
 
 /** A finished pass: its call's record, and the candidates it gave and the changed files it did not read when it reported. */
 type PassDone = { call: PassCall; got?: Candidate[]; unread?: string[] };
 /**
  * What a review keeps on its run (PassContext.save): what it runs, each finished pass by its number, and once every pass is done
- * the candidates the integrator checks (`listed` of `total`), the calls so far and the files each reporting pass did not read.
+ * the candidates the integrator checks (`listed` of `total`), the calls so far and the files each reporting pass did not read,
+ * with its area in a large change.
  * A try a restart cut off or a run going on from a stop rebuilds the plan from it: passes not done run (or take back their calls),
  * and with `merged` the integrator goes on with the same candidates.
  */
 type SavedReview = {
   run: Omit<RunSpec, "files">; done: Record<string, PassDone>;
-  merged?: { listed: Merged[]; total: number; calls: PassCall[]; unread: string[][] };
+  merged?: { listed: Merged[]; total: number; calls: PassCall[]; unread: { area?: number; files: string[] }[] };
 };
 const savedReview = (v: unknown): SavedReview | null => (obj(v) && obj((v as SavedReview).run) ? v as SavedReview : null);
 
@@ -422,7 +442,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
   if (c.task.scope !== "full") return null;
   const saved = savedReview(c.saved);
   let run: RunSpec;
-  if (saved) run = { ...saved.run, files: [] };
+  if (saved) run = { ...saved.run, files: saved.run.plan ? areaFiles(saved.run.plan, c.input.diff ?? "") : [] };
   else {
     const cfg = await readConfig(db, [SETTINGS.reviewVariant.name]);
     const v = variantOf(cfg.reviewVariant);
@@ -432,13 +452,13 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     run = spec;
   }
   const conf = run.config;
+  const state: SavedReview = saved ?? { run: { name: run.name, config: conf, passes: run.passes, ...(run.plan && { plan: run.plan }) }, done: {} };
+  if (!saved) await c.save(state);
+  if (run.plan?.tier === "small") return smallRun(c, base, run);
   if (conf.tools.ra) return { end: failed(`review variant ${run.name} asks for the rust-analyzer tools, which this AutoCraft does not have yet`) };
   const input = c.input, item = c.task.item, context = input.context?.text ?? null;
-  const state: SavedReview = saved ?? { run: { name: run.name, config: conf, passes: run.passes, ...(run.plan && { plan: run.plan }) }, done: {} };
-  if (!saved) {
-    if (run.files.length) await c.place(run.files);
-    await c.save(state);
-  }
+  // Placed again on a rebuild: a workspace brought back from its checkpoint may not hold them, and the integrator reads them.
+  if (run.files.length) await c.place(run.files);
   const specs = run.passes;
   const sibling = { sibling: conf.parallel === true };
   const pass = async (spec: PassSpec, n: number): Promise<PassDone & { failure?: InfraError }> => {
@@ -459,6 +479,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     }
     call.ms = r.ms;
     call.cost = r.cost;
+    if (r.model) call.model = r.model;
     if (!r.stopped && !r.report) {
       const again = await c.turn(REPORT_MESSAGE, as, r.callId, keyed);
       call.ms += again.ms;
@@ -494,30 +515,43 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
       if (thrown) throw thrown.reason;
       done.push(...settled.map((x) => (x as PromiseFulfilledResult<Awaited<ReturnType<typeof kept>>>).value));
     } else for (const n of specs.keys()) done.push(await kept(n));
-    const failures = done.flatMap((d) => (d.failure ? [d.failure] : []));
-    if (failures.length && failures.length * 2 > done.length) throw failures[0]!;
+    // A pass that returned no report (its call failed, it was stopped, or it gave none) failed: the review goes on with the others
+    // unless most failed, and the files of an area none of whose passes reported stay uncovered.
+    const unreported = done.filter((d) => !d.got);
+    if (unreported.length * 2 > done.length) {
+      const first = unreported[0]!.call;
+      throw unreported.find((d) => d.failure)?.failure ?? new InfraError("call", `${unreported.length} of ${done.length} specialist passes returned no report: ${first.stopped ? `stopped (${first.stopped})` : first.error ?? "no report"}`);
+    }
     const merged = mergeCandidates(done.flatMap((d) => (d.got ? [d.got] : [])));
     state.merged = {
-      listed: merged.slice(0, listedMax(run.plan)), total: merged.length, calls: done.map((d) => d.call), unread: done.flatMap((d) => (d.got ? [d.unread ?? []] : [])),
+      listed: merged.slice(0, listedMax(run.plan)), total: merged.length, calls: done.map((d) => d.call),
+      unread: done.flatMap((d, n) => (d.got ? [{ ...(specs[n]!.area && { area: specs[n]!.area.n }), files: d.unread ?? [] }] : [])),
     };
     state.done = {};
     await c.save(state);
   }
   const { listed, total, calls, unread } = state.merged;
+  const areas: { files: readonly string[]; n?: number }[] = !specs.length ? [] : run.plan?.areas.length
+    ? run.plan.areas.map((a, k) => ({ files: a.files, ...(run.plan!.areas.length > 1 && { n: k + 1 }) }))
+    : [{ files: input.diff !== null ? diffIndex(input.diff).map((e) => e.path) : [] }];
+  const cover: AreaCover[] = areas.map((a) => ({ files: a.files, unread: unread.filter((u) => u.area === a.n).map((u) => u.files) }));
   const ownPass = conf.integrator.ownPass;
   const section = specs.length ? candidatesSection(listed, total - listed.length, specs.length, ownPass, run.plan?.areas ?? []) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
   const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length) };
   let verdicts = { rejected: 0, unsure: 0 };
+  let unjudged: Merged[] = [];
   const passes = (): ReviewPasses => ({
     variant: run.name, config: conf, ...(run.plan && { plan: planRecord(run.plan) }), calls, totals: totalsOf(calls), candidates: total, cut: total - listed.length, ...verdicts,
+    ...(c.treeChanged() && { treeChanged: true as const }),
+    ...(unjudged.length && { unjudged: unjudged.map((u) => ({ title: u.title, ...(u.file && { file: u.file }), ...(u.line && { line: u.line }) })) }),
   });
   const kind: KindModule = {
     ...base,
     end: (task, report, si) => {
       const a = applyVerdicts(report as SessionReport & Record<string, unknown>, listed, ownPass);
       verdicts = { rejected: a.rejected, unsure: a.unsure };
-      const own = ownPass ? [uncoveredOf((report as SessionReport & Record<string, unknown>).uncovered)] : [];
-      const uncovered = uncoveredByAll([...unread, ...own]);
+      unjudged = a.unjudged;
+      const uncovered = uncoveredByArea(cover, ownPass ? uncoveredOf((report as SessionReport & Record<string, unknown>).uncovered) : null);
       return base.end(task, { ...a.report, ...(uncovered && { uncovered }) } as unknown as SessionReport, si);
     },
   };
@@ -529,6 +563,20 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
       await c.save(state);
     },
     finish: (end) => withPasses(end, passes()),
+  };
+}
+
+/**
+ * The small tier's run: the one review with the task's own prompt (task.review.full, as the baseline runs it), so maintainers'
+ * edits of that prompt apply; its record keeps the plan and the call.
+ */
+function smallRun(c: PassContext, base: KindModule, run: RunSpec): PassPlan {
+  const calls: PassCall[] = [];
+  const p = claudePromptOf("task.review.full");
+  return {
+    prompt: base.prompt(c.input), kind: base,
+    onTurn: (r, ms) => { calls.push({ step: "integrator", model: r.model ?? p.models[0]!, effort: p.effort, ms, cost: r.cost, ...(r.stopped && { stopped: r.stopped.limit }) }); },
+    finish: (end) => withPasses(end, { variant: run.name, config: null, ...(run.plan && { plan: planRecord(run.plan) }), calls, totals: totalsOf(calls), candidates: 0, cut: 0, rejected: 0, unsure: 0 }),
   };
 }
 

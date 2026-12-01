@@ -176,8 +176,12 @@ export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?
 /** A review variant's run: the variant and its configuration, every call, the totals per step and model, and what the integrator did with the candidates. */
 export type ReviewPasses = {
   variant: string; config: unknown; calls: PassCall[];
-  /** Under the `auto` plan (src/task/review/plan.ts): its tier, the change's counted size, and each area's size and lenses. */
-  plan?: { tier: "small" | "normal" | "large"; lines: number; files: number; areas: { name: string; files: number; lines: number; lenses: string[] }[] };
+  /** Under the `auto` plan (src/task/review/plan.ts): its tier, the change's counted size, each area's size and lenses, and what the pass cap changed. */
+  plan?: { tier: "small" | "normal" | "large"; lines: number; files: number; areas: { name: string; files: number; lines: number; lenses: string[] }[]; capped?: "lenses" | "areas" };
+  /** A pass changed the review's tree, which was put back at the seed commit before the integrator's turn. */
+  treeChanged?: true;
+  /** Listed candidates the integrator gave no verdict and no finding: shown to staff, never posted. */
+  unjudged?: { title: string; file?: string; line?: number }[];
   totals: { step: PassCall["step"]; model: string; calls: number; ms: number; cost: number }[];
   /** Candidates after the merge, those left out of the integrator's list past its limit, and the verdicts it gave. */
   candidates: number; cut: number; rejected: number; unsure: number;
@@ -586,13 +590,20 @@ export type PassContext = {
   turn(prompt: string, as: TurnAs, resume?: string | null, o?: { sibling?: boolean; key?: string }): Promise<TurnReply & { ms: number }>;
   saved: unknown;
   save(state: unknown): Promise<void>;
+  /**
+   * Whether a pass changed the tree. Before the plan's loop the session puts the tree back at the seed commit and places the
+   * inputs again (the try's and those `place` added), once per try whose passes ran; the record keeps what it found.
+   */
+  treeChanged(): boolean;
 };
-export type PassPlan = { prompt: string; kind: KindModule; as: TurnAs; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
+/** `as` absent: the plan's turns run with the task's own prompt, model and effort. */
+export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
 /**
- * A run's passes as task_runs.pass_record keeps them: the kind's plan state (PassContext.save), and each keyed pass's latest
- * call with the Task Runner login a sibling was routed to.
+ * A run's passes as task_runs.pass_record keeps them: the kind's plan state (PassContext.save); each keyed pass's latest call
+ * with the Task Runner login and model a sibling was routed to; and whether the tree was put back at the seed after the passes
+ * (`restored`), and found changed.
  */
-export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string }> };
+export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true };
 
 /** The report a session returns (design 3.1). */
 export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock };

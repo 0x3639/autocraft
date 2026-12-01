@@ -2,9 +2,11 @@
 // model call. The review eval (AUTO-178) found one Opus review covers small changes and misses much on changes over 100
 // lines, where specialist passes (arm M) found about 59 of the 63 real defects all-Sonnet passes found, at a third of the
 // cost. So:
-// - small: at most SMALL_LINES changed lines in at most SMALL_FILES files: one Opus review with the checklist (arm-a);
+// - small: at most SMALL_LINES changed lines in at most SMALL_FILES files with changed lines (a pure rename, a binary or a mode
+//   change counts for neither): one Opus review with task.review.full, as the baseline;
 // - normal: arm M's passes over the whole change;
-// - large: the change split into areas of about AREA_LINES lines each, arm M's passes per area, one integrator over all.
+// - large: the change split into areas of at most AREA_LINES lines each, arm M's passes per area, one integrator over all;
+//   past PASSES_MAX passes, areas lose their lowest-yield lenses first (LENS_KEEP).
 // Lockfiles, generated and vendored files count for neither size nor areas. The build lens runs only where build or CI files
 // changed, the specs lens only where documents or doc comments changed or the pull request's body has claims to check.
 import type { ReviewLens } from "../../prompts/tasks.ts";
@@ -13,8 +15,21 @@ import { isSkimPath, splitDiff } from "./diff.ts";
 export const SMALL_LINES = 100, SMALL_FILES = 4;
 /** The changed lines one area's passes take at most; a single file larger than this is an area of its own. */
 export const AREA_LINES = 1500;
-/** The most specialist passes one review runs: past it the smallest areas merge with a neighbour. */
+/**
+ * The most specialist passes one review runs. Past it each area first loses its lowest-yield lenses (LENS_KEEP), down to
+ * LENSES_MIN; only when even that is over the cap do the smallest areas merge with a neighbour, past AREA_LINES.
+ */
 export const PASSES_MAX = 24;
+/** The fewest lenses an area keeps under the pass cap. */
+export const LENSES_MIN = 2;
+/**
+ * The order an area keeps its lenses in under the pass cap, from the review eval's per-lens yield (AUTO-178, Haiku passes over
+ * 12 pull requests): correctness first (the Sonnet pass, which found most of what the Haiku passes missed); lifecycle (the most
+ * real defects, 27, 2 of them found by no other pass); rules and specs (3 and 2 found by no other pass); errors (19, none only
+ * its own); build (13, 1 only its own, and only where build files changed); contracts (16, none only its own); a second
+ * lifecycle pass last.
+ */
+export const LENS_KEEP: readonly ReviewLens[] = ["correctness", "lifecycle", "rules", "specs", "errors", "build", "contracts", "lifecycle"];
 /** An area smaller than this merges with a neighbour, so a few lines past AREA_LINES do not get a full set of passes of their own. */
 export const AREA_MIN_LINES = 300;
 /** A pull request body at least this long has claims for the specs lens to check, even with no document changed. */
@@ -23,8 +38,11 @@ export const BODY_CLAIMS_CHARS = 500;
 export type ReviewTier = "small" | "normal" | "large";
 /** One area: its name (the directories and files it holds), changed files in path order, changed lines, and its passes' lenses. */
 export type PlanArea = { name: string; files: string[]; lines: number; lenses: ReviewLens[] };
-/** `lines`, `files`: the change's size as counted (no lockfiles, generated or vendored files). A small plan has no areas. */
-export type ReviewPlan = { tier: ReviewTier; lines: number; files: number; areas: PlanArea[] };
+/**
+ * `lines`, `files`: the change's size as counted (no lockfiles, generated or vendored files). A small plan has no areas.
+ * `capped`: the pass cap cut lenses from areas (`lenses`), or also grew areas past AREA_LINES (`areas`).
+ */
+export type ReviewPlan = { tier: ReviewTier; lines: number; files: number; areas: PlanArea[]; capped?: "lenses" | "areas" };
 
 type FileFacts = { path: string; lines: number; doc: boolean; build: boolean };
 
@@ -89,16 +107,30 @@ function lensesOf(g: Group, lenses: readonly ReviewLens[], claims: boolean): Rev
 /** An area's name: its groups (directories and files), the first two and a count past three. */
 const nameOf = (g: Group): string => (g.keys.length > 3 ? `${g.keys.slice(0, 2).join(", ")} and ${g.keys.length - 2} more` : g.keys.join(", "));
 
+/** `lenses` cut to the first `n` by LENS_KEEP, in their own order. */
+function keepLenses(lenses: readonly ReviewLens[], n: number): ReviewLens[] {
+  if (lenses.length <= n) return [...lenses];
+  const used = new Set<number>();
+  const rank = lenses.map((l) => {
+    const k = LENS_KEEP.findIndex((x, j) => x === l && !used.has(j));
+    if (k >= 0) used.add(k);
+    return k < 0 ? LENS_KEEP.length : k;
+  });
+  const kept = new Set(rank.map((r, i) => [r, i] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, n).map(([, i]) => i));
+  return lenses.filter((_, i) => kept.has(i));
+}
+
 /**
  * The plan of a full review of `diff`. `lenses`: the specialist passes one area gets (arm M's, one per entry), before the build
  * and specs lenses are trimmed. `body`: the pull request's body. Groups are packed in path order into areas of at most
- * AREA_LINES lines; while the passes come to more than PASSES_MAX, or an area has fewer than AREA_MIN_LINES lines, the smallest
- * area merges with its smaller neighbour.
+ * AREA_LINES lines, and an area under AREA_MIN_LINES merges with its smaller neighbour. While the passes come to more than
+ * PASSES_MAX, the area with the most lenses loses its lowest in LENS_KEEP, down to LENSES_MIN each; when even that is over the
+ * cap, the smallest area merges with its smaller neighbour.
  */
 export function reviewPlan(diff: string, body: string, lenses: readonly ReviewLens[]): ReviewPlan {
   const files = factsOf(diff);
   const lines = sum(files);
-  if (lines <= SMALL_LINES && files.length <= SMALL_FILES) return { tier: "small", lines, files: files.length, areas: [] };
+  if (lines <= SMALL_LINES && files.filter((f) => f.lines > 0).length <= SMALL_FILES) return { tier: "small", lines, files: files.length, areas: [] };
   const claims = body.trim().length >= BODY_CLAIMS_CHARS;
   const packed: Group[] = [];
   for (const g of groups(files, 0, AREA_LINES)) {
@@ -106,15 +138,32 @@ export function reviewPlan(diff: string, body: string, lenses: readonly ReviewLe
     if (last && last.lines + g.lines <= AREA_LINES) packed[packed.length - 1] = join(last, g);
     else packed.push(g);
   }
-  const passes = (): number => packed.reduce((n, g) => n + lensesOf(g, lenses, claims).length, 0);
+  const fewest = (): number => packed.reduce((n, g) => n + Math.min(LENSES_MIN, lensesOf(g, lenses, claims).length), 0);
+  let capped: ReviewPlan["capped"];
   for (;;) {
     let i = 0;
     for (let k = 1; k < packed.length; k++) if (packed[k]!.lines < packed[i]!.lines) i = k;
-    if (packed.length < 2 || (passes() <= PASSES_MAX && packed[i]!.lines >= AREA_MIN_LINES)) break;
+    if (packed.length < 2) break;
+    if (packed[i]!.lines >= AREA_MIN_LINES) {
+      if (fewest() <= PASSES_MAX) break;
+      capped = "areas";
+    }
     const j = i === 0 ? 1 : i === packed.length - 1 ? i - 1 : packed[i - 1]!.lines <= packed[i + 1]!.lines ? i - 1 : i + 1;
     const [a, b] = i < j ? [i, j] : [j, i];
     packed.splice(a, 2, join(packed[a]!, packed[b]!));
   }
-  const areas = packed.map((g) => ({ name: nameOf(g), files: g.files.map((f) => f.path), lines: g.lines, lenses: lensesOf(g, lenses, claims) }));
-  return { tier: areas.length > 1 ? "large" : "normal", lines, files: files.length, areas };
+  const kept = packed.map((g) => lensesOf(g, lenses, claims));
+  const passes = (): number => kept.reduce((n, l) => n + l.length, 0);
+  while (passes() > PASSES_MAX) {
+    // The area with the most lenses, the smaller of two alike, gives up its lowest-ranked one.
+    let i = -1;
+    for (const [k, l] of kept.entries()) {
+      if (l.length > LENSES_MIN && (i < 0 || l.length > kept[i]!.length || (l.length === kept[i]!.length && packed[k]!.lines < packed[i]!.lines))) i = k;
+    }
+    if (i < 0) break;
+    kept[i] = keepLenses(kept[i]!, kept[i]!.length - 1);
+    capped ??= "lenses";
+  }
+  const areas = packed.map((g, k) => ({ name: nameOf(g), files: g.files.map((f) => f.path), lines: g.lines, lenses: kept[k]! }));
+  return { tier: areas.length > 1 ? "large" : "normal", lines, files: files.length, areas, ...(capped && { capped }) };
 }

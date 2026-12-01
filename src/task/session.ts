@@ -26,7 +26,7 @@ import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
-import { giveBackCheck, routePass, runLane } from "../runner/core-route.ts";
+import { giveBackCheck, loadPassRouter, runLane } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
 import { buildTestLog } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
@@ -547,46 +547,73 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   };
   const earlierOf = deps.earlierCall ?? earlierCallOf;
   // A pass turn: fresh unless it continues an earlier pass call, counted on the run and the session, never noted as the run's call;
-  // a keyed one is noted on the run's passes record, and one a restart cut off takes back its call. A sibling pass goes to the
-  // runner passRoute picks (else the run's own), its follow-up or a call taken back to the runner of its call; one given back
-  // because that runner went away is routed again.
+  // a keyed one is noted on the run's passes record with the runner and model it was routed to, and one a restart cut off takes
+  // back its call. Sibling passes are routed over one view (loadPassRouter), so they spread over the runners with room; a
+  // follow-up or a call taken back goes to the runner and model of its call. One given back because its runner went away is
+  // routed again over a fresh view that counts the passes still placed.
   let passTurns = 0;
-  const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, docs: InputFile[], book: PassBook): PassContext => {
-    const logins = new Map<string, string>();
-    const own = run.runner?.login;
-    const routed = async (as: TurnAs): Promise<string | undefined> => (await routePass(db, task, tierOfModel(as.model))) ?? own;
+  const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, files: InputFile[], base: string, book: PassBook): PassCtx => {
+    const docs = files.filter(isDocFile), placedFiles: InputFile[] = [];
+    const placed = new Map<string, number>();
+    const own = run.runner?.login ?? null;
+    let router: ReturnType<typeof loadPassRouter> | null = null;
+    const routed = async (as: TurnAs, fresh: boolean): Promise<{ login: string; as: TurnAs } | null> => {
+      if (fresh || !router) router = loadPassRouter(db, task, own, placed);
+      const p = (await router)(tierOfModel(as.model));
+      return p && { login: p.login, as: p.tier === tierOfModel(as.model) ? as : { ...as, model: TIER_MODEL[p.tier] } };
+    };
+    const count = (login: string, n: number) => placed.set(login, (placed.get(login) ?? 0) + n);
     return {
       task, input, saved: book.record.plan, save: book.save,
-      place: async (files) => await w.placeInputs(db, at, input, files),
+      place: async (more) => {
+        placedFiles.push(...more);
+        await w.placeInputs(db, at, input, more);
+      },
+      treeChanged: () => book.record.treeChanged === true,
+      // Once per try whose passes ran (here, or before a restart): the record says when it was done.
+      restoreTree: async () => {
+        if (book.record.restored || (passTurns === 0 && !Object.keys(book.record.calls).length)) return false;
+        const changed = (await w.restoreTree?.(db, at, base)) ?? false;
+        await w.placeInputs(db, at, input, [...files, ...placedFiles]);
+        book.record.restored = true;
+        if (changed) book.record.treeChanged = true;
+        await book.flush();
+        return true;
+      },
       turn: async (text, as, resume = null, o = {}) => {
         await stopIfEnded();
         // Sequential passes run the item's code between turns, which could rewrite the maintainers' documents; siblings get them once, before the integrator.
         if (passTurns++ > 0 && docs.length && !o.sibling) await w.placeInputs(db, at, input, docs);
         const started = Date.now();
         // The call the pass had queued before a restart: its reply when open, the report asked again of its session when read.
-        const earlier = resume === null && o.key !== undefined ? book.take(o.key) : null;
+        const key = o.key;
+        const earlier = resume === null && key !== undefined ? book.take(key) : null;
         const was: EarlierCall = earlier ? await earlierOf(db, earlier.call) : "ended";
         let adopt = was === "open" ? earlier!.call : undefined;
         const from = was === "read" ? earlier!.call : resume;
         const prompt = was === "read" ? LOST_REPLY_MESSAGE : resume === null ? withNotes(text, at) : text;
-        let login = o.sibling ? (earlier && was !== "ended" ? earlier.login ?? own : from !== null ? logins.get(from) ?? own : await routed(as)) : undefined;
-        const key = o.key;
-        const queued = key === undefined ? undefined : async (id: string): Promise<void> => await book.note(key, id, login);
+        // The call taken back or continued, with the runner and model it ran on.
+        const prior = was !== "ended" ? earlier : from !== null && key !== undefined && book.record.calls[key]?.call === from ? book.record.calls[key] : undefined;
+        let to = !o.sibling ? null : prior?.login ? { login: prior.login, as: prior.model ? { ...as, model: prior.model } : as } : from !== null ? (own ? { login: own, as } : null) : await routed(as, false);
         let r: TurnReply;
         for (let reroutes = 0; ; reroutes++) {
+          const where = to;
+          if (where) count(where.login, 1);
+          const queued = key === undefined ? undefined : async (id: string): Promise<void> => await book.note(key, id, where?.login, where?.as.model);
           try {
             r = await deps.turn({
-              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }),
-              ...(input.reference && { reference: true }), ...(login && { sibling: { login } }),
+              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }),
+              ...(input.reference && { reference: true }), ...(where && { sibling: { login: where.login } }),
             });
             break;
           } catch (e) {
-            if (!login || from !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
-            login = await routed(as);
-            adopt = undefined;
+            if (!where || from !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
+          } finally {
+            if (where) count(where.login, -1);
           }
+          to = await routed(as, true);
+          adopt = undefined;
         }
-        if (login) logins.set(r.callId, login);
         await updateSession(db, s.id, { addTurns: 1, addCost: r.cost ?? 0 });
         await noteRun(db, run.id, { addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) });
         return { ...r, ms: Date.now() - started };
@@ -595,9 +622,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   };
   // The turn loop, under a passes plan when there is one: the plan's prompt, kind and turns, and its finish on the loop's end.
   // `own`: the kind's own prompt; `first`: the loop's first message from the prompt it runs with.
-  const loop = async (plan: PassPlan | null, c: Omit<TurnsCtx, "prompt" | "taskPrompt">, own: string, first: (p: string) => string): Promise<RunEnd> => {
+  // Passes may run the item's code, which can change the tree under the loop: it is put back at the seed first (restoreTree).
+  const loop = async (plan: PassPlan | null, pc: PassCtx | null, c: Omit<TurnsCtx, "prompt" | "taskPrompt">, own: string, first: (p: string) => string): Promise<RunEnd> => {
     if (plan && "end" in plan) return (ended = plan.end);
-    if (passTurns > 0 && c.docs.length) await w.placeInputs(db, c.ws, c.input, c.docs);
+    const restored = pc ? await pc.restoreTree() : false;
+    if (passTurns > 0 && !restored && c.docs.length) await w.placeInputs(db, c.ws, c.input, c.docs);
     const base = plan ? withNotes(plan.prompt, c.ws) : own;
     const end = await go({ ...c, prompt: first(base), taskPrompt: base, ...(plan && { kind: plan.kind, deps: { ...c.deps, turn: planTurn(c.deps, plan) } }) });
     return plan?.finish ? (ended = plan.finish(end)) : end;
@@ -623,8 +652,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const docs = files.filter(isDocFile);
       const own = await taskPrompt(input, ws);
       // Cut off in the passes, the try takes back their calls; cut off in the plan's loop, the plan is rebuilt from its record.
-      const plan = cut.record && kind.passes ? await kind.passes(db, passContext(ws, session, input, docs, passBook(db, run.id, cut.record, true))) : null;
-      return await loop(plan, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own, (p) => p);
+      const pc = cut.record && kind.passes ? passContext(ws, session, input, files, resumed.ref, passBook(db, run.id, cut.record, true)) : null;
+      const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
+      return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own, (p) => p);
     }
     const cont = await continuation(db, task, run, kind, w);
     if (cont) {
@@ -638,13 +668,14 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const own = await taskPrompt(input, ws);
       // A stop in a passes plan's loop goes on in that loop: the plan is rebuilt from the stopped run's record, kept on this run too.
       const kept = kind.passes ? await loadPassRecord(db, cont.runId) : null;
-      let plan: PassPlan | null = null;
+      let plan: PassPlan | null = null, pc: PassCtx | null = null;
       if (kept?.plan != null && kind.passes) {
-        const book = passBook(db, run.id, { plan: kept.plan, calls: {} });
-        await book.save(kept.plan);
-        plan = await kind.passes(db, passContext(ws, session, input, docs, book));
+        const book = passBook(db, run.id, { plan: kept.plan, calls: {}, ...(kept.restored && { restored: true }), ...(kept.treeChanged && { treeChanged: true }) });
+        await book.flush();
+        pc = passContext(ws, session, input, files, cont.seed.ref, book);
+        plan = await kind.passes(db, pc);
       }
-      return await loop(plan, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own,
+      return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own,
         (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note)}`);
     }
     const seed = await seedOf(db, task, kind, d);
@@ -660,8 +691,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A fresh try runs the kind's passes from the start, keeping them on the run as they go; a record an earlier executor of the
     // run kept is dropped, so a later restart does not rebuild a plan the tree no longer matches.
     if (kind.passes && run.workspaceId !== null) await savePassRecord(db, run.id, null);
-    const plan = kind.passes ? await kind.passes(db, passContext(ws, session, input, docs, passBook(db, run.id, { plan: null, calls: {} }))) : null;
-    return await loop(plan, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
+    const pc = kind.passes ? passContext(ws, session, input, files, seed.ref, passBook(db, run.id, { plan: null, calls: {} })) : null;
+    const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
+    return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
     // A stop withdraws the run's calls and ends a read-only workspace, which the layers raise as their failure: it is the stop.
@@ -685,12 +717,14 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
 
 /** The times a sibling pass whose runner went away is routed again before its review fails as infra. */
 const PASS_REROUTES = 3;
+/** The model a pass runs on when it falls back to a tier other than its own (passRouter). */
+const TIER_MODEL: Record<Tier, string> = { top: "opus", mid: "sonnet", small: "haiku" };
 
 /** The turn of a passes plan's loop: with the plan's prompt, told to the plan with its time. */
 function planTurn(deps: SessionDeps, plan: Extract<PassPlan, { prompt: string }>): SessionDeps["turn"] {
   return async (o) => {
     const started = Date.now();
-    const r = await deps.turn({ ...o, as: plan.as });
+    const r = await deps.turn({ ...o, ...(plan.as && { as: plan.as }) });
     await plan.onTurn?.(r, Date.now() - started);
     return r;
   };
@@ -703,9 +737,13 @@ function planTurn(deps: SessionDeps, plan: Extract<PassPlan, { prompt: string }>
 type PassBook = {
   record: PassRecord;
   take(key: string): PassRecord["calls"][string] | null;
-  note(key: string, call: string, login: string | undefined): Promise<void>;
+  note(key: string, call: string, login: string | undefined, model: string | undefined): Promise<void>;
   save(plan: unknown): Promise<void>;
+  /** Writes the record as it is. */
+  flush(): Promise<void>;
 };
+/** A pass context with the session's own step: the tree put back at the seed before the plan's loop, true when it ran now. */
+type PassCtx = PassContext & { restoreTree(): Promise<boolean> };
 
 function passBook(db: Db, runId: number, record: PassRecord, earlier = false): PassBook {
   const left = new Map(earlier ? Object.entries(record.calls) : []);
@@ -722,10 +760,11 @@ function passBook(db: Db, runId: number, record: PassRecord, earlier = false): P
       left.delete(key);
       return c;
     },
-    note: async (key, call, login) => {
-      record.calls[key] = { call, ...(login && { login }) };
+    note: async (key, call, login, model) => {
+      record.calls[key] = { call, ...(login && { login }), ...(model && { model }) };
       await write();
     },
+    flush: write,
     save: async (plan) => {
       record.plan = plan;
       await write();

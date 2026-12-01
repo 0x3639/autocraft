@@ -431,25 +431,46 @@ export function routeTasks(v: RouteView, tasks: readonly { task: Task; row: Item
 
 // ---- a review's specialist passes -------------------------------------------------------------------------------------------
 
+/** Where a specialist pass runs: the login, and the tier its model is of. */
+export type PassPlace = { login: string; tier: Tier };
+
+/** The tiers from the smallest up. */
+const TIERS_UP: readonly Tier[] = ["small", "mid", "top"];
+
 /**
- * The login a specialist pass of a running review goes to, by the review task's own rules (routeTasks) with the pass's tier:
- * a shared runner whose user opted in for the repo, the task and the item, the one with the most room first; then the runner of
- * who asked for the review, the approver's or the starter's; an author's only when no other has room. Null when none has room
- * now: the pass then queues for the review's own runner, as its turns do. Counts the claim in `v`, so one review's passes
- * spread over the runners with room.
+ * The router of one review's specialist passes over one view, so every pass it places counts against the room of the next
+ * (take) and the passes spread over the runners with room. A pass goes by the review task's own rules (routeTasks) with the
+ * pass's tier: a shared runner whose user opted in for the repo, the task and the item, the one with the most room first; then
+ * the runner of who asked for the review, the approver's or the starter's; an author's only when no other has room. When none
+ * has room now the pass queues for `own`, the review's own runner, on the lowest tier at or above the pass's that its runners
+ * offer (the pass's own when they offer none), so it is not given back for a model that runner lacks. Null with no `own` then.
+ * `row` null (an item with no row) routes every pass to `own`.
  */
-export function passRoute(v: RouteView, task: Task, row: ItemRow, tier: Tier, authors: ReadonlySet<string>): string | null {
-  const route = (may: (login: string) => boolean) => optedInRoute(v, task, row, may, [tier]) ?? (personsTask(task, row) ? ownRoute(v, task, row, may, [tier]) : null);
-  return (route(mayJudge(task.kind, task.scope, authors)) ?? route(anyone))?.login ?? null;
+export function passRouter(v: RouteView, task: Task, row: ItemRow | null, authors: ReadonlySet<string>, own: string | null): (tier: Tier) => PassPlace | null {
+  const ownTiers = new Set(own ? v.snapshot.runners.filter((r) => lower(r.login) === lower(own) && takesCalls(r) && r.harness === "claude").flatMap((r) => [...tiersOf(r.models, v.accepted)]) : []);
+  return (tier) => {
+    if (row) {
+      const route = (may: (login: string) => boolean) => optedInRoute(v, task, row, may, [tier]) ?? (personsTask(task, row) ? ownRoute(v, task, row, may, [tier]) : null);
+      const r = route(mayJudge(task.kind, task.scope, authors)) ?? route(anyone);
+      if (r) return { login: r.login, tier };
+    }
+    if (!own) return null;
+    take(v, own, false);
+    return { login: own, tier: TIERS_UP.slice(TIERS_UP.indexOf(tier)).find((t) => ownTiers.has(t)) ?? tier };
+  };
 }
 
-/** passRoute with the view, the item's row and its authors read now. Null also for an item with no row. */
-export async function routePass(db: Db, task: Task, tier: Tier): Promise<string | null> {
+/**
+ * passRouter with the view, the item's row and its authors read now. `placed`: the review's passes already queued or running,
+ * by login, which the view does not count (a sibling call is no run), counted as taken.
+ */
+export async function loadPassRouter(db: Db, task: Task, own: string | null, placed: ReadonlyMap<string, number> = new Map()): Promise<(tier: Tier) => PassPlace | null> {
   const row = await loadItemRow(db, task.item);
-  if (!row) return null;
   const id = taskPromptId(task);
-  const authors = id && judges(id) ? (await loadItemAuthors(db, [task.item])).get(itemId(task.item)) ?? [] : [];
-  return passRoute(await loadRouteView(db, Date.now()), task, row, tier, new Set(authors.map(lower)));
+  const authors = row && id && judges(id) ? (await loadItemAuthors(db, [task.item])).get(itemId(task.item)) ?? [] : [];
+  const v = await loadRouteView(db, Date.now());
+  for (const [login, n] of placed) v.pending.set(lower(login), (v.pending.get(lower(login)) ?? 0) + n);
+  return passRouter(v, task, row, new Set(authors.map(lower)), own);
 }
 
 // ---- a bound call whose runner went away ---------------------------------------------------------------------------------------
