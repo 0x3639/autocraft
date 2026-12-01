@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, itemId, proposalOf, triesKey } from "./contract.ts";
+import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, Cause, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type UnreadEnd } from "../task/contract.ts";
@@ -293,6 +293,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (row.mergeStarted && row.mergeStarted.head !== event.head) row.mergeStarted = null;
       if (!event.own) {
         if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
+        // A carry is for the head GitHub refused the push at: at a new head the work goes on here, and is carried again if refused.
+        if (row.carry && row.carry.head !== event.head) row.carry = null;
         // Someone else's push: a pushing task works from a head that is gone, and a review of the old head says nothing of the new.
         for (const t of liveList(f)) {
           if (t.headAtStart === event.head) continue;
@@ -334,13 +336,24 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "closed":
       row.requests = [];
       break;
+    case "carried": {
+      // The carrying PR takes the work once, before anyone started it here; its requests run on this PR from its head.
+      if (row.goal !== null || row.started !== null || row.requests.length) break;
+      const m = event.moved;
+      Object.assign(row, {
+        goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
+        weight: m.weight, parts: m.parts, requests: m.requests.map(({ taskId: _, ...spec }) => ({ ...spec, item: row.item, headAtStart: null })), triesSince: event.at,
+      });
+      it.line = `Carries ${itemId(event.from)} by ${event.author}, whose commits it keeps; its work goes on here`;
+      break;
+    }
     case "permissions-granted":
       // The push GitHub refused for the identity's permissions is tried again: its failed-twice or cannot-push question's
       // cause is gone (causeHolds counts tries and reads cannot-push from triesSince).
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, parked: null, triesSince: event.at });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, parked: null, triesSince: event.at });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -387,7 +400,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f));
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), onFork(f));
       // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
       // at the head counts as the failed try that asks.
@@ -401,7 +414,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "run-lost": {
       const task = ctx.task;
       if (!task || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f));
+      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), onFork(f));
       break;
     }
     case "merge-event": {
@@ -502,6 +515,8 @@ const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "the head");
 const NO_STOPS: taskData.TaskStops = { wentOn: 0, pending: null };
 
 const prDefaultHead = (f: Facts | null): string | null => (f?.kind === "pr" ? f.github.defaultHead : null);
+/** An open PR whose branch is on the author's fork. */
+const onFork = (f: Facts | null): boolean => f?.kind === "pr" && f.github.fork && f.github.state === "open";
 
 /**
  * The cause of a `cannot` a task's end found. A PR's `package-sources` also records the default branch's head (`defaultHead`): the
@@ -513,9 +528,9 @@ function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null)
 
 /**
  * `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). `stops`: the task's progress
- * stops before this run. `defaultHead`: a PR's default-branch head now (cannotCause).
+ * stops before this run. `defaultHead`: a PR's default-branch head now (cannotCause). `fork`: the PR is open on the author's fork (carries).
  */
-function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null): void {
+function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null, fork: boolean): void {
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
@@ -523,6 +538,10 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
+      if ((end.cannot.rule === "fork-workflows" || end.cannot.rule === "cannot-push") && carries(row, task, fork)) {
+        carryOut(it, task, end.cannot.detail, at);
+        return;
+      }
       if (!fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX })) return;
       it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: cannotCause(task, end.cannot, defaultHead) });
       return;
@@ -573,7 +592,10 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       reviewEnds(row, task, result, false);
       const body = result.reply ?? (task.kind === "do" ? result.summary : null);
       if (body) postReply(it, task, result, body);
-      if (task.kind === "conflict" && task.requestedBy && result.landing) updateRefused(it, task, result, result.landing);
+      if (task.kind === "conflict" && task.requestedBy && result.landing) {
+        if (carries(row, task, fork)) carryOut(it, task, landingWhy(result.landing), at);
+        else updateRefused(it, task, result, result.landing);
+      }
       break;
     }
     case "needs-decision": {
@@ -611,13 +633,39 @@ function cannotText(c: CannotBlock): string {
 }
 
 /**
+ * Whether a push GitHub refuses for good on the PR's branch carries the PR to a pull request of AutoCraft's own (src/item/carry.ts)
+ * instead of stopping: the PR is open on the author's fork, carries nothing yet, and a person started or approved it. An item only
+ * the automatic rule took up, or nobody started, is not carried: a person's push or answer settles it there.
+ */
+function carries(row: ItemRow, task: Task, fork: boolean): boolean {
+  return row.kind === "pr" && fork && row.carry === null && task.headAtStart !== null && startedByPerson(row);
+}
+
+/**
+ * Carries the PR (ItemRow.carry): next() sends the carry, which moves the item's work to the new pull request. The refused task, when
+ * a person asked for it, goes first among the moved requests, so it runs there; work next() starts follows from the moved goal.
+ */
+function carryOut(it: Intent, task: Task, why: string, at: string): void {
+  const row = it.row;
+  row.carry = { head: task.headAtStart!, at, why };
+  if (task.requestedBy) {
+    const again: TaskSpec = { item: task.item, kind: task.kind, scope: task.scope, pushes: task.pushes, instruction: task.instruction, trigger: task.trigger, requestedBy: task.requestedBy, headAtStart: null };
+    row.requests = [again, ...row.requests];
+  }
+  it.line = `AutoCraft cannot push to the author's fork (${why}): it carries the pull request in a pull request of its own`;
+}
+
+const landingWhy = (landing: NonNullable<TaskResult["landing"]>): string =>
+  landing.why === "fork-workflows" ? t("the branch is on the author's fork, and {detail}", { detail: landing.detail }) : landing.detail;
+
+/**
  * A person's `update` that the branch cannot take from AutoCraft (its landing refusal): the work they asked for after it needs the
  * merged head, so it is dropped rather than run on the old one, and the reply says why.
  */
 function updateRefused(it: Intent, task: Task, result: TaskResult, landing: NonNullable<TaskResult["landing"]>): void {
   const after = it.row.requests.filter((s) => s.trigger.afterUpdate);
   it.row.requests = it.row.requests.filter((s) => !s.trigger.afterUpdate);
-  const why = landing.why === "fork-workflows" ? t("the branch is on the author's fork, and {detail}", { detail: landing.detail }) : landing.detail;
+  const why = landingWhy(landing);
   const body = after.length
     ? t("The default branch was not merged into the pull request: {why}. The work asked for after the update did not run, as it needs the merged head. The author can merge the default branch into their branch; send the work again after that.", { why })
     : t("The default branch was not merged into the pull request: {why}. The author can merge the default branch into their branch.", { why });

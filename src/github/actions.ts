@@ -43,6 +43,10 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "fixissue-pr": "Opened PR",
   "implement-push": "Pushed",
   "implement-pr": "Opened PR",
+  // A fork's PR AutoCraft carries in one of its own (src/item/carry.ts).
+  "carry-push": "Pushed",
+  "carry-pr": "Opened PR",
+  "carry-close": "Closed PR",
   "implement-comment": "Commented",
   "fork-create": "Forked",
   "ci-run-approve": "Approved CI run",

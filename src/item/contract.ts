@@ -18,6 +18,10 @@ export const itemId = (k: ItemKey): ItemId => `${k.repo}#${k.number}`;
  * item's own close of a PR that carries no change share it, so a green head closes the PR once.
  */
 export const redMainCloseKey = (pr: ItemKey, main: string): string => `red-main:close:${itemId(pr)}@${main}`;
+/** AutoCraft's branch in the base repository that carries PR `number` (ItemRow.carry); it names no person. */
+export const carryBranch = (number: number): string => `autocraft/carry-${number}`;
+/** The key of the effect that carries `pr` at `head`: one carry per head. */
+export const carryKey = (pr: ItemKey, head: string): string => `carry:${itemId(pr)}@${head}`;
 /** Where a person acted. */
 export type Surface = "github" | "discord" | "agent" | "dashboard" | "cli";
 /** Where an intent came from: a person on a surface, the automatic merge rule, the Fix red main approval, or the cut-over. */
@@ -170,9 +174,10 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
  * and `reason` the last reading; the registered poll re-reads it. `what: "deps"`: the head's dependency manifests (src/deps)
- * are not read yet; the same poll reads them.
+ * are not read yet; the same poll reads them. `what: "carry"`: AutoCraft opens the pull request that carries this one
+ * (ItemRow.carry) and closes this one; `reason` says why it cannot push here.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 /** `hidden`: the item is in a repo the waiting item's viewers may not see; it is shown without its name. */
 export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "car-landing" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
@@ -407,6 +412,14 @@ export type MergeRefused = { head: string; at: string; reason: string; canClear:
 export type MergeHeld = { head: string; at: string; batch: number; reason: string };
 /** A conflict resolution a batch judged: its commit (null: the head as it was) and the default branch head it no longer merges with. */
 export type ResolutionConflict = { main: string; commit: string | null };
+/**
+ * A fork's pull request AutoCraft carries (src/item/carry.ts): GitHub refuses AutoCraft's push to its branch for good at `head`
+ * (`why`), and a person started or approved work that needs that push. AutoCraft opens a pull request from its own branch in the
+ * base repository at that head, which keeps the author's commits, moves the item's work there (`Carried`) and closes this one.
+ */
+export type Carry = { head: string; at: string; why: string };
+/** What the carrying pull request takes over from the carried one, as it was when the carry was sent. */
+export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "parts" | "requests">;
 
 export type ItemRow = {
   item: ItemKey;
@@ -452,6 +465,8 @@ export type ItemRow = {
   redMain: FailingTest[] | null;
   /** A person's `ignore`s (design 7.1): the links to these items that the PR goes on without. */
   ignored: Ignored[];
+  /** Set while AutoCraft carries the PR to a pull request of its own (Carry); a push by someone else clears it. */
+  carry: Carry | null;
   version: number;
   updatedAt: string;
 };
@@ -926,6 +941,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "links-changed"; from: ItemKey }
   /** The app's permissions on the owner's repositories changed, and the item's failed-twice question came from a push GitHub refused for them: the tries reset. */
   | { kind: "permissions-granted"; owner: string }
+  /** AutoCraft opened this PR to carry `from` by `author` (ItemRow.carry): it takes over `from`'s work (`moved`). */
+  | { kind: "carried"; from: ItemKey; author: string; moved: Carried }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   | { kind: "run-ended"; taskId: number; runId: number }
   | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string }

@@ -235,6 +235,10 @@ function waitSaid(wait: Wait): Said {
           const reviewer = d.reviewer ?? t("A reviewer");
           return said(t("{reviewer} requested changes; ends when they approve or dismiss the review.", { reviewer }), t("{reviewer} requested changes", { reviewer }));
         }
+        case "carry": {
+          const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
+          return said(t("AutoCraft cannot push to the author's fork{reason}: it opens a pull request of its own that keeps the author's commits, and closes this one; the work goes on there.", { reason }), t("Carried to a pull request of AutoCraft's own"));
+        }
         case "mirror": return said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives."), t("Waiting for the mirror to catch up with GitHub"));
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
         case "upstream": {

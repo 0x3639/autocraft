@@ -135,7 +135,7 @@ function facts(over: Partial<PrFacts> = {}): PrFacts {
   const row: ItemRow = {
     item: { repo: "acme/widget", number: 7 }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: MIRA, approved: MIRA,
     acceptedHead: "aaa1111", seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, mergeHeld: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW,
+    mergeRefused: null, mergeHeld: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 1, updatedAt: NOW,
   };
   const ready = { first: "mira", ready: true };
   return {

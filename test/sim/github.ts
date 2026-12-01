@@ -7,6 +7,8 @@ import { AUTO_RULE, itemId, refs, type FailingTest, type ItemId, type ItemKey } 
 import { queueOf, type MergeAdapter, type MergeEvent, type MergePass } from "../../src/merge/adapter.ts";
 import type { GateDeps } from "../../src/task/gate.ts";
 import { writeRedMainOpen, type RedMainGithub } from "../../src/item/red-main-pr.ts";
+import { writeCarry, type CarryGithub } from "../../src/item/carry.ts";
+import { eventApplied } from "../../src/data/item/index.ts";
 import type { Surface } from "../../src/item/contract.ts";
 import { setRepoSwitches } from "../../src/data/control/repos.ts";
 import { setMainFixApproval } from "../../src/data/control/mainfix-approval.ts";
@@ -336,6 +338,22 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     return { ok: true, head: input.commit };
   };
 
+  // A carry opens AutoCraft's own PR at the carried head and closes the carried one.
+  const carryGithub: CarryGithub = {
+    async open(_db, c) {
+      const open = [...state.items.values()].find((x) => x.key.repo === c.item.repo && x.branch === c.branch && x.state === "open");
+      const pr = open ?? await newItem({ repo: c.item.repo, author: SIM_APP, kind: "pr", branch: c.branch, title: c.title, body: c.body, head: c.head });
+      return { number: pr.key.number, url: `https://github.com/sim/${pr.key.repo}/pull/${pr.key.number}` };
+    },
+    mirror: async (_db, pr) => state.items.has(itemId(pr)),
+    async close(_db, item) {
+      const it = itemOf(item);
+      if (it.state !== "open") return "not-open";
+      await ended(it, "closed", SIM_APP, null);
+      return "closed";
+    },
+  };
+
   const redMainGithub: RedMainGithub = {
     async open(_db, e) {
       const open = [...state.items.values()].find((x) => x.key.repo === e.item.repo && x.branch === e.branch && x.state === "open");
@@ -411,6 +429,12 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
         record({ item: e.item, kind: e.kind, as });
         for (const other of state.items.values()) if (other.branch === e.branch && other.key.repo === e.item.repo && other.state === "open") await ended(other, "closed", SIM_APP, null);
         return { ok: true, result: null };
+      }
+      // The real writer: it opens the carrying PR, moves the work there and closes the carried one.
+      case "carry-pr": {
+        const out = await writeCarry(state.db, e, row, { github: carryGithub, send: (_db, ev) => send(state, ev), applied: eventApplied, now: () => new Date(clock.ms()) });
+        record({ item: "number" in out ? { repo: e.item.repo, number: out.number } : e.item, kind: e.kind, as, head: e.head });
+        return { ok: true, result: out };
       }
       case "request-merge":
         return { ok: true, result: null };

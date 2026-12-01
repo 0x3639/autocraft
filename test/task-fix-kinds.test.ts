@@ -28,7 +28,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
   const row: ItemRow = {
     item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: null, acceptedHead: HEAD, seenHead: null, weight: 5,
     parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, triesSince: null,
-    wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 0, updatedAt: T0,
+    wait: null, parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 0, updatedAt: T0,
   };
   const s = { row, tasks: new Map<number, Task>(), runs: new Map<number, TaskRun>(), lines: [] as string[], asked: [] as Question[] };
   let ids = 0;

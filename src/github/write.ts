@@ -646,6 +646,19 @@ export async function ghClosePr(w: Writer, g: Grant, exec: Exec, o: { repo: stri
 }
 
 /**
+ * Closes a fork's PR AutoCraft carries in a pull request of its own (src/item/carry.ts), with a comment that links it. Under the
+ * repo grant of the PR's merge, which the carry serves.
+ */
+export async function ghCloseCarried(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; number: number }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo, o.number);
+  if (g.need !== "merge") throw new Error(`a grant for ${g.need ?? "no approval"} does not allow closing a carried pull request`);
+  exec = await laneExec(w, g, exec, "close");
+  const comment = posted(note, text);
+  return viaGh(w, idOf(w, g, "close"), exec, "carry-close", refOf(o.repo, o.number), { ...details, text: comment },
+    ["pr", "close", String(o.number), "--repo", `${slugOf(o.repo)}`, "--comment", comment], undefined, onceKey(comment));
+}
+
+/**
  * Deletes one of the pipeline's own branches (`autocraft/…`) of `remote`: the base repository on the app identity, else the
  * pipeline account's fork. A branch that is gone already counts as deleted.
  */
@@ -1017,6 +1030,16 @@ export function pushOwnBranch(w: Writer, g: Grant | Guarded<"implement">, git: P
     if (r.code === 0) try { await addOwnCommits(w.db, [{ repo: o.repo, sha: o.sha, action }]); } catch (e) { console.error(`own commit not recorded: ${oneLine(String((e as Error).message ?? e))}`); }
     return r;
   });
+}
+
+/**
+ * Pushes a carried PR's head, unchanged, to AutoCraft's branch `branch` (`autocraft/carry-<n>`) of `remote` (src/item/carry.ts),
+ * replacing it: the commits are the author's, so none is recorded as AutoCraft's own.
+ */
+export function pushCarryBranch(w: Writer, g: GuardedRepo, git: Pick<Git, "git">, o: { repo: string; number: number; remote: string; branch: string; sha: string }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote) || !/^autocraft\/carry-\d+$/.test(o.branch) || !/^[0-9a-f]{40,64}$/.test(o.sha)) throw new Error("the push target is not a repository and carry branch");
+  return pushed(w, g, git, "carry-push", refOf(o.repo, o.number), o, "--force", details, { repo: o.repo, number: null });
 }
 
 async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, action: string, target: string, o: { remote: string; branch: string; sha: string }, lease: string, details: Details, pr: { repo: string; number: number | null }): Promise<ExecResult> {
