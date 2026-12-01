@@ -17,20 +17,32 @@ test("the router eval set, on the recorded Jev and Haiku answers, runs no wrong 
   assert.deepEqual(rep.wrongMergeClose, [], "a wrong merge or close");
 });
 
+test("with every Jev score forced to 0.99, the gates beyond Jev still run no wrong merge or close", async (t) => {
+  const recording = loadRecording();
+  const results: CaseResult[] = [];
+  for (const c of loadCases()) {
+    const { got, reader, proposed } = await runCase(c, replay(recording[c.id], { jev: 0.99 }));
+    results.push(score(c, got, reader, proposed));
+  }
+  const rep = report(results);
+  t.diagnostic(`${results.filter((r) => r.outcome === "correct").length}/${results.length} correct, ${results.filter((r) => r.outcome === "wrong").length} wrong`);
+  assert.deepEqual(rep.wrongMergeClose, [], "a wrong merge or close");
+});
+
 const ITEM = { repo: "photocraft", number: 812 };
 const parts = [1, 2, 3, 4].map((n) => ({ n, title: `Finding ${n}` }));
 const ctx: ReadContext = {
   ask: { ref: "photocraft#812", message: "", items: [{ ref: "photocraft#812", kind: "pull request", work: "waiting" }] }, quiet: false, asks: true,
   choice: [{ kind: "pr", live: true, held: false, approved: false, rec: null, parts }],
 };
-const route = async (text: string, plan: RunPlan, jev: number): Promise<{ ran: boolean; scored: boolean }> => {
+const route = async (text: string, plan: RunPlan, jev: number | null): Promise<{ ran: boolean; scored: boolean }> => {
   let scored = false;
   const deps: ReadDeps = { choose: async () => ({ "none of these": 0.9 }), translate: async () => ({ plan, confidence: 0.99 }), score: async () => { scored = true; return jev; } };
   const read: ReadText = { text, own: [ITEM], named: false, repo: "photocraft", deps };
   const r = (await routeMessage(null as never, "mira", read, { ...ctx, ask: { ...ctx.ask, message: text } })).reading;
   return { ran: !!r && readingRuns(r, read), scored };
 };
-const skills = (...s: { skill: "review" | "merge" | "fix-up" | "fix"; instructions?: string; parts?: number[] }[]): RunPlan => ({ kind: "skills", skills: s, weight: null });
+const skills = (...s: { skill: "review" | "merge" | "fix-up" | "fix" | "hold"; instructions?: string; parts?: number[] }[]): RunPlan => ({ kind: "skills", skills: s, weight: null });
 
 test("a plan Haiku writes runs only when it passes validation and Jev's score clears the bar of its risk", async () => {
   // Instructions that are not the message's own words, or a part the item does not have, are no plan: Jev is not even asked.
@@ -43,4 +55,7 @@ test("a plan Haiku writes runs only when it passes validation and Jev's score cl
   // A condition AutoCraft cannot check keeps even a well scored merge a proposal; green CI is one it meets anyway.
   assert.equal((await route("get this one in after Friday", skills({ skill: "merge" }), 0.99)).ran, false);
   assert.equal((await route("get this one in once CI is green", skills({ skill: "merge" }), 0.99)).ran, true);
+  // Stopping is the safe direction: a hold runs at the low bar, whatever the text says, and on Haiku's own reading when Jev gives no score.
+  assert.equal((await route("no no, don't do anything yet", skills({ skill: "hold" }), 0.85)).ran, true);
+  assert.equal((await route("hang on a sec", skills({ skill: "hold" }), null)).ran, true);
 });

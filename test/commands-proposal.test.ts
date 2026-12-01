@@ -83,6 +83,10 @@ test("a proposal holds nothing: a merge-approved PR plans its next step beside i
   const head = "f".repeat(40);
   await w.db.script(`UPDATE items SET head_oid = '${head}' WHERE repo = 'app' AND number = 1`);
   await w.db.script(`UPDATE pr_checks SET head_oid = '${head}' WHERE repo = 'app' AND number = 1`);
+  // A yes that arrives after the head moved, before the item saw it, does not run the proposal on the new code.
+  const late = await send("yes", blank);
+  assert.equal(late.kind, "refused");
+  assert.match(late.kind === "refused" ? late.line : "", /stale/);
   await reduceItem(w.db, { item, at: LATER, kind: "head-moved", head, own: false, pusher: "regular" });
   const gone = (await questionsOf(w.db, item)).at(-1);
   assert.equal(gone?.state, "withdrawn");

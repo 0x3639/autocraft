@@ -1,11 +1,12 @@
 // run_skill: a structured skill request applies the same commands as the equivalent words, with the same confirmation line,
-// and its instructions are never read for command words. A skill that is not runnable yet sends nothing.
+// and its instructions are never read for command words. A name that is no skill sends nothing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
 import { request, type RequestStore } from "../src/commands/request.ts";
 import type { Facts, ItemEvent, ItemRow, Reduced, View } from "../src/item/contract.ts";
 import { runSkillV2 } from "../src/dash/mcp/v2.ts";
+import { skillCommands } from "../src/commands/skill.ts";
 import type { User } from "../src/dash/types.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
@@ -41,7 +42,7 @@ function world() {
 
 const opts = (w: ReturnType<typeof world>) => ({ store: w.store, readers: false as const, now: () => AT });
 
-test("run_skill applies the skill as its words would, with the same confirmation, and an unavailable skill sends nothing", async () => {
+test("run_skill applies the skill as its words would, with the same confirmation, and a name that is no skill sends nothing", async () => {
   const words = "merge main first, then rename the flag to --strict";
   const s = world();
   const r = await runSkillV2(null as never, USER, { item: ITEM, skill: "fix-up", instructions: words, approveMerge: true }, opts(s));
@@ -57,7 +58,17 @@ test("run_skill applies the skill as its words would, with the same confirmation
   assert.equal(r.text, typed.kind === "applied" ? typed.items.map((x) => x.line).join("\n") : "");
 
   const p = world();
-  const plan = await runSkillV2(null as never, USER, { item: ITEM, skill: "plan" }, opts(p));
-  assert.equal(plan.ok, false);
+  const none = await runSkillV2(null as never, USER, { item: ITEM, skill: "deploy" }, opts(p));
+  assert.equal(none.ok, false);
   assert.equal(p.events.length, 0);
+});
+
+test("run_skill runs plan and its sequences, the merge approval carried into the plan", () => {
+  const plan = (name: string, a: { instructions?: string; approveMerge?: boolean } = {}) => {
+    const r = skillCommands(name, a, "photocraft");
+    return r.ok ? r.commands : r.line;
+  };
+  assert.deepEqual(plan("review and plan and merge"), [{ word: "plan", reviewFirst: true, thenMerge: true }]);
+  assert.deepEqual(plan("review and plan", { instructions: "keep the old flag" }), [{ word: "plan", reviewFirst: true, instructions: "keep the old flag" }]);
+  assert.deepEqual(plan("plan", { instructions: "keep the old flag", approveMerge: true }), [{ word: "plan", instructions: "keep the old flag", thenMerge: true }]);
 });

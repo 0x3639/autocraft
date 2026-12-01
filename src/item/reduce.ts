@@ -363,13 +363,13 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       // A proposal never replaces a question the item core asked: request() sends one only beside no open question or a proposal.
       if (q && !proposalOf(q)) return { ...it, row: row0, refused: `${event.by.login}: ${event.text} (not clear; question ${q.id} stays open)` };
       const head = f?.kind === "pr" ? f.github.head : null;
-      const ask: Ask = { kind: "recommendation", text: event.line, recommendation: event.recommendation, cause: { kind: "recommendation", head, taskId: null, proposal: { from: event.by.login } }, inbox: [event.by.login] };
+      const ask: Ask = { kind: "recommendation", text: event.line, recommendation: event.recommendation, cause: { kind: "recommendation", head, taskId: null, proposal: { from: event.by.login, via: event.by.via } }, inbox: [event.by.login] };
       return { ...it, asks: [ask], ...newerMessage(q, event.by.login) };
     }
     case "answer": {
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
-      if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...newerMessage(q, event.by.login) };
+      if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
       const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked });
       const out = commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the

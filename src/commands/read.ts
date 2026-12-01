@@ -1,16 +1,20 @@
 // The chat router (design 5-7): every message the exact match (parse.ts) does not read, on every surface, becomes a run plan over the
 // skills registry. Jev first: the caller lists what the items can run now (read-choice.ts, over a ReadContext it loads) and Jev
 // picks one with a single choice question, server side, with no Task Runner; choices whose plans run the same commands count as one.
-// When Jev's choice does not run (unsure, "none of these", or no answer), Haiku writes the plan as JSON (command.read): on another
-// user's free Interactive slot first, else on the sender's own Task Runner (the call's fallback, outside its slots), never on other
-// users' pipeline slots; for a quiet item only on the sender's own Task Runner (a bound call). Haiku's plan must pass validatePlan (every skill applies, parts exist,
-// instructions are the message's own words, no item the message does not name), and Jev scores whether the message asks for
-// exactly it, with its lead over Jev's most probable other choice.
+// A high-risk choice (a merge, a close, a yes that may run one) also needs Jev's text-only score of exactly that command: the
+// choice question shows the item's recommendation, model-written text that must not talk Jev into a merge.
+// When Jev's choice does not run (unsure, "none of these", or no answer), Haiku writes the plan as JSON (command.read): on a free
+// Interactive slot of a shared runner first (another user's; a runner whose settings take everything has one unless its user set
+// the number, interactive-slots.ts), else on the sender's own Task Runner (the call's fallback, outside its slots), never on other
+// users' pipeline slots; for a quiet item only on the sender's own Task Runner (a bound call). Haiku's plan must pass validatePlan
+// (every skill applies, parts exist, instructions are the message's own words, no item the message does not name), and Jev scores
+// whether the message asks for exactly it, with its lead over Jev's most probable other choice.
 //
 // A reading runs only when (readingRuns): Jev's score clears the bar of the plan's risk (READ_BARS: low 0.8, medium 0.9, high 0.95)
-// with a lead of READ_MARGIN; the plan is on the message's own items; and the text holds no condition, hedge, negation or question,
-// apart from conditions the plan's workflow meets anyway (green CI beside a merge). A hold runs whatever the text says, a question
-// is only answered, and a plan that only carries out the message as instructions may hold the message's own not, if and when.
+// with a lead of READ_MARGIN; the plan is on the message's own items; and the text holds no hedge, negation, condition or question,
+// apart from conditions the plan's workflow meets anyway (green CI beside a merge). A plan that only holds runs at the low bar
+// whatever the text says, on Haiku's own confidence when Jev gives no score; a question is only answered, and a plan that only
+// carries out the message as instructions may hold the message's own not, if and when.
 // When nothing runs, the caller proposes Jev's choice (and the next one at READ_SECOND_SCORE or more), or Haiku's plan; when no Task
 // Runner was free for Haiku, the reply gives that reason. The text goes only into the calls, whose recorded texts are deleted when
 // they end.
@@ -67,8 +71,6 @@ export type ReadText = {
   own: readonly ItemRef[];
   /** The message names its items itself (a surface with no item of its own): a plan names none, and runs on exactly `own`. */
   named: boolean;
-  /** The exact match found a condition beside the text's command (parseComment): a reading is only proposed. */
-  condition?: boolean;
   /** An item of the message is approved for merge: a fix keeps the approval, so a reading that fixes merges after it. */
   approved?: boolean;
   /** The longest the reading may take (default READ_WAIT_MS). */
@@ -204,8 +206,11 @@ async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<{ readi
   if (pick.label === NONE_CHOICE || !pick.plan) return { reading: null, rival };
   const next = c.second ? candidates.find((x) => x.label === c.second!.label) : undefined;
   const also = next?.plan && c.second!.score >= READ_SECOND_SCORE ? next.command : undefined;
+  const risk = planRisk(pick.plan, recOf(ctx), read.approved === true);
+  // A high-risk choice runs at the lower of its choice score and Jev's score of the command against the message alone.
+  const exact = risk === "high" ? await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command: describePlan(pick.plan, READ_TEXT_CHARS), field: "exact" }) : c.score;
   const reading: Reading = {
-    plan: pick.plan, command: pick.command, score: c.score, source: "jev", lead: c.score - (c.second?.score ?? 0), fit: fitOf(read), risk: planRisk(pick.plan, recOf(ctx)),
+    plan: pick.plan, command: pick.command, score: Math.min(c.score, exact ?? 0), source: "jev", lead: c.score - (c.second?.score ?? 0), fit: fitOf(read), risk,
     ...(also ? { also } : {}),
   };
   return { reading, rival };
@@ -236,7 +241,7 @@ async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, 
   const p = await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command, field });
   const key = effectOf({ label: "", meaning: "", plan, command });
   const r = rival((c) => effectOf(c) === key);
-  const base = { plan, command: describePlan(plan), fit: fitOf(read), risk: planRisk(plan, recOf(ctx)), translated: true as const };
+  const base = { plan, command: describePlan(plan), fit: fitOf(read), risk: planRisk(plan, recOf(ctx), read.approved === true), translated: true as const };
   return p === null ? { ...base, score: tr.confidence, source: "haiku" } : { ...base, score: p, source: "jev", ...(r === undefined ? {} : { lead: p - r }) };
 }
 
@@ -257,22 +262,24 @@ const carriesWords = (p: RunPlan): boolean =>
  * time or a clause about the process still does (instructionsInDoubt). On an item approved for merge the fix merges after it, so it
  * never counts there.
  */
-const asInstructions = (p: RunPlan, read: Pick<ReadText, "text" | "condition" | "approved">): boolean =>
-  carriesWords(p) && !read.condition && !read.approved && !instructionsInDoubt(read.text);
+const asInstructions = (p: RunPlan, read: Pick<ReadText, "text" | "approved">): boolean =>
+  carriesWords(p) && !read.approved && !instructionsInDoubt(read.text);
 
 /** Whether the plan's workflow holds a review before its merge, so "if the review is clean" is a condition it meets. */
 const reviews = (p: RunPlan): boolean => p.kind === "skills" && p.skills.some((s) => s.skill === "review" || s.skill === "fix-up" || s.skill === "implement");
 
 /**
  * Whether a reading runs without asking: Jev's score at the bar of the plan's risk with READ_MARGIN or more ahead of Jev's next
- * choice when Jev gave one (Haiku's own confidence only proposes), items that are the message's own, and no condition the exact match
- * found and no hedge in the text beyond those the plan meets anyway, unless it is a hold, a question, or the message read as
- * instructions (asInstructions).
+ * choice when Jev gave one (Haiku's own confidence only proposes), items that are the message's own, and no hedge in the text beyond
+ * those the plan meets anyway, unless it is a question or the message read as instructions (asInstructions). A plan that only holds
+ * runs at the low bar whatever the text says, on Haiku's own confidence too when Jev gave no score: stopping is the safe direction.
  */
-export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "condition" | "approved">): boolean =>
-  r.source === "jev" && r.score >= READ_BARS[r.risk] && (r.lead === undefined || r.lead >= READ_MARGIN) && r.fit === "own" &&
-  (onlyHolds(r.plan) || r.plan.kind === "question" || asInstructions(r.plan, read) ||
-    (!read.condition && !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan) }))));
+export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved">): boolean => {
+  if (r.fit !== "own" || (r.lead !== undefined && r.lead < READ_MARGIN)) return false;
+  if (onlyHolds(r.plan)) return r.score >= READ_BARS.low;
+  return r.source === "jev" && r.score >= READ_BARS[r.risk] &&
+    (r.plan.kind === "question" || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan) })));
+};
 
 /** The Jev request bodies the router sends, as the router eval's live mode sends them (scripts/router-eval.ts). */
 export const routerJevBodies = {

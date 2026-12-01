@@ -12,7 +12,7 @@ export type SkillArgs = { instructions?: string; parts?: readonly number[]; appr
 export type SkillCommands = { ok: true; entry: RegistryEntry; commands: Command[]; text: string } | { ok: false; line: string };
 
 /** The entries that take a merge approval on top of what they do: the approval turns them into their `and merge` sequence. */
-const MERGEABLE = new Set(["review", "fix-up", "fix", "implement", "review and implement"]);
+const MERGEABLE = new Set(["review", "fix-up", "fix", "implement", "review and implement", "plan", "review and plan"]);
 
 /** The names run_skill accepts: the runnable entries, in registry order. */
 export const runnableSkillNames = (): string[] => availableEntries().map((e) => e.name);
@@ -88,9 +88,15 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
       if (!words) return no(t("{name} needs your words.", { name: e.name }));
       out.push({ word: "do", instructions: words, form: e.id === "ask" ? "read-only" : "push" });
       break;
-    case "plan": case "review and plan":
-      return no(t("{name} is not available yet.", { name: e.name }));
+    // As planCommands reads the same words: plan's instructions change the issue's current plan, and with none it reviews the
+    // issue first; the review-first sequences always review first.
+    case "plan": case "review and plan": case "review and plan and merge":
+      out.push({
+        word: "plan", ...(e.id !== "plan" || !words ? { reviewFirst: true as const } : {}), ...(words ? { instructions: words } : {}), ...(approved ? { thenMerge: true as const } : {}),
+      });
+      break;
   }
+  if (!out.length) return no(t("{name} runs nothing here.", { name: e.name }));
   const text = `${e.name}${merge && !e.approvesMerge ? " and merge" : ""}${parts ? ` ${parts.join(", ")}` : ""}${words ? `: ${words}` : ""}`;
   return { ok: true, entry: e, commands: out, text };
 }

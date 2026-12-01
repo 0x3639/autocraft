@@ -41,17 +41,24 @@ export function skillNamed(name: string): SkillId | null {
 }
 
 const RISK_ORDER: readonly Risk[] = ["low", "medium", "high"];
+/** Skills whose work goes on to the merge on an item approved for merge. */
+const MERGES_AFTER_APPROVAL: ReadonlySet<SkillId> = new Set<SkillId>(["fix-up", "fix", "implement", "resume"]);
 const riskiest = (rs: readonly Risk[]): Risk => rs.reduce<Risk>((a, b) => (RISK_ORDER.indexOf(b) > RISK_ORDER.indexOf(a) ? b : a), "low");
 
 /**
  * How sure the router must be before the plan runs (design 6): the riskiest skill's risk in the registry; a question is low, free-form
- * work medium, and a yes high when the recommendation merges or closes, else medium.
+ * work medium, and a yes high when the recommendation merges or closes, else medium. A plan that only holds is low: stopping is never
+ * the risky direction. On an item approved for merge (`approved`), work that carries the approval on (free-form work, a fix-up, a
+ * fix, an implementation, a resume) ends in a merge, so it is high.
  */
-export function planRisk(p: RunPlan, rec: PlanItem["rec"] = null): Risk {
+export function planRisk(p: RunPlan, rec: PlanItem["rec"] = null, approved = false): Risk {
   switch (p.kind) {
-    case "skills": return riskiest(p.skills.map((s) => skillDef(s.skill)?.risk ?? "high"));
+    case "skills":
+      if (onlyHolds(p)) return "low";
+      if (approved && p.skills.some((s) => MERGES_AFTER_APPROVAL.has(s.skill))) return "high";
+      return riskiest(p.skills.map((s) => skillDef(s.skill)?.risk ?? "high"));
     case "question": return "low";
-    case "request": return "medium";
+    case "request": return approved ? "high" : "medium";
     case "answer-yes": return rec?.merges || rec === null || /(?<![\w-])close(?![\w-])/i.test(rec.text ?? "") ? "high" : "medium";
     case "unclear": return "high";
   }

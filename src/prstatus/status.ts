@@ -62,7 +62,8 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
   if (v.plan) out.push(planSection(v.plan));
-  if (v.question) {
+  // A proposal of a message sent off GitHub quotes that message, which is not public.
+  if (v.question && !v.question.offGithub) {
     const q = [`**${t("Question:")}** ${v.question.text}`];
     if (o.slug && v.question.yesRuns.length) q.push(t("Reply `@{slug} yes` to run: {commands}.", { slug: o.slug, commands: v.question.yesLine }));
     else if (o.slug) q.push(t("Reply to `@{slug}` with what to do.", { slug: o.slug }));

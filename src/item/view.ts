@@ -1,7 +1,7 @@
 // view(item): everything a surface shows (design 8.3). Status comment, Discord, MCP get_item and the dashboard render it. T1.9.
 import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Question, View, ViewLabel } from "./contract.ts";
-import { itemId } from "./contract.ts";
+import { itemId, proposalOf } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import { ciMedianMsOf, fullReviewedAtHead, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
 import { liveTasks, planTasksOf, runsOf } from "../data/task/index.ts";
@@ -157,7 +157,10 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
       heldBy: row.parked?.kind === "hold" ? row.parked.by : null,
       answeredBy: answered?.actor ?? null,
     },
-    question: question ? { id: question.id, kind: question.kind, text: question.text, yesRuns: yes, yesLine: commandsText(yes), options: question.options } : null,
+    question: question ? {
+      id: question.id, kind: question.kind, text: question.text, yesRuns: yes, yesLine: commandsText(yes), options: question.options,
+      ...(proposalOf(question) && proposalOf(question)!.via !== "github" ? { offGithub: true as const } : {}),
+    } : null,
     parts: row.parts,
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
     queue: o.queue,

@@ -295,9 +295,10 @@ export type Cause =
    * `taskId` null: carried over at the cut-over, `pr` names the closed implementation PR (2.8 check 6), or `neededBy` names the
    * items with goal merge that wait on this PR, which nobody started (2.7 check 6). `plan`: the plan task whose plan an issue's
    * question shows (`review and plan`); a newer plan or a review after it ends it. `proposal`: the chat router's reading of an
-   * unclear message from `from` (a ProposalEvent); a newer message from them, the head moving, a hold or the item ending ends it.
+   * unclear message from `from` (a ProposalEvent), sent on surface `via` (absent on proposals stored before it was kept: not GitHub);
+   * a newer message from them, the head moving, a hold or the item ending ends it.
    */
-  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[]; plan?: number; proposal?: { from: string } }
+  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[]; plan?: number; proposal?: { from: string; via?: Via } }
   /**
    * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
    * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
@@ -340,7 +341,7 @@ export type Question = {
 export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause; inbox?: string[] };
 
 /** The sender of an open question that proposes the router's reading of their unclear message, or null for any other question. */
-export const proposalOf = (q: Question | null | undefined): { from: string } | null =>
+export const proposalOf = (q: Question | null | undefined): { from: string; via?: Via } | null =>
   q && q.state === "open" && q.cause.kind === "recommendation" ? q.cause.proposal ?? null : null;
 
 // ---- the item row (2.1, 8.1) ----------------------------------------------------------------------------------------------
@@ -837,7 +838,8 @@ export type Next =
 
 /** What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw. */
 export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null };
-export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null };
+/** `yes`: an unclear answer (`commands` null) the router read as a yes, too unsure to run: a proposal it answers stays open. */
+export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null; yes?: true };
 /**
  * A message a model reads after the request returned (src/commands/request.ts): its `read` job, keyed by the message's event
  * key, reads it and answers with a `reply`. The first item's event holds what the reading needs: every item the message was
@@ -977,7 +979,11 @@ export type View = {
   /** A pull request nobody started: a full review that read the code ended at its current head. */
   reviewed: boolean;
   people: { startedBy: string | null; approvedBy: string | null; heldBy: string | null; answeredBy: string | null };
-  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] } | null;
+  /**
+   * `offGithub`: the router's proposal of a message sent on another surface, whose text quotes that message: it stays off the
+   * public GitHub status comment.
+   */
+  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[]; offGithub?: true } | null;
   parts: Part[];
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /** `landing`: the car whose landing holds this PR's direct merge back (ItemWait `car-landing`). */

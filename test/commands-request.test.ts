@@ -200,8 +200,12 @@ test("prose goes to the router whatever command words it holds: instructions bec
   await send("could you get this one in for me", natural, {}, { readers: viaHaiku });
   assert.equal(natural.now().row.goal, "merge");
   const polite = world(rowOf(), null);
-  await send("please merge it", polite, {}, { readers: { choose: async () => ({ merge: 0.97, "fix as written": 0.01 }), translate: async () => null, score: async () => null } });
-  assert.equal(polite.now().row.goal, "merge", "a command in polite words is the router's: Jev's clear choice runs it");
+  await send("please merge it", polite, {}, { readers: { choose: async () => ({ merge: 0.97, "fix as written": 0.01 }), translate: async () => null, score: async () => 0.97 } });
+  assert.equal(polite.now().row.goal, "merge", "a command in polite words is the router's: Jev's clear choice runs it, with Jev's score of merge against the text alone");
+  // Without that text-only score a merge Jev chose does not run: the choice question shows model-written recommendation text.
+  const unscored = world(rowOf(), null);
+  await send("please merge it", unscored, {}, { readers: { choose: async () => ({ merge: 0.97, "fix as written": 0.01 }), translate: async () => null, score: async () => null } });
+  assert.equal(unscored.now().row.goal, null);
 
   // Neither reader reads it: nothing runs, and the reply quotes no command word picked out of the prose.
   const unread = world(rowOf(), null);
@@ -237,7 +241,7 @@ test("on an item approved for merge, a reading that runs a fix merges after it: 
   assert.equal(low.now().row.goal, null);
   // A high score with Jev's own choice close behind is proposed too.
   const close = world(rowOf(), null);
-  const rivalled = { choose: async () => ({ hold: 0.85, "none of these": 0.1 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
+  const rivalled = { choose: async () => ({ "fix as written": 0.85, "none of these": 0.1 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   assert.equal((await send("could you get this one in for me", close, {}, { readers: rivalled })).kind, "ambiguous");
   assert.equal(close.now().row.goal, null);
 });

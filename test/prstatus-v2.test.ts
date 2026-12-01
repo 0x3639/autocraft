@@ -21,6 +21,9 @@ test("an open question shows what a yes runs and how to answer", () => {
   assert.match(s.body, /@bot yes/);
   assert.ok(s.body.endsWith(MARKER));
   assert.ok(!s.line.includes(MARKER));
+  // A proposal of a message sent off GitHub quotes that message: it stays off the public comment.
+  const off = statusText({ ...v, question: { ...v.question!, text: "I read this as `fix-up: the private words`.", offGithub: true } }, o);
+  assert.doesNotMatch(off.body, /private words/);
 });
 
 test("the GitHub comment shows the state's headline, not its whole sentence, and a headline that is only the label once", () => {

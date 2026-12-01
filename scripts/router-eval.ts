@@ -5,6 +5,8 @@
 //   node scripts/router-eval.ts            replays the recorded Jev and Haiku answers (test/fixtures/router-eval/recorded.json)
 //   node scripts/router-eval.ts --live     asks Jev (`jev ask`) and Haiku (`claude -p`, the arguments a Task Runner runs the call
 //                                          with) for every case and writes the answers to the recording
+//   node scripts/router-eval.ts --jev 0.99 replays the recording with every Jev score forced to that value (a stand-in for Jev
+//                                          until it is recorded): what the gates beyond Jev let run when Jev agrees with everything
 //   --only <id,id>  --verbose
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -139,15 +141,15 @@ export function score(c: EvalCase, got: EvalPlan, reader: string, proposed?: Eva
   return { id: c.id, risk: c.risk, outcome, got, reader, wrongMergeClose, unavailable, proposedRight: outcome === "unclear" && c.expect.kind !== "unclear" && !!proposed && samePlan(proposed, c.expect) };
 }
 
-/** Readers that replay a recording; a choice, plan or score it does not hold is no answer. */
-export function replay(rec: Recorded | undefined): ReadDeps {
+/** Readers that replay a recording; a choice, plan or score it does not hold is no answer. `jev`: every Jev score is this value. */
+export function replay(rec: Recorded | undefined, o: { jev?: number } = {}): ReadDeps {
   return {
     choose: async () => rec?.choose ?? null,
     translate: async () => {
       if (rec?.translate === "no-runner") return "no-runner";
       return rec?.translate ? planFromReply(rec.translate) : null;
     },
-    score: async (_db, a) => rec?.scores[`${a.field}:${a.command}`] ?? null,
+    score: async (_db, a) => o.jev ?? rec?.scores[`${a.field}:${a.command}`] ?? null,
   };
 }
 
@@ -195,13 +197,14 @@ export const loadRecording = (): Recording => { try { return JSON.parse(readFile
 
 async function main(args: string[]): Promise<void> {
   const isLive = args.includes("--live");
+  const jev = args.includes("--jev") ? Number(args[args.indexOf("--jev") + 1]) : undefined;
   const only = args.includes("--only") ? new Set(args[args.indexOf("--only") + 1]!.split(",")) : null;
   const cases = loadCases().filter((c) => !only || only.has(c.id));
   const recording = loadRecording();
   const results: CaseResult[] = [];
   for (const c of cases) {
     const rec: Recorded = isLive ? { choose: null, translate: null, scores: {} } : recording[c.id]!;
-    const { got, reader, proposed } = await runCase(c, isLive ? live(rec) : replay(rec));
+    const { got, reader, proposed } = await runCase(c, isLive ? live(rec) : replay(rec, jev === undefined ? {} : { jev }));
     if (isLive) recording[c.id] = rec;
     const r = score(c, got, reader, proposed);
     results.push(r);

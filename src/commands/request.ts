@@ -41,7 +41,7 @@ import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, Reques
 import { classifyText, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
 import { planCommands, validatePlan } from "./plan.ts";
-import { refsIn, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
+import { refsIn, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_OWN_MAX, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
 import type { ReadItem } from "./read-ask.ts";
 import { partsMatching } from "./parts.ts";
@@ -308,7 +308,8 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   // The reading becomes the item's open question (applyReading) only when it is valid on the message's one item as it is now.
   const commands = planCommands(reading.plan, { repo });
   const valid = validatePlan(reading.plan, { message: req.text, items: ctx.choice, named: [...read.own, ...refsIn(req.text, repo)], repo }) === null;
-  if (targets.length !== 1 || reading.fit !== "own" || reading.plan.kind === "answer-yes" || !commands.length || !valid) return { kind: "ambiguous", understood: proposed, rest: req.text, reply };
+  if (reading.plan.kind === "answer-yes") return { kind: "ambiguous", understood: proposed, rest: req.text, reply, yes: true };
+  if (targets.length !== 1 || reading.fit !== "own" || !commands.length || !valid) return { kind: "ambiguous", understood: proposed, rest: req.text, reply };
   const yesReply = noRunner
     ? t("I read this as `{command}`, but no Task Runner was free to read it more closely. Nothing runs: reply yes or send `{command}` to run it.", { command: proposed })
     : two
@@ -360,6 +361,10 @@ async function questionRefusal(db: Db, s: RequestStore, req: Request, f: Facts, 
     const why = asked ? gone(asked) : null;
     if (why) return why;
   }
+  // A proposal was read for the head it was made at; a yes after the head moved would run it on code nobody read it for.
+  if (open && proposalOf(open) && f.kind === "pr" && open.cause.head !== f.github.head && commands.some((c) => c.word === "yes")) {
+    return { code: "not-applicable", line: t("The proposal on {ref} is stale: the pull request changed after it was made. Send your message again.", { ref: refOf(f.item) }) };
+  }
   if (!open && !f.row.parked && commands.some((c) => c.word === "yes")) {
     const last = (await s.questions(db, f.item)).at(-1);
     return (last && gone(last)) ?? { code: "not-applicable", line: t("There is no open question on {ref} to answer.", { ref: refOf(f.item) }) };
@@ -389,9 +394,11 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   const first = req.commands ? null : classifyOf(req.text, o, req.on?.repo);
   if (first?.kind === "note") return await noteOn(db, req, s, o, first.to, by);
 
-  // The items: a list in the text, else the selected rows, else the item the text was written on.
+  // The items: a list in the text, else the selected rows, else the item the text was written on; on a surface with none, the
+  // items free text names (the router reads it with them as its own items).
   const tracked = await s.tracked(db);
-  const written = first?.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on] : [];
+  const written = first?.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on]
+    : first?.kind === "ambiguous" ? refsIn(req.text).slice(0, READ_OWN_MAX) : [];
   if (!written.length) return refused("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
   const results: ItemResult[] = [];
   const targets: Target[] = [];
@@ -550,7 +557,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     // An ambiguous answer runs nothing; it is kept in the history of the question it was meant for.
     for (const x of targets) {
       const q = x.facts.question?.state === "open" ? x.facts.question : null;
-      if (q) await s.reduce(db, { item: x.key, at: now, key: said, kind: "answer", by, questionId: q.id, text: req.text, commands: null });
+      if (q) await s.reduce(db, { item: x.key, at: now, key: said, kind: "answer", by, questionId: q.id, text: req.text, commands: null, ...(reading.yes ? { yes: true as const } : {}) });
     }
     return { kind: "ambiguous", reading, line: reading.reply };
   }

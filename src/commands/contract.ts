@@ -61,7 +61,8 @@ export type Reader = "parser" | "jev" | "haiku" | "skill";
  */
 export type Reading =
   | { kind: "commands"; commands: Command[]; items: ItemKey[]; reader: Reader; score?: number }
-  | { kind: "ambiguous"; understood: string; rest: string; reply: string; proposal?: { commands: Command[]; command: string; reply: string } };
+  /** `yes`: the router's best reading was a yes to the open question, too unsure to run: it keeps a proposal open. */
+  | { kind: "ambiguous"; understood: string; rest: string; reply: string; proposal?: { commands: Command[]; command: string; reply: string }; yes?: true };
 
 /** The person who sent a request, as the surface identified them. */
 export type Actor = { login: string; githubId: number | null };
