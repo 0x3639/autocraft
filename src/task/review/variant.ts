@@ -20,8 +20,11 @@ type Effort = SessionPrompt["effort"];
 const EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max"];
 
 export type VariantConfig = {
-  /** The specialist passes: their model, how many, and whether each takes one lens (`split`) or all of them in its own order. */
-  specialists: { model: VariantModel; count: number; lenses: "split" | "all" } | null;
+  /**
+   * The specialist passes: their model, how many, and whether each takes one lens (`split`) or all of them in its own order.
+   * `lensSet: "fine"` splits by FINE_LENSES, narrower lenses inside the checklist's, instead of the checklist's own.
+   */
+  specialists: { model: VariantModel; count: number; lenses: "split" | "all"; lensSet?: "fine" } | null;
   /** The integrator's model, and whether it reviews the change itself beyond the candidates. */
   integrator: { model: VariantModel; ownPass: boolean };
   effort: Effort;
@@ -34,7 +37,7 @@ export type VariantConfig = {
   parallel?: boolean;
 };
 
-export const SPECIALISTS_MAX = 12;
+export const SPECIALISTS_MAX = 20;
 /** The most candidates one pass gives, and the most the integrator is asked to check. */
 export const PASS_CANDIDATES_MAX = 60;
 export const LISTED_MAX = 60;
@@ -46,7 +49,37 @@ export const PRESETS: Record<string, VariantConfig> = {
   "arm-b": { ...ARM_A, specialists: { model: "sonnet", count: REVIEW_LENSES.length, lenses: "split" } },
   "arm-c": { ...ARM_A, specialists: { model: "haiku", count: 8, lenses: "split" } },
   "arm-c-prime": { ...ARM_A, specialists: { model: "haiku", count: 8, lenses: "split" }, integrator: { model: "sonnet", ownPass: true } },
+  "arm-c20": { ...ARM_A, specialists: { model: "haiku", count: 20, lenses: "split", lensSet: "fine" } },
 };
+
+/**
+ * Narrower lenses for many small passes: each sits inside one of the checklist's lenses and names the defects to look for.
+ * Weighted towards what external reviewers most often find on these repositories (documents against code, state not reset,
+ * contracts, UI interaction) and towards what the eight-pass arm missed (recognisers that skip forms of their input, tests
+ * that cannot produce the case they name).
+ */
+export const FINE_LENSES: readonly { name: string; parent: ReviewLens; text: string }[] = [
+  { name: "tasks", parent: "lifecycle", text: "threads, tasks, timers, subscriptions and child processes the change starts or stops: every way each one ends (done, cancelled, failed, dropped, shut down), timeouts on external processes, and nothing that keeps running after its owner is gone." },
+  { name: "sync", parent: "lifecycle", text: "locks, condition variables, channels and atomics: wakeups sent while the guarding lock is held, signals that arrive before the wait, one lock order everywhere, and shared state read and written without the lock." },
+  { name: "state-reset", parent: "lifecycle", text: "state that must change together: fields, selections, caches and derived values that must be cleared, reset or recomputed when the document, mode, selection or input they came from changes, and copies of one value that can drift apart." },
+  { name: "swallowed", parent: "errors", text: "errors that disappear: ignored Results, `.ok()`, `let _ =`, defaults that hide a failure the caller needed, error branches skipped by a match, writes not flushed, and state left half-changed by an early return." },
+  { name: "hostile-input", parent: "errors", text: "input from files, the network, other processes or users: malformed, truncated, huge or hostile data, panics on it, sizes checked only after allocating, untrusted paths opened or joined without checks, and secrets that reach logs or arguments." },
+  { name: "agent-rules", parent: "rules", text: "the repository's agent rules (/work/inputs/repo-docs/AGENTS.txt and any AGENTS.md or CLAUDE.md in /work/src, including in the touched directories): check each changed line against each rule that applies, and name the rule." },
+  { name: "ui", parent: "rules", text: "user interface code: enabled, hover, focus and selection states, events handled once per frame, keyboard use, accessibility (role, name, state), theme tokens instead of fixed colours and sizes, user-facing text through the translation system, and panels that change state only through commands." },
+  { name: "docs-vs-code", parent: "specs", text: "documents, READMEs and doc comments the change adds or touches, and those that describe code it touches: every statement about behaviour, names, defaults, paths and commands checked against the code." },
+  { name: "doc-consistency", parent: "specs", text: "specs, plans, design records and READMEs on their own terms: statements that contradict each other, target state written as current fact, steps in an order that breaks a requirement, and references to sections, files or rules that do not exist." },
+  { name: "pr-claims", parent: "specs", text: "the title, body, commit messages and comments: every claim (tests named, behaviour kept, cases handled, done) checked in the code, and whether the change does what it says." },
+  { name: "api-contracts", parent: "contracts", text: "functions, types and crates the change calls, inside the repository and in dependencies: arguments, defaults, units, error cases, ownership and the invariants callers must keep, read from their source or docs; and callers of changed signatures or behaviour." },
+  { name: "tool-contracts", parent: "contracts", text: "command-line tools, actions, installers and services the change runs or configures: their flags, defaults, exit codes, the environment and files they read, and what they do with empty input or no matches." },
+  { name: "formats", parent: "contracts", text: "file formats, protocols and settings: conformance to the spec, data written and read back the same (round trips that drop or change fields), escaping and encoding, version and migration handling, and config defaults and precedence." },
+  { name: "workflows", parent: "build", text: "CI workflow files: job and step conditions, required checks that must fail when their work fails, matrices and shards (including empty ones), permissions, inputs and outputs between jobs, and shell options and exit codes." },
+  { name: "manifests", parent: "build", text: "manifests, features, build scripts, cache keys and targets: every platform and target named still builds (cfg gates, wasm, Windows paths and encodings), cache keys hash what the build reads, and paths and dependencies resolve." },
+  { name: "recognisers", parent: "correctness", text: "code that recognises or classifies text or code (parsers, scanners, regexes, glob and path matchers, source scanners): every form the input can take (other delimiters, nesting, comments and strings, attributes that override defaults, the context that changes meaning), not only the common one." },
+  { name: "logic", parent: "correctness", text: "control flow: inverted or incomplete conditions, missed match arms, wrong ordering, the wrong variable, and branches the tests never reach." },
+  { name: "numeric", parent: "correctness", text: "numbers: off-by-one at boundaries, empty and single-element cases, overflow and lossy casts, float comparison and NaN, units, coordinate spaces and geometry." },
+  { name: "persistence", parent: "correctness", text: "writes that can lose or corrupt data: saves that are not atomic or clobber other files, partial writes on failure, data kept only in memory, and stored data that older or newer versions read differently." },
+  { name: "tests-perf", parent: "correctness", text: "tests and cost: tests that cannot fail, cannot produce the case they name, depend on timing or environment, or are missing for the new behaviour; and per-frame or per-item work that grows with input, blocking IO on the UI thread, and unbounded growth." },
+];
 
 export type Variant = { name: string; config: VariantConfig | null };
 
@@ -79,7 +112,8 @@ export function variantOf(raw: string): Variant | { error: string } {
     if (!isModel(sp.model)) return { error: `specialist model ${JSON.stringify(sp.model)} is not one of ${VARIANT_MODELS.join(", ")}` };
     if (!Number.isInteger(sp.count) || (sp.count as number) < 1 || (sp.count as number) > SPECIALISTS_MAX) return { error: `specialist count must be 1 to ${SPECIALISTS_MAX}` };
     if (sp.lenses !== "split" && sp.lenses !== "all") return { error: "specialist lenses must be split or all" };
-    specialists = { model: sp.model, count: sp.count as number, lenses: sp.lenses };
+    if (sp.lensSet !== undefined && sp.lensSet !== "fine") return { error: "specialist lensSet must be fine when given" };
+    specialists = { model: sp.model, count: sp.count as number, lenses: sp.lenses, ...(sp.lensSet === "fine" && { lensSet: "fine" as const }) };
   }
   const ip = o.integrator === undefined ? {} : obj(o.integrator);
   if (!ip) return { error: "review_variant's integrator is not an object" };
@@ -102,20 +136,22 @@ export function variantOf(raw: string): Variant | { error: string } {
 // ---- passes ----------------------------------------------------------------------------------------------------------------
 
 /** One specialist pass: its lens (null: all of them, in `order`) and the order it reads the changed files in. */
-export type PassSpec = { lens: ReviewLens | null; order: ReviewLens[]; files: string[] };
+export type PassSpec = { lens: ReviewLens | null; focus?: (typeof FINE_LENSES)[number]; order: ReviewLens[]; files: string[] };
 
 const rotate = <T>(xs: readonly T[], by: number): T[] => (xs.length ? [...xs.slice(by % xs.length), ...xs.slice(0, by % xs.length)] : []);
 
 /**
- * The specialist passes: with `split`, pass i takes lens i (round robin when there are more passes than lenses); with `all`,
+ * The specialist passes: with `split`, pass i takes lens i (round robin when there are more passes than lenses; with `lensSet: "fine"`, fine lens i inside its checklist lens); with `all`,
  * every pass takes every lens, starting at a different one. Each starts the changed files at a different place, and every
  * second pass reads them backwards, so passes that share a lens still differ.
  */
 export function passSpecs(c: NonNullable<VariantConfig["specialists"]>, files: readonly string[]): PassSpec[] {
   return Array.from({ length: c.count }, (_, i) => {
     const turned = rotate(files, Math.floor((i * files.length) / c.count));
+    const focus = c.lenses === "split" && c.lensSet === "fine" ? FINE_LENSES[i % FINE_LENSES.length]! : undefined;
     return {
-      lens: c.lenses === "split" ? REVIEW_LENSES[i % REVIEW_LENSES.length]! : null,
+      lens: focus ? focus.parent : c.lenses === "split" ? REVIEW_LENSES[i % REVIEW_LENSES.length]! : null,
+      ...(focus && { focus }),
       order: c.lenses === "all" ? rotate(REVIEW_LENSES, i) : [],
       files: i % 2 ? turned.reverse() : turned,
     };
@@ -126,7 +162,8 @@ export function passSpecs(c: NonNullable<VariantConfig["specialists"]>, files: r
 const ORDER_FILES_MAX = 200;
 
 function passSection(p: PassSpec): string {
-  const lens = p.lens ? `Your lens: ${p.lens}.` : `Work through all the lenses, in this order: ${p.order.join(", ")}.`;
+  const lens = p.focus ? `Your lens: ${p.lens}, and within it only ${p.focus.name}: ${p.focus.text} Other passes cover the rest of ${p.lens} and the other lenses.`
+    : p.lens ? `Your lens: ${p.lens}.` : `Work through all the lenses, in this order: ${p.order.join(", ")}.`;
   const listed = p.files.slice(0, ORDER_FILES_MAX);
   const files = listed.length ? `\n\nRead the changed files in this order: ${data(listed.join(", "))}${p.files.length > listed.length ? `, then the other ${p.files.length - listed.length}` : ""}.` : "";
   return `## Your pass\n\n${lens}${files}`;
@@ -296,7 +333,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
   const pass = async (spec: (typeof specs)[number]): Promise<{ call: PassCall; got?: Candidate[]; unread?: string[] }> => {
     const as: TurnAs = { promptId: "task.review.find", model: conf.specialists!.model, effort: conf.effort };
     let r = await c.turn(turnText("task.review.find", item, reviewBlock("full", input, context, [passSection(spec)])), as);
-    const call: PassCall = { step: "specialist", ...(spec.lens && { lens: spec.lens }), model: as.model, effort: conf.effort, ms: r.ms, cost: r.cost };
+    const call: PassCall = { step: "specialist", ...(spec.lens && { lens: spec.focus ? `${spec.lens}/${spec.focus.name}` : spec.lens }), model: as.model, effort: conf.effort, ms: r.ms, cost: r.cost };
     if (!r.stopped && !r.report) {
       const again = await c.turn(REPORT_MESSAGE, as, r.callId);
       call.ms += again.ms;
