@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { routeTasks, runnerRoute, talkOf, type RouteView } from "../src/runner/core-route.ts";
+import { passRouter, routeTasks, runnerRoute, talkOf, type RouteView } from "../src/runner/core-route.ts";
 import { AUTO_RULE, type ItemRow } from "../src/item/contract.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 import type { RunnerRow, UserSettings } from "../src/data/runners/types.ts";
@@ -148,4 +148,15 @@ test("a person's do goes to shared runners first: a question to another user's f
   full.interactivePending.set("lee", 1);
   assert.deepEqual(talkOf(full, "mira", "app", { quiet: false, ahead: 2 }), { state: "busy", ahead: 2, changes: true });
   assert.equal(routeTasks(full, [ask("read-only")]).get(1), undefined);
+});
+
+test("one review's passes spread over the opted-in runners with room, and fall back to the review's runner on a tier it offers", () => {
+  const review = task(1, "review");
+  const route = passRouter(view([runner("ana"), runner("ben")]), review, row(1, auto), "ana");
+  const logins = Array.from({ length: 6 }, () => route("small")?.login);
+  assert.deepEqual(new Set(logins), new Set(["ana", "ben"]), "each pass counts against the room of the next");
+
+  // No opted-in runner has room: the pass queues for the review's own runner, on the smallest tier above its own it offers.
+  const busy = passRouter(view([runner("ana", { models: { top: "claude-opus-4", mid: "claude-sonnet-4" }, slots: 1, leased: 1 }), runner("cy")], { cy: { manualOnly: true } }), review, row(1, auto), "ana");
+  assert.deepEqual(busy("small"), { login: "ana", tier: "mid" });
 });

@@ -313,8 +313,8 @@ const takeInteractive = (v: RouteView, login: string): Route => {
  * The person whose runner a task falls back to when no shared runner has room: who asked for it, else the approver or starter,
  A person's own `do` is not here: it goes by doRoute.
  */
-function ownRoute(v: RouteView, task: Task, row: ItemRow): Route | null {
-  const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
+function ownRoute(v: RouteView, task: Task, row: ItemRow, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
+  const repo = task.item.repo;
   const asked = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
   for (const login of [asked, firstLogin(row)]) if (login && loginState(v, login, repo, tiers).ok) return take(v, login, false);
   return null;
@@ -369,10 +369,10 @@ function routeAsOf(task: Task): Exclude<TaskKind, "do"> | undefined {
  * An opted-in runner for the task: the login with the most room first, so the work spreads. A person's `do` goes by doRoute; a task next() started with a `routeAs` kind (the automatic autorepin) goes to runners
  * opted in to that kind. Counts the claim in `v`.
  */
-function optedInRoute(v: RouteView, task: Task, row: ItemRow): Route | null {
+function optedInRoute(v: RouteView, task: Task, row: ItemRow, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
   const routeAs = routeAsOf(task);
   if (task.kind === "do" && !routeAs) return null;
-  const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
+  const repo = task.item.repo;
   const as = routeAs ? { kind: routeAs, scope: null } : { kind: task.kind, scope: task.scope };
   const best = mostRoom(v, loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo, ...as, row })), repo, tiers);
   return best ? take(v, best, false) : null;
@@ -399,6 +399,47 @@ export function routeTasks(v: RouteView, tasks: readonly { task: Task; row: Item
     if (r) out.set(task.id, r);
   }
   return out;
+}
+
+// ---- a review's specialist passes -------------------------------------------------------------------------------------------
+
+/** Where a specialist pass runs: the login, and the tier its model is of. */
+export type PassPlace = { login: string; tier: Tier };
+
+/** The tiers from the smallest up. */
+const TIERS_UP: readonly Tier[] = ["small", "mid", "top"];
+
+/**
+ * The router of one review's specialist passes over one view, so every pass it places counts against the room of the next
+ * (take) and the passes spread over the runners with room. A pass goes by the review task's own rules (routeTasks) with the
+ * pass's tier: a shared runner whose user opted in for the repo, the task and the item, the one with the most room first; then
+ * the runner of who asked for the review, the approver's or the starter's. When none
+ * has room now the pass queues for `own`, the review's own runner, on the lowest tier at or above the pass's that its runners
+ * offer (the pass's own when they offer none), so it is not given back for a model that runner lacks. Null with no `own` then.
+ * `row` null (an item with no row) routes every pass to `own`.
+ */
+export function passRouter(v: RouteView, task: Task, row: ItemRow | null, own: string | null): (tier: Tier) => PassPlace | null {
+  const ownTiers = new Set(own ? v.snapshot.runners.filter((r) => lower(r.login) === lower(own) && takesCalls(r) && r.harness === "claude").flatMap((r) => [...tiersOf(r.models, v.accepted)]) : []);
+  return (tier) => {
+    if (row) {
+      const r = optedInRoute(v, task, row, [tier]) ?? (personsTask(task, row) ? ownRoute(v, task, row, [tier]) : null);
+      if (r) return { login: r.login, tier };
+    }
+    if (!own) return null;
+    take(v, own, false);
+    return { login: own, tier: TIERS_UP.slice(TIERS_UP.indexOf(tier)).find((t) => ownTiers.has(t)) ?? tier };
+  };
+}
+
+/**
+ * passRouter with the view and the item's row read now. `placed`: the review's passes already queued or running,
+ * by login, which the view does not count (a sibling call is no run), counted as taken.
+ */
+export async function loadPassRouter(db: Db, task: Task, own: string | null, placed: ReadonlyMap<string, number> = new Map()): Promise<(tier: Tier) => PassPlace | null> {
+  const row = await loadItemRow(db, task.item);
+  const v = await loadRouteView(db, Date.now());
+  for (const [login, n] of placed) v.pending.set(lower(login), (v.pending.get(lower(login)) ?? 0) + n);
+  return passRouter(v, task, row, own);
 }
 
 // ---- a bound call whose runner went away ---------------------------------------------------------------------------------------

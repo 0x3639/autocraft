@@ -19,6 +19,9 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, type TaskBundle } from "../src/remote/protocol.ts";
 import { SCRATCH } from "./scratch.ts";
+import { loadWorkspacePass } from "../src/data/build/index.ts";
+import { insertSession } from "../src/data/task/index.ts";
+import { endItemSessions } from "../src/task/stop.ts";
 import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -225,5 +228,54 @@ describe("workspace relay", async () => {
     const r = await relayed;
     assert.equal(r.isError, true);
     assert.match(r.text, /refused: the model call is over/);
+  });
+  test("read-only passes share a workspace: both relay tools to it, it stays bound until both end, and a stop ends both", { timeout: 20_000 }, async () => {
+    const now = new Date().toISOString();
+    const ready = async (): Promise<number> => Number((await db.get(db.k.insertInto("workspaces").values({ repo: "photocraft", base_sha: "a".repeat(40), env_id: "siblings", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
+    const pass = async (ws: number): Promise<number> => await queueWorkspaceCall(db, { ...request(ws), tools: ["read", "grep"], sibling: true });
+    const claim = async () => {
+      const r = await claimCall(db, caller, { requestId: `ws-relay-claim-${++claims}`, protocol: PROTOCOL_VERSION, helperVersion: "1.3.7", harness: "claude", harnessVersion: "2", tiers: { top: "opus" } }, async () => true);
+      assert.ok(r.lease, JSON.stringify(r));
+      return { id: r.lease.id, secret: r.lease.secret, runId: (await db.get(db.k.selectFrom("remote_calls").select("run_id").where("id", "=", r.lease.id)))!.run_id };
+    };
+    const ws = await ready();
+    await pass(ws);
+    await pass(ws);
+    const [a, b] = [await claim(), await claim()];
+    await assert.rejects(queueWorkspaceCall(db, request(ws)), /in use by call/, "the session's own call waits until the passes end");
+    await assert.rejects(queueWorkspaceCall(db, { ...request(ws), sibling: true }), /read-only/, "a pass that could edit the tree is not a sibling");
+
+    const servedIn: number[] = [];
+    const fake: ToolSession = {
+      call: async (name, _args, row) => {
+        const result = { text: `${name} ran` };
+        await db.run(db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(result), finished_at: new Date().toISOString() }).where("id", "=", row));
+        return result;
+      },
+    };
+    const sessionOf = (_db: unknown, id: number): ToolSession => { servedIn.push(id); return fake; };
+    const waits = [awaitCall(db, a.id, { workspace: sessionOf }), awaitCall(db, b.id, { workspace: sessionOf })];
+    const live = async () => true;
+    const replies = await Promise.all([relayWorkspaceCall(db, a, "read", { path: "/work/src/a.rs" }, { live }), relayWorkspaceCall(db, b, "grep", { pattern: "x" }, { live })]);
+    assert.deepEqual(replies.map((r) => r.text), ["read ran", "grep ran"], "each pass's tool call runs");
+    assert.deepEqual(servedIn, [ws, ws], "both in the one workspace");
+
+    const bound = async (): Promise<boolean> => (await loadWorkspacePass(db, "siblings", Date.now())).bound.has(ws);
+    assert.ok(await bound(), "a workspace with live passes does not park");
+    await submitCall(db, a.secret, ok);
+    await waits[0];
+    assert.ok(await bound(), "nor while one pass still runs");
+    await submitCall(db, b.secret, ok);
+    await waits[1];
+    assert.equal(await bound(), false, "once both ended it may park");
+
+    const other = await ready();
+    const leased = await pass(other);
+    const queued = await pass(other);
+    assert.equal((await claim()).id, leased);
+    await insertSession(db, { item: { repo: "photocraft", number: 7 }, form: "read-only", workspaceId: String(other), head: "a".repeat(40), lastCallId: null, startedAt: now });
+    await endItemSessions(db, { repo: "photocraft", number: 7 }, new Date().toISOString());
+    const states = await db.all(db.k.selectFrom("remote_calls").select("state").where("id", "in", [leased, queued]));
+    assert.deepEqual(states.map((r) => r.state), ["failed", "failed"], "a stop withdraws the leased pass and the queued one");
   });
 });
