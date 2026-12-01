@@ -41,6 +41,7 @@ const WORKS: [string, () => string][] = [
   ["fix the UV seam normals and add a test for empty meshes", () => t("does what the words say; on an item approved for merge, it then merges on green CI")],
   ["fix the UV seam normals but don't merge", () => t("does what the words say, then comes back to you with one recommendation")],
   ["implement: store the setting per document", () => t("implements the issue with your words as instructions, then comes back to you")],
+  ["keep the old export and add the header behind an option", () => t("on an issue whose plan waits for you: writes the plan again with your changes and comes back with it")],
 ];
 /** Phrasings that run nothing, with why. */
 const NOT_RUN: [string, () => string][] = [
@@ -225,7 +226,7 @@ function Commands() {
       </Part>
       <Part title={t("Combining")}>
         <p>
-          <Code>fix-up and merge</Code>, <Code>implement and merge</Code>, <Code>review and implement</Code>, <Code>fix 1, drop 2, then merge</Code>, <Code>fix the export normals, then merge</Code>, <Code>review and fix the export normals</Code>.
+          <Code>fix-up and merge</Code>, <Code>implement and merge</Code>, <Code>review and plan</Code>, <Code>review and implement</Code>, <Code>fix 1, drop 2, then merge</Code>, <Code>fix the export normals, then merge</Code>, <Code>review and fix the export normals</Code>.
         </p>
       </Part>
       <Part title={t("Writing normally")}>
@@ -384,17 +385,26 @@ function flows(): { title: string; note?: string; rows: FlowRow[] }[] {
     },
     {
       title: t("Review (issues)"),
-      note: t("The review reads the issue and the code and recommends one next step. With review and implement, AutoCraft implements the issue when the review recommends it, without asking."),
+      note: t("The review reads the issue and the code and recommends one next step. With review and implement, AutoCraft plans and implements the issue when the review recommends it, without asking."),
       rows: [
         { text: "review", kind: "you" }, { text: t("Model review of the issue against the code") },
         { text: t("one recommendation: implement, close, ask the reporter, or backlog"), kind: "asks" },
+      ],
+    },
+    {
+      title: t("Review and plan (issues)"),
+      note: t("Answer yes or implement to build it as planned, implement and merge to approve the merge too, or reply with changes: the plan is written again and comes back."),
+      rows: [
+        { text: "review and plan", kind: "you" }, { text: t("Model review of the issue against the code") },
+        { text: t("Implementation plan: approach, files, tests, risks and size") },
+        { text: t("the plan, with implement as the recommendation"), kind: "asks" },
       ],
     },
     { title: t(ENTRY_LABEL.fixup), note: t("With findings listed already, the review step is skipped."), rows: [{ text: "fix-up", kind: "you" }, { text: t("Review, when nothing is found yet") }, { text: t("Fix what the review found") }, ends(t("Merge when CI is green"))] },
     {
       title: t(ENTRY_LABEL.implement),
       note: t("The new pull request is an item of its own: questions about the work are asked there, and the issue links to it."),
-      rows: [{ text: "implement", kind: "you" }, { text: t("Write the change and its tests in a new pull request") }, { text: t("Review the pull request and fix its blocking findings") }, ends(t("Merge when CI is green"))],
+      rows: [{ text: "implement", kind: "you" }, { text: t("Follow the issue's plan, or write the plan first") }, { text: t("Write the change and its tests in a new pull request") }, { text: t("Review the pull request and fix its blocking findings") }, ends(t("Merge when CI is green"))],
     },
     {
       title: t(ENTRY_LABEL.merge),
