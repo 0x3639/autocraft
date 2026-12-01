@@ -399,26 +399,50 @@ const planRecord = (p: ReviewPlan): NonNullable<ReviewPasses["plan"]> => ({
   tier: p.tier, lines: p.lines, files: p.files, areas: p.areas.map((a) => ({ name: a.name, files: a.files.length, lines: a.lines, lenses: a.lenses })),
 });
 
+/** A finished pass: its call's record, and the candidates it gave and the changed files it did not read when it reported. */
+type PassDone = { call: PassCall; got?: Candidate[]; unread?: string[] };
+/**
+ * What a review keeps on its run (PassContext.save): what it runs, each finished pass by its number, and once every pass is done
+ * the candidates the integrator checks (`listed` of `total`), the calls so far and the files each reporting pass did not read.
+ * A try a restart cut off or a run going on from a stop rebuilds the plan from it: passes not done run (or take back their calls),
+ * and with `merged` the integrator goes on with the same candidates.
+ */
+type SavedReview = {
+  run: Omit<RunSpec, "files">; done: Record<string, PassDone>;
+  merged?: { listed: Merged[]; total: number; calls: PassCall[]; unread: string[][] };
+};
+const savedReview = (v: unknown): SavedReview | null => (obj(v) && obj((v as SavedReview).run) ? v as SavedReview : null);
+
 /**
  * A full review's passes under the variant review_variant names, with `base` the review kind whose end reads the integrator's
- * report. Null for another scope or the baseline; an end for a value that names no variant or asks for tools not built.
+ * report, or as the run's record (`c.saved`) has them. Null for another scope or the baseline; an end for a value that names no
+ * variant or asks for tools not built.
  */
 export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Promise<PassPlan | null> {
   if (c.task.scope !== "full") return null;
-  const cfg = await readConfig(db, [SETTINGS.reviewVariant.name]);
-  const v = variantOf(cfg.reviewVariant);
-  if ("error" in v) return { end: failed(v.error) };
-  const run = runSpecOf(v, c.input);
-  if (!run) return null;
+  const saved = savedReview(c.saved);
+  let run: RunSpec;
+  if (saved) run = { ...saved.run, files: [] };
+  else {
+    const cfg = await readConfig(db, [SETTINGS.reviewVariant.name]);
+    const v = variantOf(cfg.reviewVariant);
+    if ("error" in v) return { end: failed(v.error) };
+    const spec = runSpecOf(v, c.input);
+    if (!spec) return null;
+    run = spec;
+  }
   const conf = run.config;
   if (conf.tools.ra) return { end: failed(`review variant ${run.name} asks for the rust-analyzer tools, which this AutoCraft does not have yet`) };
   const input = c.input, item = c.task.item, context = input.context?.text ?? null;
-  if (run.files.length) await c.place(run.files);
-  const calls: PassCall[] = [];
-  const lists: Candidate[][] = [], unread: string[][] = [];
+  const state: SavedReview = saved ?? { run: { name: run.name, config: conf, passes: run.passes, ...(run.plan && { plan: run.plan }) }, done: {} };
+  if (!saved) {
+    if (run.files.length) await c.place(run.files);
+    await c.save(state);
+  }
   const specs = run.passes;
   const sibling = { sibling: conf.parallel === true };
-  const pass = async (spec: PassSpec): Promise<{ call: PassCall; got?: Candidate[]; unread?: string[]; failure?: InfraError }> => {
+  const pass = async (spec: PassSpec, n: number): Promise<PassDone & { failure?: InfraError }> => {
+    const keyed = { ...sibling, key: `pass ${n}` };
     const as: TurnAs = { promptId: "task.review.find", model: spec.model, effort: conf.effort };
     const call: PassCall = {
       step: "specialist", ...(spec.lens && { lens: spec.focus ? `${spec.lens}/${spec.focus.name}` : spec.lens }), ...(spec.area && { area: spec.area.n }),
@@ -427,7 +451,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     const started = Date.now();
     let r: Awaited<ReturnType<PassContext["turn"]>>;
     try {
-      r = await c.turn(turnText("task.review.find", item, reviewBlock("full", input, context, [passSection(spec)])), as, null, sibling);
+      r = await c.turn(turnText("task.review.find", item, reviewBlock("full", input, context, [passSection(spec)])), as, null, keyed);
     } catch (e) {
       // A pass whose call failed or found no runner adds no candidates; the review goes on unless most passes failed (below).
       if (!(e instanceof InfraError) || (e.layer !== "call" && e.layer !== "runner")) throw e;
@@ -436,7 +460,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     call.ms = r.ms;
     call.cost = r.cost;
     if (!r.stopped && !r.report) {
-      const again = await c.turn(REPORT_MESSAGE, as, r.callId, sibling);
+      const again = await c.turn(REPORT_MESSAGE, as, r.callId, keyed);
       call.ms += again.ms;
       call.cost = r.cost === null && again.cost === null ? null : (r.cost ?? 0) + (again.cost ?? 0);
       r = again;
@@ -452,31 +476,40 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
     }
     return { call };
   };
-  const done: Awaited<ReturnType<typeof pass>>[] = [];
-  if (conf.parallel) {
-    // Every pass settles before the review goes on or fails, so none runs on in the workspace beside a retry or the integrator.
-    const settled = await Promise.allSettled(specs.map(pass));
-    const thrown = settled.find((x): x is PromiseRejectedResult => x.status === "rejected");
-    if (thrown) throw thrown.reason;
-    done.push(...settled.map((x) => (x as PromiseFulfilledResult<Awaited<ReturnType<typeof pass>>>).value));
-  } else for (const spec of specs) done.push(await pass(spec));
-  const failures = done.flatMap((d) => (d.failure ? [d.failure] : []));
-  if (failures.length && failures.length * 2 > done.length) throw failures[0]!;
-  for (const d of done) {
-    calls.push(d.call);
-    if (d.got) {
-      lists.push(d.got);
-      unread.push(d.unread ?? []);
+  // A finished pass is kept at once, so a restart takes back only the passes still running.
+  const kept = async (n: number): Promise<PassDone & { failure?: InfraError }> => {
+    const d: PassDone & { failure?: InfraError } = state.done[n] ?? await pass(specs[n]!, n);
+    if (!d.failure && !state.done[n]) {
+      state.done[n] = d;
+      await c.save(state);
     }
+    return d;
+  };
+  if (!state.merged) {
+    const done: Awaited<ReturnType<typeof kept>>[] = [];
+    if (conf.parallel) {
+      // Every pass settles before the review goes on or fails, so none runs on in the workspace beside a retry or the integrator.
+      const settled = await Promise.allSettled(specs.map((_, n) => kept(n)));
+      const thrown = settled.find((x): x is PromiseRejectedResult => x.status === "rejected");
+      if (thrown) throw thrown.reason;
+      done.push(...settled.map((x) => (x as PromiseFulfilledResult<Awaited<ReturnType<typeof kept>>>).value));
+    } else for (const n of specs.keys()) done.push(await kept(n));
+    const failures = done.flatMap((d) => (d.failure ? [d.failure] : []));
+    if (failures.length && failures.length * 2 > done.length) throw failures[0]!;
+    const merged = mergeCandidates(done.flatMap((d) => (d.got ? [d.got] : [])));
+    state.merged = {
+      listed: merged.slice(0, listedMax(run.plan)), total: merged.length, calls: done.map((d) => d.call), unread: done.flatMap((d) => (d.got ? [d.unread ?? []] : [])),
+    };
+    state.done = {};
+    await c.save(state);
   }
-  const merged = mergeCandidates(lists);
-  const listed = merged.slice(0, listedMax(run.plan));
+  const { listed, total, calls, unread } = state.merged;
   const ownPass = conf.integrator.ownPass;
-  const section = specs.length ? candidatesSection(listed, merged.length - listed.length, specs.length, ownPass, run.plan?.areas ?? []) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
+  const section = specs.length ? candidatesSection(listed, total - listed.length, specs.length, ownPass, run.plan?.areas ?? []) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
   const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length) };
   let verdicts = { rejected: 0, unsure: 0 };
   const passes = (): ReviewPasses => ({
-    variant: run.name, config: conf, ...(run.plan && { plan: planRecord(run.plan) }), calls, totals: totalsOf(calls), candidates: merged.length, cut: merged.length - listed.length, ...verdicts,
+    variant: run.name, config: conf, ...(run.plan && { plan: planRecord(run.plan) }), calls, totals: totalsOf(calls), candidates: total, cut: total - listed.length, ...verdicts,
   });
   const kind: KindModule = {
     ...base,
@@ -491,7 +524,10 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
   return {
     prompt: turnText("task.review.integrate", item, reviewBlock("full", input, context, [section])),
     kind, as,
-    onTurn: (r, ms) => { calls.push({ step: "integrator", model: as.model, effort: conf.effort, ms, cost: r.cost, ...(r.stopped && { stopped: r.stopped.limit }) }); },
+    onTurn: async (r, ms) => {
+      calls.push({ step: "integrator", model: as.model, effort: conf.effort, ms, cost: r.cost, ...(r.stopped && { stopped: r.stopped.limit }) });
+      await c.save(state);
+    },
     finish: (end) => withPasses(end, passes()),
   };
 }

@@ -15,12 +15,14 @@ import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
-  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadTask, loginCutsOf, markStop, noteRun, sessionsOf, taskStops, updateSession,
+  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
+  savePassRecord, sessionsOf, taskStops, updateSession,
 } from "../data/task/index.ts";
-import { adoptCall, ASK_PROMPT, loadCalls } from "../data/runners/index.ts";
+import { adoptCall, ASK_PROMPT, loadCalls, withdrawCalls } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { awaitCall, withdrawCall, type Outcome as CallOutcome } from "../remote/calls.ts";
+import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
+import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
@@ -39,7 +41,7 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import {
   GATE_REFUSALS_MAX, HARNESS_KINDS, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
-  type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
+  type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
@@ -519,7 +521,8 @@ function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref:
  * Before every turn and every push the task is read again: one no longer `running` throws TaskStoppedError. Any other error
  * throws HarnessFault. A read-only session ends with its task. A harness kind (`update`) runs no model: the seed commit is the
  * change, pushed through `mergeGate`. A run begun before a restart goes on from its last call (cutOff) when its seed is the
- * same commit again (resumedSeed).
+ * same commit again (resumedSeed); one cut off in a kind's passes takes back their calls, and the plan is rebuilt from the
+ * run's passes record, as it is for a run that goes on from a stop in the plan's loop.
  */
 export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule, deps: SessionDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
@@ -542,34 +545,45 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await ensurePrompts(db);
     return withNotes(kind.prompt(input), at);
   };
-  // A pass turn: fresh unless it continues an earlier pass call, counted on the run and the session, never noted as the run's call.
-  // A sibling pass goes to the runner passRoute picks (else the run's own), its follow-up to the runner of the call it continues;
-  // one given back because that runner went away is routed again.
+  const earlierOf = deps.earlierCall ?? earlierCallOf;
+  // A pass turn: fresh unless it continues an earlier pass call, counted on the run and the session, never noted as the run's call;
+  // a keyed one is noted on the run's passes record, and one a restart cut off takes back its call. A sibling pass goes to the
+  // runner passRoute picks (else the run's own), its follow-up or a call taken back to the runner of its call; one given back
+  // because that runner went away is routed again.
   let passTurns = 0;
-  const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, docs: InputFile[]): PassContext => {
+  const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, docs: InputFile[], book: PassBook): PassContext => {
     const logins = new Map<string, string>();
     const own = run.runner?.login;
     const routed = async (as: TurnAs): Promise<string | undefined> => (await routePass(db, task, tierOfModel(as.model))) ?? own;
     return {
-      task, input,
+      task, input, saved: book.record.plan, save: book.save,
       place: async (files) => await w.placeInputs(db, at, input, files),
       turn: async (text, as, resume = null, o = {}) => {
         await stopIfEnded();
         // Sequential passes run the item's code between turns, which could rewrite the maintainers' documents; siblings get them once, before the integrator.
         if (passTurns++ > 0 && docs.length && !o.sibling) await w.placeInputs(db, at, input, docs);
         const started = Date.now();
-        let login = o.sibling ? (resume !== null ? logins.get(resume) ?? own : await routed(as)) : undefined;
+        // The call the pass had queued before a restart: its reply when open, the report asked again of its session when read.
+        const earlier = resume === null && o.key !== undefined ? book.take(o.key) : null;
+        const was: EarlierCall = earlier ? await earlierOf(db, earlier.call) : "ended";
+        let adopt = was === "open" ? earlier!.call : undefined;
+        const from = was === "read" ? earlier!.call : resume;
+        const prompt = was === "read" ? LOST_REPLY_MESSAGE : resume === null ? withNotes(text, at) : text;
+        let login = o.sibling ? (earlier && was !== "ended" ? earlier.login ?? own : from !== null ? logins.get(from) ?? own : await routed(as)) : undefined;
+        const key = o.key;
+        const queued = key === undefined ? undefined : async (id: string): Promise<void> => await book.note(key, id, login);
         let r: TurnReply;
         for (let reroutes = 0; ; reroutes++) {
           try {
             r = await deps.turn({
-              db, session: s, task, run, workspace: at, prompt: resume === null ? withNotes(text, at) : text, resume, readOnly: !task.pushes, as,
+              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }),
               ...(input.reference && { reference: true }), ...(login && { sibling: { login } }),
             });
             break;
           } catch (e) {
-            if (!login || resume !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
+            if (!login || from !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
             login = await routed(as);
+            adopt = undefined;
           }
         }
         if (login) logins.set(r.callId, login);
@@ -578,6 +592,15 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         return { ...r, ms: Date.now() - started };
       },
     };
+  };
+  // The turn loop, under a passes plan when there is one: the plan's prompt, kind and turns, and its finish on the loop's end.
+  // `own`: the kind's own prompt; `first`: the loop's first message from the prompt it runs with.
+  const loop = async (plan: PassPlan | null, c: Omit<TurnsCtx, "prompt" | "taskPrompt">, own: string, first: (p: string) => string): Promise<RunEnd> => {
+    if (plan && "end" in plan) return (ended = plan.end);
+    if (passTurns > 0 && c.docs.length) await w.placeInputs(db, c.ws, c.input, c.docs);
+    const base = plan ? withNotes(plan.prompt, c.ws) : own;
+    const end = await go({ ...c, prompt: first(base), taskPrompt: base, ...(plan && { kind: plan.kind, deps: { ...c.deps, turn: planTurn(c.deps, plan) } }) });
+    return plan?.finish ? (ended = plan.finish(end)) : end;
   };
   try {
     if (kind.beforeRun) {
@@ -589,14 +612,19 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const cut = await cutOff(db, task, run, deps, w);
     // The tree is the one the workspace was seeded at for this try, whatever the default branch did since.
     const resumed = cut?.go ? resumedSeed(task, kind, cut.go.ws.head) : null;
-    if (cut?.go && !resumed && "adopt" in cut.go.first) await withdrawCall(db, Number(cut.go.first.adopt), "the merge its workspace was seeded at could not be made again after the job restarted, so the try starts again");
+    if (cut?.go && !resumed) {
+      await withdrawRunCalls(db, cut.go.first && "adopt" in cut.go.first ? cut.go.first.adopt : null, cut.record, "the merge its workspace was seeded at could not be made again after the job restarted, so the try starts again");
+    }
     if (cut?.go && resumed) {
       session = cut.session;
       ws = cut.go.ws;
-      const seed = resumed;
       const quiet = task.pushes && await d.quiet(db, task.item);
       const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
-      return await go({ task, run, kind, session, ws, seed, prompt: "", taskPrompt: await taskPrompt(input, ws), first: cut.go.first, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
+      const docs = files.filter(isDocFile);
+      const own = await taskPrompt(input, ws);
+      // Cut off in the passes, the try takes back their calls; cut off in the plan's loop, the plan is rebuilt from its record.
+      const plan = cut.record && kind.passes ? await kind.passes(db, passContext(ws, session, input, docs, passBook(db, run.id, cut.record, true))) : null;
+      return await loop(plan, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own, (p) => p);
     }
     const cont = await continuation(db, task, run, kind, w);
     if (cont) {
@@ -606,8 +634,18 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
       await w.placeInputs(db, ws, input, files);
       const quiet = task.pushes && await d.quiet(db, task.item);
-      const base = await taskPrompt(input, ws);
-      return await go({ task, run, kind, session, ws, seed: cont.seed, prompt: `${base}\n\n${continuedNote(cont.stop.limit, cont.stop.note)}`, taskPrompt: base, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
+      const docs = files.filter(isDocFile);
+      const own = await taskPrompt(input, ws);
+      // A stop in a passes plan's loop goes on in that loop: the plan is rebuilt from the stopped run's record, kept on this run too.
+      const kept = kind.passes ? await loadPassRecord(db, cont.runId) : null;
+      let plan: PassPlan | null = null;
+      if (kept?.plan != null && kind.passes) {
+        const book = passBook(db, run.id, { plan: kept.plan, calls: {} });
+        await book.save(kept.plan);
+        plan = await kind.passes(db, passContext(ws, session, input, docs, book));
+      }
+      return await loop(plan, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own,
+        (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note)}`);
     }
     const seed = await seedOf(db, task, kind, d);
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
@@ -619,13 +657,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const quiet = task.pushes && await d.quiet(db, task.item);
     const prompt = await taskPrompt(input, ws);
     const docs = files.filter(isDocFile);
-    // Only a fresh try runs passes: a try a restart cut off, or one going on from a stop, goes on with the kind's own prompt.
-    const plan = kind.passes ? await kind.passes(db, passContext(ws, session, input, docs)) : null;
-    if (plan && "end" in plan) return (ended = plan.end);
-    if (passTurns > 0 && docs.length) await w.placeInputs(db, ws, input, docs);
-    const first = plan ? withNotes(plan.prompt, ws) : prompt;
-    const end = await go({ task, run, kind: plan?.kind ?? kind, session, ws: ws!, seed, prompt: first, taskPrompt: first, quiet, deps: plan ? { ...deps, turn: planTurn(deps, plan) } : deps, w, gateOf, record, now, stopIfEnded, input, docs });
-    return plan?.finish ? (ended = plan.finish(end)) : end;
+    // A fresh try runs the kind's passes from the start, keeping them on the run as they go; a record an earlier executor of the
+    // run kept is dropped, so a later restart does not rebuild a plan the tree no longer matches.
+    if (kind.passes && run.workspaceId !== null) await savePassRecord(db, run.id, null);
+    const plan = kind.passes ? await kind.passes(db, passContext(ws, session, input, docs, passBook(db, run.id, { plan: null, calls: {} }))) : null;
+    return await loop(plan, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
     // A stop withdraws the run's calls and ends a read-only workspace, which the layers raise as their failure: it is the stop.
@@ -655,9 +691,52 @@ function planTurn(deps: SessionDeps, plan: Extract<PassPlan, { prompt: string }>
   return async (o) => {
     const started = Date.now();
     const r = await deps.turn({ ...o, as: plan.as });
-    plan.onTurn?.(r, Date.now() - started);
+    await plan.onTurn?.(r, Date.now() - started);
     return r;
   };
+}
+
+/**
+ * A run's passes record as its try keeps it: written whole, one write at a time in order, so parallel passes noting their calls
+ * do not undo each other's notes. With `earlier` (a try a restart cut off), each pass's recorded call is taken back once (`take`).
+ */
+type PassBook = {
+  record: PassRecord;
+  take(key: string): PassRecord["calls"][string] | null;
+  note(key: string, call: string, login: string | undefined): Promise<void>;
+  save(plan: unknown): Promise<void>;
+};
+
+function passBook(db: Db, runId: number, record: PassRecord, earlier = false): PassBook {
+  const left = new Map(earlier ? Object.entries(record.calls) : []);
+  let chain: Promise<void> = Promise.resolve();
+  const write = (): Promise<void> => {
+    const p = chain.then(async () => await savePassRecord(db, runId, record));
+    chain = p.catch(() => {});
+    return p;
+  };
+  return {
+    record,
+    take: (key) => {
+      const c = left.get(key) ?? null;
+      left.delete(key);
+      return c;
+    },
+    note: async (key, call, login) => {
+      record.calls[key] = { call, ...(login && { login }) };
+      await write();
+    },
+    save: async (plan) => {
+      record.plan = plan;
+      await write();
+    },
+  };
+}
+
+/** Withdraws a run's open call and its passes' open calls, before its try starts again elsewhere. */
+async function withdrawRunCalls(db: Db, callId: string | null, record: PassRecord | null, reason: string): Promise<void> {
+  const ids = [...(callId === null ? [] : [callId]), ...Object.values(record?.calls ?? {}).map((c) => c.call)];
+  await withdrawCalls(db, ids.map((id) => ({ id: Number(id), reason })));
 }
 
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
@@ -689,7 +768,7 @@ export function continuedNote(limit: TurnStopLimit, note: string): string {
  * as for a run a restart cut off (resumedSeed). The stop is marked with whether this run went on from it (StoppedEnd.wentOn).
  * Null when nothing is pending or any of these is gone: the try then starts at the kind's seed, as any try does.
  */
-async function continuation(db: Db, task: Task, run: TaskRun, kind: KindModule, w: WorkspaceDeps): Promise<{ session: ItemSession; ws: WorkspaceRef; seed: Seed & { ref: string }; stop: StoppedEnd } | null> {
+async function continuation(db: Db, task: Task, run: TaskRun, kind: KindModule, w: WorkspaceDeps): Promise<{ session: ItemSession; ws: WorkspaceRef; seed: Seed & { ref: string }; stop: StoppedEnd; runId: number } | null> {
   const stop = (await taskStops(db, task.id, run.id)).pending;
   if (!stop || stop.end?.end !== "stopped") return null;
   const found = await (async () => {
@@ -700,7 +779,7 @@ async function continuation(db: Db, task: Task, run: TaskRun, kind: KindModule, 
     return session && ws && seed ? { session, ws, seed } : null;
   })();
   await markStop(db, stop.id, found !== null);
-  return found && { ...found, stop: stop.end };
+  return found && { ...found, stop: stop.end, runId: stop.id };
 }
 
 const isCut = (l: TurnStopLimit): l is TurnCut => l === "turns" || l === "login";
@@ -733,21 +812,26 @@ type First = { adopt: string } | { ask: string };
  * leave live. Its last call (noted on the run when queued) still open: the try takes that call's reply, in the workspace as its
  * tree is. Read, its reply lost before the try used it: the same harness session is asked for the report again. With no call, a
  * call that ended, or the workspace lost (an open call is then withdrawn), the try starts again in that session (`go` null).
- * Null: a run no executor began, or its session ended.
+ * A run with a passes record (`record`, the plan a kind's passes kept) goes on in the workspace as its tree is whatever its last
+ * call did, with no call to take back (`first` null) when it had none open or read: the passes take back their own calls, and
+ * the workspace is never reseeded under them; with the workspace lost, their open calls are withdrawn too. Null: a run no
+ * executor began, or its session ended.
  */
-async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: WorkspaceDeps): Promise<{ session: ItemSession; go: { ws: WorkspaceRef; first: First } | null } | null> {
+async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: WorkspaceDeps): Promise<{ session: ItemSession; record: PassRecord | null; go: { ws: WorkspaceRef; first: First | null } | null } | null> {
   if (task.sessionId === null) return null;
   const session = (await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live");
   if (!session || (run.workspaceId === null && Date.parse(session.startedAt) < Date.parse(run.claimedAt))) return null;
-  if (run.workspaceId === null || run.callId === null) return { session, go: null };
-  const call = await (deps.earlierCall ?? earlierCallOf)(db, run.callId);
-  if (call === "ended") return { session, go: null };
+  const kept = run.workspaceId === null ? null : await loadPassRecord(db, run.id);
+  const record = kept?.plan != null ? kept : null;
+  if (run.workspaceId === null || (run.callId === null && !record)) return { session, record, go: null };
+  const call = run.callId === null ? null : await (deps.earlierCall ?? earlierCallOf)(db, run.callId);
+  if (call === "ended" && !record) return { session, record, go: null };
   const ws = w.workspaceAsIs ? await w.workspaceAsIs(db, session, run.workspaceId) : null;
   if (!ws) {
-    if (call === "open") await withdrawCall(db, Number(run.callId), "its workspace was lost while the job restarted, so the try starts again");
-    return { session, go: null };
+    await withdrawRunCalls(db, call === "open" ? run.callId : null, record, "its workspace was lost while the job restarted, so the try starts again");
+    return { session, record, go: null };
   }
-  return { session, go: { ws, first: call === "open" ? { adopt: run.callId } : { ask: run.callId } } };
+  return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId! } : call === "read" ? { ask: run.callId! } : null } };
 }
 
 async function earlierCallOf(db: Db, callId: string): Promise<EarlierCall> {
@@ -970,7 +1054,17 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
 async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnReply> {
   const { login, lane } = turnLane(o);
   const tier: Tier = tierOfModel(p.model);
-  const queue = async (parent: string | null): Promise<number> => await checked(await queueWorkspaceCall(db, await turnCallRequest(db, p, o, parent)));
+  const queue = async (parent: string | null): Promise<number> => {
+    let id: number;
+    try {
+      id = await queueWorkspaceCall(db, await turnCallRequest(db, p, o, parent));
+    } catch (e) {
+      // The workspace is held by other calls (a review's passes still running beside the integrator): a wait for them, not a fault.
+      if (e instanceof BuildError && e.status === 409) throw new InfraError("workspace", e.message, { cause: e });
+      throw e;
+    }
+    return await checked(id);
+  };
   // A cancel between the try's last check and this queue did not see the call: it is withdrawn here, and the try stops.
   const checked = async (id: number): Promise<number> => {
     if (await withdrawIfStopped(db, o.task.id, id)) throw new TaskStoppedError(o.task.id, (await loadTask(db, o.task.id))?.state ?? null);

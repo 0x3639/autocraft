@@ -562,9 +562,10 @@ export type KindModule = {
   /** The kind's own run when it is more than a seed and a prompt (`update`, `conflict`); the task step dispatches `run ?? runTask`. */
   run?(db: Db, task: Task, run: TaskRun, deps: { session: SessionDeps; gate: GateDeps }): Promise<RunEnd>;
   /**
-   * Turns a fresh try makes in its workspace before its turn loop (a review variant's specialist passes). A plan gives the loop's
+   * Turns a try makes in its workspace before its turn loop (a review variant's specialist passes). A plan gives the loop's
    * first prompt, the kind whose end reads its report, the prompt its turns run with (`as`) and what to tell of each of them
-   * (`onTurn`), and what it adds to the loop's end (`finish`); an end is the run's end; null runs the kind's own prompt.
+   * (`onTurn`), and what it adds to the loop's end (`finish`); an end is the run's end; null runs the kind's own prompt. A try a
+   * restart cut off, or a run going on from a stop, calls it again only when the run kept a record (PassContext.saved).
    */
   passes?(db: Db, c: PassContext): Promise<PassPlan | null>;
 };
@@ -572,15 +573,26 @@ export type KindModule = {
 /**
  * What a kind's passes get: the try's task and inputs, more input files placed under /work/inputs (`place`), and one turn in its
  * workspace, a fresh harness session unless `resume` names an earlier pass call. The turn is counted on the run and the session
- * but not noted as the run's call, so a restart starts the try's passes again. `ms`: the turn's time. A `sibling` turn is a
- * read-only call beside other siblings in the workspace, routed to any runner that takes the task (src/task/session.ts).
+ * but is not the run's call; a turn with a `key` has its call noted on the run's passes record under that key as soon as it is
+ * queued. A try a restart cut off takes a keyed turn's earlier call instead of asking again: its reply when the call is open,
+ * the report asked again of its harness session when the reply was read; only a key with no call, or one whose call ended, asks
+ * afresh. `ms`: the turn's time. A `sibling` turn is a read-only call beside other siblings in the workspace, routed to any
+ * runner that takes the task (src/task/session.ts). `saved`: the plan state `save` kept on the run, which a try a restart cut
+ * off or a run going on from a progress stop gets back (null for a fresh try): the kind rebuilds its plan from it.
  */
 export type PassContext = {
   task: Task; input: SessionInput;
   place(files: { path: string; text: string }[]): Promise<void>;
-  turn(prompt: string, as: TurnAs, resume?: string | null, o?: { sibling?: boolean }): Promise<TurnReply & { ms: number }>;
+  turn(prompt: string, as: TurnAs, resume?: string | null, o?: { sibling?: boolean; key?: string }): Promise<TurnReply & { ms: number }>;
+  saved: unknown;
+  save(state: unknown): Promise<void>;
 };
-export type PassPlan = { prompt: string; kind: KindModule; as: TurnAs; onTurn?(reply: TurnReply, ms: number): void; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
+export type PassPlan = { prompt: string; kind: KindModule; as: TurnAs; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
+/**
+ * A run's passes as task_runs.pass_record keeps them: the kind's plan state (PassContext.save), and each keyed pass's latest
+ * call with the Task Runner login a sibling was routed to.
+ */
+export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string }> };
 
 /** The report a session returns (design 3.1). */
 export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock };

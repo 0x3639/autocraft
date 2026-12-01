@@ -124,14 +124,15 @@ const hhmm = (iso: string): string => `${iso.slice(11, 16)} UTC`;
 
 /**
  * A workspace session's prompt for its next lease, from `base`, the stdin as queued: with a note when an earlier lease of
- * the call already worked in the workspace (its Task Runner was lost). The note says what the workspace kept, from what the
- * last resume did, and the changes as of the last checkpoint, which the launcher takes when the call goes back to the queue.
+ * the call already worked in the workspace (its Task Runner was lost), by the tool calls of its own leases, never those of a
+ * sibling call beside it. The note says what the workspace kept, from what the last resume did, and the changes as of the last
+ * checkpoint, which the launcher takes when the call goes back to the queue.
  */
 export async function resumePrompt(db: Db, callId: number, base: string): Promise<string> {
   const id = await callWorkspaceId(db, callId);
   const w = id === null ? undefined : (await loadWorkspaces(db, { ids: [id] }, { checkpoint: true })).get(id);
   if (!w || !(LIVE_STATES as readonly string[]).includes(w.state)) return base;
-  const { firstWorkAt } = await loadWorkspaceCallSince(db, w.id, callId, OWN_CALLS);
+  const { firstWorkAt } = await loadWorkspaceCallSince(db, w.id, callId, OWN_CALLS, { own: true });
   if (firstWorkAt === null) return base;
   const worked = { created_at: firstWorkAt };
   const r = w.restored_at !== null && w.restored_at > worked.created_at ? w.restored : null;

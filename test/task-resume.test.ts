@@ -10,6 +10,8 @@ import type { EarlierCall, SessionDeps, TurnRequest } from "../src/task/session.
 import { LOST_REPLY_MESSAGE, runTask } from "../src/task/session.ts";
 import type { KindModule, SessionReport, Task } from "../src/task/contract.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
+import { writeSetting } from "../src/data/control/index.ts";
+import { reviewPasses } from "../src/task/review/variant.ts";
 import { testDatabase } from "./test-db.ts";
 
 const item = { repo: "demo", number: 9 };
@@ -187,3 +189,84 @@ test("a try cut off in a workspace seeded at a merge goes on only when the kind 
   assert.equal(bases[1], MOVED, "the change is read against the new seed, never the commit only the old clone held");
   await t.close();
 });
+
+test("a review cut off while its passes run takes back their calls, asks none again, and its integrator's verdicts still apply", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await writeSetting(db, "review_variant", JSON.stringify({ preset: "arm-c", specialists: { count: 2 }, parallel: true }));
+  const seeds: string[] = [], turns: TurnRequest[] = [];
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      seeds.push(seed.ref!);
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref });
+      s.workspaceId = "5";
+      s.head = seed.ref;
+      return { id: "5", repo: s.item.repo, head: seed.ref! };
+    },
+    async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
+    async placeInputs() {},
+    async readChange() { return null; },
+    async releaseWorkspace() {},
+  };
+  const leak = { title: "Handle leaked on the error path", detail: "d", file: "src/a.rs", line: 10 };
+  const typo = { title: "Comment misnames the parameter", detail: "d", file: "src/b.rs", line: 3 };
+  // Set while the job "dies": both passes queue their calls, then never return.
+  let crash: (() => void) | null = null, queuedPasses = 0, call = 20;
+  const deps: SessionDeps = {
+    async turn(o) {
+      turns.push(o);
+      if (o.as?.promptId === "task.review.find") {
+        if (o.adopt !== undefined) {
+          const candidates = o.adopt === "21" ? [leak] : [typo];
+          return { callId: o.adopt, report: { outcome: "replied", summary: "pass", candidates } as SessionReport, cost: 0.01 };
+        }
+        const id = String(++call);
+        await o.queued?.(id);
+        if (crash && ++queuedPasses === 2) { crash(); crash = null; }
+        return await new Promise<never>(() => {});
+      }
+      const id = String(++call);
+      await o.queued?.(id);
+      const report = {
+        outcome: "replied", summary: "integrated",
+        findings: [{ title: "Leak", detail: "d", class: "regression", file: "src/a.rs", line: 10, candidates: ["c1"] }, { title: "Typo", detail: "d", class: null, candidates: ["c2"] }],
+        verdicts: [{ candidate: "c1", verdict: "confirmed", reason: "r" }, { candidate: "c2", verdict: "rejected", reason: "r" }],
+      };
+      return { callId: id, report: report as unknown as SessionReport, cost: 0.5 };
+    },
+    earlierCall: async () => "open",
+    workspace,
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
+      reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const base: KindModule = {
+    kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "review", scopeSentence: () => null,
+    end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary, findings: (r as SessionReport & { findings?: unknown[] }).findings } }) as never,
+  };
+  const review: KindModule = { ...base, passes: async (d, c) => await reviewPasses(d, c, base) };
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+  const running = async (): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
+  const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+  const stopped = new Promise<void>((r) => { crash = r; });
+  void runTask(db, await running(), run, review, deps);
+  await stopped;
+  const cut = (await loadRun(db, run.id))!;
+  assert.equal(cut.callId, null, "a pass is not the run's call");
+
+  const end = await runTask(db, await running(), cut, review, deps);
+  const resumed = turns.slice(2);
+  const passes = resumed.filter((o) => o.as?.promptId === "task.review.find");
+  assert.deepEqual(passes.map((o) => o.adopt).sort(), ["21", "22"], "each pass takes back the call it had queued");
+  assert.equal(seeds.length, 1, "the workspace is not reseeded under the passes");
+  assert.equal(resumed.filter((o) => o.as?.promptId === "task.review.integrate").length, 1, "the integrator runs with the plan's prompt");
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const result = end.end === "outcome" ? end.result as { findings?: ({ title: string } | null)[]; passes?: { calls: unknown[]; candidates: number; rejected: number } } : undefined;
+  assert.deepEqual(result?.findings?.map((f) => f?.title ?? null), ["Leak", null], "the rejected candidate's finding is dropped");
+  assert.equal(result?.passes?.calls.length, 3, "both passes and the integrator are on the record");
+  assert.equal(result?.passes?.rejected, 1);
+  await t.close();
+});
+
