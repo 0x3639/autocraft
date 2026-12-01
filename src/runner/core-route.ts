@@ -421,15 +421,13 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
 /** A queued task with its item's row, as routeTasks reads it. */
 export type RouteCand = { task: Task; row: ItemRow; /** A quiet pull request's. */ quiet?: boolean };
 
-/** How many tasks' holds a routing pass asks about at once. */
-const HOLD_BATCH = 64;
-
 /**
  * One routing pass that binds only tasks a runner can claim now: routeTasks over the queued tasks in the order given, where a task
  * whose hold is not the runner wait (a pause, an infra wait, a pod or an upstream: src/item/next.ts queuedHold) takes no room, so
  * the tasks behind it get the room it would have held (the claim would refuse it). `runnable` answers for a batch of tasks which of
- * them wait for a runner; it is asked in claim order (people's work first, then automatic work), about the tasks the pass would bind
- * and those next in line, until every bound task is known to wait for a runner. Counts the claims in `v`.
+ * them wait for a runner; it is asked in claim order (people's work first, then automatic work) about the tasks the pass would bind
+ * whose answer is not known, and as many next in line, so a batch stays a small multiple of the runners' free room, until every
+ * bound task is known to wait for a runner. Counts the claims in `v`.
  */
 export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: readonly C[], runnable: (batch: readonly C[]) => Promise<ReadonlySet<number>>): Promise<Map<number, Route>> {
   const order = [...tasks.filter(({ task, row }) => personsTask(task, row)), ...tasks.filter(({ task, row }) => !personsTask(task, row))];
@@ -445,7 +443,7 @@ export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: re
     }
     const ask = new Set(unknown);
     for (const c of order) {
-      if (ask.size >= Math.max(HOLD_BATCH, unknown.length)) break;
+      if (ask.size >= 2 * unknown.length) break;
       if (!known.has(c.task.id)) ask.add(c);
     }
     const batch = [...ask];
