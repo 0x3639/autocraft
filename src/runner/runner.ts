@@ -17,7 +17,7 @@ import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
 import { wakeWaiters } from "../data/build/index.ts";
-import { loadStaleTasks } from "../data/build/index.ts";
+import { loadStaleTasks, pruneCiRuns } from "../data/build/index.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import { pruneBench } from "../nightly/index.ts";
 import { drainCommands, pruneCommands } from "../github/commands.ts";
@@ -496,6 +496,11 @@ export class Runner {
         await pruneTasks(this.db, t);
       } catch (e) {
         this.o.log(`prune build tasks: ${(e as Error).message}`);
+      }
+      try {
+        await pruneCiRuns(this.db, t);
+      } catch (e) {
+        this.o.log(`prune AutoCraft CI runs: ${(e as Error).message}`);
       }
       try {
         await pruneWorkspaceImages(this.db, t);
