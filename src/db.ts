@@ -347,7 +347,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "setup_retries", "INTEGER NOT NULL DEFAULT 0"],
   // The runner token of the last give-back or failed try: only that Task Runner skips the call; null on rows of before it, which skip released_by's runners.
   ["remote_calls", "released_token", "INTEGER"],
-  // A lease whose time limit is cut to the room its Task Runner's harness login had before its refresh (src/remote/calls.ts LOGIN_CUT_MIN_MS); null: the call's own timeout_ms.
+  // A lease whose time limit is cut to the room its Task Runner's harness login had before its refresh (src/remote/view.ts LOGIN_CUT_MIN_MS); null: the call's own timeout_ms.
   ["remote_calls", "lease_timeout_ms", "INTEGER"],
   // A run its helper stopped at its progress limits (TaskBundle.capSeconds, idleSeconds): JSON {limit, lastText}; the call failed without a retry.
   ["remote_calls", "stop", "TEXT"],
@@ -562,6 +562,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["pr_checks", "rerun_at", "TEXT"],
   // The person whose own Task Runners take an unbound call when no shared runner has room for it (NewCall.fallbackLogin).
   ["remote_calls", "fallback_login", "TEXT COLLATE NOCASE"],
+  // Whether the Task Runner runs an interactive lane, as its status reports it (HelperStatus.interactiveLane); NULL: not reported.
+  ["remote_helpers", "interactive_lane", "INTEGER"],
 ];
 
 const STATE_INDEXES = [

@@ -13,7 +13,7 @@ const runner = (login: string, o: Partial<RunnerRow> = {}): RunnerRow => ({
   tokenId: login.length * 100 + (o.tokenId ?? 0), login, role: "maintainer", label: null, machine: null, helperVersion: null, createdAt: T, expiresAt: "2027-01-01T00:00:00Z",
   canAgent: true, canAnswer: true, readiness: "ready", until: null, reason: null, harness: "claude", models: { top: "claude-opus-4", mid: "claude-sonnet-4", small: "claude-haiku-4" },
   reserve: null, usage: null, reportedAt: NOW - 10_000, slots: 4, busy: 0, lastError: null, idleClaimAt: NOW - 5_000, idleTiers: null, idleRepos: null, loginRenewsAt: null,
-  leased: 0, ownLaneLeased: 0, beatAt: null, ...o,
+  interactiveLane: true, leased: 0, ownLaneLeased: 0, beatAt: null, ...o,
 });
 const settings = (o: Partial<UserSettings> = {}): UserSettings => ({
   reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false,
@@ -121,13 +121,23 @@ test("opted-in runners go by My tasks per kind, the item choice and Manual only;
   assert.deepEqual(routed(view(lee, fixer), auto3("review")), {});
 });
 
-test("a person's do goes to shared runners first: a question to another user's free Interactive slot, a change to a runner that takes anything, in its own lane", () => {
+test("a person's do goes to shared runners first: a question to another user's free Interactive slot, a change to a runner that takes fix-ups, in one of its slots", () => {
   const ask = (scope: "read-only" | "push", quiet = false) => ({ task: task(1, "do", { scope, pushes: scope === "push", requestedBy: by("mira") }), row: row(1), quiet });
   const offline = runner("mira", { reportedAt: NOW - 60 * 60_000 });
   const v = () => view([offline, runner("lee"), runner("ola")], { lee: { interactiveSlots: 1 } });
   const r = routeTasks(v(), [ask("read-only")]).get(1);
   assert.deepEqual([r?.login, r?.interactive], ["lee", true]);
-  assert.deepEqual(routeTasks(v(), [ask("push")]).get(1), { login: "lee", ownLane: true });
+  assert.deepEqual(routeTasks(v(), [ask("push")]).get(1), { login: "lee", ownLane: false });
+  // Two changes do not both go to one shared runner with one free slot: the second waits for room.
+  const two = [1, 2].map((n) => ({ task: task(n, "do", { scope: "push", pushes: true, requestedBy: by("mira") }), row: row(n) }));
+  assert.deepEqual(routed(view([offline, runner("lee", { slots: 2 })]), ...two), { 1: "lee" });
+  // A runner that cannot lease the turns, or does not run the lane, is no room for a question; nor one whose settings leave the item out.
+  for (const [o, set] of [[{ harness: "codex" }, {}], [{ interactiveLane: false }, {}], [{}, { manualOnly: true }], [{}, { repos: ["other"] }]] as [Partial<RunnerRow>, Partial<UserSettings>][])
+    assert.equal(routeTasks(view([offline, runner("lee", o)], { lee: { interactiveSlots: 1, ...set } }), [ask("read-only")]).get(1), undefined, JSON.stringify([o, set]));
+  // A change needs Fix-up work among the runner's tasks; the Fix red main opt-in does not bring it.
+  assert.equal(routeTasks(view([offline, runner("lee")], { lee: { skipTasks: ["fixup"] } }), [ask("push")]).get(1), undefined);
+  const red = { ...ask("push"), row: row(1, { redMain: [] }) };
+  assert.equal(routeTasks(view([offline, runner("lee")], { lee: { manualOnly: true, fixRedMain: true } }), [red]).get(1), undefined);
   // Ready or not, the sender's own runner comes second.
   const ready = routeTasks(view([runner("mira"), runner("lee")], { lee: { interactiveSlots: 1 } }), [ask("read-only")]).get(1);
   assert.deepEqual([ready?.login, ready?.interactive], ["lee", true]);

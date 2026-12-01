@@ -14,6 +14,10 @@ import { CALLER_STALE_MS } from "./room.ts";
 import type { Db } from "../db/index.ts";
 import { loadQueue, pickerLoginsOf, readyRunnersOf, type QueueSnapshot } from "../data/runners/index.ts";
 import { canWriteOf as roomCanWrite, itemFilterIn, loadView, tiersOf, type RemoteView } from "./view.ts";
+import { interactivePoolHasRoom, poolHasRoom, startedOf } from "./started.ts";
+import { scaled } from "./time-scale.ts";
+import { interactive } from "./interactive-slots.ts";
+import { POOL_ROOM_WAIT_MS } from "../stages/registry.ts";
 
 /** A fresh, ready Task Runner of a user who is not cooled off. `free`: slots without the fast lane its token does not use, within the user's Max calls at once. */
 export type ReadyRunner = { tokenId: number; login: string; role: string; manual: boolean; tiers: ReadonlySet<Tier>; free: number; repos: ReadonlySet<string> | null; skip: ReadonlySet<string>; items?: ItemFilter };
@@ -35,7 +39,12 @@ export type WhyCall = { tier: Tier; promptId: string; step: string; repos: reado
   /** The runner (`tokenId`; null: every runner of the lowercase `login`) that skips it after its give-back or failed try, until when (cands.ts releaseSkip); `shown` as for `bound`. */
   released?: ReleaseSkip & { shown: boolean } | null;
   /** A follow-up or bound call whose only runners wait for their harness login to renew (takers.ts loginRenewalOf): whose, and when. */
-  renews?: { login: string; at: number; shown: boolean } | null };
+  renews?: { login: string; at: number; shown: boolean } | null;
+  /**
+   * A call of a person's work (started or approved, or made for them) while a shared runner reports room for it: whose own runner
+   * takes it too once it has waited POOL_ROOM_WAIT_MS (`at`, ms since epoch); `shown` as for `bound`.
+   */
+  pool?: { login: string; at: number; shown: boolean } | null };
 
 const skippedBy = (r: NonNullable<WhyCall["released"]>, login = r.login): string =>
   r.shown ? t("Skipped by {login}'s Task Runner until {time} UTC after its last try", { login, time: hhmm(r.until) }) : t("Waiting for a Task Runner");
@@ -65,6 +74,7 @@ export function whyWaiting(c: WhyCall, runners: readonly ReadyRunner[], ahead: n
   const w = c.waits;
   if (w?.kind === "owner-off") return { code: "owner-off", text: runnerWaitText(w, w.shown) };
   if (w?.kind === "login") return { code: "login", text: runnerWaitText(w, w.shown) };
+  if (c.pool) return { code: "behind", text: t("Next on a shared Task Runner; {whose} takes it at {time} UTC if none has", { whose: c.pool.shown ? t("{login}'s Task Runner", { login: c.pool.login }) : t("the person's own Task Runner"), time: hhmm(c.pool.at) }) };
   const rel = c.released;
   if (!rel) return takerWhy(c, runners, ahead, canWrite);
   const rest = takerWhy(c, runners.filter((r) => !skipsRunner(rel, r)), ahead, canWrite);
@@ -131,7 +141,8 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     const released = releaseSkip(r, nowMs);
     const own = followUp ? r.sticky_login : r.forLogin;
     const renewsAt = asked && picked === null && own ? loginRenewalOf(v, own) : null;
-    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits }, runners, n, canWrite);
+    const pool = waits === null && asked && !followUp && picked === null && r.forLogin === null ? poolWaitOf(v, r, nowMs, showPicker) : null;
+    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits, pool }, runners, n, canWrite);
     // A call of repos or a task no ready runner takes is passed over, so it is no call ahead of the next; nor is one bound to a user.
     if (!followUp && picked === null && r.forLogin === null && why.code !== "task-off" && why.code !== "items-off" && why.code !== "no-repo-access") ahead.set(r.tier, n + 1);
     if (!asked) continue;
@@ -142,6 +153,15 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     });
   }
   return { calls, runners };
+}
+
+/** The pool wait of an unbound call of a person's work (WhyCall.pool): while it is within POOL_ROOM_WAIT_MS and a shared runner reports room for it. */
+function poolWaitOf(v: RemoteView, r: ReturnType<typeof orderedOf>["all"][number], nowMs: number, shown: boolean): WhyCall["pool"] {
+  const [login] = r.fallbackLogin ? [r.fallbackLogin] : [...startedOf(v).owners(r.refs)];
+  if (!login) return null;
+  const at = (r.queuedSince ?? r.since) + scaled(POOL_ROOM_WAIT_MS);
+  if (at <= nowMs) return null;
+  return (interactive(r) ? interactivePoolHasRoom(v, r, login) : poolHasRoom(v, r)) ? { login, at, shown } : null;
 }
 
 /** The one person whose Task Runner a queued call waits for (WhyCall.waits), from the same rules the claims and the taker rule use; null when none. */

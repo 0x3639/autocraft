@@ -1259,7 +1259,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const liveTasks = liveOf(live.get(key) ?? []);
     const ownRunners: Record<string, RunnerFacts> = {};
     for (const s of [liveTasks.pushing?.task, ...liveTasks.readOnly.map((x) => x.task), ...row.requests])
-      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, s.kind, s.scope, { quiet: quiet.has(key) });
+      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, s.kind, s.scope, { quiet: quiet.has(key), row });
     const isRedMain = redHeads.has(key);
     const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
     // A `do` next() starts is the automatic autorepin of a found link (a person's own `do` reads ownRunners).

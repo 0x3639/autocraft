@@ -6,7 +6,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { ciEq, indexedBy, literal, schemaEb } from "../../db/kx.ts";
 import { openRun } from "../inference/index.ts";
 import { manualOnlyExpr } from "./fragments.ts";
-import { LEASE_PREFIX, onInteractiveLane, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
+import { LEASE_PREFIX, onInteractiveSlots, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
 import { boundTakeAllows, itemsGoneExpr, leasedCountExpr, pickLapsedExpr, startedWorkAllows } from "./cross.ts";
 import type { Lease, LeaseRequest } from "./types.ts";
 
@@ -20,7 +20,7 @@ class Missed extends Error {
 }
 
 const interactiveCount = (db: Db, eb: any, login: string) => schemaEb(eb).selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased_own", "il")).select((e) => e.fn.countAll<number>().as("n"))
-  .where("il.state", "=", literal("leased")).where("il.own_lane", "=", literal(1)).where(ciEq(db, "il.user_login", (eb as any).val(login))).where((e) => onInteractiveLane(e, "il.lane", "il.prompt_id"));
+  .where("il.state", "=", literal("leased")).where("il.own_lane", "=", literal(1)).where(ciEq(db, "il.user_login", (eb as any).val(login))).where((e) => onInteractiveSlots(db, e, "il"));
 
 /**
  * Leases a call inside one transaction under the module lock `remote-lease:<login>`: opens the agent run, then one compare-and-set

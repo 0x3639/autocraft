@@ -851,7 +851,7 @@ const COMMAND_READ_INTERACTIVE: ClaudePrompt = {
 const ASK_INTERACTIVE: ClaudePrompt = {
   ...TASK_PROMPTS["task.do"],
   id: "interactive.ask",
-  purpose: "The task.do prompt for a maintainer's question (read-only), on another user's free Interactive slot, when the sender's own Task Runner cannot take it. Never for a change, nor on a quiet pull request.",
+  purpose: "The task.do prompt for a maintainer's question (read-only), on another user's free Interactive slot, tried before the sender's own Task Runner. Never for a change, nor on a quiet pull request.",
 };
 
 const COMMAND_READ_JEV: JevPrompt = {

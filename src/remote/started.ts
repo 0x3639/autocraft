@@ -3,9 +3,11 @@
 // they started or approved; or the call names the person as its fallback (NewCall.fallbackLogin: a reading of what they wrote, a
 // check of their review's reply). Such a call goes to a shared runner first: one whose user's settings take it as automatic work
 // (not Manual only, My repos, tasks and items), ahead of automatic work (calls.ts claimOrder). The person's own runners take it
-// at once when they are shared runners for it themselves, or when no shared runner has room for it now (poolHasRoom); otherwise
-// they pass it over. There is no timer: a busy pool never delays the work. In their own runners the call takes a slot that counts
-// toward their Max calls at once, whatever their My repos, tasks, items or Manual only. For the taker rule (takers.ts) an owner's
+// at once when they are shared runners for it themselves, when they picked it, or when no shared runner would take it now
+// (poolHasRoom: one that would claim it and has room); otherwise they pass it over. A busy pool never delays the work; room a shared
+// runner reports but does not use counts for POOL_ROOM_WAIT_MS at most (src/stages/registry.ts). In their own runners started work
+// takes a slot that counts toward their Max calls at once, and a call made for them runs in the own lane where the runner has one,
+// whatever their My repos, tasks, items or Manual only. For the taker rule (takers.ts) an owner's
 // runner counts ready or not while it holds the work (holdsWork: it reported within OWNER_GONE_MS, or its usage limit or cool-off
 // has a known end): the work waits for it rather than being reported as having no taker. An owner's runner silent for longer
 // holds nothing: the call goes to any runner its settings allow, or the no-taker withdrawal ends it, until that runner reports again.
@@ -17,7 +19,10 @@ import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/index.ts";
 import { scaled } from "./time-scale.ts";
-import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, loadView, settingsOf, takersIn, tiersOf, type RemoteView } from "./view.ts";
+import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, loadView, LOGIN_ROOM_SLACK_MS, settingsOf, takersIn, tiersOf, type RemoteView, type Runner } from "./view.ts";
+import { releaseSkip, skipsRunner, type Cand } from "./cands.ts";
+import { HARNESS_EFFORT, meetsEffort } from "./mode.ts";
+import type { HarnessId } from "./protocol.ts";
 import { slotsOf } from "./interactive-slots.ts";
 
 /** How long after its last status an owner's Task Runner still holds their started work for the taker rule (holdsWork). */
@@ -170,30 +175,51 @@ function buildStarted(v: RemoteView): StartedCalls {
   };
 }
 
-/** A queued call as poolHasRoom reads it. */
-type PoolCall = { prompt_id: string; repos: readonly string[]; step: string; refs: readonly ItemRef[]; tier: Tier; authors: ReadonlySet<string>; refusedToken: number | null };
+/** A queued call as the room reads it. */
+type PoolCall = Pick<Cand, "prompt_id" | "repos" | "step" | "refs" | "tier" | "authors" | "refusedToken" | "timeoutMs" | "releasedBy" | "releasedToken" | "releasedAt" | "releaseWaitMs" | "workspace">;
 
 /**
- * Whether a shared runner has room for a call now: a fresh, ready runner that is claiming, not cooling off, of a user whose settings
- * take the call as automatic work (not Manual only; role rules, write permission, My repos, tasks and items), that offers its
- * tier, is not the credential whose model declined it, is not the runner of an author of an item a judging call judges, and has a
- * free slot under its user's Max calls at once; never `exceptToken` (the claiming runner). The same rule core tasks bind by (src/runner/core-route.ts routeTasks).
+ * Whether runner `r` would claim the call now as a shared runner, its free room apart: the same checks as its claim
+ * (src/remote/calls.ts claimOrder, mayTake, leaseOne). Its user's settings take the call as automatic work (not Manual only; role
+ * rules, write permission, My repos, tasks and items); it offers the call's tier at the effort floor; its harness runs the call (a
+ * workspace session only claude); its last empty claim covered the tier and the repos; it is claiming; the call's give-back wait
+ * does not keep it away and its model did not decline the call; its harness login has room for the call before its refresh; and
+ * it is not the runner of an author of an item a judging call judges.
  */
-export function poolHasRoom(v: RemoteView, c: PoolCall, exceptToken: number | null = null): boolean {
-  const canWrite = canWriteOf(v.snapshot), judging = judges(c.prompt_id);
-  return takersIn(v).some((r) => !r.manual && r.tiers.has(c.tier) && r.tokenId !== c.refusedToken && r.tokenId !== exceptToken && !(judging && c.authors.has(r.login.toLowerCase()))
-    && runnerTakes(r, c, canWrite) && isActive(r.row, v.now) && freeSlotsOf(r.row) > 0 && callsLeftOf(v.snapshot, r.login) > 0);
+function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: string, repo: string) => boolean): boolean {
+  const row = r.row, harness = row.harness as HarnessId | null;
+  if (r.manual || !r.tiers.has(c.tier) || r.tokenId === c.refusedToken || harness === null) return false;
+  if (c.workspace && harness !== "claude") return false;
+  if (!meetsEffort(HARNESS_EFFORT[harness], v.floors?.[c.tier], harness)) return false;
+  if (!row.idleTiers?.includes(c.tier) || (row.idleRepos !== null && c.repos.some((x) => !row.idleRepos!.includes(x)))) return false;
+  if (skipsRunner(releaseSkip(c, v.now), r)) return false;
+  const renews = row.loginRenewsAt ?? null;
+  if (renews !== null && renews > v.now && c.timeoutMs > renews - LOGIN_ROOM_SLACK_MS - v.now) return false;
+  if (judges(c.prompt_id) && c.authors.has(r.login.toLowerCase())) return false;
+  return isActive(row, v.now) && runnerTakes(r, c, canWrite);
 }
 
 /**
- * Whether another user's Interactive slot has room for an interactive call now: a fresh, ready, claiming runner of a user other than
- * `exceptLogin` (the call's fallback login) whose settings take the call as automatic work (as for poolHasRoom), that offers its tier
- * and is not the credential whose model declined it, while the user's Interactive slots exceed their interactive leases.
+ * Whether a shared runner has room for a call now: a fresh, ready runner, not cooling off, that would claim it (claimsShared) and
+ * has a free slot under its user's Max calls at once; never `exceptToken` (the claiming runner). A call `picker` picked (a pick
+ * that counts) goes to that user's runners alone, so only theirs are room for it. The same rule core tasks bind by
+ * (src/runner/core-route.ts routeTasks).
  */
-export function interactivePoolHasRoom(v: RemoteView, c: PoolCall, exceptLogin: string): boolean {
+export function poolHasRoom(v: RemoteView, c: PoolCall, o: { exceptToken?: number | null; picker?: string | null } = {}): boolean {
+  const canWrite = canWriteOf(v.snapshot);
+  return takersIn(v).some((r) => r.tokenId !== o.exceptToken && (!o.picker || r.login.toLowerCase() === o.picker)
+    && claimsShared(v, r, c, canWrite) && freeSlotsOf(r.row) > 0 && callsLeftOf(v.snapshot, r.login) > 0);
+}
+
+/**
+ * Whether another user's Interactive slot has room for an interactive call now: a fresh, ready runner of a user other than
+ * `exceptLogin` (the call's fallback login) that runs an interactive lane (HelperStatus.interactiveLane) and would claim the call
+ * (claimsShared), while the user's Interactive slots exceed their interactive leases. A call `picker` picked goes to that user alone.
+ */
+export function interactivePoolHasRoom(v: RemoteView, c: PoolCall, exceptLogin: string, picker: string | null = null): boolean {
   const canWrite = canWriteOf(v.snapshot), self = exceptLogin.toLowerCase();
   const room = (login: string, role: string): number =>
     slotsOf(settingsOf(v.snapshot, login).interactiveSlots, role) - (v.snapshot.leasedByLogin.get(login.toLowerCase())?.interactive ?? 0);
-  return takersIn(v).some((r) => r.login.toLowerCase() !== self && !r.manual && r.tiers.has(c.tier) && r.tokenId !== c.refusedToken
-    && runnerTakes(r, c, canWrite) && isActive(r.row, v.now) && room(r.login, r.role) > 0);
+  return takersIn(v).some((r) => r.login.toLowerCase() !== self && (!picker || r.login.toLowerCase() === picker) && r.row.interactiveLane === true
+    && claimsShared(v, r, c, canWrite) && room(r.login, r.role) > 0);
 }

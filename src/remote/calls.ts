@@ -40,10 +40,11 @@ import { WORKSPACE_SERVER } from "../build/workspace-tools.ts";
 import { NO_TAKER_SKIP, skipItem } from "../runner/leases.ts";
 import { tierTaker } from "./takers.ts";
 import { interactivePoolHasRoom, poolHasRoom, startedOf, tierTokens, type StartedCalls } from "./started.ts";
+import { POOL_ROOM_WAIT_MS } from "../stages/registry.ts";
 import { orderedOf, releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
-import { itemFilterIn, settingsOf, type RemoteView } from "./view.ts";
+import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, settingsOf, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
 
@@ -75,19 +76,6 @@ export { RELEASE_SKIP_MS } from "./cands.ts";
  * usually transient, and the releasing runner may be the only one allowed on the repo. At most the call's attempts give-backs get it.
  */
 export const SETUP_RETRY_MS = scaled(60_000);
-/**
- * A claim names the room left on its harness login before the login's refresh (Claim.maxTimeoutSeconds). Calls carry worst-case
- * timeouts far above their usual run time, so with at least this much room a longer call is leased anyway, with the lease's time
- * limit cut to the room; one that runs into the cut goes back to the queue without using an attempt (submitCall) and runs again
- * after the refresh. With less room a longer call is left for the refresh, and the runner shows when its login renews
- * (noteLoginRoom), whether or not such a call is queued: no core task is routed to it until then (src/runner/core-route.ts).
- */
-export const LOGIN_CUT_MIN_MS = 20 * 60_000;
-/**
- * What a Task Runner keeps back from the login room it claims with, beyond the call's timeout (the helper's LOGIN_CALL_SLACK_S and
- * LOGIN_PREPARE_S): the login renews this long after the room ends.
- */
-export const LOGIN_ROOM_SLACK_MS = 120_000;
 /** A failure this close to a cut lease's time limit, or later, is the cut running out: the run is not the call's fault. */
 const CUT_END_MARGIN_MS = 30_000;
 /**
@@ -300,10 +288,11 @@ const orderReadsOf = (v: RemoteView, login: string): OrderReads => {
  * helper holds first, then calls bound to the caller, then calls for work a person started or approved or that names a person as
  * its fallback (started.ts) in queue order, then the user's own live picks (picks.ts) oldest first, then the model queue's order
  * without other users' live picks. A started call is the caller's here when its settings take it as automatic work (a shared
- * runner: not Manual only, its tiers, repos, tasks and items), or when it is the caller's own started work and no shared runner
- * has room for it now (started.ts poolHasRoom; for an interactive call another user's Interactive slot, interactivePoolHasRoom);
- * the caller's own started work goes by no repo, task, item choice or Manual only. An interactive call whose fallback is the
- * caller goes, when no other user's Interactive slot has room, with the caller's bound calls, also outside the interactive lane. Every repo a queue-order call names must be in the repo set; picks do not go by it, nor by the user's tasks
+ * runner: not Manual only, its tiers, repos, tasks and items), or when it is the caller's own started work and the caller picked it
+ * or no shared runner would take it now (started.ts poolHasRoom; for an interactive call another user's Interactive slot,
+ * interactivePoolHasRoom; room unused for POOL_ROOM_WAIT_MS counts as none); the caller's own started work goes by no repo, task,
+ * item choice or Manual only. A call whose fallback is the caller goes on the same terms with the caller's bound calls, never on
+ * their Interactive slots. Every repo a queue-order call names must be in the repo set; picks do not go by it, nor by the user's tasks
  * (my-tasks.ts) and items (task-items.ts). Calls bound to another user are not offered. `bound` says where the caller's bound
  * calls and their follow-ups go: an own-lane claim (Claim.ownLane) gets only them ("only"), the slots of a Task Runner that has
  * an own lane (Claim.withOwnLane) none of them ("without"), and other Task Runners' slots take them with the rest ("with").
@@ -315,7 +304,8 @@ function claimOrder(q: ReturnType<typeof orderedOf>, reads: OrderReads, caller: 
   const fallbacks = new Set<number>();
   const all = claimOrderAll(q, reads, caller, tiers, repos, sessionIds, nowMs, o.fastLane ?? false, o.bound ?? "with", o.unpick ?? [], fallbacks);
   const lane = o.lane ?? "off";
-  return lane === "legacy" ? all : all.filter((r) => interactive(r) === (lane === "lane") || (lane === "off" && fallbacks.has(r.id)));
+  // A call taken as the caller's own fallback runs beside the slots or in them, never on the caller's Interactive slots.
+  return lane === "legacy" ? all : all.filter((r) => (lane === "lane" ? interactive(r) && !fallbacks.has(r.id) : !interactive(r) || fallbacks.has(r.id)));
 }
 
 function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, caller: Caller, tiers: ReadonlySet<Tier>, repos: ReadonlySet<string> | null, sessionIds: readonly number[], nowMs: number, fastLane: boolean, bound: BoundCalls, unpick: number[], fallbacks: Set<number>): Cand[] {
@@ -333,26 +323,34 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   // A follow-up goes with the session that holds its parent, by no repo choice: the parent already passed the caller's rules
   // (a started item's call bypasses My repos, and its fix turn must too).
   const allFollowUps = q.followUps.filter((r) => sessions.has(r.parent_id!) && sameLogin(r.sticky_login, caller.login) && live(r) && !released(r) && tiers.has(r.tier));
+  // The caller's own picks count for it; other pickers' while they can take them.
+  const counts = (r: Cand): boolean => pickCounts(r, nowMs, (who) => who === login || pickers.has(who));
+  const picker = (r: Cand): string | null => (r.pickedBy !== null && counts(r) ? r.pickedBy : null);
+  // Whether a shared runner would take the call now (started.ts poolHasRoom; for an interactive call another user's Interactive
+  // slot, interactivePoolHasRoom). Past POOL_ROOM_WAIT_MS in the queue the room it reports counts as none: something kept every
+  // such runner from claiming it, and the person's own runner takes it (registry CORE_TIMERS "Shared runner room wait").
+  const room = (r: Cand): boolean => nowMs - (r.queuedSince ?? r.since) < scaled(POOL_ROOM_WAIT_MS)
+    && (interactive(r) ? interactivePoolHasRoom(view, r, login, picker(r)) : poolHasRoom(view, r, { exceptToken: caller.tokenId, picker: picker(r) }));
   // Calls bound to the caller (a maintainer's own conversation turn) next, oldest first: like picks, they go by no repo, task or item choice.
-  // With them an interactive call whose fallback is the caller while no other user's Interactive slot has room (their own reading).
-  const fallback = (r: Cand): boolean => r.forLogin === null && r.fallbackLogin === login && interactive(r) && !interactivePoolHasRoom(view, r, login);
+  // With them a call whose fallback is the caller (NewCall.fallbackLogin: the reading of their message, the check of their turn)
+  // when they picked it, or nobody did and no shared runner has room for it: in the own lane where the runner has one, outside every limit.
+  const fallback = (r: Cand): boolean => r.forLogin === null && r.fallbackLogin === login && (picker(r) === login || (picker(r) === null && !room(r)));
   const own = q.ordered.filter((r) => (r.forLogin === login || fallback(r)) && live(r) && !released(r) && tiers.has(r.tier) && fast(r));
   for (const r of own) if (r.forLogin === null) fallbacks.add(r.id);
   if (bound === "only") return [...allFollowUps.filter((r) => r.forLogin === login && !r.boundSlot), ...own.filter((r) => !r.boundSlot)];
   const followUps = bound === "without" ? allFollowUps.filter((r) => r.forLogin === null || r.boundSlot) : allFollowUps;
   const ownHere = bound === "with" ? own : own.filter((r) => r.boundSlot);
-  // The caller's own picks count for it; other pickers' while they can take them.
-  const counts = (r: Cand): boolean => pickCounts(r, nowMs, (who) => who === login || pickers.has(who));
-  // A call the caller takes from the queue's order as automatic work: its settings take it (a shared runner for it).
-  const shares = (r: Cand): boolean => !manual && r.forLogin === null && fits(r) && !skip.has(taskOfStep(r.step)) && itemsFit(items, r);
+  // A call the caller takes from the queue's order as automatic work: its settings take it (a shared runner for it). Never the
+  // caller's own question to the model: that goes to another user's Interactive slot, or to the caller as its fallback (above).
+  const shares = (r: Cand): boolean => !manual && r.forLogin === null && fits(r) && !skip.has(taskOfStep(r.step)) && itemsFit(items, r)
+    && !(interactive(r) && r.fallbackLogin === login);
   const startedWork = (r: Cand): boolean => r.forLogin === null && started.owners(r.refs, r.fallbackLogin).size > 0;
   // Started work comes next, in queue order (started.ts): on a shared runner every person's, ahead of automatic work; the caller's
-  // own also when no shared runner has room for it now, by no repo, task, item choice or Manual only, in a slot that counts toward
-  // their Max calls at once. A pick that counts keeps the call with its picker (below), but the caller's pick of their own.
-  const room = (r: Cand): boolean => (interactive(r) ? interactivePoolHasRoom(view, r, login) : poolHasRoom(view, r, caller.tokenId));
+  // own also when they picked it or no shared runner has room for it, by no repo, task, item choice or Manual only, in a slot that
+  // counts toward their Max calls at once. Another user's pick that counts keeps the call with its picker.
   const startedHere = q.ordered.filter((r) => startedWork(r) && !fallbacks.has(r.id) && live(r) && !released(r) && tiers.has(r.tier) && fast(r)
-    && !(r.pickedBy !== null && counts(r) && !(r.pickedBy === login && startedBy(started, r, login)))
-    && (shares(r) || (startedBy(started, r, login) && !room(r))));
+    && !(picker(r) !== null && !(picker(r) === login && startedBy(started, r, login)))
+    && (shares(r) || (startedBy(started, r, login) && (picker(r) === login || !room(r)))));
   const mine: Cand[] = [];
   for (const r of q.ordered) {
     if (r.forLogin !== null || r.pickedBy !== login || startedBy(started, r, login) || !counts(r)) continue;
@@ -393,7 +391,7 @@ async function claimReads(db: Db, caller: Caller, nowMs: number, requestId?: str
 
 /** The queue in order and the view of the runners, of one claim's reads. */
 const claimView = (x: Awaited<ReturnType<typeof claimReads>>, nowMs: number): { q: ReturnType<typeof orderedOf>; view: RemoteView } =>
-  ({ q: orderedOf(x.queue, nowMs), view: { now: nowMs, snapshot: x.snapshot, accepted: x.accepted } });
+  ({ q: orderedOf(x.queue, nowMs), view: { now: nowMs, snapshot: x.snapshot, accepted: x.accepted, floors: x.floors } });
 
 /** The tiers a claim's models serve: of an accepted family and at the minimum effort. */
 const claimTiers = (claim: Pick<Claim, "tiers" | "efforts" | "harness">, accepted: Record<Tier, string[]>, floors: Partial<Record<Tier, Effort>>): Set<Tier> =>
@@ -510,7 +508,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
   const bound: BoundCalls = own ? "only" : claim.withOwnLane === true ? "without" : "with";
   const login = caller.login.toLowerCase();
   // What the latest full try took, for a quick try's look at the queue.
-  let tiers = new Set<Tier>(), repos: ReadonlySet<string> | null = null, accepted: Record<Tier, string[]> | null = null;
+  let tiers = new Set<Tier>(), repos: ReadonlySet<string> | null = null, accepted: Record<Tier, string[]> | null = null, floors: Partial<Record<Tier, Effort>> = {};
   // The user's settings as the latest full try read them, and when.
   let last: { at: number; reserve: Reserve; slots: number } | null = null;
   // Calls the latest try could have taken but for their time limit (Claim.maxTimeoutSeconds): the claim then counts as no
@@ -522,7 +520,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     // A quick try with nothing to take changes nothing; the full tries, at least every RETRY_MS, check the credential as well.
     if (quick && accepted) {
       const [queue, snapshot] = await db.together(() => Promise.all([runners.loadQueue(db, now), runners.loadRunnerSnapshot(db, now)]));
-      const v: RemoteView = { now, snapshot, accepted };
+      const v: RemoteView = { now, snapshot, accepted, floors };
       if (!claimOrder(orderedOf(queue, now), orderReadsOf(v, login), caller, tiers, repos, claim.sessions ?? [], now, { fastLane: fast, bound, lane: mode }).length) return null;
     }
     tooLong = 0;
@@ -535,6 +533,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     // A held claim outlives the route's credential check: a credential removed, expired or demoted meanwhile ends the hold untaken.
     if (f.role !== caller.role) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "this Task Runner credential was removed or its user's role changed", reserve: set.reserve };
     accepted = x.accepted;
+    floors = x.floors;
     const w = claimView(x, now);
     await noteLoginRoom(db, caller, claim, w.view, nowMs, now);
     const reads = orderReadsOf(w.view, login);

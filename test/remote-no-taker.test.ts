@@ -15,6 +15,7 @@ import { parseStatus, STATUS_FRESH_MS, storeStatus } from "../src/remote/helpers
 import { setManualOnly } from "../src/remote/manual-only.ts";
 import { setUserInteractiveSlots } from "../src/remote/interactive-slots.ts";
 import { claimCall } from "../src/remote/calls.ts";
+import { pickCall } from "../src/remote/picks.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { OWNER_GONE_MS } from "../src/remote/started.ts";
 import { NO_TAKER_MS, sweepTakers, takerTest } from "../src/remote/takers.ts";
@@ -118,10 +119,12 @@ test("approved work goes to a shared runner first, to the approver's Manual only
   for (const number of [8, 9, 10, 11]) await db.run(db.k.insertInto("item_state").values({ repo: "photocraft", number, kind: "pr", state: "working", goal: "merge", weight: 5, started_by: "dave", approved_by: "dave", started_at: at, started_via: "github", updated_at: at } as never));
   const call = (number: number) => enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number }], level: 0, maxAttempts: 1,
     bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
-  const first = await call(8), next = await call(9), last = await call(10), second = await call(11);
   let n = 0;
   const claim = async (login: "dave" | "erin", when: number) => (await claimCall(db, { tokenId: tokens[login], login, role: "maintainer" },
     { requestId: `approved-claim-${++n}`, protocol: PROTOCOL_VERSION, helperVersion: "9.9.9", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true, when)).lease?.id ?? null;
+  // Erin's runner has asked for work and found none: it counts as room for the tier it asked for.
+  assert.equal(await claim("erin", t0), null);
+  const first = await call(8), next = await call(9), last = await call(10), second = await call(11);
   const sweep = async (when: number): Promise<number> => { await db.run(db.k.updateTable("remote_calls").set({ seen_at: when }).where("id", "=", second)); return await sweepTakers(db, when); };
   const marked = async () => (await db.get(db.k.selectFrom("remote_calls").select("no_taker_since as s").where("id", "=", second)))!.s !== null;
 
@@ -142,6 +145,14 @@ test("approved work goes to a shared runner first, to the approver's Manual only
   // Erin's runner comes back and may take photocraft: it takes the call.
   await ready("erin", t2);
   assert.equal(await claim("erin", t2), second);
+  // Dave's pick of his own approved work holds it for his runner, so his runner takes it although Erin's still has room.
+  await ready("dave", t2);
+  await db.run(db.k.insertInto("item_state").values({ repo: "photocraft", number: 12, kind: "pr", state: "working", goal: "merge", weight: 5, started_by: "dave", approved_by: "dave", started_at: at, started_via: "github", updated_at: at } as never));
+  const picked = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 12 }], level: 0, maxAttempts: 1,
+    bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t2);
+  await pickCall(db, { login: "dave", role: "maintainer", canWrite: async () => true }, picked, t2);
+  assert.equal(await claim("erin", t2), null, "the shared runner leaves another user's pick");
+  assert.equal(await claim("dave", t2), picked, "the picker's own runner takes its pick whatever the shared room");
   await db.close();
 });
 
@@ -153,7 +164,7 @@ test("a call with a fallback login goes to a shared runner while one has room, a
   }
   const t0 = Date.now();
   const tokens = { dave: (await createToken(db, "dave", "helper", { kind: "runner" })).row.id, erin: (await createToken(db, "erin", "helper", { kind: "runner" })).row.id };
-  for (const login of ["dave", "erin"] as const) await storeStatus(db, tokens[login], login, parseStatus({ slots: login === "erin" ? 3 : 2, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), t0);
+  for (const login of ["dave", "erin"] as const) await storeStatus(db, tokens[login], login, parseStatus({ slots: login === "erin" ? 3 : 2, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 }, interactiveLane: true }), t0);
   // Dave takes no automatic work and keeps no Interactive slot; Erin takes anything and keeps one.
   await setManualOnly(db, "dave", true);
   await setUserInteractiveSlots(db, "erin", "maintainer", 1);
@@ -163,7 +174,8 @@ test("a call with a fallback login goes to a shared runner while one has room, a
   const claim = async (login: "dave" | "erin", o: { interactiveLane?: true } = {}) => (await claimCall(db, { tokenId: tokens[login], login, role: "maintainer" },
     { requestId: `fallback-claim-${++n}`, protocol: PROTOCOL_VERSION, helperVersion: "9.9.9", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, ...o }, async () => true, t0)).lease?.id ?? null;
 
-  // In slots: Erin's runner has two free (three less the fast lane).
+  // In slots: Erin's runner has two free (three less the fast lane), and asked for work before the calls came.
+  assert.equal(await claim("erin"), null);
   const a = await call("lint.reference.haiku"), b = await call("lint.reference.haiku"), c = await call("lint.reference.haiku");
   assert.equal(await claim("erin"), a, "the shared runner takes it first");
   assert.equal(await claim("dave"), null, "the fallback's runner passes it over while a shared runner has room");
@@ -177,5 +189,10 @@ test("a call with a fallback login goes to a shared runner while one has room, a
   assert.equal(await claim("dave"), null, "another user's Interactive slot has room");
   assert.equal(await claim("erin", { interactiveLane: true }), x);
   assert.equal(await claim("dave"), y, "with every other Interactive slot taken, the sender's own runner reads it");
+  for (const id of [x, y]) await withdrawCall(db, id, "test", ["leased"], t0);
+  // A Codex runner runs no interactive lane, Interactive slots or not: it is no room, and the sender's own runner reads it at once.
+  await storeStatus(db, tokens.erin, "erin", parseStatus({ slots: 3, busy: 0, readiness: "ready", harness: "codex", models: { top: "astra" }, reserve: { fiveHour: 0, weekly: 0 }, interactiveLane: false }), t0);
+  const z = await call("interactive.command-read");
+  assert.equal(await claim("dave"), z);
   await db.close();
 });

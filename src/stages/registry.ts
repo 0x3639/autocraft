@@ -213,6 +213,12 @@ export function zeroOnlySteps(): string[] {
  */
 export const BATCH_RERUN_WAIT_MS = 45 * 60_000;
 
+/**
+ * A call whose person's own Task Runner is its fallback (started work, NewCall.fallbackLogin) waits this long for a shared runner
+ * while the shared runners report room; then the person's own runner may take it too (src/remote/calls.ts claimOrder).
+ */
+export const POOL_ROOM_WAIT_MS = 60_000;
+
 export type CoreTimer = { name: string; why: string; everyMs: number | readonly number[]; showsAs: string };
 export const CORE_TIMERS: CoreTimer[] = [
   { name: "Merge queue poll", why: "A merge queue or batch waits on CI or mergeable state, which move outside AutoCraft; the effects job polls them", everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
@@ -226,5 +232,6 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Merge retry", why: "A merge refused for a reason no event on the item clears is tried again after a period: GitHub's state not computed yet, a failed read or no room in the day's limit (the first), a refusal that says nothing yet (the second series, growing at each one in a row; past it the item waits `github` on the refusal), a failure of GitHub or the network, AutoCraft's own merge check that could not be posted or that GitHub did not see yet (the third series, growing at each one in a row)", everyMs: [SOON_RETRY_MIN, ...UNCLEAR_BACKOFF_MIN, ...TRANSIENT_BACKOFF_MIN].map((m) => m * 60_000), showsAs: "The item's `backoff` wait" },
   { name: "GitHub limit retry", why: "A write GitHub's write budget held back is sent again when the budget frees (the time GitHub's pacing names); one its rate limit refused, after each period. Neither counts as a failed try; the item waits `github` on the limit until a held write goes through", everyMs: RATE_LIMIT_RETRY_MS, showsAs: "The item's `github` wait (rate limit or budget)" },
   { name: "Event inbox", why: "An event a write transaction stored and its commit did not apply (a crash, a failed reduce) is applied by the item step after this period, then on the effect retry series; past the series it waits for new code", everyMs: INBOX_LEASE_MS, showsAs: "Job log of the item step" },
+  { name: "Shared runner room wait", why: "A call of a person's work goes to a shared Task Runner first and to the person's own when no shared runner has room. When the shared runners report room and none takes the call within this period (its settings, harness or login refresh keep it from claiming), the person's own Task Runner may take it as well", everyMs: POOL_ROOM_WAIT_MS, showsAs: "The model queue's wait text of the call" },
   { name: "Effect retry series", why: "A write that failed is retried after each period in turn; the next failure after the last is final and health lists it", everyMs: INFRA_BACKOFF_MS, showsAs: "History line; health check `core`" },
 ];

@@ -39,6 +39,8 @@ export type QueuedCall = {
   askedModel: string; queuedMs: number; queuedSince: number | null; error: string | null; level: number; jobId: number | null; since: number;
   /** Queue class and the call's repo: the inputs of the pure queue order. */
   cls: number; repo: string | null;
+  /** A workspace session's call, which only the claude harness takes (src/remote/calls.ts leaseOne); absent where it was not read. */
+  workspace?: boolean;
 };
 /** `calls` holds the follow-ups first (oldest first), then the other calls oldest first; the pure `sortQueue` of feature code puts them in claim order. */
 export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: { repoN: Map<string, number>; stepN: Map<string, number> } };
@@ -64,8 +66,10 @@ export type RunnerRow = {
   canAgent: boolean; canAnswer: boolean; readiness: Readiness | null; until: string | null; reason: string | null; harness: string | null;
   models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; reportedAt: number | null; slots: number | null; busy: number | null;
   lastError: string | null; idleClaimAt: number | null; idleTiers: Tier[] | null; idleRepos: string[] | null;
-  /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
+  /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (src/remote/view.ts; remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
   loginRenewsAt?: number | null;
+  /** Whether the runner runs an interactive lane, as its last status reported (HelperStatus.interactiveLane); null: not reported. */
+  interactiveLane?: boolean | null;
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
 };

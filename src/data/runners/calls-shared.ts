@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
-import { greatest, ref, schemaEb, literal, type Eb } from "../../db/kx.ts";
+import { ciEq, greatest, ref, schemaEb, literal, type Eb } from "../../db/kx.ts";
 import { HEARTBEAT_S, PREPARE_MAX_S } from "../../remote/protocol.ts";
 import { scaled } from "../../remote/time-scale.ts";
 import type { QueueSnapshot } from "./types.ts";
@@ -42,6 +42,14 @@ export const laneOf = (r: { lane: string | null; prompt_id: string }): CallLane 
 export function onInteractiveLane(eb: Eb, lane: string, promptId: string): Expression<SqlBool> {
   const w = eb as any;
   return w.or([w.and([w(lane, "is not", null), w(lane, "=", literal("interactive"))]), ...INTERACTIVE_PROMPTS.map((p) => w(promptId, "like", `${p}%`))]);
+}
+/**
+ * A lease (alias `t`) that counts toward its user's Interactive slots: on the interactive lane (onInteractiveLane), but not a call whose
+ * fallback is that user (src/remote/calls.ts NewCall.fallbackLogin), which their own runner takes as their own work.
+ */
+export function onInteractiveSlots(db: Db, eb: Eb, t: string): Expression<SqlBool> {
+  const w = eb as any;
+  return w.and([onInteractiveLane(eb, `${t}.lane`, `${t}.prompt_id`), w.or([w(`${t}.fallback_login`, "is", null), w.not(ciEq(db, `${t}.fallback_login`, `${t}.user_login`))])]);
 }
 /**
  * The prompt id of another person's question to an item's session, beside its lane: a release before the lane column reads the
@@ -159,7 +167,7 @@ export function takeFromQueueCache(db: Db, id: number): void {
 }
 
 /** The parsed texts of queued calls by id; they never change. */
-export type Parsed = { refs: import("./types.ts").QueuedCall["refs"]; repos: string[]; authors: ReadonlySet<string> };
+export type Parsed = { refs: import("./types.ts").QueuedCall["refs"]; repos: string[]; authors: ReadonlySet<string>; workspace: boolean };
 const parsedCalls = new WeakMap<Db, Map<number, Parsed>>();
 export const parsedOf = (db: Db): ReadonlyMap<number, Parsed> => parsedCalls.get(db) ?? new Map();
 export const keepParsed = (db: Db, m: Map<number, Parsed>): void => void parsedCalls.set(db, m);

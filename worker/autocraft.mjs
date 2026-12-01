@@ -117,6 +117,7 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
  * @property {{ text: string, at: string }} [lastError]
  * @property {string} [helperVersion]
  * @property {Machine} [machine]
+ * @property {boolean} [interactiveLane]  whether `work` runs an interactive lane
  */
 /** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[] }} StatusReply */
 /** @typedef {{ hostname: string, platform: string, arch: string }} Machine */
@@ -127,8 +128,8 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** The machine this runner runs on, for the login and status reports. @returns {Machine} */
 const machine = () => ({ hostname: hostname(), platform: process.platform, arch: process.arch });
 
-/** The calls this process runs at once and how many run now, for status reports (set by `work`). */
-const capacity = { slots: 1, busy: 0 };
+/** The calls this process runs at once, how many run now and whether it runs an interactive lane, for status reports (set by `work`). */
+const capacity = { slots: 1, busy: 0, interactive: false };
 /**
  * @typedef {{ kind: "git", path: string, owner: string, repo: string, sha: string, ref?: string }
  *   | { kind: "tarball", path: string, repo: string, sha: string }
@@ -2767,7 +2768,7 @@ async function sendStatus(cfg, harness, st, usage) {
   const token = credentialOf(cfg);
   if (!cfg.server || !token) return;
   /** @type {HelperStatus} */
-  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() };
+  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() };
   const key = JSON.stringify({ ...body, usage: undefined });
   const prev = readHelperStatus();
   if (prev.sentKey === key && prev.sentAt !== undefined && Date.now() - prev.sentAt < STATUS_EVERY_MS) return;
@@ -2792,7 +2793,7 @@ async function keepStatusFresh() {
   if (!cfg.server || !token || !s.sent || (s.sentAt !== undefined && Date.now() - s.sentAt < STATUS_EVERY_MS)) return;
   try {
     const { lastError: _e, ...sent } = s.sent;
-    await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
+    await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
     updateHelperStatus((x) => ({ ...x, sentAt: Date.now() }));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
@@ -4130,6 +4131,7 @@ async function cmdWork(argv) {
   // Status reports carry these (sendStatus); the loops below count busy around each run.
   capacity.slots = n + (fast ? 1 : 0);
   capacity.busy = 0;
+  capacity.interactive = interactiveOn;
   let idleSaid = "", heldSaid = "", failures = 0, notBefore = 0;
   /** @param {number} ms */
   const pause = (ms) => sleep(ms, undefined, { signal: AbortSignal.any([ac.signal, wake.signal]) }).catch(() => {});

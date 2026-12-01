@@ -10,6 +10,7 @@ import { runModelStep } from "./agents/step.ts";
 import { tierOfModel } from "./remote/mode.ts";
 import { takerTest } from "./remote/takers.ts";
 import { scaled } from "./remote/time-scale.ts";
+import { POOL_ROOM_WAIT_MS } from "./stages/registry.ts";
 import { CLAUDE_PROMPTS } from "./prompts/index.ts";
 import { REFERENCE_HAIKU, REFERENCE_JEV } from "./agents/steps.ts";
 import { QUOTE_WORDS, REFERENCE_JEV_ACCEPT, REFERENCE_JEV_REJECT, type LintProblem } from "./replylint.ts";
@@ -164,8 +165,11 @@ export type SemanticDeps = {
  * out unchecked, which costs more than a fix turn on a cold cache.
  */
 export const HAIKU_WAIT_REMOTE_MS = 10 * 60_000;
-/** The wait of a check whose fallback is a maintainer: a shared Task Runner with room, else theirs, takes it at once, so a longer wait means none will. */
-export const HAIKU_WAIT_OWN_MS = scaled(60_000);
+/**
+ * The wait of a check whose fallback is a maintainer: a shared Task Runner with room, else their own runner's own lane, takes it at
+ * once, and theirs takes a shared runner's unused room after POOL_ROOM_WAIT_MS; a longer wait means none will.
+ */
+export const HAIKU_WAIT_OWN_MS = scaled(POOL_ROOM_WAIT_MS + 60_000);
 
 /**
  * `fallbackLogin`: the Haiku check of a maintainer's conversation turn goes to a shared Task Runner first and to that user's own when
@@ -186,7 +190,10 @@ export function defaultSemanticDeps(db: Db, ref: string, o: { fallbackLogin?: st
           const r = await runModelStep(db, REFERENCE_HAIKU, [{ ref, text }], { maxWaitMs: HAIKU_WAIT_OWN_MS, fallbackLogin: o.fallbackLogin });
           return r.ok ? r.value : null;
         } catch (e) {
-          if (e instanceof NoTakerError || e instanceof WaitLimitError) return null;
+          if (e instanceof NoTakerError || e instanceof WaitLimitError) {
+            console.log(`reference check of ${ref} had no answer: ${(e as Error).message}`);
+            return null;
+          }
           throw e;
         }
       }

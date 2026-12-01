@@ -825,9 +825,9 @@ export async function itemSessionPrompt(db: Db, task: Task): Promise<SessionProm
 }
 
 /**
- * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's do task
- * runs in the runner's own lane, outside its limit; their question bound to another user runs on that user's Interactive
- * slots, on the interactive lane: src/runner/core-route.ts runLane), continuing `resume` when given. A follow-up whose harness session its
+ * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's do task on
+ * their own runner runs in its own lane, outside its limit; their question bound to another user runs on that user's Interactive
+ * slots, on the interactive lane; anything else in a slot: src/runner/core-route.ts runLane), continuing `resume` when given. A follow-up whose harness session its
  * helper no longer holds is sent once as a fresh call. A runner that takes no call, or a call that fails, is infra.
  */
 async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnReply> {
