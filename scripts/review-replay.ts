@@ -206,7 +206,8 @@ function startContainer(pod: string): void {
   must("docker", ["run", "--rm", "--user", "0", "--network", "none", "--entrypoint", "sh", ...mounts, a.image!, "-c", `chown ${uid} /work /work/cargo /work/target`], { timeoutMs: 300_000 });
   const env = Object.entries(workspaceEnv("x86_64")).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
   must("docker", ["run", "-d", "--name", CONTAINER, "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", uid,
-    "--cpus", a.cpus ?? "8", "--memory", a.memory ?? "16g", "--tmpfs", "/tmp:rw,exec,size=8g", "--tmpfs", "/run/user:rw,size=64m", ...mounts,
+    // A quarter of a default container's CPU weight: the machine's own services come first when CPUs are short.
+    "--cpus", a.cpus ?? "8", "--cpu-shares", "256", "--memory", a.memory ?? "16g", "--tmpfs", "/tmp:rw,exec,size=8g", "--tmpfs", "/run/user:rw,size=64m", ...mounts,
     "-v", `${WS_HELPER}:${WS_POD_PATH}:ro`, "-w", "/work", ...env, "--entrypoint", WS_POD_PATH, a.image!, "init"], { timeoutMs: 300_000 });
   for (let i = 0; i < 60; i++) {
     if (sh("docker", ["logs", CONTAINER]).out.includes("WS ok init")) { podName = pod; return; }
@@ -350,7 +351,9 @@ async function turn(o: TurnRequest): Promise<TurnReply> {
   system ??= p.system;
   callArgs = (bundle.hints.claude?.args ?? []) as string[];
   callMeta = { promptId: p.id, promptVersion: p.version, askedModel: p.model, model, effort: p.effort, tier: b.tier, servers: b.mcpServers, capSeconds: b.capSeconds, idleSeconds: (bundle as { idleSeconds?: number }).idleSeconds, maxTurns: (bundle as { maxTurns?: number }).maxTurns };
-  // The helper takes no call that would outlast its login; the replay shortens the cap instead of waiting for the refresh.
+  // The helper takes no call that would outlast its login. The replay shortens the cap down to 30 min; a login with less room
+  // than that waits up to 40 min for its refresh (claude refreshes it in its last minutes).
+  for (const until = Date.now() + 40 * 60_000; "problem" in adapter.tokenFor(cfg, 1800) && Date.now() < until;) await new Promise((r) => setTimeout(r, 30_000));
   let tok = adapter.tokenFor(cfg, helper.capOf(b));
   for (const cap of [3600, 2700, 1800]) {
     if (!("problem" in tok) || cap >= helper.capOf(b)) continue;
