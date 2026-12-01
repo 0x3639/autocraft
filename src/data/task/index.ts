@@ -2,7 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { triesKey, type By, type ItemKey, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
+import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
@@ -93,6 +93,29 @@ export async function queuedTasks(db: Db, o?: { repo?: string; kinds?: TaskKind[
   sel = sel.orderBy("created_at").orderBy("id");
   if (o?.limit !== undefined) sel = sel.limit(o.limit);
   return (await q.all(sel)).map((r) => taskOf(r as TaskDbRow));
+}
+
+/**
+ * The queued tasks with the part of their item's row the routing reads (RouteRow), oldest first, for a routing pass: the tasks carry
+ * no instruction or result (both null), so a task is loaded whole (loadTask) before it runs. Tasks of an item with no row are left out.
+ */
+export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: RouteRow }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
+    .select(["t.id", "t.repo", "t.number", "t.kind", "t.scope", "t.pushes", "t.trigger", "t.requested_by", "t.requested_via", "t.head_at_start", "t.state", "t.outcome",
+      "t.pushed_head", "t.tries", "t.infra_failures", "t.not_before", "t.session_id", "t.created_at", "t.ended_at",
+      "s.kind as item_kind", "s.state as item_state", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via"])
+    .where("t.state", "=", "queued").orderBy("t.created_at").orderBy("t.id"));
+  const by = (login: string | null, at: string | null, via: string | null): By | null => (login === null || at === null ? null : { login, at, via: (via ?? "github") as Via });
+  return rows.map((r) => ({
+    task: taskOf({ ...(r as unknown as TaskDbRow), instruction: null, result: null }),
+    row: {
+      item: { repo: r.repo as string, number: Number(r.number) }, kind: r.item_kind as RouteRow["kind"], state: r.item_state as RouteRow["state"], weight: Number(r.weight),
+      started: by(r.started_by as string | null, r.started_at as string | null, r.started_via as string | null),
+      approved: by(r.approved_by as string | null, r.approved_at as string | null, r.approved_via as string | null),
+      redMain: parse<RouteRow["redMain"]>(r.red_main as string | null, null), wait: r.wait_kind === null ? null : { kind: r.wait_kind as NonNullable<RouteRow["wait"]>["kind"] },
+    },
+  }));
 }
 
 /** The item's tasks, oldest first. With `limit`, the latest that many (created at or before `atMost`, when given). */
@@ -451,13 +474,29 @@ export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun
   return (await q.all(sel.orderBy("id"))).map((r) => runOf(r as RunDbRow));
 }
 
-/** The runs claimed and not ended: their login and what decides where they run (src/runner/core-route.ts runLane). */
-export async function liveRunLanes(db: Db): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null }[]> {
+/** How long a claimed run with no workspace and no call yet counts as about to call (liveRunLanes): its pod normally starts within it. */
+export const FIRST_CALL_WAIT_MS = 3 * 60_000;
+
+/**
+ * The runs claimed and not ended: their login, what decides where they run (src/runner/core-route.ts runLane), and `calling`: the
+ * run is about to take one of its runner's call slots, as its current call is queued and not yet leased, its workspace is ready
+ * and it has made no call yet, or it was claimed within FIRST_CALL_WAIT_MS and has neither (so one routing pass after another does
+ * not bind the same room again while its pod starts). A run whose call is leased (counted among the leases), whose pod is slow to
+ * start, or that works between calls (a build, a check, a push) is not calling.
+ */
+export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by"])
+    .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at"])
     .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
-  return rows.map((r) => ({ login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null }));
+  const callIds = [...new Set(rows.flatMap((r) => (r.call_id ? [Number(r.call_id)] : [])))];
+  const queued = new Set(callIds.length
+    ? (await q.all(q.k.selectFrom("main.remote_calls").select("id").where(kx.inList(db, "id", callIds, "bigint")).where("state", "=", "queued"))).map((c) => Number(c.id))
+    : []);
+  return rows.map((r) => ({
+    login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
+    calling: r.call_id ? queued.has(Number(r.call_id)) : r.workspace_id !== null || nowMs - Date.parse(r.claimed_at as string) < FIRST_CALL_WAIT_MS,
+  }));
 }
 /**
  * The newest run of each running task when that run has ended: its end was written but the reducer has not applied it (a

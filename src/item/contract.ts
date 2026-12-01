@@ -802,6 +802,18 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
 }
 
 /** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
+/** The part of an item's row the Task Runner routing reads (src/runner/core-route.ts): an ItemRow is one. */
+export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "weight" | "approved" | "started" | "redMain"> & { wait: Pick<Wait, "kind"> | null };
+
+/**
+ * Work the automatic rule took up and no person started or approved: the only work a switch or the surge breaker pauses
+ * (owner, 11-28). A person's start, approval or `take` (which moves the rule's approval to the taker) makes it theirs.
+ */
+export const automatic = (row: Pick<ItemRow, "approved" | "started">): boolean => {
+  const by = [row.started, row.approved].filter((b) => b !== null);
+  return by.length > 0 && by.every((b) => b.login === AUTO_RULE);
+};
+
 export function personOf(row: Pick<ItemRow, "approved" | "started">): string | null {
   return [row.approved?.login, row.started?.login].find((l): l is string => !!l && l !== AUTO_RULE) ?? null;
 }

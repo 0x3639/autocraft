@@ -6,7 +6,7 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, automatic, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -51,7 +51,7 @@ import { findCycle, linkIgnored, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGr
 import { depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
-import { loadRouteView, ownRunner, runnerRoute } from "../runner/core-route.ts";
+import { aheadFor, ownRunner, runnerRoute, viewFor } from "../runner/core-route.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
@@ -871,14 +871,7 @@ export function liveOf(tasks: readonly Task[]): LiveTasks {
 const MODEL_KINDS = TASK_KINDS.filter((k) => !HARNESS_KINDS.includes(k));
 const WRITE = new Set(["write", "maintain", "admin"]);
 
-/**
- * Work the automatic rule took up and no person started or approved: the only work a switch or the surge breaker pauses
- * (owner, 11-28). A person's start, approval or `take` (which moves the rule's approval to the taker) makes it theirs.
- */
-export const automatic = (row: ItemRow): boolean => {
-  const by = [row.started, row.approved].filter((b) => b !== null);
-  return by.length > 0 && by.every((b) => b.login === AUTO_RULE);
-};
+export { automatic };
 
 /**
  * The pause covering each step (design 5.1 paused). The global pipeline switch and the repo's switch pause only automatic
@@ -1161,11 +1154,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, snapshot, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
-    loadRouteView(db, nowMs),
+    aheadFor(db, nowMs),
     loadEnvs(db, { enabled: true, nowMs }),
     mergeLimit === null ? Promise.resolve(null) : countMerges(db, { since: limitSince }),
     Promise.all(present.map(async (k) => {
@@ -1350,13 +1343,20 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       if (!(await healthy(l))) infra[l] = x.lastEndedAt ?? now;
     }
     const liveTasks = liveOf(live.get(key) ?? []);
+    // The runners' room once the queued tasks ahead are bound, less this item's own (core-route.ts viewFor).
+    const snapshot = viewFor(ahead, key, row);
     const ownRunners: Record<string, RunnerFacts> = {};
+    // Who asked for the item's work of each kind: their work goes past background calls on the shared runners too.
+    const askers: Partial<Record<TaskKind, string>> = {};
     for (const s of [liveTasks.pushing?.task, ...liveTasks.readOnly.map((x) => x.task), ...row.requests])
-      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, s.kind, s.scope, { quiet: quiet.has(key), row });
+      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) {
+        ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, s.kind, s.scope, { quiet: quiet.has(key), row });
+        askers[s.kind] ??= s.requestedBy.login;
+      }
     const isRedMain = redHeads.has(key);
     const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
     // A `do` next() starts is the automatic autorepin of a found link (a person's own `do` reads ownRunners).
-    for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, ...(kind === "do" && AUTOREPIN_TRIGGER.routeAs ? { routeAs: AUTOREPIN_TRIGGER.routeAs } : {}) });
+    for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, asker: askers[kind] ?? null, ...(kind === "do" && AUTOREPIN_TRIGGER.routeAs ? { routeAs: AUTOREPIN_TRIGGER.routeAs } : {}) });
     const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: endsBreaker(k, isRedMain) });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
