@@ -375,3 +375,29 @@ test("an open tool call counts as progress up to its own limit and the grace, an
   assert.ok(helper.idleFor(until + 60_000, 0, [until]) > 0, "idle once the cover ends, while the call is still open");
   assert.ok(helper.idleFor(until + 60_000, until + 30_000, [until]) < helper.idleFor(until + 60_000, 0, [until]), "an output line is progress");
 });
+
+test("the slots run up to Max calls at once, and a lowered limit lets running calls finish before the next claim", async () => {
+  let limit = 3, claims = 0;
+  const ends: (() => void)[] = [];
+  const stop = new AbortController();
+  const slots = helper.runSlots({
+    limit: () => limit, signal: stop.signal,
+    claim: async () => { claims++; return { run: new Promise<void>((r) => ends.push(r)) }; },
+  });
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  await settle();
+  assert.equal(claims, 3, "three calls run and no fourth claim goes out");
+  limit = 1;
+  slots.changed();
+  ends.shift()!();
+  await settle();
+  ends.shift()!();
+  await settle();
+  assert.equal(claims, 3, "one call still runs: nothing is claimed at the lowered limit");
+  ends.shift()!();
+  await settle();
+  assert.equal(claims, 4, "under the limit again: the next claim");
+  stop.abort();
+  ends.shift()!();
+  await slots.done;
+});

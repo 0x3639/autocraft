@@ -6,7 +6,7 @@ import { scaled } from "../../remote/time-scale.ts";
 import { setting } from "../control/index.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { loadRunnerSnapshot } from "./runner-snapshot.ts";
-import { dropQueueCache, laneOf } from "./calls-shared.ts";
+import { DEFAULT_MAX_CALLS, dropQueueCache, laneOf } from "./calls-shared.ts";
 import { pickLapsedExpr } from "./cross.ts";
 import type { CallState, PickContext, PickResult, QueuedCall, RunnerSnapshot, Tier } from "./types.ts";
 
@@ -30,8 +30,7 @@ export function pickerLoginsOf(s: RunnerSnapshot, now: number): Set<string> {
   for (const r of s.runners) {
     const login = r.login.toLowerCase();
     if (out.has(login) || r.reportedAt === null || r.reportedAt < now - STATUS_FRESH_MS || s.cooled.has(r.tokenId)) continue;
-    const max = s.settings.get(login)?.maxCalls ?? null;
-    if (max !== null && (s.leasedByLogin.get(login)?.leased ?? 0) >= max) continue;
+    if ((s.leasedByLogin.get(login)?.leased ?? 0) >= (s.settings.get(login)?.maxCalls ?? DEFAULT_MAX_CALLS)) continue;
     out.add(login);
   }
   return out;
