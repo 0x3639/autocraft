@@ -7,7 +7,7 @@ import { loadMainFailures } from "../data/merge/index.ts";
 import { emit } from "../item/events.ts";
 import { failuresOf } from "../item/facts.ts";
 import { refs, type FailingTest } from "../item/contract.ts";
-import { ghExec, type Gh } from "../merge/safe-merge.ts";
+import { ghExec, type Gh } from "../github/gh.ts";
 import { settledMainHeads } from "./index.ts";
 import { recordMainFailures, UNREAD_BOUND_MS } from "./no-new.ts";
 

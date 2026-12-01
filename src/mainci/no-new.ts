@@ -3,7 +3,7 @@
 // (up to COMPARE_CAP per check, never shown to a model) with the CI fix's reader and parsed with the shared parser
 // (src/core/failure-locations.ts); main's are read once per red head and kept (main_ci_failures), a PR head's once per head
 // (pr_head_failures). Read-only on GitHub.
-import type { Gh } from "../merge/safe-merge.ts";
+import type { Gh } from "../github/gh.ts";
 import { gh as ghRead } from "../task/review/diff.ts";
 import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type Reading } from "../task/ci-logs.ts";
 import { crashed, failedTargets, summaryTests, testLocations } from "../core/failure-locations.ts";

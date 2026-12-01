@@ -4,15 +4,11 @@
 import type { Command } from "../commands/contract.ts";
 import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import type { BatchChange, MergeCall, MergeEvent as BatchEvent } from "../merge/adapter.ts";
-import type { CarPlace, MergeEvent as TrainEvent } from "../merge/train/events.ts";
+import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { CloseWait } from "../merge/train/types.ts";
 
-/**
- * What the merge mechanics tell the item core: the train's events, and the batch-era adapter's until the train's pass replaces it
- * (its `held`, `behind-car` and `joined-batch` change nothing here, and `failed-alone` is read like `ejected`).
- */
-export type MergeEvent = TrainEvent | BatchEvent;
+/** What the merge train tells the item core (src/merge/train/events.ts). */
+export type MergeEvent = TrainEvent;
 
 // ---- identity ------------------------------------------------------------------------------------------------------------
 
@@ -390,11 +386,8 @@ export type AuthorAsk = { by: By; at: string; text?: string };
  */
 export type Ignored = { item: ItemKey; head: string | null };
 
-/**
- * The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). `mode` is never set: the batch-era
- * adapter reads it until the train's pass replaces it.
- */
-export type MergeQueued = { head: string; at: string; mode?: "direct" | "batch" };
+/** The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). */
+export type MergeQueued = { head: string; at: string };
 
 /**
  * A merge call the mechanics reported started (MergeEvent `merge-started`) and that has no result yet. `call` is what the
@@ -1016,9 +1009,8 @@ export type View = {
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**
    * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).
-   * `landing` is never set: the batch-era check text reads it until the train's status replaces it.
    */
-  queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null }; landing?: number } | null;
+  queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null } } | null;
   /** An issue's implementation PR; a PR's issue. */
   link: ItemKey | null;
   /** An issue's newest plan; older revisions stay with their tasks and in the history. Null for a PR and an issue never planned. */

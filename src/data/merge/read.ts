@@ -13,9 +13,6 @@ export const short = (sha: string): string => sha.slice(0, 7);
 /** Wait before a batch whose push or PR creation failed is tried again: 1, 2, 4, 8 minutes, at most 30. */
 export const publishDelayMs = (failures: number): number => (failures === 0 ? 0 : Math.min(60_000 * 2 ** (failures - 1), 30 * 60_000));
 
-/** A failed batch holds its PRs only when it failed for a reason that concerns the PRs. */
-export const holdsMembers = (b: { summary: string | null; members: number }): boolean =>
-  !b.summary?.startsWith(PUBLISH_FAILED) && (b.members === 1 || b.summary === CLOSED_BY_PERSON || b.summary === BLOCKED_BY_REVIEW);
 
 type BatchRaw = Omit<BatchView, "members" | "state"> & { state: string; members: string | null };
 

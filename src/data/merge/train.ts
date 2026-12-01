@@ -10,7 +10,7 @@ import { addAudit } from "../control/index.ts";
 import { applyLocal } from "../mirror/index.ts";
 import { addStageEvents } from "../stages/index.ts";
 import { refOf, short } from "./read.ts";
-import { ACTIVE_BATCH, START_BATCH, type BatchState } from "./types.ts";
+import { ACTIVE_BATCH, type BatchState } from "./types.ts";
 
 const CAR_COLUMNS = [
   "b.id", "b.repo", "b.branch", "b.state", "b.base_sha", "b.commit_sha", "b.below_id", "b.root_sha", "b.burst_id", "b.split_of", "b.parent_id",
@@ -207,10 +207,13 @@ export async function recordCarLanded(db: Db, r: {
   });
 }
 
+/** merge_repo_state.batch_size stays NOT NULL until the column is dropped; the train does not read it. */
+const BATCH_SIZE_COLUMN = 20;
+
 /** Sets the default branch head the train accepted. 1 statement. */
 export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: START_BATCH, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at })
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at })
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at"])))));
 }
 

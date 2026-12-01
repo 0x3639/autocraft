@@ -7,7 +7,8 @@ import { loadCars, openBurst } from "../src/data/merge/train.ts";
 import { savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import type { ExecResult } from "../src/github/exec.ts";
 import type { Querier } from "../src/mirror.ts";
-import { githubCarCi, newAgainstBase } from "../src/merge/train/ci.ts";
+import { githubCarCi } from "../src/merge/train/ci.ts";
+import { newAgainst } from "../src/mainci/no-new.ts";
 import type { TrainDeps } from "../src/merge/train/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -48,7 +49,7 @@ const check = (name: string, status: string, conclusion: string | null, runId = 
   ({ name, status, conclusion, completed_at: status === "completed" ? at : null, details_url: `https://github.com/o/app/actions/runs/${runId}/job/9` });
 const job = (name: string, status: string, conclusion: string | null, at: string | null = "2026-12-01T10:05:00Z") => ({ name, status, conclusion, completed_at: status === "completed" ? at : null });
 
-test("a tip is green only when every required run and check on that exact commit ended and passed", async () => {
+test("a tip is green only when every run and check on that exact commit ended and passed, and every required check reported", async () => {
   const tips: Record<string, Tip> = {
     [sha("a")]: { runs: [run(1, "completed", "success")], checks: [check("test", "completed", "success"), check("lint", "completed", "success")] },
     [sha("b")]: { runs: [run(2, "in_progress", null)], checks: [check("test", "completed", "success", 2), check("lint", "in_progress", null, 2)],
@@ -58,6 +59,7 @@ test("a tip is green only when every required run and check on that exact commit
     [sha("d")]: { runs: [run(4, "completed", "success")], checks: [check("test", "completed", "skipped", 4), check("lint", "completed", "success", 4)] },
     [sha("e")]: { runs: [run(5, "completed", "cancelled")], checks: [check("test", "completed", "cancelled", 5), check("lint", "completed", "success", 5)],
       jobs: { 5: [job("test", "completed", "cancelled"), job("lint", "completed", "success")] } },
+    [sha("g")]: { runs: [run(6, "completed", "success")], checks: [check("lint", "completed", "success", 6)] },
   };
   const { db, deps } = await setup(tips, ["test"]);
   const ci = githubCarCi(db, deps);
@@ -67,7 +69,9 @@ test("a tip is green only when every required run and check on that exact commit
   assert.ok(!pending.green && pending.pending, "and it is still pending");
   const failed = await ci.tipGreen("app", sha("c"));
   assert.ok(!failed.green && !failed.pending, "a failed required run is not green and not pending");
-  assert.equal((await ci.tipGreen("app", sha("d"))).green, false, "a required check that was skipped is not green");
+  assert.equal((await ci.tipGreen("app", sha("d"))).green, true, "a required check that was skipped passes, as on GitHub");
+  const unreported = await ci.tipGreen("app", sha("g"));
+  assert.ok(!unreported.green && unreported.pending, "a required check that never reported holds the tip as pending, not failed");
   assert.equal((await ci.tipGreen("app", sha("e"))).green, false, "a cancelled run is not green");
   assert.equal((await ci.tipGreen("app", sha("f"))).green, false, "a commit nothing reported on is not green");
 });
@@ -101,7 +105,7 @@ test("a car's failing set counts only failures its base does not have", async ()
   const ci = githubCarCi(db, deps, { readHead: async () => { throw new Error("stored reads are used"); } });
   const failing = async (i: number) => { const f = await ci.failing(cars[i]!); assert.notEqual(f, "unread"); return f as Exclude<typeof f, "unread">; };
   const base = await failing(0);
-  assert.deepEqual(newAgainstBase(await failing(1), base), [], "the base's own failure is not new");
-  assert.deepEqual(newAgainstBase(await failing(2), base).map((f) => f.id), ["lexer::eof"], "a failure the base does not have is new");
-  assert.equal(newAgainstBase(await failing(3), await failing(3)).length, 1, "a failure that names nothing to compare is always new");
+  assert.deepEqual(newAgainst(await failing(1), base), [], "the base's own failure is not new");
+  assert.deepEqual(newAgainst(await failing(2), base).map((f) => f.id), ["lexer::eof"], "a failure the base does not have is new");
+  assert.equal(newAgainst(await failing(3), await failing(3)).length, 1, "a failure that names nothing to compare is always new");
 });

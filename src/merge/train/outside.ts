@@ -54,6 +54,8 @@ export type RebuildOptions = {
   build?: typeof buildCar;
   /** The author and committer of the merge commits; the pipeline's actor when absent. */
   who?: { name: string; email: string };
+  /** The rebuild is the one rebuild of a car no check reported on (ci.ts silentCar): the rebuilt cars carry `silentRebuilt`. */
+  silent?: boolean;
 };
 
 /**
@@ -102,9 +104,12 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   for (const l of layers) {
     const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, resolution });
     for (const e of resolutionEvents(repo, built)) await ctx.emit(e);
+    // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache) leaves the car and
+    // waits in the queue for the next one.
+    for (const x of built.later) await ctx.emit({ kind: "left-car", item: { repo, number: x.number }, car: l.parent.id, reason: x.why });
     if (!built.merged.length) continue;
     cars.push({
-      repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking",
+      repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent ? { silentRebuilt: true } : {}),
       members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })),
     });
     tip = built.tip;

@@ -110,7 +110,6 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "merge-event": {
       const m = event.event;
       if (m.kind === "merged") return `merge:merged:${m.sha}`;
-      if (m.kind === "held") return `merge:held:${m.head}:batch:${m.batch}`;
       if (m.kind === "merge-started") return `merge:started:${m.head}:${m.call.by === "job" ? `job:${m.call.job.id}:${m.call.job.resumes}` : `batch:${m.call.batch}`}`;
       return null;
     }
@@ -184,11 +183,6 @@ function what(event: ItemEvent): string {
         case "merged": return m.by ? `Merged as ${m.by} (${short(m.sha)})` : `Merged (${short(m.sha)})`;
         case "refused": return `Merge refused: ${m.reason}`;
         case "merge-started": return `Merge started at ${short(m.head)}`;
-        case "joined-batch": return `Joined merge batch ${m.batch}`;
-        case "behind-car": return `In merge batch ${m.batch}, behind batch ${m.ahead}`;
-        case "left-batch": return `Left merge batch ${m.batch}: ${m.reason}`;
-        case "failed-alone": return `Failed alone in merge batch ${m.batch}`;
-        case "held": return `Not merged directly while merge batch ${m.batch} lands: ${m.reason}`;
         case "dry-run": return `Dry run: ${m.would}`;
         case "joined-car": return `Joined merge car ${m.car} (car ${m.place.index} of ${m.place.of})`;
         case "left-car": return `Left merge car ${m.car}: ${m.reason}`;

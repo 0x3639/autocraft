@@ -243,7 +243,11 @@ export type FirstFailure = { runId: number; job: string; at: string };
  * Whether a failure is new against the car's baseline is redmain.ts's question, not the reading's.
  */
 export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string };
+/**
+ * `unreported`: required checks that never reported on the tip once everything else ended (state `pending`): a setup problem of the
+ * repo's checks, not of a PR, so the car waits and is never ejected or split for it.
+ */
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; unreported?: string[] };
 
 /** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). */
 export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };

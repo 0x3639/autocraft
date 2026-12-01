@@ -1,7 +1,7 @@
 // Reads why a head's CI failed. Read-only, no write wrapper: one `gh` call for the head's check runs, then one per failed run,
 // or, while the run goes on, two per failed check of it (its job's log and step list). The text is the PR's own CI output,
 // so it is untrusted data wherever it goes next (a prompt frames it as such).
-import type { Gh } from "../merge/safe-merge.ts";
+import type { Gh } from "../github/gh.ts";
 import { slugOf } from "../owners.ts";
 
 /** One failed step of a failed check: the tail of its log. The log is untrusted text from the PR's CI run. */

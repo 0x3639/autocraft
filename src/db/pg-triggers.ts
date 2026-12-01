@@ -29,7 +29,7 @@ import { linksOnRowsPg, LINKS_ON_ROWS_VERSION } from "./links-on-rows.ts";
 import { backfillRefusalsPg } from "./refused-runs.ts";
 import { backfillRunTokensPg } from "./run-tokens.ts";
 import { PG_SCHEMA_GENERATION } from "./pg-generation.ts";
-import { builtAfterCopy, copyStatePg, RETIRED_BATCH_SIZE_DELETE } from "./state-copy.ts";
+import { builtAfterCopy, copyStatePg, FAILED_ALONE_EJECTIONS, RETIRED_BATCH_SIZE_DELETE } from "./state-copy.ts";
 
 const OPS = ["INSERT", "UPDATE", "DELETE"] as const;
 type Op = (typeof OPS)[number];
@@ -274,6 +274,7 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "repos owner: no default", table: "repos", sql: ["ALTER TABLE repos ALTER COLUMN owner DROP DEFAULT"] });
     await copyStatePg(client, m);
     await m.step({ label: "retired batch_size settings", table: "settings", sql: [RETIRED_BATCH_SIZE_DELETE("")] });
+    await m.step({ label: "failed-alone holds as ejections", table: "merge_ejections", sql: [FAILED_ALONE_EJECTIONS("")] });
     await m.ddl(schema.filter(builtAfterCopy).join("\n"), "after the copy");
     await m.step({ label: "stamp", run: async () => void (await client.query(`INSERT INTO settings (key, value) VALUES ('schema_stamp', $1), ('schema_generation', $2)
       ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [stamp, String(PG_SCHEMA_GENERATION.generation)])) });

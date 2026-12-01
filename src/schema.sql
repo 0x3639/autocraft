@@ -1711,7 +1711,7 @@ CREATE TABLE IF NOT EXISTS merge_ejections (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
   head TEXT NOT NULL,
-  batch_id INTEGER,                   -- the car it left; null: a batch hold from before the train
+  batch_id INTEGER,                   -- the car it left (for a hold from before the train, its failed batch)
   at TEXT NOT NULL,
   source TEXT NOT NULL,               -- trace | model | split
   reason TEXT,                        -- one line, public-safe
@@ -3835,6 +3835,7 @@ CREATE TABLE IF NOT EXISTS effects (
 );
 CREATE INDEX IF NOT EXISTS effects_due ON effects(next_at) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS effects_item ON effects(repo, number, id);
+CREATE INDEX IF NOT EXISTS effects_repo_kind ON effects(repo, kind, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS effects_key ON effects(effect_key) WHERE effect_key IS NOT NULL;
 
 -- Dependencies between tracked repos (src/deps): the pins a repo's default branch holds on each tracked repo it depends on,

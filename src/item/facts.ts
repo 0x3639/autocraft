@@ -19,7 +19,7 @@ import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemAuthors, 
 import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
-import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
@@ -874,14 +874,13 @@ export async function readPins(db: Db, item: ItemKey, o?: { read?: (db: Db, targ
 const EJECTED_LINES = 200;
 
 /**
- * The tests the `ejected` merge event of car `car` names (a batch-era `failed-alone` of that batch the same), newest event first;
- * none when the history no longer holds it.
+ * The tests the `ejected` merge event of car `car` names, newest event first; none when the history no longer holds it.
  */
 function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
   for (const l of [...lines].reverse()) {
-    const d = l.data as { kind?: string; event?: { kind?: string; batch?: number; car?: number; failing?: FailingTest[] } } | null;
+    const d = l.data as { kind?: string; event?: { kind?: string; car?: number; failing?: FailingTest[] } } | null;
     if (d?.kind !== "merge-event") continue;
-    if ((d.event?.kind === "ejected" && d.event.car === car) || (d.event?.kind === "failed-alone" && d.event.batch === car)) return d.event.failing ?? [];
+    if (d.event?.kind === "ejected" && d.event.car === car) return d.event.failing ?? [];
   }
   return [];
 }
@@ -1092,9 +1091,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, failedBatches, perms, snapshot, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, snapshot, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
-    loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys), loadFailedBatches(db, prKeys),
+    loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
     loadRouteView(db, nowMs),
     loadEnvs(db, { enabled: true, nowMs }),
@@ -1158,15 +1157,13 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadEjectionsAt(db, prHeads),
     loadReleasedHeads(db, prKeys),
   ]));
-  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`); a batch-era batch that failed
-  // with this PR alone at its head counts the same, where a person's close or requested changes is a refusal, not a CI failure.
+  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`).
   const aloneOf = new Map<string, { car: number; reason: string | null }>();
   for (const k of prKeys) {
     const head = headOfItem(k);
     if (!head) continue;
-    const ref = headOf(k.repo, k.number, head), e = ejections.get(ref), b = failedBatches.get(ref);
+    const ref = headOf(k.repo, k.number, head), e = ejections.get(ref);
     if (e && !released.has(ref)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
-    else if (b && b.summary !== CLOSED_BY_PERSON && b.summary !== BLOCKED_BY_REVIEW) aloneOf.set(keyOf(k), { car: b.id, reason: b.summary });
   }
   const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set([...aloneOf.values()].map((a) => a.car))]) : new Map<number, never>();
   // Once a ci-fix of this failure ended without clearing it and the default branch moved past the car's base, the failure may be

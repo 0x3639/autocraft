@@ -28,7 +28,6 @@ import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
 import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
-import { openDb } from "../db/open.ts";
 import { effect } from "../db/effects.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
@@ -1076,85 +1075,6 @@ export const httpStatus = (r: ExecResult): number | null => {
   const m = /HTTP (\d{3})/.exec(text) ?? /returned error: (\d{3})/.exec(text);
   return m ? Number(m[1]) : /Permission to .* denied/i.test(text) ? 403 : /not found/i.test(text) ? 404 : null;
 };
-
-// ---- merges ---------------------------------------------------------------------
-
-export type CommandResult = { code: number; stdout: string; stderr: string };
-
-/** Set on the child that `mergeViaCommand` starts, so the child does not record the same merge again. */
-export const MERGE_RECORDED_ENV = "AUTOCRAFT_MERGE_RECORDED";
-
-/**
- * Runs the merge command for the guarded PR and records the merge or the refusal. The command gets
- * `OWNER/REPO PR --squash|--merge <extra> --head <guarded head>`, and must refuse when GitHub's head
- * differs from that head. Every merge command, the built-in safe-merge and any `$AUTOCRAFT_MERGE_CMD`, takes `--head` as part of this contract.
- * `env`, when given, is the command's whole environment (a user's token replaces the box's).
- */
-export async function mergeViaCommand(w: Writer, run: (cmd: string, args: string[], env?: Record<string, string>) => Promise<CommandResult>, cmd: string, g: Guarded<"merge">, o: { method: "squash" | "merge"; extra?: string[] }, details: Details = {}, landed?: () => Promise<boolean>, env?: Record<string, string>): Promise<CommandResult> {
-  const args = [`${slugOf(g.repo)}`, String(g.number), `--${o.method}`, ...(o.extra ?? []), "--head", g.head];
-  const repo = g.repo;
-  const method: string = o.method;
-  const base = { ...details, method, identity: await idOf(w, g, "merge"), ...jobOf() };
-  const target = refOf(repo, g.number);
-  effect("github-write");
-  const id = await begin(w, "merge", target, base);
-  let r: CommandResult;
-  try {
-    if (await inAppLane(w, g, "merge")) {
-      // The merge command runs with the installation token as its whole environment.
-      try { r = await run(cmd, args, await appEnv(w, g)); } catch (e) { if (!String((e as Error).message).startsWith("app identity:")) throw e; r = failedResult(e); }
-    } else r = await run(cmd, args, env);
-  } catch (e) {
-    await finish(w, id, base, oneLine(String((e as Error).message ?? e)));
-    throw e;
-  }
-  if (r.code === 0) {
-    await finish(w, id, { ...base, commit: r.stdout.match(/\bMERGED ([0-9a-f]{7,40})\b/)?.[1] });
-    return r;
-  }
-  // The command can fail after GitHub merged (the check afterwards), so the caller may confirm the merge landed.
-  if (await landed?.().catch(() => false)) await finish(w, id, { ...base, note: "landed after the command reported an error" });
-  else await finish(w, id, base, oneLine(r.stderr || r.stdout) || `exit code ${r.code}`);
-  return r;
-}
-
-/**
- * The merge itself: `gh pr merge` pinned to `head`. `record` starts the activity row and returns the function that
- * finishes it; it is absent when a parent process already records the merge.
- */
-export async function ghMergePr(gh: (args: string[]) => Promise<string>, repo: string, pr: string, method: "--squash" | "--merge", head: string, record?: () => Promise<(error?: string) => void>): Promise<void> {
-  const end = await record?.();
-  try {
-    await gh(["pr", "merge", pr, "-R", repo, method, "--match-head-commit", head]);
-  } catch (e) {
-    end?.(oneLine(String((e as Error).message ?? e)));
-    throw e;
-  }
-  end?.();
-}
-
-/** Records a merge made from the command line, in the database `connect()` opens, under the login `cli`. */
-export function cliMergeRecorder(repoSlug: string, pr: string, method: string, head: string): () => Promise<(error?: string) => Promise<void>> {
-  return async () => {
-    const w: Writer = { db: await openDb(), login: "cli" };
-    // The command line runs as the box account whatever the repo's setting.
-    const details = { method: method.slice(2), head, identity: "legacy" };
-    let id: number;
-    try {
-      id = await begin(w, "merge", `${repoName(repoSlug)}#${Number(pr)}`, details, splitSlug(repoSlug).owner);
-    } catch (e) {
-      await w.db.close();
-      throw e;
-    }
-    return async (error) => {
-      try {
-        await finish(w, id, details, error);
-      } finally {
-        await w.db.close();
-      }
-    };
-  };
-}
 
 // ---- Organization roles -----------------------------------------------------
 

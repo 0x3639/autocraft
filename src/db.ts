@@ -27,7 +27,7 @@ import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
-import { builtAfterCopy, copyStateSqlite, RETIRED_BATCH_SIZE_DELETE, RETIRED_BATCH_SIZE_ROWS } from "./db/state-copy.ts";
+import { builtAfterCopy, copyStateSqlite, FAILED_ALONE_EJECTIONS, RETIRED_BATCH_SIZE_DELETE, RETIRED_BATCH_SIZE_ROWS } from "./db/state-copy.ts";
 
 export const DEFAULT_DB = join(homedir(), ".local/share/autocraft/mirror.db");
 
@@ -633,7 +633,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 33;
+const MIGRATION_VERSION = 34;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -812,6 +812,8 @@ function migrateValues(db: DatabaseSync): void {
   // The retired batch_size repo setting: the merge train sizes its layers from the repo's ejection share. Rows from before the state
   // copy (src/db/state-copy.ts) are its input, so they go only once it ran.
   if (db.prepare(RETIRED_BATCH_SIZE_ROWS("main.")).get()) db.exec(RETIRED_BATCH_SIZE_DELETE("main."));
+  // Failed-alone holds of the merge queue before the train become ejections, keeping their CI fixes.
+  db.exec(FAILED_ALONE_EJECTIONS("main."));
   // The owner directions and their proposals, replaced by owner statements.
   db.exec("DROP TABLE IF EXISTS main.repo_directions; DROP TABLE IF EXISTS main.direction_proposals");
   db.prepare("DELETE FROM main.settings WHERE key = 'direction_proposals_since'").run();

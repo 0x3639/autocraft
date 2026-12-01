@@ -9,7 +9,6 @@
 import { cancelTasks } from "../../data/build/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { loadPrHeadFailures, loadRunApprovals, RUNS_DENIED, savePrHeadFailures, type CheckFailures } from "../../data/merge/index.ts";
-import { failureKey } from "../../data/merge/ci-vs-main.ts";
 import { loadCarRuns, loadCars, recordCarRuns, updateCars, type CarPatch } from "../../data/merge/train.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Db } from "../../db/index.ts";
@@ -62,10 +61,9 @@ export type TipFacts = { sha: string; checks: TipCheck[]; statuses: TipStatus[];
 /** `optional`: the repo's optional checks; `required`: checks the default branch's rules require (null: the rules could not be read). */
 export type TipRules = { optional: ReadonlySet<string>; required: ReadonlySet<string> | null };
 /** The tip as judged: its state, its first failed job, and why it is not green (null when it is). */
-export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null };
+export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; unreported?: string[] };
 
-/** Results of an ended check, job or run that pass; skipped and neutral pass only for what no rule requires. */
-const PASSED_STRICT = new Set(["success"]);
+/** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
 const PASSED = new Set(["success", "skipped", "neutral"]);
 const APPROVAL = "action_required";
 const awaitsApproval = (r: { status: string; conclusion: string | null }): boolean => r.status === APPROVAL || r.conclusion === APPROVAL;
@@ -84,12 +82,12 @@ export function latestRuns(runs: readonly TipRun[]): TipRun[] {
  * Judges the tip from what GitHub reports on that exact commit. `failed` as soon as one job or check failed (also while its run goes
  * on), with the earliest failure as `first`; `approval` while runs wait for a maintainer's approval; `none` while nothing reported;
  * `pending` while anything that counts has not ended; `green` only when everything that counts passed. A check the rules require
- * that ended skipped or neutral fails, and so does one that never reported once everything else ended: neither ever turns green.
+ * that ended skipped or neutral passes, as on GitHub. One that never reported once everything else ended stays `pending` and is named
+ * in `unreported`: the repo's checks do not run on merge cars, which no PR causes.
  */
 export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgement {
   const optional = rules.optional;
   const required = new Set([...(rules.required ?? [])].filter((n) => !optional.has(n) && n !== MERGE_CHECK_NAME));
-  const passes = (name: string, result: string): boolean => (required.has(name) ? PASSED_STRICT : PASSED).has(result);
   const runs = latestRuns(f.runs);
   const current = new Set(runs.map((r) => r.id));
   const replaced = new Set(f.runs.filter((r) => !current.has(r.id)).map((r) => r.id));
@@ -107,7 +105,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     const result = c.conclusion ?? "";
     if (result === "success") succeeded = true;
     if (result === APPROVAL) approval.push(c.name);
-    else if (!passes(c.name, result)) fail(c.runId ?? 0, c.name, c.at);
+    else if (!PASSED.has(result)) fail(c.runId ?? 0, c.name, c.at);
   }
   for (const s of f.statuses) {
     if (optional.has(s.context) || s.context === MERGE_CHECK_NAME) continue;
@@ -141,10 +139,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   if (pending.length) return { state: "pending", first: null, why: `not finished: ${pending.join(", ")}` };
   const reported = new Set([...checks.map((c) => c.name), ...f.statuses.map((s) => s.context)]);
   const missing = [...required].filter((n) => !reported.has(n));
-  if (missing.length) {
-    const why = `a required check never reported: ${missing.join(", ")}`;
-    return { state: "failed", first: { runId: 0, job: `${missing.join(", ")} (required, never reported)`, at: now }, why };
-  }
+  if (missing.length) return { state: "pending", first: null, why: `a required check never reported: ${missing.join(", ")}`, unreported: missing };
   if (!succeeded) {
     const why = "no check succeeded (only skipped or neutral)";
     return { state: "failed", first: { runId: 0, job: why, at: now }, why };
@@ -169,15 +164,6 @@ export function failingOf(keys: Record<string, CheckFailures>): FailingTest[] {
     else for (const id of ids) out.push({ id, check });
   }
   return out;
-}
-
-/**
- * The tip's failures that are not in its base's failing set (the car below's tip, or the default branch's head): with a red default
- * branch a car counts as passing when this is empty. A failure that names nothing to compare is always new. Pure.
- */
-export function newAgainstBase(tip: readonly FailingTest[], base: readonly FailingTest[]): FailingTest[] {
-  const known = new Set(base.filter((b) => !b.id.startsWith("check:")).flatMap((b) => failureKey(b).map(bare)));
-  return tip.filter((t) => t.id.startsWith("check:") || !failureKey(t).map(bare).some((k) => known.has(k)));
 }
 
 // ---- the CI report bound ----------------------------------------------------------
@@ -458,7 +444,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (ids.join() !== [...car.runIds].sort((a, b) => a - b).join()) set.runIds = ids;
       if (judged.first && car.firstFailedAt === null) { set.firstFailedAt = judged.first.at; set.failedJob = judged.first.job; }
       if (Object.keys(set).length) await updateCars(db, [{ id: car.id, at: at(), set }]);
-      return { state: judged.state, runs, first: judged.first, at: at() };
+      return { state: judged.state, runs, first: judged.first, at: at(), ...(judged.unreported ? { unreported: judged.unreported } : {}) };
     },
 
     async failing(car) {

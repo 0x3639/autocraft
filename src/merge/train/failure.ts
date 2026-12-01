@@ -61,6 +61,9 @@ export type FailureOptions = {
   newFailuresOf?: (ctx: PassCtx, train: Train, car: Car) => Promise<FailingTest[] | "unread">;
 };
 
+/** How long after a rerun was asked for its runs may still read as ended with the old failure (GitHub has not queued them yet). */
+export const RERUN_START_GRACE_MS = 5 * 60_000;
+
 /** What failureFacts finds beyond FailureFacts: the failed cars above the red one with their new failures (empty while unread). */
 export type RedFacts = FailureFacts & { above: { car: Car; failing: FailingTest[] }[] };
 
@@ -77,7 +80,10 @@ const rerunIds = (reading: CarCiReading): number[] => reading.runs.filter((r) =>
  * before the last rerun was asked for is that rerun's, so the car waits for it.
  */
 export function decideFailure(car: Car, reading: CarCiReading, facts: FailureFacts, params: Params): FailureVerdict {
-  if (car.ciRerunAt && (!reading.first || reading.first.at <= car.ciRerunAt)) return { kind: "wait", why: "rerun-running" };
+  // A failure older than the rerun is the rerun's to replace while a run still goes, or GitHub has not started it yet. Once every run
+  // ended past that grace with the old failure, the rerun never ran, and the car is handled without it.
+  const rerunPending = reading.runs.some((r) => r.conclusion === null) || Date.parse(reading.at) - Date.parse(car.ciRerunAt ?? reading.at) < RERUN_START_GRACE_MS;
+  if (car.ciRerunAt && (!reading.first || reading.first.at <= car.ciRerunAt) && rerunPending) return { kind: "wait", why: "rerun-running" };
   if (facts.failing === "unread") return { kind: "wait", why: facts.belowRunning ? "below-running" : "log-unread" };
   // Nothing new against the baseline: the car's run counts by the red-main rule, which landing reads.
   if (!facts.failing.length) return { kind: "wait", why: "tip-run" };
