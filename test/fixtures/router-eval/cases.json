@@ -1880,7 +1880,8 @@
    "kind": "issue",
    "state": "needs-answer",
    "parts": 0,
-   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan."
+   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan.",
+   "planned": true
   },
   "message": "yes",
   "expect": {
@@ -1895,7 +1896,8 @@
    "kind": "issue",
    "state": "needs-answer",
    "parts": 0,
-   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan."
+   "question": "Plan ready for the PDF/A export. Recommendation: implement the plan.",
+   "planned": true
   },
   "message": "yes, but use the existing metadata helper instead of a new one",
   "expect": {

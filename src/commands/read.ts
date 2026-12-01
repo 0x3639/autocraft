@@ -11,12 +11,14 @@
 // whether the message asks for it; its lead is Jev's choice probability for its steps and "none of these" over Jev's likeliest other
 // steps (planOdds).
 //
-// A reading runs only when (readingRuns): Jev's score clears the bar of the plan's risk (READ_BARS: low 0.8, medium 0.9, high 0.9)
+// A reading runs only when (readingRuns): Jev's score clears the bar of the plan's risk (READ_BARS: low 0.75, medium 0.8, high 0.8)
 // with a lead of READ_MARGIN; the plan is on the message's own items; and the text holds no hedge, negation, condition or question,
 // apart from conditions the plan's workflow meets anyway (green CI beside a merge); on an item approved for merge, work that does
 // not ask for the merge runs only when the text says nothing of it ("leave the merge to me"). A plan that only holds runs at the low bar
 // whatever the text says, on Haiku's own confidence when Jev gives no score; a question is only answered, and a plan that only
-// carries out the message as instructions may hold the message's own not, if and when.
+// carries out the message as instructions may hold the message's own not, if and when. When Jev's choice and Haiku's plan run the
+// same steps, a plan below high risk may hold any of them ("do the fix-up but don't merge"): both readers read the words; a merge or
+// close never runs on text that holds one.
 // When nothing runs, the caller proposes Jev's choice (and the next one at READ_SECOND_SCORE or more), or Haiku's plan; when no Task
 // Runner was free for Haiku, the reply gives that reason. The text goes only into the calls, whose recorded texts are deleted when
 // they end.
@@ -32,7 +34,7 @@ import type { ReadRecord } from "./contract.ts";
 import type { ItemRef } from "./parsed.ts";
 import { approvesMerge, describePlan, onlyHolds, planFromReply, planRisk, validatePlan, type RunPlan } from "./plan.ts";
 import { jevScore, NONE_CHOICE, READ_BARS, READ_MARGIN, READ_SECOND_SCORE, READ_TEXT_CHARS, readState, scoreState, workflowOf, type ReadAsk, type ScoreAsk } from "./read-ask.ts";
-import { candidatesFor, choiceCriteria, groupChoice, jevChoice, planOdds, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
+import { candidatesFor, choiceCriteria, groupChoice, jevChoice, planOdds, sameSteps, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
 import type { Risk } from "../skills/registry.ts";
 
 export { READ_BARS, READ_MARGIN, READ_SECOND_SCORE } from "./read-ask.ts";
@@ -58,6 +60,8 @@ export type Reading = {
   plan: RunPlan; command: string; score: number; source: "jev" | "haiku"; fit: "own" | "text"; risk: Risk; lead?: number; also?: string; translated?: true;
   /** Haiku's own confidence in its plan, whatever scored it. */
   haikuConfidence?: number;
+  /** Jev's choice and Haiku's plan run the same steps: two readers read the message's words, negations and conditions included. */
+  agreed?: true;
 };
 
 /** The choice question's input: the message and its items as the call shows them, and the choices. */
@@ -198,8 +202,18 @@ type Odds = (plan: RunPlan) => { mine: number; rival: number } | undefined;
 /** What the router sees of the message's items: the call's input, whether one item is quiet, the items as the choices see them, and whether `ask` is a choice. */
 export type ReadContext = { ask: ReadAsk; quiet: boolean; choice: ChoiceItem[]; /** The surface answers questions: `ask` is a choice. */ asks: boolean };
 
-/** The plan's items: `text` when the text names an item that is not one of the message's own (it may only be proposed). */
-const fitOf = (read: ReadText): "own" | "text" => (refsIn(read.text, read.repo).some((r) => !read.own.some((o) => sameRef(r, o))) ? "text" : "own");
+/**
+ * The plan's items: `text` when the text names an item that is neither one of the message's own nor one the plan names itself (a
+ * close's duplicate, autorepin's or ignore's pull request), so it may only be proposed.
+ */
+const fitOf = (read: ReadText, plan: RunPlan): "own" | "text" => {
+  const own = (r: ItemRef): boolean => read.own.some((o) => sameRef(r, o));
+  const its = plan.kind === "skills" ? plan.skills.flatMap((s) => [
+    ...(s.reason?.as === "duplicate" ? [{ repo: s.reason.of.repo ?? read.repo ?? "", number: s.reason.of.number }] : []),
+    ...(s.target ? refsIn(s.target, read.repo) : []),
+  ]) : [];
+  return refsIn(read.text, read.repo).some((r) => !own(r) && !its.some((t) => sameRef(r, t))) ? "text" : "own";
+};
 const recOf = (ctx: ReadContext): ChoiceItem["rec"] => (ctx.choice.length === 1 ? ctx.choice[0]!.rec : null);
 
 /** Jev's choice among what the items can run now: null when Jev gave no answer or chose none of them. */
@@ -217,7 +231,7 @@ async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<{ readi
   // A high-risk choice runs at the lower of its choice score and Jev's score of the command against the message alone.
   const exact = risk === "high" ? await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command: describePlan(pick.plan, READ_TEXT_CHARS), workflow: workflowOfPlan(pick.plan), field: "exact" }) : c.score;
   const reading: Reading = {
-    plan: pick.plan, command: pick.command, score: Math.min(c.score, exact ?? 0), source: "jev", lead: c.score - (c.second?.score ?? 0), fit: fitOf(read), risk,
+    plan: pick.plan, command: pick.command, score: Math.min(c.score, exact ?? 0), source: "jev", lead: c.score - (c.second?.score ?? 0), fit: fitOf(read, pick.plan), risk,
     ...(also ? { also } : {}),
   };
   return { reading, odds };
@@ -233,6 +247,9 @@ export async function routeMessage(db: Db, login: string, read: ReadText, ctx: R
   if (jev && readingRuns(jev, read)) return { reading: jev, noRunner: false };
   const haiku = await planned(db, login, read, ctx, odds);
   if (haiku === "no-runner") return { reading: jev ?? null, noRunner: true };
+  // Haiku writing the plan Jev chose: Haiku's plan (its instructions and reason are the message's) on Jev's choice score.
+  const both: Reading | null = jev && haiku && sameSteps(jev.plan, haiku.plan) ? { ...haiku, score: jev.score, source: "jev", lead: jev.lead!, agreed: true } : null;
+  if (both && readingRuns(both, read)) return { reading: both, noRunner: false };
   return { reading: jev && !(haiku && readingRuns(haiku, read)) ? jev : haiku, noRunner: false };
 }
 
@@ -247,7 +264,7 @@ async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, 
   const field = plan.kind === "question" ? "question" : "exact";
   const p = await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command, workflow: workflowOfPlan(plan), field });
   const o = odds(plan);
-  const base = { plan, command: describePlan(plan), fit: fitOf(read), risk: planRisk(plan, recOf(ctx), read.approved === true), translated: true as const, haikuConfidence: tr.confidence };
+  const base = { plan, command: describePlan(plan), fit: fitOf(read, plan), risk: planRisk(plan, recOf(ctx), read.approved === true), translated: true as const, haikuConfidence: tr.confidence };
   return p === null ? { ...base, score: tr.confidence, source: "haiku" } : { ...base, score: p, source: "jev", ...(o === undefined ? {} : { lead: o.mine - o.rival }) };
 }
 
@@ -289,7 +306,7 @@ export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved"
   // what you find, leave the merge to me") may say not to: the plan is proposed.
   if (read.approved && r.plan.kind !== "question" && !approvesMerge(r.plan) && namesTheMerge(read.text)) return false;
   return r.source === "jev" && r.score >= READ_BARS[r.risk] &&
-    (r.plan.kind === "question" || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan) })));
+    (r.plan.kind === "question" || (r.agreed === true && r.risk !== "high") || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan) })));
 };
 
 /** The score a reading must reach to run (readingRuns): the bar of the plan's risk, or the low bar for a plan that only holds. */

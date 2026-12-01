@@ -40,28 +40,28 @@ const ctx: ReadContext = {
   ask: { ref: "photocraft#812", message: "", items: [{ ref: "photocraft#812", kind: "pull request", work: "waiting" }] }, quiet: false, asks: true,
   choice: [{ kind: "pr", live: true, held: false, approved: false, rec: null, parts }],
 };
-const route = async (text: string, plan: RunPlan, jev: number | null, dist: Record<string, number> | null = null): Promise<{ ran: boolean; scored: boolean }> => {
+const route = async (text: string, plan: RunPlan, jev: number | null, dist: Record<string, number> | null = null, c: ReadContext = ctx): Promise<{ ran: boolean; scored: boolean }> => {
   let scored = false;
   const deps: ReadDeps = { choose: async () => dist, translate: async () => ({ plan, confidence: 0.99 }), score: async () => { scored = true; return jev; } };
   const read: ReadText = { text, own: [ITEM], named: false, repo: "photocraft", deps };
-  const r = (await routeMessage(null as never, "mira", read, { ...ctx, ask: { ...ctx.ask, message: text } })).reading;
+  const r = (await routeMessage(null as never, "mira", read, { ...c, ask: { ...c.ask, message: text } })).reading;
   return { ran: !!r && readingRuns(r, read), scored };
 };
-const skills = (...s: { skill: "review" | "merge" | "fix-up" | "fix" | "hold"; instructions?: string; parts?: number[] }[]): RunPlan => ({ kind: "skills", skills: s, weight: null });
+const skills = (...s: { skill: "review" | "merge" | "fix-up" | "fix" | "hold" | "close"; instructions?: string; parts?: number[] }[]): RunPlan => ({ kind: "skills", skills: s, weight: null });
 
 test("a plan Haiku writes runs only when it passes validation and Jev's score clears the bar of its risk", async () => {
   // Instructions that are not the message's own words, or a part the item does not have, are no plan: Jev is not even asked.
   assert.deepEqual(await route("the loader drops rows, keep both", skills({ skill: "fix-up", instructions: "rewrite the loader" }), 0.99), { ran: false, scored: false });
   assert.deepEqual(await route("only the last finding", skills({ skill: "fix", parts: [9] }), 0.99), { ran: false, scored: false });
   // A review clears the low bar where a merge at the same score does not clear the high one.
-  assert.equal((await route("have a look over this one", skills({ skill: "review" }), 0.85)).ran, true);
-  assert.equal((await route("get this one in", skills({ skill: "merge" }), 0.85)).ran, false);
+  assert.equal((await route("have a look over this one", skills({ skill: "review" }), 0.77)).ran, true);
+  assert.equal((await route("get this one in", skills({ skill: "merge" }), 0.77)).ran, false);
   assert.equal((await route("get this one in", skills({ skill: "merge" }), 0.97)).ran, true);
   // A condition AutoCraft cannot check keeps even a well scored merge a proposal; green CI is one it meets anyway.
   assert.equal((await route("get this one in after Friday", skills({ skill: "merge" }), 0.99)).ran, false);
   assert.equal((await route("get this one in once CI is green", skills({ skill: "merge" }), 0.99)).ran, true);
   // Stopping is the safe direction: a hold runs at the low bar, whatever the text says, and on Haiku's own reading when Jev gives no score.
-  assert.equal((await route("no no, don't do anything yet", skills({ skill: "hold" }), 0.85)).ran, true);
+  assert.equal((await route("no no, don't do anything yet", skills({ skill: "hold" }), 0.77)).ran, true);
   assert.equal((await route("hang on a sec", skills({ skill: "hold" }), null)).ran, true);
 });
 
@@ -72,4 +72,13 @@ test("Haiku's plan runs only when Jev's choice probability for its steps and non
   assert.equal((await route(text, plan, 0.95, { "fix as written": 0.62, "fix-up": 0.29, "none of these": 0.05 })).ran, false);
   // Jev seeing none of the choices in the message leaves the reading to Haiku.
   assert.equal((await route(text, plan, 0.95, { "none of these": 0.9, "fix-up": 0.05 })).ran, true);
+});
+
+test("when Jev's choice and Haiku's plan run the same steps, a negation beside work below high risk runs it, and never a merge or close", async () => {
+  // Haiku's plan is never scored here: the reading runs on Jev's choice probability.
+  assert.equal((await route("do the fix-up but don't merge", skills({ skill: "fix-up" }), null, { "fix-up": 0.95, "fix as written": 0.02 })).ran, true);
+  // Jev alone, or Haiku writing other steps, leaves the negation a proposal.
+  assert.equal((await route("do the fix-up but don't merge", skills({ skill: "review" }), null, { "fix-up": 0.95, "fix as written": 0.02 })).ran, false);
+  const asked: ReadContext = { ...ctx, choice: [{ ...ctx.choice[0]!, rec: { text: "Fix all four, then merge.", merges: true } }] };
+  assert.equal((await route("no, close it", skills({ skill: "close" }), 0.99, { close: 0.98, hold: 0.02 }, asked)).ran, false);
 });

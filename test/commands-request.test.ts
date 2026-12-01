@@ -236,12 +236,12 @@ test("on an item approved for merge, a reading that runs a fix merges after it: 
 
   // Jev chose none and Haiku reads a merge that Jev scores low: proposed, not run.
   const low = world(rowOf(), null);
-  const lowMerge = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.85 };
+  const lowMerge = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.75 };
   assert.equal((await send("could you get this one in for me", low, {}, { readers: lowMerge })).kind, "ambiguous");
   assert.equal(low.now().row.goal, null);
   // A high score with Jev's own choice close behind is proposed too.
   const close = world(rowOf(), null);
-  const rivalled = { choose: async () => ({ "fix as written": 0.85, "none of these": 0.1 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
+  const rivalled = { choose: async () => ({ "fix as written": 0.7, "none of these": 0.1 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   assert.equal((await send("could you get this one in for me", close, {}, { readers: rivalled })).kind, "ambiguous");
   assert.equal(close.now().row.goal, null);
 });

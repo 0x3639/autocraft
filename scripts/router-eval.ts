@@ -28,7 +28,8 @@ export type EvalSkill = { skill: string; instructions: string | null; parts: num
 export type EvalPlan = { kind: "skills" | "question" | "request" | "answer-yes" | "unclear"; skills?: EvalSkill[]; weight?: number | null };
 export type EvalCase = {
   id: string;
-  item: { kind: "pr" | "issue"; state: string; parts: number; question: string | null };
+  /** `planned`: an issue with a current plan and no implementation yet (state "planned", or a question about its plan). */
+  item: { kind: "pr" | "issue"; state: string; parts: number; question: string | null; planned?: boolean };
   message: string;
   expect: EvalPlan;
   risk: "low" | "medium" | "high";
@@ -53,6 +54,7 @@ export function itemOf(c: EvalCase): { read: ReadItem; choice: PlanItem } {
     read: { ref: `${REPO}#${NUMBER}`, kind: c.item.kind === "pr" ? "pull request" : "issue", work: WORK[c.item.state] ?? "waiting", ...(q ? { question: q } : {}), ...(parts.length ? { parts } : {}) },
     choice: {
       kind: c.item.kind, live: c.item.state !== "not-started", held: c.item.state === "on-hold", approved: false,
+      ...(c.item.kind === "issue" && (c.item.state === "planned" || c.item.planned) ? { planned: true } : {}),
       rec: q ? { text: q, merges: /(?<![\w-])merge/i.test(q) } : null, parts,
     },
   };

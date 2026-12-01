@@ -2,10 +2,12 @@
 // (design 5.2). Everything else comes back `ambiguous` and goes to the chat router (read.ts), which reads it in full; prose is
 // never scanned for command words.
 //
-//   merge / review and merge / hold   a skill name, alias or listed sequence: commands joined by commas, `and` or `then`
+//   merge / review and merge / hold   a skill name, alias or listed sequence: commands joined by commas, `and` or `then`;
+//                                     `it` after a command word is the item (plan it, then implement it)
 //   fix 1 and 3, drop 2, then merge   plan parts by number
 //   urgent / weight 8                 a weight, alone or beside commands
 //   yes / lgtm / go                   runs the open recommendation (alone, or with a weight)
+//   yes but drop 3                    a yes, then the commands that change it
 //   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate of an item
 //   ask author [<words>]              the person's words for the author run to the end
 //   autorepin <pr> [via <branch>], ignore <pr>
@@ -16,6 +18,7 @@
 //                                     (doubt.ts colonEnd): one that puts the merge off ("keep it open") is don't merge, any other
 //                                     runs nothing; after a merge, words that doubt or take it back anywhere in the tail
 //                                     ("merge: cancel that") are the router's, and a tail of only yes or thanks adds nothing
+//   Fix-up please. <words>            a first sentence that is only entry commands, then their instructions: the colon form
 //   please stop / merge, thanks       politeness around the whole message (please, thanks); a leading no and a trailing
 //                                     "for now" only beside a hold ("no, wait", "hold for now")
 //
@@ -159,8 +162,31 @@ export function parse(text: string, opts: ParseOptions = {}): Parsed {
     if (words && (HEDGE.test(words) || /^(?:or|if|unless|probably|possibly)(?![\w-])/i.test(words) || colonEnd(words) !== null)) return ambiguous("ask-author", words);
     return { kind: "commands", items: [], parts: [{ word: "ask-author", ...(words ? { args: words } : {}) }] };
   }
+  // "yes but drop 3", "ok but skip 2": a yes, then the commands that change it.
+  s = s.replace(YES_BUT, "$1, ");
   const colon = /^([^:\n]*?):(?!\/\/)([\s\S]*)$/.exec(s);
-  if (colon) return colonForm(colon[1]!.trim(), colon[2]!.trim(), s, opts.repo);
+  const read = colon ? colonForm(colon[1]!.trim(), colon[2]!.trim(), s, opts.repo) : list(s, opts);
+  return read.kind === "ambiguous" ? (sentenceForm(s, opts.repo) ?? read) : read;
+}
+
+const YES_BUT = new RegExp(`^(${YES_WORDS.map(escape).join("|")})\\s*,?\\s+but\\s+(?=\\S)`, "i");
+
+/**
+ * A first sentence that is only an entry command, then the instructions ("Fix-up please. The loader should resume ..."): the
+ * entry word's colon form, as if a colon stood after the command. null when the first sentence is not one.
+ */
+function sentenceForm(s: string, repo: string | undefined): Parsed | null {
+  const m = /^([^\n.!?:]+)(?:[.!]+\s+|\n+)(\S[\s\S]*)$/.exec(s);
+  if (!m) return null;
+  const head = withoutPoliteness(m[1]!)?.core ?? m[1]!.trim();
+  const r = readList(head, repo);
+  if (r.kind !== "read" || r.yes || r.items.length || !r.parts.length || !r.parts.every((p) => ENTRY.has(p.word))) return null;
+  const read = colonForm(head, m[2]!.trim(), s, repo);
+  return read.kind === "ambiguous" ? null : read;
+}
+
+/** The whole message as a list of commands, with politeness around it. */
+function list(s: string, opts: ParseOptions): Parsed {
   let r = readList(s, opts.repo, opts.titles === true);
   if (r.kind !== "read") {
     // "please stop", "hold for now", "no, wait", "merge please", "lgtm, thanks": politeness around an exact match leaves it one;
@@ -201,7 +227,7 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   // A bare `fix:` is the instructions alone; any other head keeps its commands.
   const heads = norm(head) === "fix" ? [] : r.parts;
   const fix: CommandPart = { word: "fix", part: tail.slice(0, COMMAND_TEXT_MAX), text: tail.slice(0, COMMAND_TEXT_MAX), colon: true };
-  const end = colonEnd(tail);
+  const end = colonEnd(tail, { reports: plans });
   if (end !== null && end !== "waits") return ambiguous(describe([...heads, fix]), end.words);
   // A merge on the command line and words after the colon that put it off contradict each other: nothing runs.
   if (end === "waits" && heads.some((p) => p.word === "merge")) return ambiguous(describe([...heads, fix]), "merge");
@@ -278,12 +304,16 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
     push({ word: "ignore", args: ignore[1]! });
     return true;
   }
-  const c = commandOf(low);
+  // "plan it", "review it": the item the message is on, as "merge it" is.
+  const c = commandOf(low) ?? commandOf(low.replace(OBJECT, ""));
   if (!c || c.word === "drop" || c.word === "autorepin" || c.word === "ignore") return false;
   // `fix` with no part is the fix-up: it fixes every finding nobody dropped.
   push({ word: c.word === "fix" ? "fix-up" : c.word });
   return true;
 }
+
+/** The item as a command word's object: "plan it", "implement it". */
+const OBJECT = /\s+it$/;
 
 /** Part numbers written as digits or `#n`, joined by spaces or written as a range (`1-3`); null for anything else. */
 function partNumbers(arg: string): number[] | null {
