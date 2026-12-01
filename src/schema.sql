@@ -1644,7 +1644,8 @@ CREATE INDEX IF NOT EXISTS patch_checks_item ON patch_checks(repo, number, id);
 -- Integration batches of the merge queue (src/merge/batch.ts): merge-eligible PRs of one repo landed together through one
 -- integration branch and one PR. state: checking (sandbox task running) | open (batch PR open, upstream CI running) |
 -- merged | failed (a single PR that failed: on hold) | split (failed with several PRs: two child batches retry the halves) |
--- superseded (main moved or a member changed: a new batch took over).
+-- superseded (main moved or a member changed: a new batch took over). The bounded merge train (src/merge/train) calls a batch a car;
+-- it does not write side, topped_up or opened_at, which stay for the processes of the release before it.
 CREATE TABLE IF NOT EXISTS merge_batches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
@@ -1668,7 +1669,16 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   topped_up INTEGER NOT NULL DEFAULT 0, -- 1: a top-up or a rebuild of one, so the lineage takes no other
   below_id INTEGER,                   -- merge train: the car this batch is built on (its tip is base_sha); null: built on the default branch
   root_sha TEXT,                      -- the default branch head under the train's bottom car; null: base_sha
-  side INTEGER NOT NULL DEFAULT 0     -- 1: a split half or a traced PR's test, built beside the train; nothing is built on it
+  side INTEGER NOT NULL DEFAULT 0,    -- 1: a split half or a traced PR's test, built beside the train; nothing is built on it
+  culprit_call INTEGER,               -- the merge.culprit model call the red car waits for; null: none asked
+  branch_gone INTEGER NOT NULL DEFAULT 0, -- 1: the integration branch was deleted once the car ended (or was found gone)
+  pr_at TEXT,                         -- when this car's own PR opened: its CI started, and the CI report bound counts from it
+  silent_rebuilt INTEGER NOT NULL DEFAULT 0, -- 1: the one rebuild of a car on which no check reported within the CI report bound
+  first_failed_at TEXT,               -- when the car's first failed job was seen (the run may still be going)
+  failed_job TEXT,                    -- the name of that job
+  run_ids TEXT,                       -- JSON [run id]: the workflow runs on the car's tip
+  burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
+  split_of INTEGER                    -- the red car this one is a split part of
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (
@@ -1678,6 +1688,37 @@ CREATE TABLE IF NOT EXISTS merge_batch_prs (
   PRIMARY KEY (batch_id, number)
 );
 CREATE INDEX IF NOT EXISTS merge_batch_prs_pr ON merge_batch_prs(number, head_oid);
+-- The workflow runs of a merge train car's tip (src/merge/train/ci.ts), for the repo's CI time C, CI minutes and runner queue time
+-- (started_at - created_at). A rerun of a run updates its row.
+CREATE TABLE IF NOT EXISTS merge_car_runs (
+  repo TEXT NOT NULL,
+  batch_id INTEGER NOT NULL,
+  run_id INTEGER NOT NULL,
+  workflow TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  completed_at TEXT,
+  conclusion TEXT,
+  cancelled INTEGER NOT NULL DEFAULT 0, -- 1: the train cancelled it
+  PRIMARY KEY (batch_id, run_id)
+);
+CREATE INDEX IF NOT EXISTS merge_car_runs_repo ON merge_car_runs(repo, created_at);
+-- PRs the merge train ejected from a red car as its culprit (src/merge/train/failure.ts), for the repo's ejection share (the layer
+-- target) and the culprit sources' accuracy. outcome: null until the car rebuilt without it reports | held (the failure left with the
+-- PR: it went to its CI fix) | wrong (the failure stayed: the PR went back to the queue).
+CREATE TABLE IF NOT EXISTS merge_ejections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  batch_id INTEGER,                   -- the car it left; null: a batch hold from before the train
+  at TEXT NOT NULL,
+  source TEXT NOT NULL,               -- trace | model | split
+  reason TEXT,                        -- one line, public-safe
+  outcome TEXT
+);
+CREATE INDEX IF NOT EXISTS merge_ejections_repo ON merge_ejections(repo, at);
+CREATE INDEX IF NOT EXISTS merge_ejections_item ON merge_ejections(repo, number, head);
 -- Tries at combining a PR with the overlapping PRs merged before it in an integration batch (src/merge/overlap.ts): the real
 -- failures at its head. Two of them and the PR lands on its own, after the PRs it overlaps (src/core/decide.ts overlapHolds).
 CREATE TABLE IF NOT EXISTS overlap_tries (
@@ -2187,6 +2228,20 @@ CREATE TABLE IF NOT EXISTS pr_head_failures (
   reason TEXT,                        -- one line: why it is unread
   read_at TEXT NOT NULL,
   PRIMARY KEY (repo, head_sha)
+);
+
+-- A repo's known flakes (src/merge/flakes.ts): failing tests and locations of its CI that failed and then passed on a rerun of
+-- the same commit. A red car or PR whose failure is only known flakes is rerun at once. A row not seen for flake_forget_days
+-- days no longer counts and is pruned.
+CREATE TABLE IF NOT EXISTS ci_flakes (
+  repo TEXT NOT NULL,
+  entry TEXT NOT NULL,                -- the failing test's id, or the failure's file:line
+  check_name TEXT,                    -- the check that last reported it
+  flakes INTEGER NOT NULL,            -- commits it failed and then passed at
+  last_head TEXT NOT NULL,            -- the commit it last flaked at: one commit counts once
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY (repo, entry)
 );
 
 -- A PR head's failing required checks compared with the default branch's at its red settled head (main_head), src/mainci/no-new.ts.
@@ -3356,7 +3411,10 @@ CREATE TABLE IF NOT EXISTS merge_repo_state (
   batch_size INTEGER NOT NULL,
   updated_at TEXT NOT NULL,
   train_depth INTEGER,                -- merge train: cars in flight at most (1-4); null: 1
-  train_note TEXT                     -- why the train runs one car at a time whatever its depth (the branch must be up to date); null: it does not
+  train_note TEXT,                    -- why the train runs one car at a time whatever its depth (the branch must be up to date); null: it does not
+  main_sha TEXT,                      -- bounded merge train: the default branch head it last accepted; another head is an outside push
+  main_by TEXT,                       -- train (its own fast-forward) | outside (a push it did not make)
+  main_at TEXT                        -- when main_sha was set
 ) WITHOUT ROWID;
 -- The "AutoCraft merge" check run as last posted on a PR (an item, or a batch PR at its tip), src/merge/check.ts.
 CREATE TABLE IF NOT EXISTS merge_checks (

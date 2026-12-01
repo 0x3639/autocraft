@@ -104,6 +104,10 @@ export const SETTINGS = {
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
   /** The most automatic regression fixes one merged item starts (src/effects/followups.ts onRegression); 0 starts none. */
   postmergeFollowupImplementMax: reg("postmerge_followup_implement_max", "int", 3, { owner: "review" }, (r) => intIn(r, 0, 50, 3)),
+  /** Reruns at one commit a red car or PR gets when its failure is only the repo's known flakes (src/merge/flakes.ts); 0: none. */
+  flakeReruns: reg("flake_reruns", "int", 2, { owner: "merge" }, (r) => intIn(r, 0, 5, 2)),
+  /** Days a known flake counts after it last flaked; then it is forgotten and a failure of it counts as real again. */
+  flakeForgetDays: reg("flake_forget_days", "int", 14, { owner: "merge" }, (r) => intIn(r, 1, 365, 14)),
   discordIssueDailyUsd: reg("discord_issue_daily_usd", "float", 2, { owner: "discord" }, (r) => { const v = Number(r); return Number.isFinite(v) && v >= 0 ? v : 2; }),
   discordSignalDailyUsd: reg("discord_signal_daily_usd", "float", 1, { owner: "discord" }, (r) => { const v = Number(r); return Number.isFinite(v) && v >= 0 ? v : 1; }),
   /** The raw reaction emoji; the Discord module checks it and applies its default. */
@@ -130,7 +134,14 @@ export const SETTINGS = {
 export const REPO_SETTINGS = {
   optionalChecks: reg<string[]>("optional_checks", "json", [...DEFAULT_OPTIONAL_CHECKS], { owner: "review", scope: "repo" }, (r) => strings(jsonOf(r)).filter((x) => x !== "")),
   prBuildsScope: reg<"all" | "outside">("pr_builds_scope", "text", "outside", { owner: "build", scope: "repo", shown: false }, (r) => (r === "all" ? "all" : "outside")),
-  batchSize: reg("batch_size", "int", 20, { owner: "merge", scope: "repo" }, (r) => intIn(r, 1, 50, 20)),
+  /** Merge train quiet time: a burst of approvals closes once none arrived for this many minutes (src/merge/train/close.ts). */
+  mergeQuietMinutes: reg("merge_quiet_minutes", "int", 2, { owner: "merge", scope: "repo" }, (r) => intIn(r, 0, 30, 2)),
+  /** Merge train hold limit in minutes: the oldest waiting PR waits at most this long; null (`auto`): the repo's CI time / 6, 5 to 15. */
+  mergeHoldMinutes: reg<number | null>("merge_hold_minutes", "int", null, { owner: "merge", scope: "repo" }, (r) => (r === undefined || r === "auto" ? null : intIn(r, 1, 120, 0) || null)),
+  /** Merge train K: the most car CI runs in flight for the repo. */
+  mergeRuns: reg("merge_runs", "int", 4, { owner: "merge", scope: "repo" }, (r) => intIn(r, 1, 8, 4)),
+  /** Merge train value-test threshold beta: a car stacks on a running one when `n × L ≥ beta × C × P`. */
+  mergeBeta: reg("merge_beta", "float", 1, { owner: "merge", scope: "repo" }, (r) => { const v = Number(r); return r !== undefined && r.trim() !== "" && Number.isFinite(v) && v >= 0 && v <= 10 ? v : 1; }),
   /** The repo's whole merge queue runs dry: direct merges and the train say what they would do and push, open and merge nothing. */
   mergeDryRun: reg("merge_dry_run", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
@@ -149,7 +160,7 @@ export const REPO_SETTINGS = {
 export const REGISTRY: readonly Reg<unknown>[] = [...Object.values(SETTINGS), ...Object.values(REPO_SETTINGS)];
 
 /** Keys the code still reads or writes in `settings` that the registry does not carry. They end with the build: state keys move to their module's tables (conventions 4.3), retired keys are deleted. */
-export const RETIRED_SETTINGS = ["usage_pause", "inference", "judgement_model", "maintainer_writes", "pilot_items", "flow_summary_marks", "outside_admitted_backfill", "fixissue_not_rust"] as const;
+export const RETIRED_SETTINGS = ["usage_pause", "inference", "judgement_model", "maintainer_writes", "pilot_items", "flow_summary_marks", "outside_admitted_backfill", "fixissue_not_rust", "batch_size"] as const;
 export const STATE_SETTINGS = [
   "limit_reset_at", "merge_approved", "push_approved", "comment_approved", "fixissue_approved", "labels_approved", "mainfix_approved", "prstatus_approved", "ci_approved",
   "warm_report", "warm_bytes", "warm_gc_at", "warm_trimmed_publish", "warm_rebuild", "worker_update_pending", "worker_update_failures", "worker_update_attempts", "org_high_water", "full_sync_cursor", "classify_run",
@@ -187,7 +198,10 @@ function repoConfig(get: Get, repo: string): RepoConfig {
   return {
     get optionalChecks() { return at(REPO_SETTINGS.optionalChecks) as string[]; },
     get prBuildsScope() { return at(REPO_SETTINGS.prBuildsScope) as "all" | "outside"; },
-    get batchSize() { return at(REPO_SETTINGS.batchSize) as number; },
+    get mergeQuietMinutes() { return at(REPO_SETTINGS.mergeQuietMinutes) as number; },
+    get mergeHoldMinutes() { return at(REPO_SETTINGS.mergeHoldMinutes) as number | null; },
+    get mergeRuns() { return at(REPO_SETTINGS.mergeRuns) as number; },
+    get mergeBeta() { return at(REPO_SETTINGS.mergeBeta) as number; },
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },

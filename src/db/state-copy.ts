@@ -79,6 +79,12 @@ export const COPIED_SETTINGS: { keys: string[]; prefixes: string[] } = {
     "pipeline_fp:", "limit_reset_at:", "dupe_drop:", "review_stale:", "review_rerun:", "review_fail:", "mergeable_unknown:", "batch_size:"],
 };
 
+/** The retired `batch_size:<repo>` settings rows, once the copy ran (it reads them); `p` is the schema prefix (`main.` on SQLite). */
+const BATCH_SIZE_KEYS = (p: string): string =>
+  `${p}settings WHERE key LIKE 'batch\\_size:%' ESCAPE '\\' AND EXISTS (SELECT 1 FROM ${p}settings d WHERE d.key = '${STATE_COPY_DONE}')`;
+export const RETIRED_BATCH_SIZE_ROWS = (p: string): string => `SELECT 1 FROM ${BATCH_SIZE_KEYS(p)} LIMIT 1`;
+export const RETIRED_BATCH_SIZE_DELETE = (p: string): string => `DELETE FROM ${BATCH_SIZE_KEYS(p)}`;
+
 const APPROVAL = /^(merge|push|comment|fixissue|labels|mainfix|prstatus|ci)_approved:(.+)$/;
 
 /** A state table's rows as the settings rows hold them, in the order of `cols`. */
