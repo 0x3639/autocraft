@@ -22,6 +22,13 @@ export type DepReader = {
   files: readonly string[];
   /** The pins the files name; null when none of the reader's files exist (the repository is not of this ecosystem). */
   read(files: ReadonlyMap<string, string>): DepPin[] | null;
+  /**
+   * How a pin is moved, for the merge train's repin of a car: `manifest(path)` says whether a file is a manifest `setPin` edits
+   * (anywhere in the tree), `setPin` gives its text with every commit pin on `slug` (`owner/name`) set to `commit` (pins by
+   * branch or tag stay as they are), and `lockCommand` the command that rebuilds the lockfile for the moved dependencies after
+   * it, run in a build pod against the crate mirror. Absent: the ecosystem's pins are not moved by the train.
+   */
+  repin?: { lock: string; manifest(path: string): boolean; setPin(text: string, slug: string, commit: string): string; lockCommand(names: readonly string[]): string[] };
 };
 
 export const READERS: readonly DepReader[] = [cargoReader];

@@ -288,3 +288,49 @@ test("a pin not on its upstream's default branch is read again only once that br
   assert.equal(await recheckOffDefault(db, client, "t2"), 1, "the moved branch holds the pin");
   assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: M2, on: true });
 });
+
+test("the train's repin moves only commit pins on the repo, to the oldest default-branch commit that holds every pin", async () => {
+  const { setCargoRev } = await import("../src/deps/cargo.ts");
+  const OLD = "1".repeat(40), NEW = "9".repeat(40);
+  const toml = `[workspace.dependencies]
+lib-core = { git = "https://github.com/Acme/lib", rev = "${OLD}" } # pinned
+lib-ui = { git = "https://github.com/acme/lib", branch = "ui" }
+other = { git = "https://github.com/acme/other", rev = "${OLD}" }
+
+[dependencies.lib-io]
+rev = "${OLD}"
+git = "https://github.com/acme/lib.git"
+
+[patch."https://github.com/acme/lib"]
+lib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }
+`;
+  const moved = setCargoRev(toml, "acme/lib", NEW);
+  assert.equal(moved.split(NEW).length - 1, 3, "the inline pin, the crate table's pin (git after rev) and the patch");
+  assert.ok(moved.includes(`other = { git = "https://github.com/acme/other", rev = "${OLD}" }`) && moved.includes(`branch = "ui"`), "another repo and a branch pin stay");
+  assert.ok(moved.includes("# pinned"), "the rest of the line is kept");
+
+  const { highestNeeded } = await import("../src/deps/history.ts");
+  const { Git } = await import("../src/github/git.ts");
+  const { exec } = await import("../src/github/exec.ts");
+  const dir = mkdtempSync(join(SCRATCH, "highest-"));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+  const git = (cwd: string, ...args: string[]) => spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env, timeout: 30_000 }).stdout.trim();
+  const work = join(dir, "work");
+  git(dir, "init", "-q", "-b", "main", work);
+  const commit = (name: string) => { writeFileSync(join(work, name), name); git(work, "add", name); git(work, "commit", "-q", "-m", name); return git(work, "rev-parse", "HEAD"); };
+  const c1 = commit("c1"), c2 = commit("c2");
+  git(work, "checkout", "-q", "-b", "side", c1);
+  const s1 = commit("s1");
+  git(work, "checkout", "-q", "main");
+  git(work, "merge", "-q", "--no-ff", "-m", "merge side", "side");
+  const m = git(work, "rev-parse", "HEAD");
+  const c3 = commit("c3");
+  git(work, "checkout", "-q", "-b", "loose", c2);
+  const loose = commit("loose");
+  git(dir, "clone", "-q", "--bare", work, join(dir, "root", "lib"));
+  const g = new Git(exec, join(dir, "root"), "lib");
+  assert.equal(await highestNeeded(g, c3, [c1, c2]), c2, "on one line: the newest");
+  assert.equal(await highestNeeded(g, c3, [c3, c1]), c3);
+  assert.equal(await highestNeeded(g, c3, [c2, s1]), m, "on two sides of a merge: the merge that joins them");
+  assert.equal(await highestNeeded(g, c3, [c2, loose]), null, "a commit off the default branch is not the train's to move");
+});

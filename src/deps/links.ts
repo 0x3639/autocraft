@@ -266,7 +266,7 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
       }
       if (stop) break;
     }
-    const reads = chunk.map((x, j) => { const f = files[j]; return f ? readDeps(f) : null; });
+    const reads = chunk.map((_, j) => { const f = files[j]; return f ? readDeps(f) : null; });
     let onDefault: Map<string, { main: string; on: boolean }>;
     try {
       onDefault = await readOnDefault(client, reads.flatMap((r, j) => (r ? asksOf(r.pins, chunk[j]!.item.repo, upstreams!) : [])));
