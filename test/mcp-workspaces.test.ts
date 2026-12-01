@@ -68,9 +68,9 @@ const until = async (what: string, cond: () => boolean | Promise<boolean>): Prom
   }
 };
 const settle = (server: AgentWorkspaceServer): Promise<void> => until("the server to go idle", () => !server.running);
-/** The tool call waiting on a workspace has stored its row, so a serve pass now sees it. */
+/** The agent's tool call waiting on a workspace has stored its row (a CLI row has no agent login), so a serve pass now sees it. */
 const queuedFor = (w: World, ws: number): Promise<void> => until(`a queued call for workspace ${ws}`, async () =>
-  (await w.db.get(w.db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", ws).where("state", "=", "queued"))) !== undefined);
+  (await w.db.get(w.db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", ws).where("state", "=", "queued").where("agent_login", "is not", null))) !== undefined);
 
 test("the workspace tools are offered to operators and maintainers only where a kubernetes environment takes workspaces", async () => {
   const none = await fresh(false);
