@@ -257,6 +257,14 @@ test("a goal set on an idle row is stored, and the automatic rule needs an opted
     assert.equal(row?.goal, "merge");
     assert.equal(row?.acceptedHead, "h1", "the rule accepts the head it judged");
     assert.deepEqual((await tasksOf(db, key(3))).map((t) => `${t.kind}:${t.scope}`), ["review:final"], "the head gets the final review, not a delta review");
+
+    // Automatic work weighs less than a person's start; a person's command without a weight lifts it, a weight they gave stays.
+    assert.ok(row!.weight < (await loadItemRow(db, key(1)))!.weight, "the rule's start ranks below a person's");
+    const o = { question: null, head: "h1", live: { pushing: null, readOnly: [] } };
+    const person = { login: "mira", at: at(3), via: "github" as const };
+    assert.equal(applyCommands(row!, [{ word: "merge", fullReview: false }], person, o).row.weight, 5, "a person's merge lifts it to the person default");
+    const low = applyCommands(row!, [{ word: "weight", weight: 2 }], person, o).row;
+    assert.equal(applyCommands(low, [{ word: "merge", fullReview: false }], person, o).row.weight, 2, "a weight a person gave is kept");
   } finally {
     await db.close();
   }
