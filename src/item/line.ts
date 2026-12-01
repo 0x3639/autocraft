@@ -291,8 +291,8 @@ function waitSaid(wait: Wait): Said {
         return said(t("The diff at {head} could not be read: {reason}; tried again at {until}.", { head, reason, until }), t("The diff at {head} could not be read: {reason}", { head, reason }));
       };
       if ("diff" in wait.detail) return unreadSaid(wait.detail.diff);
-      if (wait.detail.unread) return unreadSaid(wait.detail.unread);
       if ("ci" in wait.detail) return said(t("AutoCraft CI could not run: {reason}; it runs again at {until}.", { until, reason: wait.detail.ci }), t("AutoCraft CI could not run; it runs again at {until}", { until }));
+      if (wait.detail.unread) return unreadSaid(wait.detail.unread);
       const layer = wait.detail.layer ? t(" in the {layer} layer", { layer: wait.detail.layer }) : "";
       return said(t("Retrying after a failure{layer}; ends at {until}.", { layer, until }), t("Retrying after a failure{layer}", { layer }));
     }
