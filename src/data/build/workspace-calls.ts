@@ -204,3 +204,12 @@ export async function pruneWorkspaceImageBatch(db: Db, nowMs: number, after: num
   await stubImages(db, stubs);
   return { rows: rows.length, last: Number(rows.at(-1)!.id) };
 }
+
+/** The `seed` calls of the workspaces still marked running, oldest first. 1 statement. */
+export async function loadRunningSeeds(db: Db, workspaceIds: number[]): Promise<{ id: number; workspace_id: number; args: string; deadline_at: string | null }[]> {
+  if (!workspaceIds.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select(["id", "workspace_id", "args", "deadline_at"])
+    .where(kx.inList(db, "workspace_id", workspaceIds, "bigint")).where("tool", "=", "seed").where("state", "=", "running").orderBy("id"));
+  return rows.map((r) => ({ id: Number(r.id), workspace_id: Number(r.workspace_id), args: r.args, deadline_at: r.deadline_at }));
+}

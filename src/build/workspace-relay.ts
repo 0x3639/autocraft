@@ -34,7 +34,7 @@ export const IMAGE_KEEP_MS = 30 * 24 * 3600_000;
 export const QUEUED_LIMIT_MS = scaled(5 * 60_000);
 
 /** What the job runs a tool call on: a WorkspaceSession, or a stand-in in tests. */
-export type ToolSession = Pick<WorkspaceSession, "call"> & Partial<Pick<WorkspaceSession, "stopShells">>;
+export type ToolSession = Pick<WorkspaceSession, "call"> & Partial<Pick<WorkspaceSession, "stopShells" | "adoptSeedFetch">>;
 
 const refusal = (why: string): WorkspaceToolResult => ({ text: `refused: ${why}`, isError: true });
 const iso = (): string => new Date().toISOString();
@@ -226,7 +226,8 @@ export class WorkspaceServer {
    * The server of the workspace bound to `callId`, listening for its calls; null when no live workspace is bound to it.
    * First it takes over the rows of the lease that an earlier process of the job left running (a runner restart): a shell
    * command the session started is handed back to it, which re-attaches instead of running it again; any other such call
-   * is failed, since its outcome is unknown and its stored arguments are cut.
+   * is failed, since its outcome is unknown and its stored arguments are cut. The workspace's seed fetch it left running is
+   * fetched again on its row (WorkspaceSession.adoptSeedFetch).
    */
   static async open(db: Db, callId: number, sessionOf: (db: Db, workspaceId: number) => ToolSession = jobSession): Promise<WorkspaceServer | null> {
     const ws = await boundWorkspace(db, callId);
@@ -237,6 +238,9 @@ export class WorkspaceServer {
       if (r.n !== null) s.#run(r.id, r.tool, parseArgs(r.args));
       else if (await s.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await db.notify(REPLY_CHANNEL, String(r.id));
     }
+    // The seed's dependency fetch an earlier process left running is fetched again before any call waits for it. When that
+    // cannot be read, a call waits for the row only until its deadline (seedFetchWait).
+    await s.session.adoptSeedFetch?.().catch(() => {});
     s.#sub = db.listen(CALL_CHANNEL, (p) => { if (p === null || p === String(ws.id)) void s.serve().catch(() => { /* the next poll serves */ }); });
     return s;
   }
