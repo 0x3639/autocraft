@@ -1402,8 +1402,10 @@ async function readAfter(db: Db, r: { repo: string; number: number }, after: Dat
     await sleep(Math.min(500, until - Date.now()));
     stale = await ask();
   }
+  // Freshness is that of the copy returned, by requestReadsAfter's rule: a read that started after `after`.
   const readAt = (await db.fresh(() => loadItemReads(db, [r]))).get(ref) ?? null;
-  return { readAt, fresh: !stale, queued: stale };
+  const fresh = readAt !== null && Date.parse(readAt) > after.getTime();
+  return { readAt, fresh, queued: !fresh && stale };
 }
 
 /**
