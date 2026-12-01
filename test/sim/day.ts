@@ -42,6 +42,8 @@ export type DayRunOptions = DayOptions & {
   probes?: Scenario["steps"];
   /** Progress lines while it runs. */
   log?: (line: string) => void;
+  /** Merges through the merge train (src/merge/train) instead of the batch mechanics. */
+  train?: boolean;
 };
 
 /** Wall-clock times of one kind of core call. */
@@ -200,7 +202,7 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
 
   world = simWorld(db, start, { core: timedCore });
   const w = world;
-  const real = await coreSimDeps(w, { freshness, realMerge: true });
+  const real = await coreSimDeps(w, { freshness, realMerge: true, train: o.train === true });
   // Pods take time to start.
   const ws = w.deps.session.workspace ?? w.pods.workspace;
   const lint = w.deps.gate.lint;

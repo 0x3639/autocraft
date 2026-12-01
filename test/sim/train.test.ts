@@ -1,0 +1,112 @@
+// The merge train's fakes on the simulator, driven by a small pass of the train's own modules (build, CI, outside push, landing),
+// until src/merge/train/pass.ts takes its place: every git, gh and CI call they make has an answer, the default branch moves only by
+// the push with a lease, GitHub marks the landed PRs merged by reachability, and the fake push catches a landing that breaks
+// invariant (a) or (b).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { testDatabase } from "../test-db.ts";
+import { coreSimDeps } from "../core-sim.ts";
+import { runScenario } from "./run.ts";
+import { sim, simWorld, SIM_APP, SIM_MENTION, type Sim } from "./world.ts";
+import type { TrainMerge, TrainPassRunner } from "./merge-real.ts";
+import type { ItemKey } from "../../src/item/contract.ts";
+import { queueOf } from "../../src/merge/adapter.ts";
+import { BatchGit } from "../../src/merge/batch-git.ts";
+import { buildBurst } from "../../src/merge/train/build.ts";
+import { land, planLanding } from "../../src/merge/train/land.ts";
+import { handleOutside, isOutsidePush } from "../../src/merge/train/outside.ts";
+import { loadParams } from "../../src/merge/train/params.ts";
+import type { PassCtx, Waiting } from "../../src/merge/train/types.ts";
+import { loadTrain, openBurst, recordEjections } from "../../src/data/merge/train.ts";
+
+const START = "2026-12-01T08:00:00.000Z";
+const MIN = 60_000;
+const REPO = "app";
+const who = { name: SIM_APP, email: "sim@example.invalid" };
+
+/**
+ * A pass of the train's modules: an outside push rebuilds, a green car lands, and with the train empty the queue goes into one car.
+ * `bad` lands a car whose run ended red, after recording its first PR as ejected at its head: both invariants must catch it.
+ */
+function testPass(bad: boolean): TrainPassRunner {
+  return async (p) => {
+    const { db, repo, deps } = p;
+    const now = deps.now();
+    const queue: Waiting[] = (await queueOf(db, repo)).entries.map((e) => ({ item: e.item, head: e.head, approver: e.approver, queuedAt: now.toISOString(), rank: e.rank, redMain: e.redMain, resolution: e.resolution }));
+    const git = new BatchGit(deps.exec, deps.root, repo);
+    const ctx: PassCtx = { db, repo, deps, ci: deps.ci!, git, params: await loadParams(db, repo, now), queue, now, emit: p.apply, log: p.log, dryRun: false };
+    let train = await loadTrain(db, repo);
+    const main = (await deps.mainHead(repo, "main"))!;
+    if (await isOutsidePush(ctx, train, main)) train = await handleOutside(ctx, train, main, { who });
+    const landing = new Set<number>();
+    for (const car of train.cars) {
+      if (car.state !== "open") continue;
+      const r = await ctx.ci.read(car);
+      if (r.state === "green") landing.add(car.id);
+      else if (bad && r.state === "failed" && r.runs.every((x) => x.completedAt !== null)) {
+        await recordEjections(db, [{ repo, number: car.members[0]!.number, head: car.members[0]!.head, car: car.id, at: now.toISOString(), source: "model", reason: "test" }]);
+        landing.add(car.id);
+      }
+    }
+    const before = train.cars.length;
+    train = await land(ctx, train, planLanding(train, landing, main));
+    if (train.cars.length || before || !queue.length) return { events: [], cars: [] };
+    const built = await buildBurst(git, { repo, base: main, layers: [queue.map((w) => ({ number: w.item.number, head: w.head }))], who, resolution: async () => null });
+    const cars = await openBurst(db, built.cars.map((c) => ({ repo, base: c.base, tip: c.tip, below: null, root: main, members: c.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })) })), now.toISOString(), `test:${repo}`);
+    for (const car of cars) {
+      const s = await ctx.ci.start(car);
+      assert.ok(s.ok, `the car started: ${s.ok ? "" : s.error}`);
+    }
+    return { events: [], cars: [] };
+  };
+}
+
+async function run(bad: boolean, act: (w: Sim, prs: ItemKey[]) => Promise<void>): Promise<{ w: Sim; prs: ItemKey[]; real: TrainMerge; core: string[] }> {
+  const t = await testDatabase("", "sqlite");
+  const db = await t.open({ app: true });
+  const w = simWorld(db, START);
+  const real = (await coreSimDeps(w, { train: true, trainPass: testPass(bad) })) as TrainMerge;
+  const prs: ItemKey[] = [];
+  await runScenario(w, {
+    name: "train fakes", repos: [REPO], maintainers: ["mira"], settleMs: 2 * 60 * MIN,
+    steps: [
+      { atMs: 0, act: async (x) => {
+        await x.runners.connect("mira", { slots: 4 });
+        for (let i = 0; i < 2; i++) prs.push(await x.github.openPr({ repo: REPO, author: "contributor" }));
+        await act(sim(x), prs);
+      } },
+      { atMs: MIN, act: async (x) => { for (const k of prs) await x.github.comment(k, "mira", `${SIM_MENTION} merge`); } },
+    ],
+  });
+  const rows = await w.state.q.all(w.state.q.k.selectFrom("main.item_state").select(["number", "state"]).where("repo", "=", REPO).where("number", "in", prs.map((k) => k.number)));
+  await t.close();
+  return { w, prs, real, core: rows.map((x) => x.state) };
+}
+
+test("a car lands by the push with a lease after an outside push rebuilt it, and GitHub marks its PRs merged", async () => {
+  const outside: string[] = [];
+  const { w, prs, real, core } = await run(false, async (s) => {
+    // Once the first car's run is going, someone pushes to the default branch: the car is rebuilt on it.
+    s.clock.at(s.clock.ms() + 14 * MIN, async () => { await s.github.mainMoves(REPO); outside.push(s.state.repos.get(REPO)!.mainHead); });
+  });
+  const s = w.state;
+  const r = s.repos.get(REPO)!;
+  assert.deepEqual([...real.unknown.keys()], []);
+  assert.deepEqual(s.trainFindings, []);
+  for (const k of prs) assert.equal(s.items.get(`${REPO}#${k.number}`)!.state, "merged");
+  assert.deepEqual(core, ["merged", "merged"]);
+  // The landing is a car tip on top of the outside commit; the car built before the push never landed.
+  const cars = [...s.items.values()].filter((it) => it.batchOf !== null);
+  assert.ok(cars.length >= 2, `${cars.length} integration PRs`);
+  assert.equal(cars.filter((c) => c.state === "merged").length, 1);
+  assert.ok(outside.length === 1 && r.mainHead !== outside[0]);
+  assert.ok([...s.graph.keys()].includes(r.mainHead));
+  const runs = s.runs.get(r.mainHead) ?? [];
+  assert.ok(runs.length > 0, "main moved to a commit with a run on it");
+});
+
+test("the fake push catches a landing on a red run and an ejected head reaching the default branch", async () => {
+  const { w } = await run(true, async (s, prs) => { s.github.pair(prs[0]!, prs[1]!, "semantic"); });
+  const checks = w.state.trainFindings.map((f) => f.check).sort();
+  assert.deepEqual(checks, ["a", "b"]);
+});

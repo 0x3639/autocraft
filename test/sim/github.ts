@@ -13,7 +13,7 @@ import { setMainFixApproval } from "../../src/data/control/mainfix-approval.ts";
 import { reloadRepoOwners } from "../../src/repos.ts";
 import type { FakeGithub } from "./contract.ts";
 import { atSimTime } from "./clock.ts";
-import { pairKey, send, sha, SIM_APP, SIM_CHECK, SIM_MENTION, simRunId, type ItemSim, type RepoSim, type SimState, type Write } from "./world.ts";
+import { addCommit, advanceMain, holdsOf, pairKey, reaches, send, sha, SIM_APP, SIM_CHECK, SIM_JOBS, SIM_MENTION, simRunId, type ItemSim, type RepoSim, type SimRun, type SimState, type Write } from "./world.ts";
 
 /** The owner of every simulated repo; a PR from the repo itself has its head in `<owner>/<repo>`, as GitHub names it. */
 const SIM_OWNER = "sim";
@@ -54,8 +54,31 @@ export type SimGithub = FakeGithub & {
   pair(a: ItemKey, b: ItemKey, kind: "semantic" | "textual"): void;
   /** What fails on a commit holding these PRs (as `redWith`), or null when its CI passes. */
   redOf(repo: string, ids: ReadonlySet<ItemId>): FailingTest[] | null;
-  /** A PR AutoCraft's merge mechanics opened at `head` (a batch PR): its CI fails `failing`, or passes. */
-  openOwnPr(o: { repo: string; branch: string; head: string; title: string; failing: FailingTest[] | null }): Promise<ItemKey>;
+  /**
+   * A PR AutoCraft's merge mechanics opened at `head` (a batch PR): its CI fails `failing`, or passes. `car`: the integration PR of
+   * merge-train car `car`, whose CI is the job-level runs on its tip (`startRuns`) and whose checks follow them.
+   */
+  openOwnPr(o: { repo: string; branch: string; head: string; title: string; failing: FailingTest[] | null; car?: number }): Promise<ItemKey>;
+  /** What fails on commit `sha` of the repo: what the PRs it holds break, and what the default branch fails that it does not fix. */
+  failingAt(repo: string, sha: string): FailingTest[];
+  /** Starts the workflow run on `sha` (a car's tip): its jobs settle one by one at the repo's CI time; `pr` gets checks that follow it. */
+  startRuns(repo: string, sha: string, pr?: ItemKey): Promise<SimRun>;
+  /** Reruns the failed (or cancelled) jobs of run `id`: a flaky job passes, the others fail as before. False for an unknown run. */
+  rerunFailed(id: number): Promise<boolean>;
+  /** The latest run on `sha` shows on `pr` from now on (a rebuilt car's new integration PR at the same commit). */
+  showRunsOn(sha: string, pr: ItemKey): Promise<void>;
+  /** Cancels the runs on `sha` still going. */
+  cancelRuns(sha: string): void;
+  /** A job's state now: `running`, `cancelled`, `success` or `failure`. */
+  jobState(run: SimRun, job: SimRun["jobs"][number]): "running" | "cancelled" | "success" | "failure";
+  /** The next run the repo starts has a flaky job: it fails once and passes when rerun. */
+  flakyNext(repo: string): void;
+  /**
+   * The default branch moves from `expected` to `tip` (a push with a lease, as `git push --force-with-lease`): refused when the
+   * branch is no longer at `expected`. Checks merge-train invariant (a) on `tip` before it moves, then marks every open PR whose head
+   * it reaches merged, as GitHub does.
+   */
+  pushMain(repo: string, expected: string, tip: string): Promise<{ ok: true } | { ok: false; why: string }>;
   /** Reruns the PR's CI at its head: the same result after the repo's CI time, a transient failure passing. */
   rerun(item: ItemKey): Promise<void>;
   /** Merges the PR at `head` as AutoCraft (the merge command), made as `by` (null: the app). */
@@ -104,6 +127,27 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     return it;
   };
   const record = (w: Omit<Write, "at">): void => { state.writes.push({ at: now(), ...w }); };
+  /** Repos whose next run has a flaky job. */
+  const flaky = new Set<string>();
+  /** Run ids above every `simRunId` of a head, so a car run is never taken for a PR's. */
+  let runSeq = 5_000_000_000;
+
+  /** A new default-branch head on top of the old one, holding everything landed. */
+  const moveMain = (r: RepoSim): void => {
+    const head = sha(state, `${r.name}:main`);
+    addCommit(state, head, [r.mainHead], r.landed.keys(), true);
+    advanceMain(state, r, head);
+  };
+
+  /** Invariant (b): no head the train ejected (and has not found wrongly ejected) is reachable from the default branch. */
+  const checkEjected = async (r: RepoSim): Promise<void> => {
+    const rows = await q.all(q.k.selectFrom("main.merge_ejections").select(["number", "head", "outcome"]).where("repo", "=", r.name));
+    for (const e of rows) {
+      if (e.outcome === "wrong" || !r.onMain.has(e.head)) continue;
+      if (state.trainFindings.some((f) => f.check === "b" && f.repo === r.name && f.detail.includes(e.head))) continue;
+      state.trainFindings.push({ check: "b", at: now(), repo: r.name, sha: r.mainHead, detail: `${r.name}#${e.number} was ejected at ${e.head}, which the default branch now reaches` });
+    }
+  };
 
   // ---- mirror writes
 
@@ -176,7 +220,9 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     });
   };
 
-  const moveHead = async (it: ItemSim, head: string, by: string | null): Promise<void> => {
+  /** `parents`: the new head's parents (default: the head before it). */
+  const moveHead = async (it: ItemSim, head: string, by: string | null, parents?: string[]): Promise<void> => {
+    addCommit(state, head, parents ?? [it.head ?? repoOf(it.key.repo).mainHead], [itemId(it.key)]);
     it.head = head;
     it.heads.push({ sha: head, by, at: now() });
     // A red-main PR opens with its empty commit (its CI shows nothing: newItem gives it no failures); a push gives it a change.
@@ -201,7 +247,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
   const landOnMain = async (r: RepoSim, merged: ItemSim[], ours: boolean): Promise<void> => {
     const wasRed = r.mainRed;
     for (const m of merged) r.landed.set(itemId(m.key), clock.ms());
-    r.mainHead = sha(state, `${r.name}:main`);
+    moveMain(r);
     // A red-main PR's fix makes the default branch green again.
     if (wasRed && merged.some((m) => m.redMain)) {
       fixMain(r);
@@ -234,7 +280,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       const r = repoOf(it.key.repo);
       // A batch PR's members land with it (mergeBatch); the batch PR itself adds nothing of its own.
       if (it.batchOf === null) await landOnMain(r, [it], ours);
-      else { r.mainHead = sha(state, `${r.name}:main`); await mainSettles(r, r.mainRed, []); }
+      else { moveMain(r); await mainSettles(r, r.mainRed, []); }
       await send(state, { item: it.key, at: now(), key: `merged:${mergeSha}`, kind: "merged", by, sha: mergeSha });
       const issue = it.closes ? state.items.get(itemId(it.closes)) : undefined;
       if (issue?.state === "open") await ended(issue, "closed", by, null);
@@ -252,11 +298,12 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
   };
   /** The default branch's CI settles at its head, and the CI poll sends `main-ci`, as src/mainci/emit.ts does for every settled head. */
   const mainSettles = async (r: RepoSim, red: boolean, failing: FailingTest[]): Promise<void> => {
+    r.mainFailing = red ? (failing.length ? failing : r.mainFailing) : [];
     await writeMainCi(r, red, failing);
     await send(state, { kind: "main-ci", at: now(), repo: r.name, head: r.mainHead, red, failing, keys: [] });
   };
 
-  const newItem = async (o: { repo: string; author: string; kind: "pr" | "issue"; draft?: boolean; fork?: boolean; branch?: string; title?: string; body?: string; closes?: ItemKey; redMain?: boolean; batchOf?: number; head?: string; failing?: FailingTest[] | null }): Promise<ItemSim> => {
+  const newItem = async (o: { repo: string; author: string; kind: "pr" | "issue"; draft?: boolean; fork?: boolean; branch?: string; title?: string; body?: string; closes?: ItemKey; redMain?: boolean; batchOf?: number; head?: string; failing?: FailingTest[] | null; noCi?: boolean }): Promise<ItemSim> => {
     const r = repoOf(o.repo);
     const key = { repo: o.repo, number: r.next++ };
     const head = o.kind === "pr" ? o.head ?? sha(state, `${itemId(key)}:open`) : null;
@@ -267,6 +314,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       redMain: o.redMain ?? false, mergeOnly: o.failing ?? null, batchOf: o.batchOf ?? null, touchedAt: null,
     };
     state.items.set(itemId(key), it);
+    // A PR's branch starts at the default branch head; a batch PR's head is the commit the mechanics built.
+    if (head && o.batchOf === undefined) addCommit(state, head, [r.mainHead], [itemId(key)]);
     await q.run(q.k.insertInto("main.items").values({
       repo: key.repo, number: key.number, kind: o.kind, state: "OPEN", title: o.title ?? `${o.kind === "pr" ? "Change" : "Issue"} ${key.number}`, body: o.body ?? "",
       author: o.author, author_type: o.author === SIM_APP ? "Bot" : "User", created_at: now(), updated_at: now(), is_draft: it.draft ? 1 : 0, labels: "[]", assignees: "[]", detail_level: "full",
@@ -274,7 +323,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     }));
     if (head) await q.run(q.k.insertInto("main.pr_commits").values({ repo: key.repo, number: key.number, oid: head, committed_at: now(), author: o.author, first_seen_at: now() }));
     await send(state, { item: key, at: now(), key: "opened", kind: "opened", itemKind: o.kind });
-    if (head) await ciStarts(it, head);
+    if (head && !o.noCi) await ciStarts(it, head);
     return it;
   };
 
@@ -329,7 +378,9 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     }
     {
       await q.run(q.k.insertInto("main.own_pushes").values({ repo: k.repo, number: k.number, from_oid: input.base, to_oid: input.commit, action: `${input.task.kind}-push`, at: now(), lines: 10, landed_at: now() }));
-      await moveHead(it, input.commit, null);
+      // An update or conflict push merges the default branch in.
+      const merging = input.task.kind === "conflict" || input.task.kind === "update";
+      await moveHead(it, input.commit, null, [input.base, ...(merging ? [repoOf(k.repo).mainHead] : [])]);
       // A push that merged the default branch in clears the conflict once GitHub recomputes it.
       if (it.mergeable === "conflicting" && (input.task.kind === "conflict" || input.task.kind === "update")) await gh.mergeable(k, "mergeable");
     }
@@ -479,6 +530,138 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     },
   };
 
+  // ---- job-level runs on a commit (a car's tip), and the default branch's push with a lease
+
+  const sameTest = (a: FailingTest, b: FailingTest): boolean => a.id === b.id && a.check === b.check;
+  /** What fails on `sha`: the combinations its PRs break, and what the default branch fails unless a red-main PR in it fixes that. */
+  const failingAt = (repo: string, at: string): FailingTest[] => {
+    const r = repoOf(repo);
+    const ids = holdsOf(state, at);
+    const own = gh.redOf(repo, ids) ?? [];
+    const fixes = [...ids].some((id) => state.items.get(id)?.redMain);
+    const inherited = r.mainRed && !fixes && reaches(state, at, r.mainHead, r) ? r.mainFailing : [];
+    return [...own, ...inherited.filter((f) => !own.some((o) => sameTest(o, f)))];
+  };
+  const jobState = (run: SimRun, job: SimRun["jobs"][number]): "running" | "cancelled" | "success" | "failure" => {
+    if (run.cancelledAt !== null && job.doneAt > run.cancelledAt) return "cancelled";
+    if (clock.ms() < job.doneAt) return "running";
+    return job.failing.length ? "failure" : "success";
+  };
+  /** The run's PR (a car's integration PR) shows what its jobs show: red at the first failed job, green once all passed. */
+  const runPrs = new Map<number, ItemSim>();
+  const showRun = async (run: SimRun): Promise<void> => {
+    const pr = runPrs.get(run.id);
+    if (!pr || pr.state !== "open" || pr.head !== run.sha) return;
+    const states = run.jobs.map((j) => jobState(run, j));
+    const failing = run.jobs.flatMap((j, i) => (states[i] === "failure" ? j.failing : []));
+    const ci = states.includes("failure") ? { state: "red" as const, failing, transient: false }
+      : states.every((x) => x === "success") ? { state: "green" as const, failing: [], transient: false } : { state: "pending" as const, failing: [], transient: false };
+    const last = pr.ci.get(run.sha);
+    if (last && last.state === ci.state && last.failing.length === ci.failing.length) return;
+    await writeChecks(pr, run.sha, ci);
+  };
+  /** Each job's end stops the clock there, so the steps run when a job's result shows. */
+  const settleJobs = (run: SimRun, jobs: readonly SimRun["jobs"][number][]): void => {
+    for (const j of jobs) clock.at(j.doneAt, () => showRun(run));
+  };
+  const startRuns = async (repo: string, at: string, pr?: ItemKey): Promise<SimRun> => {
+    const r = repoOf(repo);
+    const t = clock.ms();
+    const isFlaky = flaky.delete(repo);
+    const run: SimRun = {
+      id: ++runSeq, repo, sha: at, workflow: "ci", createdAt: t, cancelledAt: null,
+      jobs: [
+        { name: SIM_JOBS.lint, failing: isFlaky ? [{ id: "test sim::flaky_once", check: `ci / ${SIM_JOBS.lint}` }] : [], flaky: isFlaky, doneAt: t + Math.round(r.ciMs / 2), attempt: 1 },
+        { name: SIM_JOBS.test, failing: failingAt(repo, at), flaky: false, doneAt: t + r.ciMs, attempt: 1 },
+      ],
+    };
+    state.runs.set(at, [...(state.runs.get(at) ?? []), run]);
+    const it = pr ? state.items.get(itemId(pr)) : undefined;
+    if (it) runPrs.set(run.id, it);
+    settleJobs(run, run.jobs);
+    await showRun(run);
+    return run;
+  };
+  const runById = (id: number): SimRun | undefined => {
+    for (const runs of state.runs.values()) for (const run of runs) if (run.id === id) return run;
+    return undefined;
+  };
+  const rerunFailed = async (id: number): Promise<boolean> => {
+    const run = runById(id);
+    if (!run) return false;
+    const r = repoOf(run.repo);
+    const t = clock.ms();
+    const again = run.jobs.filter((j) => jobState(run, j) !== "success");
+    for (const j of again) {
+      j.attempt++;
+      if (j.flaky) { j.failing = []; j.flaky = false; }
+      j.doneAt = t + (j.name === SIM_JOBS.lint ? Math.round(r.ciMs / 2) : r.ciMs);
+    }
+    run.cancelledAt = null;
+    settleJobs(run, again);
+    await showRun(run);
+    return true;
+  };
+  const cancelRuns = (at: string): void => {
+    for (const run of state.runs.get(at) ?? []) if (run.cancelledAt === null && run.jobs.some((j) => jobState(run, j) === "running")) run.cancelledAt = clock.ms();
+  };
+
+  /**
+   * Invariant (a) on a commit the default branch is about to move to: every run on it ended, and either all passed or what failed
+   * also fails at the default branch head now (main's own failing set, never a car's). A commit with no run (a car of one) needs its
+   * PR's own green CI at that head.
+   */
+  const landingFault = (r: RepoSim, tip: string): string | null => {
+    const runs = (state.runs.get(tip) ?? []).slice(-1);
+    if (!runs.length) {
+      const it = [...state.items.values()].find((i) => i.key.repo === r.name && i.ci.has(tip) && i.batchOf === null);
+      const ci = it?.ci.get(tip);
+      return ci?.state === "green" ? null : `no run on ${tip.slice(0, 8)} and its PR's CI there is ${ci?.state ?? "missing"}`;
+    }
+    const states = runs.flatMap((run) => run.jobs.map((j) => ({ j, st: jobState(run, j) })));
+    const open = states.filter((x) => x.st === "running" || x.st === "cancelled");
+    if (open.length) return `its run on ${tip.slice(0, 8)} has not ended (${open.map((x) => `${x.j.name} ${x.st}`).join(", ")})`;
+    const failing = states.flatMap((x) => (x.st === "failure" ? x.j.failing : []));
+    const added = failing.filter((f) => !r.mainFailing.some((m) => sameTest(m, f)));
+    return added.length ? `its run on ${tip.slice(0, 8)} fails ${added.map((f) => f.id).join(", ")}, which the default branch does not fail` : null;
+  };
+
+  const pushMain = async (repo: string, expected: string, tip: string): Promise<{ ok: true } | { ok: false; why: string }> => {
+    const r = repoOf(repo);
+    if (r.mainHead !== expected) return { ok: false, why: `! [rejected] ${r.defaultBranch} -> ${r.defaultBranch} (stale info)` };
+    const fault = reaches(state, tip, expected, r) ? landingFault(r, tip) : `${tip.slice(0, 8)} does not descend from the default branch head ${expected.slice(0, 8)}: not a fast-forward`;
+    if (fault) state.trainFindings.push({ check: "a", at: now(), repo, sha: tip, detail: fault });
+    const failing = failingAt(repo, tip);
+    const wasRed = r.mainRed;
+    for (const id of holdsOf(state, tip)) if (!r.landed.has(id)) r.landed.set(id, clock.ms());
+    const added = advanceMain(state, r, tip);
+    const reached = [...state.items.values()].filter((it) => it.key.repo === repo && it.kind === "pr" && it.state === "open" && it.head !== null && added.has(it.head));
+    const fixed = reached.some((it) => it.redMain);
+    if (wasRed && fixed) fixMain(r);
+    r.mainRed = failing.length > 0 && !(wasRed && fixed);
+    if (r.mainRed && !wasRed) for (const it of reached) if (it.batchOf === null) state.classEvents.push({ kind: "landing", at: now(), item: it.key, why: `the default branch fails ${failing.map((f) => f.id).join(", ")}` });
+    await mainSettles(r, r.mainRed, r.mainRed ? failing : []);
+    // GitHub marks every PR whose head the branch now reaches merged: the members and the integration PRs of the cars that landed.
+    for (const it of reached) {
+      if (it.batchOf === null) {
+        const w: Write = { at: now(), item: it.key, kind: "merge", as: null, head: it.head! };
+        await checkI8(w, it.key, it.head!, true);
+        state.writes.push(w);
+      }
+      it.state = "merged";
+      await q.run(q.k.updateTable("main.items").set({ state: "MERGED", merged_at: now(), merged_by: SIM_APP, closed_at: now(), updated_at: now() }).where("repo", "=", repo).where("number", "=", it.key.number));
+      await send(state, { item: it.key, at: now(), key: `merged:${tip}`, kind: "merged", by: null, sha: tip });
+      const issue = it.closes ? state.items.get(itemId(it.closes)) : undefined;
+      if (issue?.state === "open") await ended(issue, "closed", SIM_APP, null);
+    }
+    for (const other of state.items.values()) {
+      if (other.key.repo !== repo || other.state !== "open" || other.kind !== "pr") continue;
+      if (reached.some((m) => state.textual.has(pairKey(itemId(m.key), itemId(other.key))))) await conflictByRead(other);
+    }
+    await checkEjected(r);
+    return { ok: true };
+  };
+
   /** GitHub answers the permission check a surface makes before a person's request: the cached permission is fresh. */
   const liveCheck = async (login: string, repo: string): Promise<void> => {
     await q.run(q.k.updateTable("main.repo_permissions").set({ checked_at: now() }).where("login", "=", login).where("repo", "=", repo));
@@ -486,7 +669,9 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
 
   const gh: SimGithub = {
     async repo(name, o = {}) {
-      const r: RepoSim = { name, defaultBranch: o.defaultBranch ?? "main", ciMs: o.ciMs ?? ciMsDefault, mainHead: sha(state, `${name}:main`), mainRed: false, next: 1, landed: new Map() };
+      const r: RepoSim = { name, defaultBranch: o.defaultBranch ?? "main", ciMs: o.ciMs ?? ciMsDefault, mainHead: sha(state, `${name}:main`), mainRed: false, mainFailing: [], next: 1, landed: new Map(), onMain: new Set() };
+      addCommit(state, r.mainHead, [], [], true);
+      r.onMain.add(r.mainHead);
       state.repos.set(name, r);
       const row = { name, owner: SIM_OWNER, visibility: "public", default_branch: r.defaultBranch, synced_at: now() };
       const { name: _n, ...set } = row;
@@ -533,7 +718,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     },
     async mainCi(repo, o) {
       const r = repoOf(repo);
-      r.mainHead = sha(state, `${repo}:main`);
+      moveMain(r);
       r.mainRed = o.red;
       if (!o.red) fixMain(r);
       await mainSettles(r, o.red, o.failing ?? []);
@@ -591,8 +776,9 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     },
     async mainMoves(repo) {
       const r = repoOf(repo);
-      r.mainHead = sha(state, `${r.name}:main`);
+      moveMain(r);
       await mainSettles(r, r.mainRed, []);
+      await checkEjected(r);
     },
     async landOver(k) {
       await gh.mainMoves(k.repo);
@@ -614,9 +800,25 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       return redWith(landed)?.failing ?? null;
     },
     async openOwnPr(o) {
-      const it = await newItem({ repo: o.repo, author: SIM_APP, kind: "pr", branch: o.branch, title: o.title, head: o.head, batchOf: 0, failing: o.failing });
+      const it = await newItem({ repo: o.repo, author: SIM_APP, kind: "pr", branch: o.branch, title: o.title, head: o.head, batchOf: o.car ?? 0, failing: o.failing, noCi: o.car !== undefined });
       return it.key;
     },
+    failingAt,
+    startRuns,
+    rerunFailed,
+    cancelRuns,
+    async showRunsOn(at, pr) {
+      const run = state.runs.get(at)?.at(-1);
+      const it = state.items.get(itemId(pr));
+      if (!run || !it) return;
+      runPrs.set(run.id, it);
+      await showRun(run);
+    },
+    jobState,
+    flakyNext(repo) {
+      flaky.add(repo);
+    },
+    pushMain,
     async rerun(k) {
       const it = itemOf(k);
       if (it.state === "open" && it.head) await runCi(it, it.head, repoOf(k.repo).ciMs);
