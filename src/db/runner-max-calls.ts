@@ -18,8 +18,8 @@ const ANY = (p: string) => `SELECT 1 FROM ${p}user_settings WHERE key = 'max_cal
 const MOVE = (p: string): string[] => [
   `INSERT INTO ${p}remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at, max_calls)
     SELECT t.id, t.login, 'paused', 'claude', '{}', '{"fiveHour":20,"weekly":20}', 0, CAST(s.value AS INTEGER)
-    FROM ${p}mcp_tokens t JOIN ${USER_ROW(p)} AND s.login = t.login
-    WHERE t.kind = 'runner' AND NOT EXISTS (SELECT 1 FROM ${p}remote_helpers h WHERE h.token_id = t.id)`,
+    FROM ${p}mcp_tokens t, ${USER_ROW(p)} AND s.login = t.login
+    AND t.kind = 'runner' AND NOT EXISTS (SELECT 1 FROM ${p}remote_helpers h WHERE h.token_id = t.id)`,
   `UPDATE ${p}remote_helpers SET max_calls = (SELECT CAST(s.value AS INTEGER) FROM ${USER_ROW(p)} AND s.login = remote_helpers.login)
     WHERE max_calls IS NULL AND EXISTS (SELECT 1 FROM ${USER_ROW(p)} AND s.login = remote_helpers.login)`,
   `DELETE FROM ${p}user_settings WHERE key = 'max_calls'`,
