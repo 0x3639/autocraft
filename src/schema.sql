@@ -496,6 +496,14 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 CREATE INDEX IF NOT EXISTS audit_target ON audit(target);
 CREATE INDEX IF NOT EXISTS audit_assign ON audit(target) WHERE action IN ('assign', 'unassign');
+-- Paced GitHub writes that leave no audit row (a check run's live output, src/github/write.ts): they count toward the pacing
+-- budget beside the audited writes until the pacing window has passed, when they are dropped.
+CREATE TABLE IF NOT EXISTS write_pace (
+  at TEXT NOT NULL,
+  identity TEXT NOT NULL,
+  owner TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS write_pace_key ON write_pace(identity, owner, at);
 
 -- Dashboard query indexes.
 CREATE INDEX IF NOT EXISTS items_closed ON items(closed_at, state);

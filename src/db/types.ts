@@ -3223,6 +3223,12 @@ export interface Workspaces {
   fail_kind: string | null;
 }
 
+export interface WritePace {
+  at: string;
+  identity: string;
+  owner: string;
+}
+
 export interface DB {
   access: Access;
   account_usage_samples: AccountUsageSamples;
@@ -3473,6 +3479,7 @@ export interface DB {
   workspace_calls: WorkspaceCalls;
   workspace_sessions: WorkspaceSessions;
   workspaces: Workspaces;
+  write_pace: WritePace;
   "main.access": Access;
   "main.account_usage_samples": AccountUsageSamples;
   "main.actions": Actions;
@@ -3722,6 +3729,7 @@ export interface DB {
   "main.workspace_calls": WorkspaceCalls;
   "main.workspace_sessions": WorkspaceSessions;
   "main.workspaces": Workspaces;
+  "main.write_pace": WritePace;
 }
 
 /** Each table's and view's columns in table order (no rowid), for selecting a whole row: `kx.cols`. */
@@ -3975,6 +3983,7 @@ export const COLUMNS = {
   workspace_calls: ["id", "workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id"],
   workspace_sessions: ["id", "kind", "repo", "base_sha", "item", "prompt", "env_id", "keep", "deadline_sec", "state", "outcome", "workspace_id", "remote_call_id", "job_id", "requested_by", "for_login", "created_at", "updated_at", "ended_at"],
   workspaces: ["id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits", "checkpoint", "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id", "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "fail_kind"],
+  write_pace: ["at", "identity", "owner"],
 } as const;
 
 /** The columns that hold bytes: BLOB on SQLite, bytea on Postgres. */

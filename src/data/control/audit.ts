@@ -127,15 +127,24 @@ export function paceRoom(rows: readonly { at: string; state: string | null; erro
 }
 
 /** The rows of the last hour that count against the keys' budgets, oldest first. */
+/** The window's writes of the keys, oldest first: the audited ones and the paced writes without an audit row (`write_pace`). */
 async function paceRows(db: Db, keys: readonly { identity: string; owner: string }[], now: number) {
   const q = queryDb(db);
   const pairs = [...new Map(keys.map((k) => [`${k.identity}\t${k.owner}`, [k.identity, k.owner] as const])).values()];
-  return await q.all(q.k.selectFrom(AUDIT)
-    .select((eb) => ["at", kx.jsonText(db, valid(db, eb), "$.identity").as("identity"), kx.jsonText(db, valid(db, eb), "$.paceOwner").as("owner"),
-      kx.jsonText(db, valid(db, eb), "$.state").as("state"), kx.jsonText(db, valid(db, eb), "$.error").as("error")])
-    .where("at", ">=", new Date(now - PACE_WINDOW_MS).toISOString())
-    .where((eb) => kx.tupleIn(db, [kx.jsonText(db, valid(db, eb), "$.identity"), kx.jsonText(db, valid(db, eb), "$.paceOwner")], pairs, ["text", "text"]))
-    .orderBy("at").orderBy(kx.rowid(AUDIT)));
+  const since = new Date(now - PACE_WINDOW_MS).toISOString();
+  const [audited, unaudited] = await Promise.all([
+    q.all(q.k.selectFrom(AUDIT)
+      .select((eb) => ["at", kx.jsonText(db, valid(db, eb), "$.identity").as("identity"), kx.jsonText(db, valid(db, eb), "$.paceOwner").as("owner"),
+        kx.jsonText(db, valid(db, eb), "$.state").as("state"), kx.jsonText(db, valid(db, eb), "$.error").as("error")])
+      .where("at", ">=", since)
+      .where((eb) => kx.tupleIn(db, [kx.jsonText(db, valid(db, eb), "$.identity"), kx.jsonText(db, valid(db, eb), "$.paceOwner")], pairs, ["text", "text"]))
+      .orderBy("at").orderBy(kx.rowid(AUDIT))),
+    q.all(q.k.selectFrom("write_pace").select(["at", "identity", "owner"]).where("at", ">=", since)
+      .where(kx.tupleIn(db, ["identity", "owner"], pairs, ["text", "text"])).orderBy("at")),
+  ]);
+  if (!unaudited.length) return audited;
+  // A stable sort keeps the audit rows' order at equal times.
+  return [...audited, ...unaudited.map((r) => ({ ...r, state: null, error: null }))].sort((a, b) => a.at.localeCompare(b.at));
 }
 
 /**
@@ -154,6 +163,23 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
     const wait = paceWait(await paceRows(db, [pace], now), pace.bulk, now);
     if (wait > 0) return { wait };
     return { id: await insert({ ...started, paceOwner: pace.owner }), paceOwner: pace.owner };
+  });
+}
+
+/**
+ * Records a paced write that leaves no audit row of its own (a check run's live output): checks the pacing window under the
+ * writer lock, like beginWrite, and records the write in `write_pace`, where it counts toward the budget until the window has
+ * passed; older records are dropped. The caller sleeps for `wait` and retries.
+ */
+export async function beginPacedWrite(db: Db, o: { at: string; pace: WritePace }): Promise<{ ok: true } | { wait: number }> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const now = Date.parse(o.at);
+    const wait = paceWait(await paceRows(db, [o.pace], now), o.pace.bulk, now);
+    if (wait > 0) return { wait };
+    await q.run(q.k.deleteFrom("write_pace").where("at", "<", new Date(now - PACE_WINDOW_MS).toISOString()));
+    await q.run(q.k.insertInto("write_pace").values({ at: o.at, identity: o.pace.identity, owner: o.pace.owner }));
+    return { ok: true as const };
   });
 }
 

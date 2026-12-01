@@ -262,7 +262,7 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
       const res = await ghCheckRun(w, g, exec, update ? "ci-check-update" : "ci-check", {
         repo: r.repo, number: r.number, head: r.head, name: CI_CHECK_NAME, status, ...(conclusion ? { conclusion } : {}),
         title: out.title, summary: out.summary, ...(out.text ? { text: out.text } : {}), ...(out.annotations ? { annotations: out.annotations } : {}),
-        detailsUrl: ciDetailsUrl(r, c.isPublic.has(r.repo)), checkRunId: update,
+        detailsUrl: ciDetailsUrl(r, c.isPublic.has(r.repo)), checkRunId: update, live: status === "in_progress",
       }, { run: `ci:${r.id}` });
       if (res.code !== 0) {
         c.log(`autocraft ci: ${r.repo}#${r.number} at ${short(r.head)}: the check was not written: ${clip(res.stderr || res.stdout || `exit code ${res.code}`)}`);

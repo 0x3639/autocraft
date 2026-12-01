@@ -27,7 +27,7 @@ import { createHash } from "node:crypto";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
+import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
 import { openDb } from "../db/open.ts";
 import { effect } from "../db/effects.ts";
 
@@ -416,6 +416,37 @@ async function recorded<T>(w: Writer, identityOf: string | Promise<string>, acti
   // What is known not to have gone out is recorded as such: a later run makes the write without looking for it.
   if (bad !== null) await finish(w, id, (r as { sent?: false } | undefined)?.sent === false ? { ...details, sent: false } : details, bad);
   else await finish(w, id, { ...details, ...view?.(r) });
+  return r;
+}
+
+/**
+ * A paced write that leaves no audit row of its own: a check run's live output, which one run writes many times. It waits for
+ * the pacing budget like every other write and counts toward it (beginPacedWrite). Only a failure leaves an audit row, so the
+ * write log shows it and a secondary rate limit pauses the key.
+ */
+async function unaudited(w: Writer, identity: string, action: string, target: string, details: Details, f: () => Promise<ExecResult>, failure: (r: ExecResult) => string | null): Promise<ExecResult> {
+  const clock = w.now ?? Date.now;
+  const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const owner = paceOwner(identity, target);
+  const pace = identity.startsWith("user:") ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
+  const t0 = clock();
+  for (;;) {
+    if (stoppedWhy !== null) return await park();
+    if (!pace) break;
+    const now = clock();
+    const r = await beginPacedWrite(w.db, { at: new Date(now).toISOString(), pace });
+    if ("ok" in r) break;
+    if (now - t0 + r.wait > PACE_MAX_WAIT_MS) throw new WritePacedError(`${identity} on ${owner || "all owners"}`, r.wait);
+    await sleep(r.wait);
+  }
+  effect("github-write");
+  const r = await f();
+  const bad = failure(r);
+  if (bad !== null) {
+    const d = { ...details, identity, ...jobOf(), ...(pace ? { paceOwner: owner } : {}) };
+    const row = await beginWrite(w.db, { at: new Date(clock()).toISOString(), login: w.login, action, target, details: d, pace: null });
+    if ("id" in row) await finishWrite(w.db, row.id, { ...d, state: "failed", error: bad });
+  }
   return r;
 }
 
@@ -921,6 +952,8 @@ export type CheckRunWrite = {
   text?: string; annotations?: CheckAnnotation[];
   /** The run to update; absent or null: a new run is created at `head`. */
   checkRunId?: string | null;
+  /** A live update of an in-progress run's output: paced, but audited only when it fails (only the create and the completion are). */
+  live?: boolean;
 };
 
 /** One annotation of a check run's output: a line of a file at the checked commit. */
@@ -947,15 +980,16 @@ export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, e
   // The grant's identity for a write that is not a person's merge or close: the app, also while other writes use the box account,
   // since a ruleset requires the check from the app.
   const identity = identityFor(g);
-  const r = await recorded(w, identity, action, refOf(o.repo, o.number),
-    { ...details, head: o.head, status: o.status, ...(o.conclusion ? { conclusion: o.conclusion } : {}), text: o.summary, ...(update ? { checkRun: o.checkRunId } : {}) },
-    async () => {
-      let env: Record<string, string>;
-      try { env = await appEnv(w, g); } catch (e) { return failedResult(e); }
-      return await exec("gh", ["api", "-X", update ? "PATCH" : "POST", path, "--input", "-"], { input: JSON.stringify(body), env, replaceEnv: true });
-    },
-    (r) => ({ checkRun: checkRunIdOf(r) }),
-    (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`));
+  const auditDetails = { ...details, head: o.head, status: o.status, ...(o.conclusion ? { conclusion: o.conclusion } : {}), text: o.summary, ...(update ? { checkRun: o.checkRunId } : {}) };
+  const send = async (): Promise<ExecResult> => {
+    let env: Record<string, string>;
+    try { env = await appEnv(w, g); } catch (e) { return failedResult(e); }
+    return await exec("gh", ["api", "-X", update ? "PATCH" : "POST", path, "--input", "-"], { input: JSON.stringify(body), env, replaceEnv: true });
+  };
+  const failure = (r: ExecResult): string | null => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`);
+  const r = o.live && update && o.status === "in_progress"
+    ? await unaudited(w, identity, action, refOf(o.repo, o.number), auditDetails, send, failure)
+    : await recorded(w, identity, action, refOf(o.repo, o.number), auditDetails, send, (r) => ({ checkRun: checkRunIdOf(r) }), failure);
   return { ...r, checkRunId: r.code === 0 ? checkRunIdOf(r) ?? (update ? o.checkRunId! : null) : null };
 }
 
