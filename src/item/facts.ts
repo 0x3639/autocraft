@@ -1453,7 +1453,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
       batch: membership ? {
-        id: membership.batchId, ref: membership.branch, ...(Number(batchRow?.ci_reruns ?? 0) > 0 ? { rerun: true } : {}),
+        id: membership.batchId, ref: membership.branch, ...(batchRow?.pr_number != null && batchRow.pr_url ? { pr: { number: Number(batchRow.pr_number), url: batchRow.pr_url } } : {}), ...(Number(batchRow?.ci_reruns ?? 0) > 0 ? { rerun: true } : {}),
         ...batchCi(batchRow?.pr_number != null ? batchChecks.get(keyOf({ repo: batchRow.repo, number: batchRow.pr_number })) : undefined, batchRow?.commit_sha, optionalOf(k.repo)),
       } : null,
       place: placeOf(row, head, membership?.batchId ?? null),

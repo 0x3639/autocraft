@@ -751,7 +751,7 @@ export function mergeHold(facts: PrFacts): Wait {
   // The car did not land for AutoCraft's own check and is tried again at a time: the wait names it.
   const r = f.merge.refused;
   const held = r?.batch === batch.id && r.retryAt && f.now < r.retryAt ? { held: r.reason, until: r.retryAt } : {};
-  const car = place?.in === "car" && place.car === batch.id ? { car: { index: place.index, of: place.of, minutesLeft: place.minutesLeft } } : {};
+  const car = place?.in === "car" && place.car === batch.id ? { car: { index: place.index, of: place.of, minutesLeft: place.minutesLeft, ...(batch.pr ? { pr: batch.pr } : {}) } } : {};
   return {
     kind: "ci", ref, since: since(f, "ci", ref),
     detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch.id, ...held, ...(batch.rerun ? { reruns: 1 } : {}), ...car },

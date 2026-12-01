@@ -1150,9 +1150,9 @@ async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const staff = user.role !== "viewer";
   const prs = page.map((e) => ({
     item: `${e.item.repo}#${e.item.number}`, title: e.title, author: e.author, state: e.label, line: e.line, place: e.place, weight: e.weight,
-    car: e.car ? `${e.car.index} of ${e.car.of}` : null, approvedBy: staff ? e.approver : null, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
+    car: e.car ? e.car.index : null, carPr: e.car?.pr ?? null, approvedBy: staff ? e.approver : null, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
   }));
-  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: `${c.index} of ${c.of}`, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
+  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: c.index, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
     waitsOn: c.waitText, checks: c.checks.map((k) => ({ name: k.name, state: k.state, role: k.role, url: k.url })), openedAt: c.openedAt, ciStartedAt: c.ciStartedAt, ciEndsAt: c.ciEndsAt,
     feed: c.feed.map((f) => ({ at: f.at, event: f.kind, pr: f.number, detail: f.text })) })));
   const header = `${all.length} PR${all.length === 1 ? "" : "s"} in the merge queue; showing ${prs.length}.${next !== null ? ` More: call again with cursor "${next}".` : ""}`;
