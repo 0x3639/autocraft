@@ -301,7 +301,6 @@ function cannotWhy(rule: string | null): string {
   switch (rule) {
     case "human-review": return t("A person must review this on GitHub");
     case "protected-file": return t("The fix needs a protected file only a person can change");
-    case "too-large": return t("Too large to review automatically: a person reviews it");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
     case "cannot-push": case "fork-workflows": return t("AutoCraft cannot push to the PR's branch");

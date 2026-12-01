@@ -32,7 +32,8 @@ import { ITEM_SERVER } from "../itemtools/index.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
+import { gh, type DiffResult } from "./review/diff.ts";
+import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import {
@@ -242,7 +243,7 @@ export const inputDeps: InputDeps = {
   parts: async (db, item) => (await loadItemRow(db, item))?.parts ?? [],
   question: (db, item) => openQuestion(db, item),
   isPr: async (db, item) => (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number))?.kind === "pr",
-  prDiff: async (_db, task) => task.headAtStart ? await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff) : null,
+  prDiff: async (_db, task) => task.headAtStart ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart) : null,
   async ciLogs(db, task) {
     // A repo with no CI: the failure is AutoCraft's build and test, whose log the build task holds.
     if (task.trigger.buildTask !== undefined) {
@@ -292,13 +293,10 @@ async function earlierNote(db: Db, task: Task, session: ItemSession, run: TaskRu
   return lines.length ? lines.join("\n") : null;
 }
 
-/**
- * The PR diff text the session gets. A diff GitHub does not serve is not placed: the session has the tree, and a review of a
- * change too large to review automatically ended before the seed (src/task/review/context.ts reviewBeforeRun).
- */
+/** The PR diff text the session gets, whatever its size (prDiffOrGit reads from git what GitHub does not serve). */
 async function placedDiff(db: Db, task: Task, d: InputDeps): Promise<string | null> {
   const r = await d.prDiff(db, task);
-  if (!r || (!r.ok && r.tooLarge)) return null;
+  if (!r) return null;
   if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
   return r.text;
 }

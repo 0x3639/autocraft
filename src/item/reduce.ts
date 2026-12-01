@@ -140,11 +140,13 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   if (event.kind === "main-ci") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
   if (redMainPr) items.push(redMainPr);
   // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any
-  // layer, so every infra wait is re-checked (queuedHold tries again at once), and a failed-twice question whose tries were
-  // own faults loses its cause, so the step is tried again under the new code.
+  // layer, so every infra wait is re-checked (queuedHold tries again at once), a failed-twice question whose tries were
+  // own faults loses its cause, so the step is tried again under the new code, and a cannot question is read by the new
+  // code's rules (a rule it no longer asks withdraws it).
   if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) {
     items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })))));
     items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
+    items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
   }
   const seen = new Set<string>();
   const out: Reduced[] = [];

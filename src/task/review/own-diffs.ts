@@ -5,7 +5,7 @@ import { BASE_NAME } from "../../core/rules.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { SHARED_NAME } from "../../sandbox/command.ts";
-import { gh, type DiffResult } from "./diff.ts";
+import { cachedDiff, gh, ghDiff, type DiffFetcher, type DiffResult } from "./diff.ts";
 
 /** `before`: the PR's own diff at the earlier head; `after`: at the later one. */
 export type OwnDiffs = { ok: true; before: string; after: string } | { ok: false; error: string };
@@ -64,4 +64,31 @@ export const roundOwnDiffs: OwnDiffReader = async (repo, number, baseRef, from, 
   if (b.ok && a.ok) return { ok: true, before: b.text, after: a.text };
   const failed = !b.ok ? b.error : !a.ok ? a.error : "";
   return { ok: false, error: `git: ${g.error}; GitHub: ${failed}` };
+};
+
+/**
+ * The PR's diff from git when GitHub does not serve it: `head` against its merge base with `base`, as GitHub's compare of the
+ * two would show it, from the shared repository cache the workspace's seed reads too. No size limit: the diff is computed locally.
+ */
+export async function gitPrDiff(repo: string, number: number, at: { head: string; base: string }, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
+  if (!SHARED_NAME.test(repo) || !SHA.test(at.head) || !SHA.test(at.base)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
+  try {
+    const org = ownerOf(repo);
+    await git.fetchPr(org, repo, number).catch(() => null);
+    for (const sha of [at.base, at.head]) if (!(await git.fetchCommit(org, repo, sha))) return { ok: false, tooLarge: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
+    const mergeBase = (await git.must(["merge-base", at.base, at.head])).trim();
+    return { ok: true, text: await git.diffText(mergeBase, at.head) };
+  } catch (e) { return { ok: false, tooLarge: false, error: errorOf(e) }; }
+}
+
+/**
+ * The PR's diff at `head` (the live head when none): GitHub's, cached by head, or git's when GitHub does not serve it. A diff
+ * neither gives is a plain read failure (`tooLarge` false): no size makes a diff unreadable.
+ */
+export const prDiffOrGit: DiffFetcher = async (repo, number, head) => {
+  const r = head ? await cachedDiff(repo, number, head, ghDiff) : await ghDiff(repo, number);
+  if (r.ok || !r.tooLarge) return r;
+  if (!r.at) return { ok: false, tooLarge: false, error: r.error };
+  const g = await gitPrDiff(repo, number, r.at);
+  return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}` };
 };

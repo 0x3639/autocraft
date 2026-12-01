@@ -15,6 +15,7 @@ import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadRun, moveTask, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
+import { ask } from "../src/item/questions.ts";
 import { testDb } from "./test-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -419,6 +420,33 @@ test("new code tries again what failed for AutoCraft's own fault and what waits 
     assert.equal(await releaseFaults(db, "v2", at(6)), false);
     assert.ok(await releaseFaults(db, "v3", at(7)));
     assert.equal(await releaseFaults(db, "v2", at(8)), false);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a review stopped on a question that the change is too large to review runs once new code is deployed", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const runs = new Map<number, TaskRun>();
+    const deps = { ...realDeps({ optedIn: true, runs }), loadRun };
+    const by = { login: "mira", at: T0, via: "github" as const };
+    await reduceItem(db, { item: key(1), at: T0, key: "comment:m1", kind: "command", by, commands: [{ word: "merge", fullReview: true }], text: "review and merge" }, deps);
+    const review = (await tasksOf(db, key(1))).find((t) => t.kind === "review" && t.scope === "full")!;
+    assert.ok(review, "the full review is queued");
+    // What code before every change was reviewed stored for a large diff: the review failed and a cannot question is open.
+    const detail = "org/app#1 is too large to review automatically";
+    await moveTask(db, review.id, ["queued"], { state: "done", at: at(1), outcome: "failed", result: { summary: detail } });
+    const cause = { kind: "cannot", head: "h1", rule: "too-large", detail, taskId: review.id } as unknown as Extract<Question["cause"], { kind: "cannot" }>;
+    await ask(db, key(1), { kind: "cannot", text: detail, recommendation: [], cause }, at(1));
+    const row = (await loadItemRow(db, key(1)))!;
+    await writeItemRow(db, { ...row, state: "asking", wait: null, updatedAt: at(1) }, row.version);
+    assert.equal((await openQuestion(db, key(1)))?.kind, "cannot");
+
+    assert.ok(await releaseFaults(db, "v2", at(2)));
+    await reduce(db, { kind: "health-changed", layer: "harness", healthy: true, at: at(2), keys: [{ kind: "infra", ref: "harness" }] }, { deps });
+    assert.equal(await openQuestion(db, key(1)), null, "the question is withdrawn");
+    assert.ok((await tasksOf(db, key(1))).some((t) => t.id !== review.id && t.kind === "review" && t.scope === "full" && t.state === "queued"), "the review is planned again");
   } finally {
     await db.close();
   }

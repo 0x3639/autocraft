@@ -1,9 +1,11 @@
-// What a review's outcome leads to: finding classes, the post-merge pause, a change too large to review, and the PR only its
-// author can finish.
+// What a review's outcome leads to: finding classes, the post-merge pause, a change of any size, and the PR only its author
+// can finish.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { findingsOf } from "../src/task/kinds/review.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
+import { reviewPrompt } from "../src/task/review/prompts.ts";
+import { PR_DIFF_PATH } from "../src/task/workspace.ts";
 import { liftMergeBreakers, pausingFindings, tripForPostMerge } from "../src/item/merge-breaker.ts";
 import { classifyPostMerge, type BlockingJudge, type Reading } from "../src/task/review/classify.ts";
 import type { BlockingRead } from "../src/task/review/blocking-ask.ts";
@@ -14,9 +16,9 @@ import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { insertEffects, settleEffect } from "../src/data/effects/index.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
-import { causeHolds, next } from "../src/item/next.ts";
-import { AUTO_RULE, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
-import type { FindingClass, RunEnd, Task, TaskResult } from "../src/task/contract.ts";
+import { next } from "../src/item/next.ts";
+import { AUTO_RULE, type ItemRow, type PrFacts } from "../src/item/contract.ts";
+import type { FindingClass, RunEnd, SessionInput, Task, TaskResult } from "../src/task/contract.ts";
 import type { Db } from "../src/db/index.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -63,7 +65,6 @@ const huge = fileDiff("src/lib.rs", "x".repeat(200_000));
 const deps = (o: Partial<ReviewContextDeps>): ReviewContextDeps => ({
   baseRef: async () => "main",
   merged: async () => ({ ok: true, sha: null, text: small }),
-  prDiff: async () => ({ ok: true, text: small }),
   ownDiffs: async () => ({ ok: true, before: small, after: small + fileDiff("src/more.rs", "fn more() {}") }),
   upstreams: async () => [],
   ...o,
@@ -146,34 +147,25 @@ test("a paused repo still merges what ends the pause, and the pause lifts once t
   await t.close();
 });
 
-test("a change too large to review automatically asks a person; commits that cannot be separated are judged in the whole diff", async () => {
+test("a change of any size is reviewed: a diff over one read runs the review and its prompt indexes every changed file", async () => {
   const db = {} as Db;
-  const tooLarge = async (t: Task, d: ReviewContextDeps) => {
-    const r = await reviewBeforeRun(db, t, d);
-    return "end" in r && r.end.end === "outcome" && r.end.outcome === "failed" && r.end.cannot?.rule === "too-large";
-  };
-  // A full review: GitHub does not serve the diff, or its code is over the cap.
-  assert.ok(await tooLarge(task(), deps({ prDiff: async () => ({ ok: false, tooLarge: true, error: "HTTP 406" }) })));
-  assert.ok(await tooLarge(task({ scope: "final" }), deps({ prDiff: async () => ({ ok: true, text: huge }) })));
-  // A read GitHub failed for another reason is not a size question: the session's own read fails on its layer.
-  assert.ok("task" in await reviewBeforeRun(db, task(), deps({ prDiff: async () => ({ ok: false, tooLarge: false, error: "HTTP 502" }) })));
-
+  for (const scope of ["full", "final", "post-merge"] as const) assert.ok("task" in await reviewBeforeRun(db, task({ scope }), deps({})), `the ${scope} review runs`);
   const delta = task({ scope: "delta", trigger: { from: HEAD } });
-  assert.ok("task" in await reviewBeforeRun(db, delta, deps({})), "a separable delta that fits runs");
-  assert.ok(await tooLarge(delta, deps({ ownDiffs: async () => ({ ok: true, before: small, after: small + huge }) })), "a delta over the cap asks");
-  // Own diffs neither git nor GitHub can give: the review runs on the whole diff while it fits, and asks once it does not.
-  const unread: Partial<ReviewContextDeps> = { ownDiffs: async () => ({ ok: false, error: "commit gone" }) };
-  assert.ok("task" in await reviewBeforeRun(db, delta, deps(unread)));
-  assert.ok(await tooLarge(delta, deps({ ...unread, prDiff: async () => ({ ok: true, text: huge }) })));
+  assert.ok("task" in await reviewBeforeRun(db, delta, deps({ ownDiffs: async () => ({ ok: true, before: small, after: small + huge }) })), "a large delta runs");
+  assert.ok("task" in await reviewBeforeRun(db, delta, deps({ ownDiffs: async () => ({ ok: false, error: "commit gone" }) })), "commits that cannot be separated are judged in the whole diff");
 
-  // After the merge there is no one to ask: the review ends, saying it did not review.
-  const pm = await reviewBeforeRun(db, task({ scope: "post-merge" }), deps({ merged: async () => ({ ok: false, tooLarge: true, error: "HTTP 406" }) }));
-  assert.ok("end" in pm && pm.end.end === "outcome" && pm.end.outcome === "replied" && !pm.end.result.findings);
-
-  // The question holds at its head and is gone once someone else pushes.
-  const q: Question = { id: 1, item: { repo: REPO, number: 7 }, kind: "cannot", text: "t", recommendation: [], options: [], cause: { kind: "cannot", head: HEAD, rule: "too-large", taskId: 41 }, state: "open", taskId: 41, askedAt: NOW, inbox: [] } as Question;
-  assert.ok(causeHolds(q, pr()));
-  assert.ok(!causeHolds(q, pr({ github: { ...pr().github, head: LATER }, review: { ...pr().review, headAccepted: false } })));
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => `let value_${i} = compute(${i}); // ${"y".repeat(30)}`).join("\n+");
+  const big = fileDiff("src/small.rs", "fn tiny() {}") + fileDiff("src/engine.rs", lines(3000)) + fileDiff("tests/engine_test.rs", lines(20)) + fileDiff("Cargo.lock", lines(5));
+  const input = (diff: string): SessionInput => ({
+    task: task(), item: { title: "Rewrite the engine", body: "", comments: [] }, diff, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null,
+  });
+  const prompt = reviewPrompt("full", input(big), null);
+  const at = (s: string) => prompt.indexOf(s);
+  assert.ok(at("## A large change") > 0 && at(PR_DIFF_PATH) > 0);
+  assert.ok(at("- src/engine.rs (+3000 -1)") > 0, "each file with its lines added and removed");
+  assert.ok(at("- src/engine.rs") < at("- tests/engine_test.rs (+20 -1; test)") && at("- tests/engine_test.rs") < at("- Cargo.lock (+5 -1; skim)")
+    && at("- Cargo.lock") < at("- src/small.rs (+1 -1)"), "most changed first, tests and files to skim marked");
+  assert.equal(reviewPrompt("full", input(small), null).indexOf("## A large change"), -1, "a diff one read holds gets no index");
 });
 
 test("a review that finds the PR incomplete asks its author at once and waits for their push", () => {

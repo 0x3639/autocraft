@@ -256,9 +256,8 @@ export const QUESTION_KINDS = ["recommendation", "decision", "author-work", "fai
 export type QuestionKind = (typeof QUESTION_KINDS)[number];
 
 /**
- * What a `cannot` question says only a person can do (design 5.2). `protected-file` and `too-large` (a diff too large to
- * review automatically, so a person reviews it) come from a task's end (`FailedEnd.cannot`, src/task/contract.ts); the other
- * three from the merge facts.
+ * What a `cannot` question says only a person can do (design 5.2). `protected-file` comes from a task's end
+ * (`FailedEnd.cannot`, src/task/contract.ts); the others from the merge facts.
  */
 /**
  * `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a protected
@@ -266,7 +265,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * GitHub lets no app push, whatever its permissions.
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
-export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent";
+export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent";
 
 /**
  * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
@@ -876,7 +875,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `switch-changed`, `breaker-changed`, `limit-changed`: `{ kind: "paused", ref }` as in the wait ref table; a
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`; new code's release of AutoCraft's own faults (layer `harness`, healthy)
- *   also re-checks every infra wait and the open failed-twice questions.
+ *   also re-checks every infra wait and the open failed-twice and cannot questions.
  * - `permissions-changed`: `{ kind: "github", ref: "item:<repo>#<n>" }` of the owner's items that wait on GitHub.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.

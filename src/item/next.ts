@@ -585,8 +585,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
         case "human-review": return f.merge.humanRule === "human-review";
-        // A new head withdraws it (the check above), and the review of that head reads its size again.
-        case "protected-file": case "too-large": return true;
+        // A new head withdraws it (the check above).
+        case "protected-file": return true;
         // Until the head moves, the author's fork now allows the edits the refusal named, or the tries were reset after it
         // was asked (permissions-granted: the app's permissions changed, so the push is tried again).
         case "cannot-push": return f.github.head === c.head && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""))
@@ -595,6 +595,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
+        // A stored question of a rule no longer asked (a change too large to review, before every change was reviewed).
+        default: return false;
       }
   }
 }
