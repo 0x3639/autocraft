@@ -124,10 +124,16 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
     return slots - used > 0 ? { ok: true, room: slots - used, idle: slots - used } : { ok: false, why: "busy" };
   }
   const left = callsLeftOf(s, login), pending = v.pending.get(key) ?? 0;
-  const roomOf = (past: boolean) => Math.min(takers.reduce((n, r) => n + freeSlotsOf(r, { past }), 0), left) - pending;
+  const slotsFree = (past: boolean) => takers.reduce((n, r) => n + freeSlotsOf(r, { past }), 0);
+  const roomOf = (past: boolean) => Math.min(slotsFree(past), left) - pending;
   const room = roomOf(person);
-  return room > 0 ? { ok: true, room, idle: roomOf(false) } : { ok: false, why: "busy" };
+  if (room > 0) return { ok: true, room, idle: roomOf(false) };
+  // The runners have free slots, but the user's Max calls at once is used up by calls and runs that will make one.
+  return { ok: false, why: slotsFree(person) - pending > 0 ? "at-limit" : "busy" };
 }
+
+/** Every slot the task could take is in use, or its user's Max calls at once is: a slot frees in time. */
+const full = (why: RunnerWhy | undefined): boolean => why === "busy" || why === "at-limit";
 
 /**
  * Whether a user's Task Runner settings let their runners take the repo's task of `kind` and `scope` on the row that nobody
@@ -165,7 +171,7 @@ function interactiveRoute(v: RouteView, asker: string, repo: string, tiers: read
     if (lower(login) === lower(asker) || !takesDo(v, login, { repo, pushes: false, row, asker })) continue;
     const st = loginState(v, login, repo, tiers, "interactive");
     if (st.ok) { if (!best || st.room > best.room) best = { login, room: st.room }; }
-    else if (st.why === "busy") busy = true;
+    else if (full(st.why)) busy = true;
   }
   return best ? { login: best.login } : busy ? "busy" : null;
 }
@@ -207,13 +213,13 @@ export function ownRunner(v: RouteView, login: string, repo: string, kind: TaskK
   if (pushesOf(kind, scope)) {
     const pool = doPool(v, login, repo, o.row ?? null);
     if (mostRoom(v, pool, repo, tiers, true)) return { first: login, ready: true };
-    busy = pool.some((l) => { const x = loginState(v, l, repo, tiers, "slots", true); return !x.ok && x.why === "busy"; });
+    busy = pool.some((l) => { const x = loginState(v, l, repo, tiers, "slots", true); return !x.ok && full(x.why); });
   } else if (asksElsewhere(kind, scope, o.quiet ?? false)) {
     const other = interactiveRoute(v, login, repo, tiers, o.row ?? null);
     if (other && other !== "busy") return { first: login, ready: true };
     busy = other === "busy";
   }
-  if (st.ok || st.why === "busy") return { first: login, ready: true };
+  if (st.ok || full(st.why)) return { first: login, ready: true };
   return { first: login, ready: false, why: busy ? "busy" : st.why, ...(busy && { shared: true as const }), ...(!busy && st.offlineSince && { offlineSince: st.offlineSince }) };
 }
 
@@ -230,7 +236,7 @@ export function talkOf(v: RouteView, login: string, repo: string, o: { quiet: bo
   const other = o.quiet ? null : interactiveRoute(v, login, repo, tiers, row);
   if (other && other !== "busy") return { state: "opted-in", changes };
   const st = loginState(v, login, repo, tiers, "slots", true);
-  if (st.ok || st.why === "busy") return { state: "own", changes };
+  if (st.ok || full(st.why)) return { state: "own", changes };
   if (other === "busy") return { state: "busy", ahead: o.ahead, changes };
   return { state: "none", changes };
 }
@@ -268,14 +274,15 @@ export function talkFor(db: Db, login: string, items: ItemKey | readonly ItemKey
  * the PR stays idle. The reducer's `auto-eligible` and the cut-over's rule check both go by it.
  */
 export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
-  return r?.ready === true || (r?.first === null && r.why === "busy");
+  return r?.ready === true || (r?.first === null && full(r.why));
 }
 
 /**
  * The route of one model kind of an item: the shared runners first (those whose users opted in for the repo, the task kind and the
  * item), then the approver's or starter's runner when none of them has room. Ready while one of them can take the task now. When
- * none can, the person's runner's facts with `shared` when some shared runner has all its slots taken (the task goes to whichever
- * frees first); without a person, opted-in runners whose slots are all taken read `busy`. `redMain`: the item is a red-main PR (the
+ * no shared runner can, the person's runner's facts, with `shared` when some shared runner is full (the task goes to whichever
+ * frees first) and `sharedAtLimit` when each such runner is held by its user's Max calls at once rather than by its slots; without
+ * a person, full opted-in runners read `busy`, or `at-limit` when only Max calls at once holds them. `redMain`: the item is a red-main PR (the
  * row's mark when absent). `routeAs`: the kind whose opt-in routes a task next() starts of this kind (TaskTrigger.routeAs).
  * A null row is automatic work not yet taken up.
  */
@@ -287,11 +294,11 @@ export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string
   // A person's item goes past background calls (loginState `person`), as routeTasks binds its tasks.
   const states = takers.map((l) => loginState(v, l, o.repo, tiers, "slots", first !== null));
   if (states.some((x) => x.ok)) return { first: null, ready: true };
-  const busy = states.some((x) => !x.ok && x.why === "busy");
+  const fulls = states.flatMap((x) => (!x.ok && full(x.why) ? [x.why] : []));
+  const atLimit = fulls.length > 0 && fulls.every((w) => w === "at-limit");
   const own = first ? slotsOf(v, first, o.repo, tiers, true) : null;
-  if (own?.ready) return own;
-  if (own) return busy ? { ...own, shared: true } : own;
-  if (busy) return { first: null, ready: false, why: "busy" };
+  if (own) return fulls.length ? { ...own, shared: true, ...(atLimit && { sharedAtLimit: true as const }) } : own;
+  if (fulls.length) return { first: null, ready: false, why: atLimit ? "at-limit" : "busy" };
   const manual = loginsOf(v.snapshot).some((l) => settingsOf(v.snapshot, l).manualOnly && loginState(v, l, o.repo, tiers).ok);
   return { first: null, ready: false, why: manual ? "manual-only" : "not-opted-in" };
 }
@@ -346,7 +353,7 @@ function doRoute(v: RouteView, task: Task, row: ItemRow, quiet: boolean): Route 
     if (other && other !== "busy") return takeInteractive(v, other.login);
   }
   const st = loginState(v, asked, repo, tiers, "slots", true);
-  return st.ok || st.why === "busy" ? take(v, asked, true) : "none";
+  return st.ok || full(st.why) ? take(v, asked, true) : "none";
 }
 
 /**
@@ -383,7 +390,8 @@ function optedInRoute(v: RouteView, task: Task, row: ItemRow, tiers: readonly Ti
   if (task.kind === "do" && !routeAs) return null;
   const repo = task.item.repo;
   const as = routeAs ? { kind: routeAs, scope: null } : { kind: task.kind, scope: task.scope };
-  const best = mostRoom(v, loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo, ...as, row })), repo, tiers, personsTask(task, row));
+  const asker = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
+  const best = mostRoom(v, loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo, ...as, row, asker })), repo, tiers, personsTask(task, row));
   return best ? take(v, best, false) : null;
 }
 
@@ -394,7 +402,7 @@ function optedInRoute(v: RouteView, task: Task, row: ItemRow, tiers: readonly Ti
  * work first, and a busy pool never delays it). These bind before automatic work takes the shared runners' room. A task left out keeps its runner wait and is bound to whichever frees first. Pure; counts the
  * claims in `v`.
  */
-export function routeTasks(v: RouteView, tasks: readonly { task: Task; row: ItemRow; /** A quiet pull request's. */ quiet?: boolean }[]): Map<number, Route> {
+export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<number, Route> {
   const out = new Map<number, Route>();
   for (const { task, row, quiet } of tasks) {
     const own = doRoute(v, task, row, quiet ?? false);
@@ -408,6 +416,42 @@ export function routeTasks(v: RouteView, tasks: readonly { task: Task; row: Item
     if (r) out.set(task.id, r);
   }
   return out;
+}
+
+/** A queued task with its item's row, as routeTasks reads it. */
+export type RouteCand = { task: Task; row: ItemRow; /** A quiet pull request's. */ quiet?: boolean };
+
+/** How many tasks' holds a routing pass asks about at once. */
+const HOLD_BATCH = 64;
+
+/**
+ * One routing pass that binds only tasks a runner can claim now: routeTasks over the queued tasks in the order given, where a task
+ * whose hold is not the runner wait (a pause, an infra wait, a pod or an upstream: src/item/next.ts queuedHold) takes no room, so
+ * the tasks behind it get the room it would have held (the claim would refuse it). `runnable` answers for a batch of tasks which of
+ * them wait for a runner; it is asked in claim order (people's work first, then automatic work), about the tasks the pass would bind
+ * and those next in line, until every bound task is known to wait for a runner. Counts the claims in `v`.
+ */
+export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: readonly C[], runnable: (batch: readonly C[]) => Promise<ReadonlySet<number>>): Promise<Map<number, Route>> {
+  const order = [...tasks.filter(({ task, row }) => personsTask(task, row)), ...tasks.filter(({ task, row }) => !personsTask(task, row))];
+  const known = new Map<number, boolean>();
+  for (;;) {
+    const pass: RouteView = { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) };
+    const routes = routeTasks(pass, order.filter(({ task }) => known.get(task.id) !== false));
+    const unknown = order.filter(({ task }) => routes.has(task.id) && !known.has(task.id));
+    if (!unknown.length) {
+      for (const [k, n] of pass.pending) v.pending.set(k, n);
+      for (const [k, n] of pass.interactivePending) v.interactivePending.set(k, n);
+      return routes;
+    }
+    const ask = new Set(unknown);
+    for (const c of order) {
+      if (ask.size >= Math.max(HOLD_BATCH, unknown.length)) break;
+      if (!known.has(c.task.id)) ask.add(c);
+    }
+    const batch = [...ask];
+    const yes = await runnable(batch);
+    for (const { task } of batch) known.set(task.id, yes.has(task.id));
+  }
 }
 
 // ---- a review's specialist passes -------------------------------------------------------------------------------------------
@@ -471,7 +515,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
       checked = nowMs;
       const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db)]));
       const st = loginState({ snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs }, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
-      why = st.ok || st.why === "busy" ? null : st.why;
+      why = st.ok || full(st.why) ? null : st.why;
       if (why === null) since = null;
       else since ??= nowMs;
     }

@@ -198,11 +198,17 @@ export type CiWait = WaitBase<"ci", {
   head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; restart?: true; build?: true;
   main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null };
 }>;
-/** Why a runner wait waits: busy means every slot of a ready runner is in use. */
-/** `no-model`: the runner offers no accepted model of a tier the task needs. */
-export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
-/** `shared`: shared runners are tried first and all their slots are taken; `login`'s runner is the fallback. */
-export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true }>;
+/**
+ * Why a runner wait waits: `busy` means every slot of a ready runner is in use; `at-limit` that its runners have free slots but its
+ * user's Max calls at once is used up (by calls, and by claimed runs that will make one); `no-model` that the runner offers no
+ * accepted model of a tier the task needs. No `why`: a runner that may take the task has room, and the task waits for its claim.
+ */
+export type RunnerWhy = "offline" | "busy" | "at-limit" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
+/**
+ * `shared`: shared runners are tried first and are full; `login`'s runner is the fallback. `sharedAtLimit`: each of them is held by
+ * its user's Max calls at once, not by its slots.
+ */
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; sharedAtLimit?: true }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
@@ -579,8 +585,10 @@ export type Talk = { state: "own" | "opted-in" | "busy" | "none"; ahead?: number
 export type RunnerFacts = {
   /** The person whose runner takes it when no shared (opted-in) runner has room (approver or starter), or null when only opted-in runners may. */
   first: string | null;
-  /** Not ready, and some shared runner would take it but has all its slots taken: it goes to whichever runner frees first. */
+  /** Some shared runner would take it but is full (its slots or its user's Max calls at once): it goes to whichever runner frees first. */
   shared?: true;
+  /** With `shared`: every such runner is held by its user's Max calls at once, not by its slots. */
+  sharedAtLimit?: true;
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
   offlineSince?: string;
