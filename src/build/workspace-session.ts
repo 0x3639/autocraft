@@ -20,6 +20,7 @@ import { queueWorkspaceCall } from "./workspace-call.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS } from "./workspace-launch.ts";
 import { fetchDependencies } from "./workspace-fetch.ts";
 import { isNodeToolchain } from "../worker/node.ts";
+import { availableToolchains, repoToolchain } from "./toolchain-choice.ts";
 import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
 import { cleanOutput, createWorkspace, endWorkspace, execWs, getWorkspace, LIVE_STATES, refuseWarmWriter, resumeWorkspace, type WorkspaceStateName } from "./workspaces.ts";
 
@@ -91,6 +92,9 @@ export async function requestTrySession(db: Db, r: TryRequest): Promise<number> 
     if (!w) throw new BuildError(404, `no workspace ${r.workspaceId}`);
     if (!TAKEN_STATES.includes(w.state)) throw new BuildError(409, `workspace ${w.id} is ${w.state}`);
     if (w.repo !== r.repo || w.base_sha !== r.baseSha) throw new BuildError(409, `workspace ${w.id} holds ${w.repo} at ${w.base_sha.slice(0, 8)}, not ${r.repo} at ${r.baseSha.slice(0, 8)}`);
+    // The session's rules, checks and dependencies follow the repo's toolchain; a workspace made in another one has the wrong image and packages.
+    const { toolchain } = await repoToolchain(db, r.repo, await availableToolchains(db, w.env_id));
+    if (w.toolchain !== toolchain) throw new BuildError(409, `workspace ${w.id} was made in ${w.toolchain}, but ${r.repo} builds in ${toolchain}; leave out --workspace for a new one`);
     envId = w.env_id;
   }
   if (envId) await refuseWarmWriter(db, envId);

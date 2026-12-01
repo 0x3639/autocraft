@@ -298,3 +298,61 @@ export function rustAttrChange(patch: string, o: { testFile?: boolean } = {}): R
   }
   return out;
 }
+
+/** JavaScript and TypeScript sources, whose added lines the gate reads for silenced type checks and lints (nodeSilencing). */
+export const NODE_SOURCE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
+/** A comment's start, then a TypeScript directive that switches type checking off for a line or the file. */
+const TS_DIRECTIVE = /\/[/*][/*!\s]*@ts-(ignore|expect-error|nocheck)(?![\w-])/g;
+/** A comment's start, then an ESLint directive that switches rules off; group 1 the rest of the line (its rule list). */
+const ESLINT_DISABLE = /\/[/*][*\s]*(eslint-disable(?:-next-line|-line)?)(?![\w-])([^\n]*)/g;
+/** An inline ESLint configuration comment (`/* eslint rule: "off" *\/`); group 1 its body. */
+const ESLINT_INLINE = /\/\*\s*eslint\s+([^*]*?)\*\//g;
+/** A rule an inline configuration sets to off or to a warning, which no longer fails the lint. */
+const RULE_WEAKENED = /([@\w/-]+)\s*:\s*\[?\s*["']?(?:off|warn|0|1)\b/g;
+/** String literals and comments, removed before looking for an `as any` cast. */
+const STRINGS = /(["'`])(?:\\.|(?!\1)[^\\])*\1/g;
+const COMMENTS = /\/\*.*?\*\/|\/\/.*$/g;
+const AS_ANY = /\bas\s+any(?![\w$])/g;
+
+/** What one line silences: `text` as it reads, `lints` the names an instruction uses to ask for it, `what` it switches off. */
+type Silence = { text: string; lints: string[]; what: "a lint" | "type checking" };
+
+function lineSilences(line: string): Silence[] {
+  const out: Silence[] = [];
+  for (const m of line.matchAll(TS_DIRECTIVE)) out.push({ text: `@ts-${m[1]}`, lints: [`ts-${m[1]}`], what: "type checking" });
+  for (const m of line.matchAll(ESLINT_DISABLE)) {
+    const rules = m[2]!.split("*/")[0]!.split(/\s--\s/)[0]!.split(",").map((r) => r.trim()).filter(Boolean);
+    out.push({ text: `${m[1]}${rules.length ? ` ${rules.join(", ")}` : ""}`, lints: rules.length ? rules : ["eslint-disable"], what: "a lint" });
+  }
+  for (const m of line.matchAll(ESLINT_INLINE)) {
+    const rules = [...m[1]!.matchAll(RULE_WEAKENED)].map((r) => r[1]!);
+    if (rules.length) out.push({ text: `eslint ${rules.join(", ")} off`, lints: rules, what: "a lint" });
+  }
+  const code = line.replace(STRINGS, '""').replace(COMMENTS, "");
+  const casts = code.match(AS_ANY)?.length ?? 0;
+  for (let i = 0; i < casts; i++) out.push({ text: "as any", lints: ["as any"], what: "type checking" });
+  return out;
+}
+
+/**
+ * The type-check and lint silencing a change to a JavaScript or TypeScript file adds: `@ts-ignore`, `@ts-expect-error` and
+ * `@ts-nocheck` comments, `eslint-disable` comments in every form, inline ESLint configuration that turns a rule off, and
+ * `as any` casts. Only silencing the patch's removed lines do not already have counts: a moved or reindented line is not new.
+ */
+export function nodeSilencing(patch: string): { line: number; text: string; lints: string[]; what: string }[] {
+  const out: { line: number; text: string; lints: string[]; what: string }[] = [];
+  const removed = new Map<string, number>();
+  const key = (s: Silence) => `${s.text}\0${s.lints.join(",")}`;
+  const sides = hunkSides(patch);
+  for (const h of sides) for (const l of h.old) if (l.changed) for (const s of lineSilences(l.text)) removed.set(key(s), (removed.get(key(s)) ?? 0) + 1);
+  for (const h of sides)
+    for (const l of h.now) {
+      if (!l.changed) continue;
+      for (const s of lineSilences(l.text)) {
+        const n = removed.get(key(s)) ?? 0;
+        if (n > 0) { removed.set(key(s), n - 1); continue; }
+        out.push({ line: l.line, text: s.text, lints: s.lints, what: s.what });
+      }
+    }
+  return out;
+}

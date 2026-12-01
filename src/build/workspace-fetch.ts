@@ -8,7 +8,8 @@
 // A Node workspace (workspaces.toolchain node-<major>) fetches as a Node build task does (src/worker/node.ts): a pod with
 // network `fetch` runs `pnpm fetch --frozen-lockfile` on a copy of the tree, scripts off and the pnpmfile removed, into the
 // pnpm store on the volume; then `pnpm install --offline --frozen-lockfile` runs in the workspace pod, which has no network.
-// The harness runs the same at seed (src/task/workspace.ts fetchIfNeeded).
+// When the session changed a package.json, the pod first runs `pnpm install --lockfile-only` (same hardening) and writes the
+// resolved pnpm-lock.yaml back to the tree. The harness runs the same at seed (src/task/workspace.ts fetchIfNeeded).
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import type { ExecResult, KPod, KubeApi } from "./kube-api.ts";
@@ -55,7 +56,7 @@ const terminated = (p: KPod, name: string) =>
  */
 export async function fetchDependencies(db: Db, api: KubeApi, workspaceId: number, row: number, dir: string, o: FetchOptions = {}): Promise<FetchResult> {
   const w = await getWorkspace(db, workspaceId);
-  if (w && isNodeToolchain(w.toolchain)) return await nodeDependencies(db, api, workspaceId, row, dir, o);
+  if (w && isNodeToolchain(w.toolchain)) return await nodeDependencies(db, api, w, row, dir, o);
   const r = await runMirrorPod(db, api, workspaceId, row, fetchCommand(dir), o);
   if ("text" in r) return r;
   if (r.pod.status?.phase !== "Succeeded") return failed(failure(r.pod, r.log, r.ms));
@@ -64,14 +65,19 @@ export async function fetchDependencies(db: Db, api: KubeApi, workspaceId: numbe
 
 /**
  * A Node workspace's packages: `pnpm fetch` of pnpm-lock.yaml in a pod with network `fetch` (nodeFetchCommand), then the offline
- * install in the workspace pod, so node_modules matches the lockfile. The lockfile is never resolved again: one that does not
- * match package.json fails here as it does in CI.
+ * install in the workspace pod, so node_modules matches the lockfile. When a package.json differs from the base commit (or
+ * is new), the pod resolves pnpm-lock.yaml again first and writes it back to the tree, so a package the change adds is
+ * fetched; otherwise a lockfile that does not match package.json fails here as it does in CI.
  */
-async function nodeDependencies(db: Db, api: KubeApi, workspaceId: number, row: number, dir: string, o: FetchOptions): Promise<FetchResult> {
-  const r = await runMirrorPod(db, api, workspaceId, row, nodeFetchCommand(dir), { ...o, network: "fetch" });
+async function nodeDependencies(db: Db, api: KubeApi, w: WorkspaceRow, row: number, dir: string, o: FetchOptions): Promise<FetchResult> {
+  const resolve = await packageJsonChanged(db, api, w, dir);
+  if (typeof resolve === "string") return failed(`whether package.json changed could not be read: ${resolve}`);
+  const r = await runMirrorPod(db, api, w.id, row, nodeFetchCommand(dir, resolve), { ...o, network: "fetch" });
   if ("text" in r) return r;
-  if (r.pod.status?.phase !== "Succeeded") return failed(nodeFetchFailure(r.pod, r.log, r.ms));
-  const head = `pnpm fetch finished in ${seconds(r.ms)}.`;
+  if (r.pod.status?.phase !== "Succeeded") return failed(nodeFetchFailure(r.pod, r.log, r.ms, resolve));
+  const head = resolve
+    ? `package.json differs from the base commit: pnpm install --lockfile-only resolved pnpm-lock.yaml again (written to the tree), then pnpm fetch finished, in ${seconds(r.ms)}.`
+    : `pnpm fetch finished in ${seconds(r.ms)}.`;
   // node_modules goes in the repository's exclude file too, so the tree's diff never takes it for the session's change.
   const install = ["sh", "-c", `cd "$1" || exit 2; ${EXCLUDE_NODE_MODULES}; ${NODE_OFFLINE_EXPORTS}; exec timeout -k 10 ${NODE_INSTALL_LIMIT_SEC} ${nodeInstall(WORKSPACE_PNPM_DIRS)}`, "install", dir];
   let x: ExecResult;
@@ -86,19 +92,43 @@ async function nodeDependencies(db: Db, api: KubeApi, workspaceId: number, row: 
   return { text: `${head} pnpm install --offline installed node_modules from pnpm-lock.yaml.${out ? `\n${out}` : ""}` };
 }
 
+const PACKAGE_JSON = ":(glob)**/package.json";
+
+/**
+ * Whether a tracked package.json in the tree at `dir` differs from the workspace's base commit, or a package.json is new
+ * (untracked, not ignored, outside node_modules); read with git in the workspace pod. A string: why git could not tell.
+ */
+async function packageJsonChanged(db: Db, api: KubeApi, w: WorkspaceRow, dir: string): Promise<boolean | string> {
+  const git = async (args: string[]): Promise<ExecResult | string> =>
+    await execInWorkspace(db, api, w.id, ["git", "-C", dir, ...args], { maxOut: 64 * 1024, timeoutMs: 60_000 })
+      .catch((e: unknown) => cleanOutput(Buffer.from((e as Error).message)).slice(0, 300));
+  const d = await git(["diff", "--quiet", "--no-ext-diff", "--no-textconv", w.base_commit ?? "HEAD", "--", PACKAGE_JSON]);
+  if (typeof d === "string") return d;
+  if (d.exitCode === 1) return true;
+  if (d.exitCode !== 0) return `git exited ${d.exitCode}\n${cleanOutput(d.stderr).slice(0, 2000)}`;
+  const n = await git(["ls-files", "--others", "--exclude-standard", "--exclude=node_modules", "--", PACKAGE_JSON]);
+  if (typeof n === "string") return n;
+  if (n.exitCode !== 0) return `git exited ${n.exitCode}\n${cleanOutput(n.stderr).slice(0, 2000)}`;
+  return n.stdout.toString().trim() !== "";
+}
+
 const EXCLUDE_NODE_MODULES = 'f=$(git rev-parse --git-path info/exclude 2>/dev/null) && mkdir -p "$(dirname "$f")" && { grep -qxF node_modules "$f" 2>/dev/null || echo node_modules >> "$f"; }';
 
 /** pnpm's refusal under `--frozen-lockfile` of a lockfile that does not match package.json, or of none. */
 const LOCKFILE_REFUSAL = /ERR_PNPM_(OUTDATED_LOCKFILE|NO_LOCKFILE|LOCKFILE_MISSING|LOCKFILE_CONFIG_MISMATCH)/;
-const LOCKFILE_HINT = "pnpm-lock.yaml does not match package.json or is missing; the workspace cannot resolve packages again, so if the change needs a package the lockfile does not list, report blocked with \"needs dependencies\"";
+const LOCKFILE_HINT = "pnpm-lock.yaml does not match package.json or is missing";
+/** Why the lockfile still does not match when package.json is unchanged: the base commit's own lockfile is out of date. */
+const BASE_LOCKFILE = "package.json is unchanged since the base commit, so the base's pnpm-lock.yaml is out of date and CI fails the same way";
 
 /** What a failed Node fetch pod says: the time limit, or pnpm's error. */
-function nodeFetchFailure(p: KPod, log: string, ms: number): string {
+function nodeFetchFailure(p: KPod, log: string, ms: number, resolved: boolean): string {
   const t = terminated(p, FETCH_CONTAINER);
   if (t?.exitCode === 124) return `pnpm fetch did not finish within ${FETCH_LIMIT_SEC / 60} min\n${log}`;
   if (p.status?.reason === "DeadlineExceeded") return `the fetch pod passed its ${FETCH_DEADLINE_SEC / 60} min deadline\n${log}`;
   if (!t) return `the fetch pod failed before pnpm ran${p.status?.message ? `: ${cleanOutput(Buffer.from(p.status.message)).slice(0, 300)}` : ""}`;
-  return `pnpm fetch exited ${t.exitCode} after ${seconds(ms)}${LOCKFILE_REFUSAL.test(log) ? ` (${LOCKFILE_HINT})` : ""}\n${log || "(no output)"}`;
+  if (t.exitCode === 3 && resolved) return `pnpm-lock.yaml was resolved but could not be written back to the tree\n${log}`;
+  const hint = LOCKFILE_REFUSAL.test(log) ? ` (${LOCKFILE_HINT}${resolved ? "" : `; ${BASE_LOCKFILE}`})` : "";
+  return `${resolved ? "pnpm install --lockfile-only or pnpm fetch" : "pnpm fetch"} exited ${t.exitCode} after ${seconds(ms)}${hint}\n${log || "(no output)"}`;
 }
 
 /** An ended mirror pod: the pod, the end of its main container's output, how long it took, and the workspace it ran on. */

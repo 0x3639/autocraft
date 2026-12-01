@@ -201,14 +201,16 @@ export const FETCH_LABEL = "craft.build/workspace-fetch";
 /**
  * A Node workspace's fetch (nodeFetchScript), `$1` the directory, `$2` the script and `$3` its virtual store: the tree without node_modules and .git
  * is copied to the pod's own /tmp and fetched there, so the pnpmfile's removal never touches the session's tree, and the
- * store and cache on the volume (WORKSPACE_PNPM_DIRS) get the packages. Prints the end of pnpm's output and exits with its
- * code (124: the time limit).
+ * store and cache on the volume (WORKSPACE_PNPM_DIRS) get the packages. With `$4` = resolve the script first resolves
+ * pnpm-lock.yaml, and on success that file replaces the tree's (removed first, so a symbolic link there is not followed).
+ * Prints the end of pnpm's output and exits with its code (124: the time limit).
  */
 export const NODE_FETCH_SH = `rm -rf /tmp/src "$3" && mkdir /tmp/src || exit 2
 tar -C "$1" -c --exclude=node_modules --exclude=.git . | tar -C /tmp/src -x || exit 2
 timeout -k 10 ${FETCH_LIMIT_SEC} sh -c "$2" >/tmp/fetch.log 2>&1
 rc=$?
 rm -rf "$3"
+if [ $rc -eq 0 ] && [ "$4" = resolve ]; then rm -f "$1/pnpm-lock.yaml" && cp /tmp/src/pnpm-lock.yaml "$1/pnpm-lock.yaml" || rc=3; fi
 tail -c ${FETCH_LOG_TAIL} /tmp/fetch.log
 exit $rc`;
 /** Where a Node workspace's fetch links its packages: on the volume beside the store, so they are hard links, not copies in /tmp; removed after the fetch. */
@@ -249,8 +251,12 @@ export type FetchPodCtx = { s: KubeSettings; envId: string; id: number; appImage
 /** The fetch pod's command that runs `cargo fetch` in `dir`, a path in the workspace. */
 export const fetchCommand = (dir: string): string[] => ["/bin/sh", "-c", FETCH_SH, "fetch", dir];
 
-/** The fetch pod's command that fetches the packages of the Node tree at `dir`, a path in the workspace (NODE_FETCH_SH). */
-export const nodeFetchCommand = (dir: string): string[] => ["/bin/sh", "-c", NODE_FETCH_SH, "fetch", dir, nodeFetchScript("/tmp/src", WORKSPACE_PNPM_DIRS, NODE_FETCH_VIRTUAL_STORE), NODE_FETCH_VIRTUAL_STORE];
+/**
+ * The fetch pod's command that fetches the packages of the Node tree at `dir`, a path in the workspace (NODE_FETCH_SH);
+ * `resolve`: pnpm-lock.yaml is resolved again first and written back to the tree.
+ */
+export const nodeFetchCommand = (dir: string, resolve = false): string[] =>
+  ["/bin/sh", "-c", NODE_FETCH_SH, "fetch", dir, nodeFetchScript("/tmp/src", WORKSPACE_PNPM_DIRS, { virtualStore: NODE_FETCH_VIRTUAL_STORE, resolve }), NODE_FETCH_VIRTUAL_STORE, resolve ? "resolve" : ""];
 
 /**
  * A short-lived pod with network `mirror` (or `fetch`, FetchPodCtx) on the workspace's volume, at the workspace's paths and env (without

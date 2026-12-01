@@ -12,8 +12,9 @@ import { exec, fixupDir, Git, type Exec } from "../github/git.ts";
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
-import { rustAttrChange, TEST_PATH } from "./test-guard.ts";
-import { buildTestOnPod, licencesOnPod, lintOnPod } from "./build-check.ts";
+import { NODE_SOURCE, nodeSilencing, rustAttrChange, TEST_PATH } from "./test-guard.ts";
+import { buildTestOnPod, licencesOnPod, lintOnPod, npmLicencesOnPod, type NpmPackage } from "./build-check.ts";
+import { npmDependencyChanges } from "./pnpm-lock.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
@@ -51,6 +52,12 @@ export type GateDeps = {
    * `failed`: Cargo could not resolve the change's dependencies.
    */
   licences(input: GateInput, crates: string[], db: Db): Promise<Map<string, string | null> | { failed: string }>;
+  /**
+   * The licence (an SPDX expression, from its package.json) of each named npm package, a direct dependency of its importer, as
+   * the change's pnpm-lock.yaml installs it on a fresh build pod, by name; null when it has none. `failed`: the packages could
+   * not be fetched or installed.
+   */
+  npmLicences(input: GateInput, packages: NpmPackage[], db: Db): Promise<Map<string, string | null> | { failed: string }>;
 };
 
 const cloneOf = async (input: GateInput): Promise<Git> => {
@@ -77,6 +84,7 @@ export const gateDeps: GateDeps = {
   pushCheck: async (input, db) => await pushCheck(input, db),
   push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
   licences: async (input, crates, db) => await licencesOnPod(db, input, crates, await cloneOf(input), licenceAllowed),
+  npmLicences: async (input, packages, db) => await npmLicencesOnPod(db, input, packages, await cloneOf(input), licenceAllowed),
 };
 
 /** `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. */
@@ -296,6 +304,8 @@ export type ChangeContext = {
    * `parents`: the file at each of the input's other parents, null when that parent has none, "unreadable" when the clone could not give it.
    */
   manifests: Map<string, Manifest | "unreadable">;
+  /** Each changed pnpm-lock.yaml, read as `manifests` are. */
+  lockfiles: Map<string, Manifest | "unreadable">;
 };
 
 type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
@@ -313,6 +323,7 @@ function onEverySide<T>(m: Manifest, find: (before: string | null) => T[] | null
 }
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
+const PNPM_LOCK = /(^|\/)pnpm-lock\.yaml$/;
 
 /** The build scripts at `sha` that exist there: Cargo's default `build.rs` beside a manifest counts only when the file is there. */
 async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
@@ -328,24 +339,27 @@ export async function changeContext(tree: TreeReader, input: GateInput): Promise
   const scripts = {
     base: await scriptsAt(tree, input.base), parents: await Promise.all(parents.map((p) => scriptsAt(tree, p))), commit: await scriptsAt(tree, input.commit),
   };
-  const manifests: ChangeContext["manifests"] = new Map();
   const read = async (sha: string, path: string): Promise<string | undefined> => {
     const r = await tree.file(sha, path);
     return r.ok ? r.content : undefined;
   };
-  for (const f of input.diff) {
-    if (!MANIFEST.test(f.path) && !(f.from && MANIFEST.test(f.from))) continue;
-    const before = f.status === "added" || (f.from !== undefined && !MANIFEST.test(f.from)) ? null : await read(input.base, f.from ?? f.path);
-    const after = f.status === "deleted" || !MANIFEST.test(f.path) ? null : await read(input.commit, f.path);
-    const at = MANIFEST.test(f.path) ? f.path : f.from!;
-    const others = await Promise.all(parents.map(async (p): Promise<Manifest["parents"][number]> => {
-      const content = await read(p, at);
-      if (content !== undefined) return content;
-      return (await tree.git(["cat-file", "-e", `${p}:${at}`])).code === 0 ? "unreadable" : null;
-    }));
-    manifests.set(f.path, before === undefined || after === undefined ? "unreadable" : { before, after, parents: others });
-  }
-  return { scripts, manifests };
+  const sidesOf = async (named: RegExp): Promise<Map<string, Manifest | "unreadable">> => {
+    const out = new Map<string, Manifest | "unreadable">();
+    for (const f of input.diff) {
+      if (!named.test(f.path) && !(f.from && named.test(f.from))) continue;
+      const before = f.status === "added" || (f.from !== undefined && !named.test(f.from)) ? null : await read(input.base, f.from ?? f.path);
+      const after = f.status === "deleted" || !named.test(f.path) ? null : await read(input.commit, f.path);
+      const at = named.test(f.path) ? f.path : f.from!;
+      const others = await Promise.all(parents.map(async (p): Promise<Manifest["parents"][number]> => {
+        const content = await read(p, at);
+        if (content !== undefined) return content;
+        return (await tree.git(["cat-file", "-e", `${p}:${at}`])).code === 0 ? "unreadable" : null;
+      }));
+      out.set(f.path, before === undefined || after === undefined ? "unreadable" : { before, after, parents: others });
+    }
+    return out;
+  };
+  return { scripts, manifests: await sidesOf(MANIFEST), lockfiles: await sidesOf(PNPM_LOCK) };
 }
 
 /** An instruction's sentences: `.`, `;`, `!` or `?` ends one only before a space or the end, so paths and lint names stay whole. */
@@ -436,6 +450,11 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
       for (const lint of onEverySide(m, (b) => lintsAllowed(b, m.after)) ?? [])
         if (!asks.allow([lint])) add("allow-attribute", `${f.path} sets lint ${lint} to allow`, { path: f.path, ...lineAt(f.patch, lint.split("::").pop()!) });
     }
+    if (NODE_SOURCE.test(f.path))
+      for (const s of nodeSilencing(f.patch)) if (!asks.allow(s.lints)) add("allow-attribute", `${f.path}:${s.line} adds \`${s.text}\`, which switches ${s.what} off`, { path: f.path, line: s.line });
+    const lock = ctx.lockfiles.get(f.path);
+    if (lock === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
+    else if (lock && onEverySide(lock, (b) => npmDependencyChanges(b, lock.after)) === null) add("protected-path", `${f.path} does not parse as a pnpm lockfile`, { path: f.path });
     if (!f.path.endsWith(".rs") && !f.from?.endsWith(".rs")) continue;
     const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
     count(before, r.testsBefore);
@@ -485,31 +504,60 @@ function changedLines(patch: string): ChangedLine[] {
 const DEPENDENCY_KINDS: readonly TaskKind[] = ["do", "implement"];
 
 /**
- * Step 3: a changed dependency only for do and implement, and only with an allowed licence. Read from both sides of each
- * manifest, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
+ * Step 3: a changed dependency only for do and implement, and only with an allowed licence. A Rust dependency is an entry of a
+ * Cargo.toml; a Node one a direct dependency of an importer of pnpm-lock.yaml. Read from both sides of each manifest or lockfile, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
  * there. The licence lookup runs whenever the kind may change dependencies, so one refusal names a disallowed licence beside
  * the problems of the other steps.
  */
-export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
+export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences" | "npmLicences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
   const changes = input.diff.flatMap((f) => {
     const m = ctx.manifests.get(f.path);
     if (!m || m === "unreadable") return [];
     const changed = onEverySide(m, (b) => dependencyChanges(b, m.after), (d) => `${d.name}\0${d.crate}\0${d.kept}`);
     return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lineAt(f.patch, d.name) }));
   });
-  if (!changes.length) return [];
-  const kind = input.task.kind;
-  if (!DEPENDENCY_KINDS.includes(kind))
-    return changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, { path: c.path, ...(c.line !== undefined && { line: c.line }) }));
-  const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
-  if (!kept.length) return [];
-  const licences = await deps.licences(input, kept, db);
-  if (!(licences instanceof Map)) return [problem("dependencies", "dependency-licence", licences.failed)];
-  return kept.flatMap((crate) => {
-    const l = licences.get(crate) ?? null;
-    if (l === null) return [problem("dependencies", "dependency-licence", `${crate} names no licence`)];
-    return licenceAllowed(l) ? [] : [problem("dependencies", "dependency-licence", `${crate} is licensed ${l}, which is not on the allowed list`)];
+  const npm = input.diff.flatMap((f) => {
+    const m = ctx.lockfiles.get(f.path);
+    if (!m || m === "unreadable") return [];
+    const changed = onEverySide(m, (b) => npmDependencyChanges(b, m.after), (d) => `${d.importer}\0${d.name}\0${d.kept}\0${d.version}`);
+    return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lockLineAt(f.patch, d.name) }));
   });
+  if (!changes.length && !npm.length) return [];
+  const kind = input.task.kind;
+  if (!DEPENDENCY_KINDS.includes(kind)) {
+    const at = (c: { path: string; line?: number }) => ({ path: c.path, ...(c.line !== undefined && { line: c.line }) });
+    return [
+      ...changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, at(c))),
+      ...npm.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.name}${c.importer === "." ? "" : ` of ${c.importer}`}; a ${kind} task may change only the locked versions of indirect packages`, at(c))),
+    ];
+  }
+  const out: GateProblem[] = [];
+  const judge = (name: string, l: string | null) => {
+    if (l === null) out.push(problem("dependencies", "dependency-licence", `${name} names no licence`));
+    else if (!licenceAllowed(l)) out.push(problem("dependencies", "dependency-licence", `${name} is licensed ${l}, which is not on the allowed list`));
+  };
+  const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
+  if (kept.length) {
+    const licences = await deps.licences(input, kept, db);
+    if (!(licences instanceof Map)) return [problem("dependencies", "dependency-licence", licences.failed)];
+    for (const crate of kept) judge(crate, licences.get(crate) ?? null);
+  }
+  // A workspace package (`link:`) is the repository's own code, under its own licence.
+  const added = npm.filter((c) => c.kept && !c.version?.startsWith("link:")).map((c) => ({ importer: c.importer, name: c.name }));
+  if (added.length) {
+    const licences = await deps.npmLicences(input, added, db);
+    if (!(licences instanceof Map)) return [...out, problem("dependencies", "dependency-licence", licences.failed)];
+    for (const name of new Set(added.map((p) => p.name))) judge(name, licences.get(name) ?? null);
+  }
+  return out;
+}
+
+/** The file line of the first added line of a pnpm-lock.yaml patch that names package `name` as a key. */
+function lockLineAt(patch: string, name: string): { line?: number } {
+  const k = escape(name);
+  const key = new RegExp(`^\\s*(?:'${k}'|"${k}"|${k}):`);
+  const hit = changedLines(patch).find((l) => l.added && key.test(l.text));
+  return hit ? { line: hit.line } : {};
 }
 
 /** The licences a new dependency may carry (SPDX identifiers): permissive licences only. */

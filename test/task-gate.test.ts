@@ -75,6 +75,7 @@ function deps(calls: string[], files: Record<string, string> = {}, licence: stri
     pushCheck: async () => { calls.push("push-check"); return []; },
     push: async () => { calls.push("push"); return { ok: true, head: PUSHED }; },
     licences: async (_i, crates) => { calls.push("licences"); return new Map(crates.map((c) => [c, licence])); },
+    npmLicences: async (_i, packages) => { calls.push("npm-licences"); return new Map(packages.map((p) => [p.name, licence])); },
   };
 }
 
@@ -270,4 +271,25 @@ test("the gate's wait for its build task ends when any write ends the task, with
     await end(id);
     await wait;
   }
+});
+
+test("an added @ts-ignore, eslint-disable or as any is a silenced check unless the instruction names it", async () => {
+  const ts = [{ path: "src/a.ts", status: "modified" as const, patch: "@@ -1,1 +1,3 @@\n-const v = 1;\n+// @ts-ignore\n+const v = w as any; // eslint-disable-line no-console" }];
+  const found = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), ts), { scripts: { base: new Set(), parents: [], commit: new Set() }, manifests: new Map(), lockfiles: new Map() });
+  const named = found("fix the type error").filter((p) => p.code === "allow-attribute").map((p) => p.detail);
+  for (const want of ["@ts-ignore", "as any", "no-console"]) assert.ok(named.some((d) => d.includes(want)), `${want} named in ${named.join(" | ")}`);
+  assert.deepEqual(codes(found("allow @ts-ignore, as any and no-console here")), []);
+});
+
+test("a package a change adds to pnpm-lock.yaml needs an allowed licence", async () => {
+  const lock = (deps: string) => `lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      chalk:\n        specifier: ^5\n        version: 5.3.0\n${deps}\npackages:\n`;
+  const base = { "package.json": "{}", "pnpm-lock.yaml": lock("") };
+  const after = { "pnpm-lock.yaml": lock("      left-pad:\n        specifier: ^1\n        version: 1.3.0\n") };
+  const diff = [{ path: "pnpm-lock.yaml", status: "modified" as const, patch: "@@ -9,0 +10,3 @@\n+      left-pad:\n+        specifier: ^1\n+        version: 1.3.0" }];
+  const i = input(taskOf("implement", null, MIRA), diff);
+  const asked: string[] = [];
+  const d = { ...deps([], {}, "GPL-3.0-only"), npmLicences: async (_i: GateInput, ps: { name: string }[]) => { asked.push(...ps.map((p) => p.name)); return new Map(ps.map((p) => [p.name, "GPL-3.0-only"])); } };
+  const found = await dependencies(i, d, await changeContext(tree(after, base), i), {} as Db);
+  assert.deepEqual(asked, ["left-pad"], "only the added package is looked up");
+  assert.ok(found.some((p) => p.code === "dependency-licence" && p.detail.includes("left-pad")), JSON.stringify(found));
 });

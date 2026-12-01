@@ -36,12 +36,18 @@ const FETCH_FLAGS = "--ignore-pnpmfile --ignore-scripts --registry=https://regis
  * every package into the store; it runs no lifecycle script. The repository's pnpmfile is removed and ignored, so no
  * repository code runs with network access, and the environment is empty apart from the paths and those settings.
  * `virtualStore`: where the fetch links its packages (else `dir`'s node_modules), so they can sit on the store's own volume.
+ * `resolve`: first `pnpm install --lockfile-only` under the same hardening, so pnpm-lock.yaml takes the packages a changed
+ * package.json adds; it resolves from the registry and installs nothing.
  */
-export const nodeFetchScript = (dir: string, dirs: PnpmDirs, virtualStore?: string): string => [
-  `cd ${dir}`,
-  "rm -f .pnpmfile.cjs .pnpmfile.mjs",
-  `exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp ${assignments(FETCH_SETTINGS)} pnpm fetch --frozen-lockfile ${FETCH_FLAGS} ${flags(dirs)}${virtualStore ? ` --virtual-store-dir ${virtualStore}` : ""}`,
-].join("\n");
+export const nodeFetchScript = (dir: string, dirs: PnpmDirs, o: { virtualStore?: string; resolve?: boolean } = {}): string => {
+  const pnpm = `env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp ${assignments(FETCH_SETTINGS)} pnpm`;
+  return [
+    `cd ${dir}`,
+    "rm -f .pnpmfile.cjs .pnpmfile.mjs",
+    ...(o.resolve ? [`${pnpm} install --lockfile-only ${FETCH_FLAGS} ${flags(dirs)} || exit $?`] : []),
+    `exec ${pnpm} fetch --frozen-lockfile ${FETCH_FLAGS} ${flags(dirs)}${o.virtualStore ? ` --virtual-store-dir ${o.virtualStore}` : ""}`,
+  ].join("\n");
+};
 
 /** A build task's fetch: the step's source overlay is discarded after it, so the pnpmfile's removal changes nothing else. */
 export const NODE_FETCH_SCRIPT = nodeFetchScript("/src", BUILD_DIRS);
@@ -60,6 +66,38 @@ const runScript = (script: string): string => [NODE_OFFLINE_EXPORTS, `${nodeInst
  */
 export const nodeWorkspaceEnv = (): Record<string, string> =>
   settings({ store_dir: WORKSPACE_PNPM_DIRS.store, cache_dir: WORKSPACE_PNPM_DIRS.cache, offline: "true", update_notifier: "false", ...NO_PM_SWITCH });
+
+/** The licence step's output: `{"<importer>\u0000<name>": licence | null}`, a package whose package.json is missing left out. */
+export const NODE_LICENCES_ARTIFACT = "npm-licences.json";
+export const NODE_LICENCES_ERR_ARTIFACT = "npm-licences-err.txt";
+/** Reads `license` (a string or `{type}`), else the old `licenses` list, of each `[importer, name]` of argv[1] from node_modules. */
+const READ_LICENCES = `const fs = require("node:fs"), path = require("node:path");
+const type = (x) => (typeof x === "string" ? x : x && typeof x.type === "string" ? x.type : null);
+const out = {};
+for (const [importer, name] of JSON.parse(process.argv[1])) {
+  let p;
+  try { p = JSON.parse(fs.readFileSync(path.join(importer, "node_modules", name, "package.json"), "utf8")); } catch { continue; }
+  out[importer + "\\u0000" + name] = type(p.license) ?? (Array.isArray(p.licenses) ? p.licenses.map(type).filter(Boolean).join(" OR ") || null : null);
+}
+process.stdout.write(JSON.stringify(out));`;
+
+/**
+ * The gate's licence lookup for npm packages, each a direct dependency of its importer: the fetch, then an offline install with
+ * scripts and the pnpmfile off, and each package's licence read from its package.json (the store's file, linked into node_modules).
+ */
+export function nodeLicencePlan(packages: readonly { importer: string; name: string }[]): TaskStep[] {
+  const script = [
+    "cd /src || exit 2",
+    NODE_OFFLINE_EXPORTS,
+    `pnpm install --offline --frozen-lockfile --ignore-scripts --ignore-pnpmfile ${flags(BUILD_DIRS)} > /out/${NODE_LICENCES_ERR_ARTIFACT} 2>&1 || exit $?`,
+    `exec node -e "$1" "$2" > /out/${NODE_LICENCES_ARTIFACT} 2>> /out/${NODE_LICENCES_ERR_ARTIFACT}`,
+  ].join("\n");
+  const list = JSON.stringify(packages.map((p) => [p.importer, p.name]));
+  return [
+    nodePlan([])[0]!,
+    { name: "licences", cmd: ["sh", "-c", script, "licences", READ_LICENCES, list], network: "none", timeoutSec: 900, artifacts: [NODE_LICENCES_ARTIFACT, NODE_LICENCES_ERR_ARTIFACT] },
+  ];
+}
 
 /**
  * Steps for a Node repo: `fetch deps` is the only step with network; each of the repo's gate scripts (NODE_GATE_SCRIPTS that

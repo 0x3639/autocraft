@@ -16,7 +16,7 @@ import { slugOf } from "../owners.ts";
 import { gh } from "./review/diff.ts";
 import { artifactText, changedRsFiles, FETCH_STEP, lintPlan, LOCKED_REFUSAL, readLint, STEP_TAIL_BYTES } from "./lint/index.ts";
 import { buildManifestOf, buildTestPlanOf, DEFAULT_TOOLCHAIN, isNodeToolchain, isRustToolchain, repoToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
-import { NODE_LINT_SCRIPTS, nodePlan } from "../worker/node.ts";
+import { NODE_LICENCES_ARTIFACT, NODE_LICENCES_ERR_ARTIFACT, NODE_LINT_SCRIPTS, nodeLicencePlan, nodePlan } from "../worker/node.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 
 /** The build step names of the gate's tasks. */
@@ -269,6 +269,47 @@ export async function licencesOnPod(db: Db, input: GateInput, crates: string[], 
   for (const crate of crates) {
     const found = packages.filter((p) => p.name === crate).map((p) => (typeof p.license === "string" && p.license.trim() ? p.license.trim() : null));
     out.set(crate, found.find((l) => l === null || !allowed(l)) ?? found[0] ?? null);
+  }
+  return out;
+}
+
+/** A direct dependency of one importer of pnpm-lock.yaml (`.` the root package). */
+export type NpmPackage = { importer: string; name: string };
+
+/**
+ * Step 3's licence lookup in a Node repo: the change's pnpm-lock.yaml fetched and installed offline (scripts off) on a fresh
+ * build pod, and each package's licence (an SPDX expression) from its package.json, by name; null for a package that names
+ * none. Of one name in several importers the first licence not on the allowed list counts (`allowed`). `failed` when the
+ * packages could not be fetched or installed, or a package is not in node_modules after the install: a problem of the change.
+ */
+export async function npmLicencesOnPod(db: Db, input: GateInput, packages: NpmPackage[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
+  const tc = await repoToolchain(db, input.repo);
+  if (!isNodeToolchain(tc.toolchain)) return { failed: `the change adds npm packages, but ${input.repo} builds in ${tc.toolchain}, so their licences could not be read` };
+  const id = await queue(db, input, LICENCES_STEP, nodeLicencePlan(packages), tree, tc.toolchain);
+  await awaitBuildTask(db, id);
+  const t = (await loadTasks(db, [id])).get(id);
+  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw new InfraError("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`);
+  const text = t.state === "done" ? await artifactText(db, id, NODE_LICENCES_ARTIFACT) : null;
+  if (text === null) {
+    const fetch = t.results.find((r) => r.step === FETCH_STEP && r.exitCode !== 0);
+    const err = fetch ? await stepTail(db, id, FETCH_STEP) : (await artifactText(db, id, NODE_LICENCES_ERR_ARTIFACT)) ?? t.summary ?? "";
+    return { failed: `pnpm could not ${fetch ? "fetch" : "install"} the dependencies: ${err.trim().split("\n").slice(-3).join(" / ").slice(0, 400) || "no output"}` };
+  }
+  let found: Record<string, string | null>;
+  try {
+    found = JSON.parse(text) as Record<string, string | null>;
+  } catch {
+    throw new InfraError("lint", `licence task ${id} returned output that is not a licence list`);
+  }
+  const missing = packages.filter((p) => !Object.hasOwn(found, `${p.importer}\0${p.name}`));
+  if (missing.length) return { failed: `${missing.map((p) => p.name).join(", ")} ${missing.length === 1 ? "is" : "are"} not in node_modules after the install, so the licence could not be read` };
+  const out = new Map<string, string | null>();
+  for (const name of new Set(packages.map((p) => p.name))) {
+    const ls = packages.filter((p) => p.name === name).map((p) => {
+      const l = found[`${p.importer}\0${p.name}`];
+      return typeof l === "string" && l.trim() ? l.trim() : null;
+    });
+    out.set(name, ls.find((l) => l === null || !allowed(l)) ?? ls[0] ?? null);
   }
   return out;
 }

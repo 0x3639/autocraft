@@ -115,12 +115,12 @@ test("a Node workspace's seed fetches the lockfile's packages in a fetch-class p
   kube.events.length = 0;
   const r = await fetchIfNeeded({ db, api, log: () => {} }, (await getWorkspace(db, id))!, base);
   assert.equal(r.state, "fetched", JSON.stringify(r));
-  assert.deepEqual(kube.events.map((e) => e.split(" ").slice(0, 2).join(" ")), ["pod fetch", "exec sh"], "the fetch pod runs first, the install after it");
+  assert.deepEqual(kube.events.map((e) => e.split(" ").slice(0, 2).join(" ")), ["exec git", "exec git", "pod fetch", "exec sh"], "package.json is compared with the base, then the fetch pod runs, the install after it");
   const pod = kube.created[0]!;
   assert.equal(pod.spec.hostAliases, undefined, "a fetch-class pod does not go through the crate mirror");
   const fetch = pod.spec.containers[0]!.command.join(" ");
   assert.match(fetch, /pnpm fetch --frozen-lockfile/);
-  assert.doesNotMatch(fetch, /pnpm install/, "nothing is installed where the network is");
-  assert.match(kube.events[1]!, /pnpm install --offline --frozen-lockfile/);
-  assert.doesNotMatch(kube.events[1]!, /pnpm fetch/);
+  assert.doesNotMatch(fetch, /pnpm install/, "with package.json unchanged, nothing is resolved or installed where the network is");
+  assert.match(kube.events[3]!, /pnpm install --offline --frozen-lockfile/);
+  assert.doesNotMatch(kube.events[3]!, /pnpm fetch/);
 });
