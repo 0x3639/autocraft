@@ -2,7 +2,7 @@
 // base), with a compare-and-swap on the expected head; every car below lands with it. A lone PR whose green head already descends
 // from main's tip, with the train empty, lands with no new run.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { openBurst, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/train.ts";
+import { openBurst, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";

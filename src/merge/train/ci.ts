@@ -8,9 +8,7 @@
 // AutoCraft's build and test of the tip is the check (src/merge/no-ci.ts).
 import { cancelTasks } from "../../data/build/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
-import { loadPrHeadFailures, loadRunApprovals, RUNS_DENIED, savePrHeadFailures, type CheckFailures } from "../../data/merge/index.ts";
-import { loadCarRuns, loadCars, recordCarRuns, updateCars, type CarPatch } from "../../data/merge/train.ts";
-import { queryDb } from "../../db/query-db.ts";
+import { loadCarRuns, loadCars, loadPrHeadFailures, loadRunApprovals, recordCarRuns, RUNS_DENIED, savePrHeadFailures, tipBuildPassed, updateCars, type CarPatch, type CheckFailures } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { cloneTask, createTask, getTask, TERMINAL, warmKeyOf } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
@@ -517,10 +515,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (judged.state === "green") return { green: true };
       if (judged.state === "none" && await repoHasNoCi(db, repo)) {
         // A repo with no CI: only a car tip whose build passed (or that has no build AutoCraft runs) is green.
-        const q = queryDb(db);
-        const row = await q.get(q.k.selectFrom("merge_batches").select("build_state").where("repo", "=", repo).where("commit_sha", "=", sha)
-          .where("build_state", "in", ["passed", "skipped"]).limit(1));
-        if (row) return { green: true };
+        if (await tipBuildPassed(db, repo, sha)) return { green: true };
         return { green: false, why: "the repo has no CI and AutoCraft's build of this commit has not passed", pending: true };
       }
       return { green: false, why: judged.why ?? judged.state, pending: judged.state === "pending" || judged.state === "none" || judged.state === "approval" };

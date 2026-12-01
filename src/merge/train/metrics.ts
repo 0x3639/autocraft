@@ -11,8 +11,8 @@
 // - `queueMs`: median runner queue time (started_at − created_at) of the newest RECENT_RUNS car runs that started; null with none.
 // - `ciMinutes`: wall minutes, start to completion (or now while running), of the car runs created in the window.
 // `carCiMs` is exported for a reader that already holds the runs. One call reads 5 statements.
-import { ciMedianMsOf, medianMs } from "../../data/item/ci-duration.ts";
-import { countQueueEntries, loadBatchedEjected, loadRecentCarRuns, type CarRunStat } from "../../data/merge/metrics.ts";
+import { ciMedianMsOf, medianMs } from "../../data/item/index.ts";
+import { countQueueEntries, loadBatchedEjected, loadRecentCarRuns, type CarRunStat } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { TRAIN_CI_FALLBACK_MS } from "../../stages/registry.ts";
 import type { TrainMetrics } from "./types.ts";

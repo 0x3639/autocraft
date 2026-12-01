@@ -591,7 +591,7 @@ async function ciCheckCheck({ db }: CheckCtx): Promise<Check[]> {
  */
 async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
   if (!f.core.on) return [];
-  const [{ loadCarsNoted }, { UNREPORTED_NOTE }] = await Promise.all([import("./data/merge/train.ts"), import("./merge/train/pass.ts")]);
+  const [{ loadCarsNoted }, { UNREPORTED_NOTE }] = await Promise.all([import("./data/merge/index.ts"), import("./merge/train/pass.ts")]);
   const cars = await loadCarsNoted(db, UNREPORTED_NOTE);
   const byRepo = new Map<string, { checks: Set<string>; since: string }>();
   for (const c of cars) {

@@ -140,7 +140,7 @@ test("a green upper car fast-forwards the default branch to its tip and lands ev
   assert.deepEqual(calls, [{ op: "cancel", car: cars[0]!.id }], "the car below's runs are cancelled; the landed car's are left");
   const states = await w.db.k.selectFrom("merge_batches").select(["state", "merge_sha"]).orderBy("id").execute();
   assert.deepEqual(states, [{ state: "merged", merge_sha: c2 }, { state: "merged", merge_sha: c2 }]);
-  w.db.close();
+  await w.db.close();
 });
 
 test("the fast-forward refuses when the default branch moved since the plan, and nothing is recorded as merged", async () => {
@@ -159,7 +159,7 @@ test("the fast-forward refuses when the default branch moved since the plan, and
   const refused = events.filter((e) => e.kind === "refused");
   assert.deepEqual(refused.map((e) => e.item.number).sort(), [1, 2]);
   assert.ok(refused.every((e) => e.canClear), "a moved branch is no refusal a person must clear");
-  w.db.close();
+  await w.db.close();
 });
 
 test("an outside push cancels the cars and rebuilds every queued PR on the new head as one layered batch, started at once", async () => {
@@ -193,7 +193,7 @@ test("an outside push cancels the cars and rebuilds every queued PR on the new h
   assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [2]);
   assert.deepEqual(events.filter((e) => e.kind === "joined-car").map((e) => e.item.number), [1]);
   assert.deepEqual((await loadTrain(w.db, REPO)).main, { sha: outside, by: "outside", at: T0 });
-  w.db.close();
+  await w.db.close();
 });
 
 test("a failure two cars with different PRs share, or that no PR of its car explains, points at the default branch", () => {
