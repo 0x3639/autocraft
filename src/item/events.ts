@@ -174,6 +174,7 @@ function what(event: ItemEvent): string {
         case "behind-car": return `In merge batch ${m.batch}, behind batch ${m.ahead}`;
         case "left-batch": return `Left merge batch ${m.batch}: ${m.reason}`;
         case "failed-alone": return `Failed alone in merge batch ${m.batch}`;
+        case "dry-run": return `Dry run: ${m.would}`;
       }
     }
   }

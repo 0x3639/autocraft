@@ -18,6 +18,7 @@ import { release, take } from "../runner/leases.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { mergeDirect, PERSON_REFUSAL, type MergeDeps } from "./index.ts";
 import { directHold, runTrain, type BatchDeps, type DirectHold } from "./batch.ts";
+import { mergeDryRun } from "./dry-run.ts";
 import type { BatchCand, MemberInfo, MergePick, MergeSource, MergeVerdict } from "./source.ts";
 
 /** A queued item, as next() put it in the queue (`ItemRow.mergeQueued`) with the row's approver and rank. */
@@ -73,7 +74,9 @@ export type MergeEvent =
   | { kind: "behind-car"; item: ItemKey; batch: number; ahead: number }
   | { kind: "left-batch"; item: ItemKey; batch: number; reason: string }
   /** Failed alone in a red batch: the member goes to ci-fix with its approval kept. */
-  | { kind: "failed-alone"; item: ItemKey; batch: number; failing: FailingTest[] };
+  | { kind: "failed-alone"; item: ItemKey; batch: number; failing: FailingTest[] }
+  /** The repo's queue runs dry (setting merge_dry_run): what the pass would have done with the item at `head`; nothing was written to GitHub. */
+  | { kind: "dry-run"; item: ItemKey; head: string; would: string };
 
 /** A batch's step in the train. Each is sent as a `batch-changed` re-check event, keyed `ci`/`item` on `batch:<id>`. */
 export type BatchChange = "formed" | "ci-started" | "landed" | "dissolved";
@@ -245,6 +248,7 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   const batches: MergePass["batches"] = [];
   const key = (number: number): ItemKey => ({ repo, number });
   const before = (await loadBatchRun(db, repo)).active;
+  if (await mergeDryRun(db, repo)) return await dryPass(db, queue, before, apply, deps, log);
   const was = membership(before);
   const source = queueSource(db, queue, before, await directHold(db, repo, deps.batch, log));
   await mergeDirect(db, source, { repo, dryRun: false, by: "pipeline", report: apply, call: { by: "job", job } }, log, deps.merge);
@@ -307,6 +311,40 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   }
   for (const b of ended.values()) batches.push({ repo, batch: b.id, change: b.state === "merged" ? "landed" : "dissolved" });
   return batches;
+}
+
+/** The last `dry-run` line applied per item in this process (`<repo>#<n>`: `<head> <would>`), so a pass repeats none in the item's history. */
+const dryLines = new Map<string, string>();
+
+/**
+ * One round in a repo whose queue runs dry: the direct merges and the next car are worked out as a live pass would (the car's merge
+ * commits are made in AutoCraft's clone only) and each item hears what would happen to it. No branch is pushed, no PR opened or
+ * merged, no batch row written, and the cars already in flight are left as they are until dry run is turned off.
+ */
+async function dryPass(db: Db, queue: MergeQueue, active: readonly BatchView[], apply: ApplyMergeEvent, deps: PassDeps, log: (line: string) => void): Promise<MergePass["batches"]> {
+  const { repo } = queue;
+  const source = queueSource(db, queue, active);
+  const direct = await mergeDirect(db, source, { repo, dryRun: true, by: "pipeline" }, log, deps.merge);
+  const train = await runTrain(db, source, { repo, by: "pipeline", dryRun: true }, log, deps.batch);
+  const heads = new Map(queue.entries.map((e) => [e.item.number, e.head]));
+  const tell = async (number: number, would: string) => {
+    const head = heads.get(number);
+    if (head === undefined) return;
+    const id = refOf(repo, number), line = `${head} ${would}`;
+    if (dryLines.get(id) === line) return;
+    await apply({ kind: "dry-run", item: { repo, number }, head, would });
+    dryLines.set(id, line);
+  };
+  for (const ref of direct.attempted) {
+    const number = Number(ref.slice(ref.lastIndexOf("#") + 1));
+    await tell(number, `would merge #${number} directly at ${heads.get(number)?.slice(0, 7)}`);
+  }
+  const car = train.wouldBuild;
+  if (car) {
+    const on = car.below ? `${car.below} at ${car.base.slice(0, 7)}` : car.base.slice(0, 7);
+    for (const m of car.members) await tell(m.number, `would build car: ${car.members.map((x) => `#${x.number}`).join(" ")} on ${on}`);
+  }
+  return [];
 }
 
 /**

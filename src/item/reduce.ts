@@ -416,7 +416,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
         case "left-batch": case "failed-alone":
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.batch) row.mergeStarted = null;
           break;
-        case "joined-batch": case "behind-car":
+        case "joined-batch": case "behind-car": case "dry-run":
           break;
       }
       break;

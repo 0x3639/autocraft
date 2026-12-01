@@ -134,6 +134,11 @@ export type BatchParams = {
   by?: By;
   /** Told, and awaited, right before a batch's merge call is made: the members' merge is in flight from then on. */
   onLanding?: (batch: BatchView, members: readonly BatchMember[]) => Promise<void>;
+  /**
+   * The repo's queue runs dry: the pass only works out the car it would start next (`BatchSummary.wouldBuild`), with its merge
+   * commits made in the cache. No car is advanced, swept, started or closed, and nothing reaches GitHub.
+   */
+  dryRun?: boolean;
 };
 
 /**
@@ -145,7 +150,14 @@ export type BatchSummary = {
   alone: { number: number; batch: number; failing: FailingTest[] }[]; landing: number[];
   /** PRs whose conflict resolution (`MergeSource.resolution`) no longer merges with the default branch at `main`: they need a new one. */
   unresolved: { number: number; head: string; main: string; commit: string | null }[];
+  /** A dry run's next car: its members in order, built on `base` (the tip of the car `below`, or the default branch); null when none would start. */
+  wouldBuild?: DryCar | null;
 };
+
+export type DryCar = { base: string; below: string | null; members: { number: number; head: string }[] };
+
+/** The last dry car worked out per repo in this process, by what it was built from, so a pass with nothing new makes no fetches. */
+const dryCars = new Map<string, { key: string; car: DryCar | null }>();
 
 /**
  * The failing tests and locations of the failed checks `names` (design 4.3), from the batch tip's log when it was read; a check whose
@@ -1390,6 +1402,34 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       log(`  ${b.branch}: ended with its PR still open; closing it`);
       await closePr(b, "Closing: this batch ended. Its pull requests went back to the queue.");
     }
+  }
+
+  /**
+   * The car a live pass would start now (as `extend` would, at the train's stored depth, with no rules read from GitHub), or null:
+   * the train is full, nothing may merge, or the repo waits out its publish backoff.
+   */
+  async function dryCar(): Promise<DryCar | null> {
+    const st = await trainState();
+    const mine = (await batchesNow()).mine;
+    if (mine.length >= st.depth || (st.note && mine.length >= 1) || mine.length >= MAX_ACTIVE) { log(`merge ${repo}: dry run: the train is full; no car would start`); return null; }
+    const { taken, reserved } = await batched([]);
+    const pool = await eligibleNow(taken, reserved);
+    if (pool.backoff !== null) { log(`merge ${repo}: dry run: the next car would start after ${new Date(pool.backoff).toISOString()}`); return null; }
+    if (!pool.cands.length) return null;
+    const top = trainOf(mine).top;
+    const key = [await d.mainHead(repo, branch), top?.id ?? "", pool.max, ...pool.cands.map((c) => `${c.number}@${c.head}`)].join(" ");
+    const last = dryCars.get(repo);
+    if (last?.key === key) return last.car;
+    const built = await chainOf(pool.cands, pool.max, { place: top ? { below: top, side: false } : ON_MAIN });
+    const car = built.chain.length ? { base: built.base, below: built.place.below?.branch ?? null, members: built.chain.map((x) => ({ number: x.cand.number, head: x.cand.head })) } : null;
+    dryCars.set(repo, { key, car });
+    if (car) log(`merge ${repo}: dry run: would build car: ${car.members.map((m) => `#${m.number}`).join(" ")} on ${car.below ? `${car.below} at ` : ""}${short(car.base)}`);
+    return car;
+  }
+  if (params.dryRun) {
+    s.wouldBuild = await dryCar();
+    log(`merge ${repo}: dry run, nothing pushed, opened or merged; run ${runId}`);
+    return s;
   }
 
   await sweepEnded();

@@ -52,7 +52,7 @@ export type ControlSnapshot = {
   trips: Map<string, TripRow>;
   limits: Map<string, LimitRow>;
 };
-export type RepoConfig = { readonly optionalChecks: string[]; readonly prBuildsScope: "all" | "outside"; readonly batchSize: number; readonly testRepo: boolean; buildFeature(feature: string): boolean };
+export type RepoConfig = { readonly optionalChecks: string[]; readonly prBuildsScope: "all" | "outside"; readonly batchSize: number; readonly mergeDryRun: boolean; readonly testRepo: boolean; buildFeature(feature: string): boolean };
 /** Typed instance properties of the registry (`SETTINGS` in settings.ts) plus the per-repo accessor. */
 export type Config = InstanceConfig & { repo(repo: string): RepoConfig };
 /** The live keys with their defaults applied (`stepParallel` is Infinity for "none"). */
