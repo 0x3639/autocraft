@@ -37,11 +37,11 @@ import { view } from "../item/view.ts";
 import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, expandAnswer, reviewedOf } from "./apply.ts";
-import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
+import type { Command, ItemResult, ReadRecord, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
 import { planCommands, validatePlan } from "./plan.ts";
-import { refsIn, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_OWN_MAX, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
+import { refsIn, readRecordOf, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_OWN_MAX, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
 import type { ReadItem } from "./read-ask.ts";
 import { partsMatching } from "./parts.ts";
@@ -196,6 +196,8 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
   // `review and plan`: the plan takes the review, and a merge beside it the plan's approval, so the review still runs; with
   // implement beside it, implement already plans first.
   const planning = words.has("plan") && !implementing;
+  // Review before a fix-up is the fix-up, which has a full review find what to fix when nothing is listed (planCommands).
+  const fixUpReviews = words.has("fix-up") && order.indexOf("review") < order.indexOf("fix-up");
   const out: Command[] = p.yes ? [{ word: "yes" }] : [];
   let fix: Extract<Command, { word: "fix" }> | null = null;
   const fixPart = (n: number): void => {
@@ -205,7 +207,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
   const instructions: string[] = [];
   for (const x of p.parts as CommandPart[]) {
     switch (x.word) {
-      case "review": if (!words.has("merge") && !implementing && !planning) out.push({ word: "review" }); break;
+      case "review": if (!words.has("merge") && !implementing && !planning && !fixUpReviews) out.push({ word: "review" }); break;
       case "plan": if (planning) out.push({ word: "plan", reviewFirst: true, ...(words.has("merge") ? { thenMerge: true as const } : {}) }); break;
       case "no-merge": if (!words.has("review") && !implementing && !planning) out.push({ word: "review" }); break;
       case "merge": if (!implementing && !planning) out.push({ word: "merge", fullReview: words.has("review") }); break;
@@ -269,7 +271,7 @@ function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: Choice
   const q = f.question?.state === "open" ? f.question : null;
   const parts = veiled ? [] : row.parts.filter((p) => p.state === "planned" || p.state === "listed").map((p) => ({ n: p.n, title: p.title }));
   return {
-    read: { ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(q && !veiled ? { question: q.text } : {}), ...(parts.length ? { parts } : {}) },
+    read: { ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(plannedIssue(f) ? { planned: true as const } : {}), ...(q && !veiled ? { question: q.text } : {}), ...(parts.length ? { parts } : {}) },
     choice: {
       kind: row.kind, live: row.goal !== null && row.state !== "merged" && row.state !== "closed", held: row.parked !== null, approved: row.approved !== null, planned: plannedIssue(f),
       rec: q ? { text: veiled ? null : q.text, merges: q.recommendation.some((c) => c.word === "merge") } : null, parts,
@@ -303,8 +305,8 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   // Jev was unsure and no Task Runner was free for Haiku: nothing runs, and the reply says why.
   const noRunner = out?.noRunner === true;
   if (!reading) return noRunner ? { kind: "ambiguous", understood: "", rest: req.text, reply: noReaderLine() } : fallback;
-  const reader: Reader = reading.source;
-  if (readingRuns(reading, read)) return { kind: "commands", commands: planCommands(reading.plan, { repo }), items: [], reader, score: reading.score };
+  const record = readRecordOf(reading);
+  if (readingRuns(reading, read)) return { kind: "commands", commands: planCommands(reading.plan, { repo }), items: [], reader: record.reader, score: reading.score, read: record };
   const proposed = reading.command;
   const two = !!reading.also && reading.also !== proposed;
   const reply = noRunner
@@ -315,14 +317,14 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   // The reading becomes the item's open question (applyReading) only when it is valid on the message's one item as it is now.
   const commands = planCommands(reading.plan, { repo });
   const valid = validatePlan(reading.plan, { message: req.text, items: ctx.choice, named: [...read.own, ...refsIn(req.text, repo)], repo }) === null;
-  if (reading.plan.kind === "answer-yes") return { kind: "ambiguous", understood: proposed, rest: req.text, reply, yes: true };
-  if (targets.length !== 1 || reading.fit !== "own" || !commands.length || !valid) return { kind: "ambiguous", understood: proposed, rest: req.text, reply };
+  if (reading.plan.kind === "answer-yes") return { kind: "ambiguous", understood: proposed, rest: req.text, reply, yes: true, read: record };
+  if (targets.length !== 1 || reading.fit !== "own" || !commands.length || !valid) return { kind: "ambiguous", understood: proposed, rest: req.text, reply, read: record };
   const yesReply = noRunner
     ? t("I read this as `{command}`, but no Task Runner was free to read it more closely. Nothing runs: reply yes or send `{command}` to run it.", { command: proposed })
     : two
     ? t("I read this as `{command}`, or perhaps `{also}`. Nothing runs: reply yes to run the first, or send the one you mean.", { command: proposed, also: reading.also! })
     : t("I read this as `{command}`. Nothing runs: reply yes or send `{command}` to run it.", { command: proposed });
-  return { kind: "ambiguous", understood: proposed, rest: req.text, reply, proposal: { commands, command: proposed, reply: yesReply } };
+  return { kind: "ambiguous", understood: proposed, rest: req.text, reply, proposal: { commands, command: proposed, reply: yesReply }, read: record };
 }
 
 /** Reads the text: the exact match for plain commands, the router (Jev, then Haiku when Jev is unsure) for the rest. */
@@ -542,9 +544,12 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
   if (!to.length) return refused("not-applicable", `${cannot} ${t("Nothing is sent.")}`);
   await s.note(db, { item, from: by.login, to, text: req.text, at: by.at });
   const said = saidKey(req, "note");
-  await s.reduce(db, { item, at: by.at, key: said, kind: "note", by, text: req.text, to });
+  await s.reduce(db, { item, at: by.at, key: said, kind: "note", by, text: req.text, to, read: { reader: "parser" } });
   return { kind: "noted", said, to, line: [t("Sent to {people}. AutoCraft runs nothing for a note.", { people: people(to) }), cannot].filter(Boolean).join(" ") };
 }
+
+/** How the message was read, for its item event: the model reading's record, else the reader that read it (the parser for text nobody read closer). */
+const readOf = (r: Reading): ReadRecord => r.read ?? { reader: r.kind === "commands" ? r.reader : "parser" };
 
 /**
  * Applies a reading to the targets, as request() does; `results` holds the items refused before the reading. `said` is the key
@@ -558,18 +563,21 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     const one = targets.length === 1 ? targets[0]! : null;
     const line = one && reading.proposal ? await proposalLine(db, s, one, reading.proposal, by) : null;
     if (one && line !== null) {
-      await s.reduce(db, { item: one.key, at: now, key: said, kind: "proposal", by, text: req.text, recommendation: reading.proposal!.commands, line });
+      await s.reduce(db, { item: one.key, at: now, key: said, kind: "proposal", by, text: req.text, recommendation: reading.proposal!.commands, line, read: readOf(reading) });
       return { kind: "ambiguous", reading, line };
     }
     // An ambiguous answer runs nothing; it is kept in the history of the question it was meant for.
     for (const x of targets) {
       const q = x.facts.question?.state === "open" ? x.facts.question : null;
-      if (q) await s.reduce(db, { item: x.key, at: now, key: said, kind: "answer", by, questionId: q.id, text: req.text, commands: null, ...(reading.yes ? { yes: true as const } : {}) });
+      if (q) await s.reduce(db, { item: x.key, at: now, key: said, kind: "answer", by, questionId: q.id, text: req.text, commands: null, ...(reading.yes ? { yes: true as const } : {}), read: readOf(reading) });
     }
     return { kind: "ambiguous", reading, line: reading.reply };
   }
 
-  const note = reading.reader === "parser" || reading.reader === "skill" ? "" : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
+  const asked = reading.commands.length > 0 && reading.commands.every((c) => c.word === "do" && c.form === "read-only");
+  const note = reading.reader === "parser" || reading.reader === "skill" ? ""
+    : asked ? ` ${t("Read from your words as a question.")}`
+    : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
   let quiet: ReadonlySet<string> | null = null;
   for (const { key, facts } of targets) {
     const row = facts.row;
@@ -598,7 +606,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
       question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts),
       ...(req.replyTo ? { replyRef: req.replyTo } : {}),
     });
-    const base = { item: key, at: now, key: said, ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands };
+    const base = { item: key, at: now, key: said, ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands, read: readOf(reading) };
     await s.reduce(db, question && answersQuestion(reading.commands) ? { ...base, kind: "answer", questionId: question.id } : { ...base, kind: "command" });
     const v = await s.view(db, key);
     results.push(v ? { item: key, ok: true, commands: reading.commands, line: applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) });

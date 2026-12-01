@@ -84,3 +84,20 @@ test("after a merge's colon, words that doubt or take it back leave the message 
   // Inline code is the person's words about the code.
   assert.deepEqual(words(parse("fix-up and merge: rename `dont_wait` to `eager`")), ["fix-up", "merge", "fix"]);
 });
+
+test("a first sentence that is only an entry command opens its instructions; yes but, and a command on it, stay plain commands", () => {
+  const fixUp = parse("Fix-up please. The loader should resume from the last chunk instead of restarting.");
+  assert.deepEqual(words(fixUp), ["fix-up", "fix"]);
+  assert.equal(fixText(fixUp), "The loader should resume from the last chunk instead of restarting.");
+  // The sentence form reads the rest as the colon form does: a merge beside words that doubt it is the router's.
+  assert.equal(parse("Merge. Actually wait for Dylan").kind, "ambiguous");
+  assert.equal(parse("Sure. Fix the typo").kind, "ambiguous");
+  // A review or a plan comes back anyway: asking it to tell the person something is what it reports.
+  assert.deepEqual(words(parse("plan: how would we support PDF/A? Tell me which modules change.")), ["plan", "fix"]);
+  assert.deepEqual(words(parse("fix-up: rename the helper and tell me when it's done")), ["ambiguous"]);
+  const yesBut = parse("yes but drop 3");
+  assert.deepEqual(yesBut.kind === "commands" && { words: words(yesBut), yes: yesBut.yes }, { words: ["drop"], yes: true });
+  assert.equal(parse("yes but leave the merge to me").kind, "ambiguous");
+  assert.deepEqual(words(parse("plan it, then implement it and merge")), ["plan", "implement", "merge"]);
+  assert.equal(parse("merge it, then review it").kind, "ambiguous", "work after the merge is no order the workflow runs");
+});

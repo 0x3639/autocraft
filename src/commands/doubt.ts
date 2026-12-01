@@ -89,13 +89,25 @@ function mergesItem(clause: string): boolean {
   return false;
 }
 
-/** What a clause after an entry word's colon is about: the code, a wait for the merge, or the process in some other way. */
-function colonClause(clause: string): "code" | "waits" | "unclear" {
+/**
+ * Whether a text speaks of merging the pull request at all ("leave the merge to me", "I'll land it"), whatever it says of it; a merge
+ * conflict, marker or commit, or merging the default branch in, is code.
+ */
+export function namesTheMerge(text: string): boolean {
+  const s = withoutCode(text);
+  return COLON_MERGE.test(s) || [...s.matchAll(MERGE_WORD)].some((m) => PROCESS_WORD.exec(s.slice(m.index))?.index === 0);
+}
+
+/**
+ * What a clause after an entry word's colon is about: the code, a wait for the merge, or the process in some other way. `reports`:
+ * the work only comes back with a review or a plan, so telling the person ("tell me which parts change") is what it reports.
+ */
+function colonClause(clause: string, reports: boolean): "code" | "waits" | "unclear" {
   const waits = COLON_WAIT.test(clause) || COLON_GATE.test(clause);
   const merges = mergesItem(clause);
   const cond = PROCESS_CONDITION.exec(clause);
   const checks = cond !== null && CHECKS.test(cond[1]!);
-  if (COLON_TELL.test(clause)) return "unclear";
+  if (!reports && COLON_TELL.test(clause)) return "unclear";
   if (!waits && !merges && !checks) return "code";
   if (checks || COLON_OTHER.test(clause) || HEDGE.test(clause)) return "unclear";
   return waits ? "waits" : "unclear";
@@ -103,15 +115,15 @@ function colonClause(clause: string): "code" | "waits" | "unclear" {
 
 /**
  * How the clauses after an entry word's colon end the work: null when they are all about the code, "waits" when the others clearly
- * put the merge off, else the first clause about the process.
+ * put the merge off, else the first clause about the process. `reports`: the work is a review or a plan (colonClause).
  */
-export function colonEnd(instruction: string): "waits" | { words: string } | null {
+export function colonEnd(instruction: string, o: { reports?: boolean } = {}): "waits" | { words: string } | null {
   const clauses = withoutCode(instruction).split(/[,;.!\n]+|\s+(?=(?:but|though|although|and|then|as\s+soon\s+as|once|when|whenever|after|before|until|till)\s)/i).map((c) => c.trim().replace(/^[-*•]\s+/, "")).filter(Boolean);
   let words: string | null = null;
   let waits = false;
   for (const c of clauses) {
     const plain = c.replace(/^(?:but|though|although|and|then)\s+/i, "");
-    const about = colonClause(plain);
+    const about = colonClause(plain, o.reports === true);
     if (about === "unclear") words ??= plain;
     if (about === "waits") waits = true;
   }
