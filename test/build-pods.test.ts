@@ -619,7 +619,7 @@ test("a running step's output reaches the task log while it runs, each line once
 
 test("every pod of a task uses the AutoCraft image its first pod had, though a deploy moves the runner's image mid-task", async () => {
   const d = await connectDb(":memory:");
-  watchRepoOwners(d);
+  await watchRepoOwners(d);
   await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
   await putRepos(d, { name: "app", visibility: "public" });
   await createEnv(d, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { capacity: "fixed", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
