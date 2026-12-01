@@ -29,7 +29,21 @@ export async function isOutsidePush(ctx: PassCtx, train: Train, mainHead: string
   return !stackOf(train).some((c) => c.tip === mainHead);
 }
 
-/** Invalidates and rebuilds the train on `mainHead`, and records the head as accepted (by `outside`). Returns the train after. */
+/**
+ * Whether the train's cars stand on a head that is not the default branch's: the bottom car is not built on `mainHead`, and
+ * `mainHead` is no car tip (a landing not recorded yet). The pass handles it as an outside push, whatever the mark says: a pass that
+ * stopped between the mark and the rebuild, or a mark written by first sight, leaves such a train.
+ */
+export function stranded(train: Train, mainHead: string): boolean {
+  const stack = stackOf(train);
+  return stack.length > 0 && stack[0]!.base !== mainHead && !stack.some((c) => c.tip === mainHead);
+}
+
+/**
+ * Invalidates and rebuilds the train on `mainHead`, then records the head as accepted (by `outside`): a stop or failure before the
+ * rebuild leaves the old mark, so the next pass sees the outside push again. Returns the train after (unchanged when the head could
+ * not be fetched).
+ */
 export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string, o: RebuildOptions = {}): Promise<Train> {
   const reason = `the default branch moved to ${short(mainHead)} outside the merge queue; rebuilt on it`;
   ctx.log(`merge ${ctx.repo}: ${reason}`);
@@ -40,11 +54,18 @@ export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string
     return train;
   }
   const mark: MainMark = { sha: mainHead, by: "outside", at: ctx.now.toISOString() };
+  if (stackOf(train).length) {
+    // The new head must be in the cache before cars are built on it.
+    try {
+      if (!o.build) await ctx.git.fetchMain(ownerOf(ctx.repo), ctx.repo, await branchOf(ctx.db, ctx.repo));
+    } catch (e) {
+      ctx.log(`merge ${ctx.repo}: the default branch could not be fetched: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}; the next pass rebuilds`);
+      return train;
+    }
+    train = await rebuildFrom(ctx, { ...train, main: mark }, 0, mainHead, reason, o);
+  }
   await saveMainMark(ctx.db, ctx.repo, mark);
-  if (!stackOf(train).length) return { ...train, main: mark };
-  // The new head must be in the cache before cars are built on it.
-  if (!o.build) await ctx.git.fetchMain(ownerOf(ctx.repo), ctx.repo, await branchOf(ctx.db, ctx.repo));
-  return await rebuildFrom(ctx, { ...train, main: mark }, 0, mainHead, reason, o);
+  return { ...train, main: mark };
 }
 
 export type RebuildOptions = {

@@ -12,7 +12,7 @@
 //
 // Every ejection is a merge_ejections row whose outcome is settled by the rebuilt cars: `held` when the failure left with the PR,
 // `wrong` when it stayed. decideFailure is pure; handleFailures reads the facts, decides and carries the verdict out.
-import { loadCars, loadEjections, loadTrain, openBurst, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/train.ts";
+import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, openBurst, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import type { FailingTest } from "../../item/contract.ts";
@@ -20,9 +20,10 @@ import { optionalChecks } from "../../optional-checks.ts";
 import { readFailure, type CiFailure } from "../../task/ci-logs.ts";
 import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.ts";
 import { buildCar } from "./build.ts";
+import { failingOf as storedFailing, UNREPORTED_NOTE } from "./ci.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
-import { carBaseline, handleRedMain, newFailures, outsideFailures } from "./redmain.ts";
+import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures } from "./redmain.ts";
 import { resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
 
@@ -131,7 +132,7 @@ const noCulprit = (v: FailureVerdict): boolean =>
 /** A car's new failures against its baseline (redmain.ts), or `unread` while either side's log is not read. */
 async function newOf(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): Promise<FailingTest[] | "unread"> {
   if (o.newFailuresOf) return o.newFailuresOf(ctx, train, car);
-  const [tip, base] = await Promise.all([ctx.ci.failing(car), carBaseline(ctx, train, car)]);
+  const [tip, base] = await Promise.all([ctx.ci.failing(car), carBaseline(ctx, train, car, o.readings)]);
   if (tip === "unread" || base.failing === "unread") return "unread";
   return newFailures(tip, base.failing);
 }
@@ -262,6 +263,8 @@ const WAIT_NOTE: Record<Extract<FailureVerdict, { kind: "wait" }>["why"], string
   "log-unread": "its CI failed; it waits until the failure log can be read",
   "rerun-running": "its failed jobs were rerun; it waits for the rerun",
   "tip-run": "its CI failed with nothing new against its base",
+  // Starts with OUTSIDE_NOTE: the car stays marked as sent to the red-main check.
+  "main-rerun": `${OUTSIDE_NOTE}; it waits for CI on the default branch's tip`,
 };
 
 const list = (ns: readonly number[]): string => ns.map((n) => `#${n}`).join(", ");
@@ -341,7 +344,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     const summary = `${OUTSIDE_NOTE}: ${verdict.failing.slice(0, 3).map((t) => t.id).join(", ")}; CI runs once on the default branch's tip`;
     if (ctx.dryRun) return dry(`wait: ${summary}`);
     await note(summary);
-    await handleRedMain(ctx, train, verdict.failing);
+    await handleRedMain(ctx, train, car, verdict.failing);
     return train;
   }
   const idx = train.cars.findIndex((c) => c.id === car.id);
@@ -448,8 +451,11 @@ async function settleGreen(ctx: PassCtx, train: Train, readings: ReadonlyMap<num
       if (lineage.length) { await settleEjections(ctx.db, lineage.map((e) => e.id), "held"); ctx.log(`  ${car.branch}: green without ${list(lineage.map((e) => e.number))}: their ejections held`); }
     }
     if (car.ciReruns > 0) {
-      const failing = await ctx.ci.failing(car);
-      if (failing !== "unread") await learnFlakes(ctx.db, ctx.repo, car.tip, passedSince(failing, new Set(failing.flatMap((t) => (t.check ? [t.check] : [])))), ctx.now);
+      // What failed before the rerun is the read stored then; a read of the green tip now names nothing that failed.
+      const stored = await loadPrHeadFailures(ctx.db, ctx.repo, car.tip);
+      if (stored?.state !== "read" || !car.ciRerunAt || stored.readAt > car.ciRerunAt) continue;
+      const failing = storedFailing(stored.keys);
+      await learnFlakes(ctx.db, ctx.repo, car.tip, passedSince(failing, new Set(failing.flatMap((t) => (t.check ? [t.check] : [])))), ctx.now);
     }
   }
 }
@@ -465,11 +471,23 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
   const car = train.cars[idx]!;
   const reading = readings.get(car.id)!;
   const facts = await failureFacts(ctx, train, car, reading, { ...o, readings });
-  if (facts.failing !== "unread" && !facts.failing.length) return train;
+  if (facts.failing !== "unread" && !facts.failing.length) {
+    // Nothing new: the landing decides once everything ended, which a required check that never reports keeps from happening.
+    if (reading.unreported?.length && !ctx.dryRun) {
+      const summary = `${UNREPORTED_NOTE}: ${reading.unreported.join(", ")}`;
+      if (car.summary !== summary) await updateCars(ctx.db, [{ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH }]);
+    }
+    return train;
+  }
   let verdict = decideFailure(car, reading, facts, { ...ctx.params, runs: Math.max(2, ctx.params.runs - idx) });
-  if (noCulprit(verdict)) {
-    const out = await outsideOf(ctx, car, facts);
-    if (out.length) verdict = { kind: "outside", failing: out };
+  if (noCulprit(verdict) && facts.failing !== "unread") {
+    // A car already sent to the red-main check waits for the run on the default branch's tip before it is split or ejected.
+    if (car.summary?.startsWith(OUTSIDE_NOTE)) {
+      if (await mainRerunWaits(ctx, train, car, facts.failing, car.updatedAt)) verdict = { kind: "wait", why: "main-rerun" };
+    } else {
+      const out = await outsideOf(ctx, car, facts);
+      if (out.length) verdict = { kind: "outside", failing: out };
+    }
   }
   // A rebuilt car at the top of its rebuild that fails, but not the way its parent did: the ejections behind it held.
   if (verdict.kind !== "wait" && !facts.wrong.length && !facts.belowRunning && car.parentId !== null && topOfLineage(train, car) && !ctx.dryRun) {

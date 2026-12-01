@@ -285,6 +285,25 @@ export async function loadCarsNoted(db: Db, prefix: string): Promise<Car[]> {
   return rows.map(toCar);
 }
 
+/**
+ * The repo's cars in a row, newest first among those created at or after `since`, that ended because their CI never started (state
+ * failed, summary starting with `prefix`), up to the newest car whose integration PR opened, and when the last of them ended. 1 statement.
+ */
+export async function loadPublishFailures(db: Db, repo: string, since: string, prefix: string): Promise<{ count: number; lastAt: string | null }> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_batches").select(["state", "pr_number", "summary", "updated_at"]).where("repo", "=", repo)
+    .where("created_at", ">=", since).where("burst_id", "is not", null).orderBy("id", "desc").limit(50), { label: "merge.publishFailures" });
+  let count = 0;
+  let lastAt: string | null = null;
+  for (const r of rows) {
+    if (r.pr_number !== null) break;
+    if (r.state !== "failed" || !(r.summary ?? "").startsWith(prefix)) continue;
+    count++;
+    if (lastAt === null || r.updated_at > lastAt) lastAt = r.updated_at;
+  }
+  return { count, lastAt };
+}
+
 /** An ended car whose integration branch was pushed and is not deleted yet. */
 export type EndedCarBranch = { id: number; branch: string; fork: string; prNumber: number | null; state: BatchState };
 

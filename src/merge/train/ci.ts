@@ -41,6 +41,8 @@ export const MEMBER_LEFT = "a PR in the car was closed, merged, pushed to or tur
 export const CAR_ENDED = "the car ended while its PR was opened";
 /** start() refuses with this when a member is no longer in the merge queue at its car head, or the repo's writes are refused. */
 export const NOT_GRANTED = "not every PR in the car is in the merge queue at its car head";
+/** The summary of a car a required check never reports on: the repository's checks, not a PR, hold it. */
+export const UNREPORTED_NOTE = "a required check never reports on merge cars; the car waits for the repository's checks";
 /** The job a no-CI repo's tip build fails as (FirstFailure.job, prefix). */
 export const TIP_BUILD_JOB = "AutoCraft tip build";
 
@@ -60,8 +62,11 @@ export type TipJob = { name: string; status: string; conclusion: string | null; 
 export type TipFacts = { sha: string; checks: TipCheck[]; statuses: TipStatus[]; runs: TipRun[]; jobs: ReadonlyMap<number, TipJob[]> };
 /** `optional`: the repo's optional checks; `required`: checks the default branch's rules require (null: the rules could not be read). */
 export type TipRules = { optional: ReadonlySet<string>; required: ReadonlySet<string> | null };
-/** The tip as judged: its state, its first failed job, and why it is not green (null when it is). */
-export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; unreported?: string[] };
+/**
+ * The tip as judged: its state, its first failed job, and why it is not green (null when it is). `ended`: everything that counts has
+ * ended (no check, status or run still going, none waiting for approval, every required check reported); a failed tip may not have.
+ */
+export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[] };
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
 const PASSED = new Set(["success", "skipped", "neutral"]);
@@ -132,19 +137,24 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     if (badJobs.length && badJobs.every((j) => optional.has(j.name))) continue;
     if (!badJobs.length) fail(r.id, `${r.name}: ${result || "no result"}`, r.completedAt);
   }
-  const first = failures.length ? failures.reduce((a, b) => (b.at < a.at ? b : a)) : null;
-  if (first) return { state: "failed", first, why: `failed: ${failures.map((x) => x.job).join(", ")}` };
-  if (approval.length) return { state: "approval", first: null, why: `waiting for a maintainer's approval: ${approval.join(", ")}` };
-  if (!checks.length && !f.statuses.length && !f.runs.length) return { state: "none", first: null, why: "no check has reported" };
-  if (pending.length) return { state: "pending", first: null, why: `not finished: ${pending.join(", ")}` };
+  const any = checks.length > 0 || f.statuses.length > 0 || f.runs.length > 0;
   const reported = new Set([...checks.map((c) => c.name), ...f.statuses.map((s) => s.context)]);
   const missing = [...required].filter((n) => !reported.has(n));
-  if (missing.length) return { state: "pending", first: null, why: `a required check never reported: ${missing.join(", ")}`, unreported: missing };
+  // A required check that never reported once everything else ended: named, so the car waits on the repo's checks.
+  const settled = any && !pending.length && !approval.length;
+  const unreported = settled && missing.length ? { unreported: missing } : {};
+  const ended = settled && !missing.length;
+  const first = failures.length ? failures.reduce((a, b) => (b.at < a.at ? b : a)) : null;
+  if (first) return { state: "failed", first, why: `failed: ${failures.map((x) => x.job).join(", ")}`, ended, ...unreported };
+  if (approval.length) return { state: "approval", first: null, why: `waiting for a maintainer's approval: ${approval.join(", ")}`, ended };
+  if (!any) return { state: "none", first: null, why: "no check has reported", ended };
+  if (pending.length) return { state: "pending", first: null, why: `not finished: ${pending.join(", ")}`, ended };
+  if (missing.length) return { state: "pending", first: null, why: `a required check never reported: ${missing.join(", ")}`, ended, ...unreported };
   if (!succeeded) {
     const why = "no check succeeded (only skipped or neutral)";
-    return { state: "failed", first: { runId: 0, job: why, at: now }, why };
+    return { state: "failed", first: { runId: 0, job: why, at: now }, why, ended };
   }
-  return { state: "green", first: null, why: null };
+  return { state: "green", first: null, why: null, ended };
 }
 
 // ---- failing sets -----------------------------------------------------------------
@@ -296,7 +306,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return g;
   }
 
-  const reading = (state: CarCiState, first: FirstFailure | null = null): CarCiReading => ({ state, runs: [], first, at: at() });
+  const reading = (state: CarCiState, first: FirstFailure | null = null): CarCiReading => ({ state, runs: [], first, at: at(), ended: state === "green" || state === "failed" });
 
   /**
    * The check of a car in a repo with no CI: AutoCraft's build and test of its tip. Green once a build passed, or when the tip has no
@@ -444,7 +454,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (ids.join() !== [...car.runIds].sort((a, b) => a - b).join()) set.runIds = ids;
       if (judged.first && car.firstFailedAt === null) { set.firstFailedAt = judged.first.at; set.failedJob = judged.first.job; }
       if (Object.keys(set).length) await updateCars(db, [{ id: car.id, at: at(), set }]);
-      return { state: judged.state, runs, first: judged.first, at: at(), ...(judged.unreported ? { unreported: judged.unreported } : {}) };
+      return { state: judged.state, runs, first: judged.first, at: at(), ended: judged.ended, ...(judged.unreported ? { unreported: judged.unreported } : {}) };
     },
 
     async failing(car) {

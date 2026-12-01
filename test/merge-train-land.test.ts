@@ -9,9 +9,9 @@ import { test } from "node:test";
 import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
-import { loadTrain, openBurst, saveMainMark, updateCars } from "../src/data/merge/train.ts";
+import { loadTrain, openBurst, recordEjections, saveMainMark, updateCars } from "../src/data/merge/train.ts";
 import { land, planLanding } from "../src/merge/train/land.ts";
-import { handleOutside, isOutsidePush } from "../src/merge/train/outside.ts";
+import { handleOutside, isOutsidePush, stranded } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import type { BuildInput } from "../src/merge/train/build.ts";
@@ -66,14 +66,20 @@ async function queue(db: Db, prs: { number: number; head: string }[]): Promise<W
   return prs.map((p) => ({ item: { repo: REPO, number: p.number }, head: p.head, approver: null, queuedAt: T0, rank: {} as Waiting["rank"], redMain: null, resolution: null }));
 }
 
-/** GitHub's live read of each PR: open at the head the test says. */
-const querier = (heads: Map<number, string>) => ({
-  query: async (q: string) => {
-    const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)![1]);
-    return { repository: { [`pr${number}`]: { number, state: "OPEN", isDraft: false, headRefOid: heads.get(number), mergeable: "MERGEABLE", maintainerCanModify: false } } };
-  },
-  spent: 0, remaining: 5000,
-});
+/** GitHub's live read of each PR: open at the head the test says (a function: the head at each read in turn). */
+const querier = (heads: Map<number, string | ((read: number) => string)>) => {
+  const reads = new Map<number, number>();
+  return {
+    query: async (q: string) => {
+      const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)![1]);
+      const n = (reads.get(number) ?? 0) + 1;
+      reads.set(number, n);
+      const h = heads.get(number);
+      return { repository: { [`pr${number}`]: { number, state: "OPEN", isDraft: false, headRefOid: typeof h === "function" ? h(n) : h, mergeable: "MERGEABLE", maintainerCanModify: false } } };
+    },
+    spent: 0, remaining: 5000,
+  };
+};
 
 function fakeCi() {
   const calls: { op: string; car: number }[] = [];
@@ -110,7 +116,7 @@ async function twoCars(w: W) {
   return { m0, c1, c2, cars: [a!, b!], waiting, heads: new Map([[1, pr1], [2, pr2]]) };
 }
 
-function ctxOf(w: W, waiting: Waiting[], heads: Map<number, string>, ci: CarCi, events: MergeEvent[], git: PassCtx["git"] = w.git): PassCtx {
+function ctxOf(w: W, waiting: Waiting[], heads: Map<number, string | ((read: number) => string)>, ci: CarCi, events: MergeEvent[], git: PassCtx["git"] = w.git): PassCtx {
   const now = new Date(T0);
   return {
     db: w.db, repo: REPO, ci, git, params: {} as PassCtx["params"], queue: waiting, now, dryRun: false, log: () => {},
@@ -159,6 +165,61 @@ test("the fast-forward refuses when the default branch moved since the plan, and
   const refused = events.filter((e) => e.kind === "refused");
   assert.deepEqual(refused.map((e) => e.item.number).sort(), [1, 2]);
   assert.ok(refused.every((e) => e.canClear), "a moved branch is no refusal a person must clear");
+  w.db.close();
+});
+
+test("a PR ejected at its head is refused at the landing in any later pass, so a car holding it does not land", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  // PR 2 was ejected at this head earlier (another pass, or before a restart) and is still in the queue snapshot there.
+  await recordEjections(w.db, [{ repo: REPO, number: 2, head: heads.get(2)!, car: cars[1]!.id, at: T0, source: "trace", reason: "its change breaks a test" }]);
+  const { ci } = fakeCi();
+  const events: MergeEvent[] = [];
+  const train = await loadTrain(w.db, REPO);
+  await land(ctxOf(w, waiting, heads, ci, events), train, planLanding(train, new Set([cars[1]!.id]), m0));
+  assert.equal(await w.remoteMain(), m0, "the default branch did not move");
+  assert.deepEqual(await merged(w.db), []);
+  assert.ok(!events.some((e) => e.kind === "merged"));
+  assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [2], "the ejected PR leaves the car");
+  w.db.close();
+});
+
+test("a PR pushed to between the landing's guard and its fast-forward is not recorded merged", async () => {
+  const w = await world();
+  const { m0, c2, cars, waiting, heads } = await twoCars(w);
+  const pr2 = heads.get(2)!;
+  const moved = "f".repeat(40);
+  // The guard reads PR 2 at its car head; the read after the push shows the contributor's new head.
+  const live = new Map<number, string | ((read: number) => string)>([[1, heads.get(1)!], [2, (n) => (n === 1 ? pr2 : moved)]]);
+  const { ci } = fakeCi();
+  const events: MergeEvent[] = [];
+  const train = await loadTrain(w.db, REPO);
+  await land(ctxOf(w, waiting, live, ci, events), train, planLanding(train, new Set([cars[1]!.id]), m0));
+  assert.equal(await w.remoteMain(), c2, "the car landed");
+  assert.deepEqual(events.filter((e) => e.kind === "merged").map((e) => e.item.number), [1]);
+  assert.deepEqual(await merged(w.db), [1], "only the PR GitHub shows at its landed head is recorded merged");
+  const left = events.filter((e) => e.kind === "left-car");
+  assert.deepEqual(left.map((e) => e.item.number), [2], "the moved PR goes back to the item core");
+  w.db.close();
+});
+
+test("an outside push whose head cannot be fetched keeps the old mark, and a train left on an old head is found stranded", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  const outside = await w.commit("someone else's push", m0);
+  const { ci, calls } = fakeCi();
+  const events: MergeEvent[] = [];
+  const train = await loadTrain(w.db, REPO);
+  const failing = Object.create(w.git) as PassCtx["git"];
+  failing.fetchMain = async () => { throw new Error("network down"); };
+  const after = await handleOutside(ctxOf(w, waiting, heads, ci, events, failing), train, outside, { who: { name: "t", email: "t@example.com" } });
+  assert.deepEqual(after, train, "nothing was rebuilt");
+  assert.deepEqual(calls, [], "no car was closed");
+  assert.equal((await loadTrain(w.db, REPO)).main?.sha, m0, "the mark stays on the old head, so the next pass sees the outside push again");
+  // A mark already on the new head (written before the rebuild by an older pass) with cars on the old one: the pass rebuilds it.
+  assert.equal(stranded({ ...train, main: { sha: outside, by: "outside", at: T0 } }, outside), true);
+  assert.equal(stranded(train, m0), false);
+  assert.equal(stranded(train, cars[0]!.tip), false, "a car's tip on the default branch is a landing to record, not a stranded train");
   w.db.close();
 });
 

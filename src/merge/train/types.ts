@@ -244,10 +244,12 @@ export type FirstFailure = { runId: number; job: string; at: string };
  */
 export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
 /**
- * `unreported`: required checks that never reported on the tip once everything else ended (state `pending`): a setup problem of the
- * repo's checks, not of a PR, so the car waits and is never ejected or split for it.
+ * `ended`: everything on the tip that counts has ended: no run, check or status still going, none waiting for approval, and every
+ * required check reported. A `failed` reading comes at the first failure and may not have ended; landing on no new failures needs it.
+ * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
+ * of a PR, so a car that did not fail waits and is never ejected or split for it.
  */
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; unreported?: string[] };
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[] };
 
 /** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). */
 export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };
@@ -303,7 +305,7 @@ export type FailureFacts = {
  * the failure points outside the car (redmain.ts takes it). `requeue`: PRs whose earlier ejection was wrong, back to the queue.
  */
 export type FailureVerdict =
-  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "tip-run" }
+  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "tip-run" | "main-rerun" }
   | { kind: "rerun"; why: "known-flake" | "model-flake" | "single"; runIds: number[]; requeue?: number[] }
   | { kind: "eject"; culprits: Culprit[] }
   | { kind: "split"; parts: CarMember[][]; requeue?: number[] }

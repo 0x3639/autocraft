@@ -49,9 +49,12 @@ export function planLanding(train: Train, green: ReadonlySet<number>, mainHead: 
   return { kind: "car", car: stack[top]!.id, tip: stack[top]!.tip, expected: mainHead, carried: stack.slice(0, top).map((c) => c.id) };
 }
 
-/** A car of one: the queue's first PR, when the train is empty, its head descends from `mainHead` and its CI there is green. */
-export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string): Promise<LandPlan> {
-  const first = ctx.queue[0];
+/**
+ * A car of one: the queue's first PR not in `gone` (`<n>@<head>`: ejected or landed in this pass), when the train is empty, its head
+ * descends from `mainHead` and its CI there is green.
+ */
+export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string, gone: ReadonlySet<string> = new Set()): Promise<LandPlan> {
+  const first = ctx.queue.find((w) => !gone.has(`${w.item.number}@${w.head}`));
   if (train.cars.length || !first || first.resolution) return { kind: "none" };
   let head: string;
   try {
@@ -145,17 +148,35 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       return train;
     }
     ctx.log(`merge ${repo}: the default branch fast-forwarded to ${short(tip)} (${landing.map((c) => c.branch).join(", ")})`);
-    return await record(ctx, train, landing, tip);
+    return await record(ctx, train, landing, tip, await movedOff(ctx, members));
   } finally {
     await release();
   }
 }
 
 /**
- * Records `landing` (bottom first) as landed at `sha`: the train's mark (written first, so a stop after it leaves the cars for
- * `landedAlready`), the cars below the top cancelled, each car merged with its members, and a `merged` event per member.
+ * The members GitHub shows at another head after the push (a push to the PR between guardLand and the fast-forward): their commits
+ * up to the landed head are on the default branch, the newer ones are not. A PR GitHub shows merged, or still at the landed head (it
+ * marks it merged shortly), landed; so does one whose read failed, which the sweep and the mirror revive if GitHub keeps it open.
  */
-async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: string): Promise<Train> {
+async function movedOff(ctx: PassCtx, members: readonly CarMember[]): Promise<Map<number, string>> {
+  const live = liveOf(ctx.db, ctx.deps.querier);
+  const out = new Map<number, string>();
+  for (const m of members) {
+    let r: Awaited<ReturnType<typeof live>>;
+    try { r = await live(ctx.repo, m.number); } catch { continue; }
+    if (r && r.state !== "MERGED" && r.head !== m.head) out.set(m.number, r.head);
+  }
+  return out;
+}
+
+/**
+ * Records `landing` (bottom first) as landed at `sha`: the train's mark (written first, so a stop after it leaves the cars for
+ * `landedAlready`), the cars below the top cancelled, each car merged with its members, and a `merged` event per member. A member in
+ * `moved` (its PR moved to a newer head while it landed) is not recorded merged: it leaves the car and the item core takes up its
+ * new head.
+ */
+async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: string, moved: ReadonlyMap<number, string> = new Map()): Promise<Train> {
   const repo = ctx.repo;
   const at = ctx.now.toISOString();
   const mark: MainMark = { sha, by: "train", at };
@@ -168,10 +189,19 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
   for (const c of landing) {
     await recordCarLanded(ctx.db, {
       car: c.id, at, mainSha: sha, runId, by: ACTOR,
-      members: c.members.map((m) => ({ number: m.number, head: m.head, path: approver.get(m.number) === null ? "rule" : "maintainer" })),
+      members: c.members.filter((m) => !moved.has(m.number)).map((m) => ({ number: m.number, head: m.head, path: approver.get(m.number) === null ? "rule" : "maintainer" })),
     });
   }
-  for (const c of landing) for (const m of c.members) await ctx.emit({ kind: "merged", item: { repo, number: m.number }, head: m.head, sha, by: null });
+  for (const c of landing) {
+    for (const m of c.members) {
+      const now = moved.get(m.number);
+      if (now === undefined) await ctx.emit({ kind: "merged", item: { repo, number: m.number }, head: m.head, sha, by: null });
+      else {
+        ctx.log(`  ${repo}#${m.number}: pushed to while it landed; ${short(m.head)} is on the default branch, ${short(now)} is not`);
+        await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: `its head moved to ${short(now)} while the car landed: the commits up to ${short(m.head)} are on the default branch, the newer ones are not` });
+      }
+    }
+  }
   const gone = new Set(landing.map((c) => c.id));
   return { ...train, main: mark, cars: train.cars.filter((c) => !gone.has(c.id)) };
 }

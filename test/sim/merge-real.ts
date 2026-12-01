@@ -329,7 +329,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         if (ids.join() !== [...car.runIds].sort((x, y) => x - y).join()) set.runIds = ids;
         if (r.first && car.firstFailedAt === null) { set.firstFailedAt = r.first.at; set.failedJob = r.first.job; }
         if (Object.keys(set).length) await updateCars(db, [{ id: car.id, at: stamp(), set }]);
-        return { state: r.state, runs, first: r.first, at: stamp() };
+        return { state: r.state, runs, first: r.first, at: stamp(), ended: runs.length > 0 && runs.every((x) => x.conclusion !== null) };
       },
       async failing(car) {
         return failingOf(car.tip);

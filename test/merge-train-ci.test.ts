@@ -7,7 +7,7 @@ import { loadCars, openBurst } from "../src/data/merge/train.ts";
 import { savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import type { ExecResult } from "../src/github/exec.ts";
 import type { Querier } from "../src/mirror.ts";
-import { githubCarCi } from "../src/merge/train/ci.ts";
+import { githubCarCi, judgeTip, type TipFacts } from "../src/merge/train/ci.ts";
 import { newAgainst } from "../src/mainci/no-new.ts";
 import type { TrainDeps } from "../src/merge/train/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
@@ -108,4 +108,23 @@ test("a car's failing set counts only failures its base does not have", async ()
   assert.deepEqual(newAgainst(await failing(1), base), [], "the base's own failure is not new");
   assert.deepEqual(newAgainst(await failing(2), base).map((f) => f.id), ["lexer::eof"], "a failure the base does not have is new");
   assert.equal(newAgainst(await failing(3), await failing(3)).length, 1, "a failure that names nothing to compare is always new");
+});
+
+test("a failed tip has ended only when nothing on it still goes, waits for approval or is a required check that never reported", () => {
+  const at = "2026-12-01T10:05:00Z";
+  const facts = (o: Partial<TipFacts>): TipFacts => ({ sha: sha("f"), checks: [], statuses: [], runs: [], jobs: new Map(), ...o });
+  const failed = { name: "test", status: "completed", conclusion: "failure", at, runId: null };
+  const rules = { optional: new Set<string>(), required: new Set(["test", "build"]) };
+  const judge = (o: Partial<TipFacts>) => judgeTip(facts(o), rules, NOW);
+  const build = { name: "build", status: "completed", conclusion: "success", at, runId: null };
+
+  const otherApp = judge({ checks: [failed, { ...build, status: "in_progress", conclusion: null }] });
+  assert.equal(otherApp.state, "failed", "the first failure fails the tip at once");
+  assert.equal(otherApp.ended, false, "another app's check still runs");
+  assert.equal(judge({ checks: [failed, build], statuses: [{ context: "deploy", state: "pending", at }] }).ended, false, "a commit status is pending");
+  assert.equal(judge({ checks: [failed, build, { ...build, name: "fork", conclusion: "action_required" }] }).ended, false, "a run waits for approval");
+  const missing = judge({ checks: [failed] });
+  assert.equal(missing.ended, false, "a required check never reported");
+  assert.deepEqual(missing.unreported, ["build"]);
+  assert.equal(judge({ checks: [failed, build] }).ended, true);
 });
