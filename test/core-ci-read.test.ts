@@ -98,6 +98,15 @@ test("a PR whose checks all ran skipped is not read again while GitHub's rollup 
   assert.equal(ciReadIsDue({ ...row, anyChecks: false }, later), true, "no stored checks against a SUCCESS rollup is a change");
 });
 
+test("a queued PR whose rollup is PENDING only for AutoCraft's own merge check is not read again", () => {
+  const later = Date.now();
+  const fetchedAt = new Date(later - 2 * CI_READ_MS).toISOString();
+  const row = { repo: "app", number: 1, waitKind: "ci", waitRef: "queue:app", head: HEAD, ciState: "PENDING", checksHead: HEAD, overall: "success", mergeable: "MERGEABLE", fetchedAt, anyChecks: true };
+  assert.equal(ciReadIsDue({ ...row, ownPending: true }, later), false, "our in-progress check is the pending one");
+  assert.equal(ciReadIsDue(row, later), true, "without our check, PENDING against green is a change");
+  assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "failure" }, later), true, "a stored failure would roll up as FAILURE");
+});
+
 test("one CI read packs several repos' due PRs into queries of at most the per-query limit; a repo with no known owner fails alone", async () => {
   const w = await world();
   await putRepos(w.db, { name: "lib", visibility: "public", default_branch: "main" });
