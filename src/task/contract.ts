@@ -85,7 +85,12 @@ export type TaskTrigger = {
   batchResolve?: true;
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
+  /** The event key of the person's command or answer that asked for the task (`read:<message key>` for a message read later): a withdraw of it names it. */
+  said?: string;
 };
+
+/** The task (or waiting request) was asked for by the person's command, answer or message under the event key `said`; a message read later asks under `read:<said>`. */
+export const askedBy = (trigger: Pick<TaskTrigger, "said">, said: string): boolean => trigger.said === said || trigger.said === `read:${said}`;
 
 /** What `next()` or a command asks to start. */
 export type TaskSpec = {

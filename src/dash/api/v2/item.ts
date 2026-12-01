@@ -4,6 +4,7 @@ import { loadCards } from "../../../data/views/core-items.ts";
 import { loadItems } from "../../../data/mirror/index.ts";
 import { loadDuplicatesOf } from "../../../data/triage/index.ts";
 import { markNotesRead } from "../../../data/item/index.ts";
+import { loadHoldStatus } from "../../../data/intake/index.ts";
 import { talkFor } from "../../../runner/core-route.ts";
 import { commandsText } from "../../../item/line.ts";
 import { view } from "../../../item/view.ts";
@@ -50,9 +51,9 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   await needVisible(db, req, item.repo);
   const v = await view(db, item);
   if (!v) throw new HttpError(404, `no item ${refOf(item)} on the core`);
-  const [r, cards, canAct, duplicates] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo), duplicatesOf(db, item)]);
+  const [r, cards, canAct, duplicates, holds] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo), duplicatesOf(db, item), loadHoldStatus(db, [item])]);
   const talk = canAct ? await talkFor(db, req.user.login, item) : null;
-  return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, duplicates });
+  return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, duplicates, heldOutside: holds.get(refOf(item))?.reason != null });
 }
 
 /** The partners of the item's `duplicate` pairs that the mirror holds, the one kept as the main item first, then by number. */

@@ -5,11 +5,12 @@ import { SKILLS, type Risk } from "../skills/registry.ts";
 import { COMMANDS, WEIGHT_HELP, YES_WORDS } from "./vocab.ts";
 
 /**
- * The score from which a reading runs without asking, by the plan's risk (design 6): low (review, a question, a weight) 0.8, medium
- * (fix-up, implement, hold, free-form work) 0.9, high (merge, close, a yes that merges) 0.9: a merge or close also needs Jev's text-only
- * score. Every reading also needs READ_MARGIN.
+ * The score from which a reading runs without asking, by the plan's risk (design 6), tuned on the router eval: low (review, a question,
+ * a weight) 0.75, medium (fix-up, implement, hold, free-form work) 0.8, high (merge, close, a yes that merges) 0.8: a merge or close
+ * also needs Jev's text-only score at the bar. Every reading also needs READ_MARGIN. Below 0.8 Jev's bare fix-up of a message that
+ * names parts or describes its own change runs in the eval.
  */
-export const READ_BARS: Readonly<Record<Risk, number>> = { low: 0.8, medium: 0.9, high: 0.9 };
+export const READ_BARS: Readonly<Record<Risk, number>> = { low: 0.75, medium: 0.8, high: 0.8 };
 /** The lead a reading must have over Jev's next most probable choice to run without asking. */
 export const READ_MARGIN = 0.2;
 /** The score from which the next most probable command is proposed beside the chosen one. */
@@ -31,6 +32,8 @@ export type ReadItem = {
   kind: "issue" | "pull request";
   /** The state of AutoCraft's work on it: "not started", "running", "waiting", "stopped" and so on. */
   work: string;
+  /** An issue with a current plan and no implementation yet: words about what to build or how are changes to its plan. */
+  planned?: true;
   /** The open question's recommendation, when one is open. */
   question?: string;
   /** The parts of its plan (the review's findings) by number, with or without an open question. */
@@ -55,8 +58,8 @@ export const READ_VOCABULARY = [
   "- skills: run these skills in order. Each is {\"skill\": name, \"instructions\": the message's own words for it or null, \"parts\": plan part numbers or null}; close may carry \"reason\" (completed, not planned, duplicate of #n), autorepin and ignore a \"target\" pull request. A merge in the list approves the merge. \"weight\" sets the priority, else null. \"answersQuestion\": true when the message answers the open question.",
   `- answer-yes: run the open recommendation as it stands (yes, ${YES_WORDS.filter((w) => w !== "yes").slice(0, 6).join(", ")} and the like). Only when a question is open.`,
   "- question: the message only asks a question about the item and asks for nothing to be done; \"text\" is the message.",
-  "- request: the message asks for a change no skill covers; \"text\" is the message.",
-  "- unclear: the message hedges, sets a condition AutoCraft cannot check, says not to do something other than stop, or mixes a question with a request.",
+  "- request: the message asks for a change no skill covers; \"text\" is the message. On an item with \"planned\": true, words about what to build or how to build it are changes to its plan: plan, with the message as its instructions, unless the message asks to implement.",
+  "- unclear: the message hedges, sets a condition AutoCraft cannot check, mixes a question with a request, or says only what not to do. A message that says what not to do and also what to do asks for what to do: \"address the comments, no merge\" is fix-up, \"skip the merge, look at it again\" is review.",
 ].join("\n");
 
 export const READ_QUESTION = "Does the message ask AutoCraft to run this command? Yes when it asks for the same steps in any words, however short, polite or casual (merge it, ship it, close this out), and when every condition it sets is one that `workflow` says AutoCraft meets anyway, such as green CI before a merge or a clean review before the merge. No when it asks for more or fewer steps than the command, hedges, says not to run a step of the command, puts one of its steps off to a later time or to another person, sets a condition that `workflow` does not cover, asks a question, or contradicts itself. Approval or politeness beside the command (looks good, lgtm, sounds good, please, go ahead) asks for nothing more. Land, ship and get it in mean merge.";

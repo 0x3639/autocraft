@@ -1491,6 +1491,8 @@ export interface MaintainRepo {
   on: boolean;
   /** The reader runs the repo: an operator, or a maintainer with write access. */
   canRun: boolean;
+  /** The repo's paused merge breaker, if any: its reason, and whether the reader may resume it (operators, maintainers with write access). */
+  trips: { key: string; text: string; canResume: boolean }[];
   open: number;
   started: number;
   waiting: number;

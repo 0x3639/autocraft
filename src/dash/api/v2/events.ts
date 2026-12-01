@@ -2,13 +2,14 @@
 // the identity each was made as, and the mirror's comments, reviews and timeline events, merged oldest first. A page holds at
 // most `limit` entries; `before` (the response's `older`) reads the ones before it. GET /api/v2/items/:repo/:n/events?before=&limit=
 import { loadCards } from "../../../data/views/core-items.ts";
+import { loadItemRow } from "../../../data/item/index.ts";
 import { loadItemLog, type ItemLog, type LogEvent, type LogWrite } from "../../../data/views/item-log.ts";
 import { GITHUB_ACTIONS } from "../../../github/actions.ts";
 import { t } from "../../../i18n/index.ts";
 import { ownLoginTest } from "../../../github/identity.ts";
 import type { EventKind, ItemKey } from "../../../item/contract.ts";
 import { KIND_WORDS } from "../../../item/next.ts";
-import type { Outcome, Task } from "../../../task/contract.ts";
+import { askedBy, type Outcome, type Task } from "../../../task/contract.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
@@ -28,7 +29,7 @@ const AUTOCRAFT_KINDS: ReadonlySet<EventKind> = new Set(["auto-eligible", "permi
  * bookkeeping: the comment, the push write and the task have entries of their own.
  */
 function groupOf(e: LogEvent): EventGroup {
-  if (e.kind === "command" || e.kind === "answer" || e.kind === "message" || e.kind === "note" || e.kind === "proposal") return "people";
+  if (e.kind === "command" || e.kind === "answer" || e.kind === "message" || e.kind === "note" || e.kind === "proposal" || e.kind === "withdraw") return "people";
   if (e.kind === "reply") return "autocraft";
   if (e.kind === "head-moved") return (e.data as { own?: unknown }).own === true ? "bookkeeping" : "github";
   if (GITHUB_KINDS.has(e.kind)) return "github";
@@ -94,8 +95,9 @@ export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: C
   if (veiled(r, item)) return { item, entries: [], older: null, cost: 0 };
   // One more row than a page from each source tells whether anything is left before the page.
   const log = await loadItemLog(db, item, { atMost: o.before?.at ?? null, limit: o.limit + 1 });
-  const own = await ownLoginTest(db, item.repo);
-  const all = entriesOf(log, r.staff, own).filter((e) => !o.before || earlier(e, o.before));
+  const [own, row] = await Promise.all([ownLoginTest(db, item.repo), loadItemRow(db, item)]);
+  const withdrawer = { login: req.user.login, operator: req.user.role === "operator", waiting: new Set((row?.requests ?? []).flatMap((x) => (x.trigger.said ? [x.trigger.said] : []))) };
+  const all = entriesOf(log, r.staff, own, withdrawer).filter((e) => !o.before || earlier(e, o.before));
   const shown = all.filter((e) => r.sees(e.line) && (e.kind !== "said" || r.sees(e.text)));
   shown.sort((a, b) => (earlier(a, b) ? 1 : earlier(b, a) ? -1 : 0));
   const page = shown.slice(0, o.limit);
@@ -103,9 +105,25 @@ export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: C
   return { item, entries: page.reverse(), older: more && page.length ? cursorOf(page[0]!) : null, cost: log.cost, ...(log.costUnreported > 0 && { costUnreported: log.costUnreported }) };
 }
 
-/** Every entry the log's rows make for a reader (`staff`: operators and maintainers), unordered. */
-export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | null) => boolean): ItemEntry[] {
+/**
+ * Every entry the log's rows make for a reader (`staff`: operators and maintainers), unordered. `withdrawer`: the reader, and the
+ * keys of the requests waiting on the item's row; a person's entry whose work waits for a Task Runner is withdrawable by its sender or an operator.
+ */
+export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | null) => boolean, withdrawer?: { login: string; operator: boolean; waiting: ReadonlySet<string> }): ItemEntry[] {
   const out: ItemEntry[] = [];
+  const queued = [...log.tasks.filter((x) => x.state === "queued").map((x) => x.trigger), ...[...(withdrawer?.waiting ?? [])].map((said) => ({ said }))];
+  const withdrawn = new Map<string, string>();
+  for (const e of log.events) {
+    const said = (e.data as { said?: unknown } | null)?.said;
+    if (e.kind === "withdraw" && typeof said === "string" && e.actor) withdrawn.set(said, e.actor);
+  }
+  const marks = (key: string | null, actor: string | null): { withdrawable?: true; withdrawnBy?: string } => {
+    if (!key) return {};
+    const by = withdrawn.get(key);
+    if (by) return { withdrawnBy: by };
+    const may = !!withdrawer && (withdrawer.operator || (actor !== null && actor.toLowerCase() === withdrawer.login.toLowerCase()));
+    return may && queued.some((x) => askedBy(x, key)) ? { withdrawable: true } : {};
+  };
   const asked = new Set<string>();
   const events = historyFor(log.events, staff);
   // A message's reply is shown under the message; one whose message is not in this page stands alone.
@@ -122,10 +140,10 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
     if (e.kind === "command" || e.kind === "answer" || e.kind === "proposal") {
       const gh = /^request:github:comment:(\d+)$/.exec(e.key ?? "");
       if (gh) asked.add(gh[1]!);
-      out.push({ ...base, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, key: e.key ?? null, waiting: false, to: null });
+      out.push({ ...base, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, key: e.key ?? null, waiting: false, to: null, ...marks(e.key, e.actor) });
     } else if (e.kind === "message") {
       const reply = e.key ? replies.get(e.key) : undefined;
-      out.push({ ...base, kind: "said", via: e.via, text, reply: reply ?? "", answers: null, key: e.key ?? null, waiting: reply === undefined, to: null });
+      out.push({ ...base, kind: "said", via: e.via, text, reply: reply ?? "", answers: null, key: e.key ?? null, waiting: reply === undefined, to: null, ...marks(e.key, e.actor) });
     } else if (e.kind === "note") {
       out.push({ ...base, kind: "said", via: e.via, text, reply: "", answers: null, key: e.key ?? null, waiting: false, to: Array.isArray(d.to) ? d.to.filter((x): x is string => typeof x === "string") : [] });
     } else if (e.kind === "reply" && typeof d.to === "string" && messages.has(d.to)) continue;

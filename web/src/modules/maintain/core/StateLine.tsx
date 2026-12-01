@@ -14,11 +14,12 @@ export function StateLabel({ label, className }: { label: ViewLabel; className?:
 }
 
 /** `children` follow the line, as more markers of the item. */
-export function StateLine({ s, className, children }: { s: Pick<StateFields, "label" | "line" | "delayed">; className?: string; children?: ReactNode }) {
+export function StateLine({ s, className, children }: { s: Pick<StateFields, "label" | "line" | "delayed"> & { heldOutside?: boolean }; className?: string; children?: ReactNode }) {
   return (
     <p className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm", className)}>
       <StateLabel label={s.label} />
       <span className="min-w-0 break-words text-ink/80">{s.line}</span>
+      {s.heldOutside && <Badge tone="warn">{t("Held: outside author")}</Badge>}
       {s.delayed && <Badge tone="warn">{t("Delayed")}</Badge>}
       {children}
     </p>
