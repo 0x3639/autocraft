@@ -361,6 +361,10 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       await ended(it, "closed", SIM_APP, null);
       return "closed";
     },
+    async closeOwn(_db, _item, pr) {
+      const it = itemOf(pr);
+      if (it.state === "open") await ended(it, "closed", SIM_APP, null);
+    },
   };
 
   const redMainGithub: RedMainGithub = {

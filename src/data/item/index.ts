@@ -33,8 +33,8 @@ const keyOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
 
 type StateDbRow = {
   repo: string; number: number | string; kind: string; state: string; goal: string | null; full_review: number | string; after_review: string | null;
-  started_by: string | null; started_at: string | null; started_via: string | null;
-  approved_by: string | null; approved_at: string | null; approved_via: string | null;
+  started_by: string | null; started_at: string | null; started_via: string | null; started_head: string | null;
+  approved_by: string | null; approved_at: string | null; approved_via: string | null; approved_head: string | null;
   accepted_head: string | null; seen_head: string | null; weight: number | string; parts: string;
   author_ask_by: string | null; author_ask_at: string | null; author_ask_via: string | null; author_ask_text: string | null;
   requests: string; merge_head: string | null; merge_mode: string | null; merge_queued_at: string | null;
@@ -44,8 +44,8 @@ type StateDbRow = {
   pr_number: number | string | null; red_main: string | null; ignored: string | null; carry: string | null; carried_from: string | null; version: number | string; updated_at: string;
 };
 
-const by = (login: string | null, at: string | null, via: string | null): By | null =>
-  login === null || at === null ? null : { login, at, via: (via ?? "github") as Via };
+const by = (login: string | null, at: string | null, via: string | null, head?: string | null): By | null =>
+  login === null || at === null ? null : { login, at, via: (via ?? "github") as Via, ...(head ? { head } : {}) };
 
 function itemRowOf(r: StateDbRow): ItemRow {
   const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, mode: r.merge_mode as MergeQueued["mode"], at: r.merge_queued_at as string };
@@ -63,8 +63,8 @@ function itemRowOf(r: StateDbRow): ItemRow {
     goal: r.goal as ItemRow["goal"],
     fullReview: Number(r.full_review) === 1,
     afterReview: (r.after_review ?? null) as AfterReview | null,
-    started: by(r.started_by, r.started_at, r.started_via),
-    approved: by(r.approved_by, r.approved_at, r.approved_via),
+    started: by(r.started_by, r.started_at, r.started_via, r.started_head),
+    approved: by(r.approved_by, r.approved_at, r.approved_via, r.approved_head),
     acceptedHead: r.accepted_head,
     seenHead: r.seen_head,
     weight: Number(r.weight),
@@ -94,8 +94,8 @@ function stateCols(row: ItemRow) {
   const w = row.wait as (Wait & { until?: string }) | null;
   return {
     kind: row.kind, state: row.state, goal: row.goal, full_review: row.fullReview ? 1 : 0, after_review: row.afterReview,
-    started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null,
-    approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null,
+    started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null, started_head: row.started?.head ?? null,
+    approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null, approved_head: row.approved?.head ?? null,
     accepted_head: row.acceptedHead, seen_head: row.seenHead, weight: row.weight, parts: json(row.parts),
     author_ask_by: row.authorAsk?.by.login ?? null, author_ask_at: row.authorAsk?.at ?? null, author_ask_via: row.authorAsk?.by.via ?? null,
     author_ask_text: row.authorAsk?.text ?? null,

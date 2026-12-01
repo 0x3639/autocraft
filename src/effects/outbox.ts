@@ -93,12 +93,12 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       const failed = await db.write(async () => {
         if (!(await settleEffect(db, row.id, { state: "failed", tries, doneAt: now, error: outcome.error }))) return false;
         await recordEffectFailed(db, row, outcome.error, now);
+        if (row.effect.kind === "carry-pr") await carryFailed(db, row.effect, outcome.error, now);
         return true;
       });
       if (failed) {
         out.failed++;
         if (wasPaced(row)) await recheckHeld(db, row, now);
-        if (row.effect.kind === "carry-pr") await carryFailed(db, row.effect, outcome.error, now);
       }
     }
   }
@@ -122,11 +122,11 @@ async function settleDone(db: Db, row: EffectRow, now: string, result: unknown):
 
 /**
  * A carry that failed for good ends: the carried PR's wait on it would otherwise never end, so its refusal is asked or answered
- * there as without a carry (ItemEvent `carry-ended`).
+ * there as without a carry (ItemEvent `carry-ended`). Emitted in the write that settles the effect failed: the event's inbox row
+ * commits with it and is applied (or retried) from there, so the wait always ends.
  */
 async function carryFailed(db: Db, e: Extract<Effect, { kind: "carry-pr" }>, error: string, now: string): Promise<void> {
-  await emit(db, { kind: "carry-ended", item: e.item, at: now, key: carryEndedKey(e.item, e.head), head: e.head, why: `the carry failed: ${error}` })
-    .catch((x) => console.error(`core: ${itemId(e.item)}'s failed carry not ended: ${x instanceof Error ? x.message : String(x)}`));
+  await emit(db, { kind: "carry-ended", item: e.item, at: now, key: carryEndedKey(e.item, e.head, e.at), head: e.head, since: e.at, why: `the carry failed: ${error}` });
 }
 
 /** Kinds no next() wait sends (bookkeeping, often in bulk): their holding back changes no item's step. */

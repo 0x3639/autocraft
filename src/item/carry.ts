@@ -9,14 +9,14 @@
 // `carry-ended`, which asks or answers the refusal as without a carry. Every step is safe to repeat: the open adopts the PR an
 // earlier try opened at the same head, the event is applied once, and a PR that is no longer open counts as closed.
 import type { Db } from "../db/index.ts";
-import type { Effect, EffectRow } from "../effects/contract.ts";
-import type { EffectWriters } from "../effects/outbox.ts";
+import { EFFECT_BACKOFF_MS, type Effect, type EffectRow } from "../effects/contract.ts";
+import { mayHaveSent, type EffectWriters } from "../effects/outbox.ts";
 import { InfraError } from "../effects/infra.ts";
-import { carryEndedKey, itemId, startedByPerson, type Carried, type ItemEvent, type ItemKey, type ItemRow } from "./contract.ts";
+import { carryEndedKey, itemId, startedByPerson, type Carried, type Carry, type ItemEvent, type ItemKey, type ItemRow } from "./contract.ts";
 import { eventApplied, loadItemRow } from "../data/item/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { guardRepo, liveOf, type GuardedRepo, type Live } from "../github/guard.ts";
-import { ghCloseCarried, ghOpenPr, httpStatus, pushCarryBranch, type Writer } from "../github/write.ts";
+import { ghCloseCarried, ghClosePr, ghOpenPr, httpStatus, pushCarryBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
 import { ownPrSelect } from "../github/adopt.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
@@ -31,7 +31,12 @@ export type CarryOpened = { number: number; url: string };
 /** The key of the `carried` event the carrying PR gets: once per carried PR and head. */
 export const carriedKey = (from: ItemKey, head: string): string => `carried:${itemId(from)}@${head}`;
 
-/** Paths whose change in the author's commits refuses a carry: the carrying branch's CI would run them with the repository's secrets. */
+/**
+ * Paths whose change in the author's commits refuses a carry: they decide which jobs the carrying branch's CI runs, with which
+ * triggers and secrets. A local action a workflow references elsewhere (`uses: ./path`), a build script or a test is the author's
+ * code that CI runs anyway, like every other file of the head, so listing such paths would add no protection: what guards the
+ * secrets is a person accepting that exact head (src/item/reduce.ts personAccepted).
+ */
 export const CARRY_REFUSED_PATHS = /^\.github\/(workflows|actions)\//;
 
 /** GitHub's side of a carry. */
@@ -40,8 +45,11 @@ export type CarryGithub = {
   liveHead(db: Db, item: ItemKey): Promise<string | null>;
   /** The files the author's commits change: from their merge base with the default branch to `head`. */
   authorChanges(db: Db, item: ItemKey, head: string): Promise<string[]>;
-  /** The open pull requests AutoCraft may adopt on its `branch` into `base`, with their heads. A failed read throws. */
-  openOn(db: Db, item: ItemKey, branch: string, base: string): Promise<{ pr: CarryOpened; head: string }[]>;
+  /**
+   * The open pull requests AutoCraft may adopt on its `branch`, with their heads, whatever their base (a carrying PR someone
+   * retargeted is still the carry's). A failed read throws.
+   */
+  openOn(db: Db, item: ItemKey, branch: string): Promise<{ pr: CarryOpened; head: string }[]>;
   /** Pushes `head` to AutoCraft's `branch`, with a lease on where the branch is (a retry finds it at `head` already). */
   push(db: Db, o: { item: ItemKey; head: string; branch: string }): Promise<void>;
   /** Opens the pull request from `branch`, or finds the one a create whose answer was lost opened at `head`. */
@@ -50,6 +58,8 @@ export type CarryGithub = {
   mirror(db: Db, pr: ItemKey): Promise<boolean>;
   /** Closes the carried PR at `head` with `text`; `not-open` when GitHub had it closed already, `moved` when it is open at another head. */
   close(db: Db, item: ItemKey, head: string, text: string): Promise<"closed" | "not-open" | { moved: string }>;
+  /** Closes `pr`, AutoCraft's own carrying PR of `item`, with `text`; one that is no longer open counts as closed. */
+  closeOwn(db: Db, item: ItemKey, pr: ItemKey, text: string): Promise<void>;
 };
 
 export type CarryDeps = {
@@ -84,64 +94,131 @@ export const movedOf = (row: ItemRow): Carried => ({
   seenHead: row.seenHead, weight: row.weight, parts: row.parts, requests: row.requests, updateFirst: row.updateFirst ?? null,
 });
 
+/** The comment that closes a carrying PR the work does not stay on: it goes on in the carried PR `from`. */
+export const backText = (from: number, why: string): string => `The work goes on in #${from}: ${why}.`;
+/** Its text when the author pushed to the carried PR again before it was closed. */
+export const pushedAgainText = (from: number): string => `The author pushed again; the work goes on in #${from}.`;
+
 /**
- * Opens the carrying PR, moves the work there and closes the carried PR. Nothing is written once the PR is no longer carried at the
- * effect's head, or it is not open there (a new head or a close ends the carry through its own event). A carry that may not go on
- * (the item parked, nobody's start or approval left, the author's commits change workflows, the carrying PR not taking the work)
- * ends with `carry-ended`, which asks or answers the refusal on the carried PR. A PR the mirror or the core has not taken yet is
- * retried, so the carried PR is closed only once its work is on the new one.
+ * Opens the carrying PR, moves the work there and closes the carried PR. Nothing is written once the PR is no longer carried by
+ * this carry (its head and start), or it is not open there (a new head or a close ends the carry through its own event). A carry
+ * that may not go on (the item parked, nobody's start or approval left, the author's commits change workflows, the carrying PR
+ * not taking the work) ends with `carry-ended`, which asks or answers the refusal on the carried PR. A PR the mirror or the core
+ * has not taken yet is retried, so the carried PR is closed only once its work is on the new one.
+ *
+ * One line of work, never two: a carrying PR whose carry stops after it was opened (on any later try, or this one's last) is
+ * closed. When it holds the work already while the carried PR stays open (the author pushed again, or the close failed for
+ * good), the work goes on in the carried PR, which gets it back only if it has none (ItemEvent `carry-back`).
  */
-export async function writeCarry(db: Db, e: CarryEffect, _row: EffectRow, d: CarryDeps): Promise<{ skipped: string } | CarryOpened> {
+export async function writeCarry(db: Db, e: CarryEffect, effect: EffectRow, d: CarryDeps): Promise<{ skipped: string } | CarryOpened> {
   const name = itemId(e.item);
-  const row = await loadItemRow(db, e.item);
-  const carry = row?.carry;
-  if (!row || !carry || carry.head !== e.head || carry.off !== undefined) return { skipped: `${name} is not carried at ${short(e.head)} any more` };
+  const key = carriedKey(e.item, e.head);
+  const gh = d.github;
+  /** The carry this effect sends, while it goes on. */
+  const ours = (r: ItemRow | null): Carry | null => {
+    const c = r?.carry;
+    return c && c.head === e.head && c.at === e.at && c.off === undefined ? c : null;
+  };
+  /** Why the carry may not go on for the row now, or null. */
+  const stops = (r: ItemRow): string | null =>
+    r.parked ? (r.parked.kind === "hold" ? "it is on hold" : "it is in the backlog") : !startedByPerson(r) ? "nobody started or approved it any more" : null;
+  /**
+   * Closes the carrying PR an earlier step of this carry opened at its head, when the carry stops (`why`): one that never took
+   * the work, or one that took it while the carried PR stays open, whose work goes back there. One that took the work of a
+   * carried PR no longer open goes on.
+   */
+  const unwind = async (why: string, opened?: CarryOpened): Promise<void> => {
+    const prs = opened ? [opened] : (await gh.openOn(db, e.item, e.branch)).filter((p) => p.head === e.head).map((p) => p.pr);
+    for (const pr of prs) {
+      const to: ItemKey = { repo: e.item.repo, number: pr.number };
+      if (!(await d.applied(db, to, key))) {
+        await gh.closeOwn(db, e.item, to, `AutoCraft did not carry #${e.item.number}: ${why}.`);
+        continue;
+      }
+      const live = await gh.liveHead(db, e.item);
+      if (live === null) continue;
+      const taken = await loadItemRow(db, to);
+      if (taken?.carriedFrom && itemId(taken.carriedFrom.item) === name) {
+        await d.send(db, { kind: "carry-back", item: e.item, at: d.now().toISOString(), key: `carry-back:${itemId(to)}@${e.head}@${e.at}`, to, moved: movedOf(taken) });
+      }
+      await gh.closeOwn(db, e.item, to, live === e.head ? backText(e.item.number, why) : pushedAgainText(e.item.number));
+    }
+  };
+  /** A skip; a carrying PR an earlier try may have opened is unwound first. */
+  const skip = async (why: string): Promise<{ skipped: string }> => {
+    if (mayHaveSent(effect)) await unwind(why);
+    return { skipped: why };
+  };
   const end = async (why: string): Promise<{ skipped: string }> => {
-    await d.send(db, { kind: "carry-ended", item: e.item, at: d.now().toISOString(), key: carryEndedKey(e.item, e.head), head: e.head, why });
+    await d.send(db, { kind: "carry-ended", item: e.item, at: d.now().toISOString(), key: carryEndedKey(e.item, e.head, e.at), head: e.head, since: e.at, why });
     return { skipped: `${name} is not carried: ${why}` };
   };
-  if (row.parked) return await end(row.parked.kind === "hold" ? "it is on hold" : "it is in the backlog");
-  if (!startedByPerson(row)) return await end("nobody started or approved it any more");
+  const row = await loadItemRow(db, e.item);
+  const carry = ours(row);
+  if (!row || !carry) return await skip(`${name} is not carried at ${short(e.head)} any more`);
+  const stop = stops(row);
+  if (stop) {
+    if (mayHaveSent(effect)) await unwind(stop);
+    return await end(stop);
+  }
   const pr = (await loadItems(db, [e.item], "full")).get(name);
-  if (!pr || pr.kind !== "pr" || pr.state !== "OPEN") return { skipped: `${name} is not open` };
-  if (pr.head_oid !== e.head) return { skipped: `the head of ${name} moved to ${short(pr.head_oid ?? "")}` };
+  if (!pr || pr.kind !== "pr" || pr.state !== "OPEN") return await skip(`${name} is not open`);
+  if (pr.head_oid !== e.head) return await skip(`the head of ${name} moved to ${short(pr.head_oid ?? "")}`);
   // The carried PR's author as GitHub names it; none named credits no one (never AutoCraft itself).
   const author = pr.author ?? null;
   const base = pr.base_ref ?? (await loadRepos(db, { names: [e.item.repo] })).get(e.item.repo)?.default_branch ?? "main";
-  const gh = d.github;
   /** Why GitHub no longer has the PR open at the carried head, or null while it does: a push or a close ends the carry by its own event. */
   const moved = async (): Promise<string | null> => {
     const live = await gh.liveHead(db, e.item);
     return live === e.head ? null : live === null ? `${name} is no longer open on GitHub` : `the head of ${name} moved to ${short(live)}`;
   };
-  // The author's own commits may not change what CI runs with the repository's secrets on AutoCraft's branch.
-  const ci = (await gh.authorChanges(db, e.item, e.head)).filter((f) => CARRY_REFUSED_PATHS.test(f));
-  if (ci.length) return await end(`the author's commits change ${ci.slice(0, 3).join(", ")}${ci.length > 3 ? ` and ${ci.length - 3} more` : ""}, which AutoCraft's branch would run with the repository's secrets`);
-  const open = await gh.openOn(db, e.item, e.branch, base);
-  let opened = open.find((p) => p.head === e.head)?.pr;
-  if (!opened) {
-    // An open carrying PR at another head is an earlier carry's, with that carry's work: this one is not pushed over it.
-    if (open.length) return await end(`AutoCraft's branch ${e.branch} holds an open pull request at another head (#${open[0]!.pr.number})`);
-    const before = await moved();
-    if (before) return { skipped: before };
-    await gh.push(db, { item: e.item, head: e.head, branch: e.branch });
-    const after = await moved();
-    if (after) return { skipped: after };
-    opened = await gh.open(db, { item: e.item, head: e.head, branch: e.branch, base, title: pr.title?.trim() || `Carries #${e.item.number}`, body: carryBody(e.item.number, author, carry.why, pr.body) });
+  // The last try that fails leaves no carrying PR open beside the carried one.
+  const last = effect.tries + 1 > EFFECT_BACKOFF_MS.length;
+  let made: CarryOpened | undefined;
+  try {
+    // The author's own commits may not change what CI runs with the repository's secrets on AutoCraft's branch.
+    const ci = (await gh.authorChanges(db, e.item, e.head)).filter((f) => CARRY_REFUSED_PATHS.test(f));
+    if (ci.length) return await end(`the author's commits change ${ci.slice(0, 3).join(", ")}${ci.length > 3 ? ` and ${ci.length - 3} more` : ""}, which AutoCraft's branch would run with the repository's secrets`);
+    const open = await gh.openOn(db, e.item, e.branch);
+    let opened = open.find((p) => p.head === e.head)?.pr;
+    if (!opened) {
+      // An open carrying PR at another head is an earlier carry's, with that carry's work: this one is not pushed over it.
+      if (open.length) return await end(`AutoCraft's branch ${e.branch} holds an open pull request at another head (#${open[0]!.pr.number})`);
+      const before = await moved();
+      if (before) return await skip(before);
+      await gh.push(db, { item: e.item, head: e.head, branch: e.branch });
+      const after = await moved();
+      if (after) return await skip(after);
+      opened = await gh.open(db, { item: e.item, head: e.head, branch: e.branch, base, title: pr.title?.trim() || `Carries #${e.item.number}`, body: carryBody(e.item.number, author, carry.why, pr.body) });
+    }
+    made = opened;
+    const to: ItemKey = { repo: e.item.repo, number: opened.number };
+    if (!(await gh.mirror(db, to))) throw new InfraError("github", `${itemId(to)} is not in the mirror yet`);
+    if (!(await d.applied(db, to, key))) {
+      // A hold, backlog or release while the PR was pushed and opened stops the carry: the work is read as it is now.
+      const now = await loadItemRow(db, e.item);
+      const gone = (now && stops(now)) ?? (!now || !ours(now) ? `${name} is not carried at ${short(e.head)} any more` : null);
+      if (gone) {
+        await unwind(gone, opened);
+        return now && ours(now) ? await end(gone) : { skipped: gone };
+      }
+      await d.send(db, { kind: "carried", item: to, at: d.now().toISOString(), key, from: e.item, author, moved: movedOf(now!) });
+      if (!(await d.applied(db, to, key))) throw new InfraError("github", `${itemId(to)} does not carry the work of ${name} yet`);
+    }
+    // The carried PR closes only once the carrying PR holds its work: an event applied there that moved nothing would lose it.
+    const taken = (await loadItemRow(db, to))?.carriedFrom;
+    if (!taken || itemId(taken.item) !== name) return await end(`${itemId(to)} did not take its work`);
+    const closed = await gh.close(db, e.item, e.head, closeText(opened, carry.why));
+    if (typeof closed === "object") {
+      // The author pushed again: the work goes on in the carried PR, and the carrying PR closes.
+      await unwind(closed.moved, opened);
+      return { skipped: closed.moved };
+    }
+    return opened;
+  } catch (x) {
+    if (last) await unwind(`the carry failed: ${x instanceof Error ? x.message : String(x)}`, made);
+    throw x;
   }
-  const to: ItemKey = { repo: e.item.repo, number: opened.number };
-  if (!(await d.github.mirror(db, to))) throw new InfraError("github", `${itemId(to)} is not in the mirror yet`);
-  const key = carriedKey(e.item, e.head);
-  if (!(await d.applied(db, to, key))) {
-    await d.send(db, { kind: "carried", item: to, at: d.now().toISOString(), key, from: e.item, author, moved: movedOf(row) });
-    if (!(await d.applied(db, to, key))) throw new InfraError("github", `${itemId(to)} does not carry the work of ${name} yet`);
-  }
-  // The carried PR closes only once the carrying PR holds its work: an event applied there that moved nothing would lose it.
-  const taken = (await loadItemRow(db, to))?.carriedFrom;
-  if (!taken || itemId(taken.item) !== name) return await end(`${itemId(to)} did not take its work`);
-  const closed = await d.github.close(db, e.item, e.head, closeText(opened, carry.why));
-  if (typeof closed === "object") return { skipped: closed.moved };
-  return opened;
 }
 
 /** The writer, for installEffectWriters. */
@@ -162,12 +239,23 @@ function failed(what: string, r: ExecResult): Error {
   return status !== null && status >= 400 && status < 500 && status !== 429 ? new Error(why) : new InfraError("github", why);
 }
 
-/** The repo grant of the PR's merge, which the carry serves: it passes the switches while a person started or approved the PR. */
-async function grantOf(db: Db, item: ItemKey): Promise<GuardedRepo> {
+/**
+ * The repo grant of the PR's merge, which the carry serves: it passes the switches while a person started or approved the PR.
+ * `orOwn`: a read that also serves closing AutoCraft's own carrying PR falls back to the close-own grant, which passes them always.
+ */
+async function grantOf(db: Db, item: ItemKey, o: { orOwn?: true } = {}): Promise<GuardedRepo> {
   const row = await loadItemRow(db, item);
   const g = await guardRepo(db, item.repo, "merge", "pipeline", undefined, { members: [{ ok: !!row && startedByPerson(row) }] });
-  if ("refused" in g) throw new Error(g.refused);
-  return g;
+  if (!("refused" in g)) return g;
+  const own = o.orOwn ? await ownGrant(db, item.repo) : null;
+  if (own) return own;
+  throw new Error(g.refused);
+}
+
+/** The close-own grant, or null when refused. */
+async function ownGrant(db: Db, repo: string): Promise<GuardedRepo | null> {
+  const g = await guardRepo(db, repo, "close-own", "pipeline");
+  return "refused" in g ? null : g;
 }
 
 /** The commit `branch` of `remote` (owner/name) points at, or null when it does not exist. */
@@ -197,10 +285,10 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
     if (!(await git.fetchCommit(ownerOf(repo), repo, head))) throw new InfraError("github", `${itemId(item)}: the head ${short(head)} could not be fetched`);
     return git;
   };
-  const list = async (db: Db, item: ItemKey, branch: string, base: string): Promise<{ pr: CarryOpened; head: string }[]> => {
+  const list = async (db: Db, item: ItemKey, branch: string): Promise<{ pr: CarryOpened; head: string }[]> => {
     const repo = item.repo;
-    const { owner } = await remoteOf(db, await grantOf(db, item), repo);
-    const sel = await ownPrSelect(db, repo, [owner], base, { withHead: true });
+    const { owner } = await remoteOf(db, await grantOf(db, item, { orOwn: true }), repo);
+    const sel = await ownPrSelect(db, repo, [owner], null, { withHead: true });
     const r = await run("gh", ["pr", "list", "--repo", slugOf(repo), "--state", "open", "--head", branch, "--json", sel.json, "--jq", sel.jq]);
     if (r.code !== 0) throw new InfraError("github", `${itemId(item)}: the open pull requests of ${branch} could not be listed: ${oneLine(r.stderr || r.stdout)}`);
     return r.stdout.trim().split("\n").flatMap((line) => {
@@ -220,9 +308,19 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const repo = item.repo;
       const git = await gitOf(repo, head, item);
       const main = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch ?? "main";
-      const mainHead = await git.fetchBase(ownerOf(repo), repo, main);
-      const from = (await git.must(["merge-base", mainHead, head])).trim();
-      return (await git.must(["diff", "--no-renames", "--name-only", "-z", from, head])).split("\0").filter(Boolean);
+      // A failed fetch or git read is retried; only a head with no merge base with the default branch is the head's own.
+      let mainHead: string;
+      try {
+        mainHead = await git.fetchBase(ownerOf(repo), repo, main);
+      } catch (x) {
+        throw x instanceof InfraError ? x : new InfraError("github", `${itemId(item)}: ${main} could not be fetched: ${x instanceof Error ? x.message : String(x)}`);
+      }
+      const base = await git.git(["merge-base", mainHead, head]);
+      if (base.code === 1 && !base.stdout.trim()) throw new Error(`${itemId(item)}: the head ${short(head)} has no merge base with ${main}`);
+      if (base.code !== 0) throw new InfraError("github", `${itemId(item)}: git merge-base failed: ${oneLine(base.stderr) || `exit code ${base.code}`}`);
+      const diff = await git.git(["diff", "--no-renames", "--name-only", "-z", base.stdout.trim(), head]);
+      if (diff.code !== 0) throw new InfraError("github", `${itemId(item)}: git diff failed: ${oneLine(diff.stderr) || `exit code ${diff.code}`}`);
+      return diff.stdout.split("\0").filter(Boolean);
     },
 
     openOn: list,
@@ -248,7 +346,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const m = PR_URL.exec(url);
       if (pr.code === 0 && m) return { number: Number(m[1]), url };
       // A create whose answer was lost may have opened it.
-      const again = (await list(db, c.item, c.branch, c.base)).find((p) => p.head === c.head);
+      const again = (await list(db, c.item, c.branch)).find((p) => p.head === c.head);
       if (again) return again.pr;
       throw failed(`${itemId(c.item)}: the carrying pull request was not opened`, pr);
     },
@@ -270,6 +368,16 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const state = await run("gh", ["pr", "view", String(item.number), "--repo", slugOf(item.repo), "--json", "state", "--jq", ".state"]);
       if (state.code !== 0 || state.stdout.trim() === "OPEN") throw failed(`${itemId(item)}: the carried pull request was not closed`, closed);
       return "not-open";
+    },
+
+    async closeOwn(db, item, pr, text) {
+      // Closing AutoCraft's own carrying PR is cleanup: the close-own grant passes whatever the switches say.
+      const g = await ownGrant(db, item.repo);
+      if (!g) throw new InfraError("github", `${itemId(pr)}: no grant to close AutoCraft's own pull request`);
+      const closed = await ghClosePr(w(db), g, run, { repo: pr.repo, number: pr.number }, { by: "fixed" }, text, { carries: item.number });
+      if (closed.code === 0) return;
+      const state = await run("gh", ["pr", "view", String(pr.number), "--repo", slugOf(pr.repo), "--json", "state", "--jq", ".state"]);
+      if (state.code !== 0 || state.stdout.trim() === "OPEN") throw failed(`${itemId(pr)}: the carrying pull request was not closed`, closed);
     },
   };
 }

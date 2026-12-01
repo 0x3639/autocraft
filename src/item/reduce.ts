@@ -365,9 +365,22 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "carry-ended": {
       // The carry ended without a carrying PR: the refusal it stood for is asked or answered as it would have been without it.
       const c = row.carry;
-      if (!c || c.head !== event.head || c.off !== undefined) break;
+      if (!c || c.head !== event.head || c.at !== event.since || c.off !== undefined) break;
       row.carry = { ...c, off: event.why };
       carryRefused(it, c, event.why);
+      break;
+    }
+    case "carry-back": {
+      // The carrying PR closed while this one stayed open: the work goes on here. This PR kept its own work through the carry
+      // (the carry moved a copy), so the moved work comes back only when it has none any more, and never as a second line of it.
+      const m = event.moved;
+      if (row.kind !== "pr" || row.goal !== null || startedByPerson(row) || row.parked !== null || !startedByPerson(m)) break;
+      const requests = m.requests.map(({ taskId: _, ...spec }): TaskSpec => ({ ...spec, item: row.item, headAtStart: null }));
+      Object.assign(row, {
+        goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
+        weight: m.weight, parts: m.parts, updateFirst: null, requests: [...requests, ...row.requests], triesSince: event.at,
+      });
+      it.line = `${itemId(event.to)} was closed; the work goes on here`;
       break;
     }
     case "permissions-granted":
@@ -683,8 +696,8 @@ function cannotText(c: CannotBlock): string {
  * stopping. A carry pushes the author's code to a branch of the base repository, where CI runs with the repository's secrets, so:
  * - the refusal lasts: a workflow change on a fork while AutoCraft writes as the GitHub App, or a fork that allows no edits by
  *   maintainers (any other refusal, such as an expired token or a rate limit, is asked as before);
- * - a person accepted the refused head: their last command or answer was at it (ItemRow.seenHead), and they approved the merge,
- *   or started a review that a full review read at that head (the writer also refuses author commits that change workflows);
+ * - a person accepted the refused head (personAccepted): they approved the merge at it, or started the work at it and a full
+ *   review read it (the writer also refuses author commits that change workflows);
  * - the PR is open on the author's fork, carries nothing yet and was not opened by AutoCraft (a carrying PR, the pipeline
  *   account's fork), and a person started or approved it.
  */
@@ -695,11 +708,14 @@ function carries(row: ItemRow, task: Task, rule: "fork-workflows" | "cannot-push
   return personAccepted(row, head, c.reviewed);
 }
 
-/** A person accepted `head`: see carries. */
+/**
+ * A person accepted `head`: it is the accepted head, and a person approved the merge at it, or started the work at it and a full
+ * review read it (By.head). A `do` or an answer that approves nothing moves neither, so they never accept a head.
+ */
 function personAccepted(row: ItemRow, head: string, reviewed: readonly string[]): boolean {
-  if (row.seenHead !== head) return false;
-  const person = (b: ItemRow["approved"]): boolean => !!b && b.login !== AUTO_RULE;
-  return person(row.approved) || (person(row.started) && reviewed.includes(head));
+  if (row.acceptedHead !== head) return false;
+  const at = (b: ItemRow["approved"]): boolean => !!b && b.login !== AUTO_RULE && b.head === head;
+  return at(row.approved) || (at(row.started) && reviewed.includes(head));
 }
 
 /**

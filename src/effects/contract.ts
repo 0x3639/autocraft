@@ -56,9 +56,10 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   | { kind: "close-red-main-pr"; branch: string }
   /**
    * Carries a fork's PR (ItemRow.carry, src/item/carry.ts): pushes its `head` to AutoCraft's `branch`, opens a pull request from
-   * it that credits the author, moves the item's work there and closes this one with a comment linking it.
+   * it that credits the author, moves the item's work there and closes this one with a comment linking it. `at`: the carry's
+   * start (Carry.at), which tells one carry of the head from a later one.
    */
-  | { kind: "carry-pr"; head: string; branch: string }
+  | { kind: "carry-pr"; head: string; at: string; branch: string }
   | { kind: "ask-author"; author: string; body: string }
   /** A notice to a person (an overdue wait's holder, at most daily). */
   | { kind: "notify"; login: string; text: string }

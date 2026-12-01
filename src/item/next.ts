@@ -217,7 +217,7 @@ export function nextPr(f: PrFacts): Next {
   // refused or failed), each of which re-runs this step. Without a person's start or approval it carries nothing.
   const carry = f.row.carry;
   if (carry && carry.off === undefined && !f.row.parked && startedByPerson(f.row)) {
-    const send: Effect = { item: f.item, as: null, key: carryKey(f.item, carry.head), kind: "carry-pr", head: carry.head, branch: carryBranch(f.item.number) };
+    const send: Effect = { item: f.item, as: null, key: carryKey(f.item, carry.head, carry.at), kind: "carry-pr", head: carry.head, at: carry.at, branch: carryBranch(f.item.number) };
     return wait(githubHold(f, { what: "carry", reason: carry.why, head: carry.head }), [send], `AutoCraft cannot push to the author's fork (${carry.why}): it carries the pull request`);
   }
   // 2–6a

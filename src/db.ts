@@ -564,6 +564,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "carry", "TEXT"],
   // JSON CarriedFrom: the PR a carrying PR carries, and its author (src/item/contract.ts ItemRow.carriedFrom).
   ["item_state", "carried_from", "TEXT"],
+  // The head a person's start and merge approval were given at (src/item/contract.ts By.head); a carry needs it at the carried head.
+  ["item_state", "started_head", "TEXT"],
+  ["item_state", "approved_head", "TEXT"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.

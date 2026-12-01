@@ -14,7 +14,7 @@ import { tierKey, tiersOf } from "../whitelist.ts";
 import { autoEligible, sizeOf } from "../core/rules.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
-import { itemId, type ItemKey } from "./contract.ts";
+import { isCarryBranch, itemId, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
 import { loadFactsMany } from "./facts.ts";
 
@@ -37,7 +37,8 @@ export async function autoRuleCandidates(db: Db, o: { repos?: string[] } = {}): 
     const prs = await loadItems(db, keys, "pr");
     const open = keys.filter((k) => {
       const p = prs.get(itemId(k));
-      return p?.state === "OPEN" && Number(p.is_draft ?? 0) !== 1 && !!p.head_oid && !!p.author;
+      // A PR on a carry branch is AutoCraft's own: it takes work only from the PR it carries (ItemEvent `carried`), never from the rule.
+      return p?.state === "OPEN" && Number(p.is_draft ?? 0) !== 1 && !!p.head_oid && !!p.author && !isCarryBranch(p.head_ref);
     });
     if (!open.length) continue;
     const [settled, tiers, dupes] = await Promise.all([

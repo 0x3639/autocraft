@@ -20,16 +20,28 @@ export const itemId = (k: ItemKey): ItemId => `${k.repo}#${k.number}`;
 export const redMainCloseKey = (pr: ItemKey, main: string): string => `red-main:close:${itemId(pr)}@${main}`;
 /** AutoCraft's branch in the base repository that carries PR `number` (ItemRow.carry); it names no person. */
 export const carryBranch = (number: number): string => `autocraft/carry-${number}`;
-/** The key of the effect that carries `pr` at `head`: one carry per head. */
-export const carryKey = (pr: ItemKey, head: string): string => `carry:${itemId(pr)}@${head}`;
-/** The key of the `carry-ended` event of `pr`'s carry at `head`: once per carried head. */
-export const carryEndedKey = (pr: ItemKey, head: string): string => `carry-ended:${itemId(pr)}@${head}`;
+/** The key of the effect that carries `pr` at `head` from `at` (Carry.at): one per carry, so a later carry of the same head is sent again. */
+export const carryKey = (pr: ItemKey, head: string, at: string): string => `carry:${itemId(pr)}@${head}@${at}`;
+/** The key of the `carry-ended` event of `pr`'s carry at `head` from `at` (Carry.at): once per carry. */
+export const carryEndedKey = (pr: ItemKey, head: string, at: string): string => `carry-ended:${itemId(pr)}@${head}@${at}`;
+/** Whether `ref` is one of AutoCraft's carry branches (carryBranch). */
+export const isCarryBranch = (ref: string | null | undefined): boolean => /^autocraft\/carry-\d+$/.test(ref ?? "");
 /** Where a person acted. */
 export type Surface = "github" | "discord" | "agent" | "dashboard" | "cli";
 /** Where an intent came from: a person on a surface, the automatic merge rule, the Fix red main approval, or the cut-over. */
 export type Via = Surface | "auto" | "red-main" | "migration";
 /** Who did something, when and where. `login` is a GitHub login, or AUTO_RULE for the automatic merge rule. */
-export type By = { login: string; at: string; via: Via };
+export type By = {
+  login: string;
+  at: string;
+  via: Via;
+  /**
+   * On a PR's `started` and `approved`: the head a person's start or merge approval was given at (the head they saw). A person's
+   * later start or approval moves it; a `do`, an answer that approves nothing and AutoCraft's own pushes never do. A carry needs it
+   * at the carried head (src/item/reduce.ts carries).
+   */
+  head?: string;
+};
 
 /** The approver and starter of rows the automatic merge rule took up. No GitHub login has a space, so it is nobody's. */
 export const AUTO_RULE = "automatic merge rule";
@@ -996,8 +1008,16 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "permissions-granted"; owner: string }
   /** AutoCraft opened this PR to carry `from` by `author` (ItemRow.carry; null: GitHub names none): it takes over `from`'s work (`moved`). */
   | { kind: "carried"; from: ItemKey; author: string | null; moved: Carried }
-  /** The carry of this PR at `head` ended without a carrying PR (`why`): the refusal it stood for is asked or answered here (Carry.off). */
-  | { kind: "carry-ended"; head: string; why: string }
+  /**
+   * The carry of this PR at `head` from `since` (Carry.at) ended without a carrying PR (`why`): the refusal it stood for is asked
+   * or answered here (Carry.off).
+   */
+  | { kind: "carry-ended"; head: string; since: string; why: string }
+  /**
+   * The carrying PR `to` was closed without this PR closing (the author pushed again, or the close failed): the work goes on here.
+   * The work `to` took (`moved`) comes back only when this PR has none any more; otherwise it keeps its own.
+   */
+  | { kind: "carry-back"; to: ItemKey; moved: Carried }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   | { kind: "run-ended"; taskId: number; runId: number }
   | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string }

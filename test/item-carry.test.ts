@@ -2,9 +2,9 @@
 // approved, moves that work to a pull request of AutoCraft's own that keeps the author's commits, and closes the carried PR.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { itemId, type Facts, type ItemEvent, type ItemKey, type ItemRow } from "../src/item/contract.ts";
+import { carryEndedKey, itemId, type Facts, type ItemEvent, type ItemKey, type ItemRow } from "../src/item/contract.ts";
 import type { RunEnd, Task, TaskSpec } from "../src/task/contract.ts";
-import type { Effect, EffectRow } from "../src/effects/contract.ts";
+import { EFFECT_BACKOFF_MS, type Effect, type EffectRow } from "../src/effects/contract.ts";
 import type { Db } from "../src/db/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { next } from "../src/item/next.ts";
@@ -19,6 +19,8 @@ const REPO = "app";
 const HEAD = "a".repeat(40);
 const key = (n: number): ItemKey => ({ repo: REPO, number: n });
 const mira = { login: "mira", at: T0, via: "github" as const };
+/** Mira's start or approval given at HEAD (By.head). */
+const miraAt = { ...mira, head: HEAD };
 
 function rowOf(n: number, patch: Partial<ItemRow> = {}): ItemRow {
   return {
@@ -60,30 +62,34 @@ const refused: RunEnd = {
 const ended: ItemEvent = { item: key(7), at: T0, kind: "run-ended", taskId: 1, runId: 2 };
 
 /** The carry writer's GitHub and event sink, recording what it did; events for another item are applied to that item's row. */
-function writer(db: Db, o: { live?: string | null; changes?: string[]; open?: { number: number; head: string }[]; closeMoved?: boolean } = {}) {
+function writer(db: Db, o: { live?: string | null; changes?: string[]; open?: { number: number; head: string }[]; closeMoved?: boolean; closeFails?: boolean; onOpen?: () => Promise<void> } = {}) {
   const pushed: string[] = [];
   const opened: { head: string; body: string }[] = [];
   const closed: { item: ItemKey; head: string; text: string }[] = [];
+  const closedOwn: { pr: ItemKey; text: string }[] = [];
   const sent: ItemEvent[] = [];
+  let live = o.live === undefined ? HEAD : o.live;
   const url = (n: number) => `https://github.com/org/${REPO}/pull/${n}`;
   const github: CarryGithub = {
-    liveHead: async () => (o.live === undefined ? HEAD : o.live),
+    liveHead: async () => live,
     authorChanges: async () => o.changes ?? ["src/ruler.ts"],
     openOn: async () => (o.open ?? []).map((p) => ({ pr: { number: p.number, url: url(p.number) }, head: p.head })),
     push: async (_db, c) => { pushed.push(c.head); },
-    open: async (_db, c) => { opened.push(c); return { number: 8, url: url(8) }; },
+    open: async (_db, c) => { opened.push(c); await o.onOpen?.(); return { number: 8, url: url(8) }; },
     mirror: async () => true,
     close: async (_db, item, head, text) => {
       if (o.closeMoved) return { moved: "the head moved" };
+      if (o.closeFails) throw new Error("GitHub refused the close (403)");
       closed.push({ item, head, text });
       return "closed";
     },
+    closeOwn: async (_db, _item, pr, text) => { closedOwn.push({ pr, text }); },
   };
   const deps: CarryDeps = {
     github,
     send: async (_db, ev) => {
       sent.push(ev);
-      if (ev.kind !== "carried") return;
+      if (ev.kind !== "carried" && ev.kind !== "carry-back") return;
       const row = await ensureItemRow(db, ev.item, "pr", T0);
       // The step's state is next()'s; a started row is working for the check constraints.
       const taken = applyIntent(row, ev, { facts: null }).row;
@@ -92,10 +98,11 @@ function writer(db: Db, o: { live?: string | null; changes?: string[]; open?: { 
     applied: async (_db, item, k) => sent.some((e) => itemId(e.item) === itemId(item) && e.key === k),
     now: () => new Date(T0),
   };
-  return { deps, pushed, opened, closed, sent };
+  return { deps, pushed, opened, closed, closedOwn, sent, setLive: (head: string | null) => { live = head; } };
 }
 
-const effectRow = (e: Effect): EffectRow => ({ id: 1, effect: e, state: "pending", tries: 0, nextAt: T0, createdAt: T0, doneAt: null, error: null, result: null } as EffectRow);
+/** The outbox row of `e` on its first try, or after `tries` failed ones. */
+const effectRow = (e: Effect, tries = 0): EffectRow => ({ id: 1, effect: e, state: "pending", tries, nextAt: T0, createdAt: T0, doneAt: null, error: null, result: null } as EffectRow);
 
 /** A database with fork PR 7 at HEAD in the mirror and `row` as its item row. */
 async function withPr(row: ItemRow, run: (db: Db) => Promise<void>): Promise<void> {
@@ -122,7 +129,7 @@ function carrySend(row: ItemRow): Extract<Effect, { kind: "carry-pr" }> | null {
 
 /** PR 7 approved by a person at HEAD and carried there after its update was refused. */
 function carriedRow(): ItemRow {
-  const approved = rowOf(7, { goal: "merge", started: mira, approved: mira, requests: [rework] });
+  const approved = rowOf(7, { goal: "merge", started: miraAt, approved: miraAt, requests: [rework] });
   const row = applyIntent(approved, ended, { facts: factsOf(approved, update), task: update, end: refused }).row;
   assert.ok(row.carry);
   return row;
@@ -135,7 +142,7 @@ test("a requested update a fork refuses for good carries an approved PR to one o
   assert.equal(stays.row.carry, null, "an unstarted PR is not carried");
   assert.ok(stays.effects.some((e) => e.kind === "comment" && /not merged/.test(e.body)), "the refusal is answered on the PR");
 
-  const approved = rowOf(7, { goal: "merge", started: mira, approved: mira, requests: [rework] });
+  const approved = rowOf(7, { goal: "merge", started: miraAt, approved: miraAt, requests: [rework] });
   const carried = applyIntent(approved, ended, { facts: factsOf(approved, update), task: update, end: refused });
   assert.equal(carried.row.carry?.head, HEAD, "the approved PR is carried at the refused head");
   assert.deepEqual(carried.row.requests.map((s) => s.kind), ["conflict", "do"], "the refused update goes first, the rework after it");
@@ -190,14 +197,26 @@ test("a requested update a fork refuses for good carries an approved PR to one o
 });
 
 test("no carry without a lasting refusal of a head a person accepted, on a fork PR AutoCraft did not open", () => {
-  const approved = rowOf(7, { goal: "merge", started: mira, approved: mira, requests: [rework] });
+  const approved = rowOf(7, { goal: "merge", started: miraAt, approved: miraAt, requests: [rework] });
   const end = (r: ItemRow, f: Facts, e: RunEnd = refused, task: Task = update) => applyIntent(r, ended, { facts: f, task, end: e });
 
-  // A person approved at another head: the author's commits since were accepted by no person.
-  const unseen = { ...approved, seenHead: "c".repeat(40) };
+  // A person approved at another head: the author's commits since were accepted by no person, though a `do` at the head moved
+  // the head the person last wrote at.
+  const before = "c".repeat(40);
+  const unseen = { ...approved, started: { ...mira, head: before }, approved: { ...mira, head: before }, seenHead: HEAD };
   const other = end(unseen, factsOf(unseen, update));
   assert.equal(other.row.carry, null, "a head no person accepted is not carried");
   assert.ok(other.effects.some((e) => e.kind === "comment" && /A person must push this/.test(e.body)), "the refusal says a person must push it");
+  // An approval at the head whose accepted head is another (author commits no review accepted yet) is not carried either.
+  assert.equal(end({ ...approved, acceptedHead: before }, factsOf({ ...approved, acceptedHead: before }, update)).row.carry, null, "the accepted head must be the refused head");
+
+  // A person's `merge` records the head they approved at; their later `do` at another head moves only seenHead.
+  const cmd = (r: ItemRow, word: "merge" | "do", head: string) => applyIntent(r, { item: key(7), at: T0, key: `comment:${word}`, kind: "command", by: mira, head,
+    commands: [word === "do" ? { word: "do", instructions: "rename it", form: "push" } : { word: "merge", fullReview: false }], text: word } as ItemEvent, { facts: factsOf(r, null) }).row;
+  const merged = cmd(rowOf(7), "merge", HEAD);
+  assert.equal(merged.approved?.head, HEAD, "the approval holds the head it was given at");
+  const did = cmd({ ...merged, approved: { ...mira, head: before } }, "do", HEAD);
+  assert.equal(did.approved?.head, before, "a do accepts no head");
 
   // A workflow refusal lasts only while AutoCraft writes as the GitHub App.
   assert.equal(end(approved, factsOf(approved, update, { app: false })).row.carry, null, "the legacy identity's workflow refusal is not carried");
@@ -263,5 +282,90 @@ test("a hold stops a carry, and a carry the writer refuses ends with the refusal
     assert.ok(!w.sent.some((e) => e.kind === "carry-ended"));
     const moved = applyIntent(row, { item: key(7), at: T0, kind: "head-moved", head: "e".repeat(40), own: false, pusher: "alice" }, { facts: factsOf(row, null) });
     assert.equal(moved.row.carry, null);
+  });
+});
+
+test("a carry of a head carried before has its own keys, and the end of the earlier carry leaves it", () => {
+  const first = carriedRow();
+  const firstSend = carrySend(first)!;
+  // The first carry ended at HEAD; a hold and resume cleared it, and the update is refused there again later.
+  const T1 = "2026-12-01T11:00:00.000Z";
+  const cleared = { ...first, carry: null, requests: [rework] };
+  const again = applyIntent(cleared, { ...ended, at: T1 }, { facts: factsOf(cleared, update), task: update, end: refused }).row;
+  assert.equal(again.carry?.at, T1);
+  const secondSend = carrySend(again)!;
+  assert.notEqual(secondSend.key, firstSend.key, "the outbox sends the second carry, not the first one's done row");
+  const endOf = (since: string): ItemEvent => ({ item: key(7), at: T1, kind: "carry-ended", key: carryEndedKey(key(7), HEAD, since), head: HEAD, since, why: "refused" });
+  assert.notEqual(endOf(T0).key, endOf(T1).key, "each carry ends under its own event key");
+  assert.equal(applyIntent(again, endOf(T0), { facts: factsOf(again, null) }).row.carry?.off, undefined, "the earlier carry's end leaves the later carry going");
+  assert.equal(applyIntent(again, endOf(T1), { facts: factsOf(again, null) }).row.carry?.off, "refused", "its own end ends it");
+});
+
+test("a carrying PR that holds the work while the carried PR stays open is closed, and the work goes on in the carried PR", async () => {
+  const row = carriedRow();
+  const send = carrySend(row)!;
+  // The author pushes after the carrying PR took the work: the carried PR is not closed, the carrying PR is.
+  await withPr(row, async (db) => {
+    const w = writer(db, { closeMoved: true, onOpen: async () => w.setLive("e".repeat(40)) });
+    const out = await writeCarry(db, send, effectRow(send), w.deps);
+    assert.ok("skipped" in out && w.closed.length === 0, "the carried PR stays open");
+    assert.ok(w.sent.some((e) => e.kind === "carried"), "the carrying PR had taken the work");
+    assert.deepEqual(w.closedOwn.map((c) => [c.pr.number, c.text]), [[8, "The author pushed again; the work goes on in #7."]]);
+    const back = w.sent.find((e): e is Extract<ItemEvent, { kind: "carry-back" }> => e.kind === "carry-back");
+    assert.ok(back && itemId(back.item) === itemId(key(7)));
+    // The carried PR kept its own work through the carry: the moved work does not come back as a second copy.
+    const kept = (await loadItemRow(db, key(7)))!;
+    assert.equal(kept.approved?.login, "mira");
+    assert.deepEqual(kept.requests.map((s) => s.kind), row.requests.map((s) => s.kind), "its requests are its own, not doubled");
+    // A carried PR that lost its work gets it back.
+    const lost = applyIntent(rowOf(7, { state: "idle" }), back, { facts: null }).row;
+    assert.equal(lost.goal, "merge");
+    assert.equal(lost.approved?.login, "mira");
+    assert.ok(lost.requests.length > 0 && lost.requests.every((s) => itemId(s.item) === itemId(key(7))), "the moved work runs on the carried PR");
+  });
+
+  // The close of the carried PR fails on the last try: the carrying PR closes too, and the outbox ends the carry.
+  await withPr(row, async (db) => {
+    const w = writer(db, { closeFails: true });
+    await assert.rejects(writeCarry(db, send, effectRow(send, EFFECT_BACKOFF_MS.length), w.deps), /refused the close/);
+    assert.equal(w.closedOwn.length, 1);
+    assert.match(w.closedOwn[0]!.text, /^The work goes on in #7: the carry failed/);
+  });
+  // An earlier try's failure is retried with the carrying PR left as it is.
+  await withPr(row, async (db) => {
+    const w = writer(db, { closeFails: true });
+    await assert.rejects(writeCarry(db, send, effectRow(send), w.deps));
+    assert.equal(w.closedOwn.length, 0);
+  });
+});
+
+test("a hold while the carrying PR is opened, or a carry gone before a retry, closes the carrying PR that never took the work", async () => {
+  const row = carriedRow();
+  const send = carrySend(row)!;
+  await withPr(row, async (db) => {
+    const w = writer(db, {
+      onOpen: async () => {
+        const now = (await loadItemRow(db, key(7)))!;
+        assert.ok(await writeItemRow(db, { ...now, state: "parked", parked: { kind: "hold", by: "mira", at: T0 }, carry: null, requests: [] }, now.version));
+      },
+    });
+    const out = await writeCarry(db, send, effectRow(send), w.deps);
+    assert.ok("skipped" in out);
+    assert.ok(!w.sent.some((e) => e.kind === "carried"), "the held PR's work is not moved");
+    assert.deepEqual(w.closedOwn.map((c) => [c.pr.number, c.text]), [[8, "AutoCraft did not carry #7: it is on hold."]]);
+    assert.equal(w.closed.length, 0, "the carried PR stays open");
+  });
+
+  // A retry after the carry ended (released) finds the carrying PR an earlier try opened, which never took the work, and closes it.
+  const released = { ...row, goal: null, started: null, approved: null, carry: null, requests: [], state: "idle" as const };
+  await withPr(released, async (db) => {
+    const w = writer(db, { open: [{ number: 8, head: HEAD }] });
+    assert.ok("skipped" in (await writeCarry(db, send, effectRow(send, 1), w.deps)));
+    assert.deepEqual(w.closedOwn.map((c) => c.pr.number), [8]);
+    assert.match(w.closedOwn[0]!.text, /^AutoCraft did not carry #7: /);
+    // The first try reads nothing on GitHub: no earlier try can have opened one.
+    const first = writer(db, { open: [{ number: 8, head: HEAD }] });
+    await writeCarry(db, send, effectRow(send), first.deps);
+    assert.equal(first.closedOwn.length, 0);
   });
 });

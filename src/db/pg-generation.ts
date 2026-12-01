@@ -1,2 +1,2 @@
 // Written by scripts/gen-pg-schema.ts (`pnpm pg-schema`), which moves the generation up by one whenever pgStamp() changes. Do not edit.
-export const PG_SCHEMA_GENERATION = { generation: 127, stamp: "4d0549813e63e41e" };
+export const PG_SCHEMA_GENERATION = { generation: 128, stamp: "37bcdcceb50b16a0" };

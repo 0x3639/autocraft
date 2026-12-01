@@ -243,9 +243,12 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   const fixUpBlind = r.kind === "pr" && list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
   // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again.
   const reapproves = o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access";
-  const keepApproval = (): By => (r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
+  // A person's start or merge approval on a PR records the head they gave it at (By.head); a carry needs it at the carried head.
+  const atSeen = (b: By): By => (seen ? { ...b, head: seen } : b);
+  const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
   const start = (goal: Goal): void => {
     if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;
+    r.started = atSeen(r.started);
     r.goal = goal;
     r.afterReview = null;
     r.parked = null;
