@@ -144,6 +144,12 @@ function search(db: DatabaseSync, a: Record<string, string | number>): ToolResul
   return { text: frame("search results", lines.join("\n")) };
 }
 
+/** The review bot logins the host passes in the environment (the list `reviewBots()` gives); the default list when it is not set. */
+function reviewBotList(): string[] {
+  const list = process.env.ITEM_TOOLS_REVIEW_BOTS?.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  return list ?? DEFAULT_REVIEW_BOTS;
+}
+
 function loadItem(db: DatabaseSync, repo: string, number: number): Item {
   const it = db.prepare("SELECT * FROM items WHERE repo = ? AND number = ?").get(repo, number) as Item | undefined;
   if (!it) throw new BadArgs(`no item ${repo}#${number} in the snapshot`);
@@ -154,7 +160,7 @@ function item(db: DatabaseSync, a: Record<string, string | number>): ToolResult 
   const it = loadItem(db, String(a.repo), Number(a.number));
   const n = Math.min(Number(a.comments ?? 10), 30);
   // Other review tools' comments are left out, as they are from review prompts.
-  const bots = DEFAULT_REVIEW_BOTS;
+  const bots = reviewBotList();
   const rows = db.prepare(`SELECT kind, author, created_at, body, review_state, commit_oid FROM (
       SELECT * FROM comments WHERE repo = ? AND number = ? AND NOT (lower(coalesce(author, '')) LIKE '%[bot]'
         OR replace(lower(coalesce(author, '')), '[bot]', '') IN (${bots.map(() => "?").join(", ")}))
