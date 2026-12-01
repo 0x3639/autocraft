@@ -4,7 +4,7 @@ import type { By, CannotRule, ItemKey, ItemRow, Part, Question } from "../item/c
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
-import type { InputDeps, SessionDeps } from "./session.ts";
+import type { InputDeps, SessionDeps, TurnAs, TurnReply } from "./session.ts";
 import type { UpstreamClones } from "./upstreams.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
@@ -139,6 +139,16 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; n?: number; placement?: Placement };
 export type FollowUp = { title: string; body: string };
 
+/** One model call of a review variant: its step and lens, model and effort, time, cost (null: none reported), candidates it gave, and why it gave none. */
+export type PassCall = { step: "specialist" | "integrator"; lens?: string; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string };
+/** A review variant's run: the variant and its configuration, every call, the totals per step and model, and what the integrator did with the candidates. */
+export type ReviewPasses = {
+  variant: string; config: unknown; calls: PassCall[];
+  totals: { step: PassCall["step"]; model: string; calls: number; ms: number; cost: number }[];
+  /** Candidates after the merge, those left out of the integrator's list past its limit, and the verdicts it gave. */
+  candidates: number; cut: number; rejected: number; unsure: number;
+};
+
 export const PLAN_SIZES = ["S", "M", "L", "XL"] as const;
 export type PlanSize = (typeof PLAN_SIZES)[number];
 /**
@@ -198,6 +208,8 @@ export type TaskResult = {
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
+  /** Review run as a variant other than the production review (src/task/review/variant.ts): its calls with time and cost. */
+  passes?: ReviewPasses;
   /** Outcome `failed` on a decision that could not be read: the question as the model reported it, so the history shows what it asked. */
   unreadQuestion?: unknown;
   /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
@@ -509,7 +521,24 @@ export type KindModule = {
   strip?(report: SessionReport, problems: TextProblem[]): SessionReport;
   /** The kind's own run when it is more than a seed and a prompt (`update`, `conflict`); the task step dispatches `run ?? runTask`. */
   run?(db: Db, task: Task, run: TaskRun, deps: { session: SessionDeps; gate: GateDeps }): Promise<RunEnd>;
+  /**
+   * Turns a fresh try makes in its workspace before its turn loop (a review variant's specialist passes). A plan gives the loop's
+   * first prompt, the kind whose end reads its report, the prompt its turns run with (`as`) and what to tell of each of them
+   * (`onTurn`), and what it adds to the loop's end (`finish`); an end is the run's end; null runs the kind's own prompt.
+   */
+  passes?(db: Db, c: PassContext): Promise<PassPlan | null>;
 };
+
+/**
+ * What a kind's passes get: the try's task and inputs, and one turn in its workspace, a fresh harness session unless `resume`
+ * names an earlier pass call. The turn is counted on the run and the session but not noted as the run's call, so a restart
+ * starts the try's passes again. `ms`: the turn's time.
+ */
+export type PassContext = {
+  task: Task; input: SessionInput;
+  turn(prompt: string, as: TurnAs, resume?: string | null): Promise<TurnReply & { ms: number }>;
+};
+export type PassPlan = { prompt: string; kind: KindModule; as: TurnAs; onTurn?(reply: TurnReply, ms: number): void; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
 
 /** The report a session returns (design 3.1). */
 export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock };
