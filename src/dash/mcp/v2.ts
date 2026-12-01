@@ -23,6 +23,7 @@ export function viewData(v: View, staff = false): Record<string, unknown> {
     people: v.people,
     question: v.question ? { id: v.question.id, kind: v.question.kind, text: v.question.text, yes: v.question.yesLine, options: v.question.options } : null,
     parts: v.parts, task: v.task, queue: v.queue, link: v.link ? refOf(v.link) : null,
+    ...(v.plan && { plan: { revision: v.plan.rev, head: v.plan.head, current: v.plan.current, ...v.plan.plan } }), planned: v.planned,
     history: historyFor(v.history, staff).slice(-10),
   };
 }

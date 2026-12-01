@@ -55,7 +55,7 @@ export function coreFacts(db: Db, repos: readonly string[], r: QueryReader, inne
       eb.fn.coalesce("dm.n", eb.lit(0)).as("discord"),
       // Staff see the level with the security raise; others the rated level, which says nothing about security findings.
       eb.case().when(rank("$.rated"), "is", null).then(null).else(r.staff ? rank("$.level") : rank("$.rated")).end().as("priority"),
-      eb.case().when(rank("$.sizeSource"), "=", "lines").then(rank("$.size")).else(null).end().as("size"),
+      eb.case().when(rank("$.sizeSource"), "in", ["lines", "plan"]).then(rank("$.size")).else(null).end().as("size"),
       rank("$.type").as("classified"),
       eb.case().when("s.kind", "=", "pr").then(kx.jsonNum(db, "i.closing_issues", "$[0]")).else(eb.fn.coalesce("s.pr_number", "cl.pr")).end().as("linked"),
     ]);

@@ -30,7 +30,7 @@ const firstSentence = (text: string): string => /^.*?\.(?=\s|$)/.exec(text)?.[0]
 const CORE_CHOICES: readonly (Omit<TaskChoice, "models"> & { prompts: readonly ClaudePromptId[] })[] = [
   { id: "review", title: "Review", about: "Reviews a pull request at its head, or an issue, in the item's workspace session.", prompts: ["task.review.full", "task.review.delta", "task.review.final", "task.review.issue"] },
   { id: "fixup", title: "Fix-up", about: "Fixes review findings, red CI and merge conflicts on a pull request's branch.", prompts: ["task.fix", "task.ci-fix", "task.conflict"] },
-  { id: "fix", title: "Implement", about: "Implements an issue and opens its pull request.", prompts: ["task.implement"] },
+  { id: "fix", title: "Implement", about: "Plans and implements an issue and opens its pull request.", prompts: ["task.plan", "task.implement"] },
   { id: "postmerge", title: "Post-merge review", about: "Reviews a merged pull request that AutoCraft changed after its approval.", prompts: ["task.review.post-merge"] },
 ];
 
@@ -39,7 +39,7 @@ export function taskChoiceOf(kind: TaskKind, scope: string | null): string | nul
   switch (kind) {
     case "review": return scope === "post-merge" ? "postmerge" : "review";
     case "fix": case "ci-fix": case "conflict": return "fixup";
-    case "implement": return "fix";
+    case "implement": case "plan": return "fix";
     case "do": case "update": return null;
   }
 }

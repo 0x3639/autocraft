@@ -23,7 +23,7 @@ import { awaitCall, withdrawCall, type Outcome as CallOutcome } from "../remote/
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
-import { giveBackCheck } from "../runner/core-route.ts";
+import { giveBackCheck, runLane } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
 import { buildTestLog } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
@@ -38,18 +38,20 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import {
   GATE_REFUSALS_MAX, HARNESS_KINDS, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
-  type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
+  type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
 import { taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
+import type { TaskPromptId } from "../prompts/tasks.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
 import { REFERENCE_SERVER } from "../remote/bundle.ts";
 import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
+import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** Turns one try sends at most, whatever they are (the task, report requests, gate follow-ups); past it the try fails. */
 export const TRY_TURNS_MAX = 8;
@@ -70,7 +72,11 @@ export type TurnRequest = {
   prompt: string; resume: string | null; readOnly: boolean; adopt?: string; queued?: (callId: string) => Promise<void>;
   /** The call gets the repo's reference documentation tools. */
   reference?: boolean;
+  /** The catalogue prompt, model and effort the turn runs with in place of the task's own (a review variant's passes). */
+  as?: TurnAs;
 };
+/** A turn's prompt in place of its task's: a registered task prompt, one of its models, and an effort (the prompt's when absent). */
+export type TurnAs = { promptId: TaskPromptId; model: string; effort?: SessionPrompt["effort"] };
 /** Where a run's last call is: `open` (queued, leased, or answered and unread), `read` (its reply was read), or `ended` (failed or gone). */
 export type EarlierCall = "open" | "read" | "ended";
 /**
@@ -224,7 +230,7 @@ export const inputDeps: InputDeps = {
     const entries = row?.kind === "pr" ? liveEntries(await livePr(item.repo, item.number), w)
       : mirrorEntries(((await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [])
         .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
-    return { title: row?.title ?? "", body: row?.body ?? "", comments: fitDiscussion(entries) };
+    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries) };
   },
   async standing(db, item) {
     const row = await loadItemRow(db, item);
@@ -491,9 +497,26 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   let session: ItemSession | null = null, ws: WorkspaceRef | null = null, ended: RunEnd | null = null;
   const go = async (ctx: TurnsCtx): Promise<RunEnd> => (ended = await turns(db, ctx));
   // The kind's prompt renders its active revision and the repo's guidance from the revisions as they are now.
+  const withNotes = (text: string, at: WorkspaceRef): string => [text, dependencyNote(at.dependencies), upstreamNote(at.upstreams)].filter((x) => x !== null).join("\n\n");
   const taskPrompt = async (input: SessionInput, at: WorkspaceRef): Promise<string> => {
     await ensurePrompts(db);
-    return [kind.prompt(input), dependencyNote(at.dependencies), upstreamNote(at.upstreams)].filter((x) => x !== null).join("\n\n");
+    return withNotes(kind.prompt(input), at);
+  };
+  // A pass turn: fresh unless it continues an earlier pass call, counted on the run and the session, never noted as the run's call.
+  const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, docs: InputFile[]): PassContext => {
+    let n = 0;
+    return {
+      task, input,
+      turn: async (text, as, resume = null) => {
+        await stopIfEnded();
+        if (n++ > 0 && docs.length) await w.placeInputs(db, at, input, docs);
+        const started = Date.now();
+        const r = await deps.turn({ db, session: s, task, run, workspace: at, prompt: resume === null ? withNotes(text, at) : text, resume, readOnly: !task.pushes, as, ...(input.reference && { reference: true }) });
+        await updateSession(db, s.id, { addTurns: 1, addCost: r.cost ?? 0 });
+        await noteRun(db, run.id, { addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) });
+        return { ...r, ms: Date.now() - started };
+      },
+    };
   };
   try {
     if (kind.beforeRun) {
@@ -534,7 +557,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await w.placeInputs(db, ws, input, files);
     const quiet = task.pushes && await d.quiet(db, task.item);
     const prompt = await taskPrompt(input, ws);
-    return await go({ task, run, kind, session, ws: ws!, seed, prompt, taskPrompt: prompt, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs: files.filter(isDocFile) });
+    const docs = files.filter(isDocFile);
+    // Only a fresh try runs passes: a try a restart cut off, or one going on from a stop, goes on with the kind's own prompt.
+    const plan = kind.passes ? await kind.passes(db, passContext(ws, session, input, docs)) : null;
+    if (plan && "end" in plan) return (ended = plan.end);
+    const first = plan ? withNotes(plan.prompt, ws) : prompt;
+    const end = await go({ task, run, kind: plan?.kind ?? kind, session, ws: ws!, seed, prompt: first, taskPrompt: first, quiet, deps: plan ? { ...deps, turn: planTurn(deps, plan) } : deps, w, gateOf, record, now, stopIfEnded, input, docs });
+    return plan?.finish ? (ended = plan.finish(end)) : end;
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
     // A stop withdraws the run's calls and ends a read-only workspace, which the layers raise as their failure: it is the stop.
@@ -554,6 +583,16 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
     }
   }
+}
+
+/** The turn of a passes plan's loop: with the plan's prompt, told to the plan with its time. */
+function planTurn(deps: SessionDeps, plan: Extract<PassPlan, { prompt: string }>): SessionDeps["turn"] {
+  return async (o) => {
+    const started = Date.now();
+    const r = await deps.turn({ ...o, as: plan.as });
+    plan.onTurn?.(r, Date.now() - started);
+    return r;
+  };
 }
 
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
@@ -818,28 +857,29 @@ export function parseReport(text: string): { report: SessionReport } | { error: 
  * version names both texts as they run now (the task prompt's with the repo's guidance, then item.session's), so an edit of
  * either shows on the calls.
  */
-export async function itemSessionPrompt(db: Db, task: Task): Promise<SessionPrompt> {
-  const id = taskPromptId(task);
+export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs): Promise<SessionPrompt> {
+  const id = as?.promptId ?? taskPromptId(task);
   if (!id) throw new HarnessFault(`task ${task.id}: a ${task.kind} task runs no model`);
   await ensurePrompts(db);
   const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}` }], false);
+  if (as && !p.models.includes(as.model)) throw new HarnessFault(`task ${task.id}: prompt ${id} does not run on ${as.model}`);
   return {
-    id, version: `${callVersionOf(id, repoGuidance(task.item.repo))}.s${system.version}`, model: p.models[0]!, effort: p.effort, system: system.system ?? "",
+    id, version: `${callVersionOf(id, repoGuidance(task.item.repo))}.s${system.version}`, model: as?.model ?? p.models[0]!, effort: as?.effort ?? p.effort, system: system.system ?? "",
   };
 }
 
 /**
- * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's own do task
- * runs in their own lane, outside the runner's limit; their question bound to another user runs on that user's Interactive
- * slots, on the interactive lane, src/runner/core-route.ts), continuing `resume` when given. A follow-up whose harness session its
+ * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's do task on
+ * their own runner runs in its own lane, outside its limit; their question bound to another user runs on that user's Interactive
+ * slots, on the interactive lane; anything else in a slot: src/runner/core-route.ts runLane), continuing `resume` when given. A follow-up whose harness session its
  * helper no longer holds is sent once as a fresh call. A runner that takes no call, or a call that fails, is infra.
  */
 /** The Task Runner login a turn runs on, and its lane: a person's own do task, or their question on another user's Interactive slots. */
-function turnLane(o: TurnRequest): { login: string; own: boolean; interactive: boolean } {
+function turnLane(o: TurnRequest): { login: string; lane: ReturnType<typeof runLane>; own: boolean; interactive: boolean } {
   const login = o.run.runner?.login;
   if (!login) throw new InfraError("runner", `run ${o.run.id} has no Task Runner`);
-  const own = o.task.kind === "do" && o.task.requestedBy?.login.toLowerCase() === login.toLowerCase();
-  return { login, own, interactive: o.task.kind === "do" && !o.task.pushes && !own };
+  const lane = runLane(o.task, login);
+  return { login, lane, own: lane === "own", interactive: lane === "interactive" };
 }
 
 /** The workspace call one turn queues (a follow-up of `parent` when given): prompt, model, limits, servers and tools. */
@@ -857,7 +897,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
 }
 
 async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnReply> {
-  const { login, interactive } = turnLane(o);
+  const { login, lane } = turnLane(o);
   const tier: Tier = tierOfModel(p.model);
   const queue = async (parent: string | null): Promise<number> => await checked(await queueWorkspaceCall(db, await turnCallRequest(db, p, o, parent)));
   // A cancel between the try's last check and this queue did not see the call: it is withdrawn here, and the try stops.
@@ -872,7 +912,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   };
   let id: number, out: CallOutcome;
   // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts).
-  const wait = { log: () => {}, maxWaitMs: TURN_QUEUE_WAIT_MS, giveBack: giveBackCheck(db, login, o.task.item.repo, tier, interactive ? "interactive" : "slots") };
+  const wait = { log: () => {}, maxWaitMs: TURN_QUEUE_WAIT_MS, giveBack: giveBackCheck(db, login, o.task.item.repo, tier, lane) };
   try {
     if (o.adopt !== undefined) {
       id = Number(o.adopt);
@@ -905,4 +945,4 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }) };
 }
 
-export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task), o) };
+export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task, o.as), o) };

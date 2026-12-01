@@ -32,12 +32,12 @@ import { taskRoute } from "../item/next.ts";
 import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
-import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
+import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, reviewedOf } from "./apply.ts";
 import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
-import { parse, withoutMention } from "./parse.ts";
+import { parse, startsAsCommand, withoutMention } from "./parse.ts";
 import { readCommandWith, readingRuns, READ_BACKGROUND_WAIT_MS, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
 import type { ReadItem } from "./read-ask.ts";
@@ -56,10 +56,10 @@ export type RequestStore = {
   reduce(db: Db, event: ItemEvent): Promise<Reduced>;
   view(db: Db, item: ItemKey): Promise<View | null>;
   /**
-   * Whether the sender's `do` of this form on the repo can run now (core-route.ts ownRunner): on their own Task Runner, or a
-   * question on another user's Interactive slots unless the item is quiet; and why not.
+   * Whether the sender's `do` of this form on the item can run now (core-route.ts ownRunner): a change on a shared Task Runner whose
+   * settings take it, a question on another user's Interactive slots unless the item is quiet, else their own Task Runner; and why not.
    */
-  ownRunner(db: Db, login: string, repo: string, form: "push" | "read-only", quiet: boolean): Promise<RunnerFacts>;
+  ownRunner(db: Db, login: string, item: { repo: string; row: ItemRow }, form: "push" | "read-only", quiet: boolean): Promise<RunnerFacts>;
   /** Whether a model can read the sender's message on the items now (core-route.ts talkFor). */
   talk(db: Db, login: string, items: ItemKey[]): Promise<Talk>;
   /** Which of the people a note names it may reach on the repo (notes.ts noteAudience), and who it may not. */
@@ -130,7 +130,7 @@ const STORE: RequestStore = {
   },
   reduce: reduceItem,
   view,
-  ownRunner: async (db, login, repo, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, repo, "do", form, { quiet }),
+  ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),
   talk: talkFor,
   audience: noteAudience,
   note: addNotes,
@@ -148,23 +148,23 @@ const STORE: RequestStore = {
 export const READ_STEP = "read";
 export const MESSAGE_PREFIX = "message:";
 
-/** Why a sender's change cannot run: it runs only on their own Task Runner (design 7.2). */
+/** Why a sender's change cannot run: no shared Task Runner takes it (their settings take changes on the repo's item), and their own cannot. */
 const NO_CHANGE_LINES: Partial<Record<RunnerWhy, () => string>> = {
-  offline: () => t("Nothing runs: changes run on your own Task Runner, and none of yours is connected. Connect a Task Runner to have changes made."),
-  "quota-held": () => t("Nothing runs: changes run on your own Task Runner, and yours is at its usage limit."),
-  "login-refresh": () => t("Nothing runs: changes run on your own Task Runner, and yours is renewing its model login. Send it again in a few minutes."),
-  "no-model": () => t("Nothing runs: changes run on your own Task Runner, and yours offers no model they need."),
+  offline: () => t("Nothing runs: no shared Task Runner takes changes here, and none of yours is connected. Connect a Task Runner to have changes made."),
+  "quota-held": () => t("Nothing runs: no shared Task Runner takes changes here, and yours is at its usage limit."),
+  "login-refresh": () => t("Nothing runs: no shared Task Runner takes changes here, and yours is renewing its model login. Send it again in a few minutes."),
+  "no-model": () => t("Nothing runs: no shared Task Runner takes changes here, and yours offers no model they need."),
 };
-/** Why a sender's question cannot run: neither their own Task Runner nor another user's Interactive slots can take it. */
+/** Why a sender's question cannot run: neither another user's Interactive slots nor their own Task Runner can take it. */
 const NO_ANSWER_LINES: Partial<Record<RunnerWhy, () => string>> = {
-  offline: () => t("Nothing runs: none of your Task Runners is connected, and no other Task Runner takes questions here. Connect a Task Runner to ask the model."),
-  "quota-held": () => t("Nothing runs: your Task Runner is at its usage limit, and no other Task Runner takes questions here."),
-  "login-refresh": () => t("Nothing runs: your Task Runner is renewing its model login, and no other Task Runner takes questions here. Send it again in a few minutes."),
-  "no-model": () => t("Nothing runs: your Task Runner offers no model questions need, and no other Task Runner takes questions here."),
+  offline: () => t("Nothing runs: no other Task Runner takes questions here, and none of yours is connected. Connect a Task Runner to ask the model."),
+  "quota-held": () => t("Nothing runs: no other Task Runner takes questions here, and yours is at its usage limit."),
+  "login-refresh": () => t("Nothing runs: no other Task Runner takes questions here, and yours is renewing its model login. Send it again in a few minutes."),
+  "no-model": () => t("Nothing runs: no other Task Runner takes questions here, and yours offers no model questions need."),
 };
 const noRunnerLine = (form: "push" | "read-only", why: RunnerWhy | undefined): string =>
   (why && (form === "push" ? NO_CHANGE_LINES : NO_ANSWER_LINES)[why]?.())
-    ?? (form === "push" ? t("Nothing runs: changes run on your own Task Runner, and yours is not ready.") : t("Nothing runs: no Task Runner can answer questions here now."));
+    ?? (form === "push" ? t("Nothing runs: no shared Task Runner takes changes here, and yours is not ready.") : t("Nothing runs: no Task Runner can answer questions here now."));
 const noReaderLine = (): string =>
   t("Nothing runs: reading this message needs a Task Runner, and none was free to read it. Commands such as merge or hold run without one.");
 
@@ -181,15 +181,20 @@ function trackedRepo(tracked: ReadonlySet<string>, written: string): string | nu
 
 /**
  * The parser's reading as commands. A fix's words that name one open part of the item fix that part; other words are
- * instructions, run as a `do` task, or beside `implement` the implementation's instructions. `review` beside `merge` is
- * `review and merge`; `implement` beside it is `implement and merge`, and after `review` it is `review and implement`.
+ * instructions, run as a `do` task, beside `implement` the implementation's instructions, and on a planned issue (`planned`) the
+ * changes to its plan, a new revision of it. `review` beside `merge` is
+ * `review and merge`; `implement` beside it is `implement and merge`, and after `review` it is `review and implement`. `plan` is
+ * `review and plan`, and beside `merge` it carries the merge approval to the plan's question.
  */
-export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo: string; parts: readonly Part[] | null }): Command[] {
+export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo: string; parts: readonly Part[] | null; planned?: boolean }): Command[] {
   if (p.kind === "yes") return [{ word: "yes" }, ...(p.weight === undefined ? [] : [{ word: "weight", weight: p.weight } as const])];
   const words = new Set(p.parts.map((x) => x.word));
   const implementing = words.has("implement");
   const order = p.parts.map((x) => x.word);
   const reviewFirst = words.has("review") && order.indexOf("review") < order.indexOf("implement");
+  // `review and plan`: the plan takes the review, and a merge beside it the plan's approval, so the review still runs; with
+  // implement beside it, implement already plans first.
+  const planning = words.has("plan") && !implementing;
   const out: Command[] = p.yes ? [{ word: "yes" }] : [];
   let fix: Extract<Command, { word: "fix" }> | null = null;
   const fixPart = (n: number): void => {
@@ -199,9 +204,10 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
   const instructions: string[] = [];
   for (const x of p.parts as CommandPart[]) {
     switch (x.word) {
-      case "review": if (!words.has("merge") && !implementing) out.push({ word: "review" }); break;
-      case "no-merge": if (!words.has("review") && !implementing) out.push({ word: "review" }); break;
-      case "merge": if (!implementing) out.push({ word: "merge", fullReview: words.has("review") }); break;
+      case "review": if (!words.has("merge") && !implementing && !planning) out.push({ word: "review" }); break;
+      case "plan": if (planning) out.push({ word: "plan", reviewFirst: true, ...(words.has("merge") ? { thenMerge: true as const } : {}) }); break;
+      case "no-merge": if (!words.has("review") && !implementing && !planning) out.push({ word: "review" }); break;
+      case "merge": if (!implementing && !planning) out.push({ word: "merge", fullReview: words.has("review") }); break;
       case "implement":
         if (x.args) instructions.push(x.args);
         out.push({ word: "implement", thenMerge: words.has("merge"), ...(reviewFirst ? { reviewFirst: true as const } : {}) });
@@ -212,6 +218,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
         const found = o.parts ? partsMatching(o.parts, x.part, ["planned", "listed"]) : [];
         if (found.length === 1) fixPart(found[0]!.n);
         else if (implementing) instructions.push(x.text ?? x.part);
+        else if (o.planned) out.push({ word: "plan", instructions: x.text ?? x.part });
         else out.push({ word: "do", instructions: x.text ?? x.part, form: "push" });
         break;
       }
@@ -243,6 +250,11 @@ const ambiguousReply = (p: Extract<Parsed, { kind: "ambiguous" }>, text: string)
     ? t("I read “{understood}”, but not “{rest}”. Nothing runs: send it again in other words.", { understood: p.understood, rest: p.rest })
     : t("I could not read “{rest}” as a command. Nothing runs.", { rest: (p.rest || text).slice(0, 200) });
 
+/** A started issue with a current plan and no implementation PR yet: words that are no command change its plan. */
+export function plannedIssue(f: Facts): boolean {
+  return f.kind === "issue" && f.row.goal !== null && f.plan !== null && f.implementationPr === null;
+}
+
 /** What the readers see of one item, from its facts (read.ts ReadContext). */
 function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: ChoiceItem } {
   const row = f.row;
@@ -251,7 +263,7 @@ function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: Choice
   return {
     read: { ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(q && !veiled ? { question: q.text, parts } : {}) },
     choice: {
-      kind: row.kind, live: row.goal !== null && row.state !== "merged" && row.state !== "closed", held: row.parked !== null, approved: row.approved !== null,
+      kind: row.kind, live: row.goal !== null && row.state !== "merged" && row.state !== "closed", held: row.parked !== null, approved: row.approved !== null, planned: plannedIssue(f),
       rec: q ? { text: veiled ? null : q.text, merges: q.recommendation.some((c) => c.word === "merge") } : null, parts: q ? parts : [],
     },
   };
@@ -267,12 +279,13 @@ const classifyOf = (text: string, o: RequestOptions, repo: string | undefined): 
 async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOptions, targets: Target[], waits?: Pick<ReadText, "waitMs" | "takeWaitMs">): Promise<Reading> {
   const plainReply = (p: Extract<Parsed, { kind: "ambiguous" }>): Reading => ({ kind: "ambiguous", understood: p.understood, rest: p.rest, reply: ambiguousReply(p, req.text) });
   const parsed = parse((o.slug ? withoutMention(req.text, o.slug) : req.text).trim(), targets[0] ? { repo: targets[0].key.repo } : {});
-  const fallback = plainReply(parsed.kind === "ambiguous" ? parsed : { kind: "ambiguous", understood: "", rest: req.text });
+  // What the parser read of a sentence of the person's own is only command words picked out of it: the reply quotes none of it.
+  const fallback = plainReply(parsed.kind === "ambiguous" && startsAsCommand(req.text, o.slug) ? parsed : { kind: "ambiguous", understood: "", rest: req.text });
   if (o.readers === false || !targets.length) return fallback;
   const quiet = await s.quiet(db, targets.map((x) => x.key));
   const seen = targets.map((x) => readItemOf(x.facts, quiet.has(itemId(x.key))));
   const read: ReadText = {
-    text: req.text, own: targets.map((x) => x.key), named: req.on === null && !req.items.length,
+    text: req.text, own: targets.map((x) => x.key), named: req.on === null && !req.items.length, approved: targets.some((x) => x.facts.row.approved !== null),
     waitMs: o.readWaitMs ?? READ_WAIT_MS, ...waits,
     parse: { repo: targets[0]!.key.repo, ...(o.slug ? { slug: o.slug } : {}) }, ...(o.readers ? { deps: o.readers } : {}),
   };
@@ -287,7 +300,7 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
     if (reading.asks) return { kind: "commands", commands: [{ word: "do", instructions: req.text.trim(), form: "read-only" }], items: [], reader, score: reading.score };
     if (reading.parsed.kind !== "ambiguous") {
       const one = targets.length === 1 ? targets[0]!.facts.row.parts : null;
-      return { kind: "commands", commands: commandsOf(reading.parsed, { repo: targets[0]!.key.repo, parts: one }), items: [], reader, score: reading.score };
+      return { kind: "commands", commands: commandsOf(reading.parsed, { repo: targets[0]!.key.repo, parts: one, planned: targets.length === 1 && plannedIssue(targets[0]!.facts) }), items: [], reader, score: reading.score };
     }
   }
   const proposed = reading.asks ? `ask ${req.text.trim().slice(0, 200)}` : reading.command;
@@ -320,7 +333,7 @@ async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOpti
   if (plain.kind === "parsed") {
     const one = targets.length === 1 ? targets[0]!.facts.row.parts : null;
     const items = plain.items.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number }));
-    return { kind: "commands", commands: commandsOf(plain.parsed, { repo: repo ?? "", parts: one }), items, reader: "parser" };
+    return { kind: "commands", commands: commandsOf(plain.parsed, { repo: repo ?? "", parts: one, planned: targets.length === 1 && plannedIssue(targets[0]!.facts) }), items, reader: "parser" };
   }
   return await modelReading(db, req, s, o, targets, waits);
 }
@@ -520,10 +533,9 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     const no = await questionRefusal(db, s, req, facts, reading.commands);
     if (no) { results.push({ item: key, ok: false, ...no }); continue; }
     if (checkRunner) {
-      // The route the task would wait on (queuedHold's): a question whose Interactive slots are all in use waits for one; a change
-      // waits for nothing but the sender's own runner.
+      // The route the task would wait on (queuedHold's): a shared runner whose slots are all in use, or the sender's own runner, takes it when one frees.
       const form = asks.some((c) => c.form === "push") ? "push" : "read-only";
-      const own = await s.ownRunner(db, login, key.repo, form, quiet.has(itemId(key)));
+      const own = await s.ownRunner(db, login, { repo: key.repo, row }, form, quiet.has(itemId(key)));
       const { route } = taskRoute({ kind: "do", requestedBy: by }, { ownRunners: { [login]: own }, runner: facts.runner ?? {} });
       if (!route?.ready && route?.why !== "busy") { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(form, route?.why) }); continue; }
     }

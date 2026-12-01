@@ -105,6 +105,14 @@ export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number; atMos
   return rows.map((r) => taskOf(r as TaskDbRow));
 }
 
+/** The item's plan tasks and issue reviews that ended with a result, oldest first: what its plans and current plan read (src/task/plan.ts). */
+export async function planTasksOf(db: Db, item: ItemKey): Promise<Task[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("state", "=", "done").where("outcome", "=", "replied").where((eb) => eb.or([eb("kind", "=", "plan"), eb.and([eb("kind", "=", "review"), eb("scope", "=", "issue")])])).orderBy("id"));
+  return rows.map((r) => taskOf(r as TaskDbRow));
+}
+
 /**
  * Moves a task's state; false when it was not in `from`. A move to done or cancelled sets `ended_at` to `at`; a field left out of
  * the patch is not changed.
@@ -426,19 +434,13 @@ export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun
   return (await q.all(sel.orderBy("id"))).map((r) => runOf(r as RunDbRow));
 }
 
-/**
- * The logins of the runs claimed and not ended, each with whether it is a question of another person's that runs on the login's
- * Interactive slots (a read-only `do` task whose requester is not the runner's user, src/runner/core-route.ts).
- */
-export async function liveRunLanes(db: Db): Promise<{ login: string; interactive: boolean }[]> {
+/** The runs claimed and not ended: their login and what decides where they run (src/runner/core-route.ts runLane). */
+export async function liveRunLanes(db: Db): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
     .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by"])
     .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
-  return rows.map((r) => ({
-    login: r.login as string,
-    interactive: r.kind === "do" && Number(r.pushes) === 0 && !!r.requested_by && (r.requested_by as string).toLowerCase() !== (r.login as string).toLowerCase(),
-  }));
+  return rows.map((r) => ({ login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null }));
 }
 /**
  * The newest run of each running task when that run has ended: its end was written but the reducer has not applied it (a

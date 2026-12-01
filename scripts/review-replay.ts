@@ -4,7 +4,7 @@
 // workspace container on this machine in place of the workspace pod.
 //
 //   node --no-warnings scripts/review-replay.ts --repo <owner/name> --pr <n> --image <toolchain image> [--head <sha>]
-//     [--base <sha>] [--facts <facts.json>] [--item-state] [--out <file>] [--cpus 8] [--memory 16g] [--keep]
+//     [--base <sha>] [--facts <facts.json>] [--item-state] [--variant <name|json>] [--out <file>] [--cpus 8] [--memory 16g] [--keep]
 //
 // What runs as in production (imported, not copied): the review task (src/task/kinds/review.ts) through runTask
 // (src/task/session.ts) with its prompt assembly, inputs, turn loop, report parsing and posted-text lint; the turn's workspace
@@ -14,7 +14,8 @@
 // What differs is listed in the result's `gaps`. `--facts` takes the output of scripts/review-replay-facts.mjs (run against
 // the instance's database) for what only the instance knows: who started or approved the item, its owner statements, its
 // repo's guidance and prompt edits, AutoCraft's own logins (whose comments the review leaves out) and the maintainers.
-// `--item-state` also takes its parts and open question, which are usually what earlier reviews left.
+// `--item-state` also takes its parts and open question, which are usually what earlier reviews left. `--variant` sets
+// review_variant (src/task/review/variant.ts) after the facts' settings, so the review runs that variant.
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -26,10 +27,10 @@ import { parseArgs } from "node:util";
 const { values: a } = parseArgs({
   options: {
     repo: { type: "string" }, pr: { type: "string" }, head: { type: "string" }, base: { type: "string" }, image: { type: "string" },
-    facts: { type: "string" }, "item-state": { type: "boolean" }, out: { type: "string" }, cpus: { type: "string" }, memory: { type: "string" }, keep: { type: "boolean" },
+    facts: { type: "string" }, "item-state": { type: "boolean" }, variant: { type: "string" }, out: { type: "string" }, cpus: { type: "string" }, memory: { type: "string" }, keep: { type: "boolean" },
   },
 });
-const usage = "usage: review-replay.ts --repo <owner/name> --pr <n> --image <toolchain image> [--head <sha>] [--base <sha>] [--facts <file>] [--item-state] [--out <file>] [--cpus n] [--memory size] [--keep]";
+const usage = "usage: review-replay.ts --repo <owner/name> --pr <n> --image <toolchain image> [--head <sha>] [--base <sha>] [--facts <file>] [--item-state] [--variant <name|json>] [--out <file>] [--cpus n] [--memory size] [--keep]";
 const [owner, name] = (a.repo ?? "").split("/");
 const number = Number(a.pr);
 if (!owner || !name || !Number.isInteger(number) || number <= 0 || !a.image) {
@@ -183,6 +184,7 @@ if (facts) {
     }));
   }
 }
+if (a.variant !== undefined) await writeSetting(db, "review_variant", a.variant);
 writeSnapshot(process.env.AUTOCRAFT_DB!, snapshotFile());
 gaps.push("The item tools read a snapshot of this run's own mirror, which holds only the reviewed pull request; production's snapshot holds every tracked item.");
 
@@ -341,7 +343,7 @@ const turnsDone: TurnRecord[] = [];
 let system: string | null = null, callArgs: string[] = [], callMeta: Record<string, unknown> = {};
 
 async function turn(o: TurnRequest): Promise<TurnReply> {
-  const p = await session.itemSessionPrompt(o.db, o.task);
+  const p = await session.itemSessionPrompt(o.db, o.task, o.as);
   const { bundle } = workspaceCallBundle(await session.turnCallRequest(o.db, p, o, o.resume));
   const b = { ...bundle, callId: turnsDone.length + 1 } as Bundle & typeof bundle;
   const model = ({ ...adapter.defaultTiers, ...cfg.tiers } as Record<string, string>)[b.tier]!;
@@ -450,6 +452,7 @@ writeFileSync(outFile, `${JSON.stringify({
   turns: turnsDone,
   end, failure,
   summary: result?.summary ?? null, findings, recommendation: result?.recommendation ?? null, question: result?.question ?? null, conflicts: result?.conflicts ?? null,
+  passes: result?.passes ?? null, variant: a.variant ?? null,
   posted: result?.reply ?? null,
   inputs: { prDiffPath: PR_DIFF_PATH },
 }, null, 1)}\n`);

@@ -24,6 +24,7 @@ import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
+import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
 import { builtAfterCopy, copyStateSqlite } from "./db/state-copy.ts";
@@ -299,6 +300,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "pick_until", "INTEGER"],
   ["remote_calls", "no_taker_since", "INTEGER"],
   ["mcp_tokens", "can_agent", "INTEGER NOT NULL DEFAULT 0"],
+  ["mcp_tokens", "parent_id", "INTEGER"],
   ["runner_logins", "want_agent", "INTEGER NOT NULL DEFAULT 1"],
   ["runner_logins", "want_answer", "INTEGER NOT NULL DEFAULT 0"],
   ["github_commands", "ref_repo", "TEXT"],
@@ -347,7 +349,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "setup_retries", "INTEGER NOT NULL DEFAULT 0"],
   // The runner token of the last give-back or failed try: only that Task Runner skips the call; null on rows of before it, which skip released_by's runners.
   ["remote_calls", "released_token", "INTEGER"],
-  // A lease whose time limit is cut to the room its Task Runner's harness login had before its refresh (src/remote/calls.ts LOGIN_CUT_MIN_MS); null: the call's own timeout_ms.
+  // A lease whose time limit is cut to the room its Task Runner's harness login had before its refresh (src/remote/view.ts LOGIN_CUT_MIN_MS); null: the call's own timeout_ms.
   ["remote_calls", "lease_timeout_ms", "INTEGER"],
   // A run its helper stopped at its progress limits (TaskBundle.capSeconds, idleSeconds): JSON {limit, lastText}; the call failed without a retry.
   ["remote_calls", "stop", "TEXT"],
@@ -560,6 +562,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "lane", "TEXT"],
   // When AutoCraft last had the failed runs of the stored head rerun (src/effects/outbox.ts): the first read after it ends the rerun in flight.
   ["pr_checks", "rerun_at", "TEXT"],
+  // The person whose own Task Runners take an unbound call when no shared runner has room for it (NewCall.fallbackLogin).
+  ["remote_calls", "fallback_login", "TEXT COLLATE NOCASE"],
+  // Whether the Task Runner runs an interactive lane, as its status reports it (HelperStatus.interactiveLane); NULL: not reported.
+  ["remote_helpers", "interactive_lane", "INTEGER"],
 ];
 
 const STATE_INDEXES = [
@@ -926,6 +932,7 @@ function open(path: string): DatabaseSync {
     return db;
   }
   db.exec(schema);
+  widenTaskKinds(db);
   addColumns(db);
   dropColumns(db);
   for (const ix of ADDED_INDEXES) if (!builtAfterCopy(ix)) db.exec(ix);

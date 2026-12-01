@@ -22,6 +22,8 @@ export type NewCall = {
   /** Only this user's own Task Runners take the call. */
   forLogin?: string;
   boundSlot?: boolean;
+  /** An unbound call: this user's own Task Runners take it when no shared runner has room (src/remote/calls.ts NewCall.fallbackLogin). */
+  fallbackLogin?: string;
   /** The interactive lane for a call whose prompt does not put it there (CallLane); a follow-up keeps its parent's lane. */
   lane?: CallLane;
 };
@@ -33,10 +35,12 @@ export type CallSummary = {
 export type QueuedCall = {
   id: number; promptId: string; promptVersion: string; tier: Tier; step: string; parentId: number | null; stickyLogin: string | null; seenAt: number;
   timeoutMs: number; refs: ItemRef[]; repos: string[]; authors: ReadonlySet<string>; releasedBy: string | null; releasedToken: number | null; releasedAt: number | null; releaseWaitMs: number | null;
-  forLogin: string | null; boundSlot: boolean; lane: CallLane | null; refusedToken: number | null; pickedBy: string | null; pickedAt: number | null; pickUntil: number | null;
+  forLogin: string | null; boundSlot: boolean; fallbackLogin: string | null; lane: CallLane | null; refusedToken: number | null; pickedBy: string | null; pickedAt: number | null; pickUntil: number | null;
   askedModel: string; queuedMs: number; queuedSince: number | null; error: string | null; level: number; jobId: number | null; since: number;
   /** Queue class and the call's repo: the inputs of the pure queue order. */
   cls: number; repo: string | null;
+  /** A workspace session's call, which only the claude harness takes (src/remote/calls.ts leaseOne); absent where it was not read. */
+  workspace?: boolean;
 };
 /** `calls` holds the follow-ups first (oldest first), then the other calls oldest first; the pure `sortQueue` of feature code puts them in claim order. */
 export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: { repoN: Map<string, number>; stepN: Map<string, number> } };
@@ -62,8 +66,10 @@ export type RunnerRow = {
   canAgent: boolean; canAnswer: boolean; readiness: Readiness | null; until: string | null; reason: string | null; harness: string | null;
   models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; reportedAt: number | null; slots: number | null; busy: number | null;
   lastError: string | null; idleClaimAt: number | null; idleTiers: Tier[] | null; idleRepos: string[] | null;
-  /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
+  /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (src/remote/view.ts; remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
   loginRenewsAt?: number | null;
+  /** Whether the runner runs an interactive lane, as its last status reported (HelperStatus.interactiveLane); null: not reported. */
+  interactiveLane?: boolean | null;
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
 };
