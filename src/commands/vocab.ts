@@ -5,7 +5,7 @@
 import { tk } from "../i18n/index.ts";
 import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "./parsed.ts";
 
-export type CommandWord = "review" | "fix-up" | "implement" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore";
+export type CommandWord = "review" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore";
 
 export type CommandDef = {
   word: CommandWord;
@@ -47,9 +47,16 @@ export const COMMANDS: readonly CommandDef[] = [
   {
     word: "implement", usage: "implement", aliases: [], entry: "implement",
     short: tk("Start at Implement (issues)."),
-    does: tk("Issues only. Writes the change and its tests in a new pull request, then reviews and fixes it. Words after a colon are the implementation's instructions: implement: store it per document. review and implement reviews the issue first and implements it when the review recommends that; any other recommendation comes back to you."),
+    does: tk("Issues only. Follows the issue's plan, or writes the plan first, then writes the change and its tests in a new pull request, and reviews and fixes it. Words after a colon are the implementation's instructions: implement: store it per document. review and implement reviews the issue first, plans it and implements it without stopping when the review recommends that; any other recommendation comes back to you."),
     back: tk("When the pull request's review is done, with one recommendation. If the merge is approved: only at a blocker. With review and implement, also when the issue review recommends something other than implementing."),
     example: "implement",
+  },
+  {
+    word: "plan", usage: "review and plan", aliases: [], entry: "review",
+    short: tk("Review an issue, plan its implementation and come back with the plan."),
+    does: tk("Issues only. Reviews the issue against the code, and when the review recommends implementing it, writes the implementation plan: the approach, the files to change, the tests, the risks and the size. Reply yes or implement to build it as planned, implement and merge to also approve the merge, or reply with changes to the plan in your own words: the plan is written again and comes back. review and plan and merge also approves the merge: the plan still comes back, and a yes implements and merges it. implement follows the issue's plan, or writes one first and goes on without stopping."),
+    back: tk("With the plan. If the review recommends something other than implementing, with that recommendation."),
+    example: "review and plan",
   },
   {
     word: "merge", usage: "merge", aliases: ["merge queue", "merge-queue", "mergequeue", "land", "ship"], entry: "merge",

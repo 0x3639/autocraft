@@ -65,8 +65,21 @@ const GH_COMMENTS = [
 ];
 const counts = Object.fromEntries(LABELS.map((l) => [l, rows.filter((r) => r.label === l).length])) as Record<ViewLabel, number>;
 
+/** An issue's plan as the item page shows it. */
+const PLAN: NonNullable<ItemResponse["plan"]> = {
+  rev: 2, head: "9c0d1e2f", current: true,
+  plan: {
+    approach: "Write the header row from the column names before the first data row, in the exporter that every CSV path goes through, so the dialog and the command line both get it.",
+    files: [{ path: "src/export/csv.rs", change: "Write the header from the table's column names before the rows." }, { path: "src/export/mod.rs", change: "Pass the column names to the CSV writer." }],
+    tests: [{ path: "tests/it/export.rs", change: "Export a two-column table and check that the first line is the header." }],
+    risks: ["Column names with commas or quotes need the same escaping as cells."],
+    size: "S",
+  },
+};
+
 const detail = (r: ItemsRow): ItemResponse => ({
   ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer",
+  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
 });

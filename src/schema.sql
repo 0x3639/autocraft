@@ -252,7 +252,8 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   idle_tiers TEXT, idle_repos TEXT,   -- JSON: the tiers and repos (null: any) that empty claim asked for
   kind TEXT NOT NULL DEFAULT 'connector', -- connector | runner
   machine TEXT,                       -- runner: JSON { hostname, platform, arch } the runner sent at login
-  can_agent INTEGER NOT NULL DEFAULT 0
+  can_agent INTEGER NOT NULL DEFAULT 0,
+  parent_id INTEGER                   -- the token that made this one (create_token); revoking the parent revokes it
 );
 -- Leases that ended without a release or a reply (lost heartbeat, past a time limit), at most one per token in 10 minutes
 -- and one per call and token in 2 hours, newest 2 hours kept; counted per token toward its cool-off (src/remote/cooloff.ts).
@@ -973,6 +974,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   own_lane INTEGER NOT NULL DEFAULT 0, -- 1 while leased on the Task Runner's own lane (Claim.ownLane): counts toward no slot or Max calls at once
   bound_slot INTEGER NOT NULL DEFAULT 0, -- 1: a call bound to for_login that runs in one of that user's Task Runner slots (counts toward Max calls at once), never in the own lane
   lane TEXT,                          -- 'interactive': the call runs on its user's Interactive slots (CallLane); NULL: the ordinary slots
+  fallback_login TEXT COLLATE NOCASE, -- an unbound call: this user's own Task Runners take it when no shared runner has room (NewCall.fallbackLogin)
   released_by TEXT COLLATE NOCASE, released_at INTEGER, -- the last helper that gave the lease back or failed it, and when
   released_token INTEGER,             -- that helper's runner token: not offered to it again for a while; NULL (rows of before it): not offered to released_by's runners
   release_wait_ms INTEGER,            -- how long that give-back keeps the call from that runner; NULL: RELEASE_SKIP_MS (src/remote/calls.ts)
@@ -3551,13 +3553,13 @@ CREATE INDEX IF NOT EXISTS item_state_ci ON item_state(repo, number) WHERE kind 
 -- The rows changed since a time (statusCandidates' changedSince).
 CREATE INDEX IF NOT EXISTS item_state_updated ON item_state(updated_at);
 
--- A piece of work on an item. kind: review | fix | ci-fix | conflict | update | implement | do. scope: a review's scope
+-- A piece of work on an item. kind: review | fix | ci-fix | conflict | update | implement | plan | do. scope: a review's scope
 -- (full, delta, final, post-merge, issue) or a do task's form (push, read-only). state: queued | running | done | cancelled.
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('review', 'fix', 'ci-fix', 'conflict', 'update', 'implement', 'do')),
+  kind TEXT NOT NULL CHECK (kind IN ('review', 'fix', 'ci-fix', 'conflict', 'update', 'implement', 'plan', 'do')),
   scope TEXT,
   pushes INTEGER NOT NULL DEFAULT 0,  -- 1: the task may push (or open a PR); one such task is live per item. Fixed by kind (PUSHES)
   instruction TEXT,                   -- a person's words for a do task, or the preset's fixed instruction

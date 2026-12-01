@@ -11,6 +11,7 @@
 //
 // item_changes rows are inserted by the row triggers themselves; the old core's planner consumes them by key (src/db/plan-triggers.ts).
 // The bulk marker is the transaction-local setting `ac.bulk` (PG_BULK).
+import { widenTaskKindsPg } from "./task-kinds.ts";
 import { createHash } from "node:crypto";
 import { BOOKKEEPING_COLUMNS, CHANGE_SEQ_TABLE, liveTriggers, NOTIFY_TOPICS, TOPICS } from "./live.ts";
 import { blockerFill, blockerSync, PG_BULK, PLAN_TABLES, planTriggers } from "./plan-triggers.ts";
@@ -268,6 +269,7 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "recheck refused CI runs", table: "ci_run_approvals", run: () => runsRecheckPg(client) });
     await m.step({ label: "explicit repo owners", table: "repos", run: () => ownersExplicitPg(client) });
     await m.step({ label: "ignores on item rows", table: "item_links", run: () => linksOnRowsPg(client) });
+    await m.step({ label: "plan task kind", table: "tasks", run: () => widenTaskKindsPg(client) });
     // A table made before owners were explicit keeps the column's old default; an insert must name the owner.
     await m.step({ label: "repos owner: no default", table: "repos", sql: ["ALTER TABLE repos ALTER COLUMN owner DROP DEFAULT"] });
     await copyStatePg(client, m);

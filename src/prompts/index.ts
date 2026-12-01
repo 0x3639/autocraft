@@ -831,7 +831,7 @@ const COMMAND_READ: ClaudePrompt = {
   id: "command.read",
   stage: "Commands",
   runner: "claude",
-  purpose: "Reads a message to AutoCraft that the command parser could not read, on any surface, into one command in the parser's words, or into ask when the message is only a question, when Jev's choice (command.read.jev) does not run. This id runs on the sender's own Task Runner, outside its slots; interactive.command-read is the same prompt on any Task Runner's Interactive slots.",
+  purpose: "Reads a message to AutoCraft that the command parser could not read, on any surface, into one command in the parser's words, or into ask when the message is only a question, when Jev's choice (command.read.jev) does not run. This id runs only on the sender's own Task Runner, outside its slots, for a message on a quiet item; interactive.command-read is the same prompt for every other message.",
   models: ["haiku"],
   effort: "low",
   placeholders: { ask: `A JSON object indented by one space: message (the text, first ${READ_TEXT_CHARS} characters) and items (at most ${READ_ITEMS_MAX}: ref, kind, work, and with an open question its recommendation and up to ${READ_PARTS_MAX} plan parts by number and title).` },
@@ -845,13 +845,13 @@ const COMMAND_READ: ClaudePrompt = {
 const COMMAND_READ_INTERACTIVE: ClaudePrompt = {
   ...COMMAND_READ,
   id: "interactive.command-read",
-  purpose: "The command.read prompt, on any Task Runner with a free Interactive slot, when the sender's own Task Runner does not take the call.",
+  purpose: "The command.read prompt, on another user's Task Runner with a free Interactive slot, or on the sender's own Task Runner, outside its slots, when no other user's Interactive slot has room.",
 };
 
 const ASK_INTERACTIVE: ClaudePrompt = {
   ...TASK_PROMPTS["task.do"],
   id: "interactive.ask",
-  purpose: "The task.do prompt for a maintainer's question (read-only), on another user's free Interactive slot, when the sender's own Task Runner cannot take it. Never for a change, nor on a quiet pull request.",
+  purpose: "The task.do prompt for a maintainer's question (read-only), on another user's free Interactive slot, tried before the sender's own Task Runner. Never for a change, nor on a quiet pull request.",
 };
 
 const COMMAND_READ_JEV: JevPrompt = {
@@ -958,7 +958,7 @@ function valuesOf<K extends ClaudePromptId>(id: K, input: ClaudeInput[K], remote
 /** The prompts that receive a repository's guidance, in the `{{repo_guidance}}` line above their first data block. */
 export const GUIDANCE_PROMPTS = [
   "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.issue",
-  "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do",
+  "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.plan", "task.do",
 ] as const satisfies readonly ClaudePromptId[];
 /** The prompt id of a repository's guidance in the revisions (its scope is the repo). */
 export const GUIDANCE_PROMPT_ID = "repo.guidance";
@@ -1176,7 +1176,7 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   "task.review.full": ([t]) => ({ task: t!.task }), "task.review.delta": ([t]) => ({ task: t!.task }), "task.review.final": ([t]) => ({ task: t!.task }),
   "task.review.post-merge": ([t]) => ({ task: t!.task }), "task.review.issue": ([t]) => ({ task: t!.task }),
   "task.fix": ([t]) => ({ task: t!.task }), "task.ci-fix": ([t]) => ({ task: t!.task }), "task.conflict": ([t]) => ({ task: t!.task }),
-  "task.implement": ([t]) => ({ task: t!.task }), "task.do": ([t]) => ({ task: t!.task }),
+  "task.implement": ([t]) => ({ task: t!.task }), "task.plan": ([t]) => ({ task: t!.task }), "task.do": ([t]) => ({ task: t!.task }),
   "task.push-check": ([c]) => ({ change: pushCheckValue(c!) }),
   "eval.investigate": ([c]) => {
     const { repo_dir, repo_docs: _d, ...rest } = c!;

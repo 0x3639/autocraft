@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.6.0";
+export const HELPER_VERSION = "1.7.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -117,6 +117,7 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
  * @property {{ text: string, at: string }} [lastError]
  * @property {string} [helperVersion]
  * @property {Machine} [machine]
+ * @property {boolean} [interactiveLane]  whether `work` runs an interactive lane
  */
 /** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[] }} StatusReply */
 /** @typedef {{ hostname: string, platform: string, arch: string }} Machine */
@@ -127,8 +128,8 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** The machine this runner runs on, for the login and status reports. @returns {Machine} */
 const machine = () => ({ hostname: hostname(), platform: process.platform, arch: process.arch });
 
-/** The calls this process runs at once and how many run now, for status reports (set by `work`). */
-const capacity = { slots: 1, busy: 0 };
+/** The calls this process runs at once, how many run now and whether it runs an interactive lane, for status reports (set by `work`). */
+const capacity = { slots: 1, busy: 0, interactive: false };
 /**
  * @typedef {{ kind: "git", path: string, owner: string, repo: string, sha: string, ref?: string }
  *   | { kind: "tarball", path: string, repo: string, sha: string }
@@ -2767,7 +2768,7 @@ async function sendStatus(cfg, harness, st, usage) {
   const token = credentialOf(cfg);
   if (!cfg.server || !token) return;
   /** @type {HelperStatus} */
-  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() };
+  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() };
   const key = JSON.stringify({ ...body, usage: undefined });
   const prev = readHelperStatus();
   if (prev.sentKey === key && prev.sentAt !== undefined && Date.now() - prev.sentAt < STATUS_EVERY_MS) return;
@@ -2792,7 +2793,7 @@ async function keepStatusFresh() {
   if (!cfg.server || !token || !s.sent || (s.sentAt !== undefined && Date.now() - s.sentAt < STATUS_EVERY_MS)) return;
   try {
     const { lastError: _e, ...sent } = s.sent;
-    await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
+    await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
     updateHelperStatus((x) => ({ ...x, sentAt: Date.now() }));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
@@ -4130,6 +4131,7 @@ async function cmdWork(argv) {
   // Status reports carry these (sendStatus); the loops below count busy around each run.
   capacity.slots = n + (fast ? 1 : 0);
   capacity.busy = 0;
+  capacity.interactive = interactiveOn;
   let idleSaid = "", heldSaid = "", failures = 0, notBefore = 0;
   /** @param {number} ms */
   const pause = (ms) => sleep(ms, undefined, { signal: AbortSignal.any([ac.signal, wake.signal]) }).catch(() => {});
@@ -5200,6 +5202,10 @@ const commandWhy = (has) => (has.has("my_items")
   : "the server did not offer it");
 const LOCAL_WHY = "model calls run on the server's accounts here: the server is not in the user-local inference mode";
 /** @param {Set<string>} has */
+const repoWhy = (has) => (has.has("my_items")
+  ? "only operators, and maintainers with write access to the repository, change its settings or cancel its work, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
+  : "the server did not offer it");
+/** @param {Set<string>} has */
 const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and operators pick model calls" : LOCAL_WHY);
 
 /**
@@ -5217,25 +5223,42 @@ export const CLI_COMMANDS = [
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode" },
   { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings" },
   { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N | --no-max-calls] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings" },
-  { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\"", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"", why: commandWhy },
+  { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\" [--asked Q]", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"; --asked: the question id `item` showed, so an answer to a question replaced since runs nothing", why: commandWhy },
   { path: ["item"], tool: "get_item", args: ["item"], usage: "<item>", summary: "an item's workflow: state, open recommendation, who started and approved it" },
+  { path: ["history"], tool: "item_history", args: ["item"], usage: "<item> [--github] [--limit N] [--before C]", summary: "an item's history, oldest first (--before: the page before); --github: its body, comments and CI" },
+  { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read" },
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved" },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you" },
-  { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their fix-ups waiting" },
-  { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch AutoCraft on or off for a repository: off, it syncs and reads only", why: () => "only operators, and maintainers with write access to the repository, switch it" },
+  { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
+  { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch automatic work on or off for a repository: off, only what people start runs there", why: repoWhy },
+  { path: ["repos", "fix-red-main"], tool: "set_fix_red_main", args: ["repo", "on"], usage: "<repo> on|off", summary: "approve or revoke Fix red main for a repository", why: repoWhy },
+  { path: ["repos", "optional-check"], tool: "set_optional_check", args: ["repo", "check", "optional"], usage: "<repo> <check> on|off", summary: "add or remove a check whose failure does not stop a merge", why: repoWhy },
+  { path: ["repos", "build-feature"], tool: "set_build_feature", args: ["repo", "feature", "on"], usage: "<repo> <feature> on|off", summary: "switch a build feature for a repository", why: repoWhy },
+  { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy },
+  { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
+  { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },
+  { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens (make one on the Connect page)" },
+  { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen" },
+  { path: ["runners", "rename"], tool: "rename_runner", args: ["id", "label"], usage: "<id> \"<name>\"", summary: "rename one" },
+  { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
+  { path: ["jobs"], tool: "list_jobs", usage: "[--state S] [--step S] [--limit N] [--cursor C]", summary: "pipeline jobs as on the Pipeline page" },
+  { path: ["jobs", "cancel"], tool: "cancel_job", args: ["id"], usage: "<id>", summary: "cancel a pipeline job", why: repoWhy },
+  { path: ["tasks"], tool: "list_tasks", usage: "[--repo R] [--state S] [--limit N] [--cursor C]", summary: "build tasks as on the Tasks page (--state active: queued or running)" },
+  { path: ["tasks", "cancel"], tool: "cancel_task", args: ["task"], usage: "<task-id>|<item>", summary: "cancel a build task, or an item's queued and running ones", why: repoWhy },
   { path: ["prompts"], tool: "list_prompts", usage: "", summary: "the model prompts, each with its active revision and whether an edit runs; the repos with guidance" },
   { path: ["prompts", "show"], tool: "get_prompt", args: ["id"], usage: "<id> [--repo R] [--raw]", summary: "a prompt's text form with its locked blocks (--raw: only the text, to edit; repo.guidance --repo R: a repo's guidance)" },
   { path: ["prompts", "history"], tool: "prompt_history", args: ["id"], usage: "<id> [--repo R]", summary: "its revisions: who, when, why" },
   { path: ["prompts", "diff"], tool: "prompt_diff", args: ["id", "from", "to"], usage: "<id> <rev> [<rev>] [--repo R]", summary: "the changes between two revisions (a number, release or active; the second defaults to active)" },
+  { path: ["prompts", "check"], tool: "check_prompt", args: ["id"], files: { file: "body" }, usage: "<id> --file F [--note T] [--repo R] [--base-rev N]", summary: "check the text form in F as a save would, without saving: problems, changes and version", why: () => "only maintainers and operators change prompts" },
   { path: ["prompts", "edit"], tool: "edit_prompt", args: ["id"], files: { file: "body" }, usage: "<id> --file F --note T [--repo R] [--base-rev N]", summary: "save the text form in F as a new revision, checked as on the Prompts page", why: () => "only maintainers and operators change prompts" },
   { path: ["prompts", "rollback"], tool: "rollback_prompt", args: ["id", "rev"], usage: "<id> <rev>|release --note T [--repo R]", summary: "run an earlier revision's text again, or the release default, as a new revision", why: () => "only maintainers and operators change prompts" },
 ];
 
 /**
- * Server tools without a command: the task tools tell an MCP agent to run this runner's own commands.
- * `autocraft call <tool>` still reaches each one.
+ * Server tools without a command: the task tools tell an MCP agent to run this runner's own commands, and create_token is
+ * refused to a Task Runner credential, the one these commands use. `autocraft call <tool>` still reaches the task tools.
  */
-export const MCP_ONLY = ["next_task", "task_status"];
+export const MCP_ONLY = ["next_task", "task_status", "create_token"];
 
 const SERVER_GROUPS = new Set(CLI_COMMANDS.map((c) => c.path[0]));
 
@@ -5505,9 +5528,9 @@ function printResult(r, json) {
 async function cmdServer(group, argv) {
   if (argv.includes("--help") || argv.includes("-h")) { console.log(groupHelp(group)); return 0; }
   const sub = CLI_COMMANDS.find((c) => c.path[0] === group && c.path[1] !== undefined && c.path[1] === argv[0]);
-  const cmd = sub ?? /** @type {CliCommand} */ (CLI_COMMANDS.find((c) => c.path.length === 1 && c.path[0] === group));
-  if (!sub && argv[0] !== undefined && !argv[0].startsWith("-") && CLI_COMMANDS.some((c) => c.path[0] === group && c.path.length > 1)) {
-    throw new UsageError(`no command ${group} ${argv[0]}: \`autocraft ${group} --help\` lists them`);
+  const cmd = sub ?? CLI_COMMANDS.find((c) => c.path.length === 1 && c.path[0] === group);
+  if (!cmd || (!sub && argv[0] !== undefined && !argv[0].startsWith("-") && CLI_COMMANDS.some((c) => c.path[0] === group && c.path.length > 1))) {
+    throw new UsageError(argv[0] === undefined ? `${group} needs a command: \`autocraft ${group} --help\` lists them` : `no command ${group} ${argv[0]}: \`autocraft ${group} --help\` lists them`);
   }
   const { client } = await agentSession();
   const tools = await client.tools();
@@ -5621,7 +5644,9 @@ const TASK_HELP = [
 const GROUP_TITLES = /** @type {const} */ ({ queue: "Merge queue", calls: "Model calls", settings: "Settings", prompts: "Prompts" });
 
 /** The workflow commands: send a command, read an item, list your items, list the commands. */
-const ITEM_GROUPS = ["do", "item", "items", "commands"];
+const ITEM_GROUPS = ["do", "item", "history", "notes", "items", "commands"];
+/** The other server commands: repositories, the overview, pipeline jobs and build tasks, your tokens and Task Runners. */
+const OTHER_GROUPS = ["repos", "stats", "jobs", "tasks", "tokens", "runners"];
 
 /** @param {string} group @returns {HelpLine[]} */
 const serverHelp = (group) => CLI_COMMANDS.filter((c) => c.path[0] === group).map((c) => [`autocraft ${[...c.path, c.usage].filter(Boolean).join(" ")}`, c.summary]);
@@ -5631,7 +5656,7 @@ const helpSections = (all) => [
   ["Setup", SETUP_HELP], ["Runner", RUNNER_HELP],
   ...Object.entries(GROUP_TITLES).map(([g, title]) => /** @type {[string, HelpLine[]]} */ ([title, serverHelp(g)])),
   ["Items", ITEM_GROUPS.flatMap(serverHelp)],
-  ["Other", [...serverHelp("repos"), ...CALL_HELP]],
+  ["Other", [...OTHER_GROUPS.flatMap(serverHelp), ...CALL_HELP]],
   ...(all ? [/** @type {[string, HelpLine[]]} */ (["Task commands (used by the service and by agents)", TASK_HELP])] : []),
 ];
 
@@ -5676,7 +5701,7 @@ function groupHelp(group) {
   if (group === "runner") return section("Runner", RUNNER_HELP);
   if (group in GROUP_TITLES) return `${section(GROUP_TITLES[/** @type {keyof typeof GROUP_TITLES} */ (group)], serverHelp(group))}\n\n${SERVER_NOTE}`;
   if (ITEM_GROUPS.includes(group)) return `${section("Items", ITEM_GROUPS.flatMap(serverHelp))}\n\n${SERVER_NOTE}`;
-  if (group === "repos" || group === "call") return `${section("Other", [...serverHelp("repos"), ...CALL_HELP])}\n\n${SERVER_NOTE}`;
+  if (OTHER_GROUPS.includes(group) || group === "call") return `${section("Other", [...OTHER_GROUPS.flatMap(serverHelp), ...CALL_HELP])}\n\n${SERVER_NOTE}`;
   return helpText(false);
 }
 
@@ -5714,11 +5739,19 @@ function installStaged(tmp) {
   return spawnSync(process.execPath, [target, "migrate"], { stdio: "inherit" }).status ?? 1;
 }
 
-/** Whether the file lives in a git checkout (a `.git` in any parent directory): such an install updates by git. @param {string} file */
+/**
+ * Whether git tracks the file in a checkout above it: such an install updates by git. A runner copied into a directory that only
+ * happens to sit inside a repository (a home directory kept in git) is not tracked there, so it updates itself.
+ * @param {string} file
+ */
 export function inGitCheckout(file) {
-  let d = dirname(realpathSync(file));
+  const real = realpathSync(file);
+  let d = dirname(real);
   for (;;) {
-    if (existsSync(join(d, ".git"))) return true;
+    if (existsSync(join(d, ".git"))) {
+      const r = spawnSync("git", ["-C", d, "ls-files", "--error-unmatch", "--", real], { stdio: "ignore", timeout: 10_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() } });
+      return r.status === 0;
+    }
     const up = dirname(d);
     if (up === d) return false;
     d = up;

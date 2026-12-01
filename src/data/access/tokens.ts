@@ -48,9 +48,9 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
   const runner = row.kind === "runner";
   const values = {
     login: row.login, token_hash: row.hash, label: row.label, kind: row.kind, can_answer: row.scopes.canAnswer ? 1 : 0,
-    can_agent: runner && row.scopes.canAgent ? 1 : 0, can_run: runner ? 1 : 0, created_at: now, expires_at: row.expiresAt,
+    can_agent: runner && row.scopes.canAgent ? 1 : 0, can_run: runner ? 1 : 0, created_at: now, expires_at: row.expiresAt, parent_id: row.parentId ?? null,
   };
-  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text" } as const;
+  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint" } as const;
   const names = Object.keys(types);
   const inserted = await q.get(k.insertInto("mcp_tokens").columns(names)
     .expression((eb: any) => eb.selectFrom(kx.valuesTable(db, [values], types, "v")).select(names.map((n) => `v.${n}`))
@@ -100,13 +100,27 @@ export async function loadRunnerTokensOf(db: Db, login: Login): Promise<RunnerTo
 /** Deletes one of the login's own tokens of `kind`. */
 export async function revokeToken(db: Db, login: Login, id: number, kind: string): Promise<boolean> {
   const q = queryDb(db);
-  return Number((await q.run(q.k.deleteFrom("mcp_tokens").where("id", "=", id).where("login", "=", login).where("kind", "=", kind))).changes) === 1;
+  const gone = Number((await q.run(q.k.deleteFrom("mcp_tokens").where("id", "=", id).where("login", "=", login).where("kind", "=", kind))).changes) === 1;
+  if (gone) await deleteDescendants(db, [id]);
+  return gone;
+}
+
+/** Deletes the tokens made by the given tokens, and those they made in turn. Run inside the revoking write. */
+async function deleteDescendants(db: Db, parents: number[]): Promise<void> {
+  const q = queryDb(db);
+  let frontier = parents;
+  while (frontier.length) {
+    const rows = await q.all(q.k.deleteFrom("mcp_tokens").where(kx.inList(db, "parent_id", frontier, "bigint")).returning("id"));
+    frontier = rows.map((r) => Number(r.id));
+  }
 }
 
 /** Admin revoke: delete returning. */
 export async function revokeAnyToken(db: Db, id: number): Promise<{ login: string; kind: string } | null> {
   const q = queryDb(db);
-  return (await q.get(q.k.deleteFrom("mcp_tokens").where("id", "=", id).returning(["login", "kind"]))) ?? null;
+  const gone = (await q.get(q.k.deleteFrom("mcp_tokens").where("id", "=", id).returning(["login", "kind"]))) ?? null;
+  if (gone) await deleteDescendants(db, [id]);
+  return gone;
 }
 
 /** Batched delete: every token of the logins. */

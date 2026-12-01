@@ -68,6 +68,13 @@ export const SETTINGS = {
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
   coreHealth: reg<string | null>("core_health", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
 
+  /** When status comments on unstarted items began (written at the first pass; items opened after it get one). */
+  statusUnstartedSince: reg<string | null>("status_unstarted_since", "text", null, { owner: "github", shown: false }, (r) => r ?? null),
+  /** The unstarted items (as `repo#number` pairs, JSON) that were the most recently updated at that time and get a comment too. */
+  statusBackfillItems: reg<string | null>("status_backfill_items", "text", null, { owner: "github", shown: false }, (r) => r ?? null),
+  /** How many of each repo's most recently updated unstarted items get a status comment at the first pass only; a later change does not add items. */
+  statusBackfill: reg("status_backfill", "int", 20, { owner: "github" }, (r) => intIn(r, 0, 1000, 20)),
+
   pipelineLogin: reg<string | null>("pipeline_login", "text", null, { owner: "github" }, (r) => r ?? null),
   githubIdentity: reg<"app" | "box">("github_identity", "text", "box", { owner: "github" }, (r) => (r === "app" ? "app" : "box")),
   /** The name people type to address the app (no `@`); null when unset or not a valid login. */
@@ -424,6 +431,19 @@ export async function saveSettings(db: Db, rows: SettingPatch[], by: string, aud
   });
   noteWritten(db, [...keyed]);
   return keyed.size;
+}
+
+/** Stores the rows that do not exist yet, all in one write (an existing row keeps its value, whoever wrote it first wins). */
+export async function saveSettingsIfAbsent(db: Db, rows: { key: string; value: string }[], by: string): Promise<void> {
+  if (!rows.length) return;
+  for (const r of rows) if (!defOf(r.key)) throw new Error(`unknown setting ${r.key}`);
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.insertInto("main.settings").values(rows).onConflict((oc) => oc.column("key").doNothing()));
+    await addAudit(db, [{ login: by, action: "settings-save", target: "settings", details: { setIfAbsent: rows.map((r) => r.key) } }]);
+  });
+  // The stored value may be an earlier writer's: drop any cached read so the next one goes to the table.
+  noteWritten(db, rows.map((r) => [r.key, null] as [string, string | null]));
 }
 
 /** Read model for the admin settings page: every stored row with its registry entry (null for a key the registry does not carry). `shown` keeps the rows the page lists. */

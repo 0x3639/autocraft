@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Placement, type ReviewScope, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -50,9 +50,11 @@ export type Goal = "review" | "merge" | "implement";
 /**
  * What a person asked to follow the item's next review without coming back to them (ItemRow.afterReview): `fix-up` plans the
  * review's findings for fixing (a fix-up sent before anything was listed); `implement` starts the implementation when an issue
- * review recommends it (`review and implement`).
+ * review recommends it (`review and implement`); `plan` plans the issue when its review recommends implementing it and comes back
+ * with the plan (`review and plan`). Unlike the others, `plan` stays after the review that recommends implementing, until the plan
+ * is answered or the item starts again: next() reads it as "plan, then ask".
  */
-export type AfterReview = "fix-up" | "implement";
+export type AfterReview = "fix-up" | "implement" | "plan";
 
 export type ParkedKind = "hold" | "backlog";
 export type Parked = { kind: ParkedKind; by: string; at: string };
@@ -158,7 +160,11 @@ export type CiWait = WaitBase<"ci", { head: string; running: number; total: numb
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
-export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy }>;
+/**
+ * `shared`: shared runners are tried first and all their slots are taken; `login`'s runner is the fallback. `author`: `login` is an
+ * author of the item, whose runner takes its review only because no other runner can.
+ */
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; author?: true }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
@@ -304,9 +310,10 @@ export type LinkRule = "upstream-closed" | "dependency-cycle";
 export type Cause =
   /**
    * `taskId` null: carried over at the cut-over, `pr` names the closed implementation PR (2.8 check 6), or `neededBy` names the
-   * items with goal merge that wait on this PR, which nobody started (2.7 check 6).
+   * items with goal merge that wait on this PR, which nobody started (2.7 check 6). `plan`: the plan task whose plan an issue's
+   * question shows (`review and plan`); a newer plan or a review after it ends it.
    */
-  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[] }
+  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[]; plan?: number }
   /**
    * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
    * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
@@ -485,8 +492,12 @@ export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number })
 export type Talk = { state: "own" | "opted-in" | "busy" | "none"; ahead?: number; changes: boolean };
 
 export type RunnerFacts = {
-  /** The login whose runner is tried first (approver or starter), or null when only opted-in runners may take it. */
+  /** The person whose runner takes it when no shared (opted-in) runner has room (approver or starter), or null when only opted-in runners may. */
   first: string | null;
+  /** Not ready, and some shared runner would take it but has all its slots taken: it goes to whichever runner frees first. */
+  shared?: true;
+  /** Not ready, and `first` is an author of the item, whose runner takes a judging task only because no other runner can. */
+  author?: true;
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
   offlineSince?: string;
@@ -707,8 +718,8 @@ type FactsBase = {
   /** Retry counts at the current head since `row.triesSince`, by `triesKey`. */
   tries: Partial<Record<TriesKey, Tries>>;
   /**
-   * The item's runner route by task kind: the approver's or starter's runner first, then runners opted in for the repo and
-   * that kind (a red-main PR's ci-fix: the Fix red main opt-in). Absent for a harness kind (HARNESS_KINDS).
+   * The item's runner route by task kind: runners opted in for the repo and that kind first (a red-main PR's ci-fix: the Fix red
+   * main opt-in), then the approver's or starter's runner. Absent for a harness kind (HARNESS_KINDS).
    */
   runner: Partial<Record<TaskKind, RunnerFacts>>;
   /** Each person whose own task is live or requested on the item: their runner (their `do` and `ask` run there, design 7.2). */
@@ -817,6 +828,11 @@ export type IssueFacts = FactsBase & {
   /** The newest issue review task and its recommendation; null when there is none. */
   review: { taskId: number; recommendation: Recommendation | null } | null;
   implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;
+  /**
+   * The issue's current plan (src/task/plan.ts currentPlan): the newest plan task's, when it is newer than the newest issue review.
+   * The implementation follows it; null: the issue is planned first.
+   */
+  plan: { taskId: number; rev: number; head: string | null; size: PlanSize } | null;
   /** The close effect sent after the implementation PR merged failed past its last retry: next() waits `github` and sends nothing. */
   closeRefused: CloseRefused | null;
 };
@@ -973,6 +989,8 @@ export type View = {
   goal: Goal | null;
   fullReview: boolean;
   weight: number;
+  /** A pull request nobody started: a full review that read the code ended at its current head. */
+  reviewed: boolean;
   people: { startedBy: string | null; approvedBy: string | null; heldBy: string | null; answeredBy: string | null };
   question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] } | null;
   parts: Part[];
@@ -981,8 +999,18 @@ export type View = {
   queue: { place: number; of: number; batch: number | null; landing?: number } | null;
   /** An issue's implementation PR; a PR's issue. */
   link: ItemKey | null;
+  /** An issue's newest plan; older revisions stay with their tasks and in the history. Null for a PR and an issue never planned. */
+  plan: ViewPlan | null;
+  /**
+   * A started issue with a current plan and no implementation PR (request.ts plannedIssue): its commands are `implement` and
+   * `implement and merge`, and words that are no command change the plan.
+   */
+  planned: boolean;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
 };
+
+/** A plan as surfaces show it: its revision, the default branch head it read, and whether the implementation follows it (currentPlan). */
+export type ViewPlan = { rev: number; head: string | null; plan: Plan; current: boolean };
 
 /** The instruction of an autorepin AutoCraft starts for a found link (LinkFacts): the upstream as `name#n`. */
 export const autoRepinText = (on: ItemKey): string => `${on.repo}#${on.number}`;

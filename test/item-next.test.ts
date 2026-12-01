@@ -7,6 +7,9 @@ import { causeHolds, next } from "../src/item/next.ts";
 import { pausesOf, podsOf, pushesBetween, reviewFacts } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
+import { applyCommands } from "../src/commands/apply.ts";
+import { parse } from "../src/commands/parse.ts";
+import { commandsOf } from "../src/commands/request.ts";
 import { endsWithoutProgress } from "../src/data/task/index.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
@@ -43,10 +46,10 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
 function issue(over: Partial<IssueFacts> = {}): IssueFacts {
   const base: IssueFacts = {
     kind: "issue", item: { repo: REPO, number: 9 }, row: row({ item: { repo: REPO, number: 9 }, kind: "issue", acceptedHead: null }), now: NOW,
-    question: null, live: { pushing: null, readOnly: [] }, tries: {}, runner: { review: ready, implement: ready }, ownRunners: {}, repins: {},
+    question: null, live: { pushing: null, readOnly: [] }, tries: {}, runner: { review: ready, implement: ready, plan: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "fff0000" },
-    reviewDone: false, reviewEnded: false, review: null, implementationPr: null, closeRefused: null,
+    reviewDone: false, reviewEnded: false, review: null, implementationPr: null, plan: null, closeRefused: null,
   };
   return { ...base, ...over };
 }
@@ -678,8 +681,11 @@ describe("next() on an issue", () => {
     assert.ok(recommend.type === "ask" && recommend.ask.kind === "recommendation");
 
     const goal = { ...issue().row, goal: "implement" as const, started: MIRA, approved: MIRA };
-    const implement = decide(issue({ row: goal }));
-    assert.ok(implement.type === "start-task" && implement.task.kind === "implement" && implement.task.pushes);
+    // With no current plan the issue is planned first; with one, the implementation follows it and nothing plans again.
+    const planFirst = decide(issue({ row: goal }));
+    assert.ok(planFirst.type === "start-task" && planFirst.task.kind === "plan" && !planFirst.task.pushes);
+    const implement = decide(issue({ row: goal, plan: { taskId: 30, rev: 2, head: "fff0000", size: "S" } }));
+    assert.ok(implement.type === "start-task" && implement.task.kind === "implement" && implement.task.pushes && implement.task.trigger.plan === 30);
     const open = decide(issue({ row: goal, implementationPr: { number: 12, state: "open" } }));
     assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === `${REPO}#12`);
     const closedPr = decide(issue({ row: goal, implementationPr: { number: 12, state: "closed" } }));
@@ -691,6 +697,40 @@ describe("next() on an issue", () => {
     assert.ok(refused.type === "wait" && refused.wait.kind === "github" && refused.effects.length === 0);
     const closed = decide(issue({ row: goal, github: { ...issue().github, state: "closed" } }));
     assert.ok(closed.type === "done" && closed.state === "closed");
+  });
+});
+
+describe("review and plan on an issue", () => {
+  test("runs the review, then the plan, and comes back with the plan and implement as what a yes runs", () => {
+    const live = { pushing: null, readOnly: [] };
+    const started = applyCommands(issue().row, [{ word: "plan", reviewFirst: true }], MIRA, { question: null, head: null, live }).row;
+    const review = decide(issue({ row: started }));
+    assert.ok(review.type === "start-task" && review.task.kind === "review" && review.task.scope === "issue");
+    const reviewTask: Task = { ...task("review", { item: started.item, scope: "issue", state: "running", headAtStart: "fff0000" }) };
+    const ended = (commands: Command[]) => applyIntent({ ...started, state: "working" }, { item: started.item, at: NOW, kind: "run-ended", taskId: reviewTask.id, runId: 1 },
+      { facts: null, task: reviewTask, end: { end: "outcome", outcome: "replied", result: { summary: "real", recommendation: { text: "Implement it.", commands } } } }).row;
+    const reviewed = ended([{ word: "implement", thenMerge: false }]);
+    const plan = decide(issue({ row: reviewed, reviewDone: true, review: { taskId: reviewTask.id, recommendation: null } }));
+    assert.ok(plan.type === "start-task" && plan.task.kind === "plan");
+    const back = decide(issue({ row: reviewed, reviewDone: true, review: { taskId: reviewTask.id, recommendation: null }, plan: { taskId: 50, rev: 1, head: "fff0000", size: "M" } }));
+    assert.ok(back.type === "ask" && back.ask.kind === "recommendation" && back.ask.cause.kind === "recommendation" && back.ask.cause.plan === 50);
+    assert.deepEqual(back.ask.recommendation.map((c) => c.word), ["implement"]);
+    // Any other recommendation comes back as it is, with no plan.
+    const other = decide(issue({ row: ended([{ word: "backlog" }]), reviewDone: true }));
+    assert.ok(other.type === "ask" && other.ask.cause.kind === "recommendation" && other.ask.cause.plan === undefined);
+  });
+
+  test("with merge beside it still runs the review first, and the plan's yes implements and merges", () => {
+    const live = { pushing: null, readOnly: [] };
+    const parsed = parse("review and plan and merge");
+    assert.ok(parsed.kind === "commands");
+    const started = applyCommands(issue().row, commandsOf(parsed, { repo: REPO, parts: null }), MIRA, { question: null, head: null, live }).row;
+    assert.deepEqual([started.goal, started.afterReview, started.approved?.login], ["review", "plan", MIRA.login]);
+    const review = decide(issue({ row: started }));
+    assert.ok(review.type === "start-task" && review.task.kind === "review" && review.task.scope === "issue");
+    const back = decide(issue({ row: started, reviewDone: true, review: { taskId: 40, recommendation: null }, plan: { taskId: 50, rev: 1, head: "fff0000", size: "M" } }));
+    assert.ok(back.type === "ask" && back.ask.recommendation.length === 1);
+    assert.deepEqual(back.ask.recommendation[0], { word: "implement", thenMerge: true });
   });
 });
 
@@ -710,7 +750,10 @@ describe("next() is total", () => {
         redMain: on(4) && on(1) ? [{ id: "t" }] : null,
       });
       decide(f);
-      decide(issue({ row: { ...issue().row, goal: goal === "merge" ? "implement" : goal }, reviewDone: on(4), implementationPr: on(1) ? { number: 3, state: on(2) ? "closed" : on(3) ? "merged" : "open" } : null }));
+      decide(issue({
+        row: { ...issue().row, goal: goal === "merge" ? "implement" : goal, afterReview: on(6) ? "plan" : null }, reviewDone: on(4),
+        implementationPr: on(1) ? { number: 3, state: on(2) ? "closed" : on(3) ? "merged" : "open" } : null, plan: on(5) ? { taskId: 3, rev: 1, head: null, size: "M" } : null,
+      }));
       n++;
     }
     assert.ok(n > 1000);

@@ -1,4 +1,4 @@
-// Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; seven kinds; five
+// Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; eight kinds; five
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
 import type { By, CannotRule, ItemKey, ItemRow, Part, Question } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
@@ -9,7 +9,7 @@ import type { UpstreamClones } from "./upstreams.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
-export const TASK_KINDS = ["review", "fix", "ci-fix", "conflict", "update", "implement", "do"] as const;
+export const TASK_KINDS = ["review", "fix", "ci-fix", "conflict", "update", "implement", "plan", "do"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
 
 export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue"] as const;
@@ -23,7 +23,7 @@ export type TaskScope = ReviewScope | DoForm;
  * `TaskSpec.pushes` and tasks.pushes are always `pushesOf(kind, scope)`, never the caller's choice (schema CHECK on tasks).
  */
 export const PUSHES: Record<TaskKind, boolean | "by-form"> = {
-  review: false, fix: true, "ci-fix": true, conflict: true, update: true, implement: true, do: "by-form",
+  review: false, fix: true, "ci-fix": true, conflict: true, update: true, implement: true, plan: false, do: "by-form",
 };
 export function pushesOf(kind: TaskKind, scope: TaskScope | null): boolean {
   const p = PUSHES[kind];
@@ -63,6 +63,8 @@ export type TaskTrigger = {
   buildTask?: number;
   /** `ci-fix` on the repo's red-main PR: the failure is its task, so it never ends "not the PR's". */
   redMain?: true;
+  /** `implement`: the plan task whose plan the implementation follows (IssueFacts.plan). */
+  plan?: number;
   /** A preset of `do` (autorepin). */
   preset?: "autorepin";
   /**
@@ -137,6 +139,20 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; n?: number; placement?: Placement };
 export type FollowUp = { title: string; body: string };
 
+export const PLAN_SIZES = ["S", "M", "L", "XL"] as const;
+export type PlanSize = (typeof PLAN_SIZES)[number];
+/**
+ * An issue's implementation plan, as a `plan` task reports it: how to build it, the files to change (path and what), the tests to
+ * add or change, the risks and open choices, and the size of the change. The task's head is the default branch head it read.
+ */
+export type Plan = {
+  approach: string;
+  files: { path: string; change: string }[];
+  tests: { path?: string; change: string }[];
+  risks: string[];
+  size: PlanSize;
+};
+
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
 export type TaskResult = {
   summary: string;
@@ -161,6 +177,8 @@ export type TaskResult = {
   fixedParts?: number[];
   /** `implement`: the PR it opened. */
   openedPr?: number;
+  /** `plan`: the implementation plan. */
+  plan?: Plan;
   /** The model the session ran on (`SessionPrompt.model`), for the note line of a reply posted on GitHub. */
   model?: string;
   /** `ci-fix`: the session says the failure is not the PR's. */
@@ -461,6 +479,8 @@ export type KindContext = {
   text: string | null; files: { path: string; text: string }[]; diff?: string | null;
   /** A review's: the tracked repos the item's repo depends on, listed when the repo has guidance (placement findings name one). */
   upstreams?: string[];
+  /** An implementation's: the maintainer who approved the plan it follows (src/task/kinds/plan.ts planApprover); null: AutoCraft's own plan. */
+  planApprovedBy?: string | null;
 };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */

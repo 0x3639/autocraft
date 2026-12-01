@@ -711,18 +711,19 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
 /**
  * The end of the review a person's command asked to follow (ItemRow.afterReview): a PR's full review, whose findings
  * addFindings planned for the fix-up, or an issue review. An issue review that recommends implementing starts the
- * implementation, with the recommendation's instructions as a part; any other recommendation, or a question (`asks`), comes back
- * to the person.
+ * implementation, with the recommendation's instructions as a part; for `review and plan` it keeps the plan step, which next()
+ * runs and asks about. Any other recommendation, or a question (`asks`), comes back to the person.
  */
 function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean): void {
   if (row.afterReview === null || task.kind !== "review" || task.scope !== (row.kind === "pr" ? "full" : "issue")) return;
   const then = row.afterReview;
   row.afterReview = null;
-  if (then !== "implement" || asks || row.goal !== "review") return;
+  if (then === "fix-up" || asks || row.goal !== "review") return;
   const implement = recommendedImplement(result.recommendation);
   if (!implement) return;
-  row.goal = "implement";
   row.parts = withInstructions(row.parts, implement.instructions);
+  if (then === "plan") row.afterReview = "plan";
+  else row.goal = "implement";
 }
 
 /**

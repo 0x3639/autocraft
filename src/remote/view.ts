@@ -4,18 +4,33 @@
 import type { Db } from "../db/index.ts";
 import { IDLE_FRESH_MS, LIVE_LEASE_MS, loadRunnerSnapshot, type RunnerRow, type RunnerSnapshot, type UserSettings } from "../data/runners/index.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
-import { acceptedModels, familyOf, isTier } from "./mode.ts";
-import type { Tier } from "./protocol.ts";
+import { acceptedAndFloors, familyOf, isTier } from "./mode.ts";
+import type { Effort, Tier } from "./protocol.ts";
 import { claimReposOf } from "./my-repos.ts";
 import { skipsIn } from "./my-tasks.ts";
 import { itemFilterOf, type ItemFilter } from "./task-items.ts";
 
-export type RemoteView = { now: number; snapshot: RunnerSnapshot; accepted: Record<Tier, string[]> };
+/**
+ * A claim names the room left on its harness login before the login's refresh (Claim.maxTimeoutSeconds). Calls carry worst-case
+ * timeouts far above their usual run time, so with at least this much room a longer call is leased anyway, with the lease's time
+ * limit cut to the room; one that runs into the cut goes back to the queue without using an attempt (src/remote/calls.ts submitCall)
+ * and runs again after the refresh. With less room a longer call is left for the refresh, and the runner shows when its login
+ * renews (calls.ts noteLoginRoom), whether or not such a call is queued: no core task is routed to it until then (src/runner/core-route.ts).
+ */
+export const LOGIN_CUT_MIN_MS = 20 * 60_000;
+/**
+ * What a Task Runner keeps back from the login room it claims with, beyond the call's timeout (the helper's LOGIN_CALL_SLACK_S and
+ * LOGIN_PREPARE_S): the login renews this long after the room ends.
+ */
+export const LOGIN_ROOM_SLACK_MS = 120_000;
 
-/** The snapshot and the accepted model families, in one wave. */
+/** `floors`: the lowest effort each tier accepts (mode.ts minEfforts); absent where it was not read, as none. */
+export type RemoteView = { now: number; snapshot: RunnerSnapshot; accepted: Record<Tier, string[]>; floors?: Partial<Record<Tier, Effort>> };
+
+/** The snapshot, the accepted model families and the effort floors, in one wave. */
 export async function loadView(db: Db, now: number = Date.now()): Promise<RemoteView> {
-  const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, now), acceptedModels(db)]));
-  return { now, snapshot, accepted };
+  const [snapshot, models] = await db.together(() => Promise.all([loadRunnerSnapshot(db, now), acceptedAndFloors(db)]));
+  return { now, snapshot, ...models };
 }
 
 const DEFAULTS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
