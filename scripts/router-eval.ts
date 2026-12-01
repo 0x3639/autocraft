@@ -50,11 +50,12 @@ const WORK: Record<string, string> = { "not-started": "not started", working: "r
 export function itemOf(c: EvalCase): { read: ReadItem; choice: PlanItem } {
   const parts = Array.from({ length: c.item.parts }, (_v, k) => ({ n: k + 1, title: `Finding ${k + 1}` }));
   const q = c.item.question;
+  const planned = c.item.kind === "issue" && (c.item.state === "planned" || c.item.planned === true);
   return {
-    read: { ref: `${REPO}#${NUMBER}`, kind: c.item.kind === "pr" ? "pull request" : "issue", work: WORK[c.item.state] ?? "waiting", ...(q ? { question: q } : {}), ...(parts.length ? { parts } : {}) },
+    read: { ref: `${REPO}#${NUMBER}`, kind: c.item.kind === "pr" ? "pull request" : "issue", work: WORK[c.item.state] ?? "waiting", ...(planned ? { planned: true as const } : {}), ...(q ? { question: q } : {}), ...(parts.length ? { parts } : {}) },
     choice: {
       kind: c.item.kind, live: c.item.state !== "not-started", held: c.item.state === "on-hold", approved: false,
-      ...(c.item.kind === "issue" && (c.item.state === "planned" || c.item.planned) ? { planned: true } : {}),
+      ...(planned ? { planned: true } : {}),
       rec: q ? { text: q, merges: /(?<![\w-])merge/i.test(q) } : null, parts,
     },
   };

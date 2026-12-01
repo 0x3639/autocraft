@@ -99,4 +99,5 @@ test("a first sentence that is only an entry command opens its instructions; yes
   assert.deepEqual(yesBut.kind === "commands" && { words: words(yesBut), yes: yesBut.yes }, { words: ["drop"], yes: true });
   assert.equal(parse("yes but leave the merge to me").kind, "ambiguous");
   assert.deepEqual(words(parse("plan it, then implement it and merge")), ["plan", "implement", "merge"]);
+  assert.equal(parse("merge it, then review it").kind, "ambiguous", "work after the merge is no order the workflow runs");
 });

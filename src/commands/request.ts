@@ -271,7 +271,7 @@ function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: Choice
   const q = f.question?.state === "open" ? f.question : null;
   const parts = veiled ? [] : row.parts.filter((p) => p.state === "planned" || p.state === "listed").map((p) => ({ n: p.n, title: p.title }));
   return {
-    read: { ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(q && !veiled ? { question: q.text } : {}), ...(parts.length ? { parts } : {}) },
+    read: { ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(plannedIssue(f) ? { planned: true as const } : {}), ...(q && !veiled ? { question: q.text } : {}), ...(parts.length ? { parts } : {}) },
     choice: {
       kind: row.kind, live: row.goal !== null && row.state !== "merged" && row.state !== "closed", held: row.parked !== null, approved: row.approved !== null, planned: plannedIssue(f),
       rec: q ? { text: veiled ? null : q.text, merges: q.recommendation.some((c) => c.word === "merge") } : null, parts,

@@ -255,6 +255,9 @@ function readList(text: string, repo: string | undefined, titles = false): ListR
   }
   if (weights.size > 1) unknown.push(...[...weights].map((w) => weightWord(w) ?? `weight ${w}`));
   if (unknown.length) return { kind: "unread", parsed: ambiguous(firstRead ? describe(parts, inline.items) : "", unknown.join(", ")) };
+  // Work asked for after the merge ("merge it, then review it") is no order the workflow runs: the router's, as its plans are.
+  const merge = parts.findIndex((p) => p.word === "merge");
+  if (merge >= 0 && parts.slice(merge + 1).some((p) => AFTER_MERGE.has(p.word))) return { kind: "unread", parsed: ambiguous("", text) };
   return { kind: "read", parts, items: inline.items, yes, weight: weights.size ? [...weights][0]! : null, last: inline.last };
 }
 
@@ -311,6 +314,9 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
   push({ word: c.word === "fix" ? "fix-up" : c.word });
   return true;
 }
+
+/** Work that runs before a merge, never after it. */
+const AFTER_MERGE: ReadonlySet<string> = new Set(["review", "plan", "implement", "fix-up", "fix"]);
 
 /** The item as a command word's object: "plan it", "implement it". */
 const OBJECT = /\s+it$/;

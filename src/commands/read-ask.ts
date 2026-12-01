@@ -32,6 +32,8 @@ export type ReadItem = {
   kind: "issue" | "pull request";
   /** The state of AutoCraft's work on it: "not started", "running", "waiting", "stopped" and so on. */
   work: string;
+  /** An issue with a current plan and no implementation yet: words about what to build or how are changes to its plan. */
+  planned?: true;
   /** The open question's recommendation, when one is open. */
   question?: string;
   /** The parts of its plan (the review's findings) by number, with or without an open question. */
@@ -56,7 +58,7 @@ export const READ_VOCABULARY = [
   "- skills: run these skills in order. Each is {\"skill\": name, \"instructions\": the message's own words for it or null, \"parts\": plan part numbers or null}; close may carry \"reason\" (completed, not planned, duplicate of #n), autorepin and ignore a \"target\" pull request. A merge in the list approves the merge. \"weight\" sets the priority, else null. \"answersQuestion\": true when the message answers the open question.",
   `- answer-yes: run the open recommendation as it stands (yes, ${YES_WORDS.filter((w) => w !== "yes").slice(0, 6).join(", ")} and the like). Only when a question is open.`,
   "- question: the message only asks a question about the item and asks for nothing to be done; \"text\" is the message.",
-  "- request: the message asks for a change no skill covers; \"text\" is the message.",
+  "- request: the message asks for a change no skill covers; \"text\" is the message. On an item with \"planned\": true, words about what to build or how to build it are changes to its plan: plan, with the message as its instructions, unless the message asks to implement.",
   "- unclear: the message hedges, sets a condition AutoCraft cannot check, mixes a question with a request, or says only what not to do. A message that says what not to do and also what to do asks for what to do: \"address the comments, no merge\" is fix-up, \"skip the merge, look at it again\" is review.",
 ].join("\n");
 

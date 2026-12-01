@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readingRuns, routeMessage, type ReadContext, type ReadDeps, type ReadText } from "../src/commands/read.ts";
-import type { RunPlan } from "../src/commands/plan.ts";
+import { planRisk, type RunPlan } from "../src/commands/plan.ts";
 import { loadCases, loadRecording, replay, report, runCase, score, type CaseResult } from "../scripts/router-eval.ts";
 
 test("the router eval set, on the recorded Jev and Haiku answers, runs no wrong merge or close and mostly reads right", async (t) => {
@@ -81,4 +81,10 @@ test("when Jev's choice and Haiku's plan run the same steps, a negation beside w
   assert.equal((await route("do the fix-up but don't merge", skills({ skill: "review" }), null, { "fix-up": 0.95, "fix as written": 0.02 })).ran, false);
   const asked: ReadContext = { ...ctx, choice: [{ ...ctx.choice[0]!, rec: { text: "Fix all four, then merge.", merges: true } }] };
   assert.equal((await route("no, close it", skills({ skill: "close" }), 0.99, { close: 0.98, hold: 0.02 }, asked)).ran, false);
+});
+
+test("drops alone answer the open question with the rest of its recommendation, so they carry its merge's risk", () => {
+  const drop: RunPlan = { kind: "skills", skills: [{ skill: "drop", parts: [3] }], weight: null, answersQuestion: true };
+  assert.equal(planRisk(drop, { text: "Fix all four, then merge.", merges: true }), "high");
+  assert.equal(planRisk(drop, { text: "Fix all four.", merges: false }), "medium");
 });

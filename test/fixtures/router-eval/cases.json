@@ -2472,11 +2472,19 @@
   },
   "message": "convert the sketch tests to use the new fixtures helper",
   "expect": {
-   "kind": "request",
-   "text": "convert the sketch tests to use the new fixtures helper"
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "convert the sketch tests to use the new fixtures helper",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null
   },
-  "risk": "medium",
-  "why": "change no skill covers; whole text verbatim"
+  "risk": "low",
+  "why": "free text on a planned issue is feedback on its plan; whole text verbatim"
  },
  {
   "id": "requests-15",
