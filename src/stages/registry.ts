@@ -11,7 +11,6 @@ export const OFF = {
   security: "security scans and fixes are off until they are rebuilt on the new core",
   nightly: "the nightly checks are off until they are rebuilt on the new core",
   areas: "areas are off until they are rebuilt on the new core",
-  eval: "self-evaluation is off until it is rebuilt on the new core",
 } as const;
 
 export type StageId = "synced" | "classify" | "priority" | "dupes" | "labels" | "core" | "status" | "checks";
@@ -142,14 +141,14 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "checks", title: "Nightly checks and self-evaluation", order: 8, runStage: 8, docSection: "Nightly checks and self-evaluation", mode: "steps",
-    description: "The nightly checks and the hourly self-evaluation are off with the new core; an operator can still request one by hand. They are rebuilt on the new core later.",
+    description: "Runs the hourly self-evaluation of AutoCraft's own records while the setting eval_repo names a repo. The nightly checks are off with the new core and are rebuilt on it later.",
     steps: [{ name: "nightly", maxMin: 10, label: "Nightly checks" }, { name: "eval", maxMin: 90 }],
-    lanes: [],
+    lanes: [{ name: "eval", steps: ["eval"], order: 9 }],
     models: [{ model: "opus", use: "Investigates self-evaluation causes", remark: "Reads the eval repo's code; every claim needs path:line" }],
     promptIds: ["eval.investigate"], promptStage: "Self-evaluation",
     writes: [{ what: "Self-evaluation issue or comment on the eval repo (setting eval_repo)" }],
     person: null,
-    off: `${OFF.nightly}; ${OFF.eval}`,
+    off: OFF.nightly,
   },
 ];
 

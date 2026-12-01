@@ -373,6 +373,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
   // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.
   ["task_runs", "cost_unreported", "INTEGER NOT NULL DEFAULT 0"],
+  // The run's first model call (task_runs.call_id holds its latest), for the self-evaluation's start-gap detector.
+  ["task_runs", "first_call_id", "TEXT"],
   // When a Task Runner's harness login renews, while its claims name less room on that login than a longer call needs; null after a claim with room.
   ["remote_helpers", "login_renews_at", "INTEGER"],
   // The login whose conversation message the reply that wrote the choices answered.

@@ -35,6 +35,7 @@ import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWo
 import type { WorkspacePass } from "../data/build/index.ts";
 import { envSettings } from "./envs.ts";
 import { KubeError, type KPod, type KubeApi } from "./kube-api.ts";
+import { podPhases, recordPodPhases, SEEDED_PHASE } from "./pod-phases.ts";
 import type { LauncherDeps } from "./launcher.ts";
 import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
 import { repoWarmTarget } from "./sizing.ts";
@@ -558,6 +559,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     const main = pod.status?.containerStatuses?.find((x) => x.name === WS_CONTAINER);
     if (phase === "Running" && main?.ready && main.state?.running) {
       if (await moveWorkspace(c.d.db, w.id, ["starting"], "seeding", { node: pod.spec?.nodeName ?? null }, now)) {
+        await recordPodPhases(c.d.db, { kind: "workspace", refId: w.id, pod: pod.metadata.name, podCreatedAt: w.pod_created_at ?? w.state_at, phases: podPhases(pod) }, c.d.log);
         background(c, w.id, () => seed(c, w.id));
       }
       return;
@@ -788,6 +790,7 @@ async function seed(c: Ctx, id: number): Promise<void> {
     await memberOptLevel(c, id);
     const at = new Date(c.now()).toISOString();
     if (await moveWorkspace(db, id, ["seeding"], "ready", { base_commit: commit, volume_fresh: 0, resume_tries: 0, ...(restored && { restored, restored_at: at }), ...ci }, c.now())) {
+      await recordPodPhases(db, { kind: "workspace", refId: id, pod: w.pod ?? "", podCreatedAt: w.pod_created_at ?? w.state_at, phases: [{ phase: SEEDED_PHASE, startedAt: at, endedAt: null }] }, c.d.log);
       c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}` : "ready"} (base ${commit.slice(0, 8)})`);
       await workspaceReady(db, w.repo);
     }
@@ -829,6 +832,7 @@ async function seedKept(c: Ctx, w: WorkspaceRow, base: string, deadline: number)
         if (r.header.exit !== 0) return await giveUp(c, w, `The kept volume does not hold the base commit ${base.slice(0, 8)} (git exit ${r.header.exit}); the volume is left as it is`);
         const at = new Date(c.now()).toISOString();
         if (await moveWorkspace(db, w.id, ["seeding"], "ready", { resume_tries: 0, restored: "kept", restored_at: at }, c.now())) {
+          await recordPodPhases(db, { kind: "workspace", refId: w.id, pod: w.pod ?? "", podCreatedAt: w.pod_created_at ?? w.state_at, phases: [{ phase: SEEDED_PHASE, startedAt: at, endedAt: null }] }, c.d.log);
           c.d.log(`workspace launcher: workspace ${w.id} resumed on its volume`);
           await workspaceReady(db, w.repo);
         }

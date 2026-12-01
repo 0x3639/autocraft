@@ -649,10 +649,10 @@ An item is never stalled by construction: `next()` returns a task, the merge, on
 
 ### Self-evaluation
 
-The hourly self-evaluation (step `eval`, [docs/pipeline.md](docs/pipeline.md#switched-off-features)) is off with the item core: the autopilot queues no `eval` job, and a requested one is refused, because it reads the old core's frozen tables. It is rebuilt on the item core later. The steps below describe the setting it will keep:
+The hourly self-evaluation (step `eval`, detectors and rules in [docs/pipeline.md](docs/pipeline.md#self-evaluation)) is off until an operator names the repo it reads and files on, normally the AutoCraft repository itself:
 
 1. Track the repo (`autocraft-server repos track <name>`, or the Repos page). Its switch may stay Off: the evaluation reads and files whatever the switch says, but the global pipeline switch must be On.
-2. Make sure a Task Runner takes the repo (its user's My repos include it) and the Opus tier, so the investigation calls have a taker.
+2. Make sure a Task Runner takes the repo (its user's My repos include it), the Other task and the Opus tier, and is not on Manual only, so the investigation calls have a taker.
 3. `autocraft-server eval repo <name>` stores the instance setting `eval_repo` (audited as `eval-repo`); `autocraft-server eval repo` shows it, `--clear` switches the evaluation off.
 
 From then on the runner queues one `eval` job an hour. What it posts on that repo, as the instance's GitHub identity:
