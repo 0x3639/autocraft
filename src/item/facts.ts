@@ -21,7 +21,7 @@ import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_S
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
-import { BUILD_CHECK_STEP, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
@@ -489,6 +489,18 @@ export function ciSummary(o: { head: string; stored: StoredChecksRow | null; opt
     failingRunIds: [...new Set(failed.flatMap((c) => (c.run !== undefined ? [String(c.run)] : c.name === CI_CHECK_NAME ? [CI_RERUN_ID] : [])))],
     transient: failed.length > 0 && failed.every((c) => c.conclusion !== undefined && TRANSIENT_CONCLUSIONS.has(c.conclusion)),
   };
+}
+
+/**
+ * AutoCraft CI's failing check at `head` ended timed_out (no verdict on the code): the first line of its run's summary and when the
+ * run ended (CiFacts.ownCiUnrun). Nothing when the check is not failing so, or is on the repo's optional list.
+ */
+async function ownCiUnrunAt(db: Db, item: ItemKey, head: string, sum: Pick<CiFacts, "failingChecks">, checks: readonly StoredCheck[], fetchedAt: string | null, now: string): Promise<Pick<CiFacts, "ownCiUnrun">> {
+  if (!sum.failingChecks.includes(CI_CHECK_NAME) || !checks.some((c) => c.name === CI_CHECK_NAME && c.state === "failure" && c.conclusion === "timed_out")) return {};
+  const at = { repo: item.repo, number: item.number, head };
+  const run = (await loadCiRunsAt(db, [at])).get(ciRunKey(at));
+  const reason = (run?.summary ?? "").split("\n")[0]!.trim().replace(/\.$/, "").slice(0, 300) || "the build could not run";
+  return { ownCiUnrun: { reason, at: run?.endedAt ?? fetchedAt ?? now } };
 }
 
 /** The stored check list (JSON text or parsed); none when unreadable. */
@@ -1326,6 +1338,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
+      ...(build || !atHead ? {} : await ownCiUnrunAt(db, k, head, sum, parseStoredChecks(atHead.checks), atHead.fetched_at, new Date(nowMs).toISOString())),
       // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
       // A repo with no CI has no default-branch failures to compare with: a failed build and test is new.
       noNewFailures: sum.state !== "red" ? true : build ? false : sum.running > 0 ? "unknown" : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
@@ -1520,6 +1533,7 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
   const fork = forkRuns(approval, head);
   return {
     ...sum, rerunsAtHead: reruns,
+    ...(stored?.head_oid === head ? await ownCiUnrunAt(db, item, head, sum, parseStoredChecks(stored.checks), stored.fetched_at, new Date().toISOString()) : {}),
     noNewFailures: sum.state !== "red" ? true : sum.running > 0 ? "unknown" : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain, read),
     fresh: "unknown", forkRunsAwaiting: fork.awaiting, forkApprovalRefused: refused ?? fork.denied, touchesWorkflows: false,
   };

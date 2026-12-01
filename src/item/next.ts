@@ -6,12 +6,13 @@ import {
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
-  HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
+  HARNESS_KINDS, INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
   type HealthLayer, type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
+import { CI_RERUN_ID } from "../autoci/report.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
@@ -330,6 +331,8 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
     if (!(ci.noNewFailures === true && !targetsFail) && !batchDecides) {
       // 17
       // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one.
+      const unrun = ci.ownCiUnrun;
+      if (unrun) return ownCiAgain(f, unrun);
       if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {
         const reruns = ci.rerunsAtHead + 1;
         const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
@@ -359,6 +362,29 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
     }
   }
   return null;
+}
+
+/** AutoCraft CI that could not run at a head past its two reruns there runs again this long after its last end, by its tries since: the failure backoff, then hourly. */
+const OWN_CI_BACKOFF_MS: readonly number[] = [...INFRA_BACKOFF_MS, INFRA_RECHECK_MS];
+
+/**
+ * Check 17 for AutoCraft CI that ended without a verdict on the code (timed_out): it never starts a CI fix. It is rerun twice at the
+ * head (with every failed run when all failures are transient, as for any check), then waits the backoff after its last end and
+ * runs again; a new head ends the wait. GitHub workflow checks keep the shared rule.
+ */
+function ownCiAgain(f: PrFacts, unrun: NonNullable<PrFacts["ci"]["ownCiUnrun"]>): Next {
+  const ci = f.ci, head = f.github.head;
+  const reruns = ci.rerunsAtHead + 1;
+  const runIds = ci.rerunsAtHead < 2 && ci.transient ? ci.failingRunIds : [CI_RERUN_ID];
+  const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds };
+  if (ci.rerunsAtHead >= 2) {
+    const until = new Date(Date.parse(unrun.at) + OWN_CI_BACKOFF_MS[Math.min(ci.rerunsAtHead - 2, OWN_CI_BACKOFF_MS.length - 1)]!).toISOString();
+    if (f.now < until) {
+      const ref = refs.item(f.item);
+      return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { ci: unrun.reason } }, [], `AutoCraft CI could not run: ${unrun.reason}`);
+    }
+  }
+  return wait(ciWait(f, reruns), [rerun], `AutoCraft CI could not run: ${unrun.reason}; run it again`);
 }
 
 // ---- an issue (2.8) ------------------------------------------------------------------------------------------------------
