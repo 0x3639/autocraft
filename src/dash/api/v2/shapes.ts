@@ -5,6 +5,7 @@ import type { Command, RequestResult } from "../../../commands/contract.ts";
 import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel, ViewPlan } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 import type { Rates } from "../../../../web/src/api/types.ts";
+import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
 
 /** The state fields every surface shows, copied from `View`. */
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
@@ -226,6 +227,23 @@ export type QueueEntryShape = ItemFacts & {
 export type QueueCarShape = {
   id: number; index: number; of: number; state: string; phase: "building" | "running" | "green" | "failed" | "culprit";
   pr: number | null; prUrl: string | null; members: number[]; minutesLeft: number | null; ciEndsAt: string | null; failedJob: string | null;
+  /** When the car was made, and when its CI started (null before). */
+  openedAt: string; ciStartedAt: string | null;
+  /** The checks on its tip, required ones first, then the others, optional ones last. */
+  checks: QueueCheckShape[];
+  /** What it waits on now, from its phase and checks (never a stored note), and the same in English for the CLI and MCP. */
+  wait: CarWait; waitText: string;
+  /** Its timeline, oldest first. A PR the viewer may not see is left out. */
+  feed: CarFeedEntry[];
+};
+/**
+ * A check or status on a car's tip. `state`: pending (not started, or waiting for approval), running, passed, failed (also cancelled
+ * and timed out) or skipped. `role`: the rules require it, the repo marks it optional, or neither. `url`: its log or details; the
+ * train's own CI links to its log page.
+ */
+export type QueueCheckShape = {
+  name: string; role: "required" | "optional" | "other"; state: "pending" | "running" | "passed" | "failed" | "skipped";
+  startedAt: string | null; completedAt: string | null; url: string | null;
 };
 /**
  * What the queued PRs in no car wait for before the next car starts: `now` (the next pass starts it), `quiet` (approvals still
@@ -236,7 +254,7 @@ export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value"
 /** A PR ejected from a car in the last day, with the one-line reason. */
 export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
 /** A car that landed: its integration PR, its members and when the default branch moved to its tip. */
-export type QueueLandedShape = { id: number; pr: number | null; prUrl: string | null; members: { item: ItemKey; title: string }[]; at: string };
+export type QueueLandedShape = { id: number; pr: number | null; prUrl: string | null; members: { item: ItemKey; title: string }[]; at: string; feed: CarFeedEntry[] };
 /**
  * `GET /api/v2/queue?repo=`: each tracked repo's merge order, its cars, what the PRs in no car wait for (null: none waits), the PRs
  * ejected in the last day and the last landed cars. A repo with nothing queued comes with every list empty.

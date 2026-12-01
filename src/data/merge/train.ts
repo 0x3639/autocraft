@@ -5,7 +5,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import type { Car, CarMember, CarRun, Ejection, EjectSource, MainMark, NewCar, Train } from "../../merge/train/types.ts";
+import type { Car, CarCheck, CarMember, CarRun, Ejection, EjectSource, MainMark, NewCar, Train } from "../../merge/train/types.ts";
 import { addAudit } from "../control/index.ts";
 import { applyLocal } from "../mirror/index.ts";
 import { addStageEvents } from "../stages/index.ts";
@@ -229,6 +229,65 @@ export async function recordCarRuns(db: Db, repo: string, car: number, runs: rea
         .onConflict((oc) => oc.columns(["batch_id", "run_id"]).doUpdateSet(kx.excluded(["workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"]))));
     }
   });
+}
+
+/**
+ * Makes the stored checks of car `car` equal `checks`: a row is written only when it differs, and a check gone from the tip is removed,
+ * so an unchanged read writes nothing (the queue page refreshes on writes). 1 read and at most 1 write.
+ */
+export async function recordCarChecks(db: Db, repo: string, car: number, checks: readonly CarCheck[]): Promise<void> {
+  const q = queryDb(db);
+  const had = new Map((await loadCarChecks(db, [car])).get(car)?.map((c) => [c.name, c] as const) ?? []);
+  const same = (a: CarCheck, b: CarCheck) => a.role === b.role && a.status === b.status && a.conclusion === b.conclusion && a.startedAt === b.startedAt && a.completedAt === b.completedAt && a.url === b.url;
+  const changed = checks.filter((c) => { const h = had.get(c.name); return !h || !same(h, c); });
+  const gone = [...had.keys()].filter((n) => !checks.some((c) => c.name === n));
+  if (!changed.length && !gone.length) return;
+  await db.write(async () => {
+    for (const part of kx.batches(changed.map((c) => ({
+      repo, batch_id: car, name: c.name, role: c.role, status: c.status, conclusion: c.conclusion, started_at: c.startedAt, completed_at: c.completedAt, url: c.url,
+    })))) {
+      await q.run(q.k.insertInto("merge_car_checks").values(part)
+        .onConflict((oc) => oc.columns(["batch_id", "name"]).doUpdateSet(kx.excluded(["role", "status", "conclusion", "started_at", "completed_at", "url"]))));
+    }
+    if (gone.length) await q.run(q.k.deleteFrom("merge_car_checks").where("batch_id", "=", car).where("name", "in", gone));
+  });
+}
+
+/** The stored checks of cars `ids`, by car, in name order. 1 statement. */
+export async function loadCarChecks(db: Db, ids: readonly number[]): Promise<Map<number, CarCheck[]>> {
+  const out = new Map<number, CarCheck[]>();
+  if (!ids.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_car_checks").select(["batch_id", "name", "role", "status", "conclusion", "started_at", "completed_at", "url"])
+    .where(kx.inList(db, "batch_id", [...ids], "bigint")).orderBy("name"), { label: "merge.carChecks" });
+  for (const r of rows) {
+    const list = out.get(Number(r.batch_id)) ?? [];
+    list.push({ name: r.name, role: r.role === "required" || r.role === "optional" ? r.role : "other", status: r.status, conclusion: r.conclusion, startedAt: r.started_at, completedAt: r.completed_at, url: r.url });
+    out.set(Number(r.batch_id), list);
+  }
+  return out;
+}
+
+/**
+ * Cars that members left (`left-car` item events of `repo` from `since`), by car: the PR and why. Read from the members' item
+ * histories because that is where the train records each leaving. 1 statement.
+ */
+export async function loadCarLeaves(db: Db, repo: string, since: string, ids: readonly number[]): Promise<Map<number, { number: number; at: string; reason: string }[]>> {
+  const out = new Map<number, { number: number; at: string; reason: string }[]>();
+  if (!ids.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_events").select(["number", "at", "data"])
+    .where("repo", "=", repo).where("kind", "=", "merge-event").where("at", ">=", since).where((eb) => kx.like(db, "data", eb.val('%"left-car"%')))
+    .orderBy("at").orderBy("id"), { label: "merge.carLeaves" });
+  for (const r of rows) {
+    let m: { kind?: string; car?: number; reason?: string } | undefined;
+    try { m = r.data ? (JSON.parse(r.data) as { event?: typeof m }).event : undefined; } catch { /* a malformed row is skipped */ }
+    if (m?.kind !== "left-car" || typeof m.car !== "number" || !ids.includes(m.car)) continue;
+    const list = out.get(m.car) ?? [];
+    list.push({ number: Number(r.number), at: r.at, reason: String(m.reason ?? "") });
+    out.set(m.car, list);
+  }
+  return out;
 }
 
 /** The repo's car runs created at or after `since`, oldest first. 1 statement. */

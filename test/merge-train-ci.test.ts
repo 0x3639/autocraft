@@ -3,11 +3,12 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadCars, openBurst } from "../src/data/merge/train.ts";
+import { loadCarChecks, loadCars, loadTrain, openBurst, updateCars } from "../src/data/merge/index.ts";
 import { savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import type { ExecResult } from "../src/github/exec.ts";
 import type { Querier } from "../src/mirror.ts";
-import { githubCarCi, judgeTip, type TipFacts } from "../src/merge/train/ci.ts";
+import { githubCarCi, judgeTip, SILENT_NOTE, type TipFacts } from "../src/merge/train/ci.ts";
+import { carLines } from "../src/merge/queue-view.ts";
 import { newAgainst } from "../src/mainci/no-new.ts";
 import type { TrainDeps } from "../src/merge/train/types.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
@@ -127,4 +128,27 @@ test("a failed tip has ended only when nothing on it still goes, waits for appro
   assert.equal(missing.ended, false, "a required check never reported");
   assert.deepEqual(missing.unreported, ["build"]);
   assert.equal(judge({ checks: [failed, build] }).ended, true);
+});
+
+test("the line a car waits on follows its checks: the first check that reports replaces the note that none had", async () => {
+  const tip = sha("a");
+  const tips: Record<string, Tip> = { [tip]: {} };
+  const { db, deps } = await setup(tips);
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }], state: "open" }], NOW, "t");
+  await updateCars(db, [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: "2026-12-01T10:05:00.000Z", summary: `${SILENT_NOTE} yet; the 30-minute bound ends at 10:35 UTC` } }]);
+  const ci = githubCarCi(db, deps);
+  const wait = async () => (await carLines(db, await loadTrain(db, "app"), new Date(NOW)))[0]!;
+  await ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
+  assert.equal((await wait()).wait.kind, "no-report", "nothing has reported yet");
+
+  tips[tip] = { checks: [check("AutoCraft CI", "in_progress", null), check("CodeQL", "completed", "success")], runs: [run(1, "in_progress", null)], jobs: { 1: [job("AutoCraft CI", "in_progress", null)] } };
+  await ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
+  const line = await wait();
+  assert.deepEqual(line.wait, { kind: "checks", pending: ["AutoCraft CI"] });
+  assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, null, "the stored note that no check reported is gone");
+  assert.deepEqual(line.checks.map((c) => `${c.name}:${c.status}`), ["AutoCraft CI:in_progress", "CodeQL:completed"]);
+
+  const stored = (await loadCarChecks(db, [car!.id])).get(car!.id)!;
+  await ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
+  assert.deepEqual((await loadCarChecks(db, [car!.id])).get(car!.id), stored, "a read that sees the same checks leaves them as they are");
 });

@@ -228,6 +228,15 @@ export type BuiltCar = {
 
 // ---- CI -------------------------------------------------------------------------
 
+/**
+ * A check or commit status on a car's tip as its last CI read saw it (a merge_car_checks row). `role`: whether the repo's rules
+ * require it, the repo marks it optional, or neither. `status`: queued, in_progress or completed; `conclusion`: GitHub's, null while it runs.
+ */
+export type CarCheck = {
+  name: string; role: "required" | "optional" | "other"; status: string; conclusion: string | null;
+  startedAt: string | null; completedAt: string | null; url: string | null;
+};
+
 /** One workflow run on a car's tip (a merge_car_runs row). */
 export type CarRun = {
   runId: number;

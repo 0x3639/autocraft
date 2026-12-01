@@ -2,15 +2,16 @@
 // the wait the close rule names for the PRs not in a car yet. Read by `merge queue` (src/merge/cli.ts), the dashboard's queue
 // (GET /api/v2/queue) and MCP list_merge_queue. Nothing here writes.
 import type { Db } from "../db/index.ts";
-import { loadCarRuns, loadTrain } from "../data/merge/index.ts";
+import { loadCarChecks, loadCarRuns, loadTrain } from "../data/merge/index.ts";
 import { mergeQueueRows } from "../data/item/index.ts";
 import type { BatchState } from "../data/merge/types.ts";
 import type { MergeQueue } from "./adapter.ts";
+import { carFeeds, waitOf, type CarFeedEntry, type CarWait } from "./car-feed.ts";
 import { closeRule } from "./train/close.ts";
 import { loadMetrics } from "./train/metrics.ts";
 import { loadParams } from "./train/params.ts";
 import { minutesLeft } from "./train/status.ts";
-import type { Car, CarRun, CloseWait, InFlight, Train, Waiting } from "./train/types.ts";
+import type { Car, CarCheck, CarRun, CloseWait, InFlight, Train, Waiting } from "./train/types.ts";
 
 /**
  * What a car is doing, as people read it: `building` (built, or waiting for conflict resolutions, before its CI starts), `running`
@@ -27,6 +28,14 @@ export type CarLine = {
   id: number; branch: string; state: BatchState; index: number; of: number; below: number | null;
   pr: number | null; prUrl: string | null; members: number[]; minutesLeft: number | null; ciEndsAt: string | null; phase: CarPhase; failedJob: string | null;
   summary: string | null;
+  /** When the car was made, and when its CI started (its PR opened). */
+  openedAt: string; ciStartedAt: string | null;
+  /** Its tip's checks as the last CI read saw them, required ones first. */
+  checks: CarCheck[];
+  /** What it waits on now, worked out from its phase and checks. */
+  wait: CarWait;
+  /** Its timeline, oldest first. */
+  feed: CarFeedEntry[];
 };
 
 const PASSED = new Set(["success", "skipped", "neutral"]);
@@ -53,12 +62,17 @@ export async function carLines(db: Db, train: Train, now: Date): Promise<CarLine
   const made = train.cars.flatMap((c) => (c.prAt ? [c.createdAt] : []));
   const since = made.length ? made.reduce((a, b) => (b < a ? b : a)) : null;
   const [ciMs, runs] = since === null ? [0, []] : await Promise.all([loadMetrics(db, train.repo, now).then((m) => m.ciMs), loadCarRuns(db, train.repo, since)]);
+  const [checks, feeds] = await Promise.all([loadCarChecks(db, train.cars.map((c) => c.id)), carFeeds(db, train.repo, train.cars)]);
   const of = train.cars.length;
-  return train.cars.map((c, i) => ({
-    id: c.id, branch: c.branch, state: c.state, index: i + 1, of, below: c.below, pr: c.pr?.number ?? null, prUrl: c.pr?.url ?? null,
-    members: c.members.map((m) => m.number), minutesLeft: minutesLeft(c, ciMs, now), ciEndsAt: c.prAt ? new Date(Date.parse(c.prAt) + ciMs).toISOString() : null,
-    phase: carPhase(c, runs.filter((r) => r.car === c.id)), failedJob: c.failedJob, summary: c.summary,
-  }));
+  return train.cars.map((c, i) => {
+    const phase = carPhase(c, runs.filter((r) => r.car === c.id));
+    const mine = [...(checks.get(c.id) ?? [])].sort((a, b) => Number(b.role === "required") - Number(a.role === "required") || Number(a.role === "optional") - Number(b.role === "optional") || a.name.localeCompare(b.name));
+    return {
+      id: c.id, branch: c.branch, state: c.state, index: i + 1, of, below: c.below, pr: c.pr?.number ?? null, prUrl: c.pr?.url ?? null,
+      members: c.members.map((m) => m.number), minutesLeft: minutesLeft(c, ciMs, now), ciEndsAt: c.prAt ? new Date(Date.parse(c.prAt) + ciMs).toISOString() : null,
+      phase, failedJob: c.failedJob, summary: c.summary, openedAt: c.createdAt, ciStartedAt: c.prAt, checks: mine, wait: waitOf(c, phase, mine, ciMs), feed: feeds.get(c.id) ?? [],
+    };
+  });
 }
 
 /**
