@@ -11,7 +11,7 @@ import { getBatch } from "../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../data/merge/types.ts";
 import { release, take } from "../runner/leases.ts";
 import { compareQueueRank } from "./rank.ts";
-import { instructionsOf, type Instructions } from "./changes-requested.ts";
+import { instructionsOf, instructs, type Instructions } from "./changes-requested.ts";
 import { mergeDryRun } from "./dry-run.ts";
 import { trainPass, type PassOptions } from "./train/pass.ts";
 import type { CarChange, MergeCall, MergeEvent, MergeJob, TrainPassResult } from "./train/events.ts";
@@ -143,7 +143,7 @@ export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
  */
 async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Promise<MergeQueue> {
   const landing = await loadLanding(db, rows.map((r) => ({ ...r.item, head: r.mergeQueued!.head })));
-  return rankQueue(repo, rows, landing, await latestInstructions(db, rows.map((r) => r.item)));
+  return rankQueue(repo, rows, landing, await latestInstructions(db, rows.map((r) => r.item), instructs));
 }
 
 /** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says, with each head's resolution. */

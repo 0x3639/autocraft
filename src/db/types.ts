@@ -2718,6 +2718,8 @@ export interface ReviewGates {
   by_login: string | null;
   read_at: string | null;
   failures: Generated<number>;
+  reviews: string | null;
+  failed_at: string | null;
 }
 
 export interface ReviewPosts {
@@ -4025,7 +4027,7 @@ export const COLUMNS = {
   resolutions: ["id", "repo", "number", "head", "base", "commit_sha", "remote", "branch", "task_id", "at"],
   review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],
   review_followups: ["repo", "number", "head_oid", "issue_number", "url", "state", "at", "note"],
-  review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures"],
+  review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures", "reviews", "failed_at"],
   review_posts: ["repo", "number", "review_id", "head_oid", "posted_at", "edited_at", "posted_as", "opus_at"],
   review_state: ["repo", "number", "stale_at", "rerun_day", "rerun_count", "fail_head", "fail_count", "fail_at", "lost_count", "lost_at"],
   runner_logins: ["id", "user_code", "secret_hash", "label", "machine", "ip", "helper_version", "created_at", "expires_at", "state", "login", "token_id", "want_agent", "want_answer"],

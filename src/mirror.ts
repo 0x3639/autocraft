@@ -19,13 +19,14 @@ import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-err
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
 import { emitMirrorChanges, mirrorBefore } from "./mirror-events.ts";
+import { formalReviews, gateRow, writerReviews } from "./merge/writer-reviews.ts";
 import type { Db } from "./db/index.ts";
 import { closeDb, dbLockName, openDb, setDbRole } from "./db/open.ts";
 import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./data/control/index.ts";
 import { effect } from "./db/effects.ts";
 import {
   advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, finishSyncRun, listItems, loadItemReads, loadRepos, loadSyncPlan,
-  markReposReconciled, markReposRead, markReposSyncedByError, saveItems, saveRepoList, saveSyncState, startSyncRun,
+  markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
   type CommentInsert, type ItemEntry, type ItemRowInput, type SyncPlan, type SyncState,
 } from "./data/mirror/index.ts";
 
@@ -63,9 +64,12 @@ export const COMMENTS = "comments(last: 20) { nodes { id author { login __typena
 export const PR_EXTRA = `isDraft mergedAt mergedBy { login } additions deletions changedFiles
   headRefName headRefOid headRepository { nameWithOwner } baseRefName
   closingIssuesReferences(first: 10) { nodes { number repository { nameWithOwner } } }`;
+/** Writer opinions the sync reads per PR: a PR with more keeps its last complete reading (the landing reads up to 100 live). */
+const MIRRORED_OPINIONS = 20;
 export const PR_FULL = `maintainerCanModify mergeable reviewDecision
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-  reviews(last: 10) { nodes { id author { login __typename } authorAssociation createdAt body url state commit { oid } comments { totalCount } } }`;
+  reviews(last: 10) { nodes { id author { login __typename } authorAssociation createdAt body url state commit { oid } comments { totalCount } } }
+  ${formalReviews(MIRRORED_OPINIONS)}`;
 
 export function itemsQuery(kind: Kind, detail: Detail): string {
   const [conn, stateType] = kind === "issue" ? ["issues", "IssueState"] : ["pullRequests", "PullRequestState"];
@@ -372,10 +376,17 @@ async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: b
   }));
   if (!entries.length && !opts.inside) return;
   const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
+  // Each open PR's writer opinions (src/merge/changes-requested.ts), when GitHub gave all of them.
+  const gates = nodes.flatMap((w) => {
+    const o = w.kind === "pr" && w.detail === "full" ? w.n.latestOpinionatedReviews : null;
+    if (!o || !Array.isArray(o.nodes) || (o.totalCount ?? 0) > o.nodes.length) return [];
+    return [gateRow(w.repo, w.n.number, writerReviews(o.nodes), w.readAt ?? readAt)];
+  });
   // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
   await db.write(async () => {
     const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
     if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });
+    if (gates.length) await saveGates(db, gates);
     if (opts.inside) await opts.inside();
     await emitMirrorChanges(db, keys, before);
   });

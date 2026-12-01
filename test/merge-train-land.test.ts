@@ -66,19 +66,22 @@ async function queue(db: Db, prs: { number: number; head: string }[]): Promise<W
   return prs.map((p) => ({ item: { repo: REPO, number: p.number }, head: p.head, approver: null, queuedAt: T0, rank: {} as Waiting["rank"], redMain: null, resolution: null }));
 }
 
-type LiveReview = { login: string; state: string; at: string };
+/** A writer's latest review: submitted at `at`, started at `started` (a pending review's start; default `at`). */
+type LiveReview = { login: string; state: string; at: string; started?: string };
 
 /**
  * GitHub's live read of each PR: open at the head the test says (a function: the head at each read in turn), and the latest
  * formal review of each writer (none unless given).
  */
-const querier = (heads: Map<number, string | ((read: number) => string)>, reviews: Map<number, LiveReview[]> = new Map()) => {
+const querier = (heads: Map<number, string | ((read: number) => string)>, reviews: Map<number, LiveReview[] | "fail"> = new Map()) => {
   const reads = new Map<number, number>();
   return {
     query: async (q: string, vars?: { number?: number }) => {
       if (q.includes("latestOpinionatedReviews")) {
-        const nodes = (reviews.get(vars?.number ?? 0) ?? []).map((r) => ({ id: `R-${r.login}`, author: { login: r.login }, authorAssociation: "MEMBER", createdAt: r.at, submittedAt: r.at, state: r.state }));
-        return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { nodes } } } };
+        const given = reviews.get(vars?.number ?? 0) ?? [];
+        if (given === "fail") throw new Error("GitHub did not answer");
+        const nodes = given.map((r) => ({ id: `R-${r.login}`, author: { login: r.login }, authorAssociation: "MEMBER", createdAt: r.started ?? r.at, submittedAt: r.at, state: r.state }));
+        return { repository: { pullRequest: { reviewDecision: "CHANGES_REQUESTED", latestOpinionatedReviews: { totalCount: nodes.length, nodes } } } };
       }
       const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)![1]);
       const n = (reads.get(number) ?? 0) + 1;
@@ -125,7 +128,7 @@ async function twoCars(w: W) {
   return { m0, c1, c2, cars: [a!, b!], waiting, heads: new Map([[1, pr1], [2, pr2]]) };
 }
 
-function ctxOf(w: W, waiting: Waiting[], heads: Map<number, string | ((read: number) => string)>, ci: CarCi, events: MergeEvent[], git: PassCtx["git"] = w.git, reviews?: Map<number, LiveReview[]>): PassCtx {
+function ctxOf(w: W, waiting: Waiting[], heads: Map<number, string | ((read: number) => string)>, ci: CarCi, events: MergeEvent[], git: PassCtx["git"] = w.git, reviews?: Map<number, LiveReview[] | "fail">): PassCtx {
   const now = new Date(T0);
   return {
     db: w.db, repo: REPO, ci, git, params: {} as PassCtx["params"], queue: waiting, now, dryRun: false, log: () => {},
@@ -218,9 +221,41 @@ test("a maintainer's changes-requested review read live at the landing keeps its
   const events2: MergeEvent[] = [];
   const train2 = await loadTrain(w2.db, REPO);
   await land(ctxOf(w2, instructed, two.heads, fakeCi().ci, events2, w2.git, review), train2, planLanding(train2, new Set([two.cars[1]!.id]), two.m0));
-  assert.equal(await w2.remoteMain(), two.c2, "both cars landed");
+  assert.equal(await w2.remoteMain(), two.c2, "both cars landed, though GitHub's review decision still says changes requested");
   assert.deepEqual(await merged(w2.db), [1, 2]);
   await w2.db.close();
+
+  // dana started a review before her `merge` and submitted it after: it is newer than her instruction and keeps the PR out.
+  const w3 = await world();
+  const three = await twoCars(w3);
+  const pending = new Map([[1, [{ login: "dana", state: "CHANGES_REQUESTED", started: "2026-12-01T09:00:00.000Z", at: "2026-12-01T09:45:00.000Z" }]]]);
+  const train3 = await loadTrain(w3.db, REPO);
+  const events3: MergeEvent[] = [];
+  const queued3 = three.waiting.map((x) => (x.item.number === 1 ? { ...x, instructed: new Map([["dana", "2026-12-01T09:30:00.000Z"]]) } : x));
+  await land(ctxOf(w3, queued3, three.heads, fakeCi().ci, events3, w3.git, pending), train3, planLanding(train3, new Set([three.cars[1]!.id]), three.m0));
+  assert.equal(await w3.remoteMain(), three.m0, "a review submitted after the instruction holds");
+  assert.deepEqual(events3.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1]);
+  await w3.db.close();
+});
+
+test("a landing whose review read fails waits for the next pass, and after three failed reads in a row the PR leaves so the rest lands", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  const failing = new Map<number, LiveReview[] | "fail">([[1, "fail"]]);
+  const events: MergeEvent[] = [];
+  let train = await loadTrain(w.db, REPO);
+  await land(ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, failing), train, planLanding(train, new Set([cars[1]!.id]), m0));
+  assert.equal(await w.remoteMain(), m0, "nothing landed on a failed read");
+  assert.ok(!events.some((e) => e.kind === "left-car"), "and nobody left: the next pass reads again");
+  for (let pass = 2; pass <= 3; pass++) {
+    train = await loadTrain(w.db, REPO);
+    await land(ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, failing), train, planLanding(train, new Set([cars[1]!.id]), m0));
+  }
+  const left = events.filter((e) => e.kind === "left-car");
+  assert.deepEqual(left.map((e) => e.item.number), [1], "the third failed read takes the PR out of the train");
+  assert.ok(left[0]!.kind === "left-car" && /could not be read/.test(left[0]!.reason));
+  assert.ok(events.some((e) => e.kind === "joined-car" && e.item.number === 2), "the PR behind it rides a rebuilt car");
+  await w.db.close();
 });
 
 test("a PR pushed to between the landing's guard and its fast-forward is not recorded merged", async () => {

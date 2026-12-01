@@ -605,6 +605,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "fallback_login", "TEXT COLLATE NOCASE"],
   // Whether the Task Runner runs an interactive lane, as its status reports it (HelperStatus.interactiveLane); NULL: not reported.
   ["remote_helpers", "interactive_lane", "INTEGER"],
+  // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
+  ["review_gates", "reviews", "TEXT"],
+  ["review_gates", "failed_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [

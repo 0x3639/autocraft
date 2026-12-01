@@ -15,7 +15,7 @@ import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { ciMedianMsOf, effectsOf, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } from "../data/task/index.ts";
-import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadFormalReviews, loadGates, loadItemAuthors, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
+import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemAuthors, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
@@ -38,7 +38,7 @@ import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
-import { instructionsOf, standingReviewers, type LiveRead } from "../merge/changes-requested.ts";
+import { heldBy, instructionsOf, instructs, REVIEW_READ_FAILURES, type WriterReview } from "../merge/changes-requested.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
@@ -1143,7 +1143,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, snapshot, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, formal, gates] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, snapshot, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
@@ -1160,7 +1160,6 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadPrDeps(db, prKeys),
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
-    loadFormalReviews(db, prKeys),
     loadGates(db, prKeys),
   ]));
 
@@ -1234,24 +1233,20 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const failing = failingOf(await eventLines(db, k, { limit: EJECTED_LINES }), a.car);
     return [key, { car: a.car, commit: aloneBatches.get(a.car)?.commit_sha ?? null, reason: a.reason, failing }] as const;
   }))));
-  // A writer's standing changes-requested review (src/merge/changes-requested.ts): where a review or the last live read requests
-  // changes, the reviewers' stored permissions and each person's latest instruction on the item are read too.
-  const liveReadOf = (k: ItemKey): LiveRead | null => {
-    const g = gates.get(keyOf(k));
-    return g?.read_at ? { blocked: Number(g.blocked) === 1, by: (g.by_login ?? "").split(",").filter(Boolean), at: g.read_at } : null;
+  // A writer's changes-requested review (src/merge/changes-requested.ts), from the newest stored reading of the PR's writer
+  // reviews; where one requests changes, each person's instructions on the item are read too.
+  const reviewsOf = (k: ItemKey): WriterReview[] => {
+    try { return JSON.parse(gates.get(keyOf(k))?.reviews ?? "[]") as WriterReview[]; } catch { return []; }
   };
-  const requesting = (k: ItemKey) => (formal.get(keyOf(k)) ?? []).filter((r) => r.state === "CHANGES_REQUESTED");
-  const crKeys = prKeys.filter((k) => requesting(k).length > 0 || (liveReadOf(k)?.by.length ?? 0) > 0);
-  const [reviewerPerms, instructions] = crKeys.length ? await db.together(() => Promise.all([
-    loadPermissions(db, crKeys.flatMap((k) => [...new Set(requesting(k).map((r) => r.author))].map((login) => ({ login, repo: k.repo })))),
-    latestInstructions(db, crKeys),
-  ])) : [new Map<string, never>(), new Map<string, never>()];
-  const changesRequestedOf = (k: ItemKey, row: ItemRow, decision: string | null): MergeFacts["changesRequested"] => {
-    const by = standingReviewers({
-      reviews: formal.get(keyOf(k)) ?? [], live: liveReadOf(k), instructed: instructionsOf(instructions.get(keyOf(k)), row), decision,
-      permission: (login) => reviewerPerms.get(permKey(login, k.repo))?.permission,
-    });
-    return by ? { by } : null;
+  const crKeys = prKeys.filter((k) => reviewsOf(k).some((r) => r.state === "CHANGES_REQUESTED"));
+  const instructions = crKeys.length ? await latestInstructions(db, crKeys, instructs) : new Map<string, never>();
+  const changesRequestedOf = (k: ItemKey, row: ItemRow): MergeFacts["changesRequested"] => {
+    const by = heldBy(reviewsOf(k), instructionsOf(instructions.get(keyOf(k)), row));
+    return by.length ? { by } : null;
+  };
+  const reviewsUnreadOf = (k: ItemKey): MergeFacts["reviewsUnread"] => {
+    const g = gates.get(keyOf(k));
+    return g && Number(g.failures) >= REVIEW_READ_FAILURES && g.failed_at ? { failures: Number(g.failures), at: g.failed_at } : null;
   };
   const batchPrs = [...batchRows.values()].flatMap((b) => (b.pr_number == null ? [] : [{ repo: b.repo, number: b.pr_number }]));
   const batchChecks = batchPrs.length ? await loadChecks(db, batchPrs) : new Map<string, never>();
@@ -1453,7 +1448,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? "human-review" : null,
       ejected: ejectedOf.get(key) ?? null,
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
-      changesRequested: changesRequestedOf(k, row, it.review_decision),
+      changesRequested: changesRequestedOf(k, row),
+      reviewsUnread: reviewsUnreadOf(k),
     };
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);

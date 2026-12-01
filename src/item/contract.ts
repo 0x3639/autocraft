@@ -757,11 +757,16 @@ export type MergeFacts = {
   /** From the repo's settings: its merge queue runs dry (merge_dry_run), so a queued merge holds on it. Absent: false. */
   dryRun?: boolean;
   /**
-   * The writers whose standing changes-requested review holds the PR's fix-ups, CI fixes and merge (src/merge/changes-requested.ts
-   * standingReviewers), from the mirror's reviews and the last live read; empty `by`: GitHub's review decision with no review that
-   * names who. A reviewer's own later command or answer on the item ends theirs. Absent or null: none.
+   * The writers whose changes-requested review holds the PR's fix-ups, CI fixes and merge (src/merge/changes-requested.ts heldBy),
+   * from the newest reading of each writer's latest review: the mirror's sync or the landing's live read. A reviewer's own later
+   * instruction that starts or approves work ends theirs. Absent or null: none.
    */
   changesRequested?: { by: string[] } | null;
+  /**
+   * The landing's live read of the PR's reviews failed REVIEW_READ_FAILURES times in a row, the last at `at`, and the PR left its
+   * car: its merge waits the review-read backoff. A successful read (the mirror's sync, or the landing's) ends it. Absent or null: none.
+   */
+  reviewsUnread?: { failures: number; at: string } | null;
 };
 
 /**

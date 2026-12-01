@@ -8,6 +8,7 @@ import { addInbox, claimDueInbox, removeInbox, retryInbox } from "../data/item/i
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import type { CloseWaitKind } from "../merge/train/types.ts";
 import { noteEmit, underEmitter } from "./step-stats.ts";
+import { REVIEWS_READ } from "../merge/writer-reviews.ts";
 import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
 
 /**
@@ -158,7 +159,7 @@ function what(event: ItemEvent): string {
     case "base-changed": return `Base changed to ${event.base}`;
     case "mergeable-changed": return event.mergeable === "mergeable" ? "GitHub reports the branch can merge" : event.mergeable === "conflicting" ? "GitHub reports a conflict" : "GitHub has no merge state yet";
     case "comment": return `${event.author} commented`;
-    case "review-submitted": return `${event.reviewer} reviewed (${event.state.toLowerCase().replace(/_/g, " ")})`;
+    case "review-submitted": return event.state === REVIEWS_READ ? "The reviews were read from GitHub again" : `${event.reviewer} reviewed (${event.state.toLowerCase().replace(/_/g, " ")})`;
     case "merged": return event.by ? `Merged by ${event.by}` : "Merged";
     case "closed": return event.by ? `Closed by ${event.by}` : "Closed";
     case "reopened": return "Reopened; goal and approval cleared";

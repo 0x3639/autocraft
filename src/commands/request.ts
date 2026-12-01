@@ -401,8 +401,9 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   if (!await s.enabled(db)) return refused("core-off", t("AutoCraft's new core is not switched on yet."));
   const login = req.actor.login;
   if (!login) return refused("not-signed-in", t("Sign in to AutoCraft to send commands."));
-  const now = req.at ?? o.now?.() ?? new Date().toISOString();
-  const by: By = { login, at: now, via: req.via };
+  const now = o.now?.() ?? new Date().toISOString();
+  // When the person wrote it; the facts and the events are read and stamped now.
+  const by: By = { login, at: req.at ?? now, via: req.via };
 
   // A structured request's text is only recorded: it is no note and names no items.
   const first = req.commands ? null : classifyOf(req.text, o, req.on?.repo);

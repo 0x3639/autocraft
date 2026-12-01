@@ -68,8 +68,8 @@ export type CommentHead = { n: number; last: string | null };
 export type SpokenComment = { id: string; author: string | null; body: string };
 export type ReviewFact = { id: string; author: string; association: string | null; state: string; at: string | null };
 export type Gate = Selectable<DB["review_gates"]>;
-/** A successful live read of a PR's formal reviews. */
-export type GateRead = Pick<Gate, "repo" | "number" | "blocked" | "by_login" | "read_at">;
+/** A reading of a PR's writer reviews (`reviews`: JSON of src/merge/changes-requested.ts WriterReview[]). */
+export type GateRead = Pick<Gate, "repo" | "number" | "blocked" | "by_login" | "reviews" | "read_at">;
 
 export type DiffFactsRow = Selectable<DB["diff_facts"]>;
 export type DiffFactsKey = { ref: RefKey; head: string };
