@@ -768,7 +768,7 @@ export function claudeMcpProblem(raw, servers) {
 const claudeResume = (args, sessionId) => [...withoutResume(args), "--resume", sessionId];
 
 /** @type {Adapter} */
-const claudeAdapter = {
+export const claudeAdapter = {
   id: "claude",
   token: (cfg) => claudeCredential(cfg)?.claudeAiOauth?.accessToken ?? (cfg.claudeConfigDir || cfg.claudeAuth === "keychain" ? undefined : cfg.claudeToken),
   tokenFor(cfg, timeoutSeconds) {
@@ -1877,7 +1877,7 @@ function readJson(file) {
 const readClaudeCredentials = (dir) => readJson(join(dir, ".credentials.json"));
 
 /** @returns {Config} */
-const loadConfig = () => readJson(join(configDir(), "config.json")) ?? {};
+export const loadConfig = () => readJson(join(configDir(), "config.json")) ?? {};
 /** @param {Config} c */
 const saveConfig = (c) => writePrivate(join(configDir(), "config.json"), c);
 
@@ -3575,7 +3575,7 @@ function liveSender(lease) {
  * With `live`, each event line also goes to the live transcript.
  * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live]
  */
-function harness(c, b, beat, signal, adapter, root, live = null) {
+export function harness(c, b, beat, signal, adapter, root, live = null) {
   return new Promise((resolve) => {
     const group = process.platform === "darwin" && !!root;
     const p = spawn(c.cmd, c.args, { env: c.env, stdio: ["pipe", "pipe", "pipe"], ...(c.cwd && { cwd: c.cwd }), ...(group && { detached: true }) });
@@ -5260,6 +5260,8 @@ export const CLI_COMMANDS = [
   { path: ["history"], tool: "item_history", args: ["item"], usage: "<item> [--github] [--limit N] [--before C]", summary: "an item's history, oldest first (--before: the page before); --github: its body, comments and CI" },
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read" },
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved" },
+  { path: ["items", "search"], tool: "search_items", usage: "[--query Q] [--view V] [--repo R] [--kind K] [--state S] [--step S] [--label L] [--author A] [--since D] [--limit N] [--cursor C]", summary: "issues and PRs as the Items page lists them: a view, state, step, label, author or title words" },
+  { path: ["items", "show"], tool: "read_item", args: ["item"], usage: "<item> [--refresh | --max-age-minutes M] [--wait-seconds S]", summary: "one issue or PR as GitHub shows it; --refresh reads it from GitHub again first, --max-age-minutes only when the copy is older" },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you" },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
   { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch automatic work on or off for a repository: off, only what people start runs there", why: repoWhy },

@@ -6,15 +6,27 @@ import { itemId, WEIGHT_DEFAULT, type ItemKey } from "../../../item/contract.ts"
 import { views } from "../../../item/view.ts";
 import { queueOf } from "../../../merge/adapter.ts";
 import { loadEjections, loadLandedCars, loadTrain } from "../../../data/merge/index.ts";
+import { carFeeds, checksSummary, waitText } from "../../../merge/car-feed.ts";
 import { carLines, closeWaitNow } from "../../../merge/queue-view.ts";
+import type { CarCheck } from "../../../merge/train/types.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader, refOf, veilEntry, veiled } from "./common.ts";
-import type { QueueEntryShape, QueueResponse, QueueWaitShape } from "./shapes.ts";
+import type { QueueCheckShape, QueueEntryShape, QueueResponse, QueueWaitShape } from "./shapes.ts";
 
 const LANDED_SHOWN = 3;
 const EJECTED_FOR_MS = 24 * 3600_000;
+
+const PASSED = new Set(["success"]);
+const SKIPPED = new Set(["skipped", "neutral"]);
+/** A stored check as the page shows it: a cancelled or timed-out one counts as failed; one waiting for approval as pending. */
+function checkState(c: CarCheck): QueueCheckShape["state"] {
+  if (c.status !== "completed") return c.status === "in_progress" ? "running" : "pending";
+  if (PASSED.has(c.conclusion ?? "")) return "passed";
+  if (SKIPPED.has(c.conclusion ?? "")) return "skipped";
+  return c.conclusion === "action_required" ? "pending" : "failed";
+}
 
 export async function get(db: Db, req: Req): Promise<QueueResponse> {
   const all = await visibleRepos(db, req);
@@ -56,7 +68,9 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
     const [lines, closeWait] = await Promise.all([carLines(db, train, now), closeWaitNow(db, queue, train, now)]);
     const cars = lines.map((c) => ({
       id: c.id, index: c.index, of: c.of, state: c.state, phase: c.phase, pr: c.pr, prUrl: c.prUrl, members: c.members.filter((n) => !quiet.has(n)),
-      minutesLeft: c.minutesLeft, ciEndsAt: c.ciEndsAt, failedJob: c.failedJob,
+      minutesLeft: c.minutesLeft, ciEndsAt: c.ciEndsAt, failedJob: c.failedJob, openedAt: c.openedAt, ciStartedAt: c.ciStartedAt,
+      checks: c.checks.map((k): QueueCheckShape => ({ name: k.name, role: k.role, state: checkState(k), startedAt: k.startedAt, completedAt: k.completedAt, url: k.url })),
+      wait: c.wait, waitText: `${waitText(c.wait)}; checks: ${checksSummary(c.checks)}`, feed: c.feed.filter((f) => f.number === null || !quiet.has(f.number)),
     }));
     const wait: QueueWaitShape | null = closeWait === null ? null
       : closeWait.close ? { kind: "now", until: null }
@@ -69,8 +83,10 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
     // The newest ejection of a PR is the one shown; one that did not remove the failure (`wrong`) sent the PR back to the queue.
     const ejectedBy = new Map(ejections.filter((x) => x.outcome !== "wrong" && !veiled(r, { repo, number: x.number })).map((x) => [x.number, x] as const));
     const ejected = [...ejectedBy.values()].sort((a, b) => b.at.localeCompare(a.at)).map((x) => ({ item: { repo, number: x.number }, title: titleOf(x.number), at: x.at, reason: x.reason }));
+    const landedFeeds = await carFeeds(db, repo, landedCars);
     const landed = landedCars.map((c) => ({
       id: c.id, pr: c.pr?.number ?? null, prUrl: c.pr?.url ?? null, at: c.updatedAt,
+      feed: (landedFeeds.get(c.id) ?? []).filter((f) => f.number === null || !veiled(r, { repo, number: f.number })),
       members: c.members.filter((m) => !veiled(r, { repo, number: m.number })).map((m) => ({ item: { repo, number: m.number }, title: titleOf(m.number) })),
     }));
     out.push({ repo, entries, cars, wait, ejected, landed });
