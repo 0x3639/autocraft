@@ -1121,6 +1121,7 @@ Settings (`envs add` and `envs set` options; `envs list` shows them):
 | `--arch` | `x86_64` | Architecture the pods run on, for claim matching. |
 | `--sccache-url` | none | Read-only WebDAV endpoint of the CI runners' compile cache (Compile cache above); `none` turns it off. |
 | `--crate-mirror` | none | ClusterIP of the crate mirror that `mirror` steps use (Crate mirror above). |
+| `--postgres-image` | none | Image of the Postgres server a `name@postgres` step runs beside (AutoCraft CI, Extra scripts and Postgres); only an environment with it takes such a task. |
 | `--display` | `no` | `yes` when the toolchain images carry Mesa software Vulkan (the `rust-stable` image does): the environment reports the `display` capability and its step containers get the software rendering environment (Rendering in build pods below). |
 | `--warm-writer` | `no` | The warm producer (Warm producer above); needs `--sccache-url`, `--cache-write-url`, `--writer-secret` and `--signing-secret`. |
 | `--cache-write-url` | none | Read-write WebDAV endpoint of the compile cache and warm store. |
@@ -1198,6 +1199,8 @@ AutoCraft can be a repo's CI: it runs the repo's build and test in its build pod
 autocraft-server ci [--repo R]        # which repos AutoCraft runs CI for
 autocraft-server ci R autocraft       # switch it on (setting ci:<repo>, audited as ci-setting); `off` switches it off
 autocraft-server ci rerun R#N         # run it again at PR N's head; `R@default` at the default branch's head (audited as ci-rerun)
+autocraft-server ci R scripts test:pg:ci@postgres   # extra package.json scripts after the gate steps (setting ci_scripts:<repo>,
+                                      # audited as ci-scripts-setting); `none` clears them
 ```
 
 A rerun of an ended run starts it afresh with a new check run; a rerun of a running one cancels its build task, queues a new one and keeps the check run. The pipeline reruns it the same way: a failed `AutoCraft CI` check counts as a failed run that `rerun-failed` reruns, and `restart-ci` (no check reported in time) also restarts the head's AutoCraft CI run.
@@ -1219,7 +1222,19 @@ Logs: the check's Details link is `<dashboard>/ci/<run id>/log`, the run's whole
 
 AutoCraft's readers of CI (the merge rule, the merge queue, items' CI state, main CI and "no new failures") count `AutoCraft CI` as a check like any other and leave out AutoCraft's merge check. A failed `AutoCraft CI` check has no workflow run: a CI fix reads the failed step's tail from the check's own output. A repo whose CI AutoCraft runs never counts as a repo with no CI.
 
-Not covered: a test suite that needs a service the pod does not have, such as a Postgres server for AutoCraft's own `test:pg:suite`, runs only the scripts `check`, `lint`, `build` and `test` define.
+**Extra scripts and Postgres.** In a Node repo, `ci_scripts` lists package.json scripts that a run adds after the gate steps, each an offline step of its own named after the script (at most 10; not `check`, `lint`, `build`, `test` or `install`, which have steps already). The list is read when a run's task is queued. In a repo of another toolchain the scripts do not run. A script written `name@postgres` runs beside a Postgres server:
+
+- The server is a native sidecar in the step's pod (an init container with `restartPolicy: Always`), started right before the group's first such step, with the same restricted security context as the steps. A `postgres-wait` container then waits up to 120 s until it answers over TCP (`pg_isready`); if it does not, the build fails with "the Postgres service did not start" and the server's output in the task's log.
+- The server listens on 127.0.0.1 only and trusts local connections. Its data is on an emptyDir and goes with the pod; fsync and the WAL extras are off, as in `scripts/pg-test.sh`.
+- The step gets `DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres` and `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`. The user is the superuser, so a suite may create and drop its own databases.
+- The sidecar requests 500m CPU, 1 GiB memory and 1 GiB ephemeral storage (limits 4 CPUs, 4 GiB, 8 GiB). The launcher reserves this beside the step's own room for the whole task.
+- Only an environment with a Postgres image takes the task (capability `services: ["postgres"]`; tasks.ts adds the requirement from the plan). A Docker worker refuses a postgres step. Set the image per environment, pinned by digest, in Postgres 18 to match production:
+
+```
+autocraft-server envs set <id> --postgres-image postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+```
+
+AutoCraft's own suite on Postgres runs this way: `pnpm test:pg:ci` points `AUTOCRAFT_TEST_PG_URL` at `DATABASE_URL`, so `ci R scripts test:pg:ci@postgres` for AutoCraft's own repo adds it to its runs.
 
 ### Workspace tools
 

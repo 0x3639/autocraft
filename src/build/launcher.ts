@@ -29,7 +29,7 @@ import { WarmPlacer } from "./warm-place.ts";
 import { CacheReporter } from "./caches.ts";
 import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
-  ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
+  ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
   ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
   stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, type PodCtx, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
@@ -258,7 +258,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       // No task was queued at the read: one queued since waits for the next pass's read.
       if (!view) return "stop";
       if ("error" in view) return "fit";
-      const { res } = await requestOf(ctx, t.repo, t.step);
+      const { res } = await requestOf(ctx, t.repo, t.step, t.requires);
       const large = view.tooLarge(res);
       if (large) {
         const text = `${large.text}; lower the repository's size with \`tasks sizes\``;
@@ -386,15 +386,17 @@ const sizingOf = async (c: EnvCtx, repo: string) => c.inputs?.sizings.get(repo) 
  * target: a producer's, or a consumer's sized from the key's last published version (decideWarm checks the node's version
  * against what was reserved).
  */
-async function requestOf(c: EnvCtx, repo: string, step: string): Promise<{ res: Res; memory: StepMemory }> {
+async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requires): Promise<{ res: Res; memory: StepMemory }> {
   const sizing = await sizingOf(c, repo);
   const memory = memoryOf(sizing, c.s);
   const key = warmKeyOf(repo);
   let extra = 0;
   if (step === WARM_STEP && c.s.warmWriter) extra = warmMemory({ key, gc: false, bytes: sizing.warmBytes, volume: sizing.reflink }) ?? 0;
   else if (step !== WARM_STEP && !c.s.warmWriter && sizing.warmTarget === "tmpfs") extra = warmCopyMemory(sizing.warmBytes) ?? 0;
-  const lim = taskLimits(c.s, memory, extra);
-  return { res: { ...toRes(taskRequest(c.s, memory, extra)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
+  // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
+  const postgres = !!requires.services?.includes("postgres");
+  const lim = taskLimits(c.s, memory, extra, postgres);
+  return { res: { ...toRes(taskRequest(c.s, memory, extra, postgres)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
 }
 
 /** This pass's capacity view for the env (see CapView); the reads happen on the first call that needs them. */
@@ -503,7 +505,7 @@ async function warmTargetOf(c: EnvCtx, t: TaskRow) {
  * and learnt from the pod.
  */
 async function place(c: EnvCtx, run: Run, t: TaskRow, view: CapView | null, avoid?: string | null): Promise<void> {
-  const { res } = await requestOf(c, t.repo, t.step);
+  const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}));
   let node: string | null = null;
   if (view && !("error" in view)) {
     const warm = warmNodes(c, t).filter((n) => n !== avoid);
@@ -771,7 +773,7 @@ async function replace(c: EnvCtx, run: Run, t: TaskRow, why: string): Promise<vo
   const view = c.cluster ? await capacityView(c) : null;
   // The view counts this run's reservation and its pod's quota share; both go with the deleted pod.
   if (view && !("error" in view)) {
-    const { res } = await requestOf(c, t.repo, t.step);
+    const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}));
     view.cap.release({ ...res, cpu: run.reserved_cpu_m ?? res.cpu, mem: run.reserved_mem_bytes ?? res.mem }, avoid);
   }
   const replaces = run.replaces + 1;
@@ -814,7 +816,7 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
     const results = json<TaskResult[]>(run.results, []);
     let failed: string | null = null;
     let ran = run.ran;
-    for (const [name, fallback] of [[DISK_CONTAINER, "the task's volume is over its size"], [MIRROR_WAIT_CONTAINER, "the crate mirror is not reachable"], [PACKAGES_CONTAINER, "the toolchain image lacks packages the CI gate installs"], [TOOLCHAIN_ID_CONTAINER, "the toolchain image could not report its rustc"], [WARM_RESTORE_CONTAINER, "the warm restore failed"], [WARM_COPY_CONTAINER, "the warm copy failed"]] as const) {
+    for (const [name, fallback] of [[DISK_CONTAINER, "the task's volume is over its size"], [MIRROR_WAIT_CONTAINER, "the crate mirror is not reachable"], [POSTGRES_WAIT_CONTAINER, "the Postgres service did not start"], [PACKAGES_CONTAINER, "the toolchain image lacks packages the CI gate installs"], [TOOLCHAIN_ID_CONTAINER, "the toolchain image could not report its rustc"], [WARM_RESTORE_CONTAINER, "the warm restore failed"], [WARM_COPY_CONTAINER, "the warm copy failed"]] as const) {
       const term = statusOf(pod, name)?.state?.terminated;
       if (!term || failed) continue;
       // The restore's and the copy's output say which version the build starts from, or why it starts cold.
@@ -826,6 +828,8 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
       if (probe && node) await saveWarmReflink(db, node, probe[1] === "true");
       if (term.exitCode !== 0) {
         if (!warmLog) await podLog(c, run, name, "environment");
+        // Why the server did not come up is in its own output.
+        if (name === POSTGRES_WAIT_CONTAINER) await podLog(c, run, POSTGRES_CONTAINER, "environment");
         failed = (name === WARM_RESTORE_CONTAINER ? reported(term.message) : clean(term.message)) || fallback;
       }
     }
@@ -940,6 +944,7 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
     const kept = keptOf(run.prepared);
     if (!kept) return lose(c, run, "The build pod run lost its source report");
     if (g.network === "mirror" && !c.s.crateMirror) return finish(c, run, run.failed ?? "a step needs the crate mirror, and this environment has none");
+    if (g.steps.some((i) => plan[i]!.postgres) && !c.s.postgresImage) return finish(c, run, run.failed ?? "a step needs a Postgres service, and this environment has no postgres image");
     let warm: WarmPod | undefined;
     gcTaken = false;
     if (t.step === WARM_STEP && index === groups.length - 1) {

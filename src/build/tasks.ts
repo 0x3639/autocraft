@@ -73,6 +73,7 @@ export function parseRequires(v: unknown): Requires {
     else if ((k === "display" || k === "gpu") && typeof x === "boolean") out[k] = x;
     else if ((k === "minMemGb" || k === "minDiskGb") && typeof x === "number" && x >= 0 && x <= 1e7) out[k] = x;
     else if (k === "toolchains" && Array.isArray(x) && x.length <= 40 && x.every((t) => typeof t === "string" && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/.test(t))) out.toolchains = x as string[];
+    else if (k === "services" && Array.isArray(x) && x.every((v) => v === "postgres")) out.services = [...new Set(x as string[])];
     else throw new BuildError(400, `requires.${k} is not valid`);
   }
   return out;
@@ -97,6 +98,10 @@ export function parsePlan(v: unknown): TaskStep[] {
       if (typeof o.bare !== "boolean") throw new BuildError(400, `${where}.bare must be a boolean`);
       if (o.bare) step.bare = true;
     }
+    if (o.postgres !== undefined) {
+      if (typeof o.postgres !== "boolean") throw new BuildError(400, `${where}.postgres must be a boolean`);
+      if (o.postgres) step.postgres = true;
+    }
     return step;
   });
 }
@@ -110,8 +115,12 @@ function checked(t: NewTask): NewTask {
   if (t.number != null && (!Number.isInteger(t.number) || t.number < 1)) throw new BuildError(400, "number is not valid");
   const priority = t.priority ?? 0;
   if (!Number.isInteger(priority) || priority < -100 || priority > 100) throw new BuildError(400, "priority must be -100 to 100");
+  const plan = parsePlan(t.plan);
+  const requires = parseRequires(t.requires);
+  // A step's service is a requirement of the task, so only an environment that provides it claims the task.
+  if (plan.some((s) => s.postgres) && !requires.services?.includes("postgres")) requires.services = [...(requires.services ?? []), "postgres"];
   return {
-    ...t, jobId: t.jobId ?? currentJobId(), priority, requires: parseRequires(t.requires), plan: parsePlan(t.plan),
+    ...t, jobId: t.jobId ?? currentJobId(), priority, requires, plan,
     ...(t.patch === undefined ? {} : { patch: parsePatch(t.patch) }), ...(t.warm === undefined ? {} : { warm: parseWarm(t.warm) }),
   };
 }

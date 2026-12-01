@@ -964,6 +964,7 @@ export type Capabilities = {
   warmSigner?: boolean;      // holds the warm-snapshot signing key; takes no PR-code tasks
   warm?: WarmLine[];         // kubernetes: warm keys the cluster's nodes hold (src/build/warm-status.ts)
   warmErrors?: string[];     // kubernetes: nodes whose warm-sync agent cannot work, as "node: why"
+  services?: string[];       // kubernetes: services a step may run beside it ("postgres")
 };
 /** A warm key's newest version on the cluster's nodes: held by `nodes` of the `of` nodes that report. */
 export type WarmLine = { key: string; commit: string; nodes: number; of: number };
@@ -1041,6 +1042,7 @@ export type CacheMirror = {
 };
 export type Requires = Partial<Pick<Capabilities, "os" | "arch" | "display" | "gpu">> & {
   toolchains?: string[]; minMemGb?: number; minDiskGb?: number;
+  services?: string[];
 };
 export type EnvKind = "local-sandbox" | "remote" | "kubernetes";
 export type EnvTask = { id: number; step: string; repo: RepoName; number: number | null; current: string | null; startedAt: string };
@@ -1110,6 +1112,8 @@ export type KubeSettings = {
   signingSecret: string | null;
   /** ClusterIP of the crate mirror; `mirror` steps reach crates.io and GitHub only through it. null: no mirror. */
   crateMirror: string | null;
+  /** Image of the Postgres server a `postgres` step runs beside (a sidecar in its pod); null: the environment takes no such step. */
+  postgresImage: string | null;
 };
 export type EnvInput = { label?: string; enabled?: boolean; slots?: number; confidential?: boolean; settings?: Partial<KubeSettings> };
 export type EnvCreate = { id: string; label: string; kind: EnvKind; slots: number; confidential?: boolean; settings?: Partial<KubeSettings> };
@@ -1120,6 +1124,7 @@ export type TaskStep = {
   timeoutSec: number;
   artifacts?: string[];                 // globs under /out to return
   bare?: boolean;                       // run without the /target and /cache mounts
+  postgres?: boolean;                   // a Postgres server runs beside the step at localhost (DATABASE_URL, PG*); build pods only
 };
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
 export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; oomKilled?: boolean };
