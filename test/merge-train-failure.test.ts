@@ -34,8 +34,9 @@ function worldOf(db: Db, queue: Waiting[]): World {
     rerunFailed: async (_car: Car, ids: readonly number[]) => { reran.push([...ids]); return true; },
     cancel: async () => {},
     close: async () => {},
+    start: async () => ({ ok: true, pr: { number: 900, url: "https://example.test/pr/900" }, fork: `org/${REPO}`, at: LATER }),
   } as unknown as CarCi;
-  const git = { git: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+  const git = { git: async () => ({ code: 1, stdout: "", stderr: "" }), keepCar: async () => {} } as unknown as BatchGit;
   const ctx: PassCtx = {
     db, repo: REPO, ci, git, params: PARAMS, queue, now: new Date(LATER), dryRun: false,
     deps: { exec: async () => ({ code: 1, stdout: "", stderr: "" }), querier: {} as PassCtx["deps"]["querier"], now: () => new Date(LATER), root: "", mainHead: async () => null },
@@ -45,12 +46,20 @@ function worldOf(db: Db, queue: Waiting[]): World {
   return { ctx, events, started, reran, failing };
 }
 
+/** A split's parts, recorded and opened as real rows, one car per part. */
 const startInto = (w: World) => async (ctx: PassCtx, input: StartInput): Promise<Car[]> => {
   w.started.push(input);
-  const layers = "layers" in input.plan ? input.plan.layers : [input.plan.waiting.map((x) => ({ number: x.item.number, head: x.head }))];
-  return openBurst(ctx.db, layers.map((l, i) => ({
-    repo: REPO, base: input.base, tip: `rebuilt${i}`, below: input.below?.id ?? null, root: input.root, members: l.map((p) => ({ ...p, resolved: false })), parentId: input.parentId ?? null, splitOf: input.splitOf ?? null,
+  return openBurst(ctx.db, input.layers.map((l, i) => ({
+    repo: REPO, base: input.base, tip: `part${i}`, below: input.below?.id ?? null, root: input.root, members: l.map((p) => ({ ...p, resolved: false })), splitOf: input.splitOf,
   })), ctx.now.toISOString(), "test");
+};
+
+/** The rebuild after an ejection with a car builder that merges every PR cleanly. */
+const REBUILD = {
+  who: { name: "bot", email: "bot@example.test" },
+  build: async (_git: BatchGit, i: { base: string; prs: readonly { number: number; head: string }[] }) => ({
+    tip: `${i.base}+${i.prs.map((p) => p.number).join("+")}`, merged: i.prs.map((p) => ({ ...p, commit: `m${p.number}`, resolved: false })), unresolved: [], later: [],
+  }),
 };
 
 /** A migrated database; closing it drops it. */
@@ -69,19 +78,20 @@ test("a culprit is ejected and never lands: it leaves the car and the cars above
       { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1), member(2)], state: "open" },
       { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(3)], state: "open" },
     ], AT, "test");
-    // #2 is still in the queue snapshot when the pass ejects it; #4 was approved meanwhile.
-    const w = worldOf(db, [waiting(1), waiting(2), waiting(3), waiting(4)]);
+    // #2 is still in the queue snapshot when the pass ejects it.
+    const w = worldOf(db, [waiting(1), waiting(2), waiting(3)]);
     const train = await loadTrain(db, REPO);
     const facts = noFacts({ culprits: [{ number: 2, head: "head2", car: red!.id, source: "trace", reason: "the error at src/a.rs:3 is in its commit" }] });
     const verdict = decideFailure(red!, failed(), facts, PARAMS);
     assert.equal(verdict.kind, "eject");
-    const after = await applyVerdict(w.ctx, train, red!, failed(), facts, verdict, { start: startInto(w) });
+    const after = await applyVerdict(w.ctx, train, red!, failed(), facts, verdict, { start: startInto(w), rebuild: REBUILD });
 
     assert.ok(w.events.some((e) => e.kind === "ejected" && e.item.number === 2));
+    assert.ok(!w.events.some((e) => e.kind === "left-car" && e.item.number === 2), "the culprit is not sent back to the queue");
     const inCars = after.cars.flatMap((c) => c.members.map((m) => m.number));
     assert.ok(!inCars.includes(2), "the culprit is in no car that can land");
     assert.ok(![red!.id, above!.id].some((id) => after.cars.some((c) => c.id === id)), "the red car and the car above it ended");
-    for (const n of [1, 3, 4]) assert.ok(inCars.includes(n), `#${n} is rebuilt`);
+    for (const n of [1, 3]) assert.ok(inCars.includes(n), `#${n} is rebuilt`);
     const rows = await loadEjections(db, REPO);
     assert.deepEqual(rows.map((r) => [r.number, r.outcome]), [[2, null]]);
   } finally {
